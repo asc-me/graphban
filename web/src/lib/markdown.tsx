@@ -1498,21 +1498,26 @@ function MermaidVisual({
 function MermaidBlock({
   body,
   onBody,
+  locked,
   citationVerdicts,
   citations,
 }: {
   body: string;
   onBody: (next: string) => void;
+  /** A locked version or the Stack map: the canvas shows no editing controls and refuses writes. */
+  locked?: boolean;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
   citations?: CitationView[];
 }) {
   const parsed = visualEditorParse(body);
-  const [mode, setMode] = React.useState<"text" | "visual">(parsed.ok ? "visual" : "text");
+  const [mode, setMode] = React.useState<"text" | "visual" | "canvas">(parsed.ok ? "visual" : "text");
   const visual = mode === "visual" && parsed.ok;
   const kind = diagramKind(body);
+  const canvasOk = kind.family === "flowchart" && canvasUnreadableReason(body) === null;
+  const canvas = mode === "canvas" && canvasOk;
 
   return (
-    <div data-testid="diagram-block" data-diagram-mode={visual ? "visual" : "text"}>
+    <div data-testid="diagram-block" data-diagram-mode={canvas ? "canvas" : visual ? "visual" : "text"}>
       <div className="mb-2 flex gap-1 text-[12px]">
         <button
           type="button"
@@ -1532,8 +1537,21 @@ function MermaidBlock({
         >
           Visual
         </button>
+        {canvasOk ? (
+          <button
+            type="button"
+            data-testid="diagram-mode-canvas"
+            aria-pressed={canvas}
+            onClick={() => setMode("canvas")}
+            className="rounded border border-control px-2 py-0.5"
+          >
+            Canvas
+          </button>
+        ) : null}
       </div>
-      {visual ? (
+      {canvas ? (
+        <DiagramCanvas source={body} onSource={onBody} locked={locked} citationVerdicts={citationVerdicts} />
+      ) : visual ? (
         <MermaidVisual body={body} onBody={onBody} citationVerdicts={citationVerdicts} citations={citations} />
       ) : (
         <div data-testid="diagram-text-editor" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
@@ -1729,7 +1747,7 @@ function MarkdownBody({
       };
       if (lang === "mermaid") {
         place(writeBody ? (
-          <MermaidBlock body={body} onBody={writeBody} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+          <MermaidBlock body={body} onBody={writeBody} locked={Boolean(diagramLocked)} citationVerdicts={citationVerdicts} citations={fenceCitations} />
         ) : (
           <MermaidDiagram source={body} citationVerdicts={citationVerdicts} citations={fenceCitations} />
         ));

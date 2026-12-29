@@ -1,8 +1,10 @@
+import * as React from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DiagramCanvas, leave, specHrefWithBack } from "@/features/canvas/DiagramCanvas";
+import { readCanvasDiagram } from "@/lib/canvas/read";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
 
 const SOURCE = [
@@ -662,6 +664,147 @@ describe("GRPH-3243 size", () => {
     const canvas = screen.getByTestId("diagram-canvas");
     expect(canvas.querySelectorAll("[data-canvas-box]")).toHaveLength(150);
     expect(connections()).toHaveLength(300);
+  });
+});
+
+describe("GRPH-3250 editing on the canvas", () => {
+  const EDIT = ["flowchart LR", '  a["A"]', '  b["B"]', "  a --> b"].join("\n");
+  const GROUPED = ["flowchart LR", '  subgraph g["G"]', '    a["A"]', "  end", '  b["B"]'].join("\n");
+
+  function select(id: string) {
+    fireEvent.click(screen.getByTestId("diagram-canvas").querySelector(`[data-canvas-box="${id}"]`)!);
+  }
+
+  it("add, rename, connect, move and remove each write text that reads back", () => {
+    const writes: string[] = [];
+    const { unmount } = render(<DiagramCanvas source={EDIT} onSource={(next) => writes.push(next)} />);
+    fireEvent.click(screen.getByTestId("canvas-add-box"));
+    expect(readCanvasDiagram(writes.at(-1)!)!.boxes.N1).toMatchObject({ label: "New" });
+    select("b");
+    fireEvent.change(screen.getByTestId("canvas-rename"), { target: { value: "Bee" } });
+    fireEvent.blur(screen.getByTestId("canvas-rename"));
+    expect(readCanvasDiagram(writes.at(-1)!)!.boxes.b.label).toBe("Bee");
+    fireEvent.click(screen.getByTestId("canvas-connect"));
+    expect(readCanvasDiagram(writes.at(-1)!)!.connections.map((c) => [c.from, c.to])).toContainEqual(["b", "a"]);
+    fireEvent.click(screen.getByTestId("canvas-remove"));
+    const removed = readCanvasDiagram(writes.at(-1)!)!;
+    expect(Object.keys(removed.boxes)).toEqual(["a"]);
+    expect(removed.connections).toEqual([]);
+    unmount();
+
+    const moves: string[] = [];
+    render(<DiagramCanvas source={GROUPED} onSource={(next) => moves.push(next)} />);
+    select("b");
+    fireEvent.change(screen.getByTestId("canvas-move-to"), { target: { value: "g" } });
+    expect(readCanvasDiagram(moves.at(-1)!)!.boxes.b.group).toBe("g");
+    fireEvent.click(screen.getByTestId("canvas-add-group"));
+    expect(readCanvasDiagram(moves.at(-1)!)!.groups.G1).toMatchObject({ label: "New group" });
+  });
+
+  it("a locked version and the Stack map show no editing controls and refuse the write", () => {
+    const writes: string[] = [];
+    render(<DiagramCanvas source={EDIT} onSource={(next) => writes.push(next)} locked />);
+    expect(screen.queryByTestId("canvas-edit-bar")).toBeNull();
+    select("b");
+    expect(screen.getByTestId("canvas-inspector")).toBeTruthy();
+    expect(screen.queryByTestId("canvas-box-edit")).toBeNull();
+    expect(writes).toEqual([]);
+  });
+
+  it("a read-only canvas shows no editing controls", () => {
+    render(<DiagramCanvas source={EDIT} />);
+    expect(screen.queryByTestId("canvas-edit-bar")).toBeNull();
+    select("b");
+    expect(screen.queryByTestId("canvas-box-edit")).toBeNull();
+  });
+
+  it("leaving the rename field without typing writes nothing", () => {
+    for (const line of ['a["One<br/>Two"]', "a --> b[B]", 'a["Alpha"]', 'a{"Ok; go | x"}']) {
+      const writes: string[] = [];
+      const { unmount } = render(
+        <DiagramCanvas source={`flowchart TD\n  ${line}`} onSource={(next) => writes.push(next)} />,
+      );
+      select("a");
+      const input = screen.getByTestId("canvas-rename");
+      fireEvent.focus(input);
+      fireEvent.blur(input);
+      fireEvent.focus(input);
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.blur(input);
+      expect(writes).toEqual([]);
+      unmount();
+    }
+  });
+
+  it("leaving the field without typing writes nothing, even when the label changed underneath", () => {
+    const writes: string[] = [];
+    const onSource = (next: string) => writes.push(next);
+    const { rerender } = render(<DiagramCanvas source={'flowchart TD\n  a["Alpha"]'} onSource={onSource} />);
+    select("a");
+    const input = screen.getByTestId("canvas-rename") as HTMLInputElement;
+    fireEvent.focus(input);
+    // Somebody else renames the box while the field is open: the field still shows Alpha.
+    rerender(<DiagramCanvas source={'flowchart TD\n  a["Beta"]'} onSource={onSource} />);
+    expect((screen.getByTestId("canvas-rename") as HTMLInputElement).value).toBe("Alpha");
+    fireEvent.blur(screen.getByTestId("canvas-rename"));
+    expect(writes).toEqual([]);
+  });
+
+  it("a rename writes when the typed text differs from the label the field showed", () => {
+    const writes: string[] = [];
+    render(<DiagramCanvas source={'flowchart TD\n  a["Alpha"]'} onSource={(next) => writes.push(next)} />);
+    select("a");
+    const input = screen.getByTestId("canvas-rename");
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "Alphabet" } });
+    fireEvent.change(input, { target: { value: "Alpha" } });
+    fireEvent.blur(input);
+    expect(writes).toEqual([]);
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "Beta" } });
+    fireEvent.blur(input);
+    expect(writes).toEqual(['flowchart TD\n  a["Beta"]']);
+  });
+
+  it("a source from outside clears the search and the overlay, and an edit made here keeps them", () => {
+    function Host({ other }: { other?: string }) {
+      const [source, setSource] = React.useState(GROUPED);
+      return <DiagramCanvas source={other ?? source} onSource={setSource} />;
+    }
+    const { rerender } = render(<Host />);
+    const show = screen.getByLabelText("Show") as HTMLSelectElement;
+    const findBox = screen.getByPlaceholderText("Find a box") as HTMLInputElement;
+    fireEvent.change(show, { target: { value: "group" } });
+    fireEvent.change(findBox, { target: { value: "A" } });
+    fireEvent.click(screen.getByTestId("canvas-add-box"));
+    expect(screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="N1"]')).toBeTruthy();
+    expect((screen.getByLabelText("Show") as HTMLSelectElement).value).toBe("group");
+    expect((screen.getByPlaceholderText("Find a box") as HTMLInputElement).value).toBe("A");
+    rerender(<Host other={EDIT} />);
+    expect((screen.getByLabelText("Show") as HTMLSelectElement).value).toBe("");
+    expect((screen.getByPlaceholderText("Find a box") as HTMLInputElement).value).toBe("");
+  });
+
+  it("a stateful host keeps the rename input while a name with a space is typed", () => {
+    function Host() {
+      const [source, setSource] = React.useState(EDIT);
+      return <DiagramCanvas source={source} onSource={setSource} />;
+    }
+    render(<Host />);
+    select("a");
+    const input = screen.getByTestId("canvas-rename") as HTMLInputElement;
+    let typed = "";
+    for (const ch of "Hello world") {
+      typed += ch;
+      fireEvent.change(input, { target: { value: typed } });
+      expect(screen.getByTestId("canvas-rename")).toBeTruthy();
+      expect((screen.getByTestId("canvas-rename") as HTMLInputElement).value).toBe(typed);
+    }
+    fireEvent.blur(screen.getByTestId("canvas-rename"));
+    expect(screen.getByTestId("canvas-inspector")).toBeTruthy();
+    expect(screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="a"]')?.getAttribute("aria-label")).toContain(
+      "Hello world",
+    );
   });
 });
 

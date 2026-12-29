@@ -456,3 +456,683 @@ def rename_box(source: str, old: str, new: str) -> str:
                 line = line[:start] + new + line[end:]
         lines[lineno - 1] = line
     return "\n".join(lines)
+
+
+# ---- editing on the canvas (GRPH-3250, PRD-157 "Editing on the canvas") ----
+# A person adds, renames, connects, removes, groups and moves boxes on an idea or a
+# draft. Each edit rewrites only the lines it means to change and copies every other
+# line through, so the text stays line-stable and reads back to the picture it drew.
+# A locked surface (a locked version, the Stack map) refuses the write outright.
+def _canvas_read(source: str):
+    from app.services.diagrams import read_diagram
+
+    known = read_diagram(source)
+    if known.type.lower() not in ("flowchart", "graph"):
+        raise DiagramError("the canvas edits flowcharts; edit this diagram as text instead")
+    if known.unread:
+        raise DiagramError(
+            f"line {known.unread[0]} of the diagram cannot be read, so it cannot be edited on the canvas")
+    return known
+
+
+def _canvas_indent(lines: list[str]) -> str:
+    """The indent a new line takes: that of the first indented line of the diagram."""
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped and stripped != line and not stripped.startswith("%%"):
+            return line[: len(line) - len(stripped)]
+    return "    "
+
+
+def _fresh_canvas_name(used: set[str], prefix: str) -> str:
+    n = 1
+    while f"{prefix}{n}" in used:
+        n += 1
+    return f"{prefix}{n}"
+
+
+def _canvas_label(label: str) -> str:
+    return (label or "New").replace('"', "#quot;").replace("\n", " ").replace("\r", "")
+
+
+# A label of letters, digits, spaces and simple punctuation reads the same unquoted. Any
+# other character can end the shape or the statement (`]`, `|`, `;`), so it is quoted.
+_SIMPLE_LABEL = re.compile(r"[A-Za-z0-9 .,!?'_:-]*")
+# Words Mermaid reads as its own when they stand unquoted in a label.
+_MERMAID_WORD = re.compile(
+    r"\b(?:end|graph|subgraph|flowchart|style|default|class|classDef|click|linkStyle|direction)\b", re.I)
+_LINK_STYLE = re.compile(r"^(\s*linkStyle\s+)(\d+(?:\s*,\s*\d+)*)(.*)$")
+
+
+def _canvas_written_label(label: str, was_quoted: bool = False) -> str:
+    """The label as it is written: quoted when it was quoted, or when it holds more than
+    plain text."""
+    encoded = _canvas_label(label)
+    if was_quoted or not _SIMPLE_LABEL.fullmatch(encoded) or _MERMAID_WORD.search(encoded):
+        return f'"{encoded}"'
+    return encoded
+
+
+def _subgraph_open_line(lines: list[str], gid: str) -> int | None:
+    pat = re.compile(rf'^subgraph\s+(?:{re.escape(gid)}\b|"{re.escape(gid)}")')
+    for i, line in enumerate(lines):
+        if pat.match(line.strip()):
+            return i
+    return None
+
+
+def _subgraph_end_line(lines: list[str], open_idx: int) -> int | None:
+    depth = 0
+    for i in range(open_idx, len(lines)):
+        text = lines[i].strip()
+        if re.match(r"^subgraph\b", text):
+            depth += 1
+        elif text == "end":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _own_definition(text: str, box: str) -> bool:
+    """True when `text` is only this box: a bare id, or the id plus its own shape."""
+    from app.services.diagrams import _NAME_RE, _read_shape
+
+    if not text.startswith(box):
+        return False
+    if len(text) > len(box) and (text[len(box)].isalnum() or text[len(box)] in "_-"):
+        return False
+    i = len(box)
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    if i >= len(text):
+        return True
+    shape = _read_shape(text, i)
+    if shape is None:
+        return False
+    i = shape[1]
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    if text.startswith(":::", i):
+        cls = _NAME_RE.match(text, i + 3)
+        if cls is None:
+            return False
+        i = cls.end()
+        while i < len(text) and text[i] in " \t":
+            i += 1
+    return i >= len(text)
+
+
+def _strip_from_member_list(line: str, box: str) -> str | None:
+    """Remove `box` from a `%% group`/`%% lane` member list or a `class` node list. None
+    drops the line when nothing is left. Any other line is returned unchanged."""
+    indent = line[: len(line) - len(line.lstrip())]
+    text = line.strip()
+    m = re.match(r"^class\s+(.+?)\s+(\S+)\s*$", text)
+    if m:
+        kept = [p.strip() for p in m.group(1).split(",") if p.strip() and p.strip() != box]
+        if not kept:
+            return None
+        return f"{indent}class {','.join(kept)} {m.group(2)}"
+    m = re.match(r'^(%%\s*(?:group|lane)\s+\S+(?:\s+"[^"]*")?\s*:\s*)(.*)$', text)
+    if m:
+        kept = [p.strip() for p in m.group(2).split(",") if p.strip() and p.strip() != box]
+        if not kept:
+            return None
+        return indent + m.group(1) + ", ".join(kept)
+    return line
+
+
+def add_box(source: str, label: str = "New", group: str | None = None) -> str:
+    """Append one new box, inside `group` when given. Every other line stays as written."""
+    known = _canvas_read(source)
+    used = set(known.boxes) | set(known.groups)
+    nid = _fresh_canvas_name(used, "N")
+    lines = source.split("\n")
+    indent = _canvas_indent(lines)
+    node = f'{nid}["{_canvas_label(label)}"]'
+    if group is None:
+        lines.append(f"{indent}{node}")
+        return "\n".join(lines)
+    if group not in known.groups:
+        raise DiagramError(f'"{group}" is not a group in this diagram')
+    open_idx = _subgraph_open_line(lines, group)
+    if open_idx is not None:
+        end_idx = _subgraph_end_line(lines, open_idx)
+        if end_idx is None:
+            raise DiagramError(f'group "{group}" is not closed with end')
+        lines.insert(end_idx, f"{indent}  {node}")
+    else:
+        lines.append(f"{indent}{node}")
+        pat = re.compile(r'^(\s*%%\s*(?:group|lane)\s+' + re.escape(group) + r'(?:\s+"[^"]*")?\s*:\s*)(.*)$')
+        for i, line in enumerate(lines):
+            m = pat.match(line)
+            if m:
+                lines[i] = m.group(1) + m.group(2).rstrip() + f", {nid}"
+                break
+    return "\n".join(lines)
+
+
+def relabel_box(source: str, box: str, label: str) -> str:
+    """Change the label a box shows. Every place that writes the label changes, so Mermaid
+    and the canvas show the same text. The shape stays as written, and so do the quotes.
+    The id, the connections and every other line stay as they are. A box with no shape of
+    its own gains one. A label that is the one shown already writes nothing."""
+    from app.services.diagrams import _shape_at
+
+    known = _canvas_read(source)
+    if box not in known.boxes:
+        raise DiagramError(f'"{box}" is not a box in this diagram')
+    if _unesc(_canvas_label(label)) == known.boxes[box].label:
+        return source
+    lines = source.split("\n")
+    written = False
+    for lineno, spans in known.names.items():
+        line = lines[lineno - 1]
+        if line.lstrip().startswith("%%"):
+            continue
+        for start, end in sorted(spans, reverse=True):
+            if line[start:end] != box:
+                continue
+            shape = _shape_at(line, end)
+            if shape is None:
+                continue
+            closes, opened, _closed = shape
+            raw = line[end + opened:closes].strip()
+            was_quoted = len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'
+            line = line[:end + opened] + _canvas_written_label(label, was_quoted) + line[closes:]
+            written = True
+        lines[lineno - 1] = line
+    if not written:
+        lines.append(f"{_canvas_indent(lines)}{box}[{_canvas_written_label(label)}]")
+    return "\n".join(lines)
+
+
+def connect_boxes(source: str, a: str, b: str) -> str:
+    """Append one connection between two boxes (or groups) that are already there."""
+    known = _canvas_read(source)
+    for end in (a, b):
+        if end not in known.boxes and end not in known.groups:
+            raise DiagramError(f'"{end}" is not a box in this diagram')
+    lines = source.split("\n")
+    lines.append(f"{_canvas_indent(lines)}{a} --> {b}")
+    return "\n".join(lines)
+
+
+@dataclass
+class _Block:
+    """One `subgraph` … `end`: its group, its two lines, and the block around it (-1: none)."""
+    gid: str | None
+    open: int
+    end: int
+    parent: int
+
+
+def _read_blocks(lines: list[str]) -> tuple[list[_Block], list[int], list[int]]:
+    """The subgraph blocks of a flowchart, the block each line sits in directly (-1: none),
+    and the lines that can hold a box or a connection."""
+    from app.services.diagrams import _OPAQUE, _SUBGRAPH, _header
+
+    head, _word = _header(lines)
+    blocks: list[_Block] = []
+    inner: list[int] = []
+    flow: list[int] = []
+    stack: list[int] = []
+    for i, raw in enumerate(lines):
+        text = raw.strip()
+        inner.append(stack[-1] if stack else -1)
+        if i <= head or not text or text.startswith("%%"):
+            continue
+        if text == "end":
+            if stack:
+                closed = stack.pop()
+                blocks[closed].end = i
+                inner[i] = blocks[closed].parent
+            continue
+        if re.match(r"subgraph\b", text):
+            m = _SUBGRAPH.match(text)
+            blocks.append(_Block(gid=(m.group(1) or m.group(3)) if m else None, open=i, end=-1, parent=inner[i]))
+            stack.append(len(blocks) - 1)
+            continue
+        if _OPAQUE.match(text):
+            continue
+        flow.append(i)
+    return blocks, inner, flow
+
+
+def _indent_of(line: str) -> str:
+    return line[: len(line) - len(line.lstrip())]
+
+
+def _line_nodes(line: str, with_class: bool = False) -> list[tuple[str, str]]:
+    """Each box a flowchart line names, as `(id, the id with its shape as written)`."""
+    from app.services.diagrams import _NAME_RE, _flow_tokens, _shape_at
+
+    out: list[tuple[str, str]] = []
+    for kind, start, end, name, _label in _flow_tokens(line):
+        if kind != "node":
+            continue
+        shape = _shape_at(line, end)
+        stop = shape[0] + shape[2] if shape else end
+        if with_class and line.startswith(":::", stop):
+            cls = _NAME_RE.match(line, stop + 3)
+            if cls:
+                stop = cls.end()
+        out.append((name or "", line[start:stop]))
+    return out
+
+
+def _link_count(line: str) -> int:
+    from app.services.diagrams import _scan_flow_line
+
+    scan = _scan_flow_line(line)
+    return len(scan[1]) if scan else 0
+
+
+def _remove_box_from_line(line: str, box: str) -> list[tuple[str, str | None]]:
+    """What is left of a line without the box and the connections that touch it, as the
+    lines to write in its place: `(text, bare)`. `bare` names a box that is alone on its
+    line with no shape of its own, kept only when nothing else names it.
+
+    A line is groups of boxes joined by `&`, with a connection between one group and the
+    next. The box leaves its group. A group left empty takes the connections on both its
+    sides with it, and each side stays on a line of its own: two boxes with no connection
+    between them are not a line Mermaid reads."""
+    from app.services.diagrams import _flow_tokens
+
+    toks = _flow_tokens(line)
+    if not any(t[0] == "node" and t[3] == box for t in toks) or any(t[0] == "?" for t in toks):
+        return [(line, None)]
+    indent = _indent_of(line)
+    texts = iter(_line_nodes(line, with_class=True))
+    out: list[tuple[str, str | None]] = []
+    groups: list[list[tuple[str, str]]] = [[]]
+    links: list[str] = []
+
+    def write(run: list[list[tuple[str, str]]], between: list[str]) -> None:
+        if not run:
+            return
+        if len(run) == 1 and len(run[0]) == 1 and run[0][0][0] == run[0][0][1]:
+            out.append((indent + run[0][0][1], run[0][0][0]))
+            return
+        parts = [" & ".join(text for _nid, text in run[0])]
+        for link, group in zip(between, run[1:]):
+            parts += [link, " & ".join(text for _nid, text in group)]
+        out.append((indent + " ".join(parts), None))
+
+    def statement() -> None:
+        run: list[list[tuple[str, str]]] = []
+        between: list[str] = []
+        for k, group in enumerate(groups):
+            kept = [(nid, text) for nid, text in group if nid != box]
+            if not kept:
+                write(run, between)
+                run, between = [], []
+                continue
+            if run:
+                between.append(links[k - 1])
+            run.append(kept)
+        write(run, between)
+
+    for kind, start, end, _a, _b in toks:
+        if kind == "node":
+            groups[-1].append(next(texts))
+        elif kind == "link":
+            links.append(line[start:end])
+            groups.append([])
+        elif kind == ";":
+            statement()
+            groups, links = [[]], []
+    statement()
+    return out
+
+
+def remove_box(source: str, box: str) -> str:
+    """Remove a box and the connections that touch it. Every other box stays, with its
+    label and shape, and every other connection stays as written. linkStyle numbers follow
+    the connections that are left; a style for a removed connection goes with it. The
+    `%%` flow steps are left as written, so a flow that used the box is reported broken
+    at that step, not shortened."""
+    from app.services.diagrams import _scan_flow_line
+
+    known = _canvas_read(source)
+    if box not in known.boxes:
+        raise DiagramError(f'"{box}" is not a box in this diagram')
+    lines = source.split("\n")
+    flow = set(_read_blocks(lines)[2])
+    # The connections in the order Mermaid numbers them, and whether each one stays.
+    stays: list[bool] = []
+    kept: list[tuple[str, str | None, bool]] = []
+    for i, line in enumerate(lines):
+        text = line.strip()
+        if i in flow:
+            scan = _scan_flow_line(line)
+            stays.extend(src != box and dst != box for src, dst, _label in (scan[1] if scan else []))
+            kept.extend((left, bare, True) for left, bare in _remove_box_from_line(line, box))
+            continue
+        if re.match(r"^%%\s*(?:group|lane)\b", text) or re.match(r"^class\s+", text):
+            stripped = _strip_from_member_list(line, box)
+            if stripped is not None:
+                kept.append((stripped, None, False))
+            continue
+        if re.match(rf"^(?:style|click)\s+{re.escape(box)}(?![\w-])", text):
+            continue
+        kept.append((line, None, False))
+
+    # A box that only this line named stays as a line of its own; one named elsewhere does not.
+    named = {nid for text, bare, is_flow in kept if is_flow and bare is None for nid, _t in _line_nodes(text)}
+    numbers: list[int] = []
+    left_links = 0
+    for alive in stays:
+        numbers.append(left_links if alive else -1)
+        left_links += alive
+    out: list[str] = []
+    for text, bare, is_flow in kept:
+        if bare is not None:
+            if bare in named:
+                continue
+            named.add(bare)
+        m = None if is_flow else _LINK_STYLE.match(text)
+        if m is None:
+            out.append(text)
+            continue
+        named_links = [int(n) for n in m.group(2).split(",")]
+        left = [numbers[n] if n < len(numbers) else n for n in named_links]
+        left = [n for n in left if n >= 0]
+        if left:
+            out.append(m.group(1) + ",".join(str(n) for n in left) + m.group(3))
+    return "\n".join(out)
+
+
+def _drop_member(lines: list[str], box: str) -> list[str]:
+    out: list[str] = []
+    for line in lines:
+        if re.match(r"^\s*%%\s*(?:group|lane)\b", line.strip()):
+            stripped = _strip_from_member_list(line, box)
+            if stripped is not None:
+                out.append(stripped)
+        else:
+            out.append(line)
+    return out
+
+
+def _extract_subgraph_block(lines: list[str], gid: str) -> list[str] | None:
+    open_idx = _subgraph_open_line(lines, gid)
+    if open_idx is None:
+        return None
+    end_idx = _subgraph_end_line(lines, open_idx)
+    if end_idx is None:
+        return None
+    block = lines[open_idx:end_idx + 1]
+    del lines[open_idx:end_idx + 1]
+    return block
+
+
+def add_group(source: str, label: str | None = None, members: list[str] | None = None) -> str:
+    """Add a group, taking the named boxes (or groups) into it. Other lines stay put."""
+    known = _canvas_read(source)
+    used = set(known.boxes) | set(known.groups)
+    gid = _fresh_canvas_name(used, "G")
+    members = members or []
+    for member in members:
+        if member not in known.boxes and member not in known.groups:
+            raise DiagramError(f'"{member}" is not a box in this diagram')
+        if member == gid:
+            raise DiagramError("a group cannot contain itself")
+    lines = source.split("\n")
+    indent = _canvas_indent(lines)
+    lines.append(f'{indent}subgraph {gid}["{_canvas_label(label or gid)}"]')
+    # A group that joins is named inside; a box is moved, so its connections stay whole.
+    lines.extend(f"{indent}  {member}" for member in members if member in known.groups)
+    lines.append(f"{indent}end")
+    result = "\n".join(lines)
+    for member in members:
+        if member in known.boxes:
+            result = move_to_group(result, member, gid)
+    return result
+
+
+def _drawn_shapes(source: str) -> dict[str, str]:
+    """The shape Mermaid draws each box with: where a box is written with a shape more
+    than once, the last one wins. Each is given as written, with its label."""
+    lines = source.split("\n")
+    drawn: dict[str, str] = {}
+    for i in _read_blocks(lines)[2]:
+        for nid, text in _line_nodes(lines[i]):
+            if text != nid:
+                drawn[nid] = text
+    return drawn
+
+
+def _block_indent(lines: list[str], block: _Block) -> str:
+    """The indent a new line inside a block takes: that of its first line, or one step in."""
+    for i in range(block.open + 1, block.end):
+        if lines[i].strip():
+            return _indent_of(lines[i])
+    return _indent_of(lines[block.open]) + "  "
+
+
+def _only_the_group_changed(before, after, box: str, group: str) -> bool:
+    """True when the move changed the group of `box` and nothing else a reader sees."""
+    if after.unread or set(after.boxes) != set(before.boxes):
+        return False
+    for nid, was in before.boxes.items():
+        now = after.boxes[nid]
+        if now.label != was.label or now.group != (group if nid == box else was.group):
+            return False
+
+    def links(d) -> list[tuple[str, str, str]]:
+        return sorted((c.source, c.target, c.label or "") for c in d.connections)
+
+    if links(before) != links(after):
+        return False
+    for gid, now in after.groups.items():
+        was = before.groups.get(gid)
+        if was is None or was.parent != now.parent or was.label != now.label:
+            return False
+    # The one group that may go is a comment group the box was the last member of.
+    return all(gid in after.groups or was.members == [box] for gid, was in before.groups.items())
+
+
+def _move_box_to_group(source: str, known, box: str, group: str) -> str:
+    """Move one box into `group`. A line that names the box is never taken apart: its
+    label, its arrow and the shapes on it stay as written. Where the line would hold the
+    box in the group it leaves, the whole line moves out to just after that group, and
+    each other box on it keeps its own definition there. linkStyle numbers follow their
+    connections."""
+    from app.services.diagrams import read_diagram
+
+    if known.boxes[box].group == group:
+        return source
+    lines = source.split("\n")
+    blocks, inner, flow = _read_blocks(lines)
+    target = next((k for k, block in enumerate(blocks) if block.gid == group), -1)
+    # A line directly in the target, or in a group around it, leaves the box in the target.
+    allowed = {-1}
+    at = target
+    while at >= 0:
+        allowed.add(at)
+        at = blocks[at].parent
+    target_end = blocks[target].end if target >= 0 else len(lines)
+    nodes = {i: _line_nodes(lines[i]) for i in flow}
+    links = {i: _link_count(lines[i]) for i in flow}
+    mentions = [i for i in flow if any(nid == box for nid, _text in nodes[i])]
+    own = next((i for i in mentions if _own_definition(lines[i].strip(), box)), None)
+
+    # What the target subgraph gains: the box's own line, or its definition as written.
+    moved = -1
+    def_text: str | None = None
+    if target >= 0:
+        if own is not None:
+            if inner[own] != target:
+                moved, def_text = own, lines[own].strip()
+        elif not any(inner[i] == target for i in mentions):
+            written = [text for i in mentions for nid, text in nodes[i] if nid == box]
+            def_text = next((text for text in written if text != box), box)
+
+    # The lines that would hold the box where it was: a group closed before the target's
+    # definition is read takes the box first, as Mermaid does.
+    hoisted = [i for i in mentions if i != moved and inner[i] not in allowed and i < target_end]
+    gone = set(hoisted) | ({moved} if moved >= 0 else set())
+    replaced: dict[int, list[str]] = {}
+    after: dict[int, list[tuple[str, int | None]]] = {}
+    stubbed: dict[int, set[str]] = {}
+    for i in hoisted:
+        block = inner[i]
+        seen = stubbed.setdefault(block, set())
+        stubs: list[str] = []
+        for nid, _text in nodes[i]:
+            if nid == box or nid in seen:
+                continue
+            if nid in known.boxes:
+                home = known.boxes[nid].group
+            else:
+                home = known.groups[nid].parent if nid in known.groups else None
+            if home != blocks[block].gid:
+                continue
+            if any(o != i and o not in gone and inner[o] == block and any(n == nid for n, _t in nodes[o])
+                   for o in flow):
+                continue
+            seen.add(nid)
+            stubs.append(_indent_of(lines[i]) + next((t for n, t in nodes[i] if n == nid and t != n), nid))
+        replaced[i] = stubs
+        outer = block
+        while blocks[outer].parent not in allowed:
+            outer = blocks[outer].parent
+        after.setdefault(blocks[outer].end, []).append(
+            (_indent_of(lines[blocks[outer].open]) + lines[i].strip(), i))
+
+    out: list[tuple[str, int | None]] = []
+    for i, line in enumerate(lines):
+        if i == target_end and def_text is not None:
+            out.append((_block_indent(lines, blocks[target]) + def_text, None))
+        if i in replaced:
+            out.extend((stub, None) for stub in replaced[i])
+        elif i != moved:
+            out.append((line, i))
+        out.extend(after.get(i, []))
+
+    # `%% group` and `%% lane` lines: the box leaves every list but the target's.
+    listing = re.compile(r'^(\s*%%\s*(?:group|lane)\s+(\S+?)(?:\s+"[^"]*")?\s*:\s*)(.*)$')
+    kept: list[tuple[str, int | None]] = []
+    found = False
+    for text, src in out:
+        m = listing.match(text)
+        if m and m.group(2) == group and target < 0 and not found:
+            found = True
+            listed = [part.strip() for part in m.group(3).split(",") if part.strip()]
+            if box not in listed:
+                text = m.group(1) + ", ".join([*listed, box])
+        elif m:
+            stripped = _strip_from_member_list(text, box)
+            if stripped is None:
+                continue
+            text = stripped
+        kept.append((text, src))
+    if target < 0 and not found:
+        raise DiagramError(f'"{group}" is not a group in this diagram')
+    out = kept
+
+    # A connection keeps its linkStyle: when a line moved past another, the numbers follow.
+    first: dict[int, int] = {}
+    count = 0
+    for i in range(len(lines)):
+        first[i] = count
+        count += links.get(i, 0)
+    renumber: dict[int, int] = {}
+    count = 0
+    reordered = False
+    for _text, src in out:
+        if src is None:
+            continue
+        for k in range(links.get(src, 0)):
+            renumber[first[src] + k] = count + k
+            reordered = reordered or first[src] + k != count + k
+        count += links.get(src, 0)
+    # A linkStyle line that named connections above it still does: Mermaid refuses one that
+    # comes before its connection, so it waits until that connection is written.
+    texts: list[str] = []
+    waiting: list[tuple[str, int]] = []
+    written_links = 0
+    for text, src in out:
+        m = _LINK_STYLE.match(text) if reordered and src is not None else None
+        if m is not None and src is not None:
+            named = [int(n) for n in m.group(2).split(",")]
+            numbers = [renumber.get(n, n) for n in named]
+            text = m.group(1) + ",".join(str(n) for n in numbers) + m.group(3)
+            if max(named) < first[src] and max(numbers) >= written_links:
+                waiting.append((text, max(numbers)))
+                continue
+        texts.append(text)
+        written_links += links.get(src, 0) if src is not None else 0
+        texts.extend(held for held, last in waiting if last < written_links)
+        waiting = [(held, last) for held, last in waiting if last >= written_links]
+    texts.extend(held for held, _last in waiting)
+
+    # A box written with two shapes is drawn with the last. Where the move changed which
+    # one is last, the one that was drawn is written again below, where it names no group.
+    drawn = _drawn_shapes(source)
+    now = _drawn_shapes("\n".join(texts))
+    texts.extend(_canvas_indent(lines) + shape for nid, shape in drawn.items() if now.get(nid) != shape)
+
+    result = "\n".join(texts)
+    kept_shapes = _drawn_shapes(result)
+    if (not _only_the_group_changed(known, read_diagram(result), box, group)
+            or any(kept_shapes.get(nid) != shape for nid, shape in drawn.items())):
+        raise DiagramError(f'moving "{box}" would change more than its group, so nothing was written')
+    return result
+
+
+def move_to_group(source: str, box: str, group: str) -> str:
+    """Move one box (or group) into another group, out of wherever it was."""
+    known = _canvas_read(source)
+    if box not in known.boxes and box not in known.groups:
+        raise DiagramError(f'"{box}" is not a box in this diagram')
+    if group not in known.groups:
+        raise DiagramError(f'"{group}" is not a group in this diagram')
+    if box == group:
+        raise DiagramError("a group cannot move into itself")
+    if box in known.groups:
+        inner = known.groups[group].parent
+        while inner is not None:
+            if inner == box:
+                raise DiagramError("a group cannot move into a group inside it")
+            inner = known.groups[inner].parent if inner in known.groups else None
+    lines = source.split("\n")
+    indent = _canvas_indent(lines)
+    if box in known.groups:
+        if _subgraph_open_line(lines, group) is None:
+            raise DiagramError(f'group "{box}" can only move into a subgraph')
+        block = _extract_subgraph_block(lines, box)
+        if block is None:
+            raise DiagramError(f'group "{box}" has no subgraph block to move')
+        lines = _drop_member(lines, box)
+        open_idx = _subgraph_open_line(lines, group)
+        end_idx = _subgraph_end_line(lines, open_idx) if open_idx is not None else None
+        if open_idx is None or end_idx is None:
+            raise DiagramError(f'group "{group}" is not closed with end')
+        lines[end_idx:end_idx] = block
+        return "\n".join(lines)
+    return _move_box_to_group(source, known, box, group)
+
+
+_CANVAS_OPS = {
+    "add_box": lambda src, a: add_box(src, a.get("label", "New"), a.get("group")),
+    "relabel_box": lambda src, a: relabel_box(src, a["id"], a["label"]),
+    "rename_box": lambda src, a: rename_box(src, a["old"], a["new"]),
+    "connect": lambda src, a: connect_boxes(src, a["from"], a["to"]),
+    "remove_box": lambda src, a: remove_box(src, a["id"]),
+    "add_group": lambda src, a: add_group(src, a.get("label"), a.get("members")),
+    "move_to_group": lambda src, a: move_to_group(src, a["id"], a["group"]),
+}
+
+
+def canvas_edit(source: str, op: str, args: dict | None = None, *, locked: str | None = None) -> str:
+    """One edit on the canvas. `locked` names the surface that refuses writes — a locked
+    version or the Stack map — and when it is set the edit is refused and nothing changes."""
+    if locked:
+        raise DiagramError(f"{locked} shows no editing controls, so the write was refused")
+    fn = _CANVAS_OPS.get(op)
+    if fn is None:
+        raise DiagramError(f'unknown canvas edit "{op}"')
+    return fn(source, args or {})
