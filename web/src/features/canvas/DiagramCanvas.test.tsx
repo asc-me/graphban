@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
+import { DiagramCanvas, leave, specHrefWithBack } from "@/features/canvas/DiagramCanvas";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
 
 const SOURCE = [
@@ -545,6 +545,91 @@ describe("GRPH-3241 access", () => {
     expect(compare).toHaveTextContent("Box c — Goes away");
     expect(compare).toHaveTextContent("Connection b → c — Goes away");
     expect(what).not.toHaveTextContent("No change");
+  });
+
+  it("selecting a box shows its details and connections, and dims what it is not connected to", async () => {
+    const user = userEvent.setup();
+    render(
+      <DiagramCanvas
+        source={["flowchart LR", "  a[A] --> b[B]", "  b --> c[C]", "  d[D]"].join("\n")}
+      />,
+    );
+    const canvas = screen.getByTestId("diagram-canvas");
+    await user.click(canvas.querySelector('[data-canvas-box="b"]')!);
+    const inspector = screen.getByTestId("canvas-inspector");
+    expect(inspector).toHaveTextContent("B");
+    expect(inspector).toHaveTextContent("a → b");
+    expect(inspector).toHaveTextContent("b → c");
+    expect(canvas.querySelector('[data-canvas-box="a"]')).not.toHaveAttribute("data-dimmed");
+    expect(canvas.querySelector('[data-canvas-box="c"]')).not.toHaveAttribute("data-dimmed");
+    expect(canvas.querySelector('[data-canvas-box="d"]')).toHaveAttribute("data-dimmed", "true");
+  });
+
+  it("Show colors the map by group, and each color has its word", async () => {
+    const user = userEvent.setup();
+    render(<DiagramCanvas source={SOURCE} />);
+    await user.selectOptions(screen.getByLabelText("Show"), "group");
+    const canvas = screen.getByTestId("diagram-canvas");
+    expect(canvas.querySelector('[data-canvas-box="a"] [data-show-word="Group"]')).not.toBeNull();
+    expect(canvas.querySelector('[data-canvas-box="n"] [data-show-word="ungrouped"]')).not.toBeNull();
+  });
+
+  it("a spec citation opens the spec with a way back to this diagram", () => {
+    const went = vi.spyOn(leave, "to").mockImplementation(() => undefined);
+    window.history.replaceState(null, "", "/prds/documents/DOC-2?tab=map#flow");
+    try {
+      render(
+        <DiagramCanvas
+          source={['flowchart LR', '  a["See @prd:GRPH-P157#the-canvas"] --> b["@code:web/src/App.tsx"]'].join("\n")}
+        />,
+      );
+      const canvas = screen.getByTestId("diagram-canvas");
+      const spec = canvas.querySelector('[data-canvas-box="a"] a[href]')!;
+      // The link itself is the spec's own address, as every citation's is.
+      expect(spec.getAttribute("href")).toBe("/prds/GRPH-P157#the-canvas");
+      // A new tab leaves this page open: nothing to come back to.
+      expect(fireEvent.click(spec, { ctrlKey: true })).toBe(true);
+      expect(went).not.toHaveBeenCalled();
+      // A plain click leaves this page, so it carries the way back, before the section.
+      expect(fireEvent.click(spec)).toBe(false);
+      expect(went).toHaveBeenCalledTimes(1);
+      expect(went).toHaveBeenCalledWith(
+        "/prds/GRPH-P157?from=%2Fprds%2Fdocuments%2FDOC-2%3Ftab%3Dmap%23flow#the-canvas",
+      );
+      // A citation that is not a spec is followed as it is.
+      const code = canvas.querySelector('[data-canvas-box="b"] a[href]')!;
+      expect(fireEvent.click(code)).toBe(true);
+      expect(went).toHaveBeenCalledTimes(1);
+    } finally {
+      went.mockRestore();
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  it("puts the way back before the section, and after a query the address already has", () => {
+    expect(specHrefWithBack("/prds/PRD-3", "/")).toBe("/prds/PRD-3?from=%2F");
+    expect(specHrefWithBack("/prds/PRD-2#diagram-blocks", "/docs?x=1")).toBe(
+      "/prds/PRD-2?from=%2Fdocs%3Fx%3D1#diagram-blocks",
+    );
+    expect(specHrefWithBack("/prds/PRD-2?v=3#s", "/a")).toBe("/prds/PRD-2?v=3&from=%2Fa#s");
+  });
+
+  it("opening, selecting and zooming store nothing", async () => {
+    const user = userEvent.setup();
+    const writes: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method !== "GET" && method !== "HEAD") writes.push(`${method} ${String(input)}`);
+      return new Response("{}", { status: 200 });
+    });
+    render(<DiagramCanvas source={SOURCE} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    await user.click(screen.getByText("Group"));
+    await user.click(canvas.querySelector('[data-canvas-group="g"]')!);
+    await user.click(canvas.querySelector('[data-canvas-box="n"]')!);
+    await user.click(screen.getByLabelText("Zoom in"));
+    expect(writes).toEqual([]);
+    fetchSpy.mockRestore();
   });
 
   it("keeps the canvas from widening the page", () => {

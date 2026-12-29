@@ -47,15 +47,39 @@ import { DiagramTextSlot } from "./DiagramTextEditor";
 
 export type SpecKind = "PRD" | "Preamble" | "Set constraints" | "Reference" | "Contract" | "Idea" | "Spec";
 
+/**
+ * A canvas citation may name the page to return to. Only a page of this site is
+ * used: the address is read the way the browser would read it, so `/\other.site`
+ * and `//other.site`, which a browser opens as another site, give no way back.
+ */
+export function diagramBackPath(from: string | null): string | null {
+  if (!from || !from.startsWith("/")) return null;
+  let url: URL;
+  try {
+    url = new URL(from, window.location.origin);
+  } catch {
+    return null;
+  }
+  if (url.origin !== window.location.origin) return null;
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
 /** The reader header: names the document kind; Back returns to Specs. */
 export function ReaderHeader({ kind, children }: { kind: SpecKind; children?: React.ReactNode }) {
   const navigate = useNavigate();
+  const [search] = useSearchParams();
+  const back = diagramBackPath(search.get("from"));
   return (
     <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-3" data-testid="spec-reader-header">
       <button onClick={() => navigate("/prds")} className="inline-flex items-center gap-1 text-small text-faint hover:text-fg">
         <ArrowLeft size={16} />
         Specs
       </button>
+      {back ? (
+        <Link to={back} data-testid="spec-way-back" className="text-small text-faint hover:text-fg">
+          Back to diagram
+        </Link>
+      ) : null}
       <span className="rounded border border-control px-1.5 py-px font-mono text-meta uppercase tracking-wide text-muted" data-testid="spec-reader-kind">
         {kind}
       </span>
