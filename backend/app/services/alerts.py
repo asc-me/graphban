@@ -721,26 +721,27 @@ def clear_settled_stall(db: Session, prd_id: str | None) -> int:
 _LIGHT = (defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason))
 
 
-def _askers(db: Session, wait_ids: list[str]) -> dict[str, Item]:
-    """The asker of each wait: the first item it depends on that still exists.
+def unfinished_dependants(db: Session, wait_ids: list[str]) -> dict[str, list[Item]]:
+    """The tickets each wait still holds up, once per ticket in link order.
 
-    One rule, read for a whole list — the links and the items they name in two statements
-    rather than two per wait. Ordered by link id so "first" is the same link on both
-    engines instead of whichever one the scan happened to return.
+    The bell uses the first link for the asker. Triage sorts the same tickets by key.
+    A finished ticket can keep its dependency link but no longer counts towards impact.
     """
-    pairs = db.execute(select(Link.b, Link.a)
-                       .where(Link.type == "dependency", Link.b.in_(wait_ids))
-                       .order_by(Link.id)).all()
-    deps = {i.id: i for i in db.scalars(select(Item).options(*_LIGHT).where(
-        Item.id.in_({a for _, a in pairs})))}
-    askers: dict[str, Item] = {}
-    for wait_id, dep_id in pairs:
-        if wait_id in askers:
-            continue
-        dep = deps.get(dep_id)
-        if dep is not None:
-            askers[wait_id] = dep
-    return askers
+    if not wait_ids:
+        return {}
+    pairs = db.execute(
+        select(Link.b, Item).join(Item, Item.id == Link.a).options(*_LIGHT)
+        .where(Link.type == "dependency", Link.b.in_(wait_ids), Item.status != "done")
+        .order_by(Link.id)
+    ).unique()
+    dependants: dict[str, list[Item]] = {}
+    for wait_id, ticket in pairs:
+        dependants.setdefault(wait_id, []).append(ticket)
+    return dependants
+
+
+def _askers(db: Session, wait_ids: list[str]) -> dict[str, Item]:
+    return {wait_id: tickets[0] for wait_id, tickets in unfinished_dependants(db, wait_ids).items()}
 
 
 def _asker(db: Session, wait: Item) -> Item | None:

@@ -318,37 +318,16 @@ def _blocks(db: Session, wait: Item) -> dict:
 
 
 def _blocks_many(db: Session, waits: list[Item]) -> tuple[dict[str, dict], dict[str, Item]]:
-    """`_blocks` for a whole list, in two statements whatever its length (GRPH-1901).
+    """`_blocks` for a whole list, keyed by wait id (GRPH-1901).
 
-    One query for the dependant edges of every wait, one for the tickets. Keyed by wait id; a
-    wait nothing depends on is absent rather than mapped to `{}`, so `.get(id) or {}` is the
-    single-wait answer and a missing key cannot read as "blocks nothing" by accident.
-
-    Each entry also carries `holds_up` — every dependant with its status (GRPH-3344) — and the
-    second returned map names the first dependant Item itself, for the holder rule (a question
-    with no PRD of its own is about the asking ticket's). The Item map is never serialized.
+    Each entry carries `holds_up` — every unfinished dependant with its status (GRPH-3344).
+    The second map names the first such Item for the holder rule: a question with no PRD
+    of its own is about the asking ticket's. Waits with no unfinished dependants are absent.
     """
-    from sqlalchemy import select
-
-    from app.models import Link
-
-    ids = [w.id for w in waits]
-    if not ids:
-        return {}, {}
-    dependants: dict[str, list[str]] = {i: [] for i in ids}
-    for b, a in db.execute(select(Link.b, Link.a).where(
-            Link.type == "dependency", Link.b.in_(ids))).all():
-        if a not in dependants[b]:
-            dependants[b].append(a)
-    wanted = {a for ticket_ids in dependants.values() for a in ticket_ids}
-    tickets = ({t.id: t for t in db.scalars(select(Item).where(Item.id.in_(wanted)))}
-               if wanted else {})
+    dependants = alerts_svc.unfinished_dependants(db, [w.id for w in waits])
     out: dict[str, dict] = {}
     firsts: dict[str, Item] = {}
-    for wid in ids:
-        mine = [t for t in (tickets.get(a) for a in dependants[wid]) if t is not None]
-        if not mine:
-            continue
+    for wid, mine in dependants.items():
         mine.sort(key=lambda t: (t.number or 0, t.key))
         row = {"blocks": {"id": mine[0].key, "title": mine[0].title},
                "holds_up": [{"id": t.key, "title": t.title, "status": t.status} for t in mine]}

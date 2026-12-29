@@ -17,7 +17,8 @@ Needs you is grouped, highest priority first: **Holding up a drain**, **Holding 
 work** (most tickets first), **Other questions**, **Everything else for you**. Oldest first
 within a group. The bell and Triage use the same priority rule. A question holding up a live
 or scheduled drain comes first. A person's step such as a merge ranks by how many tickets
-it blocks, even on a PRD with a drain. Each row says its next step in words ("You choose
+it blocks, even on a PRD with a drain. Only unfinished tickets count towards priority or
+appear in the list of tickets held up. Each row says its next step in words ("You choose
 an answer", "Waiting on GRPH-219, which is also blocked") and why it is ranked there
 ("blocks 1 ticket").
 

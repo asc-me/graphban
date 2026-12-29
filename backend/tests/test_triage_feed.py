@@ -867,6 +867,12 @@ def test_needs_you_groups_order_and_rank_words(client, auth, db, triage_project)
             t = asker_on(other, f"t {q.title} {i}")
             links_svc.create_link(db, a=t.id, b=q.id, type_="dependency", project_id=pid)
             items_svc.update_item(db, t.id, status="blocked")
+    # Three links on q_one, but only one unfinished ticket. It still ranks below q_two.
+    for i in range(2):
+        finished = asker_on(other, f"finished {i}")
+        links_svc.create_link(db, a=finished.id, b=q_one.id, type_="dependency", project_id=pid)
+        finished.status = "done"
+    db.commit()
     # Other questions: handed, holding nothing up, on a PRD no drain is running for.
     q_old = _handed_question(db, project=pid, title="old question?", prd_id=other.id)
     q_new = _handed_question(db, project=pid, title="new question?", prd_id=other.id)
@@ -888,6 +894,36 @@ def test_needs_you_groups_order_and_rank_words(client, auth, db, triage_project)
     assert [r["id"] for r in qs] == [q_old.key, q_new.key]  # oldest first
     assert qs[0]["rank_reason"] == "a question for you"
     assert ny[-1]["kind"] == "bug" and ny[-1]["group"] == "other"
+
+
+def test_only_unfinished_dependants_count_in_triage_and_alerts(client, auth, db):
+    from app.services import alerts as alerts_svc
+    from app.services import links as links_svc
+
+    question = _handed_question(db)
+    finished = _blocked(db, "finished")
+    links_svc.create_link(db, a=finished.id, b=question.id, type_="dependency", project_id="core")
+    finished.status = "done"
+    alert, = alerts_svc.write_for_wait(db, question, ["u1"])
+    db.commit()
+
+    row = _blockers(client, auth, "core")[question.key]
+    assert row["group"] == "questions"
+    assert row["rank_reason"] == "a question for you"
+    assert row["holds_up"] == [] and "blocks" not in row
+    bell = alerts_svc.alert_dict(db, alert)
+    assert bell["impact"] == "question" and bell["ticket"] is None
+
+    active = _blocked(db, "still waiting")
+    links_svc.create_link(db, a=active.id, b=question.id, type_="dependency", project_id="core")
+    row = _blockers(client, auth, "core")[question.key]
+    assert row["group"] == "blocks"
+    assert row["rank_reason"] == "blocks 1 ticket"
+    assert row["holds_up"] == [{"id": active.key, "title": active.title, "status": "blocked"}]
+    assert row["blocks"] == {"id": active.key, "title": active.title}
+    assert "blocks_more" not in row
+    bell = alerts_svc.alert_dict(db, alert)
+    assert bell["impact"] == "blocks" and bell["ticket"] == active.key
 
 
 def test_row_facts_work_prd_issue_and_holds_up(client, auth, db):
