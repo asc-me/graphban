@@ -776,6 +776,7 @@ def _spawn_one(
             str(last.get("item") or seat.item or ""),
             str(last.get("branch") or ""),
             str(last.get("worktree") or ""),
+            str(last.get("reason") or ""),
         )
     if len(wave.spawned) == before and wave.slots_exhausted:
         stalled = dict(wave.slots_exhausted)
@@ -2193,8 +2194,9 @@ def _prior_work_check(repo: Path | None, base: str) -> "Callable[[dict], bool] |
     """`batch_mates`' `prior`: does this item's recorded branch carry commits beyond the base?
 
     None without a repository and a base to measure against, where only a bounce's recorded
-    branch is read. Unreadable is "no prior work": the item is then a mate, as it was
-    before this check existed.
+    branch is read. A branch that is not there is "no prior work": the item is then a mate,
+    as it was before this check existed. A fetch that failed is not that (GRPH-3329): the
+    work may be on the remote, and batching would cut the mate from the trunk.
     """
     if repo is None or not base:
         return None
@@ -2202,6 +2204,8 @@ def _prior_work_check(repo: Path | None, base: str) -> "Callable[[dict], bool] |
     def prior(details: dict) -> bool:
         try:
             return bool(wt_mod.prior_branch_of(repo, details, base))
+        except wt_mod.ResumeFailed:
+            return True
         except (OSError, subprocess.SubprocessError, wt_mod.GitError):
             return False
 
