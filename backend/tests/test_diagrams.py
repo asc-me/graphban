@@ -415,3 +415,44 @@ def test_the_type_tag_is_read_and_a_second_type_is_a_problem():
     assert read_diagram(FLOW).type_tag is None
     d = read_diagram("%% type: user-flow\n%% type: auth-flow\n" + FLOW)
     assert any("second type" in p["reason"] for p in d.problems)
+
+
+# ---- GRPH-3292: one long line of unclosed link openers must not be quadratic ----
+import time  # noqa: E402
+
+
+def _opener_body(opener: str, kb: int) -> str:
+    unit = opener + " "
+    line = "a " + unit * (kb * 1024 // len(unit))
+    return "```mermaid\nflowchart LR\n  " + line + "\n```\n"
+
+
+@pytest.mark.parametrize("opener", ["--", "==", "-."])
+def test_a_120kb_line_of_unclosed_openers_is_checked_in_under_half_a_second(opener):
+    body = _opener_body(opener, 120)
+    start = time.perf_counter()
+    diagram_problems(body)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_doubling_the_unclosed_opener_line_does_not_quadruple_the_check():
+    def best(kb: int) -> float:
+        body = _opener_body("--", kb)
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            diagram_problems(body)
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    t60, t120 = best(60), best(120)
+    # Linear growth doubles the time, quadratic quadruples it. The floor absorbs
+    # scheduler noise at millisecond scale without hiding a multi-second regression.
+    assert t120 < 3.0 * t60 + 0.05, (t60, t120)
+
+
+def test_a_failed_closer_search_does_not_change_what_the_next_lines_read():
+    d = read_diagram("flowchart LR\n  a -- b\n  c -- d --> e\n  f == g\n  h == i ==> j\n")
+    assert d.problems == [] and d.unread == [2, 4]
+    assert [(c.source, c.target, c.label) for c in d.connections] == [("c", "e", "d"), ("h", "j", "i")]
+    assert sorted(d.boxes) == ["c", "e", "h", "j"]

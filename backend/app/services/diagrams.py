@@ -243,6 +243,10 @@ def _flow_tokens(line: str) -> list[tuple[str, int, int, str | None, str | None]
     out: list[tuple[str, int, int, str | None, str | None]] = []
     i, n = 0, len(line)
     after_node = False
+    # Opener families whose closer search already failed on this line. `i` only
+    # advances, so a closer absent after one opener is absent after every later
+    # one; re-searching the tail per opener made a line of them quadratic.
+    no_closer: set[str] = set()
     while i < n:
         ch = line[i]
         if ch in " \t":
@@ -261,7 +265,11 @@ def _flow_tokens(line: str) -> list[tuple[str, int, int, str | None, str | None]
                 end = m.end()
             else:
                 opened = _LINK_OPEN.match(line, i)
-                closed = _LINK_CLOSE[opened.group(1)].search(line, opened.end()) if opened else None
+                closed = None
+                if opened and opened.group(1) not in no_closer:
+                    closed = _LINK_CLOSE[opened.group(1)].search(line, opened.end())
+                    if closed is None:
+                        no_closer.add(opened.group(1))
                 if opened and closed:
                     end, text = closed.end(), line[opened.end():closed.start()].strip().strip('"')
             if end >= 0:
