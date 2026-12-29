@@ -629,3 +629,165 @@ def test_the_extract_lessons_tool_uses_the_projects_credential(client, auth, db)
         assert hp.requests[0][1]["model"] == "qwen3.6:35b-a3b-coding"
     finally:
         httpd.server_close()
+
+
+# ---- extraction fails over like chat (GRPH-3337) -------------------------------------------
+#
+# GRPH-3309 pinned WHICH credential the extractor is built from; nothing pinned what happens
+# when that credential's call FAILS while it is still marked valid. Chat moves on to the
+# default (GRPH-3326); extraction must too. These drive the real close path (and the explicit
+# service) against scripted Ollama endpoints.
+#
+# The retryable failure injected here is a REFUSED connection: the credential is still marked
+# valid, but the model does not answer — exactly the item's scenario. provider_errors tags a
+# transport failure retryable without touching a response body. (An HTTP-error status from a
+# streaming provider currently dies in provider_errors with ResponseNotRead before it can tag
+# anything — a separate base.py defect, filed upstream of this item; it must not be load-bearing
+# for these tests.)
+
+
+def _free_closed_port():
+    """A port with nothing listening: connecting to it is refused, immediately."""
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _ollama_endpoint_status(status):
+    """A stub Ollama server: records every (path, body); answers one lesson on 200, otherwise
+    replies with the given HTTP error status. `status == "refused"` starts no server at all and
+    returns a closed port, so the call fails with a retryable transport error."""
+    if status == "refused":
+        return None, None, f"http://127.0.0.1:{_free_closed_port()}"
+
+    class Handler(BaseHTTPRequestHandler):
+        requests: list = []
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            type(self).requests.append((self.path, body))
+            if status == 200:
+                raw = ("\n".join([
+                    json.dumps({"message": {"content": "a durable lesson"}, "done": False}),
+                    json.dumps({"done": True, "prompt_eval_count": 12, "eval_count": 4}),
+                ]) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+            else:
+                raw = b'{"error": "upstream said no"}'
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_args):
+            pass
+
+    httpd = StubServer(("127.0.0.1", 0), Handler).start()
+    return httpd, Handler, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+@contextmanager
+def _failover_chain(db, pid, *, proj_status=200, default_status=200, fallback_status=200):
+    """Project credential + scope default + marked fallback, each on its own stub endpoint.
+    Yields the three handlers (None for a refused rung) so a test can measure which rungs ran."""
+    servers, handlers, creds = {}, {}, {}
+    for name, status, model in (("proj", proj_status, "m_proj"),
+                                ("default", default_status, "m_default"),
+                                ("fb", fallback_status, "m_fb")):
+        httpd, handler, url = _ollama_endpoint_status(status)
+        cid = f"cred_3337_{name}"
+        db.add(Credential(id=cid, kind="ollama", base_url=url, model=model,
+                          label=name, state="valid"))
+        servers[name], handlers[name], creds[name] = httpd, handler, cid
+    db.add(DeploymentConfig(scope="", default_credential_id=creds["default"],
+                            fallback_credential_id=creds["fb"]))
+    db.get(Project, pid).credential_id = creds["proj"]
+    db.commit()
+    try:
+        yield handlers
+    finally:
+        for httpd in servers.values():
+            if httpd is not None:
+                httpd.server_close()
+
+
+def test_a_retryable_project_failure_during_extraction_is_answered_by_the_default(client, auth, db):
+    """THE POINT, on the close path that actually fires. The project's model stops answering
+    while still marked valid; the deployment default must answer the distil, and the fallback
+    must stay untouched while the default is healthy."""
+    pid = _proj(client, auth, "ExtractFailoverDefault")
+    with _failover_chain(db, pid, proj_status="refused") as h:
+        _close_item(client, auth, pid)
+        assert len(h["default"].requests) == 1, "the default did not answer the retryable failure"
+        assert h["fb"].requests == [], "the fallback was called while the default was healthy"
+
+    spans = _extract_spans(pid)
+    ok = [s for s in spans if s.ok]
+    assert len(ok) == 1, f"expected one answering span, got {[(s.model, s.ok) for s in spans]}"
+    assert (ok[0].provider, ok[0].model) == ("ollama", "m_default"), (
+        "the span must name the model that ANSWERED, not the one that was tried first")
+    bad = [s for s in spans if not s.ok]
+    assert len(bad) == 1 and bad[0].model == "m_proj"
+    shards = client.get(f"/api/memory/shards?project_id={pid}", headers=auth).json()
+    assert [s for s in shards if s["source"].startswith("lesson from ")], (
+        "the default's answer must still land as a lesson shard")
+
+
+def test_the_fallback_answers_extraction_when_the_default_also_fails_retryably(client, auth, db):
+    pid = _proj(client, auth, "ExtractFailoverFallback")
+    with _failover_chain(db, pid, proj_status="refused", default_status="refused") as h:
+        _close_item(client, auth, pid)
+        assert len(h["fb"].requests) == 1, "the fallback did not answer after the default failed"
+
+    spans = _extract_spans(pid)
+    ok = [s for s in spans if s.ok]
+    assert len(ok) == 1 and (ok[0].provider, ok[0].model) == ("ollama", "m_fb")
+    assert {s.model for s in spans if not s.ok} == {"m_proj", "m_default"}
+
+
+def test_a_terminal_extraction_failure_tries_neither_default_nor_fallback(client, auth, db):
+    """A terminal failure surfaces unchanged and no second credential is asked the same
+    question. Driven through the service so the raised error is observable (the close path
+    swallows extraction failures by design). The precise terminal classification is pinned at
+    unit level in test_failover.py; here the contract is 'no failover, no lesson'."""
+    from app.services.failover import BothFailed
+
+    pid = _proj(client, auth, "ExtractFailoverTerminal")
+    with _failover_chain(db, pid, proj_status=401) as h:
+        item = client.post("/api/items", json={
+            "title": "An item", "description": "Some plan.", "project_id": pid,
+        }, headers=auth).json()
+
+        with pytest.raises(Exception) as caught:
+            insights_svc.extract_lessons(db, item["id"])
+
+        assert not isinstance(caught.value, BothFailed), "a terminal error was wrapped/retried"
+        assert h["default"].requests == [], "a terminal failure tried the default"
+        assert h["fb"].requests == [], "a terminal failure tried the fallback"
+
+    shards = client.get(f"/api/memory/shards?project_id={pid}", headers=auth).json()
+    assert not [s for s in shards if s["source"].startswith("lesson from ")]
+
+
+def test_an_offline_project_calls_no_extraction_model_even_with_default_and_fallback(client, auth, db):
+    """Offline outranks every pointer (GRPH-3320): with a default AND a fallback configured and
+    reachable, an Offline project's extraction still calls none of them."""
+    pid = _proj(client, auth, "ExtractFailoverOffline")
+    with _failover_chain(db, pid) as h:
+        client.post(f"/api/projects/{pid}/setup/confirm", headers=auth,
+                    json={"decision": "offline"}).raise_for_status()
+        db.expire_all()
+        _close_item(client, auth, pid)
+        assert h["proj"].requests == [], "Offline called the project's model"
+        assert h["default"].requests == [], "Offline called the default"
+        assert h["fb"].requests == [], "Offline called the fallback"
+
+    spans = _extract_spans(pid)
+    assert len(spans) == 1 and spans[0].provider == "stub"

@@ -1118,7 +1118,8 @@ def chat_model_for(db: Session, project_id: str) -> ChatModel:
 
 
 def extractor_for(db: Session, project_id: str) -> Extractor:
-    """Lesson extraction resolves exactly like chat (GRPH-3309).
+    """Lesson extraction resolves exactly like chat (GRPH-3309), and fails over like it too
+    (GRPH-3337).
 
     This used to build from the legacy per-project blob through `_chat_params`, so a
     project whose model lives on a credential had its lessons written by whatever that
@@ -1126,15 +1127,42 @@ def extractor_for(db: Session, project_id: str) -> Extractor:
     Two large models resident at once on a host that could only hold one. Use the
     credential and model selected by `resolve_chat`. A stub result ends resolution
     even when a default exists. Offline resolves to the stub before any pointer (GRPH-3320).
+
+    The resolved extractor is wrapped in the same credential chain chat gets (GRPH-3326):
+    a retryable failure of the chosen model is answered by the scope default, then by the
+    marked fallback. A deployment with neither gets the bare extractor it had before, and a
+    terminal failure surfaces unchanged. Only the rung that answers is ever called, so two
+    large local models are not loaded for one extraction unless the first one failed.
     """
     resolved = resolve_chat(db, project_id)
-    cred = (credential_in_scope(db, resolved.credential_id, scope_for(db, project_id))
+    scope = scope_for(db, project_id)
+    cred = (credential_in_scope(db, resolved.credential_id, scope)
             if resolved.credential_id else None)
     if cred is None:
         return providers.build_extractor("stub", project_id=project_id)
-    return providers.build_extractor(
+    extractor = providers.build_extractor(
         cred.kind, base_url=cred.base_url, api_key=secrets.decrypt(cred.api_key),
         model=resolved.model, project_id=project_id)
+
+    middle = _default_for(db, scope, cred.id)
+    second = _fallback_for(db, scope, cred.id)
+    if middle is not None or second is not None:
+        extractor = failover.FailoverExtractor(
+            primary=extractor, primary_id=cred.id,
+            default=providers.build_extractor(
+                middle.kind, base_url=middle.base_url,
+                api_key=secrets.decrypt(middle.api_key), model=middle.model,
+                project_id=project_id,
+            ) if middle is not None else None,
+            default_id=middle.id if middle is not None else "",
+            fallback=providers.build_extractor(
+                second.kind, base_url=second.base_url,
+                api_key=secrets.decrypt(second.api_key), model=second.model,
+                project_id=project_id,
+            ) if second is not None else None,
+            fallback_id=second.id if second is not None else "",
+        )
+    return extractor
 
 
 # ---- Per-conversation model picker (AL-176) --------------------------------------------
