@@ -1,6 +1,6 @@
 import { QUESTION_LABEL } from "@/features/tracker/QuestionStateBadge";
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Info } from "lucide-react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 
@@ -12,10 +12,12 @@ import { errorDetail } from "@/lib/errors";
 import { keys, useArbiter, useMaintenanceLine, useSetArbiter, useSetArbiterStandards, useTriageFeed } from "@/lib/queries";
 import type { DrainNote as DrainNoteData, TriageFeedRow } from "@/lib/types";
 
-import { SaysSameNeeded, TABS, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, formatAge, inTab, rowTitle, type TriageAction, type Undo } from "./actions";
+import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
+import { NEEDS_YOU_GROUP_LABEL, NO_FILTERS, SaysSameNeeded, VIEWS, WORK_WORD, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, filtersActive, formatAge, inView, matchesFilters, rowTitle, type TriageAction, type TriageFilters, type Undo } from "./actions";
 import { DrainNote } from "./DrainNote";
 import { RulingsSummary } from "./RulingsSummary";
 import { OPEN_ANSWER_EVENT, TriageDetail, sourceHref } from "./TriageDetail";
+import type { TriageView as TriageViewId } from "@/lib/types";
 
 /**
  * Triage — one keyboard-driven queue across bugs, requests, blockers and collisions
@@ -132,8 +134,11 @@ export function TriageView() {
   // A failed read is "unread", not "none": accept stays offered and the server decides.
   const line = lineQ.isError ? "unread" as const : lineQ.isLoading ? undefined : (lineQ.data ?? null);
 
-  const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("all");
-  // `?item=KEY` (the bell's alert links, GRPH-1527) opens on that row.
+  // The approved design (GRPH-3344): the page opens on what needs a person, in priority order.
+  const [tab, setTab] = useState<TriageViewId>("needs_you");
+  const [filters, setFilters] = useState<TriageFilters>(NO_FILTERS);
+  // `?item=KEY` (the bell's alert links, GRPH-1527) opens on that row whatever view or filter
+  // is on: the deep link clears both, so the row is never hidden by a filter it did not choose.
   const [params] = useSearchParams();
   const linked = params.get("item");
   const [selId, setSelId] = useState<string | null>(linked);
@@ -149,6 +154,7 @@ export function TriageView() {
   useEffect(() => {
     if (linked) {
       setTab("all");
+      setFilters(NO_FILTERS);
       setSelId(linked);
     }
   }, [linked]);
@@ -159,10 +165,14 @@ export function TriageView() {
     () => (feedQ.data?.rows ?? []).filter((r) => r.kind === "answered" || !hidden.has(r.id)),
     [feedQ.data, hidden],
   );
-  const shown = useMemo(() => live.filter((r) => inTab(r, tab)), [live, tab]);
-  // An answered receipt is listed but not waiting — the same rule as the server's
-  // `triage_waiting`, which Home's Triage tile reads (GRPH-2143).
-  const waitingCount = live.filter((r) => r.kind !== "answered").length;
+  const activeFilters = filtersActive(filters);
+  const shown = useMemo(
+    () => live.filter((r) => inView(r, tab) && matchesFilters(r, filters)),
+    [live, tab, filters],
+  );
+  // The page's number is the Needs-you set — the same one the server's `triage_waiting`
+  // counts, which Home's Triage tile and the sidebar badge read (GRPH-2143, GRPH-3344).
+  const waitingCount = live.filter((r) => r.view === "needs_you").length;
   // A ticket key selects the question row that blocks it; a wait key selects itself.
   const resolvedSel = useMemo(() => {
     if (!selId) return null;
@@ -244,6 +254,7 @@ export function TriageView() {
       await last.undo();
       setProcessed((p) => p.slice(0, -1));
       setTab("all");
+      setFilters(NO_FILTERS);
       setSelId(last.row.id);
       void refresh();
     } catch (e) {
@@ -277,7 +288,7 @@ export function TriageView() {
       if (k === "j" || e.key === "ArrowDown") { move(1); e.preventDefault(); return; }
       if (k === "k" || e.key === "ArrowUp") { move(-1); e.preventDefault(); return; }
       if (e.key === "Backspace") { void undo(); e.preventDefault(); return; }
-      const tabHit = TABS.find((x) => x.key === e.key);
+      const tabHit = VIEWS.find((x) => x.key === e.key);
       if (tabHit) { setTab(tabHit.id); setSelId(null); return; }
       if (e.key === "Enter") {
         // A focused button handles its own Enter; running the primary too would fire twice.
@@ -307,7 +318,7 @@ export function TriageView() {
   const failedSources = feedQ.data?.failed_sources ?? [];
   const total = live.length + processed.length;
 
-  const queueClear = !loading && !failedRead && tab === "all" && shown.length === 0 && failedSources.length === 0;
+  const queueClear = !loading && !failedRead && live.length === 0 && failedSources.length === 0;
   const processedCard = processed.length > 0 && (
     <div className="border-t border-line px-3.5 py-2.5">
       <div className="flex items-center gap-2 font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
@@ -365,8 +376,9 @@ export function TriageView() {
       />
       {helpOpen && (
         <div id="triage-help" role="note" className="border-b border-line bg-surface-2 px-5 py-2.5 text-small leading-relaxed text-muted">
-          One keyboard-driven queue across this project's blockers, bugs, requests and collisions. Number keys
-          switch tabs, j and k move, Enter runs the primary action and Backspace undoes it. Clustering reasons over this project's code graph only — overlaps across repos
+          One keyboard-driven queue across this project's blockers, bugs, requests and collisions. It opens on
+          Needs you — what a person can act on now, in priority order. Number keys switch views, j and k move,
+          Enter runs the primary action and Backspace undoes it. Clustering reasons over this project's code graph only — overlaps across repos
           are not computed — a shared package name is a galaxy edge, not a collision.
         </div>
       )}
@@ -393,7 +405,7 @@ export function TriageView() {
         <span className="flex-1" />
         {projectId && <ArbiterSwitch projectId={projectId} />}
         <span className="flex items-center gap-1.5 font-mono text-meta text-faint-2">
-          <Kbd>J</Kbd><Kbd>K</Kbd> move · <Kbd>1–5</Kbd> tabs · <Kbd>A…H</Kbd> answer · <Kbd>C</Kbd> type an answer · <Kbd>⌫</Kbd> undo
+          <Kbd>J</Kbd><Kbd>K</Kbd> move · <Kbd>1–4</Kbd> views · <Kbd>A…H</Kbd> answer · <Kbd>C</Kbd> type an answer · <Kbd>⌫</Kbd> undo
         </span>
       </div>
 
@@ -441,22 +453,22 @@ export function TriageView() {
         </div>
       )}
 
-      <div className="flex gap-1.5 px-6 pt-3" role="tablist" aria-label="Triage tabs"
+      <div className="flex gap-1.5 px-6 pt-3" role="tablist" aria-label="Triage views"
         onKeyDown={(e) => {
           const focused = (e.target as HTMLElement).id.replace("triage-tab-", "");
-          const i = TABS.findIndex((x) => x.id === focused);
+          const i = VIEWS.findIndex((x) => x.id === focused);
           if (i < 0) return;
-          const j = e.key === "ArrowRight" ? (i + 1) % TABS.length
-            : e.key === "ArrowLeft" ? (i + TABS.length - 1) % TABS.length
-            : e.key === "Home" ? 0 : e.key === "End" ? TABS.length - 1 : -1;
+          const j = e.key === "ArrowRight" ? (i + 1) % VIEWS.length
+            : e.key === "ArrowLeft" ? (i + VIEWS.length - 1) % VIEWS.length
+            : e.key === "Home" ? 0 : e.key === "End" ? VIEWS.length - 1 : -1;
           if (j < 0) return;
           e.preventDefault();
           e.stopPropagation();
-          setTab(TABS[j].id);
+          setTab(VIEWS[j].id);
           setSelId(null);
-          document.getElementById(`triage-tab-${TABS[j].id}`)?.focus();
+          document.getElementById(`triage-tab-${VIEWS[j].id}`)?.focus();
         }}>
-        {TABS.map((t) => {
+        {VIEWS.map((t) => {
           const n = feedQ.data?.counts[t.id];
           const on = tab === t.id;
           return (
@@ -472,12 +484,72 @@ export function TriageView() {
                 on ? "border-control bg-surface-3 text-fg" : "border-control text-muted hover:text-fg-2"
               }`}
             >
-              {t.dot && <span className="h-1.5 w-1.5 rounded-full" style={{ background: t.dot }} />}
               {t.label}
               <span className="font-mono text-meta text-faint-2">{n ?? "·"}</span>
             </button>
           );
         })}
+      </div>
+
+      {/* The list filters (the approved design): search, Kind, Work, Waiting, recommendation.
+          "Clear filters" shows only while one is on. */}
+      <div className="flex flex-wrap items-center gap-2 px-6 pt-2 text-small text-muted">
+        <input
+          type="search"
+          aria-label="Search the queue"
+          placeholder="Search id, title, text…"
+          value={filters.text}
+          onChange={(e) => setFilters((f) => ({ ...f, text: e.target.value }))}
+          className="h-7 w-52 rounded-md border border-control bg-surface px-2 text-small text-fg placeholder:text-faint-2"
+        />
+        <label className="flex items-center gap-1">
+          Kind
+          <select aria-label="Kind" value={filters.kind}
+            onChange={(e) => setFilters((f) => ({ ...f, kind: e.target.value }))}
+            className="h-7 rounded-md border border-control bg-surface px-1.5 text-small text-fg">
+            <option value="any">Any</option>
+            <option value="bug">Bug</option>
+            <option value="feature">Feature</option>
+            <option value="enhancement">Enhancement</option>
+            <option value="feedback">Feedback</option>
+            <option value="blocker">Blocker</option>
+            <option value="collision">Collision</option>
+            <option value="prd_link">PRD link</option>
+            <option value="answered">Answered</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1">
+          Work
+          <select aria-label="Work" value={filters.work}
+            onChange={(e) => setFilters((f) => ({ ...f, work: e.target.value }))}
+            className="h-7 rounded-md border border-control bg-surface px-1.5 text-small text-fg">
+            <option value="any">Any</option>
+            <option value="feature">Feature</option>
+            <option value="maintenance">Maintenance</option>
+            <option value="not_filed">Not filed</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1">
+          Waiting
+          <select aria-label="Waiting" value={filters.age}
+            onChange={(e) => setFilters((f) => ({ ...f, age: e.target.value }))}
+            className="h-7 rounded-md border border-control bg-surface px-1.5 text-small text-fg">
+            <option value="any">Any time</option>
+            <option value="7d">Over 7 days</option>
+            <option value="30d">Over 30 days</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1.5">
+          <input type="checkbox" aria-label="Has a recommendation" checked={filters.rec}
+            onChange={(e) => setFilters((f) => ({ ...f, rec: e.target.checked }))} />
+          Has a recommendation
+        </label>
+        {activeFilters && (
+          <button type="button" onClick={() => setFilters(NO_FILTERS)}
+            className="h-7 rounded-md border border-control px-2 text-small text-muted hover:text-fg">
+            Clear filters
+          </button>
+        )}
       </div>
 
       <div role="tabpanel" id="triage-panel" aria-labelledby={`triage-tab-${tab}`} className="flex min-h-0 flex-1 flex-col">
@@ -497,31 +569,63 @@ export function TriageView() {
                 <TriageQueueSkeleton />
               </div>
             ) : shown.length === 0 ? (
-              <EmptyState tab={tab} partial={failedSources.length > 0} />
+              activeFilters ? (
+                <div className="px-4 py-6 text-small text-muted" data-testid="filtered-empty">
+                  No rows match the filters.{" "}
+                  <button type="button" onClick={() => setFilters(NO_FILTERS)}
+                    className="text-accent underline-offset-2 hover:underline">Clear filters</button>
+                </div>
+              ) : (
+                <EmptyState tab={tab} partial={failedSources.length > 0} />
+              )
             ) : (
-              shown.map((r) => {
+              shown.map((r, i) => {
                 const on = r.id === sel?.id;
                 const tag = tagOf(r);
+                // Needs you is grouped (the approved design); the server orders the rows, the
+                // page names each group at its first row.
+                const header = tab === "needs_you" && (i === 0 || shown[i - 1].group !== r.group)
+                  ? NEEDS_YOU_GROUP_LABEL[r.group ?? "other"] : null;
                 return (
-                  <div
-                    key={r.id}
-                    role="option"
-                    aria-selected={on}
-                    onClick={() => setSelId(r.id)}
-                    className={`m-1.5 cursor-pointer relative rounded-lg border px-3 py-2 ${on ? "border-control bg-surface-2" : "border-transparent hover:bg-surface-2"}`}
-                  >
-                    {tag.edge && <span data-testid="row-edge" className={`absolute inset-y-1 left-0 w-[3px] rounded ${tag.edge}`} aria-hidden />}
-                    <div className="flex items-start gap-2.5">
-                      <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${kindDot(r)}`} aria-hidden />
-                      <span className={`min-w-0 flex-1 text-body leading-snug ${on ? "text-fg" : "text-fg-2"}`}>{rowTitle(r)}</span>
-                      <span className="shrink-0 font-mono text-meta text-faint-2">{formatAge(r.age_seconds)}</span>
+                  <Fragment key={r.id}>
+                    {header && (
+                      <div role="presentation" data-testid="needs-you-group"
+                        className="px-3 pb-1 pt-2 font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
+                        {header}
+                      </div>
+                    )}
+                    <div
+                      role="option"
+                      aria-selected={on}
+                      onClick={() => setSelId(r.id)}
+                      className={`m-1.5 cursor-pointer relative rounded-lg border px-3 py-2 ${on ? "border-control bg-surface-2" : "border-transparent hover:bg-surface-2"}`}
+                    >
+                      {tag.edge && <span data-testid="row-edge" className={`absolute inset-y-1 left-0 w-[3px] rounded ${tag.edge}`} aria-hidden />}
+                      <div className="flex items-start gap-2.5">
+                        <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${kindDot(r)}`} aria-hidden />
+                        <span className={`min-w-0 flex-1 text-body leading-snug ${on ? "text-fg" : "text-fg-2"}`}>{rowTitle(r)}</span>
+                        <span className="shrink-0 font-mono text-meta text-faint-2">{formatAge(r.age_seconds)}</span>
+                      </div>
+                      <div className="mt-1 pl-[18px] font-mono text-meta text-faint-2">
+                        <span className={tag.text}>{tag.word}</span> · {r.id} · {metaOf(r)}
+                        {r.kind === "blocker" && r.nobody_alerted && <span className="text-st-blocked"> · nobody alerted</span>}
+                        {r.kind === "blocker" && r.also_questions?.length ? " · + a question" : ""}
+                      </div>
+                      {/* The next step in words, then the bot, type of work, PRD, rank reason
+                          and outpost (the approved design's row). */}
+                      <div className="mt-0.5 pl-[18px] text-small text-fg-2" data-testid="row-next-step">
+                        {r.next_step ?? "Not recorded"}
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5 pl-[18px] font-mono text-meta text-faint-2">
+                        {r.agent?.model && (
+                          <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} />
+                        )}
+                        <span>{WORK_WORD[r.work ?? ""] ?? "Not recorded"}{r.prd ? ` · ${r.prd.id}` : ""}</span>
+                        {r.rank_reason && <span>· {r.rank_reason}</span>}
+                        {r.outpost && <span>· {r.outpost}</span>}
+                      </div>
                     </div>
-                    <div className="mt-1 pl-[18px] font-mono text-meta text-faint-2">
-                      <span className={tag.text}>{tag.word}</span> · {r.id} · {metaOf(r)}
-                      {r.kind === "blocker" && r.nobody_alerted && <span className="text-st-blocked"> · nobody alerted</span>}
-                      {r.kind === "blocker" && r.also_questions?.length ? " · + a question" : ""}
-                    </div>
-                  </div>
+                  </Fragment>
                 );
               })
             )}
@@ -534,7 +638,7 @@ export function TriageView() {
           <div className="max-h-full min-h-0 overflow-y-auto rounded-[13px] border border-line bg-surface">
             <TriageDetail row={sel} actions={actions} onAction={trigger}
               onAnswerText={(t) => void run(answerTextAction(sel, t))}
-              onOpenRow={(id) => { setTab("all"); setSelId(id); }} />
+              onOpenRow={(id) => { setTab("all"); setFilters(NO_FILTERS); setSelId(id); }} />
           </div>
         )}
       </div>
@@ -614,21 +718,20 @@ function ReasonDialog({ action, onCancel, onSend }: {
 
 const TRIAGE_QUEUE_EMPTY =
   "Everything reported has been triaged. Not the same as nothing having been reported — history lives in the tracker.";
-const TRIAGE_CLUSTERS_EMPTY =
-  "Nothing is claimed, so there is nothing to collide. This is an idle project, not a cleared one — the check found no work rather than no conflict.";
 
 function EmptyState({ tab, partial }: { tab: string; partial: boolean }) {
-  if (tab === "collisions") {
+  if (tab === "needs_you") {
     return (
-      <div className="px-4 py-8 text-center">
-        <div className="text-[13px] font-semibold text-fg-2">No collision clusters</div>
-        <p className="mx-auto mt-1.5 max-w-[44ch] text-[11.5px] leading-relaxed text-muted">{TRIAGE_CLUSTERS_EMPTY}</p>
-      </div>
+      <p className="px-4 py-6 text-small text-muted">
+        Nothing needs you right now. Work waiting on other agents is in the other views.
+      </p>
     );
   }
-  if (tab !== "all") {
-    const name = TABS.find((t) => t.id === tab)?.label.toLowerCase();
-    return <p className="px-4 py-6 text-small text-muted">No {name} waiting.</p>;
+  if (tab === "waiting") {
+    return <p className="px-4 py-6 text-small text-muted">Nothing is waiting on other work.</p>;
+  }
+  if (tab === "no_reason") {
+    return <p className="px-4 py-6 text-small text-muted">No blocked ticket is without a recorded reason.</p>;
   }
   if (partial) {
     return (
