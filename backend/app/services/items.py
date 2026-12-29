@@ -803,10 +803,10 @@ def list_items_done_light(db: Session, project_id: str | None = None) -> list[It
 def batched_row_lookups(db: Session, items: list[Item]):
     """Hold what a rendered row looks up, for the length of the render (GRPH-1898).
 
-    A list row renders `prd_id` as the PRD's key and `question_state` from the row's
-    dependency waits. Read a row at a time, each costs statements of its own: a 400-row
-    project measured 135 of them for one page — 80 PRD lookups and 51 link queries — against
-    the 7 a flat read needs.
+    A list row renders `prd_id` as the PRD's key, `question_state` from the row's
+    dependency waits, and a decision wait's ruling identity. Read a row at a time, each
+    costs statements of its own: a 400-row project measured 135 of them for one page —
+    80 PRD lookups and 51 link queries — against the 7 a flat read needs.
 
     Yields the referenced PRDs, and holding them IS the fix rather than a formality: the
     identity map keeps objects weakly, so a PRD nothing else references is collected the
@@ -1161,11 +1161,13 @@ def create_item(
         item.backport = marked_backport_column()
     if question or options or question_kind or subject:
         from app.services.fleet import is_credential
-        from app.services.waits import set_decision
+        from app.services.waits import asker_facts, set_decision
         # GRPH-3109. Who asked, when an agent did: a bare credential (`key:<name>`) is no agent.
         asker = submitted_by if submitted_by and not is_credential(submitted_by) else None
+        # GRPH-3347. Snapshot what the asker ran on, as known at filing; "" when not declared.
+        facts = asker_facts(db, asker)
         set_decision(item, question, options, question_kind=question_kind, subject=subject,
-                     asked_by=asker)
+                     asked_by=asker, asker_model=facts["model"], asker_harness=facts["harness"])
     db.add(item)
     if blocked is not None or waiter is not None:
         from app.models import Link
@@ -4961,8 +4963,8 @@ def item_dict(item: Item) -> dict:
     if item.decision:
         # The agent's question and options, and the answer once given (GRPH-1137). Present
         # only on a decision wait; `notify` bookkeeping stays server-side. Reply-only.
-        from app.services.waits import decision_dict
-        out["decision"] = decision_dict(item)
+        from app.services.waits import decision_read
+        out["decision"] = decision_read(item)
     if item.resolution:
         # Closed as a duplicate or superseded (GRPH-1671): `{kind, of, reason, by, at}`.
         # Present only when set, like `decision`, so a done item that delivered work and one
