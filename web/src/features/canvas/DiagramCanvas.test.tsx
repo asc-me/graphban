@@ -120,6 +120,40 @@ describe("GRPH-3238 canvas groups", () => {
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
   });
+
+  it("draws an opaque background behind every connection label, covering its text, and none without a label", () => {
+    render(<DiagramCanvas source={["flowchart LR", "  a -->|ok| b", "  a -->|fails| b", "  b --> a"].join("\n")} />);
+    const backgrounds: { x: number; y: number; w: number; h: number }[] = [];
+    for (const el of connections()) {
+      const text = el.querySelector("text");
+      const bg = el.querySelector("[data-label-background]");
+      if (!text) {
+        expect(bg, "no background where there is no label").toBeNull();
+        continue;
+      }
+      expect(bg, `label "${text.textContent}" has a background`).not.toBeNull();
+      // The line is drawn first, then the background over it, then the text on top.
+      expect([...el.children].map((child) => child.tagName)).toEqual(["path", "rect", "text"]);
+      expect(bg!.getAttribute("class")).toContain("fill-bg");
+      const x = Number(bg!.getAttribute("x"));
+      const y = Number(bg!.getAttribute("y"));
+      const w = Number(bg!.getAttribute("width"));
+      const h = Number(bg!.getAttribute("height"));
+      expect(w).toBeGreaterThan(0);
+      expect(h).toBeGreaterThan(0);
+      const tx = Number(text.getAttribute("x"));
+      const ty = Number(text.getAttribute("y"));
+      expect(x).toBeLessThan(tx);
+      expect(x + w).toBeGreaterThan(tx);
+      expect(y).toBeLessThan(ty);
+      expect(y + h).toBeGreaterThan(ty);
+      backgrounds.push({ x, y, w, h });
+    }
+    expect(backgrounds).toHaveLength(2);
+    const [a, b] = backgrounds;
+    const apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+    expect(apart, "the two label backgrounds do not overlap").toBe(true);
+  });
 });
 
 const FLOW_SOURCE = [
