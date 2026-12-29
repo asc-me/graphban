@@ -114,6 +114,31 @@ describe("GRPH-3250 editing on the canvas — each edit writes text that reads b
     expect(diagram.boxes.a.group).toBe("g");
   });
 
+  it("move into a comment group keeps the box and reads back", () => {
+    const source = ["flowchart LR", '  a["Alpha"]', '  b["Beta"]', '  %% group g "G": a'].join("\n");
+    const after = canvasMoveToGroup(source, "b", "g");
+    const diagram = boxes(after);
+    expect(diagram.boxes.b).toMatchObject({ label: "Beta", group: "g" });
+    expect(diagram.boxes.a.group).toBe("g");
+    expect(after).toContain('b["Beta"]');
+  });
+
+  it("move of a box defined on a connection does not drag its neighbour", () => {
+    const source = ["flowchart LR", '  a["Alpha"] --> b["Beta"]', '  subgraph s["S"]', "  end"].join("\n");
+    const after = canvasMoveToGroup(source, "a", "s");
+    const diagram = boxes(after);
+    expect(diagram.boxes.a.group).toBe("s");
+    expect(diagram.boxes.b.group).toBeNull();
+    expect(diagram.boxes.b.label).toBe("Beta");
+    expect(diagram.connections.map((c) => [c.from, c.to])).toEqual([["a", "b"]]);
+  });
+
+  it("rename to an empty label falls back the way a new box does", () => {
+    const after = canvasRenameBox(SIMPLE, "a", "");
+    expect(boxes(after).boxes.a.label).toBe("New");
+    expect(after).not.toContain("a[]");
+  });
+
   it("an edit that cannot find its target leaves the text as it was", () => {
     expect(canvasRenameBox(SIMPLE, "nope", "X")).toBe(SIMPLE);
     expect(canvasConnect(SIMPLE, "a", "nope")).toBe(SIMPLE);

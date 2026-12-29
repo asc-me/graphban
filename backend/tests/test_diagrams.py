@@ -459,6 +459,36 @@ def test_move_to_group_moves_the_box_and_reads_back():
     assert d.boxes["b"].group == "g" and d.boxes["a"].group == "g"
 
 
+def test_move_into_a_comment_group_keeps_the_box_and_reads_back():
+    source = "\n".join([
+        "flowchart LR",
+        '  a["Alpha"]',
+        '  b["Beta"]',
+        '  %% group g "G": a',
+    ])
+    after = move_to_group(source, "b", "g")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert "b" in d.boxes and d.boxes["b"].label == "Beta" and d.boxes["b"].group == "g"
+    assert d.boxes["a"].group == "g"
+    assert 'b["Beta"]' in after
+
+
+def test_move_of_a_box_defined_on_a_connection_does_not_drag_its_neighbour():
+    source = "\n".join([
+        "flowchart LR",
+        '  a["Alpha"] --> b["Beta"]',
+        '  subgraph s["S"]',
+        "  end",
+    ])
+    after = move_to_group(source, "a", "s")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["a"].group == "s"
+    assert d.boxes["b"].group is None and d.boxes["b"].label == "Beta"
+    assert [(c.source, c.target) for c in d.connections] == [("a", "b")]
+
+
 def test_canvas_edit_refuses_a_locked_version_and_the_stack_map():
     for surface in ("a locked version", "the Stack map"):
         with pytest.raises(DiagramError, match="write was refused"):

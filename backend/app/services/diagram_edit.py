@@ -515,22 +515,50 @@ def _subgraph_end_line(lines: list[str], open_idx: int) -> int | None:
     return None
 
 
+def _own_definition(text: str, box: str) -> bool:
+    """True when `text` is only this box: a bare id, or the id plus its own shape."""
+    from app.services.diagrams import _NAME_RE, _read_shape
+
+    if not text.startswith(box):
+        return False
+    if len(text) > len(box) and (text[len(box)].isalnum() or text[len(box)] in "_-"):
+        return False
+    i = len(box)
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    if i >= len(text):
+        return True
+    shape = _read_shape(text, i)
+    if shape is None:
+        return False
+    i = shape[1]
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    if text.startswith(":::", i):
+        cls = _NAME_RE.match(text, i + 3)
+        if cls is None:
+            return False
+        i = cls.end()
+        while i < len(text) and text[i] in " \t":
+            i += 1
+    return i >= len(text)
+
+
 def _definition_line(lines: list[str], box: str) -> int | None:
     """The line that defines the box on its own: `box[...]` or a bare `box`, not a
     connection that also names other boxes."""
-    solo = re.compile(rf"^{re.escape(box)}\s*(?:\[.*\]|\(.*\)|\{{.*\}}|>.*\])?\s*$")
     for i, line in enumerate(lines):
         text = line.strip()
-        if text.startswith("%%") or solo.match(text) is None:
+        if text.startswith("%%"):
             continue
-        if re.match(rf"^{re.escape(box)}\b", text):
+        if _own_definition(text, box):
             return i
     return None
 
 
 def _strip_from_member_list(line: str, box: str) -> str | None:
-    """Remove `box` from a `%% group` member list or a `class` node list. None drops the
-    line when nothing is left. Any other line is returned unchanged."""
+    """Remove `box` from a `%% group`/`%% lane` member list or a `class` node list. None
+    drops the line when nothing is left. Any other line is returned unchanged."""
     indent = line[: len(line) - len(line.lstrip())]
     text = line.strip()
     m = re.match(r"^class\s+(.+?)\s+(\S+)\s*$", text)
@@ -539,7 +567,7 @@ def _strip_from_member_list(line: str, box: str) -> str | None:
         if not kept:
             return None
         return f"{indent}class {','.join(kept)} {m.group(2)}"
-    m = re.match(r'^(%%\s*group\s+\S+(?:\s+"[^"]*")?\s*:\s*)(.*)$', text)
+    m = re.match(r'^(%%\s*(?:group|lane)\s+\S+(?:\s+"[^"]*")?\s*:\s*)(.*)$', text)
     if m:
         kept = [p.strip() for p in m.group(2).split(",") if p.strip() and p.strip() != box]
         if not kept:
@@ -569,7 +597,7 @@ def add_box(source: str, label: str = "New", group: str | None = None) -> str:
         lines.insert(end_idx, f"{indent}  {node}")
     else:
         lines.append(f"{indent}{node}")
-        pat = re.compile(r'^(\s*%%\s*group\s+' + re.escape(group) + r'(?:\s+"[^"]*")?\s*:\s*)(.*)$')
+        pat = re.compile(r'^(\s*%%\s*(?:group|lane)\s+' + re.escape(group) + r'(?:\s+"[^"]*")?\s*:\s*)(.*)$')
         for i, line in enumerate(lines):
             m = pat.match(line)
             if m:
@@ -680,7 +708,7 @@ def remove_box(source: str, box: str) -> str:
     for line in source.split("\n"):
         text = line.strip()
         if text.startswith("%%"):
-            if re.match(r"^%%\s*group\b", text):
+            if re.match(r"^%%\s*(?:group|lane)\b", text):
                 stripped = _strip_from_member_list(line, box)
                 if stripped is not None:
                     out.append(stripped)
@@ -710,7 +738,7 @@ def _extract_definition(lines: list[str], box: str) -> str:
     return box
 
 
-def _move_into_group(lines: list[str], node_text: str, gid: str, indent: str) -> None:
+def _move_into_group(lines: list[str], node_text: str, gid: str, indent: str, box: str) -> None:
     open_idx = _subgraph_open_line(lines, gid)
     if open_idx is not None:
         end_idx = _subgraph_end_line(lines, open_idx)
@@ -718,9 +746,11 @@ def _move_into_group(lines: list[str], node_text: str, gid: str, indent: str) ->
             raise DiagramError(f'group "{gid}" is not closed with end')
         lines.insert(end_idx, f"{indent}  {node_text}")
         return
+    # A comment group or lane names members; the box itself stays in the text.
+    lines.append(f"{indent}{node_text}")
     for i, line in enumerate(lines):
-        if re.match(rf"^\s*%%\s*group\s+{re.escape(gid)}\b", line):
-            lines[i] = line.rstrip() + f", {node_text.split('[')[0].strip()}"
+        if re.match(rf"^\s*%%\s*(?:group|lane)\s+{re.escape(gid)}\b", line):
+            lines[i] = line.rstrip() + f", {box}"
             return
     raise DiagramError(f'"{gid}" is not a group in this diagram')
 
@@ -765,11 +795,11 @@ def move_to_group(source: str, box: str, group: str) -> str:
     indent = _canvas_indent(lines)
     node_text = _extract_definition(lines, box)
     for i, line in enumerate(lines):
-        if re.match(r"^\s*%%\s*group\b", line.strip()):
+        if re.match(r"^\s*%%\s*(?:group|lane)\b", line.strip()):
             stripped = _strip_from_member_list(line, box)
             if stripped is not None:
                 lines[i] = stripped
-    _move_into_group(lines, node_text, group, indent)
+    _move_into_group(lines, node_text, group, indent, box)
     return "\n".join(lines)
 
 

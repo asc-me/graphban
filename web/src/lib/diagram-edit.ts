@@ -613,13 +613,32 @@ function subgraphEndLine(lines: readonly string[], openIdx: number): number {
   return -1;
 }
 
+/** True when `text` is only this box: a bare id, or the id plus its own shape. */
+function isOwnDefinition(text: string, id: string): boolean {
+  if (!text.startsWith(id)) return false;
+  const next = text[id.length];
+  if (next !== undefined && /[\w-]/.test(next)) return false;
+  let i = id.length;
+  while (text[i] === " " || text[i] === "\t") i++;
+  if (i >= text.length) return true;
+  const shape = parseShapeAt(text, i);
+  if (!shape) return false;
+  i = shape.end;
+  while (text[i] === " " || text[i] === "\t") i++;
+  if (text.startsWith(":::", i)) {
+    const cls = /^[A-Za-z_][\w-]*/.exec(text.slice(i + 3));
+    if (!cls) return false;
+    i += 3 + cls[0].length;
+    while (text[i] === " " || text[i] === "\t") i++;
+  }
+  return i >= text.length;
+}
+
 function definitionLine(lines: readonly string[], id: string): number {
-  const solo = new RegExp(`^${escapeRe(id)}\\s*(?:\\[.*\\]|\\(.*\\)|\\{.*\\}|>.*\\])?\\s*$`);
-  const lead = new RegExp(`^${escapeRe(id)}\\b`);
   for (let i = 0; i < lines.length; i++) {
     const text = lines[i].trim();
     if (text.startsWith("%%")) continue;
-    if (solo.test(text) && lead.test(text)) return i;
+    if (isOwnDefinition(text, id)) return i;
   }
   return -1;
 }
@@ -630,7 +649,7 @@ function extractDefinition(lines: string[], id: string): string {
   return id;
 }
 
-/** Remove `id` from a `%% group` member list or a `class` node list; null drops the line. */
+/** Remove `id` from a `%% group`/`%% lane` member list or a `class` node list; null drops the line. */
 function stripMember(line: string, id: string): string | null {
   const indent = line.slice(0, line.length - line.trimStart().length);
   const text = line.trim();
@@ -640,7 +659,7 @@ function stripMember(line: string, id: string): string | null {
     if (kept.length === 0) return null;
     return `${indent}class ${kept.join(",")} ${m[2]}`;
   }
-  m = /^(%%\s*group\s+\S+(?:\s+"[^"]*")?\s*:\s*)(.*)$/.exec(text);
+  m = /^(%%\s*(?:group|lane)\s+\S+(?:\s+"[^"]*")?\s*:\s*)(.*)$/.exec(text);
   if (m) {
     const kept = m[2].split(",").map((s) => s.trim()).filter((s) => s && s !== id);
     if (kept.length === 0) return null;
@@ -650,7 +669,7 @@ function stripMember(line: string, id: string): string | null {
 }
 
 function appendToCommentGroup(lines: string[], gid: string, member: string): boolean {
-  const pat = new RegExp(`^(\\s*%%\\s*group\\s+${escapeRe(gid)}(?:\\s+"[^"]*")?\\s*:\\s*)(.*)$`);
+  const pat = new RegExp(`^(\\s*%%\\s*(?:group|lane)\\s+${escapeRe(gid)}(?:\\s+"[^"]*")?\\s*:\\s*)(.*)$`);
   for (let i = 0; i < lines.length; i++) {
     const m = pat.exec(lines[i]);
     if (m) {
@@ -689,7 +708,7 @@ export function canvasAddBox(body: string, label = "New", group: string | null =
 export function canvasRenameBox(body: string, id: string, label: string): string {
   const diagram = readCanvasDiagram(body);
   if (!diagram || !diagram.boxes[id]) return body;
-  return renameFlowNode(body, id, label);
+  return renameFlowNode(body, id, canvasLabel(label));
 }
 
 export function canvasConnect(body: string, from: string, to: string): string {
@@ -787,7 +806,7 @@ export function canvasRemoveBox(body: string, id: string): string {
   for (const line of body.split("\n")) {
     const text = line.trim();
     if (text.startsWith("%%")) {
-      if (/^%%\s*group\b/.test(text)) {
+      if (/^%%\s*(?:group|lane)\b/.test(text)) {
         const stripped = stripMember(line, id);
         if (stripped !== null) out.push(stripped);
       } else {
@@ -844,7 +863,7 @@ export function canvasMoveToGroup(body: string, id: string, group: string): stri
   const indent = contentIndent(lines);
   const nodeText = extractDefinition(lines, id);
   for (let i = 0; i < lines.length; i++) {
-    if (/^\s*%%\s*group\b/.test(lines[i])) {
+    if (/^\s*%%\s*(?:group|lane)\b/.test(lines[i])) {
       const stripped = stripMember(lines[i], id);
       if (stripped !== null) lines[i] = stripped;
     }
@@ -854,8 +873,10 @@ export function canvasMoveToGroup(body: string, id: string, group: string): stri
     const endIdx = subgraphEndLine(lines, openIdx);
     if (endIdx < 0) return body;
     lines.splice(endIdx, 0, `${indent}  ${nodeText}`);
-  } else if (!appendToCommentGroup(lines, group, nodeText.split("[")[0].trim())) {
-    return body;
+  } else {
+    // A comment group names members; the box itself stays in the text.
+    lines.push(`${indent}${nodeText}`);
+    if (!appendToCommentGroup(lines, group, id)) return body;
   }
   return lines.join("\n");
 }
