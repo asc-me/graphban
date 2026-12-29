@@ -42,3 +42,20 @@ export {
   type ChangedBox,
   type ChangedConnection,
 } from "./compare";
+export {
+  readSequenceDiagram,
+  sequenceFailures,
+  sequenceUnreadableReason,
+  visibleSequence,
+  type SequenceBlock,
+  type SequenceBranch,
+  type SequenceDiagram,
+  type SequenceFailure,
+  type SequenceItem,
+  type SequenceMessage,
+  type SequenceNote,
+  type SequenceParticipant,
+  type SequenceSection,
+  type SequenceShow,
+  type VisibleSequence,
+} from "./sequence";

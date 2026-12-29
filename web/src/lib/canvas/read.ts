@@ -153,7 +153,7 @@ function scanFlowLine(
   return { nodes, edges };
 }
 
-function blankFrontMatter(source: string): string {
+export function blankFrontMatter(source: string): string {
   const all = source.split("\n");
   const first = all.findIndex((line) => line.trim() !== "");
   if (first >= 0 && all[first].trim() === "---") {
