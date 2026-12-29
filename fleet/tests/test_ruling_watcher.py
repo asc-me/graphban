@@ -1016,6 +1016,7 @@ def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_
     No try is asserted: a child that has already exited when `watch()` first looks gets no
     second turn, so whether this run records one is down to how fast the child exits."""
     import functools
+    import socket
 
     import httpx
 
@@ -1023,6 +1024,8 @@ def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_
     from gbfleet import service as service_mod
 
     started: list[str] = []
+    launches: list[dict] = []
+    monkeypatch.setattr(socket, "gethostname", lambda: "arb-host")
     prompt = tmp_path / "prompt.txt"
 
     def tool(payload: dict, id_: int) -> httpx.Response:
@@ -1037,6 +1040,10 @@ def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_
             return httpx.Response(200, json={"deployment": None, "org": None})
         if path == "/api/fleet/watchers/paused":
             return httpx.Response(200, json={"paused": []})
+        if path == "/api/fleet/seat-launches":
+            launches.append(body)
+            return httpx.Response(200, json={"seat_id": body.get("enrolment_code"),
+                                             "launched": {}})
         if path == "/api/fleet/keys":
             started.append(body["question"])
             return httpx.Response(201, json={
@@ -1068,6 +1075,10 @@ def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_
 
     assert rc == 0 and started == ["GRPH-9"]
     assert watcher.ARBITER_SEARCH_PROMPT in prompt.read_text(encoding="utf-8")
+    # GRPH-3348: the arbiter child's seat is launched on THIS machine, recorded before the
+    # child registers, even though the arbiter itself declares no host. Sabotage: drop the
+    # `post_seat_launch` from the command's `start` and this reads [].
+    assert launches == [{"enrolment_code": "SEAT-1", "host": "arb-host"}]
 
 
 @pytest.mark.skipif(hostos.WINDOWS, reason="the rc23 lstart token is POSIX")

@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import socket
 import ssl
 import threading
 import time
@@ -961,13 +962,23 @@ class Graphban:
             self.reads.forget_briefs()
 
     def post_seat_launch(self, code: str, launched: dict) -> dict | None:
-        """Record the vendor, model and tier about to run on this seat (GRPH-3117).
+        """Record the vendor, model, tier and host about to run on this seat (GRPH-3117).
 
         Never raises, as `post_attempt` does not: a server without the route, or a seat this
         key did not mint, leaves the child's own declaration as it was before.
+
+        GRPH-3348: this process is the program starting the child, so it knows the machine
+        and records it here — every launch post carries this host, whatever the caller knew
+        about the child. A hostname that cannot be read is left out, not guessed.
         """
-        return self._post(SEAT_LAUNCHES_PATH, {"enrolment_code": code, **launched},
-                          timeout=ATTEMPT_TIMEOUT)
+        try:
+            host = socket.gethostname().strip().replace("\n", "").replace("\r", "")[:128]
+        except OSError:
+            host = ""
+        payload = {"enrolment_code": code, **launched}
+        if host and "host" not in payload:
+            payload["host"] = host
+        return self._post(SEAT_LAUNCHES_PATH, payload, timeout=ATTEMPT_TIMEOUT)
 
     def post_surface(self, **payload: Any) -> dict | None:
         """The skill and MCP names a child on this machine would load.

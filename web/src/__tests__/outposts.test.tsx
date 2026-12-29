@@ -44,6 +44,56 @@ describe("groupOutposts", () => {
     expect(outpostHost(agent({ label: "opus" }))).toBe("");
   });
 
+  // GRPH-3348: a worktree or line name after @ is a checkout, not a machine.
+  it("does not read a worktree or line name in the label as a host", () => {
+    expect(outpostHost(agent({ label: "qwen4-max @ line-86 GRPH-3344" }))).toBe("");
+    expect(outpostHost(agent({ label: "opus @ wt-2" }))).toBe("");
+    expect(outpostHost(agent({ label: "opus @ review-GRPH-3336-1 GRPH-3336" }))).toBe("");
+    expect(outpostHost(agent({ label: "opus @ review-A1-42-12" }))).toBe("");
+    expect(outpostHost(agent({ label: "opus @ review-box-1:wt-2" }))).toBe("review-box-1");
+    // A recorded host still wins over a worktree-shaped label.
+    expect(outpostHost(agent({ label: "qwen4-max @ line-86", capabilities: { host: "box-9" } })))
+      .toBe("box-9");
+    // The documented form still reads the host before the colon, or the bare host.
+    expect(outpostHost(agent({ label: "opus @ mac:wt-2" }))).toBe("mac");
+    expect(outpostHost(agent({ label: "opus-5 @ macbook" }))).toBe("macbook");
+  });
+
+  it("groups a worktree-labelled agent with no host under unspecified, not its checkout", () => {
+    const posts = groupOutposts([
+      agent({ id: "1", key: "A1", label: "qwen4-max @ line-86 GRPH-3344" }),
+      agent({ id: "2", key: "A2", label: "opus @ review-GRPH-3336-1 GRPH-3336" }),
+    ]);
+    expect(posts.map((p) => p.host)).toEqual(["unspecified"]);
+    expect(posts[0].specified).toBe(false);
+  });
+
+  // GRPH-3348: gbfleet names a worktree <wave>-<slot>, and the default wave is `wave`. The
+  // folder the agent registered from is the general test; the shapes above are a fallback.
+  it("does not read the agent's own worktree folder in the label as a host", () => {
+    const wave = { label: "opus @ wave-1", worktree: "/home/u/repo-gbfleet/wave-1" };
+    expect(outpostHost(agent(wave))).toBe("");
+    expect(outpostHost(agent({
+      label: "opus @ watch-review-ready-GRPH-3336-1 GRPH-3336",
+      worktree: "/home/u/repo-gbfleet/watch-review-ready-GRPH-3336-1/",
+    }))).toBe("");
+    expect(outpostHost(agent({
+      label: "fable @ line-89-bounce GRPH-3348", worktree: "C:\\drain\\line-89-bounce",
+    }))).toBe("");
+    // Another folder, or none: the word stays a host.
+    expect(outpostHost(agent({ label: "opus @ wave-1", worktree: "/srv/other" }))).toBe("wave-1");
+    expect(outpostHost(agent({ label: "opus @ wave-1" }))).toBe("wave-1");
+    // The documented host:worktree form is a host whatever the folder is called.
+    expect(outpostHost(agent({ label: "opus @ mac:wt-2", worktree: "/Users/u/mac" }))).toBe("mac");
+    // A recorded host wins over all of it.
+    expect(outpostHost(agent({ ...wave, capabilities: { host: "box-9" } }))).toBe("box-9");
+    const posts = groupOutposts([
+      agent({ id: "1", key: "A1", ...wave }),
+      agent({ id: "2", key: "A2", label: "no host here" }),
+    ]);
+    expect(posts.map((p) => p.host)).toEqual(["unspecified"]);
+  });
+
   // GRPH-2411: each host shows the drains it serves and the seats it holds now.
   it("puts each drain a host serves on that host, with its seats, even with no roster agent", () => {
     const posts = groupOutposts(

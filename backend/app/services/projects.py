@@ -452,15 +452,46 @@ BADGE_FIELDS = ("items_open", "requests_untriaged", "code_nodes", "mcp_tools",
                 "fleet_agents", "outposts", "live_agents")
 
 # `groupOutposts` (web/src/features/fleet/outposts.ts): a label like `opus @ mac:wt-2`.
-_LABEL_HOST = re.compile(r"@\s*([^:\s]+)")
+# The colon of the documented `host:worktree` form is kept in the capture: it says the word
+# before it was written as a host.
+_LABEL_HOST = re.compile(r"@\s*([^:\s]+:?)")
+# GRPH-3348: a worktree or line name after `@` (`qwen4-max @ line-86 GRPH-3344`) is not a
+# machine. The label fallback keeps the documented `model @ host[:worktree]` form and reads
+# these as unspecified instead of inventing an outpost per checkout. Kept in step with
+# `outpostHost` in web/src/features/fleet/outposts.ts.
+# gbfleet also names reviewer worktrees review-<item key>-<slot>, e.g. review-GRPH-3336-1.
+_WORKTREE_TOKEN = re.compile(r"^(?:line|wt|review-[A-Za-z][A-Za-z0-9]{1,3}-\d+)-\d+$")
+# The folder an agent registered from: the last part of `Agent.worktree`, either separator.
+# The shapes above are only the names gbfleet used when this was written. Its default wave
+# is `wave` (`wave-1`), a watcher's is `watch-<event>-<id>`, a bounce is `line-89-bounce`,
+# and a person names a checkout anything. The folder itself is the general test.
+_WORKTREE_NAME = re.compile(r"([^/\\]+)[/\\]*$")
 
 
-def outpost_host(capabilities_host: object, label: str | None) -> str:
-    """The host an agent is grouped under on the Outposts page; "" is unspecified."""
+def worktree_name(worktree: object) -> str:
+    """The folder name of a registered worktree path; "" when there is none."""
+    match = _WORKTREE_NAME.search(worktree) if isinstance(worktree, str) else None
+    return match.group(1) if match else ""
+
+
+def outpost_host(capabilities_host: object, label: str | None, worktree: object = None) -> str:
+    """The host an agent is grouped under on the Outposts page; "" is unspecified.
+
+    A recorded host wins. Otherwise the word after `@` in the label, unless it names a
+    checkout: a gbfleet worktree shape, or the folder this agent registered from
+    (`worktree`). `opus @ mac:wt-2` is the documented form and its `mac` is a host whatever
+    the folder is called.
+    """
     if isinstance(capabilities_host, str) and capabilities_host.strip():
         return capabilities_host.strip()
     match = _LABEL_HOST.search(label or "")
-    return match.group(1).strip() if match else ""
+    written = match.group(1) if match else ""
+    token = written.rstrip(":")
+    if _WORKTREE_TOKEN.match(token):
+        return ""
+    if token and not written.endswith(":") and token == worktree_name(worktree):
+        return ""
+    return token
 
 
 def badge_counts(db: Session, project_id: str) -> dict[str, int]:
@@ -494,17 +525,25 @@ def badge_counts(db: Session, project_id: str) -> dict[str, int]:
     # On Postgres the label's host is cut out in SQL with the same pattern (GRPH-3063), so the
     # pairs are (host, label host): one per outpost-ish, not one per distinctly-labelled agent.
     # A box of 60,000 agents with unique labels read and parsed 60,000 pairs here per route.
+    #
+    # GRPH-3348: a label host that is the agent's own worktree folder is dropped in the same
+    # statement, with the same two patterns, so every worktree does not become a pair. The
+    # documented `host:worktree` form keeps its colon in the capture and so never equals a
+    # folder name.
     if db.get_bind().dialect.name == "postgresql":
         label_host = func.substring(Agent.label, _LABEL_HOST.pattern)
+        folder = func.substring(Agent.worktree, _WORKTREE_NAME.pattern)
+        kept = case((label_host == folder, None), else_=label_host)
         pairs = db.execute(
-            select(Agent.capabilities["host"].as_string(), label_host).where(*roster).distinct()
+            select(Agent.capabilities["host"].as_string(), kept).where(*roster).distinct()
         ).all()
         hosts = {outpost_host(host, f"@{lh}" if lh else "") for host, lh in pairs}
     else:
-        pairs = db.execute(
-            select(Agent.capabilities["host"].as_string(), Agent.label).where(*roster).distinct()
+        rows = db.execute(
+            select(Agent.capabilities["host"].as_string(), Agent.label, Agent.worktree)
+            .where(*roster).distinct()
         ).all()
-        hosts = {outpost_host(host, label) for host, label in pairs}
+        hosts = {outpost_host(host, label, worktree) for host, label, worktree in rows}
 
     return {
         "items_open": db.scalar(

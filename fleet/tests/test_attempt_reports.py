@@ -48,7 +48,10 @@ def _recording_server(workspace: Path, posts: list) -> Graphban:
 
 
 @pytest.fixture
-def recorded(git_repo: Path, tmp_path: Path, scripts, state: Path):
+def recorded(git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch):
+    import socket
+    # GRPH-3348: every launch post carries this machine. Pin it so the payload is exact.
+    monkeypatch.setattr(socket, "gethostname", lambda: "test-host")
     workspace = tmp_path / "ws"
     posts: list = []
     fleet = Fleet(repo=git_repo, workspace=workspace,
@@ -76,7 +79,7 @@ def test_spawn_posts_what_it_resolved_before_the_child_starts(recorded):
     # And, since GRPH-3117, what the seat is launched on, for the child's agent record.
     assert [p[0] for p in posts] == ["/api/fleet/attempts", "/api/fleet/seat-launches"]
     assert posts[1][1] == {"enrolment_code": "WORKER-1", "vendor": "fake",
-                           "model": "qwen-local", "tier": "cheap"}
+                           "model": "qwen-local", "tier": "cheap", "host": "test-host"}
     body = posts[0][1]
     assert body["enrolment_code"] == "WORKER-1"
     assert body["adapter"] == "fake"
