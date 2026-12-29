@@ -29,7 +29,9 @@ A system that is already built has no PRD to approve it: a person accepts an ide
 (`accept_spec`, GRPH-3269, P156) and it locks at the next major version, live at once. The
 accepting person and the commit the spec was written against are recorded on the locked row.
 An agent may write the idea and cannot accept it: the call with no person named is refused,
-and a named person who is an agent or a credential is refused too.
+a named person who is an agent or a credential is refused, and the name must resolve to a
+real user with write on the project — an invented person is refused too. When an agent
+relays a real member's acceptance, `relayed_by` records the credential that passed it on.
 
 Whether a save changed the text is one comparison, `spec_text_hash` (GRPH-3259): trailing
 spaces on a line and the line-ending style are ignored, and nothing else is. An idea or a
@@ -64,12 +66,12 @@ import re
 import uuid
 from itertools import zip_longest
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app import errors
 from app.hashing import content_hash
-from app.models import Document, DocumentChunk, Prd, PrdSpec, Project
+from app.models import Document, DocumentChunk, Prd, PrdSpec, Project, User
 from app.services import citations as citations_svc
 from app.services import prds as prd_svc
 from app.services import spec_alignment
@@ -444,7 +446,7 @@ def _refuse_idea_only(slug: str, body: str) -> None:
     if bad:
         b = bad[0]
         raise errors.Validation(
-            f"{slug} cannot be linked as a spec: block {b['block']} {b['reason']}",
+            f"{slug} cannot be linked or accepted as a spec: block {b['block']} {b['reason']}",
             hint="move the idea-only diagram to an idea of its own, or tag the block with a "
                  "type that fits the drawing and can be a spec")
 
@@ -697,17 +699,32 @@ def accept_spec(
 
     A person's act. `accepted_by` names the person whose acceptance this is; an agent may
     relay it but cannot accept with no person named, and the named person cannot be an
-    agent or a credential (the design-acceptance rule, `design_sets._person`). `at_commit`
-    is the commit the spec was written against; both are recorded on the locked row.
+    agent or a credential (the design-acceptance rule, `design_sets._person`). The name
+    must then resolve to a real user — by id, handle or email — with write on this project:
+    an invented person is refused, and the row stores the same `user:<id>` form the REST
+    route stores, so a relayed acceptance cannot wear a signed-in person's identity.
+    `at_commit` is the commit the spec was written against; both are recorded on the locked
+    row, with `relayed_by` naming the credential that passed the act on — empty when the
+    person accepted signed in.
 
     Only an idea above the newest locked version is accepted, and every diagram in it must
     be a type that can be a spec (`_refuse_idea_only`). The idea rows stay as history below
     the lock; nothing of another PRD's is touched.
     """
+    from app.security import authz
     from app.services import design_sets
 
     slug = _spec_slug(slug)
-    person, _relayed = design_sets._person(db, actor, accepted_by)
+    person, relayed = design_sets._person(db, actor, accepted_by)
+    uid = person.removeprefix("user:")
+    member = db.scalar(select(User).where(or_(
+        User.id == uid, User.handle == person, User.email == person)))
+    if member is None or not authz.can_write(db, member.id, project_id):
+        raise errors.Validation(
+            f"accepted_by {accepted_by!r} is not a person with write on this project",
+            hint="name a real member by id, handle or email; an agent cannot invent one")
+    person = f"user:{member.id}"
+    relayed_by = "" if relayed == person else relayed
     if not (at_commit or "").strip():
         raise errors.Validation(
             "accepting names the commit the spec was written against",
@@ -738,7 +755,7 @@ def accept_spec(
         spec_base=spec_label(lock) if lock is not None else "", status=LOCKED,
         content_hash=current.content_hash, spec_text_hash=current.spec_text_hash,
         governing=True, created_by=current.created_by,
-        accepted_by=person, accepted_commit=at_commit.strip())
+        accepted_by=person, accepted_commit=at_commit.strip(), relayed_by=relayed_by)
     _chunk(doc, body)
     doc.content_hash = current.content_hash
     db.add(doc)
@@ -1230,8 +1247,11 @@ def to_dict(doc: Document) -> dict:
         out["stale_reason"] = doc.stale_reason
     # An as-built acceptance (GRPH-3269). Omitted when absent: a version locked by a PRD's
     # approval was grilled, not accepted as built, and "" would read as "nobody accepted".
+    # relayed_by is omitted when the person accepted signed in — no relay happened.
     if doc.accepted_by:
         out["accepted_by"], out["accepted_commit"] = doc.accepted_by, doc.accepted_commit
+        if doc.relayed_by:
+            out["relayed_by"] = doc.relayed_by
     # No byte key, pending or stored: the key is omitted, never `null` or `""`. Bytes come
     # only from `read_blob`; `blob_status` is the field a client branches on.
     if doc.blob_status != "none":

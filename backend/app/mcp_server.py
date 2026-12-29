@@ -1659,7 +1659,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "PREAMBLE (person), REFERENCE, SYSTEM_SPEC (slug). prd_id=draft, base=stale check. "
             "body required; link: send its current text. unlink=true (no body) frees the PRD's drafts. "
-            "accept=true locks the idea as built (accepted_by person, commit)."
+            "accept=true locks the idea as built (accepted_by member, commit)."
         ),
         "inputSchema": {
             "type": "object",

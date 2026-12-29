@@ -2120,7 +2120,9 @@ def test_every_unlink_advice_names_a_call_that_exists(db, pid):
 ACCEPT_COMMIT = "73108480f86c522c5d06e0de990b8c91b1254804"
 
 
-def _accept(db, pid, *, slug="auth-flow", by=PERSON, commit=ACCEPT_COMMIT, actor=PERSON):
+def _accept(db, pid, *, slug="auth-flow", by="user:u1", commit=ACCEPT_COMMIT, actor="user:u1"):
+    # u1 (Alex) is a seeded member with write on the first project; the accepting person
+    # must resolve to a real user, so the default cannot be an invented name.
     return docs.accept_spec(db, project_id=pid, slug=slug, accepted_by=by,
                             at_commit=commit, actor=actor)
 
@@ -2132,7 +2134,8 @@ def test_accepting_an_idea_as_built_locks_the_next_major_live_with_person_and_co
     out = _accept(db, pid)
     assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
     assert out["governing"] is True and out["prd_id"] is None
-    assert out["accepted_by"] == PERSON and out["accepted_commit"] == ACCEPT_COMMIT
+    assert out["accepted_by"] == "user:u1" and out["accepted_commit"] == ACCEPT_COMMIT
+    assert "relayed_by" not in out  # signed-in form: no relay happened
     db.expire_all()
     rows = _history(db, pid, "auth-flow")
     assert rows[-1].id == out["id"]
@@ -2186,22 +2189,24 @@ def test_accept_refuses_a_named_agent_or_credential_as_the_person(client, auth, 
 
 
 def test_mcp_accept_relays_a_named_person_and_records_the_commit(client, auth, db, pid):
-    """An agent key may relay a named person's acceptance: the lock records the person
-    and the commit, and get_document reads them back."""
+    """An agent key may relay a real member's acceptance: the lock records the person as
+    user:<id>, the relaying key, and the commit, and get_document reads them back."""
     _idea(db, pid, "## Flow\nagent drafted, person accepts")
     key = client.post("/api/api-keys", json={"name": "accept-relay"},
                       headers=auth).json()["plaintext"]
     h = {"X-API-Key": key}
     res = _mcp(client, h, "put_document", {
         "kind": "system_spec", "slug": "auth-flow", "accept": True,
-        "accepted_by": "dana", "commit": ACCEPT_COMMIT, "project_id": pid})
+        "accepted_by": "dev_ren", "commit": ACCEPT_COMMIT, "project_id": pid})
     assert "error" not in res.json(), res.text
     out = res.json()["result"]["structuredContent"]
     assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
-    assert out["accepted_by"] == "dana" and out["accepted_commit"] == ACCEPT_COMMIT
+    assert out["accepted_by"] == "user:u2" and out["accepted_commit"] == ACCEPT_COMMIT
+    assert out["relayed_by"] == "key:accept-relay"
     got = _mcp(client, h, "get_document", {"id": out["id"], "project_id": pid}, 2)
     back = got.json()["result"]["structuredContent"]
-    assert back["accepted_by"] == "dana" and back["accepted_commit"] == ACCEPT_COMMIT
+    assert back["accepted_by"] == "user:u2" and back["accepted_commit"] == ACCEPT_COMMIT
+    assert back["relayed_by"] == "key:accept-relay"
     assert back["governing"] is True
 
 
@@ -2227,6 +2232,7 @@ def test_rest_accept_route_records_the_signed_in_person(client, auth, db, pid):
     uid = db.scalars(select(User).where(User.email == "alex@ascme-labs.com")).first().id
     assert out["accepted_by"] == f"user:{uid}"
     assert out["accepted_commit"] == ACCEPT_COMMIT
+    assert "relayed_by" not in out  # the person accepted signed in: no relay to record
     assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
     assert out["governing"] is True
     # The person's reader shows the acceptance (GRPH-3269): the record is visible where a
@@ -2236,6 +2242,7 @@ def test_rest_accept_route_records_the_signed_in_person(client, auth, db, pid):
     assert read.status_code == 200, read.text
     view = read.json()
     assert view["accepted_by"] == f"user:{uid}" and view["accepted_commit"] == ACCEPT_COMMIT
+    assert "relayed_by" not in view
 
     assert client.post("/api/auth/register", json={
         "name": "No Seat", "handle": "noseat", "email": "noseat@example.com",
@@ -2277,6 +2284,42 @@ def test_accept_needs_the_commit_and_refuses_an_idea_only_diagram(db, pid):
         _accept(db, pid, slug="mind")
     db.expire_all()
     assert [r.status for r in _history(db, pid, "mind")] == [docs.IDEA]
+
+
+def test_accept_refuses_an_invented_person(db, pid):
+    """A name that resolves to no user locks nothing: an agent cannot make up a person,
+    and `user:<unknown id>` cannot wear the form a signed-in acceptance stores."""
+    _idea(db, pid, "## Flow\nagent wrote this")
+    for who in ("Nobody Atall", "claude", "admin", "user:does-not-exist"):
+        with pytest.raises(errors.Validation, match="not a person with write"):
+            _accept(db, pid, by=who, actor="key:agent")
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "auth-flow")] == [docs.IDEA]
+
+
+def test_accept_refuses_a_real_member_without_write(db, pid):
+    """A real user who cannot write this project is not an accepting person: u4 (Kate)
+    has read on the first project, by handle, id or email alike."""
+    _idea(db, pid, "## Flow\nagent wrote this")
+    for who in ("a11y_kate", "user:u4", "kate@ascme-labs.com"):
+        with pytest.raises(errors.Validation, match="not a person with write"):
+            _accept(db, pid, by=who, actor="key:agent")
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "auth-flow")] == [docs.IDEA]
+
+
+def test_accept_records_the_relay_and_omits_it_when_signed_in(db, pid):
+    """A relayed acceptance shows the person and the credential that passed it on, in
+    to_dict and in the reader; a signed-in acceptance has no relay in either."""
+    _idea(db, pid, "## Flow\nagent drafted, member accepts")
+    out = _accept(db, pid, by="dev_ren", actor="key:relay")
+    assert out["accepted_by"] == "user:u2" and out["relayed_by"] == "key:relay"
+    view = specs_svc.reference_view(db, pid, out["id"])
+    assert view["accepted_by"] == "user:u2" and view["relayed_by"] == "key:relay"
+    _idea(db, pid, "## Flow\nbuilt", slug="signed")
+    mine = _accept(db, pid, slug="signed")
+    assert "relayed_by" not in mine
+    assert "relayed_by" not in specs_svc.reference_view(db, pid, mine["id"])
 
 
 # ---- GRPH-3299: a draft save needs a body; unlink takes none ----

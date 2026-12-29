@@ -5657,9 +5657,12 @@ class Document(Base):
     spec_text_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     # The person who accepted this system-spec idea as built and the commit the spec was
     # written against (GRPH-3269, P156). Empty on every other row: a version locked by a
-    # PRD's approval was grilled, not accepted as built.
+    # PRD's approval was grilled, not accepted as built. accepted_by is always `user:<id>`.
     accepted_by: Mapped[str] = mapped_column(String, default="", server_default="")
     accepted_commit: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The credential that relayed the acceptance (GRPH-3269): an agent passing on a real
+    # member's act. Empty when the person accepted signed in — no relay happened.
+    relayed_by: Mapped[str] = mapped_column(String, default="", server_default="")
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)

@@ -154,8 +154,8 @@ def accept_spec(body: AcceptIn, db: Session = Depends(get_db),
     """Accept a system-spec idea as built as the signed-in person (GRPH-3269): the next
     major version, locked and live at once, with the person and the commit the spec was
     written against recorded. An agent cannot accept: the MCP form (`put_document` with
-    `accept=true`) refuses a call with no person named. Same write permission as saving
-    an idea."""
+    `accept=true`) refuses a call with no person named, and the person named must be a
+    real member with write on the project. Same write permission as saving an idea."""
     authz.require_writable(db, user.id, body.project_id)
     return _call(docs_svc.accept_spec, db, project_id=body.project_id, slug=body.slug,
                  accepted_by=f"user:{user.id}", at_commit=body.commit,

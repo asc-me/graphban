@@ -153,8 +153,10 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
     spec = doc.kind == documents_svc.SYSTEM_SPEC
     # An as-built acceptance (GRPH-3269): the reader shows who accepted and the commit the
     # spec was written against, the same fields `get_document` returns. Omitted when absent
-    # — a version locked by a PRD's approval was grilled, not accepted as built.
-    accepted = ({"accepted_by": doc.accepted_by, "accepted_commit": doc.accepted_commit}
+    # — a version locked by a PRD's approval was grilled, not accepted as built. relayed_by
+    # shows only when an agent passed the act on; a signed-in acceptance has no relay.
+    accepted = ({"accepted_by": doc.accepted_by, "accepted_commit": doc.accepted_commit,
+                 **({"relayed_by": doc.relayed_by} if doc.relayed_by else {})}
                 if doc.accepted_by else {})
     return {
         "id": doc.id, "kind": doc.kind, "title": doc.title, "version": doc.version,
