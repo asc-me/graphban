@@ -1441,7 +1441,7 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
 # it ended, and after the server's `max_tries` without a recommendation it leaves the question
 # to the person and says why.
 
-#: A running arbiter child's record: `{pid, token, started, n, model, question_version,
+#: A running arbiter child's record: `{pid, token, started, n, model, harness, question_version,
 #: stopped}`. `token` is `hostos.process_start_token(pid)` at spawn: a live pid whose token is
 #: missing or different is not our child (a reboot, a reused pid) and is never signalled. It is
 #: null for a child that had already exited when it was read (GRPH-3146): the next cycle records
@@ -1457,7 +1457,8 @@ class ArbiterView(Protocol):
     def record(self, *, wait: str, model: str, ended: str, detail: str,
                question_version: str = "") -> dict:
         """Record one try on the version it ran on; raises ObservationRefused when it did not
-        land."""
+        land. `ended="started"` (GRPH-3351) records that a child was started — the question reads
+        as being looked at, `detail` carries the harness — and costs no try."""
 
 
 class ArbiterServerView:
@@ -1576,7 +1577,7 @@ def spawn_arbiter(template: list[str], directory: Path, wait: str,
         raise OSError("this host cannot read a process start token (no `ps`, no /proc), so an "
                       "arbiter child could not be stopped safely; not started")
     record.write_text(json.dumps({"pid": proc.pid, "token": token,
-                                  "started": now(), "n": n, "model": model,
+                                  "started": now(), "n": n, "model": model, "harness": adapter,
                                   "question_version": question_version, "stopped": False}))
     return proc
 
@@ -1778,6 +1779,26 @@ def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float
     return done
 
 
+def _report_start(view: ArbiterView, directory: Path, wait: str, version: str,
+                  log: Callable[[str], None]) -> None:
+    """Tell the server an arbiter child was STARTED on this question (GRPH-3351): it reads as
+    being looked at, with the start time, the model and the harness from the spawn record. The
+    server appends no try for a start. Best-effort: a report that did not land leaves the question
+    reading as it does today (not as working), and is logged, never a crash loop."""
+    try:
+        rec = json.loads(_arbiter_files(directory, wait)[0].read_text())
+    except (OSError, ValueError):
+        rec = {}
+    if not isinstance(rec, dict):
+        rec = {}
+    try:
+        view.record(wait=wait, model=str(rec.get("model") or ""), ended="started",
+                    detail=str(rec.get("harness") or ""), question_version=version)
+    except (OSError, ToolFailed, ObservationRefused) as why:
+        log(f"watcher: {wait}'s arbiter start was not recorded ({why}); the question reads as "
+            "not being looked at")
+
+
 def cycle_rulings(view: ArbiterView, *, directory: Path,
                   start: Callable[..., object], log: Callable[[str], None] = print,
                   gate: Callable[[], str] = lambda: "", now: Callable[[], float] = time.time,
@@ -1848,6 +1869,7 @@ def cycle_rulings(view: ArbiterView, *, directory: Path,
             continue
         _unmark_refused(directory, wait)
         _unsay(directory, "unknown-key")
+        _report_start(view, directory, wait, version, log)
         log(f"watcher: {wait} started arbiter try {n}")
         started.append(wait)
     return started

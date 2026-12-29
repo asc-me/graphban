@@ -50,11 +50,13 @@ class FakeServer:
         self.on, self.known, self.standards = on, known, standards
         self.questions = {w: {"tries": [], "recommended": False, "left": ""} for w in wanted}
         self.recorded: list[dict] = []
+        self.starts: list[dict] = []
 
     def arbiter(self):
         if not self.known:
             return None
-        rows = [{"id": w, "tries": list(q["tries"])} for w, q in self.questions.items()
+        rows = [{"id": w, "tries": list(q["tries"]), "question_version": "v1"}
+                for w, q in self.questions.items()
                 if not q["recommended"] and len(q["tries"]) < 2]
         out = {"on": self.on, "wanted": rows if self.on else []}
         if self.standards is not None:
@@ -63,6 +65,13 @@ class FakeServer:
 
     def record(self, *, wait, model, ended, detail, question_version=""):
         q = self.questions[wait]
+        if ended == "started":
+            # GRPH-3351: a start is recorded as working, not as a try — it costs the question
+            # nothing, exactly as the server's record_try treats it.
+            self.starts.append({"wait": wait, "model": model, "detail": detail,
+                                "question_version": question_version})
+            return {"try": None, "working": {"question_version": question_version},
+                    "left_to_person": None}
         if ended == "exited":
             ended = "recommended" if q["recommended"] else "no_recommendation"
         entry = {"n": len(q["tries"]) + 1, "model": model, "ended": ended, "detail": detail}
@@ -232,6 +241,50 @@ def test_a_recommendation_ends_the_tries(tmp_path):
     assert [r["ended"] for r in server.recorded] == ["recommended"] and len(procs) == 1
 
 
+def test_the_watcher_reports_the_start_with_the_model_and_harness(tmp_path):
+    """GRPH-3351: when the watcher starts an arbiter it tells the server, with the model and the
+    harness, so the question reads as being looked at. The start costs no try."""
+    server = FakeServer()
+    procs = []
+
+    def start(wait, n, version="", **_):
+        p = watcher.spawn_arbiter([sys.executable, "-c", "import time; time.sleep(30)"],
+                                  tmp_path, wait, code="S", seat_id="", key=ARBITER_KEY,
+                                  server="http://x", watcher_key=WATCHER_KEY, model="opus",
+                                  adapter="claude", n=n, question_version=version)
+        procs.append(p)
+        return p
+    try:
+        assert watcher.cycle_rulings(server, directory=tmp_path, start=start,
+                                     log=lambda s: None) == ["GRPH-9"]
+        assert server.starts == [{"wait": "GRPH-9", "model": "opus", "detail": "claude",
+                                  "question_version": "v1"}]
+        assert server.recorded == [] and server.questions["GRPH-9"]["tries"] == []
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
+
+
+def test_a_start_report_that_did_not_land_is_logged_and_the_child_still_runs(tmp_path):
+    """GRPH-3351: a start report that did not land leaves the question reading as it does today
+    (not as working); it is logged, and the child the watcher started is unaffected."""
+    class Flaky(FakeServer):
+        def record(self, *, ended="", **kw):
+            if ended == "started":
+                raise ObservationRefused("down", status=None)
+            return super().record(ended=ended, **kw)
+
+    server = Flaky()
+    start, procs = _quick(tmp_path)
+    lines: list[str] = []
+    assert watcher.cycle_rulings(server, directory=tmp_path, start=start,
+                                 log=lines.append) == ["GRPH-9"]
+    _drain(procs)
+    assert any("start was not recorded" in line for line in lines)
+    assert server.starts == []
+
+
 def test_the_child_holds_the_question_key_and_never_the_watchers(tmp_path, monkeypatch):
     """Acceptance: The child's environment holds the key limited to its question and not the
     watcher's key. Asserted on the WHOLE environment and argv, not on one variable's name."""
@@ -304,6 +357,9 @@ class _Client:
         if self.exc:
             raise self.exc
         return self.reply
+
+    def post_arbiter_try(self, **kw):
+        return {"try": None}
 
 
 def test_the_server_view_reads_an_older_box_as_not_knowing():
@@ -516,9 +572,10 @@ def test_a_try_is_recorded_on_the_version_the_child_was_started_for(tmp_path):
                 row["question_version"] = self.version
             return got
 
-        def record(self, *, question_version="", **kw):
-            self.sent.append(question_version)
-            return super().record(**kw)
+        def record(self, *, question_version="", ended="", **kw):
+            if ended != "started":  # the start report is not a try; this pin is the try's version
+                self.sent.append(question_version)
+            return super().record(ended=ended, question_version=question_version, **kw)
 
     server = Versioned()
     seen: list[str] = []
