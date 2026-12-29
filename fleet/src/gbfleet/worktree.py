@@ -3529,16 +3529,25 @@ def _fast_forward_from_remote(repo: Path, branch: str, remote: str) -> None:
     a reason to block on a network blip. A branch with commits the remote lacks (ahead
     or diverged) is never moved, and one checked out in a worktree is left to the flow
     that holds it: moving the ref under a checkout is not this function's to do.
+
+    The local sha is `refs/heads/<branch>`, not the short name. A tag of the same name
+    resolves first, so the ancestor check would pass on the tag and the branch would be
+    moved onto the remote, dropping the local commit. The destination is that verified
+    tip sha: a short `origin/<branch>` is an ambiguous object when a tag has that name.
+    The update is a compare-and-swap on the sha just checked. A concurrent move of the
+    branch fails the swap and is left where it is — never forced onto the tip.
     """
     if worktree_holding(repo, branch) is not None:
         return
     proc = _fetch_branch(repo, remote, branch)
     if proc.returncode != 0 or not _tracking_ref_appeared(repo, remote, branch):
         return
-    local = _commit_sha(repo, branch)
+    local = _commit_sha(repo, f"refs/heads/{branch}")
     tip = _commit_sha(repo, f"refs/remotes/{remote}/{branch}")
     if local and tip and local != tip and is_ancestor(repo, local, tip):
-        _git(repo, "branch", "-f", branch, f"{remote}/{branch}")
+        # Old value is the sha the ancestor check read. A mismatch means the branch
+        # moved after that read; forcing it would drop the newer commit.
+        _git(repo, "update-ref", f"refs/heads/{branch}", tip, local, check=False)
 
 
 def _ensure_local_branch(repo: Path, branch: str) -> None:

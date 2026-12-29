@@ -521,12 +521,17 @@ def test_a_local_branch_behind_the_remote_is_moved_forward_before_the_agent_star
     assert not any(name == "resume_blocked" for name, _ in events), events
 
 
-@pytest.mark.parametrize("shape", ["ahead", "diverged"])
+@pytest.mark.parametrize("shape", ["ahead", "diverged", "diverged_same_name_tag"])
 def test_a_local_branch_with_commits_the_remote_lacks_is_never_reset(
         tmp_path: Path, shape):
     """A local branch ahead of, or diverged from, the remote is never moved: its own
-    commits are not the remote's to overwrite. Sabotage: fast-forward whenever the tips
-    differ and the local commit is lost."""
+    commits are not the remote's to overwrite. `diverged_same_name_tag` is the same
+    divergence plus a tag named exactly as the branch, pointing at main: the short
+    name resolves the tag, so an ancestor check on it sees main and fast-forwards
+    the branch onto the remote, dropping the local commit. The assertion reads
+    `refs/heads/`, because `rev-parse <branch>` returns the tag. Sabotage: resolve
+    the short name, or fast-forward whenever the tips differ, and the local commit
+    is lost."""
     repo = _single_branch_clone(tmp_path)
     bare = tmp_path / "remote.git"
     remote_tip = _git(bare, "rev-parse", f"refs/heads/{BRANCH}")
@@ -538,7 +543,7 @@ def test_a_local_branch_with_commits_the_remote_lacks_is_never_reset(
     _git(repo, "add", "-A")
     _git(repo, *_CFG, "commit", "-qm", "local commit")
     local_tip = _git(repo, "rev-parse", "HEAD")
-    if shape == "diverged":
+    if shape != "ahead":
         # The remote moves too, so neither tip contains the other.
         seed = tmp_path / "seed"
         _git(seed, "checkout", "-q", BRANCH)
@@ -547,11 +552,79 @@ def test_a_local_branch_with_commits_the_remote_lacks_is_never_reset(
         _git(seed, *_CFG, "commit", "-qm", "remote commit")
         _git(seed, "push", "-q", "origin", BRANCH)
     _git(repo, "checkout", "-q", "main")
+    if shape == "diverged_same_name_tag":
+        # After the checkout, so the branch name was unambiguous while committing.
+        _git(repo, "tag", BRANCH, "main")
     wt._ensure_local_branch(repo, BRANCH)
-    assert _git(repo, "rev-parse", BRANCH) == local_tip
-    assert _git(repo, "show", f"{BRANCH}:local.py") == "local work"
+    head = f"refs/heads/{BRANCH}"
+    assert _git(repo, "rev-parse", head) == local_tip
+    assert _git(repo, "show", f"{head}:local.py") == "local work"
     if shape == "ahead":
         assert _git(repo, "rev-parse", f"refs/remotes/origin/{BRANCH}") == remote_tip
+
+
+def test_a_same_name_tag_does_not_stop_a_fast_forward(tmp_path: Path):
+    """The branch is strictly behind the remote, and a tag of the same name points
+    at main, not at the branch. Resolving the short name reads that tag, the
+    compare-and-swap then expects main, and the branch is left behind. Sabotage:
+    pass the short name to `_commit_sha` and `refs/heads` stays at the old tip."""
+    repo = _single_branch_clone(tmp_path)
+    bare = tmp_path / "remote.git"
+    _git(repo, "fetch", "--quiet", "origin",
+         f"+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}")
+    _git(repo, "branch", BRANCH, f"origin/{BRANCH}")
+    seed = tmp_path / "seed"
+    _git(seed, "checkout", "-q", BRANCH)
+    (seed / "further.py").write_text("further\n")
+    _git(seed, "add", "-A")
+    _git(seed, *_CFG, "commit", "-qm", "remote moves")
+    _git(seed, "push", "-q", "origin", BRANCH)
+    tip = _git(bare, "rev-parse", f"refs/heads/{BRANCH}")
+    _git(repo, "tag", BRANCH, "main")
+    wt._ensure_local_branch(repo, BRANCH)
+    assert _git(repo, "rev-parse", f"refs/heads/{BRANCH}") == tip
+    assert _git(repo, "show", f"refs/heads/{BRANCH}:further.py") == "further"
+
+
+def test_a_tag_named_like_the_remote_ref_still_fast_forwards(
+        tmp_path: Path):
+    """A tag named `origin/<branch>` makes `git branch -f <branch> origin/<branch>`
+    fail with an ambiguous object name, so a local branch strictly behind stayed
+    behind or the resume raised. The update names the verified tip sha. Sabotage:
+    pass the short remote ref as the destination and this raises, or the branch
+    stays at main."""
+    repo = _single_branch_clone(tmp_path)
+    bare = tmp_path / "remote.git"
+    tip = _git(bare, "rev-parse", f"refs/heads/{BRANCH}")
+    _git(repo, "branch", BRANCH, "origin/main")
+    _git(repo, "tag", f"origin/{BRANCH}", "main")
+    wt._ensure_local_branch(repo, BRANCH)
+    assert _git(repo, "rev-parse", f"refs/heads/{BRANCH}") == tip
+    assert _git(repo, "show", f"refs/heads/{BRANCH}:kept.py") == "round-1"
+
+
+def test_a_fast_forward_does_not_clobber_a_sha_it_did_not_check(tmp_path, monkeypatch):
+    """The update is a compare-and-swap on the sha the ancestor check read. When that
+    sha is no longer the branch — a commit landed after the read — the branch stays.
+    Sabotage: drop the old-value argument of `update-ref` and the local commit is
+    replaced by the remote tip."""
+    repo = _single_branch_clone(tmp_path)
+    _git(repo, "branch", BRANCH, "origin/main")
+    _git(repo, "checkout", "-q", BRANCH)
+    _git(repo, *_CFG, "commit", "--allow-empty", "-qm", "local only")
+    local_tip = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    stale = _git(repo, "rev-parse", "refs/heads/main")
+    real = wt._commit_sha
+
+    def lied(repo_arg, ref):
+        if ref == f"refs/heads/{BRANCH}":
+            return stale
+        return real(repo_arg, ref)
+
+    monkeypatch.setattr(wt, "_commit_sha", lied)
+    wt._ensure_local_branch(repo, BRANCH)
+    assert _git(repo, "rev-parse", f"refs/heads/{BRANCH}") == local_tip
 
 
 @pytest.mark.parametrize("local_present", [False, True])
