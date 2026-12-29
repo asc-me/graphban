@@ -269,6 +269,14 @@ When it happens, the response now carries `resolved_project` and a note saying t
 key with its own default had that chosen by whoever minted it. A note on every response is
 how a field that matters gets skimmed past.
 
+**An id that decides the project is not a guess** (GRPH-3305). A call whose target row is
+named by id — `get_prd(prd_id=…)`, `update_item(id=…)`, `sign_off`, `bounce`, `heartbeat`
+and the other tools that act on one row — resolves to that row's project, ahead of the
+key's default and the agent's registration. The note stays quiet for it, and the audit row
+and metering name the row's project. Tools that merely reference a row while creating one
+of their own (`create_item`, `add_memory`, `put_document`, `open_design`) still resolve as
+above: the new row lands in the resolved project, so for them the guess is real.
+
 **The call is not refused**, and that is deliberate. Refusing would break every existing
 multi-project caller, including agent prompts already in the wild that cannot be edited from
 the server. The frontend hit this same class of bug and fixed it by making the project
