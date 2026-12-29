@@ -659,8 +659,10 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "enforced", _src("app/services/orgs.py", "leave_org"), "code", scope="org",
          risk="standard"),
     Rule("build.blocker_names_what_it_waits_on", "build", "A blocker names what it waits on",
-         "A blocker written through update_item names an item key, a person or a decision, a "
-         "typed wait or a blocking-fix filing; a note naming none of these is refused, so no "
+         "Marking a ticket blocked through update_item, create_item or the REST route needs "
+         "a blocker, an unfinished dependency or a wait:* tag. A blocker names an item key, "
+         "a person or a decision and the step they take, a typed wait or a blocking-fix "
+         "filing; a note naming none of these, or a person with no step, is refused, so no "
          "blocker can gate a drain after what it waited on has landed.",
          "enforced", _src("app/services/items.py", "refuse_unnamed_blocker"), "code",
          risk="standard"),
