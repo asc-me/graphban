@@ -316,6 +316,8 @@ export function DiagramCanvas({
   const [moveTo, setMoveTo] = React.useState("");
   const [renameDraft, setRenameDraft] = React.useState("");
   const renameFocused = React.useRef(false);
+  // The label the field showed when the person entered it: leaving without typing writes nothing.
+  const renameEntered = React.useRef("");
   const [revealId, setRevealId] = React.useState<string | null>(null);
   const [full, setFull] = React.useState(false);
   const rootRef = React.useRef<HTMLDivElement | null>(null);
@@ -653,9 +655,11 @@ export function DiagramCanvas({
                 onChange={(event) => setRenameDraft(event.target.value)}
                 onFocus={() => {
                   renameFocused.current = true;
+                  renameEntered.current = renameDraft;
                 }}
                 onBlur={() => {
                   renameFocused.current = false;
+                  if (renameDraft === renameEntered.current) return;
                   commit(canvasRenameBox(source, selected, renameDraft));
                 }}
                 onKeyDown={(event) => {

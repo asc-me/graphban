@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { readCanvasDiagram } from "@/lib/canvas/read";
 import {
+  canvasUnreadableReason,
   canvasAddBox,
   canvasAddGroup,
   canvasConnect,
@@ -216,5 +217,241 @@ describe("GRPH-3250 editing on the canvas — each edit writes text that reads b
     expect(canvasMoveToGroup(SIMPLE, "a", "nope")).toBe(SIMPLE);
     expect(canvasAddBox(SIMPLE, "X", "nope")).toBe(SIMPLE);
     expect(canvasAddBox("not a diagram", "X")).toBe("not a diagram");
+  });
+});
+
+// What Mermaid itself reads: each box with its shape and label, each connection with its
+// ends, arrow and label, and the boxes each subgraph holds. The canvas reader returns no
+// arrow and no shape, so the move is judged on Mermaid's own model and on the text.
+interface MermaidModel {
+  vertices: { id: string; text: string; type?: string }[];
+  edges: { start: string; end: string; type: string; stroke: string; text: string; style?: string[] }[];
+  subgraphs: { id: string; nodes: string[] }[];
+}
+
+async function mermaidReads(text: string) {
+  const mermaid = (await import("mermaid")).default;
+  mermaid.initialize({ startOnLoad: false });
+  const prepared = await mermaid.prepare(text);
+  const model = (prepared.parse as unknown as { model: MermaidModel }).model;
+  return {
+    boxes: model.vertices.map((v) => `${v.id} ${v.type} ${v.text}`).sort(),
+    links: model.edges.map((e) => `${e.start} ${e.end} ${e.type} ${e.stroke} ${e.text} ${(e.style ?? []).join(";")}`).sort(),
+    groups: Object.fromEntries(model.subgraphs.map((g) => [g.id, [...g.nodes].sort()])),
+  };
+}
+
+describe("GRPH-3250 bounce: a move never takes a connection line apart", () => {
+  const inS = (line: string, more: string[] = []) =>
+    ["flowchart TD", "  subgraph s", `    ${line}`, ...more, "  end", "  subgraph t", "    c[C]", "  end"].join("\n");
+
+  const LINES = [
+    "a{Valid?} -->|yes| b[B]",
+    "a[A] -.-> b[B]",
+    "a[A] ==> b[B]",
+    "x[X] --> a[A] --> b[B]",
+  ];
+
+  for (const line of LINES) {
+    it(`moving a out of a subgraph keeps \`${line}\` whole`, async () => {
+      const source = inS(line);
+      const after = canvasMoveToGroup(source, "a", "t");
+      expect(after).not.toBe(source);
+      // The connection line is in the text once, exactly as it was written.
+      expect(after.split("\n").filter((text) => text.trim() === line)).toHaveLength(1);
+      // No line is unread, by the canvas or by Mermaid.
+      expect(canvasUnreadableReason(after)).toBeNull();
+      const was = await mermaidReads(source);
+      const now = await mermaidReads(after);
+      // Every box keeps its label and shape, every connection its ends, label and arrow.
+      expect(now.boxes).toEqual(was.boxes);
+      expect(now.links).toEqual(was.links);
+      // Only a changed group.
+      expect(was.groups.s).toContain("a");
+      expect(now.groups.s).toEqual(was.groups.s.filter((id) => id !== "a"));
+      expect(now.groups.t).toEqual(["a", "c"]);
+      const before = boxes(source);
+      const read = boxes(after);
+      for (const id of Object.keys(before.boxes)) {
+        expect(read.boxes[id].label).toBe(before.boxes[id].label);
+        expect(read.boxes[id].group).toBe(id === "a" ? "t" : before.boxes[id].group);
+      }
+      expect(read.connections).toEqual(before.connections);
+    });
+  }
+
+  it("each other box on the line keeps its own definition, with its shape, in the group it stays in", () => {
+    const after = canvasMoveToGroup(inS("x[X] --> a{Valid?} -->|yes| b((B))"), "a", "t").split("\n");
+    const end = after.indexOf("  end");
+    expect(after.slice(1, end + 1)).toEqual(["  subgraph s", "    x[X]", "    b((B))", "  end"]);
+    expect(after[end + 1]).toBe("  x[X] --> a{Valid?} -->|yes| b((B))");
+    expect(after).toContain("    a{Valid?}");
+  });
+
+  it("a top-level box defined on a connection moves in with its shape as written", async () => {
+    const source = ["flowchart TD", "  a{Valid?} -->|yes| b[B]", "  subgraph t", "    c[C]", "  end"].join("\n");
+    const after = canvasMoveToGroup(source, "a", "t");
+    expect(after).toContain("    a{Valid?}");
+    expect(after).not.toContain('a["Valid?"]');
+    expect(changedLines(source, after)[0]).toBe(5);
+    const was = await mermaidReads(source);
+    const now = await mermaidReads(after);
+    expect(now.boxes).toEqual(was.boxes);
+    expect(now.boxes).toContain("a diamond Valid?");
+    expect(now.links).toEqual(was.links);
+    expect(now.groups.t).toEqual(["a", "c"]);
+  });
+
+  it("a line in a group read after the target stays where it is", async () => {
+    const source = [
+      "flowchart TD",
+      "  subgraph t",
+      "    c[C]",
+      "  end",
+      "  subgraph s",
+      "    a{Valid?} -->|yes| b[B]",
+      "  end",
+    ].join("\n");
+    const after = canvasMoveToGroup(source, "a", "t");
+    expect(after.split("\n")).toEqual([
+      "flowchart TD",
+      "  subgraph t",
+      "    c[C]",
+      "    a{Valid?}",
+      "  end",
+      "  subgraph s",
+      "    a{Valid?} -->|yes| b[B]",
+      "  end",
+    ]);
+    const now = await mermaidReads(after);
+    expect(now.groups).toEqual({ t: ["a", "c"], s: ["b"] });
+    expect(boxes(after).boxes.a.group).toBe("t");
+    expect(boxes(after).boxes.b.group).toBe("s");
+  });
+
+  it("linkStyle numbers follow their connections when a line moves past another", async () => {
+    const source = [
+      inS("a[A] --> b[B]", ["    b --> d[D]", "    linkStyle 0 stroke:red"]),
+      "  c --> d",
+      "  linkStyle 1,2 stroke:blue",
+    ].join("\n");
+    const after = canvasMoveToGroup(source, "a", "t");
+    const was = await mermaidReads(source);
+    const now = await mermaidReads(after);
+    expect(was.links).toContain("a b arrow_point normal  stroke:red;fill:none");
+    expect(was.links).toContain("b d arrow_point normal  stroke:blue;fill:none");
+    expect(now.links).toEqual(was.links);
+    expect(now.boxes).toEqual(was.boxes);
+    expect(now.groups.t).toEqual(["a", "c"]);
+    // The style line waits for the connection it names: Mermaid refuses one written above it.
+    const lines = after.split("\n").map((text) => text.trim());
+    expect(lines.indexOf("linkStyle 1 stroke:red")).toBeGreaterThan(lines.indexOf("a[A] --> b[B]"));
+    expect(lines).toContain("linkStyle 0,2 stroke:blue");
+  });
+
+  it("a move out of a nested group leaves the line in the group around both", async () => {
+    const source = [
+      "flowchart TD",
+      "  subgraph p",
+      "    subgraph s",
+      "      a{Valid?} -->|yes| b[B]",
+      "      b --> e",
+      "    end",
+      "    subgraph t",
+      "      c[C]",
+      "    end",
+      "  end",
+    ].join("\n");
+    const after = canvasMoveToGroup(source, "a", "t");
+    const was = await mermaidReads(source);
+    const now = await mermaidReads(after);
+    expect(now.boxes).toEqual(was.boxes);
+    expect(now.links).toEqual(was.links);
+    expect(now.groups.s).toEqual(["b", "e"]);
+    expect(now.groups.t).toEqual(["a", "c"]);
+    const read = boxes(after);
+    expect(read.boxes.a.group).toBe("t");
+    expect(read.groups.s.parent).toBe("p");
+    expect(read.groups.t.parent).toBe("p");
+  });
+
+  it("a move into a comment group keeps the line and adds no second definition", async () => {
+    const source = `${inS("a{Valid?} -->|yes| b[B]")}\n  %% group h "H": c`;
+    const after = canvasMoveToGroup(source, "a", "h");
+    expect(after.match(/a\{Valid\?\}/g)).toHaveLength(1);
+    expect(after).toContain('%% group h "H": c, a');
+    const was = await mermaidReads(source);
+    const now = await mermaidReads(after);
+    expect(now.boxes).toEqual(was.boxes);
+    expect(now.links).toEqual(was.links);
+    expect(now.groups.s).toEqual(["b"]);
+    expect(boxes(after).boxes.a.group).toBe("h");
+    expect(boxes(after).boxes.b.group).toBe("s");
+  });
+
+  it("a new group takes a member defined on a connection without taking the line apart", async () => {
+    const source = inS("a{Valid?} -->|yes| b[B]");
+    const after = canvasAddGroup(source, "Pair", ["a", "c"]);
+    const was = await mermaidReads(source);
+    const now = await mermaidReads(after);
+    expect(now.boxes).toEqual([...was.boxes].sort());
+    expect(now.links).toEqual(was.links);
+    expect(now.groups.G1).toEqual(["a", "c"]);
+    expect(now.groups.s).toEqual(["b"]);
+  });
+
+  it("a move to the group the box is in writes nothing", () => {
+    const source = inS("a{Valid?} -->|yes| b[B]");
+    expect(canvasMoveToGroup(source, "a", "s")).toBe(source);
+  });
+});
+
+describe("GRPH-3250 bounce: a rename writes only what the person changed", () => {
+  const UNTOUCHED: [string, string][] = [
+    ['a["One<br/>Two"]', "One Two"],
+    ["a --> b[B]", "a"],
+    ['a["Alpha"]', "Alpha"],
+    ['a{"Ok; go | x"}', "Ok; go | x"],
+  ];
+
+  for (const [line, shown] of UNTOUCHED) {
+    it(`a rename to the label already shown leaves \`${line}\` as written`, () => {
+      const source = `flowchart TD\n  ${line}`;
+      expect(boxes(source).boxes.a.label).toBe(shown);
+      expect(canvasRenameBox(source, "a", shown)).toBe(source);
+    });
+  }
+
+  it("renaming a quoted label keeps the quotes and the shape", () => {
+    expect(canvasRenameBox('flowchart TD\n  a["Alpha"]', "a", "Beta")).toBe('flowchart TD\n  a["Beta"]');
+    expect(canvasRenameBox('flowchart TD\n  a{"Ok; go | x"}', "a", "Go")).toBe('flowchart TD\n  a{"Go"}');
+    expect(canvasRenameBox('flowchart TD\n  a(["Alpha"]) --> b', "a", "Beta")).toBe('flowchart TD\n  a(["Beta"]) --> b');
+  });
+
+  it("a plain label stays unquoted, and any other character is quoted", async () => {
+    const source = "flowchart TD\n  a{Alpha} --> b[B]";
+    expect(canvasRenameBox(source, "a", "Step 2: it's done, ok?")).toBe("flowchart TD\n  a{Step 2: it's done, ok?} --> b[B]");
+    for (const label of ["Ok; go | x", "Hi [x]", "a/b", "50% & more", "the end", 'say "hi"', "café"]) {
+      const after = canvasRenameBox(source, "a", label);
+      expect(after.split("\n")[1].startsWith('  a{"')).toBe(true);
+      expect(boxes(after).boxes.a.label).toBe(label);
+      const now = await mermaidReads(after);
+      expect(now.boxes).toHaveLength(2);
+      expect(now.boxes.some((box) => box.startsWith("a diamond "))).toBe(true);
+    }
+  });
+
+  it("a rename changes every place the label is written, so Mermaid shows it too", async () => {
+    const moved = canvasMoveToGroup(
+      ["flowchart TD", "  subgraph s", "    a{Valid?} -->|yes| b[B]", "  end", "  subgraph t", "    c[C]", "  end"].join("\n"),
+      "a",
+      "t",
+    );
+    const after = canvasRenameBox(moved, "a", "Checked");
+    expect(after).not.toContain("Valid?");
+    expect(boxes(after).boxes.a.label).toBe("Checked");
+    const now = await mermaidReads(after);
+    expect(now.boxes).toContain("a diamond Checked");
+    expect(now.links).toEqual(["a b arrow_point normal yes "]);
   });
 });

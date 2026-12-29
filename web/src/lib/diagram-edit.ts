@@ -5,7 +5,7 @@ through unchanged. Re-serialising the whole diagram would move node ids and
 reformat lines the person did not touch.
 */
 
-import { readCanvasDiagram } from "@/lib/canvas/read";
+import { blankFrontMatter, readCanvasDiagram, type CanvasDiagram } from "@/lib/canvas/read";
 
 export type DiagramFamily = "flowchart" | "state" | "er" | "other";
 
@@ -600,10 +600,16 @@ function canvasLabel(label: string): string {
   return (label || "New").replace(/"/g, "#quot;").replace(/[\r\n]+/g, " ");
 }
 
-/** Quote a label that holds a shape character or a quote, so the line still reads. */
-function canvasWrittenLabel(label: string): string {
+// A label of letters, digits, spaces and simple punctuation reads the same unquoted. Any
+// other character can end the shape or the statement (`]`, `|`, `;`), so it is quoted.
+const SIMPLE_LABEL = /^[A-Za-z0-9 .,!?'_:-]*$/;
+// Words Mermaid reads as its own when they stand unquoted in a label.
+const MERMAID_WORD = /\b(?:end|graph|subgraph|flowchart|style|default|class|classDef|click|linkStyle|direction)\b/i;
+
+/** The label as it is written: quoted when it was quoted, or when it holds more than plain text. */
+function canvasWrittenLabel(label: string, wasQuoted = false): string {
   const encoded = canvasLabel(label);
-  if (/[\[\](){}"]/.test(label) || encoded.includes("#quot;")) return `"${encoded}"`;
+  if (wasQuoted || !SIMPLE_LABEL.test(encoded) || MERMAID_WORD.test(encoded)) return `"${encoded}"`;
   return encoded;
 }
 
@@ -645,21 +651,6 @@ function isOwnDefinition(text: string, id: string): boolean {
     while (text[i] === " " || text[i] === "\t") i++;
   }
   return i >= text.length;
-}
-
-function definitionLine(lines: readonly string[], id: string): number {
-  for (let i = 0; i < lines.length; i++) {
-    const text = lines[i].trim();
-    if (text.startsWith("%%")) continue;
-    if (isOwnDefinition(text, id)) return i;
-  }
-  return -1;
-}
-
-function extractDefinition(lines: string[], id: string): string {
-  const idx = definitionLine(lines, id);
-  if (idx >= 0) return lines.splice(idx, 1)[0].trim();
-  return id;
 }
 
 /** Remove `id` from a `%% group`/`%% lane` member list or a `class` node list; null drops the line. */
@@ -718,11 +709,51 @@ export function canvasAddBox(body: string, label = "New", group: string | null =
   return lines.join("\n");
 }
 
+/** Every line of the body that can hold a box or a connection, by index. */
+function flowLineIndexes(lines: readonly string[]): number[] {
+  const out: number[] = [];
+  let headerSeen = false;
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i].trim();
+    if (text === "" || text.startsWith("%%")) continue;
+    if (!headerSeen) {
+      headerSeen = true;
+      continue;
+    }
+    if (OPAQUE.test(text)) continue;
+    out.push(i);
+  }
+  return out;
+}
+
+/**
+ * Change the label a box shows. Every place that writes the label changes, so Mermaid and
+ * the canvas show the same text. The shape stays as written, and so do the quotes. A label
+ * that is the one shown already writes nothing.
+ */
 export function canvasRenameBox(body: string, id: string, label: string): string {
   const diagram = readCanvasDiagram(body);
   if (!diagram || !diagram.boxes[id]) return body;
-  const node = parseFlow(body).nodes.find((item) => item.id === id);
-  return rewriteFlowShape(body, id, node?.shape ?? "rectangle", canvasWrittenLabel(label));
+  if (canvasLabel(label).replace(/#quot;/g, '"') === diagram.boxes[id].label) return body;
+  const lines = body.split("\n");
+  const scanned = blankFrontMatter(body).split("\n");
+  let written = false;
+  for (const i of flowLineIndexes(scanned)) {
+    const scan = scanFlowLine(scanned[i]);
+    if (!scan) continue;
+    const sites = scan.nodes.filter((node) => node.id === id && node.span !== null && node.shape !== null);
+    let line = lines[i];
+    for (const site of [...sites].reverse()) {
+      const [start, end] = site.span as [number, number];
+      const raw = site.label.trim();
+      const wasQuoted = raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"');
+      line = line.slice(0, start) + shapeWrap(site.shape as FlowShape, canvasWrittenLabel(label, wasQuoted)) + line.slice(end);
+      written = true;
+    }
+    lines[i] = line;
+  }
+  if (!written) lines.push(`${contentIndent(lines)}${id}${shapeWrap("rectangle", canvasWrittenLabel(label))}`);
+  return lines.join("\n");
 }
 
 export function canvasConnect(body: string, from: string, to: string): string {
@@ -852,11 +883,263 @@ export function canvasAddGroup(body: string, label: string, members: readonly st
   if (members.some((m) => !diagram.boxes[m] && !diagram.groups[m])) return body;
   const lines = body.split("\n");
   const indent = contentIndent(lines);
-  const taken = members.map((m) => extractDefinition(lines, m));
   lines.push(`${indent}subgraph ${gid}["${canvasLabel(label)}"]`);
-  for (const nodeText of taken) lines.push(`${indent}  ${nodeText}`);
+  // A group that joins is named inside; a box is moved, so its connections stay whole.
+  for (const member of members) if (diagram.groups[member]) lines.push(`${indent}  ${member}`);
   lines.push(`${indent}end`);
-  return lines.join("\n");
+  let next = lines.join("\n");
+  for (const member of members) if (diagram.boxes[member]) next = canvasMoveToGroup(next, member, gid);
+  return next;
+}
+
+interface FlowBlock {
+  id: string | null;
+  open: number;
+  end: number;
+  /** Index of the block around this one, or -1 at the top of the diagram. */
+  parent: number;
+}
+
+const SUBGRAPH_ID = /^subgraph\s+(?:([A-Za-z_][\w-]*)\s*(?:\[.*\])?|"(.*)")\s*$/;
+
+/** The subgraph blocks of a body, and for each line the block it sits in directly (-1: none). */
+function readBlocks(lines: readonly string[]): { blocks: FlowBlock[]; inner: number[] } {
+  const blocks: FlowBlock[] = [];
+  const inner: number[] = [];
+  const stack: number[] = [];
+  let headerSeen = false;
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i].trim();
+    inner.push(stack.length ? stack[stack.length - 1] : -1);
+    if (text === "" || text.startsWith("%%")) continue;
+    if (!headerSeen) {
+      headerSeen = true;
+      continue;
+    }
+    if (text === "end") {
+      const closed = stack.pop();
+      if (closed !== undefined) {
+        blocks[closed].end = i;
+        inner[i] = blocks[closed].parent;
+      }
+      continue;
+    }
+    if (/^subgraph\b/.test(text)) {
+      const match = SUBGRAPH_ID.exec(text);
+      blocks.push({ id: match ? match[1] || match[2] : null, open: i, end: -1, parent: inner[i] });
+      stack.push(blocks.length - 1);
+    }
+  }
+  return { blocks, inner };
+}
+
+function indentOf(line: string): string {
+  return line.slice(0, line.length - line.trimStart().length);
+}
+
+/** The indent a new line inside a block takes: that of its first line, or one step in. */
+function blockIndent(lines: readonly string[], block: FlowBlock): string {
+  for (let i = block.open + 1; i < block.end; i++) {
+    if (lines[i].trim() !== "") return indentOf(lines[i]);
+  }
+  return `${indentOf(lines[block.open])}  `;
+}
+
+const LINK_STYLE = /^(\s*linkStyle\s+)(\d+(?:\s*,\s*\d+)*)(.*)$/;
+
+/** True when the move changed the group of `id` and nothing else a reader sees. */
+function onlyTheGroupChanged(before: CanvasDiagram, after: CanvasDiagram | null, id: string, group: string): boolean {
+  if (!after) return false;
+  const ids = Object.keys(before.boxes);
+  if (ids.length !== Object.keys(after.boxes).length) return false;
+  for (const box of ids) {
+    const was = before.boxes[box];
+    const now = after.boxes[box];
+    if (!now || now.label !== was.label) return false;
+    if (now.group !== (box === id ? group : was.group)) return false;
+  }
+  const key = (c: { from: string; to: string; label: string }) => `${c.from}\u0000${c.to}\u0000${c.label}`;
+  const wasLinks = before.connections.map(key).sort();
+  const nowLinks = after.connections.map(key).sort();
+  if (wasLinks.length !== nowLinks.length || wasLinks.some((link, i) => link !== nowLinks[i])) return false;
+  for (const gid of Object.keys(after.groups)) {
+    const was = before.groups[gid];
+    if (!was || was.parent !== after.groups[gid].parent || was.label !== after.groups[gid].label) return false;
+  }
+  // The one group that may go is a comment group the box was the last member of.
+  for (const gid of Object.keys(before.groups)) {
+    if (after.groups[gid]) continue;
+    const members = before.groups[gid].members;
+    if (members.length !== 1 || members[0] !== id) return false;
+  }
+  return true;
+}
+
+/**
+ * Move one box into `group`. A line that names the box is never taken apart: its label,
+ * its arrow and the shapes on it stay as written. Where the line would hold the box in
+ * the group it leaves, the whole line moves out to just after that group, and each other
+ * box on it keeps its own definition there. linkStyle numbers follow their connections.
+ */
+function moveBoxToGroup(body: string, diagram: CanvasDiagram, id: string, group: string): string {
+  if (diagram.boxes[id].group === group) return body;
+  const lines = body.split("\n");
+  const scanned = blankFrontMatter(body).split("\n");
+  const { blocks, inner } = readBlocks(scanned);
+  if (blocks.some((block) => block.end < 0)) return body;
+  const target = blocks.findIndex((block) => block.id === group);
+  // A line directly in the target, or in a group around it, leaves the box in the target.
+  const allowed = new Set<number>([-1]);
+  for (let at = target; at >= 0; at = blocks[at].parent) allowed.add(at);
+  const targetEnd = target >= 0 ? blocks[target].end : Number.POSITIVE_INFINITY;
+
+  const scans = new Map<number, { nodes: { id: string; text: string }[]; links: number }>();
+  for (const i of flowLineIndexes(scanned)) {
+    const line = scanned[i];
+    const scan = scanFlowLine(line);
+    if (scan) {
+      scans.set(i, {
+        nodes: scan.nodes.map((node) => ({
+          id: node.id,
+          text: node.id + (node.span ? line.slice(node.span[0], node.span[1]) : ""),
+        })),
+        links: scan.edges.length,
+      });
+    } else if (isOwnDefinition(line.trim(), id)) {
+      scans.set(i, { nodes: [{ id, text: line.trim() }], links: 0 });
+    }
+  }
+  const mentions = [...scans.keys()].filter((i) => scans.get(i)!.nodes.some((node) => node.id === id));
+  const ownDef = mentions.find((i) => isOwnDefinition(scanned[i].trim(), id));
+
+  // What the target subgraph gains: the box's own line, or its definition as written.
+  let moved = -1;
+  let defText: string | null = null;
+  if (target >= 0) {
+    if (ownDef !== undefined) {
+      if (inner[ownDef] !== target) {
+        moved = ownDef;
+        defText = lines[ownDef].trim();
+      }
+    } else if (!mentions.some((i) => inner[i] === target)) {
+      const tokens = mentions.flatMap((i) => scans.get(i)!.nodes.filter((node) => node.id === id));
+      defText = (tokens.find((node) => node.text !== id) ?? { text: id }).text;
+    }
+  }
+
+  // The lines that would hold the box where it was: a group closed before the target's
+  // definition is read takes the box first, as Mermaid does.
+  const hoisted = mentions.filter((i) => i !== moved && !allowed.has(inner[i]) && i < targetEnd);
+  const gone = new Set<number>(hoisted);
+  if (moved >= 0) gone.add(moved);
+  const replaced = new Map<number, string[]>();
+  const after = new Map<number, { text: string; src: number }[]>();
+  const stubbed = new Map<number, Set<string>>();
+  for (const i of hoisted) {
+    const block = inner[i];
+    const seen = stubbed.get(block) ?? new Set<string>();
+    stubbed.set(block, seen);
+    const nodes = scans.get(i)!.nodes;
+    const stubs: string[] = [];
+    for (const node of nodes) {
+      if (node.id === id || seen.has(node.id)) continue;
+      const home = diagram.boxes[node.id]?.group ?? diagram.groups[node.id]?.parent ?? null;
+      if (home !== blocks[block].id) continue;
+      const namedElsewhere = [...scans.entries()].some(
+        ([other, scan]) =>
+          other !== i && !gone.has(other) && inner[other] === block && scan.nodes.some((n) => n.id === node.id),
+      );
+      if (namedElsewhere) continue;
+      seen.add(node.id);
+      const written = nodes.find((n) => n.id === node.id && n.text !== n.id) ?? node;
+      stubs.push(indentOf(lines[i]) + written.text);
+    }
+    replaced.set(i, stubs);
+    let outer = block;
+    while (!allowed.has(blocks[outer].parent)) outer = blocks[outer].parent;
+    const list = after.get(blocks[outer].end) ?? [];
+    list.push({ text: indentOf(lines[blocks[outer].open]) + lines[i].trim(), src: i });
+    after.set(blocks[outer].end, list);
+  }
+
+  let out: { text: string; src: number | null }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (i === targetEnd && defText !== null) {
+      out.push({ text: blockIndent(lines, blocks[target]) + defText, src: null });
+    }
+    if (replaced.has(i)) for (const stub of replaced.get(i)!) out.push({ text: stub, src: null });
+    else if (i !== moved) out.push({ text: lines[i], src: i });
+    for (const line of after.get(i) ?? []) out.push(line);
+  }
+
+  // `%% group` and `%% lane` lines: the box leaves every list but the target's.
+  const targetList = new RegExp(`^\\s*%%\\s*(?:group|lane)\\s+${escapeRe(group)}(?![\\w-])`);
+  out = out.flatMap((line) => {
+    if (!/^\s*%%\s*(?:group|lane)\b/.test(line.text) || targetList.test(line.text)) return [line];
+    const stripped = stripMember(line.text, id);
+    return stripped === null ? [] : [{ text: stripped, src: line.src }];
+  });
+  if (target < 0) {
+    const at = out.findIndex((line) => targetList.test(line.text));
+    if (at < 0) return body;
+    const listed = out[at].text.slice(out[at].text.indexOf(":") + 1).split(",").map((part) => part.trim());
+    if (!listed.includes(id)) {
+      const texts = out.map((line) => line.text);
+      if (!appendToCommentGroup(texts, group, id)) return body;
+      out[at] = { text: texts[at], src: out[at].src };
+    }
+  }
+
+  // A connection keeps its linkStyle: when a line moved past another, the numbers follow.
+  const renumber = new Map<number, number>();
+  const firstLink = new Map<number, number>();
+  let count = 0;
+  for (let i = 0; i < lines.length; i++) {
+    firstLink.set(i, count);
+    count += scans.get(i)?.links ?? 0;
+  }
+  count = 0;
+  let reordered = false;
+  for (const line of out) {
+    if (line.src === null) continue;
+    const links = scans.get(line.src)?.links ?? 0;
+    for (let k = 0; k < links; k++) {
+      const was = firstLink.get(line.src)! + k;
+      renumber.set(was, count + k);
+      if (was !== count + k) reordered = true;
+    }
+    count += links;
+  }
+  // A linkStyle line that named connections above it still does: Mermaid refuses one that
+  // comes before its connection, so it waits until that connection is written.
+  const texts: string[] = [];
+  let waiting: { text: string; last: number }[] = [];
+  let written = 0;
+  for (const line of out) {
+    let text = line.text;
+    const match = reordered && line.src !== null ? LINK_STYLE.exec(text) : null;
+    if (match && line.src !== null) {
+      const named = match[2].split(",").map((n) => Number(n.trim()));
+      const numbers = named.map((n) => renumber.get(n) ?? n);
+      text = match[1] + numbers.join(",") + match[3];
+      const last = Math.max(...numbers);
+      if (Math.max(...named) < firstLink.get(line.src)! && last >= written) {
+        waiting.push({ text, last });
+        continue;
+      }
+    }
+    texts.push(text);
+    written += line.src === null ? 0 : (scans.get(line.src)?.links ?? 0);
+    const ready = waiting.filter((held) => held.last < written);
+    if (ready.length > 0) {
+      texts.push(...ready.map((held) => held.text));
+      waiting = waiting.filter((held) => held.last >= written);
+    }
+  }
+  texts.push(...waiting.map((held) => held.text));
+
+  const next = texts.join("\n");
+  return onlyTheGroupChanged(diagram, readCanvasDiagram(next), id, group) ? next : body;
 }
 
 function dropMember(lines: string[], id: string): string[] {
@@ -870,43 +1153,6 @@ function dropMember(lines: string[], id: string): string[] {
     }
   }
   return out;
-}
-
-function boxDefinitionText(diagram: NonNullable<ReturnType<typeof readCanvasDiagram>>, lines: readonly string[], id: string): string {
-  const idx = definitionLine(lines, id);
-  if (idx >= 0) return lines[idx].trim();
-  return `${id}["${canvasLabel(diagram.boxes[id].label)}"]`;
-}
-
-function pullBoxOutOfSubgraph(
-  lines: string[],
-  id: string,
-  group: string,
-): { lines: string[]; edges: { from: string; to: string }[] } {
-  const openIdx = subgraphOpenLine(lines, group);
-  if (openIdx < 0) return { lines, edges: [] };
-  const endIdx = subgraphEndLine(lines, openIdx);
-  if (endIdx < 0) return { lines, edges: [] };
-  const edges: { from: string; to: string }[] = [];
-  const next = [...lines];
-  for (let i = endIdx - 1; i > openIdx; i--) {
-    const scan = scanFlowLine(next[i]);
-    if (!scan?.nodes.some((node) => node.id === id)) continue;
-    for (const edge of scan.edges) {
-      if (edge.from === id || edge.to === id) edges.push(edge);
-    }
-    const kept = removeBoxFromLine(next[i], id);
-    if (kept !== null && kept.trim() !== "") next[i] = kept;
-    else {
-      const others = scan.nodes.filter((node) => node.id !== id);
-      if (others.length === 0) next.splice(i, 1);
-      else {
-        const indent = next[i].slice(0, next[i].length - next[i].trimStart().length);
-        next[i] = indent + others.map((node) => node.id).join(" ");
-      }
-    }
-  }
-  return { lines: next, edges };
 }
 
 function extractSubgraphBlock(lines: string[], gid: string): string[] | null {
@@ -931,9 +1177,8 @@ export function canvasMoveToGroup(body: string, id: string, group: string): stri
       parent = diagram.groups[parent]?.parent ?? null;
     }
   }
-  let lines = body.split("\n");
-  const indent = contentIndent(lines);
   if (diagram.groups[id]) {
+    let lines = body.split("\n");
     if (subgraphOpenLine(lines, group) < 0) return body;
     const block = extractSubgraphBlock(lines, id);
     if (!block) return body;
@@ -944,35 +1189,5 @@ export function canvasMoveToGroup(body: string, id: string, group: string): stri
     lines.splice(endIdx, 0, ...block);
     return lines.join("\n");
   }
-  const nodeText = boxDefinitionText(diagram, lines, id);
-  const current = diagram.boxes[id].group;
-  let edges: { from: string; to: string }[] = [];
-  if (current && subgraphOpenLine(lines, current) >= 0) {
-    const pulled = pullBoxOutOfSubgraph(lines, id, current);
-    lines = pulled.lines;
-    edges = pulled.edges;
-  } else {
-    extractDefinition(lines, id);
-  }
-  lines = dropMember(lines, id);
-  const openIdx = subgraphOpenLine(lines, group);
-  if (openIdx >= 0) {
-    const endIdx = subgraphEndLine(lines, openIdx);
-    if (endIdx < 0) return body;
-    lines.splice(endIdx, 0, `${indent}  ${nodeText}`);
-  } else {
-    // A comment group names members; the box itself stays in the text.
-    lines.push(`${indent}${nodeText}`);
-    if (!appendToCommentGroup(lines, group, id)) return body;
-  }
-  const present = new Set(
-    (readCanvasDiagram(lines.join("\n"))?.connections ?? []).map((edge) => `${edge.from}->${edge.to}`),
-  );
-  for (const edge of edges) {
-    const key = `${edge.from}->${edge.to}`;
-    if (present.has(key)) continue;
-    lines.push(`${indent}${edge.from} --> ${edge.to}`);
-    present.add(key);
-  }
-  return lines.join("\n");
+  return moveBoxToGroup(body, diagram, id, group);
 }

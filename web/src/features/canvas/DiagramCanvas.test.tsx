@@ -718,6 +718,40 @@ describe("GRPH-3250 editing on the canvas", () => {
     expect(screen.queryByTestId("canvas-box-edit")).toBeNull();
   });
 
+  it("leaving the rename field without typing writes nothing", () => {
+    for (const line of ['a["One<br/>Two"]', "a --> b[B]", 'a["Alpha"]', 'a{"Ok; go | x"}']) {
+      const writes: string[] = [];
+      const { unmount } = render(
+        <DiagramCanvas source={`flowchart TD\n  ${line}`} onSource={(next) => writes.push(next)} />,
+      );
+      select("a");
+      const input = screen.getByTestId("canvas-rename");
+      fireEvent.focus(input);
+      fireEvent.blur(input);
+      fireEvent.focus(input);
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.blur(input);
+      expect(writes).toEqual([]);
+      unmount();
+    }
+  });
+
+  it("a rename writes when the typed text differs from the label the field showed", () => {
+    const writes: string[] = [];
+    render(<DiagramCanvas source={'flowchart TD\n  a["Alpha"]'} onSource={(next) => writes.push(next)} />);
+    select("a");
+    const input = screen.getByTestId("canvas-rename");
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "Alphabet" } });
+    fireEvent.change(input, { target: { value: "Alpha" } });
+    fireEvent.blur(input);
+    expect(writes).toEqual([]);
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "Beta" } });
+    fireEvent.blur(input);
+    expect(writes).toEqual(['flowchart TD\n  a["Beta"]']);
+  });
+
   it("a stateful host keeps the rename input while a name with a space is typed", () => {
     function Host() {
       const [source, setSource] = React.useState(EDIT);
