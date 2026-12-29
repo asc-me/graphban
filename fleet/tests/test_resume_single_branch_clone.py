@@ -20,6 +20,7 @@ Sabotage arms (each reddens the test named):
 """
 from __future__ import annotations
 
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -361,7 +362,7 @@ def _ref_absent(repo: Path, ref: str) -> bool:
     return probe.returncode != 0
 
 
-def _ssh_banner_remote(repo: Path, bare: Path, tmp_path: Path, monkeypatch) -> None:
+def _ssh_banner_remote(repo: Path, bare: Path, monkeypatch) -> None:
     """An SSH remote whose host prints a long banner before every git command.
 
     The banner is real stderr from a real `git fetch`: the wrapper prints it, then execs
@@ -369,15 +370,17 @@ def _ssh_banner_remote(repo: Path, bare: Path, tmp_path: Path, monkeypatch) -> N
     up past 200 characters, which is where the pre-fix match stopped reading.
     """
     line = "#" * 104
-    script = tmp_path / "banner-ssh.sh"
+    script = bare.parent / "banner-ssh.sh"
     script.write_text(
         "#!/bin/sh\n"
         + f'printf "%s\\n" "{line}" >&2\n' * 3
-        + "shift\n"
-        + 'eval "exec $*"\n', encoding="utf-8")
-    script.chmod(0o755)
-    _git(repo, "remote", "set-url", "origin", f"ssh://git@localhost{bare}")
-    monkeypatch.setenv("GIT_SSH_COMMAND", str(script))
+        + 'cd "$(dirname "$0")" || exit 1\n'
+        + 'exec "${2%% *}" ' + shlex.quote(bare.name) + "\n", encoding="utf-8")
+    # Keep the Windows drive and backslashes out of the SSH URL. Git's shell needs
+    # a quoted, forward-slash script path and the simple variant passes host, command.
+    _git(repo, "remote", "set-url", "origin", f"git@localhost:{bare.name}")
+    monkeypatch.setenv("GIT_SSH_COMMAND", f"sh {shlex.quote(script.as_posix())}")
+    monkeypatch.setenv("GIT_SSH_VARIANT", "simple")
 
 
 @pytest.mark.parametrize("bad", ["gb/has space", "https://github.com/o/r/pull/123"])
@@ -402,20 +405,19 @@ def test_an_invalid_recorded_branch_name_ends_in_a_fresh_cut(
     assert "not a valid git branch name" in str(exc.value)
 
 
+@pytest.mark.parametrize("local_present", [False, True])
 @pytest.mark.parametrize("single_branch", [True, False])
 def test_a_stale_tracking_ref_conflict_is_cleared_and_the_branch_resumed(
-        tmp_path: Path, scripts, state: Path, monkeypatch, single_branch):
+        tmp_path: Path, scripts, state: Path, monkeypatch, single_branch, local_present):
     """A tracking ref at a parent path (`origin/gb`) blocks the fetch of `gb/x`. It never
     clears by itself, so the item was refused every pass. The stale ref is removed and
     the fetch retried — in a full clone by `git remote prune`, in a single-branch clone
     (whose refspec prune does not cover) by name — and the branch resumes at the remote's
-    tip. Sabotage: treat the collision as a temporary fetch failure and this ends
-    `spawn_failed` with no child."""
+    tip. With a local branch behind, skipping the retry can also make the released item
+    look like it has no prior work and start a fresh branch."""
     if single_branch:
         # The clone never fetched gb/x, so the stale parent ref can sit beside nothing.
         repo = _single_branch_clone(tmp_path, branches=("gb/x",))
-        main = _git(repo, "rev-parse", "origin/main")
-        _git(repo, "update-ref", "refs/remotes/origin/gb", main)
     else:
         # A full clone that fetched `gb` long ago; the remote then swapped gb for gb/x,
         # leaving origin/gb stale and origin/gb/x absent. prune covers it here.
@@ -429,6 +431,11 @@ def test_a_stale_tracking_ref_conflict_is_cleared_and_the_branch_resumed(
         _git(seed, *_CFG, "commit", "-qm", "round 1")
         _git(seed, "push", "-q", "-u", "origin", "gb/x")
         _git(seed, "checkout", "-q", "main")
+    if local_present:
+        _git(repo, "branch", "gb/x", "origin/main")
+    if single_branch:
+        _git(repo, "update-ref", "refs/remotes/origin/gb", "origin/main")
+    tip = _git(tmp_path / "remote.git", "rev-parse", "refs/heads/gb/x")
     assert not _ref_absent(repo, "refs/remotes/origin/gb")
     assert _ref_absent(repo, "refs/remotes/origin/gb/x")
     events = _capture_emit(monkeypatch)
@@ -437,6 +444,7 @@ def test_a_stale_tracking_ref_conflict_is_cleared_and_the_branch_resumed(
     child = result.wave.spawned[0]
     assert child.branch == "gb/x", [c.branch for c in result.wave.spawned]
     assert result.wave.resumed == ["gb/x"]
+    _git(repo, "merge-base", "--is-ancestor", tip, "refs/heads/gb/x")
     assert _git(repo, "show", "gb/x:kept.py") == "round-1"
     assert _ref_absent(repo, "refs/remotes/origin/gb")
     assert not any(name == "resume_blocked" for name, _ in events), events
@@ -470,7 +478,10 @@ def test_a_deleted_branch_behind_a_long_ssh_banner_is_gone_not_a_failed_fetch(
     `spawn_failed`."""
     repo = _single_branch_clone(tmp_path)
     bare = tmp_path / "remote.git"
-    _ssh_banner_remote(repo, bare, tmp_path, monkeypatch)
+    _ssh_banner_remote(repo, bare, monkeypatch)
+    fetch = wt._fetch_branch(repo, "origin", "gb/gone")
+    assert fetch.returncode != 0
+    assert fetch.stderr.index("couldn't find remote ref") > 200
     events = _capture_emit(monkeypatch)
     result = _run(repo, tmp_path, scripts, state, row=_row("gb/gone", bounce_reason=""))
     assert result.spawned == 1, result.as_json()

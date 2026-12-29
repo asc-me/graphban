@@ -3463,10 +3463,14 @@ def prior_branch_of(repo: Path | str, row: dict | None, base: str, item: str = "
 
 
 def _fetch_branch(repo: Path, remote: str, branch: str) -> subprocess.CompletedProcess:
-    """One branch, into its own tracking ref, leaving the configured refspec unchanged."""
-    return _bounded_git(
-        ["git", "fetch", "--quiet", remote,
-         f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"], repo)
+    """Fetch one tracking ref, retrying once if a stale parent blocked the fetch."""
+    args = ["git", "fetch", "--quiet", remote,
+            f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"]
+    proc = _bounded_git(args, repo)
+    if proc.returncode != 0 and _ref_collision((proc.stderr or proc.stdout or "").lower()):
+        if _clear_ref_collision(repo, remote, branch):
+            return _bounded_git(args, repo)
+    return proc
 
 
 def _tracking_ref_appeared(repo: Path, remote: str, branch: str) -> bool:
@@ -3582,27 +3586,20 @@ def _ensure_local_branch(repo: Path, branch: str) -> None:
         raise ResumeFailed(
             f"{branch} is gone locally and not on the remote; not resuming"
         )
-    cleared = False
-    while True:
-        proc = _fetch_branch(repo, remote, branch)
-        if proc.returncode == 0 and _tracking_ref_appeared(repo, remote, branch):
-            _git(repo, "branch", branch, f"{remote}/{branch}")
-            return
-        full = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
-        low = full.lower()
-        if proc.returncode != 0 and not cleared and _ref_collision(low):
-            cleared = True
-            if _clear_ref_collision(repo, remote, branch):
-                continue
-        if proc.returncode != 0 and "couldn't find remote ref" in low:
-            raise ResumeFailed(
-                f"{branch} is gone locally and not on the remote; not resuming"
-            )
+    proc = _fetch_branch(repo, remote, branch)
+    if proc.returncode == 0 and _tracking_ref_appeared(repo, remote, branch):
+        _git(repo, "branch", branch, f"{remote}/{branch}")
+        return
+    full = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
+    if proc.returncode != 0 and "couldn't find remote ref" in full.lower():
         raise ResumeFailed(
-            f"{branch} could not be fetched from {remote} "
-            f"({full[:200] or 'the tracking ref did not appear'}); not resuming",
-            fetch_failed=True,
+            f"{branch} is gone locally and not on the remote; not resuming"
         )
+    raise ResumeFailed(
+        f"{branch} could not be fetched from {remote} "
+        f"({full[:200] or 'the tracking ref did not appear'}); not resuming",
+        fetch_failed=True,
+    )
 
 
 def path_matches(path: str, patterns: tuple[str, ...] | list[str]) -> bool:
