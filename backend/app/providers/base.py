@@ -63,7 +63,17 @@ def provider_errors(provider: str, *, model: str = "", endpoint: str = ""):
         yield
     except httpx.HTTPStatusError as e:
         status = e.response.status_code
-        body = (e.response.text or "")[:200]
+        # A streaming response (ollama's `httpx.stream`) has not read its body when
+        # `raise_for_status()` raises, so `.text` would raise ResponseNotRead BEFORE the
+        # verdict is attached — and an untagged error reads as terminal, so a 429 never
+        # failed over (GRPH-3341). Read while the stream is still open; the `httpx.stream`
+        # context closes it before we get here, and a closed stream has no snippet to give.
+        # The snippet is best-effort: no failure to read a body may cost the tag.
+        try:
+            e.response.read()
+            body = (e.response.text or "")[:200]
+        except (httpx.StreamError, httpx.TransportError):
+            body = ""
         # `status` is carried on the exception, not only formatted into the message.
         # PRD-25 S3 has to decide whether to fail over, and parsing "returned HTTP 429" back
         # out of prose would be a second, weaker copy of a fact we already have.
