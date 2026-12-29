@@ -680,10 +680,12 @@ def test_an_unmarked_shell_in_the_tree_is_left_running(git_repo: Path, tmp_path:
         sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
         assert shell.poll() is None, "an unmarked shell in the tree was signalled"
         assert shell.pid not in sweep.stopped
-        # macOS can withhold the environment of a protected system binary.
+        # macOS can withhold the environment of a protected system binary: that
+        # shell is then named as uncertain, but the sweep is not skipped (GRPH-3318).
         # A readable, unmarked shell stays out of the uncertain list.
         if sys.platform == "darwin" and shell.pid in sweep.uncertain:
-            assert sweep.skipped and "environment" in sweep.reason
+            assert not sweep.skipped
+            assert "environment" in sweep.reason
         else:
             assert shell.pid not in sweep.uncertain
     finally:
@@ -1246,10 +1248,12 @@ def test_a_failed_start_lookup_skips_the_sweep_before_signalling_either_process(
 
 
 @posix_only
-def test_a_failed_per_pid_environment_read_signals_nothing_and_reports_skipped(
+def test_an_unreadable_environment_leaves_that_process_running_and_stops_the_proven_one(
     git_repo: Path, tmp_path: Path, monkeypatch
 ):
-    """One unreadable live process skips the sweep even beside a proven candidate."""
+    """GRPH-3318: one unreadable live environment demotes only that process. The
+    proven leftover beside it is still stopped — on macOS a protected `/bin/sh` in
+    the folder used to disarm the whole sweep."""
     wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
     marked = _detached_server(wt.path, marker=MARK)
     victim = _detached_server(wt.path)
@@ -1260,21 +1264,93 @@ def test_a_failed_per_pid_environment_read_signals_nothing_and_reports_skipped(
             return None if pid == victim.pid else real_marker(pid)
 
         monkeypatch.setattr(hostos, "process_env_marker", marker)
-        signalled: list[int] = []
-        monkeypatch.setattr(
-            hostos, "end_pid", lambda p, sig=signal.SIGKILL: signalled.append(p))
         heard: list = []
         with observe.listening(lambda e, f: heard.append((e, f))):
             sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
-        assert sweep.skipped and "environment" in sweep.reason
-        assert not sweep.stopped and signalled == []
-        assert marked.pid not in sweep.stopped
+        assert not sweep.skipped, sweep.reason
+        assert sweep.stopped == (marked.pid,)
+        assert not _running(marked.pid), "the proven leftover was left running"
+        assert _running(victim.pid), "a process whose environment could not be read was signalled"
         assert victim.pid in sweep.uncertain
-        assert _running(marked.pid) and _running(victim.pid)
-        events = [f for e, f in heard if e == "worktree_sweep_skipped"]
+        assert marked.pid not in sweep.uncertain
+        assert "environment" in sweep.reason
+        events = [f for e, f in heard if e == "worktree_sweep"]
         assert events and "environment" in events[0]["reason"]
+        assert any(u["pid"] == victim.pid for u in events[0]["uncertain"])
+        assert not any(e == "worktree_sweep_skipped" for e, _ in heard)
     finally:
         _stop_leftovers(marked, victim)
+
+
+@posix_only
+def test_only_an_unreadable_process_in_the_folder_signals_nothing(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    """Nothing proven means nothing signalled — the unreadable process is named,
+    not killed, and the sweep says why it was left running."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    victim = _detached_server(wt.path)
+    try:
+        monkeypatch.setattr(hostos, "process_env_marker", lambda pid: None)
+        signalled: list[int] = []
+        monkeypatch.setattr(
+            hostos, "end_pid", lambda p, sig=signal.SIGKILL: signalled.append(p))
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert not sweep.stopped and signalled == []
+        assert victim.pid in sweep.uncertain
+        assert _running(victim.pid)
+        assert "environment" in sweep.reason
+    finally:
+        _stop_leftovers(victim)
+
+
+# macOS hides the environment of its own protected binaries even from their owner:
+# this child's `/bin/sleep` carries the marker, but no sweep can read it (GRPH-3318).
+_CHILD_STARTS_A_PROTECTED_SLEEP = (
+    "import os, subprocess, sys\n"
+    "server = subprocess.Popen(['/bin/sleep', '300'],\n"
+    "    cwd=sys.argv[1], start_new_session=True,\n"
+    "    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "tmp = sys.argv[2] + '.tmp'\n"
+    "with open(tmp, 'w') as f:\n"
+    "    f.write(str(server.pid))\n"
+    "os.replace(tmp, sys.argv[2])\n"
+)
+
+
+@pytest.mark.skipif(sys.platform != "darwin",
+                    reason="only macOS withholds a protected binary's environment")
+def test_macos_protected_sleep_beside_a_proven_leftover(git_repo: Path, tmp_path: Path):
+    """The real thing, no mock: a `/bin/sleep` the ended child started stays running
+    and named, while the proven leftover beside it is stopped."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    pidfile = tmp_path / "sleep.pid"
+    child = subprocess.Popen(
+        [sys.executable, "-c", _CHILD_STARTS_A_PROTECTED_SLEEP, str(wt.path), str(pidfile)],
+        cwd=str(wt.path), env=_marked_env(MARK), **hostos.spawn_kwargs(),
+    )
+    deadline = time.monotonic() + 20
+    while not pidfile.exists():
+        if time.monotonic() > deadline:
+            child.kill()
+            pytest.fail("the child never started its /bin/sleep")
+        time.sleep(0.05)
+    sleep_pid = int(pidfile.read_text().strip())
+    proven = _detached_server(wt.path, marker=MARK)
+    try:
+        child.wait(timeout=20)
+        assert hostos.process_env_marker(sleep_pid) is None, (
+            "macOS showed the protected binary's environment — the premise is gone"
+        )
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert not sweep.skipped, sweep.reason
+        assert sweep.stopped == (proven.pid,)
+        assert not _running(proven.pid), "the proven leftover was left running"
+        assert _running(sleep_pid), "the protected /bin/sleep was signalled"
+        assert sleep_pid in sweep.uncertain
+        assert "environment" in sweep.reason
+    finally:
+        _stop_leftovers(child, proven, sleep_pid)
 
 
 # --- orphans ----------------------------------------------------------------------
