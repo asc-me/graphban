@@ -15,6 +15,8 @@ Sabotage arms (each reddens the test named):
   assertions go red.
 - revert `resolve_base` / `refresh_ref` to the bare fetch: their single-branch tests
   read the non-default base as missing / stale.
+- swallow every `ResumeFailed` in `prior_resume` (return no branch on a fetch
+  failure too): the released-item test starts a child on `gb/wave-*`.
 """
 from __future__ import annotations
 
@@ -233,6 +235,77 @@ def test_a_fetch_failure_is_retried_next_pass_with_one_seat_per_pass(
               and not d.get("withdraw")]
     withdrew = [d for d in delegations if d.get("id") == ITEM and d.get("withdraw")]
     assert len(opened) == 2 and len(withdrew) == 2, delegations
+
+
+def test_a_released_items_fetch_failure_is_not_a_fresh_cut(
+        tmp_path: Path, scripts, state: Path, monkeypatch):
+    """A released item has no bounce, so resume goes through `prior_resume`.
+
+    That used to catch the fetch failure and return no branch, and `_start` cut
+    `gb/wave-*` from main while `gb/line-104` still held the prior commit on the
+    remote. The failure is `resume_blocked` — the same words as a bounced item —
+    and `ready_item_left` carries them. No child starts.
+    """
+    repo = _single_branch_clone(tmp_path)
+    _fail_fetch(monkeypatch, BRANCH, timeout=True)
+    events = _capture_emit(monkeypatch)
+    result = _run(repo, tmp_path, scripts, state, row=_row(bounce_reason=""),
+                  line=True)
+    assert result.spawned == 0, result.as_json()
+    assert result.reason == "spawn_failed", result.as_json()
+    assert "could not be fetched" in result.detail
+    assert "timed out" in result.detail
+    assert "gone locally and not on the remote" not in result.detail
+    assert "unknown checkout" not in result.detail
+    assert all("unknown checkout" not in line for line in result.as_json()["spawn_failed"])
+    assert _git(repo, "branch", "--list", "gb/wave-*") == ""
+    blocked = [f for name, f in events if name == "resume_blocked"]
+    assert blocked and all("could not be fetched" in f["detail"] for f in blocked), events
+    left = [f for name, f in events if name == "ready_item_left" and f.get("item") == ITEM]
+    assert left, events
+    assert all("could not be fetched" in f["detail"] for f in left), left
+    assert all("unknown checkout" not in f["detail"] for f in left), left
+
+
+def test_a_released_items_fetch_failure_is_retried_next_pass_with_one_seat(
+        tmp_path: Path, scripts, state: Path, monkeypatch):
+    """Cooling still holds for a released item: a later pass tries the fetch again,
+    one seat per pass, and neither pass cuts a fresh branch."""
+    repo = _single_branch_clone(tmp_path)
+    _fail_fetch(monkeypatch, BRANCH, timeout=True)
+    events = _capture_emit(monkeypatch)
+    delegations: list[dict] = []
+    result = _run(repo, tmp_path, scripts, state, row=_row(bounce_reason=""),
+                  empty_ticks=2, delegations=delegations)
+    assert result.spawned == 0, result.as_json()
+    assert result.reason == "spawn_failed", result.as_json()
+    blocked = [f for name, f in events if name == "resume_blocked" and f.get("item") == ITEM]
+    assert len(blocked) == 2, events
+    opened = [d for d in delegations if d.get("id") == ITEM and d.get("seat")
+              and not d.get("withdraw")]
+    withdrew = [d for d in delegations if d.get("id") == ITEM and d.get("withdraw")]
+    assert len(opened) == 2 and len(withdrew) == 2, delegations
+    assert _git(repo, "branch", "--list", "gb/wave-*") == ""
+
+
+def test_a_released_item_whose_branch_is_gone_still_starts_fresh(
+        tmp_path: Path, scripts, state: Path, monkeypatch):
+    """No prior work is still the first spawn. A recorded name the remote does not
+    have is absent, not a failed fetch, and the child starts on a new `gb/wave-*`
+    branch. Blocking here would refuse every first attempt that named a branch
+    nobody pushed.
+    """
+    repo = _single_branch_clone(tmp_path)
+    events = _capture_emit(monkeypatch)
+    result = _run(repo, tmp_path, scripts, state,
+                  row=_row("gb/never-pushed", bounce_reason=""))
+    assert result.spawned == 1, result.as_json()
+    assert result.ok is True, result.as_json()
+    child = result.wave.spawned[0]
+    assert child.branch.startswith("gb/wave-"), child.branch
+    assert child.branch != "gb/never-pushed"
+    assert result.wave.resumed == []
+    assert not any(name == "resume_blocked" for name, _ in events), events
 
 
 # ---- the same defect in the other fetch-by-name-then-read-tracking-ref sites ----------

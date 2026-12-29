@@ -1919,7 +1919,23 @@ def _start(
                     # from that attempt is the head the salvage was published on. Resuming
                     # the attested ref drops it. A divert that does not descend is named,
                     # with both tips, and the recorded branch is what continues.
-                    choice = wt_mod.prior_resume(repo, row, base, seat.item or "")
+                    # GRPH-3329. A released item has no bounce, so this is the only
+                    # resume. A fetch that failed is not "no prior work": falling
+                    # through cuts gb/<wave>-* from the base and leaves the remote
+                    # commits unreviewed. A branch that is really absent still
+                    # returns no branch, and the fresh cut below is the first spawn.
+                    recorded = str((row or {}).get("branch") or "").strip()
+                    try:
+                        choice = wt_mod.prior_resume(repo, row, base, seat.item or "")
+                    except wt_mod.ResumeFailed as exc:
+                        wave.resume_misses.append(str(exc))
+                        observe.emit(
+                            "resume_miss", detail=str(exc), branch=recorded,
+                            item=seat.item or "",
+                        )
+                        raise ResumeBlocked(
+                            seat.item or "", recorded, "", reason=str(exc),
+                        )
                     bounced = choice.branch
                     if bounced and choice.why:
                         observe.emit(

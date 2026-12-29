@@ -101,7 +101,16 @@ class ResumeFailed(RuntimeError):
     A salvage with no item of its own may still spawn from HEAD. An item that
     already has a branch must not (GRPH-1785): the caller leaves it claimable
     instead of starting the child on some other branch.
+
+    `fetch_failed` is a fetch that did not answer (timeout, refusal, no tracking
+    ref). That is not "the branch is gone": the work may still be on the remote,
+    and a caller that treats it as no prior work cuts a fresh branch over it
+    (GRPH-3329). A branch git reports missing stays `fetch_failed` false.
     """
+
+    def __init__(self, message: str, *, fetch_failed: bool = False) -> None:
+        super().__init__(message)
+        self.fetch_failed = fetch_failed
 
 
 class BranchExists(RuntimeError):
@@ -3403,6 +3412,11 @@ def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") 
     that branch whose tip descends from its tip. See `prior_branch_of` for the cases that
     return no branch. `item` is the id `divert_branch` encoded into the divert's name;
     without it only the recorded branch is considered.
+
+    A fetch that failed raises `ResumeFailed` (`fetch_failed`). Returning no branch
+    there is the first-spawn path, and a released item whose branch is on the remote
+    was rebuilt from the base (GRPH-3329). A branch that is not on the remote still
+    returns no branch: that prior work is absent.
     """
     if not row or str(row.get("status") or "") in ("done", "review"):
         return PriorResume("")
@@ -3414,7 +3428,9 @@ def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") 
     repo = Path(repo)
     try:
         _ensure_local_branch(repo, branch)
-    except ResumeFailed:
+    except ResumeFailed as exc:
+        if exc.fetch_failed:
+            raise
         return PriorResume("")
     recorded_tip = _commit_sha(repo, branch)
     late = _late_diverts(repo, branch, item or str(row.get("id") or row.get("key") or ""),
@@ -3435,7 +3451,8 @@ def prior_branch_of(repo: Path | str, row: dict | None, base: str, item: str = "
     rebuilt from scratch. A recorded branch that is ahead of `base` -- local or on the
     remote -- is the head to continue from. Starting over is an explicit choice: a bounce
     reason saying "start over" returns "". Nothing beyond the base, or no such branch,
-    returns "" (the first-spawn path).
+    returns "" (the first-spawn path). A fetch that failed raises `ResumeFailed`
+    rather than returning "": the branch was not shown to be absent (GRPH-3329).
 
     A `<branch>--<item>--late[-sha]` divert whose tip descends from that head is returned
     instead (GRPH-2735). The salvage was published there so the attested ref would not
@@ -3473,7 +3490,8 @@ def _ensure_local_branch(repo: Path, branch: str) -> None:
             )
         raise ResumeFailed(
             f"{branch} could not be fetched from {remote} "
-            f"({detail or 'the tracking ref did not appear'}); not resuming"
+            f"({detail or 'the tracking ref did not appear'}); not resuming",
+            fetch_failed=True,
         )
     raise ResumeFailed(
         f"{branch} is gone locally and not on the remote; not resuming"
