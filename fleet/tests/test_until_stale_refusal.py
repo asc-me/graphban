@@ -8,12 +8,22 @@ way — merged, moved to review, claimed, or parked on a person — kept its old
 of the pass. Now `_finish` re-reads each refused item and drops the refusals of those no longer
 ready to delegate; an unreadable item keeps its refusal, and the dropped ones stay on the report
 as `past_refused`.
+
+The re-read is `client.item_now`. `planner.call` answers `get_item_details` from this pass's
+earlier read, so an item primed while it was still `next` would stay a stall after it merged.
+A JSON-RPC result with no `structuredContent` is `ProtocolError` and keeps the refusal.
 """
 from __future__ import annotations
 
+import json
+
+import httpx
+
 from gbfleet import until as until_mod
-from gbfleet.client import NotPermitted, ServerUnreachable, ToolFailed
-from gbfleet.until import Wave
+from gbfleet.client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
+from gbfleet.until import PLANNER_TOOLS, Wave
+
+from conftest import telemetry_ack  # noqa: E402
 
 ACCEPT = "Fix it.\n\n## Acceptance\n- [ ] works"
 PRD = "GRPH-P92"
@@ -256,3 +266,99 @@ def test_a_refusal_the_key_may_not_read_keeps_the_refusal():
     report = _exit(server, wave, prd=None, line="GRPH-L1")
     assert report.reason == "stalled" and report.exit == 1
     assert report.as_json()["refused"][0]["item"] == "GRPH-U"
+
+
+# ---- the real client: a pass-local answer is not the item at the end of the pass ------------
+
+REFUSAL = "bound_seat_refused: already has an open delegation, 1s old"
+
+
+def _mcp(payload, *, id_):
+    return httpx.Response(
+        200,
+        json={"jsonrpc": "2.0", "id": id_, "result": {"structuredContent": payload}},
+    )
+
+
+def _real_client(detail_payloads: list) -> tuple[Graphban, list[str]]:
+    """A planner client whose `get_item_details` replies are `detail_payloads`, in order.
+
+    Each entry is a structured-content dict, or None for a JSON-RPC result `{}` with no
+    `structuredContent` (the reply that raises `ProtocolError`). Every other tool answers
+    an empty object, which `_finish` on a line drain also asks for.
+    """
+    sent: list[str] = []
+    details = list(detail_payloads)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ack = telemetry_ack(request)
+        if ack is not None:
+            return ack
+        body = json.loads(request.content)
+        name = body["params"]["name"]
+        if name == "get_item_details":
+            sent.append(str((body["params"].get("arguments") or {}).get("id")))
+            payload = details.pop(0) if details else None
+            if payload is None:
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+            return _mcp(payload, id_=body["id"])
+        return _mcp({}, id_=body["id"])
+
+    client = Graphban("http://graphban.invalid", "gbk_planner", allowed=PLANNER_TOOLS,
+                      transport=httpx.MockTransport(handler))
+    return client, sent
+
+
+def _primed_line_finish(first: dict, second):
+    """Begin a pass, prime `get_item_details` for GRPH-X, then finish a line drain.
+
+    One refusal, idle, no waits. `first` is the answer the pass already holds; `second`
+    is what the server says when the finish re-reads the item.
+    """
+    client, sent = _real_client([first, second])
+    client.reads.begin()
+    primed = client.call("get_item_details", id="GRPH-X")
+    assert primed["status"] == first["status"]
+    assert sent == ["GRPH-X"], "the prime is the only detail read so far"
+    wave = _wave_refused("GRPH-X", REFUSAL)
+    report = _exit(client, wave, prd=None, line="GRPH-L1", waits=[])
+    return report, sent
+
+
+def test_a_cached_next_then_a_fresh_done_ends_idle():
+    # The pass read GRPH-X while it was still next. It has since merged. Reusing the
+    # pass-local answer reports stalled/1 and sends no second detail request.
+    report, sent = _primed_line_finish(
+        {"id": "GRPH-X", "status": "next"}, {"id": "GRPH-X", "status": "done"})
+    assert sent == ["GRPH-X", "GRPH-X"], "the finish re-read the item; it did not reuse the prime"
+    assert report.reason == "idle" and report.exit == 0 and report.ok is True
+    body = report.as_json()
+    assert body["refused"] == []
+    assert body["past_refused"] == [{"item": "GRPH-X", "reason": REFUSAL}]
+
+
+def test_a_cached_done_then_a_fresh_next_ends_stalled():
+    # The opposite order. A cached `done` would end idle/0 and hide an item that is
+    # next again. The fresh read is still ready, so the refusal stands.
+    report, sent = _primed_line_finish(
+        {"id": "GRPH-X", "status": "done"}, {"id": "GRPH-X", "status": "next"})
+    assert sent == ["GRPH-X", "GRPH-X"]
+    assert report.reason == "stalled" and report.exit == 1 and report.ok is False
+    body = report.as_json()
+    assert body["refused"] == [{"item": "GRPH-X", "reason": REFUSAL}]
+    assert "past_refused" not in body
+
+
+def test_a_detail_reply_without_structured_content_keeps_the_refusal():
+    # JSON-RPC result {} has no structuredContent. That is ProtocolError at the client,
+    # and it must not escape _finish: the refusal stands and the pass ends stalled/1.
+    client, sent = _real_client([None])
+    client.reads.begin()
+    wave = _wave_refused("GRPH-X", REFUSAL)
+    report = _exit(client, wave, prd=None, line="GRPH-L1", waits=[])
+    assert sent == ["GRPH-X"], "the unreadable reply was the finish re-read"
+    assert report.reason == "stalled" and report.exit == 1 and report.ok is False
+    body = report.as_json()
+    assert body["refused"] == [{"item": "GRPH-X", "reason": REFUSAL}]
+    assert "past_refused" not in body

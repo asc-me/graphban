@@ -46,7 +46,8 @@ from . import waits as wait_mod
 from . import watchdog as watchdog_mod
 from .client import (
     ALLOWED_TOOLS, Graphban, KeyDead, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
-    ServerUnreachable, ToolFailed, current_key, is_restarting, share_reads,
+    ProtocolError, ServerUnreachable, ToolFailed, current_key, is_restarting, item_now,
+    share_reads,
 )
 
 if TYPE_CHECKING:
@@ -3531,12 +3532,18 @@ def _refusal_outlived_item(planner: Graphban, item: str) -> bool:
     by a live child, or parked (`blocked`) on a person. None of those is a stall any more.
     An item still `next`/`backlog` and unclaimed is still ready, so its refusal stands.
 
+    The read is `item_now`. This pass may already hold `get_item_details` for the item from
+    when it was still ready, and `planner.call` would return that answer. A pass-local
+    answer is not the item's state at the end of the pass.
+
     False when the item is still ready OR its state cannot be read: an unreadable item keeps
     its refusal, the conservative reading that never turns a real stall into a clean idle.
+    A reply with no `structuredContent` is that failure (`ProtocolError`), not an escape
+    from the pass.
     """
     try:
-        row = planner.call("get_item_details", id=item)
-    except (NotPermitted, ToolFailed, ServerUnreachable):
+        row = item_now(planner, item)
+    except (NotPermitted, ToolFailed, ServerUnreachable, ProtocolError):
         return False
     if not isinstance(row, dict):
         return False
