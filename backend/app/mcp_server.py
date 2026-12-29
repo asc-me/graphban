@@ -620,7 +620,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "The full PRD including its markdown `body`. Read before update_prd, which "
             "REPLACES the body whole — editing without reading deletes what you did not "
-            "reproduce."
+            "reproduce. `specs` lists the exact spec versions its approvals relied on and "
+            "produced, with the live version and how many majors behind (`behind`: a flag, "
+            "never a block)."
         ),
         "inputSchema": {
             "type": "object",
@@ -631,7 +633,9 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {"id": {"type": "string"}, "project_id": {"type": "string"},
                            "title": {"type": "string"}, "status": {"type": "string"},
-                           "version": {"type": "string"}, "body_hash": {"type": "string"}, "body": {"type": "string"}},
+                           "version": {"type": "string"}, "body_hash": {"type": "string"},
+                           "body": {"type": "string"},
+                           "specs": {"type": "array", "items": {"type": "object"}}},
         },
     },
     {
@@ -4970,6 +4974,9 @@ def tool_get_item_details(call: ToolCall) -> Any:
         raise errors.NotFound(f"item not found: {args['id']}")
     if back_read:
         details.pop("brief", None)
+        # GRPH-3263: the receiving project's spec slugs and versions are not the filing
+        # side's to read, as on get_prd. Absent, not `[]`: not "there are none".
+        details.pop("specs", None)
         details["brief_ms"] = {
             "total": 0.0, "decider": 0.0, "measured": 0.0, "other": 0.0, "skipped": True}
         return details
@@ -6189,6 +6196,10 @@ def tool_get_prd(call: ToolCall) -> Any:
         # `[]`, so it cannot be read as "there are none".
         **({} if back_read else
            {"reference_documents": documents_svc.references_for(db, prd_id=prd.id)}),
+        # GRPH-3263: the exact spec versions this PRD's approvals relied on and produced,
+        # with the live version and how many majors behind. The receiving project's spec
+        # versions are not the filing side's to read either.
+        **({} if back_read else {"specs": documents_svc.specs_for_prd(db, prd.id, prd.project_id)}),
         # GRPH-3008: what cites this PRD, from the stored table. Null with `not_built`
         # while the table is not built, never `[]`. Not the filing side's to read either.
         **({} if back_read else citations_svc.cited_by_prd(db, prd)),

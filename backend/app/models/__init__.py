@@ -5734,7 +5734,14 @@ class PrdSpec(Base):
     drafts, in the approval's transaction. `produces` empty is "no change, no version":
     the draft's text was identical to its base, so the PRD is recorded as relying on the
     base and no new major exists. A cited idea is never linked, so it never gets a row.
-    Append-only: a rebaseline that locks the same slug again writes a new row.
+
+    Two kinds of row (GRPH-3263). A lock row (`settled_version` > 0) is append-only: a
+    rebaseline that locks the same slug again writes a new row, and the older ones stay
+    as the settled history. A citation pin (`settled_version` 0, `produces` empty) is a
+    `@spec:` citation in the PRD's body pinned to an exact version; each approval
+    deletes this PRD's pins and writes them again from the body it approved, so a
+    removed citation drops. A PRD is (project_id, id): rows are read and rewritten by
+    both, never by `prd_id` alone.
     """
 
     __tablename__ = "prd_specs"
