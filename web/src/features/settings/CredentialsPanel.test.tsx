@@ -36,6 +36,9 @@ const cred = (over: Partial<Credential> = {}): Credential => ({
 
 const state: { credentials: Credential[] } = { credentials: [] };
 
+// The checklist's `offline` is the server's IN-EFFECT answer (GRPH-3320), not the bare flag.
+let setupOffline = false;
+
 const proj = (id: string, over: Partial<Project> = {}): Project => ({
   id, tag: `${id.slice(0, 2).toUpperCase()}X`, name: `${id[0].toUpperCase()}${id.slice(1)} app`, accent: id === "core" ? "#c6f24e" : "#4ea3f2",
   visibility: "private", description: "", share_global_memory: false, auto_extract: true,
@@ -90,6 +93,8 @@ const setProjectCredential = vi.fn(
         ? Array.from(new Set([...c.used_by, projectId]))
         : c.used_by.filter((p) => p !== projectId),
     }));
+    // Like the server: choosing a credential turns Offline off (GRPH-3320).
+    if (target) setupOffline = false;
     return { project_id: projectId, credential_id: null, model_override: "" };
   },
 );
@@ -136,6 +141,19 @@ vi.mock("@/lib/api", () => ({
       setProjectCredential(p, body),
     setProjectRoles: vi.fn(async () => ({ project_id: "core", chat_roles: {}, known_roles: [] })),
     modelLoads: vi.fn(async (_projectId: string) => loads),
+    projectSetup: vi.fn(async (projectId: string) => {
+      const project = projectList.find((p) => p.id === projectId);
+      const own = state.credentials.find((c) => c.id === project?.credential_id && c.state !== "unreachable");
+      const dflt = state.credentials.find((c) => c.is_default);
+      const fallback = state.credentials.find((c) => c.is_fallback && c.state !== "unreachable");
+      const selected = own ?? (dflt?.state === "unreachable" ? undefined : dflt) ?? fallback ?? dflt;
+      const chat = !setupOffline && selected ? {
+        id: selected.id, label: selected.label, kind: selected.kind,
+        source: own ? "project" : selected === dflt ? "deployment" : "fallback",
+        model: (own && project?.model_override) || selected.model,
+      } : null;
+      return { project_id: projectId, offline: setupOffline, steps: [], onboarding: null, chat };
+    }),
   },
 }));
 
@@ -176,6 +194,7 @@ beforeEach(() => {
   deciderRoles = [];
   deciderScorers = {};
   tierCheapModels = [];
+  setupOffline = false;
   vi.clearAllMocks();
 });
 
@@ -717,7 +736,7 @@ describe("collapsing, health, editing and overrides", () => {
     projectList = [proj("core", { credential_id: null })];
     show();
 
-    expect(await screen.findByText(/every project uses the deployment default/i)).toBeInTheDocument();
+    expect(await screen.findByText(/projects use the deployment default unless Offline is in effect/i)).toBeInTheDocument();
   });
 
   it("adds a rule through a dialog, naming provider and model in the picker", async () => {
@@ -736,6 +755,22 @@ describe("collapsing, health, editing and overrides", () => {
     await userEvent.click(within(form).getByRole("button", { name: /add rule/i }));
 
     expect(setProjectCredential).toHaveBeenCalledWith("web", { credential_id: "cred_a" });
+  });
+
+  it("replaces Offline with the answering model when a rule is saved for the active project", async () => {
+    setupOffline = true;
+    state.credentials = [cred({ kind: "ollama", model: "mistral" })];
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent(/offline is in effect/i);
+    await userEvent.click(screen.getByRole("button", { name: /add rule/i }));
+    const form = await screen.findByTestId("rule-form");
+    await userEvent.selectOptions(within(form).getByTestId("rule-project"), "core");
+    await userEvent.selectOptions(within(form).getByTestId("rule-credential"), "cred_a");
+    await userEvent.click(within(form).getByRole("button", { name: /add rule/i }));
+    expect(setProjectCredential).toHaveBeenCalledWith("core", { credential_id: "cred_a" });
+    await waitFor(() => expect(reading).toHaveTextContent("Primary mistral"));
+    expect(reading).not.toHaveTextContent(/offline/i);
   });
 
   it("seeds the model from the chosen credential, and sends an override only if changed", async () => {
@@ -978,5 +1013,72 @@ describe("the model-load reading (why OLLAMA_KEEP_ALIVE is not a field here)", (
     expect(inert).toHaveTextContent(/inert/i);
     expect(inert).toHaveTextContent("claude:sonnet");
     expect(inert).toHaveTextContent("codex:gpt-5-mini");
+  });
+});
+
+describe("what answers this project (GRPH-3320)", () => {
+  it("says Offline is in effect only when the server reports it in effect", async () => {
+    // The control: with the default serving and no Offline, the row names the model.
+    state.credentials = [cred({ is_default: true })];
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent("Primary");
+    expect(reading).toHaveTextContent("deployment default");
+    expect(reading).not.toHaveTextContent(/offline is in effect/i);
+  });
+
+  it("shows Offline in effect, not the default, when the choice governs resolution", async () => {
+    state.credentials = [cred({ is_default: true })];
+    setupOffline = true;
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent(/offline is in effect/i);
+    expect(reading).not.toHaveTextContent("Answers for this project");
+  });
+
+  it("names the project's own credential over the default when it has one", async () => {
+    state.credentials = [cred({ is_default: true }),
+                         cred({ id: "cred_own", label: "Own key", model: "claude-own" })];
+    projectList = [proj("core", { credential_id: "cred_own" }), proj("web")];
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent("Own key");
+    expect(reading).toHaveTextContent("claude-own");
+    expect(reading).not.toHaveTextContent("deployment default");
+  });
+
+  it("shows the project override instead of the credential's base model", async () => {
+    state.credentials = [cred({ is_default: true }), cred({ id: "own", label: "Own", model: "base" })];
+    projectList = [proj("core", { credential_id: "own", model_override: "custom" })];
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent("Own custom");
+    expect(reading).not.toHaveTextContent("base");
+  });
+
+  it("names the deployment default when the project credential is unreachable", async () => {
+    state.credentials = [cred({ is_default: true }), cred({ id: "own", label: "Own", state: "unreachable" })];
+    projectList = [proj("core", { credential_id: "own", model_override: "custom" })];
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent("Primary claude-x (deployment default)");
+    expect(reading).not.toHaveTextContent("Own");
+  });
+
+  it("labels the answering fallback when the default is unreachable", async () => {
+    state.credentials = [
+      cred({ is_default: true, state: "unreachable" }),
+      cred({ id: "fb", is_fallback: true, label: "Backup", model: "claude-fallback" }),
+    ];
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent("Backup claude-fallback (fallback)");
+    expect(reading).not.toHaveTextContent("deployment default");
+  });
+
+  it("says the stub answers when nothing is configured", async () => {
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent(/offline stub answers/i);
   });
 });
