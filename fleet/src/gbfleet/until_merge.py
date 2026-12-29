@@ -2294,6 +2294,59 @@ def _killed_rerun_record(planner: Graphban, item: str, head: str,
     return asks, taken, refused, rerun_ids
 
 
+def _recorded_rerun_still_open(repo: Path, branch: str, rerun_ids: dict[str, str],
+                              logs: dict) -> bool:
+    """True when a recorded rerun is not yet a finished second red (GRPH-3333).
+
+    The rollup's job ids are compared without needing a log. The id the rerun asked for,
+    still listed, with that log unreadable, is the old attempt. A job still running is the
+    rerun in progress, including while the gate from the attempt it replaced stays red.
+    A log that was read and is not that unreadable old attempt is a finished one: this
+    returns False so the caller can bounce it. An unreadable rollup is False — the caller
+    already treats a missing record as a wait, and a missing rollup stays the red it was.
+    """
+    from . import propose
+    try:
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
+        if done.returncode != 0:
+            return False
+        rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if not isinstance(rollup, list):
+        return False
+    running = False
+    unread = 0
+    readable_recorded = 0
+    for check in rollup:
+        if not isinstance(check, dict) or not propose.is_actions_job(check):
+            continue
+        verdict = propose._check_verdict(check)
+        if verdict in propose._RUNNING:
+            running = True
+            continue
+        if verdict in propose._PASSING:
+            continue
+        recorded = rerun_ids.get(check_name(check))
+        m = _JOB_ID.search(str(check.get("detailsUrl") or check.get("targetUrl") or ""))
+        if not recorded or not m or m.group(1) != recorded:
+            continue
+        jid = m.group(1)
+        try:
+            got = logs.get(jid) or read_job_log(repo, jid)
+        except (OSError, subprocess.SubprocessError):
+            unread += 1
+            continue
+        logs[jid] = got
+        if got.returncode != 0:
+            unread += 1
+            continue
+        readable_recorded += 1
+    if unread and not readable_recorded:
+        return True
+    return running
+
+
 def _note_killed_rerun(planner: Graphban, item: str, head: str, n: int, what: str,
                        names: list[str], prose: str, agent_id: str,
                        ids: dict[str, str] | None = None) -> None:
@@ -2316,7 +2369,9 @@ def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, he
     The rerun is recorded on the item BEFORE GitHub is asked, so a drain that restarts between
     the two does not ask again. A job GitHub refused was not rerun and is asked again later.
     While the check list still shows the job ids the rerun asked for, the head waits: that is
-    the old attempt, not a second red (GRPH-3333).
+    the old attempt, not a second red (GRPH-3333). A missing log does not hide those ids, and
+    a job still running is not a finished second red either — including the rerun, while the
+    gate from the attempt it replaced is still red.
     """
     if not branch:
         return ""
@@ -2337,6 +2392,15 @@ def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, he
     spent = (f"The failed CI job was already rerun once at this head ({', '.join(sorted(taken))}), "
              "and the head is red again.") if taken else ""
     if not jobs:
+        # `killed_red_jobs` is {} when a log 404s, and when the only finished red job is the
+        # gate. Either used to return `spent` here, before the recorded ids or a job still
+        # running were looked at, so the head was "red again" while the rerun had not finished.
+        if spent and _recorded_rerun_still_open(repo, branch, rerun_ids, logs):
+            _say_once(logged, "review_ci_killed_waits", item, head,
+                      f"{item}: the rerun asked at {head[:12]} has not finished; the job it "
+                      "reran is still the one listed or a job of that rerun is still running, "
+                      "so the head waits")
+            return RERUN_WAITS
         return spent
     if taken and not names <= refused:
         # GRPH-3333: "red again" is only the rerun's OWN attempt, finished. For some seconds
