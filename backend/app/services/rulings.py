@@ -588,22 +588,25 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     try:
         wait = db.execute(select(Item).where(Item.id == found.id).with_for_update()
                           .execution_options(populate_existing=True)).scalar_one()
-        version = (question_version or "").strip()[:64] or _version_of(wait)
+        current_version = _version_of(wait)
+        version = (question_version or "").strip()[:64] or current_version
         if ended == START_EVENT:
             # GRPH-3351. The watcher started a child: the question reads as being looked at,
             # with the start time, the model and the harness (`detail`). No try is appended, so
             # a start costs the question nothing. An older watcher never sends this, and the
             # question then reads as it does today. A version already carrying a recommendation
             # is not working — nothing to look at.
-            d = dict(_decision(wait))
+            # A delayed start for an edited-away question must leave the current child's
+            # status intact. Compare against the version re-read under the lock.
             working = None
-            if not _has_ruling(db, wait, version):
+            if version == current_version and not _has_ruling(db, wait, version):
                 working = {"question_version": version, "started_at": utcnow().isoformat(),
                            "model": model, "harness": detail, "limit_seconds": WORKING_SECONDS}
                 # The seat stays server-side: reads carry the phase it decides, never the id.
+                d = dict(_decision(wait))
                 d["arbiter_working"] = {**working, "seat": (seat or "").strip()[:64]}
-            wait.decision = d
-            flag_modified(wait, "decision")
+                wait.decision = d
+                flag_modified(wait, "decision")
             db.commit()
             return {"wait": wait.key, "try": None, "working": working, "left_to_person": None}
         recommended = _has_ruling(db, wait, version)

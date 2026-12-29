@@ -1175,6 +1175,12 @@ def _item_decision(client, wkey, wait):
                 {"id": wait.key})["structuredContent"]["decision"]
 
 
+def _rest_decision(client, auth, wait):
+    response = client.get(f"/api/items/{wait.key}", headers=auth)
+    assert response.status_code == 200, response.text
+    return response.json()["decision"]
+
+
 def test_a_start_reads_as_looking_with_the_time_model_and_harness_and_costs_no_try(
         client, auth, db):
     """Acceptance: when the watcher starts an arbiter the question reads as being looked at,
@@ -1200,6 +1206,7 @@ def test_a_start_reads_as_looking_with_the_time_model_and_harness_and_costs_no_t
     assert set(row) == {"question_version", "phase", "started_at", "model", "harness",
                         "limit_seconds"}, "the status carries no recommendation"
     assert _item_decision(client, wkey, wait)["arbiter_working"]["phase"] == "looking"
+    assert _rest_decision(client, auth, wait)["arbiter_working"] == row
 
 
 def test_a_live_arbiter_reporting_writing_turns_the_status_to_writing(client, auth, db):
@@ -1350,6 +1357,27 @@ def test_an_edited_question_does_not_show_the_old_versions_status(client, auth, 
     assert rulings.working_state(db, wait) is None
     assert _working_row(client, auth, wait) is None
     assert "arbiter_working" not in _item_decision(client, wkey, wait)
+    assert "arbiter_working" not in _rest_decision(client, auth, wait)
+
+
+def test_a_delayed_start_for_an_edited_question_preserves_the_current_start(client, auth, db):
+    key = {"X-API-Key": _key(client, auth)}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    old = rulings.question_version(wait)
+    wait.decision = {**wait.decision, "question": "Which store, now?"}
+    db.commit()
+    current = rulings.question_version(wait)
+    _start(client, key, wait, version=current, seat="seat_b")
+    row = _working_row(client, auth, wait)
+    assert row["phase"] == "looking" and row["question_version"] == current
+
+    late = _start(client, key, wait, version=old, seat="seat_a")
+    assert _working_row(client, auth, wait) == row
+    assert late["working"] is None and late["try"] is None
+    db.refresh(wait)
+    assert wait.decision["arbiter_working"]["seat"] == "seat_b"
+    assert not wait.decision.get("arbiter_tries")
 
 
 def test_an_older_watcher_that_reports_no_start_leaves_the_question_as_today(client, auth, db):
@@ -1463,11 +1491,13 @@ def test_the_real_arbiter_heartbeat_turns_the_status_to_writing(client, auth, db
     assert _phases(client, auth, wkey, wait) == ("looking", "looking")
     _writing(client, akey, me)
     assert _phases(client, auth, wkey, wait) == ("writing", "writing")
+    assert _rest_decision(client, auth, wait)["arbiter_working"] == _working_row(client, auth, wait)
     rec = _rpc(client, akey, "recommend_ruling", {
         "wait": wait.key, "agent_id": me, "option": "postgres", "reason": "one store",
         "nothing_recorded": True})
     assert not rec.get("isError"), rec
     assert _working_row(client, auth, wait) is None
+    assert "arbiter_working" not in _rest_decision(client, auth, wait)
 
 
 def test_a_child_already_writing_when_its_start_is_recorded_reads_as_writing(client, auth, db):
