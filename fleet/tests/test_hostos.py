@@ -1089,6 +1089,37 @@ def test_start_tokens_match(recorded, current, expected):
     assert hostos.start_tokens_match(recorded, current) is expected
 
 
+@posix_only
+def test_legacy_start_token_is_compared_by_re_reading_in_rc23s_form():
+    """GRPH-3302: an untagged rc23 token is compared by re-reading the start time the way
+    rc23 read it. The pure comparison still says unknown cross-format; `read_legacy` turns
+    it into a real match (or a proven mismatch).
+
+    Sabotage: drop the `legacy_start_token` branch in `process_identity_match` and the
+    match reads unknown instead of True.
+    """
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        legacy = hostos.legacy_start_token(proc.pid)
+        assert legacy and not legacy.startswith(("utc:", "proc:")), legacy
+        tagged = hostos.process_start_token(proc.pid)
+        assert tagged and tagged.startswith("utc:")
+        # The pure helper is unchanged: cross-format is still unknown.
+        assert hostos.start_tokens_match(legacy, tagged) is None
+        assert hostos.process_identity_match(proc.pid, legacy, tagged, "") is None
+        # With the legacy re-read the same instant matches.
+        assert hostos.process_identity_match(proc.pid, legacy, tagged, "", read_legacy=True) is True
+        # A different untagged token is a proven mismatch, not unknown.
+        assert hostos.process_identity_match(
+            proc.pid, "Mon Jan  1 00:00:00 2024", tagged, "", read_legacy=True) is False
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def _pty_child(cwd: Path, marker: str | None = None):
     """A session leader that HAS a controlling terminal (a person's shell, modelled).
 
