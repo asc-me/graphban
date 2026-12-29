@@ -75,7 +75,7 @@ export const leave = { to: (url: string) => window.location.assign(url) };
  * link's address stays the spec's own, so opening it in a new tab leaves this page
  * where it is. A plain click leaves this page, so it carries the way back.
  */
-function openSpec(event: React.MouseEvent, token: CitationToken): void {
+export function openSpec(event: React.MouseEvent, token: CitationToken): void {
   if (token.kind !== "prd" && token.kind !== "doc") return;
   if (event.defaultPrevented || event.button !== 0) return;
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
