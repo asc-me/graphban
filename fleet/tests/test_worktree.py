@@ -680,9 +680,12 @@ def test_an_unmarked_shell_in_the_tree_is_left_running(git_repo: Path, tmp_path:
         sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
         assert shell.poll() is None, "an unmarked shell in the tree was signalled"
         assert shell.pid not in sweep.stopped
-        # Its environment was readable and carries no marker: proven NOT the child's,
-        # so it is not even named as uncertain.
-        assert shell.pid not in sweep.uncertain
+        # macOS can withhold the environment of a protected system binary.
+        # A readable, unmarked shell stays out of the uncertain list.
+        if sys.platform == "darwin" and shell.pid in sweep.uncertain:
+            assert sweep.skipped and "environment" in sweep.reason
+        else:
+            assert shell.pid not in sweep.uncertain
     finally:
         _stop_leftovers(shell)
 
@@ -1032,18 +1035,21 @@ def test_a_hung_or_failed_process_tool_signals_nothing_and_reports_skipped(
 
 
 @posix_only
-def test_an_argument_matching_the_marker_does_not_prove_ownership(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("location", ["argument", "unrelated_environment_value"])
+def test_marker_text_outside_the_marker_entry_does_not_prove_ownership(
+    tmp_path: Path, monkeypatch, location: str
 ):
-    """A real process whose argv ends in `GBFLEET_CHILD_MARKER=<32 a's>` and whose
-    environment has no such key. `ps -Eww -o command=` contains the argument, and
-    searching that combined line stopped the process (GRPH-3294)."""
+    """Neither argv nor a space inside another variable's value starts an entry."""
     marker = "a" * 32
-    env = {k: v for k, v in os.environ.items() if k != hostos.CHILD_MARKER_ENV}
+    token = f"{hostos.CHILD_MARKER_ENV}={marker}"
+    argv = [sys.executable, "-c", "import time; time.sleep(60)"]
+    env = {}
+    if location == "argument":
+        argv.append(token)
+    else:
+        env["EXAMPLE"] = f"text {token}"
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)",
-         f"{hostos.CHILD_MARKER_ENV}={marker}"],
-        cwd=str(tmp_path), env=env,
+        argv, cwd=str(tmp_path), env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     signalled: list[int] = []
@@ -1062,37 +1068,58 @@ def test_an_argument_matching_the_marker_does_not_prove_ownership(
 
 
 @posix_only
+@pytest.mark.parametrize("failed_read", [1, 2], ids=["initial", "before_sigterm"])
+def test_a_failed_start_lookup_skips_the_sweep_before_signalling_either_process(
+    tmp_path: Path, monkeypatch, failed_read: int
+):
+    first = _detached_server(tmp_path, marker=MARK)
+    second = _detached_server(tmp_path, marker=MARK)
+    try:
+        monkeypatch.setattr(hostos, "own_live_pids", lambda: [first.pid, second.pid])
+        real_run = hostos.subprocess.run
+        # Fail the last initial lookup or the first check immediately before SIGTERM.
+        victim = second if failed_read == 1 else first
+        reads = 0
+
+        def run(argv, *args, **kwargs):
+            nonlocal reads
+            if argv == ["ps", "-o", "lstart=", "-p", str(victim.pid)]:
+                reads += 1
+                if reads == failed_read:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+            return real_run(argv, *args, **kwargs)
+
+        monkeypatch.setattr(hostos.subprocess, "run", run)
+        signalled = []
+        monkeypatch.setattr(hostos, "end_pid", lambda pid, sig=None: signalled.append(pid))
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", 0)
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_EXIT_WAIT", 0)
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(tmp_path, keep_pids=(), marker=MARK)
+        assert sweep.skipped and "start" in sweep.reason
+        assert victim.pid in sweep.uncertain
+        assert not sweep.stopped and signalled == []
+        assert first.poll() is None and second.poll() is None
+        assert any(e == "worktree_sweep_skipped" and f["reason"] == sweep.reason
+                   for e, f in heard)
+    finally:
+        _stop_leftovers(first, second)
+
+
+@posix_only
 def test_a_failed_per_pid_environment_read_signals_nothing_and_reports_skipped(
     git_repo: Path, tmp_path: Path, monkeypatch
 ):
-    """`ps -Eww` exiting 1 for one pid used to leave that pid uncertain and still
-    signal a marked candidate beside it. A failed per-pid read skips the sweep."""
+    """One unreadable live process skips the sweep even beside a proven candidate."""
     wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
     marked = _detached_server(wt.path, marker=MARK)
     victim = _detached_server(wt.path)
     try:
-        assert hostos.process_env_marker(marked.pid) == MARK
-        assert hostos.process_env_marker(victim.pid) == ""
-        real_run = hostos.subprocess.run
-
-        def run(argv, *args, **kwargs):
-            if (
-                isinstance(argv, (list, tuple))
-                and "-Eww" in argv
-                and str(victim.pid) in argv
-            ):
-                return subprocess.CompletedProcess(list(argv), 1, stdout="", stderr="")
-            return real_run(argv, *args, **kwargs)
-
-        monkeypatch.setattr(hostos.subprocess, "run", run)
-        # Linux reads /proc/<pid>/environ and never runs `ps -Eww`. That exit is
-        # None from process_env_marker; give the sweep the same answer here.
         real_marker = hostos.process_env_marker
 
         def marker(pid: int):
-            if pid == victim.pid and Path("/proc").is_dir():
-                return None
-            return real_marker(pid)
+            return None if pid == victim.pid else real_marker(pid)
 
         monkeypatch.setattr(hostos, "process_env_marker", marker)
         signalled: list[int] = []

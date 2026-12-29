@@ -867,58 +867,20 @@ def test_process_env_marker_reads_the_marker_and_separates_absent_from_unreadabl
             proc.wait(timeout=5)
 
 
-class _NoProcPath(type(Path())):
-    """A Path with /proc hidden, so the ps branch runs on Linux as well as macOS."""
-
-    def is_dir(self):
-        if str(self) == "/proc":
-            return False
-        return super().is_dir()
-
-
-def _scripted_ps(outputs: dict[str, str | None]):
-    """`_proc_tool` stand-in. Keys are the flag (`-Eww`, `-ww`); None is a failed ps."""
-
-    def tool(argv):
-        flag = argv[1]
-        if flag not in outputs or outputs[flag] is None:
-            return None
-        return subprocess.CompletedProcess(argv, 0, stdout=outputs[flag], stderr="")
-
-    return tool
-
-
-@posix_only
-def test_process_env_marker_reads_the_environment_not_the_command(monkeypatch):
-    """`ps -Eww -o command=` is argv and then the environment. An argument that
-    looks like the marker is not ownership, and a failed `ps -Eww` is unreadable."""
-    monkeypatch.setattr(hostos, "Path", _NoProcPath)
+@pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
+def test_process_env_marker_counts_empty_arguments_before_the_environment():
     marker = "a" * 32
     token = f"{hostos.CHILD_MARKER_ENV}={marker}"
-    command = f"/usr/bin/python -c import time; time.sleep(30) {token}\n"
-    combined_argv = command.rstrip("\n") + " PATH=/usr/bin HOME=/tmp\n"
-    plain = "/usr/bin/python -c import time; time.sleep(30)\n"
-    combined_env = plain.rstrip("\n") + f" PATH=/usr/bin {token} HOME=/tmp\n"
-
-    monkeypatch.setattr(hostos, "_proc_tool", _scripted_ps({
-        "-Eww": combined_argv, "-ww": command,
-    }))
-    assert hostos.process_env_marker(os.getpid()) == ""
-
-    monkeypatch.setattr(hostos, "_proc_tool", _scripted_ps({
-        "-Eww": combined_env, "-ww": plain,
-    }))
-    assert hostos.process_env_marker(os.getpid()) == marker
-
-    # The command is a prefix of a different argv (`python` vs `python3`). That is
-    # not a split, and it must not be read as an environment.
-    monkeypatch.setattr(hostos, "_proc_tool", _scripted_ps({
-        "-Eww": f"python3 {token}\n", "-ww": "python\n",
-    }))
-    assert hostos.process_env_marker(os.getpid()) is None
-
-    monkeypatch.setattr(hostos, "_proc_tool", _scripted_ps({"-Eww": None}))
-    assert hostos.process_env_marker(os.getpid()) is None
+    proc = subprocess.Popen(
+        ["", "-c", "import time; time.sleep(30)", "", token],
+        executable=sys.executable, env={"EXAMPLE": f"text {token}"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert hostos.process_env_marker(proc.pid) == ""
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 @posix_only

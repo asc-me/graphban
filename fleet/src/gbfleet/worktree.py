@@ -2175,11 +2175,9 @@ class WorktreeSweep:
     `stopped` are the pids signalled because they were proven to come from the ended
     child: working directory inside the tree AND the child's marker in their environment
     (GRPH-3294). `uncertain` are processes left running and named because their location
-    or ownership could not be established. `skipped` means the sweep sent no signals —
-    the platform cannot read working directories, the roster is unreadable, the worktree
-    is locked, the child has no recorded marker, a process tool failed or timed out, or
-    one candidate's environment could not be read. That last one used to be recorded as
-    uncertainty while other candidates were still signalled.
+    or ownership could not be established. `skipped` means the sweep stopped on a
+    failed prerequisite or lookup. If a start-time recheck failed after a signal,
+    `stopped` records the pids already signalled and no further signals are sent.
     """
 
     stopped: tuple[int, ...] = ()
@@ -2255,9 +2253,8 @@ def sweep_worktree_processes(
     A locked worktree (`git worktree lock`) is not swept at all, on any pass: the record
     stays, so a sweep that signalled inside it would kill again on every later pass.
     Every `ps`/`lsof` ask is bounded; a timeout or failure signals nothing and is
-    reported as skipped with a reason. A per-pid environment read that fails (`ps -Eww`
-    exits, times out, or `/proc/<pid>/environ` cannot be read) while that process is
-    still alive is the same failure: the sweep is skipped and no candidate is signalled,
+    reported as skipped with a reason. An unreadable live process environment or a
+    failed initial start-time lookup skips the sweep before any candidate is signalled,
     including one whose marker was already proven. A proven process's start time is
     read again just before each signal, so a reused pid is not hit. SIGTERM goes first;
     SIGKILL only to what is still running after `SWEEP_TERM_WAIT`.
@@ -2286,13 +2283,24 @@ def sweep_worktree_processes(
         observe.emit("worktree_sweep_skipped", worktree=str(root), reason=reason)
         return WorktreeSweep(skipped=True, reason=reason)
 
+    stopped: list[int] = []
+
     def _skip(reason: str, uncertain: list[int] | None = None) -> WorktreeSweep:
         fields: dict = {"worktree": str(root), "reason": reason}
+        if stopped:
+            fields["stopped"] = stopped[:SWEEP_EVENT_LIMIT]
+            fields["stopped_count"] = len(stopped)
         if uncertain is not None:
             fields["uncertain"] = _named_processes(uncertain)
             fields["uncertain_count"] = len(uncertain)
         observe.emit("worktree_sweep_skipped", **fields)
-        return WorktreeSweep(uncertain=tuple(uncertain or ()), skipped=True, reason=reason)
+        return WorktreeSweep(stopped=tuple(stopped), uncertain=tuple(uncertain or ()),
+                             skipped=True, reason=reason)
+
+    def _start_lookup_failed(pid: int) -> WorktreeSweep:
+        # A recheck can fail after earlier signals. Report those and stop immediately.
+        outcome = "no further signals sent" if stopped else "nothing was signalled"
+        return _skip(f"the process start-time lookup (ps) failed or timed out: {outcome}", [pid])
 
     parents = hostos.process_parents()
     if parents is None:
@@ -2319,11 +2327,9 @@ def sweep_worktree_processes(
     if cwds is None:
         return _skip(
             "the working-directory listing (lsof) failed or timed out: nothing was signalled")
-    stopped: list[int] = []
     uncertain: list[int] = []
-    # A live candidate whose environment could not be read. One such pid skips the
-    # sweep: a per-pid `ps -Eww` failure used to land in `uncertain` while other
-    # candidates were still signalled (GRPH-3294).
+    # Finish the ownership and start-time checks for all candidates before signalling
+    # any of them. A failed lookup must also protect earlier candidates (GRPH-3294).
     unreadable: list[int] = []
     proven: list[tuple[int, str]] = []
     for pid in candidates:
@@ -2360,8 +2366,7 @@ def sweep_worktree_processes(
             continue  # proven NOT the ended child's: left running, not named
         token = hostos.process_start_token(pid)
         if token is None:
-            uncertain.append(pid)
-            continue
+            return _start_lookup_failed(pid)
         proven.append((pid, token))
 
     if unreadable:
@@ -2373,7 +2378,10 @@ def sweep_worktree_processes(
     for pid, token in proven:
         # Read the start time again just before the signal: a pid reused between the
         # proof and the kill is a different process and is not signalled.
-        if hostos.process_start_token(pid) != token:
+        current = hostos.process_start_token(pid)
+        if current is None:
+            return _start_lookup_failed(pid)
+        if current != token:
             uncertain.append(pid)
             continue
         hostos.end_pid(pid, signal.SIGTERM)
@@ -2387,7 +2395,10 @@ def sweep_worktree_processes(
         for pid, token in proven:
             if pid not in signalled or not _sweep_still_running(pid):
                 continue
-            if hostos.process_start_token(pid) != token:
+            current = hostos.process_start_token(pid)
+            if current is None:
+                return _start_lookup_failed(pid)
+            if current != token:
                 continue
             hostos.end_pid(pid)  # SIGKILL, only to what outlived SIGTERM
         deadline = time.monotonic() + SWEEP_EXIT_WAIT

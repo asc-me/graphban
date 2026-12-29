@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import errno
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -971,70 +970,76 @@ def process_parents() -> dict[int, int] | None:
     return out
 
 
-def _marker_in_environment_suffix(command: str, combined: str) -> str | None:
-    """The marker in the environment `ps -E` appends after the argv-only command.
+def _marker_from_environ(raw: bytes) -> str:
+    prefix = (CHILD_MARKER_ENV + "=").encode()
+    for entry in raw.split(b"\0"):
+        if entry.startswith(prefix):
+            return entry[len(prefix):].decode("utf-8", "replace")
+    return ""
 
-    `ps -Eww -o command=` is the command line and then the environment, separated by
-    whitespace. Searching that whole line treats an argument as proof of ownership:
-    a process whose argv ends in `GBFLEET_CHILD_MARKER=<hex>` and whose environment
-    has no such entry was stopped (GRPH-3294). `command` is the same column without
-    `-E`. The suffix past it is the environment; a token only in the command is not.
 
-    None when the two readings do not split on a whitespace boundary, so the caller
-    must not guess. "" when the suffix carries no marker. The marker is random hex
-    with no spaces, so one token match is enough. The readings themselves are never
-    logged: both can hold secrets.
+def _darwin_env_marker(pid: int) -> str | None:
+    """Read the same kernel record as macOS ps, before it flattens the strings.
+
+    A space in another variable's value can introduce a convincing marker in
+    `ps -E` output. KERN_PROCARGS2 preserves the NUL boundaries and the argument
+    count, so even an argument spelling the marker exactly gives no proof.
     """
-    argv = command.rstrip("\r\n")
-    full = combined.rstrip("\r\n")
-    if full == argv:
-        return ""
-    if not full.startswith(argv):
+    import ctypes
+
+    try:
+        sysctl = ctypes.CDLL(None).sysctl
+    except (OSError, AttributeError):
         return None
-    rest = full[len(argv):]
-    if not rest[0].isspace():
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
+    size = ctypes.c_size_t()
+    if sysctl(mib, len(mib), None, ctypes.byref(size), None, 0) != 0:
         return None
-    match = re.search(r"(?:^|\s)" + re.escape(CHILD_MARKER_ENV) + r"=(\S+)", rest)
-    return match.group(1) if match else ""
+    buffer = ctypes.create_string_buffer(size.value)
+    if sysctl(mib, len(mib), buffer, ctypes.byref(size), None, 0) != 0:
+        return None
+
+    # Native int argc, then the executable path padded to pointer alignment,
+    # argc NUL-terminated arguments, then the environment. Skip only the path
+    # padding: an empty argv[0] or other empty argument still counts.
+    raw = buffer.raw[:size.value]
+    header_size = ctypes.sizeof(ctypes.c_int)
+    argc = int.from_bytes(raw[:header_size], sys.byteorder, signed=True)
+    strings = raw[header_size:]
+    path_size = strings.find(b"\0") + 1
+    if argc <= 0 or path_size <= 1:
+        return None
+    alignment = ctypes.sizeof(ctypes.c_void_p)
+    argv_start = path_size + (-path_size % alignment)
+    if strings[path_size:argv_start].strip(b"\0"):
+        return None
+    fields = strings[argv_start:].split(b"\0", argc)
+    if len(fields) <= argc:
+        return None
+    # The kernel's apple strings follow the environment after an empty entry.
+    # For protected binaries such as /bin/sleep, macOS can return just argv
+    # even with a marker set. A missing environment is unreadable, not empty.
+    environ, terminator, _ = fields[-1].partition(b"\0\0")
+    return _marker_from_environ(environ) if terminator else None
 
 
 def process_env_marker(pid: int) -> str | None:
     """The child marker in `pid`'s environment, if it carries one (GRPH-3294).
 
     The value when the marker is there; "" when the environment was readable and
-    carries no marker; None when it could not be read at all. "" and None both mean
-    "not proven to be the ended child's" — a caller that would stop the process must
-    not on either. Only the marker is ever returned: the rest of the environment is
-    never logged, stored or put in an exception, because it can hold secrets.
-
-    Linux reads `/proc/<pid>/environ`, which is the environment alone. macOS has no
-    `/proc`. `ps -Eww -o command=` appends the environment after the command, so the
-    command is read again without `-E` and only that suffix is searched. A `ps -Eww`
-    that exits non-zero, times out, or cannot be split from the command is None.
+    carries no marker; None when it could not be read at all. Only the marker is
+    ever returned: the rest of the environment is never logged, stored or put in
+    an exception, because it can hold secrets.
     """
     if pid <= 0 or WINDOWS:
         return None
-    if Path("/proc").is_dir():
-        try:
-            raw = Path(f"/proc/{pid}/environ").read_bytes()
-        except OSError:
-            return None
-        prefix = (CHILD_MARKER_ENV + "=").encode()
-        for entry in raw.split(b"\0"):
-            if entry.startswith(prefix):
-                return entry[len(prefix):].decode("utf-8", "replace")
-        return ""
-    combined = _proc_tool(["ps", "-Eww", "-o", "command=", "-p", str(pid)])
-    if combined is None:
+    if sys.platform == "darwin":
+        return _darwin_env_marker(pid)
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
         return None
-    # No token in the command or the environment: the suffix cannot hold one either,
-    # and the second read is what distinguishes an argument from an entry.
-    if re.search(r"(?:^|\s)" + re.escape(CHILD_MARKER_ENV) + r"=", combined.stdout) is None:
-        return ""
-    command = _proc_tool(["ps", "-ww", "-o", "command=", "-p", str(pid)])
-    if command is None:
-        return None
-    return _marker_in_environment_suffix(command.stdout, combined.stdout)
+    return _marker_from_environ(raw)
 
 
 def process_name(pid: int) -> str | None:
