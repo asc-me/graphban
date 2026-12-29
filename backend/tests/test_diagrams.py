@@ -621,6 +621,239 @@ def test_canvas_edits_refuse_a_non_flowchart_and_an_unreadable_line():
         move_to_group(SIMPLE, "a", "nope")
 
 
+# ---- GRPH-3250 bounce: a move never takes a connection line apart ----
+def _in_s(line: str, *more: str) -> str:
+    return "\n".join(["flowchart TD", "  subgraph s", f"    {line}", *more, "  end",
+                      "  subgraph t", "    c[C]", "  end"])
+
+
+def _written(source: str) -> tuple[list[tuple[str, str, str]], dict[str, set[str]]]:
+    """What the text writes, which `read_diagram` does not return: each connection with
+    its arrow as written, and each box with the shapes it is written with."""
+    from app.services.diagram_edit import _line_nodes, _read_blocks
+    from app.services.diagrams import _flow_tokens
+
+    lines = source.split("\n")
+    arrows: list[tuple[str, str, str]] = []
+    shapes: dict[str, set[str]] = {}
+    for i in _read_blocks(lines)[2]:
+        for nid, text in _line_nodes(lines[i]):
+            if text != nid:
+                shapes.setdefault(nid, set()).add(text)
+        left: list[str] = []
+        here: list[str] = []
+        arrow = None
+        for kind, start, end, name, _label in _flow_tokens(lines[i]):
+            if kind == "node":
+                here.append(name)
+            elif kind == "link":
+                arrows.extend((a, arrow, b) for a in left for b in here if arrow)
+                left, here, arrow = here, [], lines[i][start:end]
+        arrows.extend((a, arrow, b) for a in left for b in here if arrow)
+    return sorted(arrows), shapes
+
+
+def _assert_only_the_group_changed(source: str, after: str, box: str, group: str) -> None:
+    was, now = read_diagram(source), read_diagram(after)
+    assert now.unread == [] and now.problems == []
+    # Every connection has the same ends, label and arrow as before.
+    assert sorted((c.source, c.target, c.label) for c in now.connections) == \
+        sorted((c.source, c.target, c.label) for c in was.connections)
+    assert _written(after)[0] == _written(source)[0]
+    # Every box has the same label and shape, and only the moved box changed group.
+    assert _written(after)[1] == _written(source)[1]
+    assert {k: v.label for k, v in now.boxes.items()} == {k: v.label for k, v in was.boxes.items()}
+    assert {k: v.group for k, v in now.boxes.items()} == \
+        {k: (group if k == box else v.group) for k, v in was.boxes.items()}
+
+
+# The text each stack writes for these moves; web/src/features/canvas/edit.test.ts holds the same.
+_MOVED_OUT = {
+    "a{Valid?} -->|yes| b[B]": ["    b[B]", "  end", "  a{Valid?} -->|yes| b[B]", "    a{Valid?}"],
+    "a[A] -.-> b[B]": ["    b[B]", "  end", "  a[A] -.-> b[B]", "    a[A]"],
+    "a[A] ==> b[B]": ["    b[B]", "  end", "  a[A] ==> b[B]", "    a[A]"],
+    "x[X] --> a[A] --> b[B]": ["    x[X]", "    b[B]", "  end", "  x[X] --> a[A] --> b[B]", "    a[A]"],
+    "x[X] & a{Valid?} -- yes --> b((B)) & d": [
+        "    x[X]", "    b((B))", "    d", "  end", "  x[X] & a{Valid?} -- yes --> b((B)) & d", "    a{Valid?}"],
+}
+
+
+@pytest.mark.parametrize("line", list(_MOVED_OUT))
+def test_move_out_of_a_subgraph_keeps_the_connection_line_whole(line):
+    source = _in_s(line)
+    after = move_to_group(source, "a", "t")
+    *in_s, def_in_t = _MOVED_OUT[line]
+    assert after.split("\n") == ["flowchart TD", "  subgraph s", *in_s, "  subgraph t", "    c[C]", def_in_t, "  end"]
+    # The connection line is in the text once, exactly as it was written.
+    assert [text.strip() for text in after.split("\n")].count(line) == 1
+    _assert_only_the_group_changed(source, after, "a", "t")
+
+
+def test_move_of_a_top_level_box_defined_on_a_connection_keeps_its_shape():
+    source = "\n".join(["flowchart TD", "  a{Valid?} -->|yes| b[B]", "  subgraph t", "    c[C]", "  end"])
+    after = move_to_group(source, "a", "t")
+    assert after.split("\n") == [
+        "flowchart TD", "  a{Valid?} -->|yes| b[B]", "  subgraph t", "    c[C]", "    a{Valid?}", "  end"]
+    assert 'a["Valid?"]' not in after
+    _assert_only_the_group_changed(source, after, "a", "t")
+
+
+def test_move_leaves_a_line_in_a_group_read_after_the_target():
+    source = "\n".join(["flowchart TD", "  subgraph t", "    c[C]", "  end",
+                        "  subgraph s", "    a{Valid?} -->|yes| b[B]", "  end"])
+    after = move_to_group(source, "a", "t")
+    assert after.split("\n") == ["flowchart TD", "  subgraph t", "    c[C]", "    a{Valid?}", "  end",
+                                 "  subgraph s", "    a{Valid?} -->|yes| b[B]", "  end"]
+    _assert_only_the_group_changed(source, after, "a", "t")
+
+
+def test_move_keeps_linkstyle_on_the_same_connections():
+    source = "\n".join([_in_s("a[A] --> b[B]", "    b --> d[D]", "    linkStyle 0 stroke:red"),
+                        "  c --> d", "  linkStyle 1,2 stroke:blue"])
+    after = move_to_group(source, "a", "t")
+    lines = [text.strip() for text in after.split("\n")]
+    # a-->b moved past b-->d, so it is connection 1 now, and its style waits below it.
+    assert lines.index("b --> d[D]") < lines.index("a[A] --> b[B]") < lines.index("linkStyle 1 stroke:red")
+    assert "linkStyle 0,2 stroke:blue" in lines
+    _assert_only_the_group_changed(source, after, "a", "t")
+
+
+def test_move_out_of_a_nested_group_leaves_the_line_in_the_group_around_both():
+    source = "\n".join(["flowchart TD", "  subgraph p", "    subgraph s", "      a{Valid?} -->|yes| b[B]",
+                        "      b --> e", "    end", "    subgraph t", "      c[C]", "    end", "  end"])
+    after = move_to_group(source, "a", "t")
+    assert after.split("\n") == [
+        "flowchart TD", "  subgraph p", "    subgraph s", "      b --> e", "    end",
+        "    a{Valid?} -->|yes| b[B]", "    subgraph t", "      c[C]", "      a{Valid?}", "    end", "  end"]
+    _assert_only_the_group_changed(source, after, "a", "t")
+    d = read_diagram(after)
+    assert d.groups["s"].parent == "p" and d.groups["t"].parent == "p"
+
+
+def test_move_into_a_comment_group_keeps_the_line_and_adds_no_second_definition():
+    source = _in_s("a{Valid?} -->|yes| b[B]") + '\n  %% group h "H": c'
+    after = move_to_group(source, "a", "h")
+    assert after.count("a{Valid?}") == 1
+    assert after.split("\n")[-1] == '  %% group h "H": c, a'
+    _assert_only_the_group_changed(source, after, "a", "h")
+
+
+def test_add_group_takes_a_member_defined_on_a_connection_without_taking_the_line_apart():
+    source = _in_s("a{Valid?} -->|yes| b[B]")
+    after = add_group(source, "Pair", members=["a", "c"])
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["a"].group == "G1" and d.boxes["c"].group == "G1" and d.boxes["b"].group == "s"
+    assert _written(after)[0] == _written(source)[0] == [("a", "-->|yes|", "b")]
+    assert _written(after)[1] == _written(source)[1]
+    assert '  subgraph G1["Pair"]' in after.split("\n")
+
+
+def test_move_keeps_the_shape_mermaid_draws_when_a_box_is_written_with_two():
+    # Mermaid draws the last shape a box is written with: the diamond here.
+    source = "\n".join(["flowchart TD", "  subgraph s", "    a((A))", "    c --- a{A}", "  end",
+                        "  subgraph t", "    d[D]", "  end"])
+    after = move_to_group(source, "a", "t")
+    assert after.split("\n") == ["flowchart TD", "  subgraph s", "    c", "  end", "  c --- a{A}",
+                                 "  subgraph t", "    d[D]", "    a((A))", "  end", "  a{A}"]
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["a"].group == "t" and d.boxes["c"].group == "s" and d.boxes["d"].group == "t"
+    assert _written(after)[0] == _written(source)[0] == [("c", "---", "a")]
+
+
+def test_move_into_a_comment_group_whose_title_holds_a_colon_lists_the_box_once():
+    source = 'flowchart TD\n  a[A]\n  b[B]\n  %% group h "Step: one": b'
+    after = move_to_group(source, "a", "h")
+    assert after.split("\n") == ["flowchart TD", "  a[A]", "  b[B]", '  %% group h "Step: one": b, a']
+    assert read_diagram(after).boxes["a"].group == "h"
+
+
+def test_move_to_the_group_the_box_is_in_writes_nothing():
+    source = _in_s("a{Valid?} -->|yes| b[B]")
+    assert move_to_group(source, "a", "s") == source
+
+
+# ---- GRPH-3250 bounce: a rename writes only what the person changed ----
+@pytest.mark.parametrize("line, shown", [
+    ('a["One<br/>Two"]', "One<br/>Two"),
+    ("a --> b[B]", "a"),
+    ('a["Alpha"]', "Alpha"),
+    ('a{"Ok; go | x"}', "Ok; go | x"),
+])
+def test_relabel_to_the_label_already_shown_leaves_the_text_as_written(line, shown):
+    source = f"flowchart TD\n  {line}"
+    assert read_diagram(source).boxes["a"].label == shown
+    assert relabel_box(source, "a", shown) == source
+
+
+def test_relabel_of_a_quoted_label_keeps_the_quotes_and_the_shape():
+    assert relabel_box('flowchart TD\n  a["Alpha"]', "a", "Beta") == 'flowchart TD\n  a["Beta"]'
+    assert relabel_box('flowchart TD\n  a{"Ok; go | x"}', "a", "Go") == 'flowchart TD\n  a{"Go"}'
+    assert relabel_box('flowchart TD\n  a(["Alpha"]) --> b', "a", "Beta") == 'flowchart TD\n  a(["Beta"]) --> b'
+    assert relabel_box("flowchart TD\n  a[/Alpha/] --> b", "a", "Beta") == "flowchart TD\n  a[/Beta/] --> b"
+
+
+def test_relabel_keeps_a_plain_label_unquoted_and_quotes_any_other_character():
+    source = "flowchart TD\n  a{Alpha} --> b[B]"
+    assert relabel_box(source, "a", "Step 2: it's done, ok?") == "flowchart TD\n  a{Step 2: it's done, ok?} --> b[B]"
+    for label in ["Ok; go | x", "Hi [x]", "a/b", "50% & more", "the end", 'say "hi"', "café"]:
+        after = relabel_box(source, "a", label)
+        assert after.split("\n")[1].startswith('  a{"')
+        d = read_diagram(after)
+        assert d.unread == [] and d.problems == []
+        assert d.boxes["a"].label == label and d.boxes["b"].label == "B"
+        assert [(c.source, c.target) for c in d.connections] == [("a", "b")]
+
+
+def test_relabel_changes_every_place_the_label_is_written():
+    moved = move_to_group(_in_s("a{Valid?} -->|yes| b[B]"), "a", "t")
+    after = relabel_box(moved, "a", "Checked")
+    assert "Valid?" not in after
+    assert after.count("a{Checked}") == 2
+    assert read_diagram(after).boxes["a"].label == "Checked"
+    # A flow step that names the box is a comment, not a shape, and stays as written.
+    stepped = 'flowchart TD\n  a[A] --> b[B]\n  %% flow "f"\n  %%   1. a>b: see [x]'
+    assert relabel_box(stepped, "a", "Ay").split("\n")[2:] == stepped.split("\n")[2:]
+
+
+# ---- GRPH-3250 bounce: a remove leaves text Mermaid still draws ----
+def test_remove_box_before_an_ampersand_keeps_the_other_connection():
+    after = remove_box("flowchart LR\n  a[A] --> b[B] & c[C]", "b")
+    assert after == "flowchart LR\n  a[A] --> c[C]"
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert [(c.source, c.target) for c in d.connections] == [("a", "c")]
+    after = remove_box("flowchart LR\n  a --> b & c", "c")
+    assert after == "flowchart LR\n  a --> b"
+    assert read_diagram(after).unread == []
+
+
+def test_remove_box_from_the_middle_of_a_chain_leaves_each_side_on_its_own_line():
+    after = remove_box("flowchart TD\n  x[X] --> b[B] -.->|no| y{Y}\n  y ==> z", "b")
+    assert after.split("\n") == ["flowchart TD", "  x[X]", "  y{Y}", "  y ==> z"]
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert {k: v.label for k, v in d.boxes.items()} == {"x": "X", "y": "Y", "z": "z"}
+
+
+def test_remove_box_keeps_a_box_only_the_removed_connection_named():
+    after = remove_box("flowchart TD\n  x --> b\n  b --> x\n  b --> y", "b")
+    assert after.split("\n") == ["flowchart TD", "  x", "  y"]
+    assert set(read_diagram(after).boxes) == {"x", "y"}
+
+
+def test_remove_box_keeps_label_arrow_and_linkstyle_of_the_connections_that_stay():
+    source = "\n".join(["flowchart TD", "  a{Valid?} -->|yes| b[B]", "  b -.-> c[C]", "  a ==>|no| c",
+                        "  linkStyle 0 stroke:red", "  linkStyle 1,2 stroke:blue", "  style a-b fill:red"])
+    after = remove_box(source + "\n  a-b[AB]", "b")
+    assert after.split("\n") == ["flowchart TD", "  a{Valid?}", "  c[C]", "  a ==>|no| c",
+                                 "  linkStyle 0 stroke:blue", "  style a-b fill:red", "  a-b[AB]"]
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert [(c.source, c.target, c.label) for c in d.connections] == [("a", "c", "no")]
+
+
 # ---- GRPH-3252: `%% lane` is read with the same checks as `%% group`, marked a lane ----
 def test_a_lane_line_reads_as_a_group_marked_a_lane():
     d = read_diagram("\n".join([

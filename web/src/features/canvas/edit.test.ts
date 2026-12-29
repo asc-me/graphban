@@ -245,18 +245,21 @@ describe("GRPH-3250 bounce: a move never takes a connection line apart", () => {
   const inS = (line: string, more: string[] = []) =>
     ["flowchart TD", "  subgraph s", `    ${line}`, ...more, "  end", "  subgraph t", "    c[C]", "  end"].join("\n");
 
-  const LINES = [
-    "a{Valid?} -->|yes| b[B]",
-    "a[A] -.-> b[B]",
-    "a[A] ==> b[B]",
-    "x[X] --> a[A] --> b[B]",
-  ];
+  // The text each stack writes for these moves; backend/tests/test_diagrams.py holds the same.
+  const MOVED_OUT: Record<string, string[]> = {
+    "a{Valid?} -->|yes| b[B]": ["    b[B]", "  end", "  a{Valid?} -->|yes| b[B]", "    a{Valid?}"],
+    "a[A] -.-> b[B]": ["    b[B]", "  end", "  a[A] -.-> b[B]", "    a[A]"],
+    "a[A] ==> b[B]": ["    b[B]", "  end", "  a[A] ==> b[B]", "    a[A]"],
+    "x[X] --> a[A] --> b[B]": ["    x[X]", "    b[B]", "  end", "  x[X] --> a[A] --> b[B]", "    a[A]"],
+  };
 
-  for (const line of LINES) {
+  for (const line of Object.keys(MOVED_OUT)) {
     it(`moving a out of a subgraph keeps \`${line}\` whole`, async () => {
       const source = inS(line);
       const after = canvasMoveToGroup(source, "a", "t");
-      expect(after).not.toBe(source);
+      const inOld = MOVED_OUT[line].slice(0, -1);
+      const inNew = MOVED_OUT[line][MOVED_OUT[line].length - 1];
+      expect(after.split("\n")).toEqual(["flowchart TD", "  subgraph s", ...inOld, "  subgraph t", "    c[C]", inNew, "  end"]);
       // The connection line is in the text once, exactly as it was written.
       expect(after.split("\n").filter((text) => text.trim() === line)).toHaveLength(1);
       // No line is unread, by the canvas or by Mermaid.
@@ -400,6 +403,39 @@ describe("GRPH-3250 bounce: a move never takes a connection line apart", () => {
     expect(now.groups.s).toEqual(["b"]);
   });
 
+  it("a box written with two shapes keeps the one Mermaid draws", async () => {
+    // Mermaid draws the last shape a box is written with: the diamond here.
+    const source = [
+      "flowchart TD",
+      "  subgraph s",
+      "    a((A))",
+      "    c --- a{A}",
+      "  end",
+      "  subgraph t",
+      "    d[D]",
+      "  end",
+    ].join("\n");
+    const after = canvasMoveToGroup(source, "a", "t");
+    expect(after.split("\n")).toEqual([
+      "flowchart TD",
+      "  subgraph s",
+      "    c",
+      "  end",
+      "  c --- a{A}",
+      "  subgraph t",
+      "    d[D]",
+      "    a((A))",
+      "  end",
+      "  a{A}",
+    ]);
+    const was = await mermaidReads(source);
+    const now = await mermaidReads(after);
+    expect(was.boxes).toContain("a diamond A");
+    expect(now.boxes).toEqual(was.boxes);
+    expect(now.links).toEqual(was.links);
+    expect(now.groups).toEqual({ s: ["c"], t: ["a", "d"] });
+  });
+
   it("a move to the group the box is in writes nothing", () => {
     const source = inS("a{Valid?} -->|yes| b[B]");
     expect(canvasMoveToGroup(source, "a", "s")).toBe(source);
@@ -494,8 +530,108 @@ describe("GRPH-3250 bounce: a remove leaves text Mermaid still draws", () => {
     expect(now.links).toEqual(["a c arrow_point thick no stroke:blue;fill:none"]);
   });
 
+  it("a style line for a box whose name starts the same stays", () => {
+    const after = canvasRemoveBox("flowchart TD\n  a[A] --> a-b[AB]\n  style a-b fill:red\n  style a fill:blue", "a");
+    expect(after.split("\n")).toEqual(["flowchart TD", "  a-b[AB]", "  style a-b fill:red"]);
+  });
+
+  it("a move into a comment group whose title holds a colon lists the box once", () => {
+    const source = 'flowchart TD\n  a[A]\n  b[B]\n  %% group h "Step: one": b';
+    const after = canvasMoveToGroup(source, "a", "h");
+    expect(after.split("\n")[3]).toBe('  %% group h "Step: one": b, a');
+    expect(boxes(after).boxes.a.group).toBe("h");
+  });
+
   it("a box named like the diagram's direction does not touch the first line", () => {
     const after = canvasRemoveBox("flowchart LR\n  LR[Left] --> b[B]", "LR");
     expect(after).toBe("flowchart LR\n  b[B]");
+  });
+});
+
+describe("GRPH-3250 bounce: every move and remove over made-up diagrams, as Mermaid reads them", () => {
+  function seeded(seed: number) {
+    let state = seed >>> 0;
+    return () => {
+      state = (state * 1664525 + 1013904223) >>> 0;
+      return state / 4294967296;
+    };
+  }
+  const SHAPES: [string, string][] = [["[", "]"], ["{", "}"], ["((", "))"], ["([", "])"], ["", ""]];
+  const ARROWS = ["-->", "-.->", "==>", "---", "-->|yes|", "-.->|no|"];
+
+  /** Nested subgraphs holding chains of up to three boxes, each box with any shape or none. */
+  function madeUp(seed: number): string {
+    const next = seeded(seed);
+    const pick = <T,>(from: readonly T[]) => from[Math.floor(next() * from.length)];
+    const ids = ["a", "b", "c", "d", "e", "f"].slice(0, 3 + Math.floor(next() * 4));
+    const node = () => {
+      const id = pick(ids);
+      const [open, close] = pick(SHAPES);
+      return open ? `${id}${open}${id.toUpperCase()} box${close}` : id;
+    };
+    const chain = () => {
+      let text = node();
+      for (let k = Math.floor(next() * 3); k > 0; k--) text += ` ${pick(ARROWS)} ${node()}`;
+      return text;
+    };
+    const lines = ["flowchart TD"];
+    let groups = 0;
+    const block = (depth: number, indent: string) => {
+      for (let k = 1 + Math.floor(next() * 3); k > 0; k--) {
+        if (depth < 2 && next() < 0.35) {
+          lines.push(`${indent}subgraph g${groups++}`);
+          block(depth + 1, `${indent}  `);
+          lines.push(`${indent}end`);
+        } else lines.push(indent + chain());
+      }
+    };
+    block(0, "  ");
+    if (groups < 2) lines.push(`  subgraph g${groups++}`, `    ${chain()}`, "  end");
+    if (next() < 0.5) lines.push("  linkStyle 0 stroke:red");
+    return lines.join("\n");
+  }
+
+  it("a move changes the group of one box and nothing else; a remove takes one box and its connections", async () => {
+    const homes = (groups: Record<string, string[]>) => {
+      const home: Record<string, string> = {};
+      for (const [gid, nodes] of Object.entries(groups)) for (const node of nodes) home[node] = gid;
+      return home;
+    };
+    let moves = 0;
+    let removes = 0;
+    for (let seed = 1; seed <= 60; seed++) {
+      const source = madeUp(seed);
+      if (canvasUnreadableReason(source) !== null) continue;
+      // A made-up diagram Mermaid refuses as it stands (a linkStyle with no connection) proves nothing.
+      const was = await mermaidReads(source).catch(() => null);
+      if (!was) continue;
+      const wasHome = homes(was.groups);
+      const diagram = boxes(source);
+      for (const id of Object.keys(diagram.boxes)) {
+        for (const group of Object.keys(diagram.groups)) {
+          if (diagram.boxes[id].group === group) continue;
+          const after = canvasMoveToGroup(source, id, group);
+          const where = `seed ${seed}: move ${id} to ${group}`;
+          expect(after, where).not.toBe(source);
+          const now = await mermaidReads(after);
+          expect(now.boxes, where).toEqual(was.boxes);
+          expect(now.links, where).toEqual(was.links);
+          expect(homes(now.groups), where).toEqual({ ...wasHome, [id]: group });
+          moves++;
+        }
+        const after = canvasRemoveBox(source, id);
+        const where = `seed ${seed}: remove ${id}`;
+        const now = await mermaidReads(after);
+        // Without the style: a linkStyle goes with the connection it styled.
+        const plain = (links: string[]) => links.map((link) => link.split(" ").slice(0, 5).join(" "));
+        expect(now.boxes, where).toEqual(was.boxes.filter((box) => !box.startsWith(`${id} `)));
+        expect(plain(now.links), where).toEqual(
+          plain(was.links.filter((link) => link.split(" ")[0] !== id && link.split(" ")[1] !== id)),
+        );
+        removes++;
+      }
+    }
+    expect(moves).toBeGreaterThan(150);
+    expect(removes).toBeGreaterThan(150);
   });
 });

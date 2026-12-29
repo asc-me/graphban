@@ -869,7 +869,7 @@ export function canvasRemoveBox(body: string, id: string): string {
   const lines = body.split("\n");
   const scanned = blankFrontMatter(body).split("\n");
   const flow = new Set(flowLineIndexes(scanned));
-  const styleOrClick = new RegExp(`^(?:style|click)\\s+${escapeRe(id)}\\b`);
+  const styleOrClick = new RegExp(`^(?:style|click)\\s+${escapeRe(id)}(?![\\w-])`);
   // The connections in the order Mermaid numbers them, and whether each one stays.
   const stays: boolean[] = [];
   const kept: (LeftOver & { flow: boolean })[] = [];
@@ -990,6 +990,21 @@ function blockIndent(lines: readonly string[], block: FlowBlock): string {
 }
 
 const LINK_STYLE = /^(\s*linkStyle\s+)(\d+(?:\s*,\s*\d+)*)(.*)$/;
+
+/**
+ * The shape Mermaid draws each box with: where a box is written with a shape more than
+ * once, the last one wins. Each is given as written, with its label.
+ */
+function drawnShapes(body: string): Map<string, string> {
+  const lines = blankFrontMatter(body).split("\n");
+  const drawn = new Map<string, string>();
+  for (const i of flowLineIndexes(lines)) {
+    for (const node of scanFlowLine(lines[i])?.nodes ?? []) {
+      if (node.span) drawn.set(node.id, node.id + lines[i].slice(node.span[0], node.span[1]));
+    }
+  }
+  return drawn;
+}
 
 /** True when the move changed the group of `id` and nothing else a reader sees. */
 function onlyTheGroupChanged(before: CanvasDiagram, after: CanvasDiagram | null, id: string, group: string): boolean {
@@ -1126,7 +1141,8 @@ function moveBoxToGroup(body: string, diagram: CanvasDiagram, id: string, group:
   if (target < 0) {
     const at = out.findIndex((line) => targetList.test(line.text));
     if (at < 0) return body;
-    const listed = out[at].text.slice(out[at].text.indexOf(":") + 1).split(",").map((part) => part.trim());
+    const list = /^\s*%%\s*(?:group|lane)\s+\S+(?:\s+"[^"]*")?\s*:(.*)$/.exec(out[at].text);
+    const listed = (list ? list[1] : "").split(",").map((part) => part.trim());
     if (!listed.includes(id)) {
       const texts = out.map((line) => line.text);
       if (!appendToCommentGroup(texts, group, id)) return body;
@@ -1182,8 +1198,18 @@ function moveBoxToGroup(body: string, diagram: CanvasDiagram, id: string, group:
   }
   texts.push(...waiting.map((held) => held.text));
 
+  // A box written with two shapes is drawn with the last. Where the move changed which
+  // one is last, the one that was drawn is written again below, where it names no group.
+  const drawn = drawnShapes(body);
+  const now = drawnShapes(texts.join("\n"));
+  for (const [box, shape] of drawn) {
+    if (now.get(box) !== shape) texts.push(contentIndent(lines) + shape);
+  }
+
   const next = texts.join("\n");
-  return onlyTheGroupChanged(diagram, readCanvasDiagram(next), id, group) ? next : body;
+  if (!onlyTheGroupChanged(diagram, readCanvasDiagram(next), id, group)) return body;
+  const kept = drawnShapes(next);
+  return [...drawn].every(([box, shape]) => kept.get(box) === shape) ? next : body;
 }
 
 function dropMember(lines: string[], id: string): string[] {
