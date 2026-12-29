@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 
 
+import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
@@ -10,7 +11,7 @@ import type { TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkR
 
 import { DrainNote } from "./DrainNote";
 
-import { duplicateHintCopy, formatAge, rowTitle, type TriageAction } from "./actions";
+import { acceptableRuling, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
 
 /** `c` in the queue asks the open question's answer box to show itself. */
 export const OPEN_ANSWER_EVENT = "triage-open-answer";
@@ -19,11 +20,13 @@ const OPEN_QUESTION =
   "The agent asked an open question, so there are no options. Type the answer it should work from.";
 
 function AnswerOptions({
-  options, onAction, onText,
+  options, onAction, onText, recommendedOption,
 }: {
   options: TriageAction[];
   onAction: (a: TriageAction) => void;
   onText: (text: string) => void;
+  /** The option the arbiter recommends, marked with text (GRPH-3343). Undefined when held back. */
+  recommendedOption?: string;
 }) {
   const noOptions = options.length === 0;
   const [open, setOpen] = useState(noOptions);
@@ -51,10 +54,15 @@ function AnswerOptions({
     <button
       key={a.label}
       onClick={() => onAction(a)}
-      className="flex h-8 w-full items-center gap-2 rounded-md border border-control px-3 text-small text-fg-2 hover:bg-surface-3"
+      className="flex min-h-8 w-full flex-wrap items-center gap-2 rounded-md border border-control px-3 py-1 text-small text-fg-2 hover:bg-surface-3"
     >
       {a.key && <kbd className="rounded bg-surface-3 px-1 font-mono text-micro text-muted">{a.key.toUpperCase()}</kbd>}
-      {a.label}
+      <span className="min-w-0 flex-1 break-words text-left">{a.label}</span>
+      {recommendedOption && a.label === recommendedOption && (
+        <span data-testid="recommended-option" className="shrink-0 rounded border border-purple/40 px-1.5 py-px font-mono text-micro text-purple">
+          Arbiter's answer
+        </span>
+      )}
     </button>
   );
   return (
@@ -115,13 +123,16 @@ const STATUS_TEXT: Record<string, string> = {
 };
 const statusText = (s: string) => STATUS_TEXT[s] ?? "text-muted";
 
-const KIND_PILL: Record<string, string> = {
-  blocker: "border-st-blocked/40 text-st-blocked",
-  collision: "border-st-review/40 text-st-review",
-  answered: "border-st-done/40 text-st-done",
-  feature: "border-accent/40 text-accent",
+const STATE_PILL: Record<string, string> = {
+  "Question for you": "border-st-review/40 text-st-review",
+  Blocked: "border-st-blocked/40 text-st-blocked",
+  Collision: "border-st-review/40 text-st-review",
+  Bug: "border-st-blocked/40 text-st-blocked",
+  "Your step": "border-accent/40 text-accent",
+  Answered: "border-st-done/40 text-st-done",
+  "PRD link": "border-accent/40 text-accent",
 };
-const kindPill = (k: string) => KIND_PILL[k] ?? "border-control text-fg-2";
+const statePill = (word: string) => STATE_PILL[word] ?? "border-control text-fg-2";
 
 function Label({ children }: { children: ReactNode }) {
   return (
@@ -145,6 +156,121 @@ function Paths({ label, paths }: { label: string; paths: string[] }) {
   );
 }
 
+/** One context field: its label and the recorded fact, or a stated absence. */
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <dt className="font-mono text-micro uppercase tracking-[0.07em] text-faint-2">{label}</dt>
+      <dd className="mt-0.5 break-words text-small text-fg-2">{children}</dd>
+    </div>
+  );
+}
+
+/** Affects: recorded links to another PRD's tickets, or a stated absence. */
+function Affects({ row }: { row: TriageFeedRow }) {
+  const affects = row.affects ?? [];
+  if (!affects.length) return <>Not recorded</>;
+  return (
+    <ul className="space-y-0.5">
+      {affects.map((a) => (
+        <li key={a.id} className="break-words">
+          <span className="font-mono text-meta">{a.id}</span> — {a.title}{a.prd ? ` (${a.prd})` : ""}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Asked by: the agent's bot, name and model in its harness; no recorded model means no bot. */
+function AskedBy({ row }: { row: TriageFeedRow }) {
+  const agent = row.agent;
+  if (agent?.model) {
+    return (
+      <span className="flex flex-wrap items-center gap-1.5">
+        <ThemedAgentFace size={14} vendor={agent.vendor} model={agent.model} name={agent.id} />
+        <span className="break-words">{agent.id} · {agent.model}{agent.vendor ? ` in ${agent.vendor}` : ""}</span>
+      </span>
+    );
+  }
+  if (agent) return <>{agent.id} · model not recorded</>;
+  if (row.kind === "blocker") return <>{row.owner || "Not recorded"}</>;
+  if (row.kind === "prd_link") return <>{row.by || "Not recorded"}</>;
+  if (row.kind === "bug" || row.kind === "feature" || row.kind === "enhancement" || row.kind === "feedback") {
+    return <>{row.by || "Not recorded"}</>;
+  }
+  return <>Not recorded</>;
+}
+
+/** The context fields the approved design names, in order; a missing fact says so. */
+function ContextFields({ row }: { row: TriageFeedRow }) {
+  return (
+    <dl className="mt-4 grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2" data-testid="context-fields">
+      <Field label="Type of work">{WORK_WORD_DETAIL[row.work ?? ""] ?? "Not recorded"}</Field>
+      <Field label="Part of">{partOfCopy(row)}</Field>
+      <Field label="Affects"><Affects row={row} /></Field>
+      <Field label="Asked by"><AskedBy row={row} /></Field>
+      <Field label="Outpost">{row.outpost ?? "Not recorded"}</Field>
+    </dl>
+  );
+}
+
+/** What it holds up: the waiting tickets with their status, or "Nothing is waiting on this." */
+function HoldsUp({ row }: { row: TriageFeedRow }) {
+  const holds = row.holds_up ?? [];
+  if (holds.length) {
+    return (
+      <div className="mt-1">
+        <p className="text-small text-fg-2">
+          {holds.length === 1 ? "1 ticket is waiting on this." : `${holds.length} tickets are waiting on this.`}
+        </p>
+        <ul className="mt-1.5 divide-y divide-line overflow-hidden rounded-md border border-line bg-surface">
+          {holds.map((h) => (
+            <li key={h.id} className="flex flex-wrap items-center gap-2 px-3 py-1.5">
+              <span className="font-mono text-meta text-fg-2">{h.id}</span>
+              <span className="min-w-0 flex-1 truncate text-small text-muted">{h.title}</span>
+              <span className={`font-mono text-micro uppercase ${statusText(h.status)}`}>{h.status.replace("_", " ")}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  }
+  if (row.kind === "blocker" && row.blocks) {
+    return (
+      <div data-testid="blocks-line" className="mt-1 flex flex-wrap items-center gap-2 text-small text-fg-2">
+        <span className="font-mono text-micro uppercase tracking-[0.07em] text-st-blocked">Blocks</span>
+        <span className="font-mono text-meta">{row.blocks.id}</span>
+        <span className="min-w-0 flex-1 truncate text-muted">{row.blocks.title}</span>
+        {!!row.blocks_more && <span className="font-mono text-micro text-faint-2">+{row.blocks_more} more</span>}
+      </div>
+    );
+  }
+  return <p className="mt-1 text-small text-muted">Nothing is waiting on this.</p>;
+}
+
+/** The buttons that move the row forward, directly under the next step (never snooze/escalate). */
+function MoveButtons({ actions, onAction }: { actions: TriageAction[]; onAction: (a: TriageAction) => void }) {
+  if (!actions.length) return null;
+  return (
+    <div className="mt-3 flex flex-wrap gap-2" role="toolbar" aria-label="Actions">
+      {actions.map((a) => (
+        <button
+          key={a.key}
+          onClick={() => onAction(a)}
+          className={`flex min-h-8 items-center gap-2 rounded-md border px-3 py-1 text-small ${
+            a.primary ? "border-accent bg-accent text-bg" : "border-control text-fg-2 hover:bg-surface-3"
+          }`}
+        >
+          <kbd className={`rounded px-1 font-mono text-micro ${a.primary ? "bg-black/15" : "bg-surface-3 text-muted"}`}>
+            {a.key.toUpperCase()}
+          </kbd>
+          {a.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function TriageDetail({
   row,
   actions,
@@ -158,103 +284,92 @@ export function TriageDetail({
   onAnswerText?: (text: string) => void;
   onOpenRow?: (id: string) => void;
 }) {
-  const isDecision = row.kind === "blocker" && !!row.decision;
   const optionActions = actions.filter((a) => a.option);
-  const toolbarActions = actions.filter((a) => !a.option);
-  const metaLine =
-    row.kind === "blocker"
-      ? `claimed by ${row.owner ?? "nobody"} · blocked ${formatAge(row.blocked_seconds)}`
-      : row.kind === "collision"
-        ? `detected ${formatAge(row.age_seconds)} ago`
-        : row.kind === "answered"
-          ? `answered ${formatAge(row.age_seconds)} ago`
-          : row.kind === "prd_link"
-            ? `asked by ${row.by || "anonymous"} · ${formatAge(row.age_seconds)} ago`
-            : `${row.by || "anonymous"} · ${row.source} · ↑ ${row.votes} · ${formatAge(row.age_seconds)}`;
+  const acceptAction = actions.find((a) => a.acceptsRuling);
+  // Snooze and escalate sit last (the approved design); the rest move the row forward.
+  const tailActions = actions.filter((a) => !a.option && (a.key === "s" || a.key === "e"));
+  const moveActions = actions.filter((a) => !a.option && !a.acceptsRuling && a.key !== "s" && a.key !== "e");
+  const rec = acceptableRuling(row);
+  const word = stateWord(row);
+  const provenance =
+    row.kind === "blocker" ? `claimed by ${row.owner ?? "nobody"}`
+      : row.kind === "prd_link" ? `asked by ${row.by || "anonymous"}`
+        : row.kind === "bug" || row.kind === "feature" || row.kind === "enhancement" || row.kind === "feedback"
+          ? `${row.by || "anonymous"} · ${row.source} · ↑ ${row.votes}`
+          : null;
+  const isRequest = row.kind === "bug" || row.kind === "feature" || row.kind === "enhancement" || row.kind === "feedback";
 
   return (
-    <div className="px-6 py-5">
-      <div className="flex flex-wrap items-center gap-2 font-mono text-meta text-faint-2">
-        {!(row.kind === "blocker" && row.blocks) && (
-          <span className={`rounded-full border px-2 py-px uppercase ${kindPill(row.kind)}`}>{row.kind}</span>
-        )}
-        <span>{row.id}</span>
+    <div className="px-4 py-5 sm:px-6">
+      {/* 1. State, id, age — then the title. */}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-meta text-faint-2">
+        <span className={`rounded-full border px-2 py-px uppercase ${statePill(word)}`}>{word}</span>
+        <span className="break-all">{row.id}</span>
         {row.kind === "collision" && row.predicted && (
           <span className="rounded border border-purple/30 px-1.5 py-px text-micro uppercase text-purple">predicted</span>
         )}
-        <span className="flex-1" />
-        <span className="text-muted">{metaLine}</span>
+        <span className="text-muted">{formatAge(row.age_seconds)} old</span>
+        {row.kind === "blocker" && row.decision && row.question_state && (
+          <span data-testid="question-state" className="rounded border border-st-blocked/40 px-1.5 py-px text-micro text-st-blocked">
+            {QUESTION_LABEL[row.question_state]}
+          </span>
+        )}
       </div>
-      <h2 className="mt-2 text-[18px] font-semibold leading-snug">{rowTitle(row)}</h2>
+      <h2 className="mt-2 break-words text-[18px] font-semibold leading-snug">{rowTitle(row)}</h2>
+      {provenance && <div className="mt-1 font-mono text-meta text-faint-2">{provenance}</div>}
 
-      <div className="mt-4 flex flex-wrap gap-2" role="toolbar" aria-label="Actions">
-        {toolbarActions.map((a) => (
-          <button
-            key={a.key}
-            onClick={() => onAction(a)}
-            className={`flex h-8 items-center gap-2 rounded-md border px-3 text-small ${
-              a.primary ? "border-accent bg-accent text-bg" : "border-control text-fg-2 hover:bg-surface-3"
-            }`}
-          >
-            <kbd className={`rounded px-1 font-mono text-micro ${a.primary ? "bg-black/15" : "bg-surface-3 text-muted"}`}>
-              {a.key.toUpperCase()}
-            </kbd>
-            {a.label}
-          </button>
-        ))}
-      </div>
-      {isDecision && onAnswerText && (
-        <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} />
+      {/* 2. The context fields the design names. */}
+      <ContextFields row={row} />
+
+      {/* 3. The issue. */}
+      <Label>THE ISSUE</Label>
+      <p className="mt-1 break-words text-body leading-relaxed text-fg-2">{row.issue ?? "Not recorded"}</p>
+      {row.kind === "blocker" && row.nobody_alerted && (
+        <div data-testid="nobody-alerted" className="mt-1.5 font-mono text-micro text-st-blocked">
+          Nobody could be alerted: no one with access to this project was found.{" "}
+          <Link to={settingsPath("project/members")} className="underline">
+            Add a project owner in Settings › This project › Members
+          </Link>
+        </div>
       )}
-      <div data-testid="triage-rule" className="mt-4 border-t border-line" />
+      {row.kind === "blocker" && !row.decision && (
+        <details className="mt-2 rounded-md border border-line bg-surface px-3 py-2">
+          <summary className="cursor-pointer text-small text-muted">Full blocker text</summary>
+          <p className="mt-1.5 break-words text-small leading-relaxed text-fg-2">{row.reason || "No reason was recorded."}</p>
+        </details>
+      )}
+      {isRequest && row.body && row.body !== row.issue && (
+        <p className="mt-2 break-words text-body leading-relaxed text-fg-2">{row.body}</p>
+      )}
 
+      {/* 4. What it holds up. */}
+      <Label>WHAT IT HOLDS UP</Label>
+      <HoldsUp row={row} />
+
+      {/* 5. What moves it forward: the next step, its buttons directly under it. */}
+      <Label>WHAT MOVES IT FORWARD</Label>
+      <p className="mt-1 break-words text-body text-fg-2">{row.next_step ?? "Not recorded"}</p>
+      {row.kind === "blocker" && row.decision && (
+        <>
+          {row.question_state === "checking" && (
+            <p data-testid="checking-note" className="mt-1.5 text-small text-muted">
+              An agent is still checking the PRD, published memory and earlier decisions. You can answer now. If you do, the agent stops checking.
+            </p>
+          )}
+          <Recommendation decision={row.decision} acceptAction={acceptAction} onAction={onAction} />
+          {onAnswerText && (
+            <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} recommendedOption={rec?.option} />
+          )}
+        </>
+      )}
+      <MoveButtons actions={moveActions} onAction={onAction} />
+
+      {/* Supporting detail for the row's kind. */}
       {row.kind === "blocker" && (
         <>
-          <div className="mt-5 rounded-lg border border-st-blocked/30 bg-st-blocked/[0.07] px-3 py-2.5">
-            <div className="font-mono text-micro uppercase tracking-[0.07em] text-st-blocked">
-              {row.decision ? "AGENT ASKED" : "WHY IT'S BLOCKED"}
-            </div>
-            {row.blocks && (
-              <div data-testid="blocks-line" className="mt-1 flex items-center gap-2 text-small text-fg-2">
-                <span className="font-mono text-micro uppercase tracking-[0.07em] text-st-blocked">BLOCKS</span>
-                <span className="font-mono text-meta">{row.blocks.id}</span>
-                <span className="min-w-0 flex-1 truncate text-muted">{row.blocks.title}</span>
-                {!!row.blocks_more && <span className="font-mono text-micro text-faint-2">+{row.blocks_more} more</span>}
-              </div>
-            )}
-            {row.question_state && (
-              <div data-testid="question-state" className="mt-1 font-mono text-micro text-st-blocked">
-                {QUESTION_LABEL[row.question_state]}
-              </div>
-            )}
-            {row.nobody_alerted && (
-              <div data-testid="nobody-alerted" className="mt-1 font-mono text-micro text-st-blocked">
-                Nobody could be alerted: no one with access to this project was found.{" "}
-                <Link to={settingsPath("project/members")} className="underline">
-                  Add a project owner in Settings › This project › Members
-                </Link>
-              </div>
-            )}
-            {row.question_state === "checking" && (
-              <p data-testid="checking-note" className="mt-1 text-small text-muted">
-                An agent is still checking the PRD, published memory and earlier decisions. You can answer now. If you do, the agent stops checking.
-              </p>
-            )}
-            <p className="mt-1.5 text-body leading-relaxed text-fg-2">
-              {row.decision?.question ?? (row.reason || "No reason was recorded.")}
-            </p>
-            {row.decision && (
-              <div className="mt-2 flex flex-wrap gap-1.5" aria-label="Agent's options">
-                {row.decision.options.map((o) => (
-                  <span key={o} className="rounded-full border border-st-blocked/30 px-2.5 py-0.5 text-small text-fg-2">{o}</span>
-                ))}
-              </div>
-            )}
-          </div>
-          {row.decision && <Recommendation decision={row.decision} />}
           {row.also_questions?.map((q) => (
-            <div key={q.id} data-testid="also-question" className="mt-3 flex items-center gap-2 rounded-md border border-line bg-surface px-3 py-2 text-small">
-              <span className="min-w-0 flex-1 text-fg-2">Also waiting on a question: {q.question}</span>
+            <div key={q.id} data-testid="also-question" className="mt-3 flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface px-3 py-2 text-small">
+              <span className="min-w-0 flex-1 break-words text-fg-2">Also waiting on a question: {q.question}</span>
               <button onClick={() => onOpenRow?.(q.id)}
                 className="shrink-0 rounded border border-control px-1.5 py-px text-muted hover:text-fg">
                 Open the question
@@ -264,7 +379,7 @@ export function TriageDetail({
           {row.waiting_on && (
             <>
               <Label>WAITING ON</Label>
-              <div className="mt-1.5 flex items-center gap-2 rounded-md border border-line bg-surface px-3 py-2">
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface px-3 py-2">
                 <span className="font-mono text-meta text-fg-2">{row.waiting_on.id}</span>
                 <span className="min-w-0 flex-1 truncate text-small text-muted">{row.waiting_on.title}</span>
                 <span className={`font-mono text-micro uppercase ${statusText(row.waiting_on.status)}`}>
@@ -282,7 +397,7 @@ export function TriageDetail({
           <Label>ITEMS IN THIS CLUSTER</Label>
           <ol className="mt-1.5 divide-y divide-line overflow-hidden rounded-md border border-line bg-surface">
             {row.members.map((m, i) => (
-              <li key={m.id} className="flex items-center gap-2 px-3 py-2">
+              <li key={m.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
                 <span className="font-mono text-meta text-faint-2">{i + 1}</span>
                 <span className="font-mono text-meta text-fg-2">{m.id}</span>
                 <span className="min-w-0 flex-1 truncate text-small text-muted">{m.title}</span>
@@ -297,7 +412,7 @@ export function TriageDetail({
             <div className="font-mono text-micro uppercase tracking-[0.07em] text-st-review">
               RECOMMENDATION · {row.risk.toUpperCase()}
             </div>
-            <p className="mt-1.5 text-body leading-relaxed text-fg-2">{row.recommendation}</p>
+            <p className="mt-1.5 break-words text-body leading-relaxed text-fg-2">{row.recommendation}</p>
           </div>
           <Paths label="SHARED PATHS" paths={row.paths} />
         </>
@@ -307,24 +422,20 @@ export function TriageDetail({
 
       {row.kind === "prd_link" && <PrdLinkCard row={row} />}
 
-      {row.kind !== "blocker" && row.kind !== "collision" && row.kind !== "answered"
-        && row.kind !== "prd_link" && (
+      {isRequest && (
         <>
-          {row.body && <p className="mt-5 text-body leading-relaxed text-fg-2">{row.body}</p>}
           {row.duplicate && (
-            <>
-              <div className="mt-4 rounded-lg border border-st-next/30 bg-st-next/[0.07] px-3 py-2.5">
-                <div className="flex items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-st-next">
-                  <span aria-hidden>⧉</span>
-                  {duplicateHintCopy(row.duplicate.id, row.duplicate.score)}
-                </div>
-                <div className="mt-1.5 flex items-center gap-2">
-                  <span className="font-mono text-meta text-st-next">{row.duplicate.id}</span>
-                  <span className="min-w-0 flex-1 truncate text-small text-fg-2">{row.duplicate.title}</span>
-                  <span className="font-mono text-micro text-faint-2">{row.duplicate.status}</span>
-                </div>
+            <div className="mt-4 rounded-lg border border-st-next/30 bg-st-next/[0.07] px-3 py-2.5">
+              <div className="flex items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-st-next">
+                <span aria-hidden>⧉</span>
+                {duplicateHintCopy(row.duplicate.id, row.duplicate.score)}
               </div>
-            </>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <span className="font-mono text-meta text-st-next">{row.duplicate.id}</span>
+                <span className="min-w-0 flex-1 truncate text-small text-fg-2">{row.duplicate.title}</span>
+                <span className="font-mono text-micro text-faint-2">{row.duplicate.status}</span>
+              </div>
+            </div>
           )}
           {/* A bug lands on the maintenance line, never on a PRD (GRPH-1700): no PRD is offered. */}
           {row.suggested_prd && row.kind !== "bug" && (
@@ -340,6 +451,21 @@ export function TriageDetail({
             </div>
           )}
         </>
+      )}
+
+      <div data-testid="triage-rule" className="mt-4 border-t border-line" />
+
+      {/* 6. Snooze and escalate, last. */}
+      {tailActions.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-2">
+          {tailActions.map((a) => (
+            <button key={a.key} onClick={() => onAction(a)}
+              className="flex min-h-8 items-center gap-2 rounded-md border border-control px-3 py-1 text-small text-fg-2 hover:bg-surface-3">
+              <kbd className="rounded bg-surface-3 px-1 font-mono text-micro text-muted">{a.key.toUpperCase()}</kbd>
+              {a.label}
+            </button>
+          ))}
+        </div>
       )}
     </div>
   );
@@ -447,16 +573,29 @@ function RulingCard({ r }: { r: TriageRuling }) {
   );
 }
 
-/** The arbiter's recommendation beside the question (GRPH-3111), or that one exists and is held back. */
-function Recommendation({ decision }: { decision: NonNullable<TriageBlockerRow["decision"]> }) {
+/** The arbiter's own section above the options (GRPH-3343, was GRPH-3111): the answer, why, what
+ *  would change it, its sources and its own Accept — or that one exists and is held back, or the
+ *  arbiter declined / left it to the person. The full RulingCard content stays reachable. */
+function Recommendation({ decision, acceptAction, onAction }: {
+  decision: NonNullable<TriageBlockerRow["decision"]>;
+  acceptAction?: TriageAction;
+  onAction?: (a: TriageAction) => void;
+}) {
   const rulings = decision.rulings ?? [];
   const tries = decision.arbiter_tries ?? [];
   // Said only when both models are known and equal: the server sends `same_model` false for a blank one.
   const same = [...tries].reverse().find((t) => t.same_model);
   if (!rulings.length && !decision.arbiter_left_to_person && !same) return null;
+  const shown = rulings.filter((r) => !r.hidden);
+  const recommends = shown.some((r) => r.kind === "recommend");
+  // The arbiter's bot from its recorded model; no recorded model means no bot, not a default one.
+  const arbiterModel = shown.find((r) => r.model)?.model;
   return (
     <div data-testid="recommendation" className="mt-3 rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5">
-      <div className="font-mono text-micro uppercase tracking-[0.07em] text-purple">{rulings.length ? "RECOMMENDED BY AN AGENT" : "ARBITER"}</div>
+      <div className="flex flex-wrap items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-purple">
+        {arbiterModel && <ThemedAgentFace size={12} vendor="" model={arbiterModel} />}
+        {recommends ? "The arbiter recommends" : "The arbiter"}
+      </div>
       {rulings.map((r) => r.hidden ? (
         <p key={r.id} data-testid="ruling-hidden" className="mt-1 text-small text-fg-2">
           An agent has recommended an answer. Give yours first; the recommendation is shown after you answer.
@@ -469,6 +608,15 @@ function Recommendation({ decision }: { decision: NonNullable<TriageBlockerRow["
         <p data-testid="same-model" className="mt-1 text-small text-st-blocked">
           The arbiter and the agent that asked used the same model ({same.model}), so they may share blind spots.
         </p>
+      )}
+      {acceptAction && onAction && (
+        <button
+          onClick={() => onAction(acceptAction)}
+          className="mt-2 flex min-h-8 items-center gap-2 rounded-md border border-accent bg-accent px-3 py-1 text-small font-semibold text-bg"
+        >
+          <kbd className="rounded bg-black/15 px-1 font-mono text-micro">{acceptAction.key.toUpperCase()}</kbd>
+          {acceptAction.label}
+        </button>
       )}
     </div>
   );
