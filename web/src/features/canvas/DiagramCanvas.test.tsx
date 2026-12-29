@@ -736,6 +736,20 @@ describe("GRPH-3250 editing on the canvas", () => {
     }
   });
 
+  it("leaving the field without typing writes nothing, even when the label changed underneath", () => {
+    const writes: string[] = [];
+    const onSource = (next: string) => writes.push(next);
+    const { rerender } = render(<DiagramCanvas source={'flowchart TD\n  a["Alpha"]'} onSource={onSource} />);
+    select("a");
+    const input = screen.getByTestId("canvas-rename") as HTMLInputElement;
+    fireEvent.focus(input);
+    // Somebody else renames the box while the field is open: the field still shows Alpha.
+    rerender(<DiagramCanvas source={'flowchart TD\n  a["Beta"]'} onSource={onSource} />);
+    expect((screen.getByTestId("canvas-rename") as HTMLInputElement).value).toBe("Alpha");
+    fireEvent.blur(screen.getByTestId("canvas-rename"));
+    expect(writes).toEqual([]);
+  });
+
   it("a rename writes when the typed text differs from the label the field showed", () => {
     const writes: string[] = [];
     render(<DiagramCanvas source={'flowchart TD\n  a["Alpha"]'} onSource={(next) => writes.push(next)} />);
