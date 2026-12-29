@@ -2063,18 +2063,24 @@ def _refused_reruns(logged: set, item: str, head: str) -> int:
     return n
 
 
-def _actions_running(repo: Path, branch: str) -> bool:
-    """True when an Actions job on the branch's PR has not finished. Unreadable is False."""
+def _actions_jobs(repo: Path, branch: str) -> list[dict]:
+    """Actions jobs on the branch's PR, or an empty list when the rollup is unreadable."""
     from . import propose
     try:
         done = propose._pr_view(repo, branch, "statusCheckRollup")
         if done.returncode != 0:
-            return False
+            return []
         rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
     except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-    return any(isinstance(check, dict) and propose.is_actions_job(check)
-               and propose._check_verdict(check) in propose._RUNNING for check in rollup)
+        return []
+    if not isinstance(rollup, list):
+        return []
+    return [check for check in rollup if isinstance(check, dict) and propose.is_actions_job(check)]
+
+
+def _actions_running(jobs: list[dict]) -> bool:
+    from . import propose
+    return any(propose._check_verdict(check) in propose._RUNNING for check in jobs)
 
 
 def _rerun_refused(repo: Path, branch: str, item: str, head: str, logged: set,
@@ -2086,7 +2092,7 @@ def _rerun_refused(repo: Path, branch: str, item: str, head: str, logged: set,
     head gets `RERUN_REFUSED_LIMIT` refusals before the drain stops asking. A refusal never
     counts as a rerun.
     """
-    running = _actions_running(repo, branch)
+    running = _actions_running(_actions_jobs(repo, branch))
     n = _refused_reruns(logged, item, head)
     if not running:
         n += 1
@@ -2206,7 +2212,8 @@ def _was_killed(log: str, verdict: str) -> bool:
     return bool(ends) and not (failed and failed.start() < min(ends))
 
 
-def killed_red_jobs(repo: Path, branch: str, logs: dict | None = None) -> dict[str, str]:
+def killed_red_jobs(repo: Path, branch: str, logs: dict | None = None, *,
+                    checks: list[dict] | None = None) -> dict[str, str]:
     """`{job id: check_name}` of the killed jobs when nothing else is red, else {} (GRPH-3209).
 
     The gate job is red with them and is left out: GitHub reruns it after the job it needs. A
@@ -2215,17 +2222,10 @@ def killed_red_jobs(repo: Path, branch: str, logs: dict | None = None) -> dict[s
     """
     from . import propose
     logs = {} if logs is None else logs
-    try:
-        done = propose._pr_view(repo, branch, "statusCheckRollup")
-        if done.returncode != 0:
-            return {}
-        rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return {}
     killed: dict[str, str] = {}
-    for check in rollup:
-        if not isinstance(check, dict) or not propose.is_actions_job(check):
-            continue
+    if checks is None:
+        checks = _actions_jobs(repo, branch)
+    for check in checks:
         verdict = propose._check_verdict(check)
         if verdict in propose._PASSING | propose._RUNNING:
             continue
@@ -2294,57 +2294,18 @@ def _killed_rerun_record(planner: Graphban, item: str, head: str,
     return asks, taken, refused, rerun_ids
 
 
-def _recorded_rerun_still_open(repo: Path, branch: str, rerun_ids: dict[str, str],
-                              logs: dict) -> bool:
-    """True when a recorded rerun is not yet a finished second red (GRPH-3333).
-
-    The rollup's job ids are compared without needing a log. The id the rerun asked for,
-    still listed, with that log unreadable, is the old attempt. A job still running is the
-    rerun in progress, including while the gate from the attempt it replaced stays red.
-    A log that was read and is not that unreadable old attempt is a finished one: this
-    returns False so the caller can bounce it. An unreadable rollup is False — the caller
-    already treats a missing record as a wait, and a missing rollup stays the red it was.
-    """
+def _recorded_rerun_still_open(checks: list[dict], rerun_ids: dict[str, str]) -> bool:
+    """A running job or a red job from the old attempt prevents a second red (GRPH-3333)."""
     from . import propose
-    try:
-        done = propose._pr_view(repo, branch, "statusCheckRollup")
-        if done.returncode != 0:
-            return False
-        rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-    if not isinstance(rollup, list):
-        return False
-    running = False
-    unread = 0
-    readable_recorded = 0
-    for check in rollup:
-        if not isinstance(check, dict) or not propose.is_actions_job(check):
-            continue
-        verdict = propose._check_verdict(check)
-        if verdict in propose._RUNNING:
-            running = True
-            continue
-        if verdict in propose._PASSING:
-            continue
-        recorded = rerun_ids.get(check_name(check))
-        m = _JOB_ID.search(str(check.get("detailsUrl") or check.get("targetUrl") or ""))
-        if not recorded or not m or m.group(1) != recorded:
-            continue
-        jid = m.group(1)
-        try:
-            got = logs.get(jid) or read_job_log(repo, jid)
-        except (OSError, subprocess.SubprocessError):
-            unread += 1
-            continue
-        logs[jid] = got
-        if got.returncode != 0:
-            unread += 1
-            continue
-        readable_recorded += 1
-    if unread and not readable_recorded:
+    if _actions_running(checks):
         return True
-    return running
+    for check in checks:
+        if propose._check_verdict(check) in propose._PASSING:
+            continue
+        m = _JOB_ID.search(str(check.get("detailsUrl") or check.get("targetUrl") or ""))
+        if m and m.group(1) == rerun_ids.get(check_name(check)):
+            return True
+    return False
 
 
 def _note_killed_rerun(planner: Graphban, item: str, head: str, n: int, what: str,
@@ -2375,7 +2336,8 @@ def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, he
     """
     if not branch:
         return ""
-    jobs = killed_red_jobs(repo, branch, logs)
+    checks = _actions_jobs(repo, branch)
+    jobs = killed_red_jobs(repo, branch, logs, checks=checks)
     record = _killed_rerun_record(planner, item, head, logged)
     if record is None:
         if not jobs:
@@ -2391,33 +2353,18 @@ def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, he
         taken = {k[3] for k in logged if k[:3] == ("ci_flake_taken", item, head)}
     spent = (f"The failed CI job was already rerun once at this head ({', '.join(sorted(taken))}), "
              "and the head is red again.") if taken else ""
-    if not jobs:
-        # `killed_red_jobs` is {} when a log 404s, and when the only finished red job is the
-        # gate. Either used to return `spent` here, before the recorded ids or a job still
-        # running were looked at, so the head was "red again" while the rerun had not finished.
-        if spent and _recorded_rerun_still_open(repo, branch, rerun_ids, logs):
+    if not jobs or (taken and not names <= refused):
+        # Check the whole rollup even when a log 404s or one job has already finished red.
+        if spent and _recorded_rerun_still_open(checks, rerun_ids):
             _say_once(logged, "review_ci_killed_waits", item, head,
-                      f"{item}: the rerun asked at {head[:12]} has not finished; the job it "
-                      "reran is still the one listed or a job of that rerun is still running, "
-                      "so the head waits")
-            return RERUN_WAITS
-        return spent
-    if taken and not names <= refused:
-        # GRPH-3333: "red again" is only the rerun's OWN attempt, finished. For some seconds
-        # after a rerun is accepted the check list still shows the job it reran, under the
-        # same job id; reading that old attempt again is not a second red, so the head waits.
-        # A red job id the rerun did not ask for is the new attempt, and its red is the bounce.
-        now = {jid for jid, n in jobs.items() if n in taken}
-        if now and now <= set(rerun_ids.values()):
-            _say_once(logged, "review_ci_killed_waits", item, head,
-                      f"{item}: the rerun asked at {head[:12]} has not reported yet; the check "
-                      f"list still shows the job it reran ({', '.join(sorted(jobs[j] for j in now))}), "
+                      f"{item}: the rerun asked at {head[:12]} has not finished; the check list "
+                      "still shows an old job id or an Actions job is still running, "
                       "so the head waits")
             return RERUN_WAITS
         return spent
     if _refused_reruns(logged, item, head) >= RERUN_REFUSED_LIMIT:
         return spent
-    if _actions_running(repo, branch):
+    if _actions_running(checks):
         # GitHub refuses a rerun in a run still in progress, and a job still running can yet
         # name a failed test.
         _say_once(logged, "review_ci_killed_waits", item, head,

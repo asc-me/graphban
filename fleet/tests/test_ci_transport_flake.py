@@ -18,13 +18,10 @@ GRPH-3213: the builder-blocked path takes the same rerun. Sabotage: drop the rer
 `_apply_builder_ci_blockers` and `test_a_builder_blocked_killed_or_flaked_head_...` fails.
 
 GRPH-3333: "red again" is only the rerun's own attempt, finished. Sabotage: drop the
-`now <= set(rerun_ids.values())` wait in `_rerun_killed_jobs` and
-`test_the_old_attempt_still_listed_after_the_rerun_waits` fails; drop the ` jobs {...}` suffix
-from `_note_killed_rerun` and the restarted-drain wait test fails; make the wait unconditional
-(ignore the job ids) and `test_the_reruns_own_attempt_killed_again_bounces` fails; drop the
-`_recorded_rerun_still_open` wait in the `if not jobs` branch and
-`test_an_unreadable_log_on_the_recorded_job_waits` plus
-`test_a_running_rerun_waits_while_the_old_gate_is_red` fail.
+job id comparison in `_recorded_rerun_still_open` and the old-attempt and unreadable-log tests
+fail. Drop the ` jobs {...}` suffix from `_note_killed_rerun` and the restarted-drain wait test
+fails. Make the wait unconditional and `test_the_reruns_own_attempt_killed_again_bounces` fails.
+Check running jobs only when no killed job was found and the running-sibling test fails.
 """
 from __future__ import annotations
 
@@ -296,6 +293,7 @@ def test_any_red_after_the_rerun_is_bounced_and_says_so(monkeypatch, second):
     box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
     read = box.drain()
     read()
+    box.new_attempt()
     box.jobs["tests"][1] = second
     assert read() == BOUNCED
     assert box.reruns == ["tests"]
@@ -533,6 +531,41 @@ def test_an_unreadable_log_on_the_recorded_job_waits(monkeypatch):
     assert box.reruns == ["tests"]
     assert box.drain()() == WAITS  # a restarted drain reads the same ids off the item
     assert not box.bounces
+
+
+def test_an_unreadable_old_job_waits_beside_a_readable_old_job(monkeypatch):
+    box = _real_rollup(monkeypatch, one=STEP_STOPPED, two=STEP_STOPPED, CI=GATE)
+    read = box.drain()
+    assert read() == WAITS
+    box.unreadable = {"one"}
+    assert read() == WAITS
+    assert box.drain()() == WAITS
+    assert not box.bounces
+    assert box.reruns == ["one", "two"]
+
+    box.new_attempt()
+    box.unreadable.clear()
+    box.jobs["one"][1] = REAL
+    assert read() == BOUNCED
+    assert len(box.bounces) == 1
+    assert "tests/x.py::t1" in box.bounces[0]
+
+
+def test_a_killed_rerun_waits_for_its_running_sibling(monkeypatch):
+    box = _real_rollup(monkeypatch, one=STEP_STOPPED, two=STEP_STOPPED, CI=GATE)
+    read = box.drain()
+    assert read() == WAITS
+    box.new_attempt()
+    box.jobs["two"][0] = ""
+    assert read() == WAITS
+    assert box.drain()() == WAITS
+    assert not box.bounces
+    assert box.reruns == ["one", "two"]
+
+    box.jobs["two"][0] = "SUCCESS"
+    assert read() == BOUNCED
+    assert len(box.bounces) == 1
+    assert "head is red again" in box.bounces[0]
 
 
 def test_a_running_rerun_waits_while_the_old_gate_is_red(monkeypatch):
