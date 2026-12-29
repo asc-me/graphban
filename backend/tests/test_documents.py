@@ -1863,6 +1863,106 @@ def test_an_idea_under_another_prd_s_newer_draft_is_still_edited_and_linked_as_t
         _idea(db, pid, "## Flow\nno idea here")
 
 
+# ---- GRPH-3262 (PRD-156): the type tag must fit the drawing to link as a spec ----
+
+
+def _mm(inner):
+    return "```mermaid\n" + inner + "```\n"
+
+
+_FLOW = "flowchart LR\n  A-->B\n"
+_MINDMAP = "mindmap\n  root((x))\n"
+
+
+def test_a_mixed_document_is_refused_a_link_and_links_once_the_mind_map_is_removed(db, pid):
+    """Acceptance: a flowchart tagged User flow plus a mind map is refused a link; the
+    flowchart alone links once the mind map is moved out."""
+    mixed = "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW) + _mm(_MINDMAP)
+    _idea(db, pid, mixed)
+    prd = prd_svc.create_prd(db, title="Mixed spec", project_id=pid, body=BODY)
+    with pytest.raises(errors.Validation, match="mind map"):
+        docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    # The refusal left the idea an idea: nothing was adopted.
+    assert all(r.status == docs.IDEA for r in _history(db, pid, "auth-flow"))
+
+    _idea(db, pid, "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW))
+    linked = docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    assert linked["status"] == docs.DRAFT and linked["prd_id"] == prd.id
+
+
+def test_the_same_flowchart_links_only_with_a_spec_type_tag(db, pid):
+    """Acceptance: no tag, Freeform and an unknown tag are each refused a link; User flow
+    is accepted. A missing tag is never a spec type."""
+    prd = prd_svc.create_prd(db, title="Tag gate", project_id=pid, body=BODY)
+    for inner in (_FLOW, "%% type: freeform\n" + _FLOW, "%% type: bogus\n" + _FLOW):
+        _idea(db, pid, "## Flow\n" + _mm(inner), slug="gate")
+        with pytest.raises(errors.Validation):
+            docs.link_spec(db, project_id=pid, slug="gate", prd_id=prd.id)
+    _idea(db, pid, "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW), slug="gate")
+    linked = docs.link_spec(db, project_id=pid, slug="gate", prd_id=prd.id)
+    assert linked["status"] == docs.DRAFT and linked["prd_id"] == prd.id
+
+
+def test_put_draft_refuses_an_idea_only_body(db, pid):
+    """The draft write is gated too: a mind-map body cannot start a spec from a PRD."""
+    prd = prd_svc.create_prd(db, title="Draft gate", project_id=pid, body=BODY)
+    with pytest.raises(errors.Validation, match="mind map"):
+        docs.put_document(db, project_id=pid, kind="system_spec",
+                          body="## Flow\n" + _mm(_MINDMAP), title="Mind", slug="draft-gate",
+                          prd_id=prd.id, created_by=PERSON)
+    ok = docs.put_document(db, project_id=pid, kind="system_spec",
+                           body="## Flow\n" + _mm("%% type: user-flow\n" + _FLOW),
+                           title="Flow", slug="draft-gate", prd_id=prd.id, created_by=PERSON)
+    assert ok["status"] == docs.DRAFT
+
+
+def test_a_linked_draft_saved_with_a_mind_map_is_stored_and_stays_a_draft(db, pid):
+    """P156: a mind map added to a linked draft holds the grill until it is removed —
+    the save is stored as the next minor version, not refused. So is a tag changed to
+    Freeform until it is changed back."""
+    prd = prd_svc.create_prd(db, title="Linked saves", project_id=pid, body=BODY)
+    flow = "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW)
+    linked = docs.put_document(db, project_id=pid, kind="system_spec", body=flow,
+                               title="Flow", slug="linked-saves", prd_id=prd.id,
+                               created_by=PERSON)
+    assert linked["status"] == docs.DRAFT and linked["spec_version"] == "0.1"
+    saved = docs.put_document(db, project_id=pid, kind="system_spec",
+                              body=flow + _mm(_MINDMAP), title="Flow", slug="linked-saves",
+                              prd_id=prd.id, created_by=PERSON, base=linked["spec_version"])
+    assert saved["status"] == docs.DRAFT and saved["prd_id"] == prd.id
+    assert saved["spec_version"] == "0.2" and saved["version"] == linked["version"] + 1
+    assert "mindmap" in docs.body_text(_history(db, pid, "linked-saves")[-1])
+    retagged = docs.put_document(db, project_id=pid, kind="system_spec",
+                                 body="## Flow\n" + _mm("%% type: freeform\n" + _FLOW),
+                                 title="Flow", slug="linked-saves", prd_id=prd.id,
+                                 created_by=PERSON, base=saved["spec_version"])
+    assert retagged["status"] == docs.DRAFT and retagged["spec_version"] == "0.3"
+
+
+def test_one_call_links_a_spec_when_the_save_removes_the_idea_only_block(db, pid):
+    """The gate checks the text that will become the draft, not the idea's old text:
+    an idea holding a mind map links in the same call that saves a body without it."""
+    prd = prd_svc.create_prd(db, title="One call", project_id=pid, body=BODY)
+    mixed = "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW) + _mm(_MINDMAP)
+    idea = _idea(db, pid, mixed, slug="one-call")
+    clean = "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW)
+    linked = docs.put_document(db, project_id=pid, kind="system_spec", body=clean,
+                               title="Auth flow", slug="one-call", prd_id=prd.id,
+                               created_by=PERSON, base=idea["spec_version"])
+    assert linked["status"] == docs.DRAFT and linked["prd_id"] == prd.id
+    rows = _history(db, pid, "one-call")
+    assert all(r.status == docs.DRAFT and r.prd_id == prd.id for r in rows)
+    assert "mindmap" not in docs.body_text(rows[-1])
+    # The same call with the mind map still in the body is refused: the gate reads the
+    # text being saved, and nothing is adopted.
+    _idea(db, pid, mixed, slug="one-call-bad")
+    with pytest.raises(errors.Validation, match="mind map"):
+        docs.put_document(db, project_id=pid, kind="system_spec", body=mixed,
+                          title="Auth flow", slug="one-call-bad", prd_id=prd.id,
+                          created_by=PERSON)
+    assert all(r.status == docs.IDEA for r in _history(db, pid, "one-call-bad"))
+
+
 # ---- GRPH-3293: unlink is reachable — a REST route and put_document unlink=true ----
 
 
@@ -2013,3 +2113,119 @@ def test_every_unlink_advice_names_a_call_that_exists(db, pid):
             assert tool in TOOL_HANDLERS, f"{tool} has no handler"
             assert "unlink" in entry["inputSchema"]["properties"], \
                 f"{tool} does not take unlink"
+
+
+# ---- GRPH-3299: a draft save needs a body; unlink takes none ----
+
+
+def _write_key(client, auth, name):
+    return {"X-API-Key": client.post("/api/api-keys", json={"name": name},
+                                     headers=auth).json()["plaintext"]}
+
+
+def _refused(res):
+    out = res.json()
+    return "error" in out or out.get("result", {}).get("isError")
+
+
+def test_mcp_put_document_refuses_a_missing_body_on_a_held_draft(client, auth, db, pid):
+    """Acceptance: no body — absent, empty or whitespace-only — on a PRD that already
+    holds a draft is a validation error naming the body, not a success returning the old
+    draft. Nothing is stored."""
+    first, locked, a, b, da, dbb = _two_prds_on_a_locked_spec(db, pid)
+    before = _snap(db, pid)
+    h = _write_key(client, auth, "body-held")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow", "prd_id": a.id}
+    for i, extra in enumerate(({}, {"body": ""}, {"body": " \n\t"})):
+        res = _mcp(client, h, "put_document", {**args, **extra}, i + 1)
+        assert _refused(res), res.text
+        assert "body" in res.text
+        db.expire_all()
+        assert _snap(db, pid) == before
+
+
+def test_mcp_put_document_refuses_a_missing_body_on_a_locked_spec(client, auth, db, pid):
+    """Acceptance: no body on a locked spec opens no draft copied from the locked text —
+    the call that used to return a fresh 1.1 is refused and the rows are unchanged."""
+    first, locked = _locked_at_1_0(db, pid)
+    b = prd_svc.create_prd(db, title="Change B", project_id=pid, body=BODY)
+    before = _snap(db, pid)
+    h = _write_key(client, auth, "body-locked")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow", "prd_id": b.id}
+    for i, extra in enumerate(({}, {"body": ""}, {"body": "  \n"})):
+        res = _mcp(client, h, "put_document", {**args, **extra}, i + 1)
+        assert _refused(res), res.text
+        assert "body" in res.text
+        db.expire_all()
+        assert _snap(db, pid) == before
+
+
+def test_mcp_put_document_refuses_a_missing_body_that_would_link_an_idea(client, auth, db, pid):
+    """Acceptance: no body does not silently link an idea either. Linking without new
+    text stays possible through the path the tool description names: send the current
+    text, which keeps the row's id, number and text."""
+    idea = _idea(db, pid, "## Flow\nkeep me")
+    prd = prd_svc.create_prd(db, title="Link no text", project_id=pid, body=BODY)
+    before = _snap(db, pid)
+    h = _write_key(client, auth, "body-link")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow", "prd_id": prd.id}
+    res = _mcp(client, h, "put_document", args)
+    assert _refused(res), res.text
+    assert "body" in res.text
+    db.expire_all()
+    assert _snap(db, pid) == before  # the idea is still an idea
+
+    entry = next(t for t in TOOLS if t["name"] == "put_document")
+    assert "current text" in entry["description"]  # the description names the link path
+    ok = _mcp(client, h, "put_document", {**args, "body": "## Flow\nkeep me"}, 2)
+    assert not _refused(ok), ok.text
+    linked = ok.json()["result"]["structuredContent"]
+    assert linked["id"] == idea["id"] and linked["status"] == docs.DRAFT
+    assert linked["prd_id"] == prd.id and linked["version"] == idea["version"]
+    assert linked["content_hash"] == idea["content_hash"]
+
+
+def test_mcp_put_document_refuses_unlink_with_a_body(client, auth, db, pid):
+    """Acceptance: unlink=true with a non-empty body is refused saying the two cannot be
+    combined, and nothing changes. A whitespace-only body is no body: unlink still works
+    as it did in 2026.12.89."""
+    first, locked, a, b, da, dbb = _two_prds_on_a_locked_spec(db, pid)
+    before = _snap(db, pid)
+    h = _write_key(client, auth, "body-unlink")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow",
+            "prd_id": a.id, "unlink": True}
+    res = _mcp(client, h, "put_document", {**args, "body": "## Flow\nnew text"})
+    assert _refused(res), res.text
+    assert "cannot be combined" in res.text
+    db.expire_all()
+    assert _snap(db, pid) == before  # the draft is still a draft
+
+    ok = _mcp(client, h, "put_document", {**args, "body": "  "}, 2)
+    assert not _refused(ok), ok.text
+    back = ok.json()["result"]["structuredContent"]
+    assert back["id"] == da["id"] and back["status"] == docs.IDEA and back["prd_id"] is None
+
+
+def test_rest_idea_save_refuses_a_missing_or_empty_body(client, auth, db, pid):
+    """Acceptance: PUT /api/specs/ideas already refuses a missing body (a required field)
+    and an empty or whitespace-only one (put_idea's refusal). Nothing is stored."""
+    base = {"project_id": pid, "slug": "auth-flow", "title": "Auth flow"}
+    missing = client.put("/api/specs/ideas", headers=auth, json=base)
+    assert missing.status_code == 422
+    for body in ("", " \n\t"):
+        res = client.put("/api/specs/ideas", headers=auth, json={**base, "body": body})
+        assert res.status_code == 422 and "body" in res.text
+    assert _snap(db, pid) == []
+
+
+def test_rest_unlink_refuses_a_body_sent_with_unlink(client, auth, db, pid):
+    """Acceptance: POST /api/specs/unlink refuses a body sent with unlink (extra fields
+    are forbidden), the same combination the MCP tool refuses. Nothing changes."""
+    first, locked, a, b, da, dbb = _two_prds_on_a_locked_spec(db, pid)
+    before = _snap(db, pid)
+    res = client.post("/api/specs/unlink", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "prd_id": a.id,
+        "body": "## Flow\nnew text"})
+    assert res.status_code == 422, res.text
+    db.expire_all()
+    assert _snap(db, pid) == before

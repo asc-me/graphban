@@ -38,6 +38,13 @@ Boxes and connections are read for flowcharts, state diagrams and ER diagrams, w
 the full Mermaid grammar. A line of one of these that is not read here is listed in
 `DiagramText.unread`, and then a step or a group is not checked against the names: a
 problem names "a name that does not exist" only when every line was read.
+
+The type tag (GRPH-3262, PRD-156 "Specs and PRDs"). A `%% type: auth-flow` line says what
+a diagram is for; the drawing does not. `read_diagram` reads it into `DiagramText.type_tag`,
+and `idea_only_blocks` answers which blocks of a body can never be a spec: a mind map, a
+freeform sketch, a block with no tag or a tag nobody knows (both Freeform), and a tag that
+does not fit the drawing. Only a system spec is gated by this; a PRD body, an item or a
+reference document holds any diagram, tagged or not.
 """
 from __future__ import annotations
 
@@ -118,6 +125,7 @@ _FLOW_LINE = re.compile(r'^flow\s+"([^"]+)"\s*$')
 _STEP_LINE = re.compile(
     rf"^(\d+)\.\s*(?:\((\w+)\)\s*)?({_NAME})\s*>\s*({_NAME})\s*:\s*(\S.*)$")
 _BASE_LINE = re.compile(r"^base\s*:\s*(\S.*?)\s*$")
+_TYPE_LINE = re.compile(r"^type\s*:\s*(\S+)\s*$")
 # Possessive `\s*+`: two plain `\s*` around the optional title re-split a long run
 # of spaces on every backtrack when the colon is absent, which is quadratic.
 _GROUP_LINE = re.compile(rf'^(group|lane)\s+({_NAME})\s*+(?:"([^"]*)")?\s*+:\s*(.*)$')
@@ -125,7 +133,7 @@ _SECTION_LINE = re.compile(r'^section\s+"([^"]+)"\s*$')
 _SECTION_WORD = re.compile(r"^section\b")
 _SEQ_OPEN = re.compile(r"^(?:alt|opt|loop|par|critical|break|rect|box)\b")
 _SEQ_END = re.compile(r"^end\b")
-_KEYWORD = re.compile(r"^(?:flow|base|group|lane)\b|^\d+\.")
+_KEYWORD = re.compile(r"^(?:flow|base|group|lane|type)\b|^\d+\.")
 _STATE_END = rf"(\[\*\]|{_NAME})(?::::{_NAME})?"
 _STATE_EDGE = re.compile(rf"^{_STATE_END}\s*-->\s*{_STATE_END}\s*(?::.*)?$")
 _STATE_ALIAS = re.compile(rf'^state\s+"[^"]*"\s+as\s+({_NAME})\s*\{{?$')
@@ -191,6 +199,8 @@ class DiagramText:
     groups: dict[str, Group] = field(default_factory=dict)
     flows: list[Flow] = field(default_factory=list)
     base: str | None = None
+    # The `%% type:` tag (GRPH-3262), as written. None when the block carries no type line.
+    type_tag: str | None = None
     # The lines of a read type that could not be read. Mermaid may still draw them, so a
     # box or connection can be missing from `boxes` and `connections`.
     unread: list[int] = field(default_factory=list)
@@ -612,6 +622,13 @@ def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]],
             else:
                 d.base = m.group(1)
             continue
+        m = _TYPE_LINE.match(text)
+        if m:
+            if d.type_tag is not None:
+                d.problem(lineno, "the diagram names a second type")
+            else:
+                d.type_tag = m.group(1)
+            continue
         m = _GROUP_LINE.match(text)
         if m:
             word = m.group(1)
@@ -703,4 +720,104 @@ def diagram_problems(body: str | None) -> list[dict]:
                                 "line": fence.start + 1 + p["line"]})
         if reason:
             out.append({"block": position, "lang": fence.lang, "reason": reason})
+    return out
+
+
+# ---------------------------------------------------------------------------------------
+# The type tag (GRPH-3262, PRD-156 "Specs and PRDs"). The tag says what a diagram is for;
+# the drawing does not. A spec type can become a spec only when its tag fits the drawing.
+# Mind map and freeform are always ideas. No tag, or a tag nobody knows, means Freeform.
+# ---------------------------------------------------------------------------------------
+
+#: Types that can become a spec when the tag fits the drawing.
+SPEC_TYPE_TAGS = frozenset({"user-flow", "auth-flow", "logic-flow", "architecture", "data-model"})
+#: Types that are always an idea, whatever the drawing.
+IDEA_TYPE_TAGS = frozenset({"mind-map", "freeform"})
+ALL_TYPE_TAGS = SPEC_TYPE_TAGS | IDEA_TYPE_TAGS
+
+# The drawing families each spec type may be drawn as. Freeform fits any drawing, so it is
+# not listed; it is always an idea anyway.
+_TYPE_DRAWINGS = {
+    "user-flow": frozenset({"flowchart", "journey"}),
+    "auth-flow": frozenset({"sequence", "flowchart", "state"}),
+    "logic-flow": frozenset({"flowchart", "state", "sequence"}),
+    "architecture": frozenset({"flowchart", "architecture", "c4"}),
+    "data-model": frozenset({"er", "class"}),
+    "mind-map": frozenset({"mindmap"}),
+}
+
+
+def _drawing_family(word: str) -> str:
+    """The drawing family of a Mermaid first word, for the tag-fit check."""
+    w = (word or "").lower()
+    if w in ("flowchart", "graph"):
+        return "flowchart"
+    if w == "journey":
+        return "journey"
+    if w == "sequencediagram":
+        return "sequence"
+    if w in ("statediagram", "statediagram-v2"):
+        return "state"
+    if w == "erdiagram":
+        return "er"
+    if w in ("classdiagram", "classdiagram-v2"):
+        return "class"
+    if w in ("architecture", "architecture-beta"):
+        return "architecture"
+    if w.startswith("c4"):
+        return "c4"
+    if w == "mindmap":
+        return "mindmap"
+    return w
+
+
+def _classify_block(lang: str, inner: str) -> tuple[str, str | None, bool, str]:
+    """`(drawing, tag, idea_only, reason)` for one diagram block. `reason` names the drawing
+    and the tag when the block is an idea; it is empty when the block can be a spec."""
+    if lang == "sketch":
+        return "sketch", None, True, "a freeform sketch is always an idea"
+    d = read_diagram(inner)
+    word = d.type
+    family = _drawing_family(word)
+    tag = d.type_tag
+    if family == "mindmap":
+        if tag is not None and tag != "mind-map":
+            return family, tag, True, (
+                f"drawn as a mind map but tagged {tag!r}: the tag does not fit the drawing, "
+                "and a mind map is always an idea")
+        return family, tag, True, "a mind map is always an idea"
+    if tag is None:
+        return family, None, True, (
+            f"drawn as {word!r} with no type tag; no tag means Freeform, which is always an idea")
+    if tag not in ALL_TYPE_TAGS:
+        return family, tag, True, (
+            f"drawn as {word!r} with unknown type tag {tag!r}; it stays Freeform, "
+            "which is always an idea")
+    if tag in IDEA_TYPE_TAGS:
+        return family, tag, True, f"type {tag!r} is always an idea"
+    if family not in _TYPE_DRAWINGS[tag]:
+        return family, tag, True, (
+            f"drawn as {word!r} but tagged {tag!r}: the tag does not fit the drawing")
+    return family, tag, False, ""
+
+
+def idea_only_blocks(body: str | None) -> list[dict]:
+    """One `{block, lang, drawing, tag, reason}` per diagram block that can never be a spec,
+    in body order (GRPH-3262). `block` counts diagram blocks from 1, as `diagram_problems`
+    does. Empty: every diagram block was checked and its type can be a spec.
+
+    A mind map, a freeform sketch, a block with no tag or a tag nobody knows (both Freeform),
+    and a tag that does not fit the drawing are all ideas. Only a system spec is gated by
+    this; a PRD body, an item or a reference document holds any diagram, tagged or not.
+    """
+    out: list[dict] = []
+    position = 0
+    for fence in _fences(body or ""):
+        if fence.lang not in DIAGRAM_LANGS:
+            continue
+        position += 1
+        drawing, tag, idea_only, reason = _classify_block(fence.lang, fence.inner)
+        if idea_only:
+            out.append({"block": position, "lang": fence.lang, "drawing": drawing,
+                        "tag": tag, "reason": reason})
     return out

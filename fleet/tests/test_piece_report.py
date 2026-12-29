@@ -170,7 +170,7 @@ def test_the_watch_loop_and_both_reaps_look_at_the_pieces(monkeypatch):
 
     def reap(*_a, **_k):
         order.append("reap")
-        raise Stop
+        raise RuntimeError("reap interrupted")
 
     monkeypatch.setattr(supervisor.wt_mod, "reap_held", reap)
     monkeypatch.setattr(supervisor, "_repo_of", lambda child: child.worktree)
@@ -190,8 +190,8 @@ def test_the_watch_loop_and_both_reaps_look_at_the_pieces(monkeypatch):
     with pytest.raises(Stop):
         supervisor.watch_tick(wave, [], None, None)
     supervisor._reap_exited(wave, [child()])
-    with pytest.raises(Stop):
-        supervisor._reap_all(wave, [child()])
+    supervisor._reap_all(wave, [child()])
+    assert wave.failures == ["b: reap failed (reap interrupted)"] * 2
     assert order == ["keep", "final", "reap", "final", "reap"]
 
 

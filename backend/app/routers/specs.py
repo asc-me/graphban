@@ -6,7 +6,7 @@ record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
 `design_sets.compile_prompts`, `documents.put_idea` and `documents.unlink_spec`.
 """
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -120,6 +120,9 @@ def put_idea(body: IdeaIn, db: Session = Depends(get_db),
 
 
 class UnlinkIn(BaseModel):
+    # A body sent with unlink is refused, not dropped (GRPH-3299) — the MCP tool
+    # refuses the same combination.
+    model_config = ConfigDict(extra="forbid")
     project_id: str
     slug: str
     prd_id: str
@@ -130,7 +133,9 @@ def unlink_spec(body: UnlinkIn, db: Session = Depends(get_db),
                 user: User = Depends(get_current_user)):
     """Unlink one PRD's live drafts of one system spec (GRPH-3293): they are ideas again,
     with text, number and history unchanged. Another PRD's drafts and every locked version
-    stay as they are. Same write permission as saving an idea."""
+    stay as they are. Same write permission as saving an idea. Extra fields are refused
+    (422): a `body` sent with unlink is the same combination the MCP tool refuses
+    (GRPH-3299)."""
     authz.require_writable(db, user.id, body.project_id)
     return _call(docs_svc.unlink_spec, db, project_id=body.project_id, slug=body.slug,
                  prd_id=body.prd_id)

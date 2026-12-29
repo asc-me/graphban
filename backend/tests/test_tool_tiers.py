@@ -460,7 +460,11 @@ CORE_TOKENS = 9834  # GRPH-3113: -5, search_items also matches a question subjec
 # prd 3890 -> 3907 (GRPH-3293): `put_document` gains `unlink` and `body` leaves `required`
 # (an unlink carries no body). The whole bill is this tier; CORE_TOKENS does not move.
 # MEASURED_TOKENS 21178 -> 21195 with it.
-TIER_TOKENS = {"prd": 3907, "codegraph": 1819, "fleet": 2302, "misc": 3328}
+# prd 3907 -> 3919 (GRPH-3299): `put_document` says a save needs a body, names the no-edit
+# link path (send the current text) and that unlink takes no body; paid by trimming its own
+# description. The whole bill is this tier; CORE_TOKENS does not move.
+# MEASURED_TOKENS 21195 -> 21206 with it.
+TIER_TOKENS = {"prd": 3919, "codegraph": 1819, "fleet": 2302, "misc": 3328}
 # misc 3329 -> 3328: `propose_rule` says a `change` may loosen, paid inside its description.
 # misc 3113 -> 3317 (GRPH-3107): `recommend_ruling`, the arbiter's recommendation.
 # misc 2975 -> 3114 (GRPH-3048): `request_review`. 3114 -> 3113 (GRPH-3049): `summary`, a
