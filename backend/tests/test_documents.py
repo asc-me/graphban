@@ -1435,9 +1435,11 @@ def test_two_prds_drafting_from_1_0_first_takes_2_0_second_holds_then_rebases_to
     newest = _history(db, pid, "auth-flow")[-1]
     assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (3, 0)
     assert specs_svc.prd_facts(db, pid, second.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "1.0", "produces": "2.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "1.0",
+         "version": "2.0", "live_version": "3.0", "behind": 1}]
     assert specs_svc.prd_facts(db, pid, third.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "2.0", "produces": "3.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "2.0",
+         "version": "3.0", "live_version": "3.0", "behind": 0}]
 
 
 def test_a_prd_opens_a_draft_from_an_approved_spec_and_a_rebaseline_does_the_same(db, pid):
@@ -1470,7 +1472,8 @@ def test_approval_of_a_draft_identical_to_its_base_makes_no_version_and_records_
     and is recorded as relying on the base. The changed case records what it produced."""
     first, locked = _locked_at_1_0(db, pid)
     assert specs_svc.prd_facts(db, pid, first.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": None, "produces": "1.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": None,
+         "version": "1.0", "live_version": "1.0", "behind": 0}]
     second = prd_svc.create_prd(db, title="No change", project_id=pid, body=BODY)
     same = _save_draft(db, pid, second, "## Flow\nv1", base="1.0")
     assert same["spec_version"] == "1.1" and same["status"] == docs.DRAFT
@@ -1481,7 +1484,8 @@ def test_approval_of_a_draft_identical_to_its_base_makes_no_version_and_records_
     assert len(rows) == count  # no new major version
     assert [r for r in rows if r.status == docs.LOCKED] == [locked]
     assert specs_svc.prd_facts(db, pid, second.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "1.0", "produces": None}]
+        {"project": pid, "slug": "auth-flow", "relation": "relies", "base": None,
+         "version": "1.0", "live_version": "1.0", "behind": 0}]
 
 
 def test_withdrawing_one_prd_keeps_the_other_draft_and_never_reuses_its_number(db, pid):
@@ -1684,7 +1688,8 @@ def test_linking_a_third_prd_takes_only_the_idea_and_the_other_prd_locks_its_own
     assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (2, 0)
     assert newest.prd_id == a.id and newest.content_hash == da["content_hash"]
     assert specs_svc.prd_facts(db, pid, a.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "1.0", "produces": "2.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "1.0",
+         "version": "2.0", "live_version": "2.0", "behind": 0}]
     # C's adopted draft is still based on 1.0, so it holds C naming both versions.
     held = docs.unlockable_drafts(db, c)
     assert len(held) == 1 and "1.0" in held[0] and "2.0" in held[0]
@@ -1781,7 +1786,8 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     draft = _save_draft(db, pid, same, "## Flow\nv1", base="1.0")
     approve(db, same)
     assert prd_svc.get_prd(db, same.id).status == "approved"
-    relies = [{"slug": "auth-flow", "relies_on": "1.0", "produces": None}]
+    relies = [{"project": pid, "slug": "auth-flow", "relation": "relies", "base": None,
+                "version": "1.0", "live_version": "1.0", "behind": 0}]
     assert specs_svc.prd_facts(db, pid, same.id)["specs"] == relies
 
     other = prd_svc.create_prd(db, title="Change", project_id=pid, body=BODY)
@@ -1796,7 +1802,9 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     approve(db, same)
     assert prd_svc.get_prd(db, same.id).status == "approved"
     assert _snap(db, pid) == before  # nothing locked, nothing rewritten
-    assert specs_svc.prd_facts(db, pid, same.id)["specs"] == relies
+    # The pinned reliance stays 1.0; only live_version and behind move (GRPH-3263).
+    assert specs_svc.prd_facts(db, pid, same.id)["specs"] == [
+        {**relies[0], "live_version": "2.0", "behind": 1}]
     kept = next(r for r in _history(db, pid, "auth-flow") if r.id == draft["id"])
     assert kept.status == docs.DRAFT and kept.prd_id == same.id
 
@@ -1810,7 +1818,8 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     newest = _history(db, pid, "auth-flow")[-1]
     assert (newest.spec_major, newest.spec_minor) == (3, 0)
     assert specs_svc.prd_facts(db, pid, same.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "2.0", "produces": "3.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "2.0",
+         "version": "3.0", "live_version": "3.0", "behind": 0}]
 
 
 def test_a_stale_save_is_refused_when_another_prd_s_draft_is_the_newest_row(db, pid):
