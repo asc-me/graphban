@@ -506,6 +506,29 @@ describe("GRPH-2706 mermaid failure and security", () => {
   }, 180000);
 });
 
+describe("GRPH-3306 mermaid dark theme", () => {
+  it("passes the dark theme to mermaid.initialize together with strict security", async () => {
+    const mermaid = (await import("mermaid")).default;
+    const spy = vi.spyOn(mermaid, "initialize");
+    // A state diagram stays with Mermaid (the canvas draws flowcharts), so this fence
+    // reaches mermaid.initialize rather than the canvas.
+    const source = [
+      "```mermaid",
+      "stateDiagram-v2",
+      "  [*] --> Idle",
+      "  Idle --> Running: start",
+      "  Running --> [*]",
+      "```",
+    ].join("\n");
+    render(<Markdown source={source} />);
+    await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({ theme: "dark", securityLevel: "strict" }),
+    );
+    spy.mockRestore();
+  });
+});
+
 const RESOLVED = "@code:web/src/App.tsx";
 const MISSING_CODE = "@code:web/src/missing.ts";
 const RESOLVED_ITEM = "@item:GRPH-1";

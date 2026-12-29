@@ -1354,7 +1354,9 @@ function MermaidDiagram({
       }
       try {
         // strict: no HTML labels, no click callbacks, no script. Diagram text cannot turn this off.
-        mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true });
+        // dark: the page is dark-only (index.css); Mermaid's default light theme draws its lines
+        // near-black on near-black (GRPH-3306). Print re-inks the SVG for white paper in index.css.
+        mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true, theme: "dark" });
         const { svg: out } = await mermaid.render(id, prepared.source);
         if (cancelled) return;
         if (!out.includes("<svg")) {
