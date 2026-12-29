@@ -644,3 +644,23 @@ describe("GRPH-3241 access", () => {
     expect(svg.getAttribute("class")).toContain("max-w-full");
   });
 });
+
+function generatedSizeDiagram(): string {
+  const lines = ["flowchart LR"];
+  for (let g = 0; g < 10; g++) {
+    lines.push(`  subgraph g${g}["Group ${g}"]`);
+    for (let b = 0; b < 15; b++) lines.push(`    b${g * 15 + b}[Box ${g * 15 + b}]`);
+    lines.push("  end");
+  }
+  for (let e = 0; e < 300; e++) lines.push(`  b${(e * 7) % 150} --> b${(e * 13 + 5) % 150}`);
+  return lines.join("\n");
+}
+
+describe("GRPH-3243 size", () => {
+  it("draws the generated diagram of 150 boxes and 300 connections", () => {
+    render(<DiagramCanvas source={generatedSizeDiagram()} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    expect(canvas.querySelectorAll("[data-canvas-box]")).toHaveLength(150);
+    expect(connections()).toHaveLength(300);
+  });
+});
