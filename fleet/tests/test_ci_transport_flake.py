@@ -22,6 +22,12 @@ job id comparison in `_recorded_rerun_still_open` and the old-attempt and unread
 fail. Drop the ` jobs {...}` suffix from `_note_killed_rerun` and the restarted-drain wait test
 fails. Make the wait unconditional and `test_the_reruns_own_attempt_killed_again_bounces` fails.
 Check running jobs only when no killed job was found and the running-sibling test fails.
+
+GRPH-3340: the wait for a recorded rerun has a limit. Sabotage: make `_killed_rerun_wait` return
+`RERUN_WAITS` before the window check and the crash-recovery test fails (it waits for ever, the
+original defect). Drop the ` since ...` stamp from `_note_killed_rerun` and the pre-stamp recovery
+test fails. Make `_rerun_attempt_newer` always return False and the accepted-but-slow test spends
+a second rerun. Make it always return True and the crash-recovery test never asks again.
 """
 from __future__ import annotations
 
@@ -218,21 +224,36 @@ class _Box:
         self.bounces: list = []
         self.reruns: list = []
         self.events: list = []
+        self.notices: list = []
         self.refuse: set = set()
         self.unreadable: set = set()
         self.down: dict = {}
+        self.attempt_unreadable = False
         self.jobs = {name: ["FAILURE", log] for name, log in logs.items()}
         # Job ids are stable within an attempt; a rerun GitHub took opens a new attempt
         # that lists every job under a fresh id (GRPH-3028, GRPH-3333).
         self.job_ids = {n: str(i) for i, n in enumerate(self.jobs)}
         self._next_id = len(self.jobs)
+        # GRPH-3340: the run's latest attempt, and the attempt each listed job id belongs to.
+        # A rerun GitHub took bumps the run's attempt; the rollup lists the new ids only once
+        # GitHub publishes them, so the two can differ while the old attempt is still listed.
+        self.run_attempt = 1
+        # Jobs visible in the attempt API before the PR rollup catches up.
+        self.pending_jobs: dict[int, dict[str, str]] = {}
+        self.id_attempt = {jid: 1 for jid in self.job_ids.values()}
         monkeypatch.setattr(propose, "_gh", self.gh)
         monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "job"))
-        monkeypatch.setattr(until.observe, "emit", lambda name, **k: self.events.append(name))
+        monkeypatch.setattr(until.observe, "emit", self._emit)
+
+    def _emit(self, name, **k):
+        self.events.append(name)
+        self.notices.append((name, k.get("detail", "")))
 
     def new_attempt(self):
+        self.run_attempt += 1
         for n in self.jobs:
             self.job_ids[n] = str(self._next_id)
+            self.id_attempt[self.job_ids[n]] = self.run_attempt
             self._next_id += 1
 
     def gh(self, repo, *args, **kw):
@@ -243,8 +264,29 @@ class _Box:
                  "detailsUrl": f"https://github.com/o/r/actions/runs/9/job/{self.job_ids[n]}"}
                 for n in self.jobs]}))
         if args[0] == "api":
-            name = by_id[args[1].split("/")[-2]]
-            return _cp(rc=1, err="HTTP 404") if name in self.unreadable else _cp(self.jobs[name][1])
+            path = args[1]
+            if "/actions/runs/" in path:
+                if self.attempt_unreadable:
+                    return _cp(rc=1, err="HTTP 500")
+                if "/attempts/" in path:
+                    attempt = int(path.split("/attempts/")[1].split("/")[0])
+                    jobs = [{"name": name, "id": jid} for name, jid in self.job_ids.items()
+                            if self.id_attempt[jid] == attempt]
+                    jobs.extend({"name": name, "id": jid}
+                                for name, jid in self.pending_jobs.get(attempt, {}).items())
+                    start = (int(path.split("&page=")[1]) - 1) * 100
+                    return _cp(json.dumps({"jobs": jobs[start:start + 100],
+                                           "total_count": len(jobs)}))
+                return _cp(json.dumps({"run_attempt": self.run_attempt}))
+            if path.endswith("/logs"):
+                name = by_id[path.split("/")[-2]]
+                return _cp(rc=1, err="HTTP 404") if name in self.unreadable else _cp(self.jobs[name][1])
+            # job metadata: the attempt this job id belongs to (GRPH-3340)
+            jid = path.split("/")[-1]
+            if self.attempt_unreadable or jid not in by_id:
+                return _cp(rc=1, err="HTTP 404")
+            return _cp(json.dumps({"run_id": 9, "run_attempt": self.id_attempt[jid],
+                                   "name": by_id[jid]}))
         name = by_id[args[-1]]
         if name in self.refuse:
             return _cp(rc=1, err="This workflow is already running")
@@ -642,3 +684,247 @@ def test_a_builder_blocked_head_naming_a_test_is_reopened_at_once(monkeypatch):
     assert _builder_drain(box)() == (False, True)
     assert not box.reruns
     assert len(_reopens(box)) == 1
+
+
+# GRPH-3340: the rerun note is written BEFORE GitHub is asked. A drain that died between the
+# two used to wait for ever — the old attempt's job id stays listed and every later pass read
+# that as "the rerun has not finished". The wait now has a stated limit: past it the drain asks
+# GitHub again (the head's one rerun, never a second) or bounces with a reason.
+NOW = 1_700_000_000.0
+
+
+def _clock(monkeypatch, now=NOW):
+    clock = {"now": now}
+    monkeypatch.setattr(until_merge.time, "time", lambda: clock["now"])
+    return clock
+
+
+def _crash_before_ask(monkeypatch):
+    """Die after the rerun note is saved but before GitHub is asked; later passes run normally."""
+    real = until_merge._rerun_jobs
+    state = {"crashed": False}
+
+    def crash_once(repo, jobs):
+        if not state["crashed"]:
+            state["crashed"] = True
+            raise RuntimeError("drain died between the note and the request")
+        return real(repo, jobs)
+
+    monkeypatch.setattr(until_merge, "_rerun_jobs", crash_once)
+
+
+def test_the_appear_window_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv(until_merge.KILLED_RERUN_APPEAR_AFTER_ENV, raising=False)
+    assert until_merge.KILLED_RERUN_APPEAR_AFTER == 15 * 60
+    assert until_merge.killed_rerun_appear_after() == 15 * 60
+    monkeypatch.setenv(until_merge.KILLED_RERUN_APPEAR_AFTER_ENV, "120")
+    assert until_merge.killed_rerun_appear_after() == 120
+    # `1e999` and `inf` become infinity. A positive check accepts that, then the wait notice
+    # crashes: `int(inf // 60)` is `int(nan)`. Non-finite values keep the 15 min default.
+    for bad in ("nope", "0", "-5", "1e999", "inf", "+inf", "-inf", "Infinity", "nan"):
+        monkeypatch.setenv(until_merge.KILLED_RERUN_APPEAR_AFTER_ENV, bad)
+        assert until_merge.killed_rerun_appear_after() == 15 * 60
+
+
+def test_a_nonfinite_window_recovers_the_killed_rerun_instead_of_crashing(monkeypatch):
+    """The bounce's reproduction: `GBFLEET_KILLED_RERUN_APPEAR_AFTER=1e999` (also `inf`), the
+    drain dies between the note and the ask, a day passes, and the restart recovers. Before
+    the finite check this raised ValueError at `int(window // 60)`."""
+    for raw in ("1e999", "inf"):
+        monkeypatch.setenv(until_merge.KILLED_RERUN_APPEAR_AFTER_ENV, raw)
+        box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+        clock = _clock(monkeypatch)
+        _crash_before_ask(monkeypatch)
+        with pytest.raises(RuntimeError):
+            box.drain()()
+        clock["now"] += 86400
+        assert box.drain()() == WAITS
+        assert box.reruns == ["tests"]
+        assert not box.bounces
+
+
+def test_a_drain_dying_before_the_ask_is_recovered_after_the_window(monkeypatch):
+    """The acceptance's crash: note saved, GitHub never asked, across restarts. Fails on the
+    pre-fix code, which waits on every pass and never reruns or bounces."""
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    clock = _clock(monkeypatch)
+    _crash_before_ask(monkeypatch)
+    with pytest.raises(RuntimeError):
+        box.drain()()
+    assert box.reruns == []  # GitHub was never asked
+    assert any("killed CI job rerun 1 asked" in e["detail"] for e in box.evidence)
+    # Restarted drains inside the window wait; they do not rerun or bounce yet.
+    assert box.drain()() == WAITS
+    assert box.drain()() == WAITS
+    assert box.reruns == [] and not box.bounces
+    # Past the window a restarted drain asks GitHub again — the head's one rerun.
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["tests"]
+    assert not box.bounces
+    # The recovery rerun's own attempt finished red: bounced once, no second rerun spent.
+    box.new_attempt()
+    assert box.drain()() == BOUNCED
+    assert box.reruns == ["tests"]
+    assert "already rerun once" in box.bounces[0]
+
+
+@pytest.mark.parametrize("lose_refusal", [False, True], ids=["saved", "lost"])
+def test_partial_recovery_retries_only_the_refused_job_after_restart(monkeypatch, lose_refusal):
+    box = _Box(monkeypatch, one=STEP_STOPPED, two=CANCELED, CI=GATE)
+    clock = _clock(monkeypatch)
+    _crash_before_ask(monkeypatch)
+    with pytest.raises(RuntimeError):
+        box.drain()()
+
+    save = box.call
+
+    def lose_refusal_note(tool, /, **args):
+        if tool == "update_item" and " refused at " in args["evidence"][0]["detail"]:
+            raise ToolFailed("update_item", "error", "refusal note lost")
+        return save(tool, **args)
+
+    if lose_refusal:
+        box.call = lose_refusal_note
+    box.refuse = {"two"}
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["one"]
+    box.call = save
+    box.refuse.clear()
+    box.jobs["one"][0] = ""
+    box.job_ids["one"] = "99"
+    box.run_attempt = 2
+    box.id_attempt["99"] = box.run_attempt
+    assert box.drain()() == WAITS
+    assert box.reruns == ["one"]
+
+    # Only one's rerun appears. The newer run attempt says nothing about two's old id.
+    box.jobs["one"][0] = "SUCCESS"
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["one", "two"]
+    saved = any("rerun 1 refused" in e["detail"] and '["CI/two"]' in e["detail"]
+                for e in box.evidence)
+    assert saved == (not lose_refusal)
+    assert not box.bounces
+
+    box.new_attempt()
+    assert box.drain()() == BOUNCED
+    assert box.reruns == ["one", "two"]
+    assert "already rerun once" in box.bounces[0]
+
+
+def test_an_accepted_rerun_slow_to_appear_is_waited_not_asked_again(monkeypatch):
+    """GRPH-3333's case with a limit: GitHub took the rerun (a newer attempt exists) but the
+    rollup still lists the old id. Past the window it is waited for, not called red, and no
+    second rerun is spent."""
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    clock = _clock(monkeypatch)
+    assert box.drain()() == WAITS
+    assert box.reruns == ["tests"]
+    box.run_attempt += 1  # the rerun opened a newer attempt; the rollup has not listed it yet
+    box.pending_jobs = {2: {"tests": "99"}}
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["tests"]  # no second rerun
+    assert not box.bounces
+    assert any("Waited 15 min of 30" in detail and "bounces" in detail
+               for _, detail in box.notices)
+    # A permanently stale rollup must eventually bounce, even across fresh drains.
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER
+    assert box.drain()() == BOUNCED
+    assert box.reruns == ["tests"]
+    assert "still shows the old job" in box.bounces[0]
+
+
+def test_a_later_sibling_attempt_cannot_hide_a_rerun_on_page_two(monkeypatch):
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    clock = _clock(monkeypatch)
+    assert box.drain()() == WAITS
+    box.run_attempt = 3
+    box.pending_jobs = {2: {f"job-{i}": str(i + 10) for i in range(100)},
+                        3: {"sibling": "200"}}
+    box.pending_jobs[2]["tests"] = "201"
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["tests"]
+    assert not box.bounces
+
+
+def test_the_recovery_rerun_is_not_spent_again_when_its_attempt_is_slow(monkeypatch):
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    clock = _clock(monkeypatch)
+    _crash_before_ask(monkeypatch)
+    with pytest.raises(RuntimeError):
+        box.drain()()
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS  # the recovery re-ask was taken
+    assert box.reruns == ["tests"]
+    # The recovery's attempt exists but is slow to be listed; a second expiry waits, not asks.
+    box.run_attempt += 1
+    box.pending_jobs = {2: {"tests": "99"}}
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["tests"]
+    assert not box.bounces
+
+
+def test_a_pre_stamp_record_gets_a_clock_and_recovers(monkeypatch):
+    """A GRPH-3333-era note has job ids but no `since`. The first pass stamps a clock; the
+    window then runs, and a never-asked rerun is recovered like any other."""
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    clock = _clock(monkeypatch)
+    box.evidence.append({"kind": "note", "detail":
+                         f'gbfleet: killed CI job rerun 1 asked at {HEAD}: ["CI/tests"] '
+                         f'jobs {{"CI/tests": "0"}}\n'
+                         "The job was stopped before it finished."})
+    assert box.drain()() == WAITS
+    assert box.reruns == []
+    assert any(" since " in e["detail"] for e in box.evidence)  # a clock was stamped
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["tests"]
+    assert not box.bounces
+
+
+def test_an_unreadable_attempt_bounces_after_the_window(monkeypatch):
+    """Past the window with GitHub's attempt count unreadable, the drain bounces with a reason
+    rather than waiting without a limit or guessing a second rerun."""
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    clock = _clock(monkeypatch)
+    box.evidence.append({"kind": "note", "detail":
+                         f'gbfleet: killed CI job rerun 1 asked at {HEAD}: ["CI/tests"] '
+                         f'jobs {{"CI/tests": "0"}} since {NOW}\n'
+                         "The job was stopped before it finished."})
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    box.attempt_unreadable = True
+    assert box.drain()() == BOUNCED
+    assert box.reruns == []
+    assert "could not be read" in box.bounces[0]
+
+
+def test_a_refused_recovery_bounces_after_the_window(monkeypatch):
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    clock = _clock(monkeypatch)
+    _crash_before_ask(monkeypatch)
+    with pytest.raises(RuntimeError):
+        box.drain()()
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    box.refuse = {"tests"}  # GitHub now refuses the recovery ask
+    assert box.drain()() == BOUNCED
+    assert box.reruns == []
+    assert "asked again and refused" in box.bounces[0]
+
+
+def test_the_wait_notice_says_how_long_and_what_next(monkeypatch):
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    clock = _clock(monkeypatch)
+    _crash_before_ask(monkeypatch)
+    with pytest.raises(RuntimeError):
+        box.drain()()
+    clock["now"] += 120  # two minutes into the window
+    assert box.drain()() == WAITS
+    said = [d for ev, d in box.notices if ev == "review_ci_killed_waits"]
+    assert any("Waited 2 min of 15" in d and "asked again or the item bounces" in d
+               for d in said)

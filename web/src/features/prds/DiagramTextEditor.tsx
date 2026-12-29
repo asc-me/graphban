@@ -1,8 +1,10 @@
 import * as React from "react";
 
+import { BoardReader } from "@/features/canvas/BoardReader";
+import { moveNote } from "@/lib/canvas";
 import { cn } from "@/lib/cn";
 import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
-import { Markdown, parseSketch } from "@/lib/markdown";
+import { Markdown, parseSketch, serialiseSketch } from "@/lib/markdown";
 
 /** A fenced diagram in a document body. Offsets cover the fence's inner text only,
  *  so a replacement leaves every other byte of the body as it was. */
@@ -165,10 +167,28 @@ function MermaidTextPreview({ text }: { text: string }) {
   );
 }
 
-function DiagramPreview({ lang, text }: { lang: DiagramBlock["lang"]; text: string }) {
+function DiagramPreview({
+  lang,
+  text,
+  onSketchText,
+}: {
+  lang: DiagramBlock["lang"];
+  text: string;
+  /** Present when the sketch may be written: a note dragged on the board splices its
+   *  new position into the text being edited (GRPH-3256). Absent: the reader alone. */
+  onSketchText?: (text: string) => void;
+}) {
   if (lang === "sketch") {
     const parsed = parseSketch(text);
     if (!parsed.ok) return <DiagramParseError reason={parsed.reason} source={text} />;
+    if (onSketchText) {
+      return (
+        <BoardReader
+          scene={parsed.scene}
+          onMove={(id, x, y) => onSketchText(serialiseSketch(moveNote(parsed.scene, id, x, y)))}
+        />
+      );
+    }
     return <Markdown source={"```sketch\n" + text + "\n```"} />;
   }
   return <MermaidTextPreview text={text} />;
@@ -223,7 +243,11 @@ function DiagramTextEditor({
           )}
         />
         <div className="min-h-0 overflow-y-auto p-5" data-testid="diagram-preview" aria-label="Diagram preview">
-          <DiagramPreview lang={block.lang} text={block.text} />
+          <DiagramPreview
+            lang={block.lang}
+            text={block.text}
+            onSketchText={readOnly || diagramLocked ? undefined : onText}
+          />
         </div>
       </div>
     </div>

@@ -68,7 +68,7 @@ def prd_facts(db: Session, project_id: str, prd_id: str) -> dict:
         "design_set": design_set_view(db, project_id, ds.id) if ds is not None else None,
         # The specs this PRD's approvals relied on and produced (GRPH-3261). A cited
         # idea was never linked, so it is not here: citing is not relying.
-        "specs": documents_svc.specs_for_prd(db, prd.id),
+        "specs": documents_svc.specs_for_prd(db, prd.id, prd.project_id),
     }
 
 
