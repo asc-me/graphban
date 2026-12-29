@@ -95,6 +95,21 @@ describe("GRPH-3307 the reader keeps the shape", () => {
     const bare = readCanvasDiagram(["flowchart TD", "  q --> a"].join("\n"))!;
     expect(bare.boxes.q.shape).toBe("rectangle");
   });
+
+  it("a definition whose label equals the id still keeps its shape after a bare mention", () => {
+    const db = readCanvasDiagram("flowchart LR\na --> db\ndb[(db)]")!;
+    expect(db.boxes.db).toMatchObject({ id: "db", label: "db", shape: "cylinder" });
+    const q = readCanvasDiagram("flowchart LR\na --> q\nq{q}")!;
+    expect(q.boxes.q).toMatchObject({ id: "q", label: "q", shape: "diamond" });
+    const s = readCanvasDiagram("flowchart LR\na --> s\ns([s])")!;
+    expect(s.boxes.s).toMatchObject({ id: "s", label: "s", shape: "stadium" });
+    const keptDb = readCanvasDiagram("flowchart LR\ndb[(db)]\na --> db")!;
+    expect(keptDb.boxes.db).toMatchObject({ id: "db", label: "db", shape: "cylinder" });
+    const keptQ = readCanvasDiagram("flowchart LR\nq{q}\na --> q")!;
+    expect(keptQ.boxes.q).toMatchObject({ id: "q", label: "q", shape: "diamond" });
+    const keptS = readCanvasDiagram("flowchart LR\ns([s])\na --> s")!;
+    expect(keptS.boxes.s).toMatchObject({ id: "s", label: "s", shape: "stadium" });
+  });
 });
 
 describe("GRPH-3307 outlines", () => {
