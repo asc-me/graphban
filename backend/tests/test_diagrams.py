@@ -854,6 +854,59 @@ def test_remove_box_keeps_label_arrow_and_linkstyle_of_the_connections_that_stay
     assert [(c.source, c.target, c.label) for c in d.connections] == [("a", "c", "no")]
 
 
+# ---- GRPH-3251 (PRD-157 "Editing on the canvas"): a remove keeps every other box's group ----
+def test_remove_box_reports_a_flow_through_it_broken_at_each_step_that_named_it():
+    source = "\n".join(["flowchart TD", "a[A] --> b[B]", "b --> c[C]",
+                        '%% flow "f"', "%%   1. a > b: first", "%%   2. b > c: second"])
+    after = remove_box(source, "b")
+    d = read_diagram(after)
+    # Both steps are left as written, so each is reported at its own line, not shortened.
+    assert [(s.source, s.target) for s in d.flows[0].steps] == [("a", "b"), ("b", "c")]
+    assert [(p["line"], p["reason"]) for p in d.problems] == [
+        (5, 'step 1 names "b", which does not exist'),
+        (6, 'step 2 names "b", which does not exist'),
+    ]
+
+
+def test_remove_box_keeps_a_neighbour_in_the_group_the_removed_connection_put_it_in():
+    source = "flowchart TD\ne(e) --> d\nsubgraph t\ne -.-> a\nend"
+    assert read_diagram(source).boxes["e"].group == "t"
+    after = remove_box(source, "a")
+    # The bare `e` is what holds e in t: the connection that named it there is gone.
+    assert after.split("\n") == ["flowchart TD", "e(e) --> d", "subgraph t", "e", "end"]
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["e"].group == "t" and d.boxes["e"].label == "e"
+    assert d.boxes["d"].group is None
+    assert d.groups["t"].members == ["e"]
+
+
+def test_remove_box_drops_a_bare_line_the_same_group_already_names():
+    source = "flowchart TD\ne(e) --> d\nsubgraph t\ne -.-> a\ne --> f\nend"
+    after = remove_box(source, "a")
+    assert after.split("\n") == ["flowchart TD", "e(e) --> d", "subgraph t", "e --> f", "end"]
+    assert read_diagram(after).boxes["e"].group == "t"
+
+
+@pytest.mark.parametrize("indent", ["", "  "])
+@pytest.mark.parametrize("first,second", [("s", "t"), ("t", "s")])
+def test_move_into_a_group_that_names_the_box_with_another_shape_keeps_its_label(indent, first, second):
+    source = "\n".join(["flowchart TD",
+                        f"{indent}subgraph {first}", f"{indent}  d[D]", f"{indent}end",
+                        f"{indent}subgraph {second}", f"{indent}  d{{D2}} --> b", f"{indent}end"])
+    before = read_diagram(source)
+    assert before.boxes["d"].group == first and before.boxes["d"].label == "D"
+    after = move_to_group(source, "d", second)
+    assert after != source
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    # The definition goes in first, so the label the reader reports stays the one it was.
+    assert d.boxes["d"].group == second and d.boxes["d"].label == "D"
+    assert d.boxes["b"].group == second
+    assert [(c.source, c.target) for c in d.connections] == [("d", "b")]
+    assert d.groups[first].members == []
+
+
 # ---- GRPH-3262 (PRD-156 "Specs and PRDs"): the type tag must fit the drawing ----
 from app.services.diagrams import idea_only_blocks  # noqa: E402
 
