@@ -1,9 +1,22 @@
 /** Read a flowchart the canvas can draw: boxes, connections, nested groups and flows. */
 
+/** The Mermaid shapes a box can keep. A decision is not a step, and a database is not a service. */
+export type CanvasShape =
+  | "rectangle"
+  | "rounded"
+  | "stadium"
+  | "subroutine"
+  | "cylinder"
+  | "circle"
+  | "diamond"
+  | "hexagon"
+  | "flag";
+
 export interface CanvasBox {
   id: string;
   label: string;
   group: string | null;
+  shape: CanvasShape;
 }
 
 export interface CanvasConnection {
@@ -54,16 +67,16 @@ const STEP_LINE =
   /^(\d+)\.\s*(?:\((\w+)\)\s*)?([A-Za-z_][\w-]*)\s*>\s*([A-Za-z_][\w-]*)\s*:\s*(\S.*)$/;
 const OPAQUE = /^(?:classDef|class|style|linkStyle|click|direction|accTitle|accDescr)\b/;
 const EDGE_OPS = ["-.->", "==>", "-->", "---"] as const;
-const SHAPE_OPENERS: readonly [string, string][] = [
-  ["[[", "]]"],
-  ["[(", ")]"],
-  ["([", "])"],
-  ["((", "))"],
-  ["{{", "}}"],
-  ["[", "]"],
-  ["(", ")"],
-  ["{", "}"],
-  [">", "]"],
+const SHAPE_OPENERS: readonly [CanvasShape, string, string][] = [
+  ["subroutine", "[[", "]]"],
+  ["cylinder", "[(", ")]"],
+  ["stadium", "([", "])"],
+  ["circle", "((", "))"],
+  ["hexagon", "{{", "}}"],
+  ["rectangle", "[", "]"],
+  ["rounded", "(", ")"],
+  ["diamond", "{", "}"],
+  ["flag", ">", "]"],
 ];
 
 /** A label is drawn as text, so a Mermaid line break in it reads as a space. */
@@ -87,8 +100,8 @@ function readId(line: string, i: number): { id: string; end: number } | null {
   return { id: match[0], end: i + match[0].length };
 }
 
-function parseShapeAt(line: string, i: number): { label: string; end: number } | null {
-  for (const [open, close] of SHAPE_OPENERS) {
+function parseShapeAt(line: string, i: number): { shape: CanvasShape; label: string; end: number } | null {
+  for (const [shape, open, close] of SHAPE_OPENERS) {
     if (!line.startsWith(open, i)) continue;
     let start = i + open.length;
     if (line[start] === '"') {
@@ -98,17 +111,20 @@ function parseShapeAt(line: string, i: number): { label: string; end: number } |
     }
     const end = line.indexOf(close, start);
     if (end < 0) return null;
-    return { label: stripQuotes(line.slice(i + open.length, end)), end: end + close.length };
+    return { shape, label: stripQuotes(line.slice(i + open.length, end)), end: end + close.length };
   }
   return null;
 }
 
 function scanFlowLine(
   line: string,
-): { nodes: { id: string; label: string }[]; edges: { from: string; to: string; label: string }[] } | null {
+): {
+  nodes: { id: string; label: string; shape: CanvasShape; defined: boolean }[];
+  edges: { from: string; to: string; label: string }[];
+} | null {
   const trimmed = line.trim();
   if (trimmed === "" || trimmed.startsWith("%%") || OPAQUE.test(trimmed)) return null;
-  const nodes: { id: string; label: string }[] = [];
+  const nodes: { id: string; label: string; shape: CanvasShape; defined: boolean }[] = [];
   const edges: { from: string; to: string; label: string }[] = [];
   let lastId: string | null = null;
   let pendingLabel = "";
@@ -138,10 +154,10 @@ function scanFlowLine(
       lastId = target.id;
       const shape = parseShapeAt(line, i);
       if (shape) {
-        nodes.push({ id: target.id, label: shape.label });
+        nodes.push({ id: target.id, label: shape.label, shape: shape.shape, defined: true });
         i = shape.end;
       } else {
-        nodes.push({ id: target.id, label: target.id });
+        nodes.push({ id: target.id, label: target.id, shape: "rectangle", defined: false });
       }
       continue;
     }
@@ -151,10 +167,10 @@ function scanFlowLine(
     lastId = id.id;
     const shape = parseShapeAt(line, i);
     if (shape) {
-      nodes.push({ id: id.id, label: shape.label });
+      nodes.push({ id: id.id, label: shape.label, shape: shape.shape, defined: true });
       i = shape.end;
     } else {
-      nodes.push({ id: id.id, label: id.id });
+      nodes.push({ id: id.id, label: id.id, shape: "rectangle", defined: false });
     }
   }
   if (nodes.length === 0 && edges.length === 0) return null;
@@ -221,7 +237,15 @@ function mentionInside(diagram: CanvasDiagram, id: string, here: string | null):
   if (from === null || isWithin(diagram, here, from)) moveInto(diagram, id, here);
 }
 
-function addBox(diagram: CanvasDiagram, id: string, label: string, group: string | null): void {
+function addBox(
+  diagram: CanvasDiagram,
+  id: string,
+  label: string,
+  group: string | null,
+  shape: CanvasShape,
+  defined: boolean,
+  definedIds: Set<string>,
+): void {
   // A name that is a group stays a group: a connection to it ends at the group.
   if (diagram.groups[id]) {
     mentionInside(diagram, id, group);
@@ -229,11 +253,20 @@ function addBox(diagram: CanvasDiagram, id: string, label: string, group: string
   }
   const existing = diagram.boxes[id];
   if (!existing) {
-    diagram.boxes[id] = { id, label, group: null };
+    diagram.boxes[id] = { id, label, group: null, shape };
+    if (defined) definedIds.add(id);
     if (group !== null && diagram.groups[group]) moveInto(diagram, id, group);
     return;
   }
-  if (existing.label === existing.id && label !== id) existing.label = label;
+  // A bare mention carries no shape. The first written definition gives the box its
+  // label and its shape, even when that label equals the id; a later bare mention
+  // takes neither away. Tracking the definition separately from label equality is
+  // what keeps `db[(db)]` a cylinder after `a --> db`.
+  if (defined && !definedIds.has(id)) {
+    existing.label = label;
+    existing.shape = shape;
+    definedIds.add(id);
+  }
   mentionInside(diagram, id, group);
 }
 
@@ -259,6 +292,7 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
   };
   const stack: (string | null)[] = [];
   const pendingGroups: { group: CanvasGroup; members: string[] }[] = [];
+  const definedIds = new Set<string>();
   let currentFlow: CanvasFlow | null = null;
 
   const parent = (): string | null => (stack.length ? stack[stack.length - 1] : null);
@@ -346,7 +380,7 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
     if (!scan) continue;
     const here = parent();
     for (const node of scan.nodes) {
-      addBox(diagram, node.id, node.label, here);
+      addBox(diagram, node.id, node.label, here, node.shape, node.defined, definedIds);
       note(node.id);
     }
     for (const edge of scan.edges) diagram.connections.push(edge);
