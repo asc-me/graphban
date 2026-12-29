@@ -358,7 +358,8 @@ def put_idea(
         raise errors.Validation(
             f"{slug} is linked to a PRD",
             hint=f"{spec_label(current)} is a draft of {current.prd_id}, not an idea; "
-                 "save it as that PRD's draft, or unlink it from the PRD first")
+                 "save it as that PRD's draft, or unlink it first "
+                 "(put_document with unlink=true, slug and prd_id)")
     if current is not None and current.status == LOCKED:
         raise errors.Validation(
             f"{slug} is locked at {spec_label(current)}",
@@ -550,7 +551,8 @@ def _draft_source(db: Session, prd: Prd, slug: str, rows: list[Document]) -> Doc
             and _is_prd(db, prd.project_id, top.prd_id, prd):
         raise errors.Validation(
             f"{slug} belongs to {top.prd_id}",
-            hint="unlink the spec from this PRD, then link it to this PRD again")
+            hint="unlink the spec from this PRD (put_document with unlink=true), "
+                 "then link it to this PRD again")
     lock = _newest_lock(rows)
     if lock is None:
         if top.status != DRAFT:
@@ -842,7 +844,8 @@ def unlockable_drafts(db: Session, prd: Prd | None) -> list[str]:
         out.append(
             f"spec {slug} has drafts owned by {prd.id}, but its newer version "
             f"{spec_label(stray)} is {stray.status}, {owner}. "
-            f"Unlink the spec from this PRD, then link it to this PRD again.")
+            f"Unlink the spec from this PRD (put_document with unlink=true), "
+            f"then link it to this PRD again.")
     return out
 
 
@@ -872,7 +875,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
         raise errors.Validation(
             "; ".join(bad),
             hint="save a new draft based on the newest approved version, or unlink "
-                 "the spec from this PRD and link it again")
+                 "the spec from this PRD (put_document with unlink=true) and link it again")
     locked = []
     for slug in _owned_draft_slugs(db, prd):
         rows = _spec_rows(db, prd.project_id, slug)
