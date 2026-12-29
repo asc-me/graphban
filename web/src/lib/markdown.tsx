@@ -41,7 +41,8 @@ import { useDiagramCitations, useProjects } from "@/lib/queries";
 import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
 
 /** Markdown renderer for PRD bodies, spec documents and item descriptions.
- *  Supports: # ## ### headings, - lists, 1. ordered lists, ``` code fences,
+ *  Supports: # to ###### headings, - lists (nested and wrapped), 1. ordered lists,
+ *  | tables | (a wide one scrolls inside its own box), > quotes, ``` code fences,
  *  ```mermaid diagrams, ```sketch scenes, `inline code`, **bold**, *italic*, --- rules,
  *  `[text](https://…)` links (opened in a new tab; any scheme but http/https is plain text),
  *  and paragraphs. HTML comments (`<!-- framing -->`) outside code fences are dropped,
@@ -65,7 +66,8 @@ import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
  *  React escapes text. */
 
 const ORDERED = /^\s*\d+[.)]\s+/;
-const BULLET = /^[-*]\s+/;
+const BULLET = /^\s*[-*]\s+/;
+const QUOTE = /^\s*>\s?/;
 const CODE_FENCE =
   "my-3 overflow-x-auto rounded-lg border border-line-2 bg-surface-2 p-3 font-mono text-[12px] text-fg-2";
 
@@ -447,13 +449,99 @@ function fenceCitationTokens(lang: string, body: string): string[] {
   return [];
 }
 
+interface ListItem {
+  text: string;
+  children: ListBlock[];
+}
+
+type ListBlock =
+  | { kind: "ol"; start: number; items: ListItem[] }
+  | { kind: "ul"; items: ListItem[] };
+
 type Block =
   | { kind: "fence"; lang: string; body: string; index: number }
   | { kind: "heading"; level: number; text: string }
   | { kind: "rule" }
-  | { kind: "ol"; start: number; items: string[] }
-  | { kind: "ul"; items: string[] }
+  | ListBlock
+  | { kind: "quote"; text: string }
+  | { kind: "table"; header: string[]; rows: string[][] }
   | { kind: "p"; text: string };
+
+function indentOf(line: string): number {
+  return /^\s*/.exec(line)![0].length;
+}
+
+/** A line parseBlocks would open as its own block. It is not a wrapped continuation. */
+function isOwnBlock(lines: string[], i: number): boolean {
+  const line = lines[i];
+  return (
+    line.startsWith("```") ||
+    /^(#{1,6})\s+/.test(line) ||
+    line.trim() === "---" ||
+    QUOTE.test(line) ||
+    isTableStart(lines, i)
+  );
+}
+
+/** A list from `start`: items at its own indent, deeper-indented lists as children of the
+ *  item above them, and a plain line — indented or not — as the wrapped continuation of
+ *  that item. A blank line or another block at the marker's column ends the list. */
+function parseList(lines: string[], start: number): { block: ListBlock; next: number } {
+  const ordered = ORDERED.test(lines[start]);
+  const base = indentOf(lines[start]);
+  const startNum = ordered ? Number(/\d+/.exec(lines[start])![0]) : 1;
+  const items: ListItem[] = [];
+  let i = start;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim() === "") break;
+    const ind = indentOf(line);
+    const isItem = ORDERED.test(line) || BULLET.test(line);
+    if (isItem && ind <= base) {
+      if (ind < base || ORDERED.test(line) !== ordered) break;
+      items.push({ text: line.replace(ordered ? ORDERED : BULLET, ""), children: [] });
+      i++;
+      continue;
+    }
+    if (items.length === 0) break;
+    const last = items[items.length - 1];
+    if (isItem && ind > base) {
+      const nested = parseList(lines, i);
+      last.children.push(nested.block);
+      i = nested.next;
+      continue;
+    }
+    // ind > base: an indented plain line. ind === base: the same line with no extra
+    // indent ("- a bullet that wraps\nonto a second line"). A heading, quote, fence,
+    // rule or table at that column stays its own block.
+    if (!isItem && (ind > base || (ind === base && !isOwnBlock(lines, i)))) {
+      last.text += "\n" + line.trim();
+      i++;
+      continue;
+    }
+    break;
+  }
+  return {
+    block: ordered ? { kind: "ol", start: startNum, items } : { kind: "ul", items },
+    next: i,
+  };
+}
+
+/** Cells of a `| a | b |` row; the outer pipes are framing, not content. */
+function tableCells(line: string): string[] {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+}
+
+/** A table's second line: one `---` (optionally `:`-aligned) per header cell. */
+function isTableDivider(line: string | undefined, width: number): boolean {
+  if (line === undefined || !line.trim().startsWith("|")) return false;
+  const cells = tableCells(line);
+  return cells.length === width && cells.every((cell) => /^:?-+:?$/.test(cell));
+}
+
+function isTableStart(lines: string[], i: number): boolean {
+  return lines[i].trim().startsWith("|") && isTableDivider(lines[i + 1], tableCells(lines[i]).length);
+}
 
 /** The document's blocks. The renderer and the citation reader both walk this, so they read the same text. */
 function parseBlocks(source: string): Block[] {
@@ -472,7 +560,7 @@ function parseBlocks(source: string): Block[] {
       blocks.push({ kind: "fence", lang, body: buf.join("\n"), index: fenceIndex++ });
       continue;
     }
-    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    const h = /^(#{1,6})\s+(.*)$/.exec(line);
     if (h) {
       blocks.push({ kind: "heading", level: h[1].length, text: h[2] });
       i++;
@@ -483,17 +571,24 @@ function parseBlocks(source: string): Block[] {
       i++;
       continue;
     }
-    if (ORDERED.test(line)) {
-      const items: string[] = [];
-      const start = Number(/\d+/.exec(line)![0]);
-      while (i < lines.length && ORDERED.test(lines[i])) items.push(lines[i++].replace(ORDERED, ""));
-      blocks.push({ kind: "ol", start, items });
+    if (isTableStart(lines, i)) {
+      const header = tableCells(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().startsWith("|")) rows.push(tableCells(lines[i++]));
+      blocks.push({ kind: "table", header, rows });
       continue;
     }
-    if (BULLET.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && BULLET.test(lines[i])) items.push(lines[i++].replace(BULLET, ""));
-      blocks.push({ kind: "ul", items });
+    if (QUOTE.test(line)) {
+      const buf: string[] = [];
+      while (i < lines.length && QUOTE.test(lines[i])) buf.push(lines[i++].replace(QUOTE, ""));
+      blocks.push({ kind: "quote", text: buf.join("\n") });
+      continue;
+    }
+    if (ORDERED.test(line) || BULLET.test(line)) {
+      const parsed = parseList(lines, i);
+      blocks.push(parsed.block);
+      i = parsed.next;
       continue;
     }
     if (line.trim() === "") {
@@ -506,8 +601,11 @@ function parseBlocks(source: string): Block[] {
     while (
       i < lines.length &&
       lines[i].trim() !== "" &&
-      !/^(#{1,3}\s|[-*]\s|```)/.test(lines[i]) &&
-      !ORDERED.test(lines[i])
+      !/^(#{1,6}\s|```)/.test(lines[i]) &&
+      !ORDERED.test(lines[i]) &&
+      !BULLET.test(lines[i]) &&
+      !QUOTE.test(lines[i]) &&
+      !isTableStart(lines, i)
     ) {
       buf.push(lines[i++]);
     }
@@ -523,15 +621,25 @@ export function diagramCitationTokens(source: string): string[] {
   );
 }
 
-/** Every citation in the document — prose, list items, headings and diagram labels — once, in first-seen order.
+function listCitationTokens(items: ListItem[]): string[] {
+  return items.flatMap((item) => [
+    ...proseCitationTokens(item.text),
+    ...item.children.flatMap((child) => listCitationTokens(child.items)),
+  ]);
+}
+
+/** Every citation in the document — prose, list items, headings, quotes, table cells and
+ *  diagram labels — once, in first-seen order.
  *  A code span and a non-diagram fence are not read. This is the list the one resolve request carries. */
 export function documentCitationTokens(source: string): string[] {
   const found: string[] = [];
   for (const block of parseBlocks(source)) {
     if (block.kind === "fence") found.push(...fenceCitationTokens(block.lang, block.body));
-    else if (block.kind === "heading" || block.kind === "p") found.push(...proseCitationTokens(block.text));
-    else if (block.kind === "ol" || block.kind === "ul") {
-      for (const item of block.items) found.push(...proseCitationTokens(item));
+    else if (block.kind === "heading" || block.kind === "p" || block.kind === "quote") {
+      found.push(...proseCitationTokens(block.text));
+    } else if (block.kind === "ol" || block.kind === "ul") found.push(...listCitationTokens(block.items));
+    else if (block.kind === "table") {
+      for (const cell of [...block.header, ...block.rows.flat()]) found.push(...proseCitationTokens(cell));
     }
   }
   return uniqueTokens(found);
@@ -1246,7 +1354,9 @@ function MermaidDiagram({
       }
       try {
         // strict: no HTML labels, no click callbacks, no script. Diagram text cannot turn this off.
-        mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true });
+        // dark: the page is dark-only (index.css); Mermaid's default light theme draws its lines
+        // near-black on near-black (GRPH-3306). Print re-inks the SVG for white paper in index.css.
+        mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true, theme: "dark" });
         const { svg: out } = await mermaid.render(id, prepared.source);
         if (cancelled) return;
         if (!out.includes("<svg")) {
@@ -1703,6 +1813,33 @@ function SketchBlock({
   );
 }
 
+/** A list and its nested lists. A nested list draws inside its parent item, not as a sibling. */
+function renderList(block: ListBlock, keyBase: string, nested: boolean): React.ReactNode {
+  const items = block.items.map((item, idx) => (
+    <li key={idx}>
+      {inline(item.text, `${keyBase}-${idx}`)}
+      {item.children.map((child, j) => renderList(child, `${keyBase}-${idx}-${j}`, true))}
+    </li>
+  ));
+  const spacing = nested ? "mt-1" : "my-2";
+  if (block.kind === "ol") {
+    return (
+      <ol
+        key={keyBase}
+        start={block.start === 1 ? undefined : block.start}
+        className={`${spacing} list-decimal space-y-1 pl-5 text-[13px] text-fg-2`}
+      >
+        {items}
+      </ol>
+    );
+  }
+  return (
+    <ul key={keyBase} className={`${spacing} list-disc space-y-1 pl-5 text-[13px] text-fg-2`}>
+      {items}
+    </ul>
+  );
+}
+
 function MarkdownBody({
   source,
   citationVerdicts,
@@ -1790,28 +1927,53 @@ function MarkdownBody({
       continue;
     }
 
-    if (block.kind === "ol") {
+    if (block.kind === "ol" || block.kind === "ul") {
+      nodes.push(renderList(block, `list${key++}`, false));
+      continue;
+    }
+
+    if (block.kind === "quote") {
       nodes.push(
-        <ol
+        <blockquote
           key={key++}
-          start={block.start === 1 ? undefined : block.start}
-          className="my-2 list-decimal space-y-1 pl-5 text-[13px] text-fg-2"
+          className="my-2 border-l-2 border-line-2 pl-3 text-[13px] leading-relaxed text-fg-2"
         >
-          {block.items.map((it, idx) => (
-            <li key={idx}>{inline(it, `ol${key}-${idx}`)}</li>
-          ))}
-        </ol>,
+          {inline(block.text, `q${key}`)}
+        </blockquote>,
       );
       continue;
     }
 
-    if (block.kind === "ul") {
+    if (block.kind === "table") {
+      // The box scrolls, not the page: a wide table overflows this wrapper alone.
       nodes.push(
-        <ul key={key++} className="my-2 list-disc space-y-1 pl-5 text-[13px] text-fg-2">
-          {block.items.map((it, idx) => (
-            <li key={idx}>{inline(it, `li${key}-${idx}`)}</li>
-          ))}
-        </ul>,
+        <div key={key++} data-testid="md-table-scroll" className="my-3 max-w-full overflow-x-auto">
+          <table className="w-max min-w-full border-collapse text-[13px] text-fg-2">
+            <thead>
+              <tr>
+                {block.header.map((cell, c) => (
+                  <th
+                    key={c}
+                    className="border border-line-2 bg-surface-2 px-2 py-1 text-left font-semibold text-fg"
+                  >
+                    {inline(cell, `th${key}-${c}`)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {block.rows.map((row, r) => (
+                <tr key={r}>
+                  {row.map((cell, c) => (
+                    <td key={c} className="border border-line-2 px-2 py-1 align-top">
+                      {inline(cell, `td${key}-${r}-${c}`)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
       );
       continue;
     }

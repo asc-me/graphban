@@ -506,6 +506,29 @@ describe("GRPH-2706 mermaid failure and security", () => {
   }, 180000);
 });
 
+describe("GRPH-3306 mermaid dark theme", () => {
+  it("passes the dark theme to mermaid.initialize together with strict security", async () => {
+    const mermaid = (await import("mermaid")).default;
+    const spy = vi.spyOn(mermaid, "initialize");
+    // A state diagram stays with Mermaid (the canvas draws flowcharts), so this fence
+    // reaches mermaid.initialize rather than the canvas.
+    const source = [
+      "```mermaid",
+      "stateDiagram-v2",
+      "  [*] --> Idle",
+      "  Idle --> Running: start",
+      "  Running --> [*]",
+      "```",
+    ].join("\n");
+    render(<Markdown source={source} />);
+    await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({ theme: "dark", securityLevel: "strict" }),
+    );
+    spy.mockRestore();
+  });
+});
+
 const RESOLVED = "@code:web/src/App.tsx";
 const MISSING_CODE = "@code:web/src/missing.ts";
 const RESOLVED_ITEM = "@item:GRPH-1";
@@ -1320,5 +1343,176 @@ describe("GRPH-3250 editing on the canvas", () => {
     fireEvent.click(screen.getByTestId("diagram-mode-canvas"));
     expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("canvas");
     expect(screen.queryByTestId("canvas-edit-bar")).toBeNull();
+  });
+});
+
+describe("GRPH-3303 tables, quotes, deep headings and nested lists", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders a table with header cells, and a citation in a cell as a link", () => {
+    const source = [
+      "| Part | Build | Run |",
+      "| --- | --- | --- |",
+      "| Specs | drafts @item:GRPH-1 | reads |",
+    ].join("\n");
+    const { container } = render(
+      <Markdown source={source} citationVerdicts={{ "@item:GRPH-1": { resolved: true } }} />,
+    );
+    const table = container.querySelector("table");
+    expect(table).not.toBeNull();
+    expect([...table!.querySelectorAll("thead th")].map((th) => th.textContent)).toEqual([
+      "Part",
+      "Build",
+      "Run",
+    ]);
+    expect([...table!.querySelectorAll("tbody td")].map((td) => td.textContent)).toEqual([
+      "Specs",
+      "drafts @item:GRPH-1",
+      "reads",
+    ]);
+    expectCitationLink(table!, "@item:GRPH-1", "/tracker?select=GRPH-1", "resolved");
+    // The raw pipes and the divider row are gone: it is a table, not a run-on line.
+    expect(container.textContent).not.toContain("|");
+    expect(container.textContent).not.toContain("---");
+    expect(documentCitationTokens(source)).toEqual(["@item:GRPH-1"]);
+  });
+
+  it("renders a two-line quote as one blockquote without > characters, citation included", () => {
+    const source = "> first line @item:GRPH-1\n> second line";
+    const { container } = render(
+      <Markdown source={source} citationVerdicts={{ "@item:GRPH-1": { resolved: true } }} />,
+    );
+    const quotes = container.querySelectorAll("blockquote");
+    expect(quotes).toHaveLength(1);
+    expect(quotes[0].textContent).toContain("first line");
+    expect(quotes[0].textContent).toContain("second line");
+    expect(quotes[0].textContent).not.toContain(">");
+    expectCitationLink(quotes[0], "@item:GRPH-1", "/tracker?select=GRPH-1", "resolved");
+    expect(documentCitationTokens(source)).toEqual(["@item:GRPH-1"]);
+  });
+
+  it("renders #### to ###### as headings, not paragraphs", () => {
+    const { container } = render(
+      <Markdown source={"#### Small\n##### Smaller\n###### Smallest"} />,
+    );
+    for (const [tag, text] of [
+      ["h4", "Small"],
+      ["h5", "Smaller"],
+      ["h6", "Smallest"],
+    ] as const) {
+      const el = container.querySelector(tag);
+      expect(el, tag).not.toBeNull();
+      expect(el!.textContent).toBe(text);
+    }
+    expect(container.textContent).not.toContain("#");
+    expect(container.querySelector("p")).toBeNull();
+  });
+
+  it("renders a nested list inside its parent item and keeps a wrapped bullet one item", () => {
+    // The wrap under "a bullet that wraps" has no indent. Two spaces still continue
+    // the following item. Either way the line stays in that li, not a new paragraph.
+    const source = [
+      "- parent",
+      "  - child one",
+      "  - child two",
+      "- a bullet that wraps",
+      "onto a second line",
+      "- indented wrap",
+      "  stays one item",
+      "- last",
+    ].join("\n");
+    const { container } = render(<Markdown source={source} />);
+    const lists = container.querySelectorAll("ul");
+    expect(lists).toHaveLength(2); // the outer list and one nested inside its first item
+    const topItems = [...lists[0].children].filter((el) => el.tagName === "LI");
+    expect(topItems).toHaveLength(4);
+    const nested = topItems[0].querySelector("ul");
+    expect(nested).not.toBeNull();
+    expect([...nested!.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "child one",
+      "child two",
+    ]);
+    expect(topItems[1].textContent!.replace(/\s+/g, " ")).toBe(
+      "a bullet that wraps onto a second line",
+    );
+    expect(topItems[2].textContent!.replace(/\s+/g, " ")).toBe("indented wrap stays one item");
+    expect(topItems[3].textContent).toBe("last");
+    // No stray paragraph: the wrap and the children stayed in the list.
+    expect(container.querySelectorAll("p")).toHaveLength(0);
+  });
+
+  it("keeps an unindented wrap in the item and leaves the next block outside it", () => {
+    const source = [
+      "- a bullet that wraps",
+      "onto a second line",
+      "- last",
+      "#### Heading",
+      "> a quote",
+      "---",
+      "```",
+      "code",
+      "```",
+      "| A | B |",
+      "| --- | --- |",
+      "| c | d |",
+      "",
+      "a paragraph",
+    ].join("\n");
+    const { container } = render(<Markdown source={source} />);
+    const topItems = [...container.querySelectorAll("ul")[0].children].filter((el) => el.tagName === "LI");
+    expect(topItems).toHaveLength(2);
+    expect(topItems[0].textContent!.replace(/\s+/g, " ").trim()).toBe(
+      "a bullet that wraps onto a second line",
+    );
+    expect(topItems[1].textContent).toBe("last");
+    expect(topItems[0].querySelector("h4, blockquote, hr, pre, table, p")).toBeNull();
+    expect(container.querySelector("h4")!.textContent).toBe("Heading");
+    expect(container.querySelector("blockquote")!.textContent).toBe("a quote");
+    expect(container.querySelector("hr")).not.toBeNull();
+    expect(container.querySelector("pre")!.textContent).toBe("code");
+    const table = container.querySelector("table")!;
+    expect([...table.querySelectorAll("thead th")].map((th) => th.textContent)).toEqual(["A", "B"]);
+    expect([...table.querySelectorAll("tbody td")].map((td) => td.textContent)).toEqual(["c", "d"]);
+    expect(container.querySelector("p")!.textContent).toBe("a paragraph");
+  });
+
+  it("finds citations in a table cell, a quote and a nested item, and resolves them in one request", async () => {
+    const gate = hold<DiagramCitationBatch>();
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    const resolve = vi.spyOn(api, "resolveDiagramCitations").mockReturnValue(gate.promise);
+    const source = [
+      "| Part | Owner |",
+      "| --- | --- |",
+      "| Specs | @item:GRPH-1 |",
+      "",
+      "> quoted @doc:DOC-7",
+      "",
+      "- parent",
+      "  - child @code:web/src/App.tsx",
+    ].join("\n");
+    const { container } = renderDocument(source);
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+    expect(resolve.mock.calls[0][1]).toEqual([
+      "@item:GRPH-1",
+      "@doc:DOC-7",
+      "@code:web/src/App.tsx",
+    ]);
+    gate.resolve({
+      citations: [
+        { token: "@item:GRPH-1", status: "resolved", reason: "" },
+        { token: "@doc:DOC-7", status: "resolved", reason: "" },
+        { token: "@code:web/src/App.tsx", status: "resolved", reason: "" },
+      ],
+    });
+    const state = (raw: string) =>
+      container.querySelector(`a[data-citation="${raw}"]`)!.getAttribute("data-citation-state");
+    await waitFor(() => expect(state("@item:GRPH-1")).toBe("resolved"));
+    expect(state("@doc:DOC-7")).toBe("resolved");
+    expect(state("@code:web/src/App.tsx")).toBe("resolved");
+    expect(container.querySelector("td a[data-citation='@item:GRPH-1']")).not.toBeNull();
+    expect(container.querySelector("blockquote a[data-citation='@doc:DOC-7']")).not.toBeNull();
+    expect(container.querySelector("li ul li a[data-citation='@code:web/src/App.tsx']")).not.toBeNull();
   });
 });
