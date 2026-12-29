@@ -51,10 +51,12 @@ export {
 export {
   dimmedBySelection,
   hiddenByFolds,
+  markSpans,
   mindMapUnreadableReason,
   readMindMap,
   subtreeIds,
   type MindMap,
+  type MindMapMark,
   type MindMapNode,
 } from "./mindmap";
 export {

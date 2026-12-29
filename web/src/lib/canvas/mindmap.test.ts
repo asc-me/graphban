@@ -65,6 +65,39 @@ describe("readMindMap", () => {
     ]);
   });
 
+  it("GRPH-3332: bold and italic marks read as styled spans; the label is the plain words", () => {
+    const map = readMindMap([
+      "mindmap",
+      "  root((Product))",
+      '    id1["`**Root** with a second line`"]',
+      "    *it* plain",
+      "    <b>Bold</b> and <i>italic</i> word",
+      "    2 * 3 * 4",
+      "    <u>Under</u> word",
+    ].join("\n"))!;
+    expect(map.nodes.map((n) => n.label)).toEqual([
+      "Product", "Root with a second line", "it plain", "Bold and italic word",
+      "2 * 3 * 4", "<u>Under</u> word",
+    ]);
+    expect(map.nodes[1].marks).toEqual([
+      { text: "Root", bold: true, italic: false },
+      { text: " with a second line", bold: false, italic: false },
+    ]);
+    expect(map.nodes[2].marks).toEqual([
+      { text: "it", bold: false, italic: true },
+      { text: " plain", bold: false, italic: false },
+    ]);
+    expect(map.nodes[3].marks).toEqual([
+      { text: "Bold", bold: true, italic: false },
+      { text: " and ", bold: false, italic: false },
+      { text: "italic", bold: false, italic: true },
+      { text: " word", bold: false, italic: false },
+    ]);
+    // A mark flanked by spaces and an unsupported tag stay literal, one plain span.
+    expect(map.nodes[4].marks).toEqual([{ text: "2 * 3 * 4", bold: false, italic: false }]);
+    expect(map.nodes[5].marks).toEqual([{ text: "<u>Under</u> word", bold: false, italic: false }]);
+  });
+
   it("reads the shared mermaid-13 sources the same way the server does", () => {
     for (const c of fixtures.cases) {
       const map = readMindMap(c.source);

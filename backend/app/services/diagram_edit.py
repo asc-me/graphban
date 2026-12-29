@@ -1164,9 +1164,9 @@ FLOW_KINDS = frozenset({"user-flow", "logic-flow", "architecture"})
 # spaces, dots and a leading digit included — and the shape's words are the label
 # (`Research (on effectiveness)` labels "on effectiveness"). `::icon(…)` and `:::class`
 # lines decorate the node above them and are not branches. A shape's text, quoted or
-# markdown, may span lines. Entities decode as the browser draws them. A line this
-# reader cannot faithfully read makes the whole map None: start_flow never seeds from
-# a map it cannot read.
+# markdown, may span lines. Entities decode as the browser draws them; bold/italic
+# marks read as styling, not text (GRPH-3332). A line this reader cannot faithfully
+# read makes the whole map None: start_flow never seeds from a map it cannot read.
 _ID_STOP = frozenset("([)]{}")
 _OPENERS = (("{{", "}}"), ("((", "))"), ("))", "(("), ("(-", ")"),
             ("(", ")"), (")", "("), ("[", "]"))
@@ -1219,6 +1219,40 @@ def _mindmap_cook(text: str) -> str | None:
 
 def _mindmap_label(text: str) -> str:
     return re.sub(r"\s+", " ", _BR.sub(" ", text)).strip()
+
+
+# The marks mermaid 13 draws styled in a mind map label (GRPH-3332), bold before italic
+# so `**` is not read as two `*`. Mirrors `markSpans` in web/src/lib/canvas/mindmap.ts,
+# which keeps the styled spans; the server keeps only the plain words.
+_MARKS = (("**", "**"), ("*", "*"), ("<b>", "</b>"), ("<i>", "</i>"))
+
+
+def _mindmap_plain_marks(text: str) -> str:
+    """The label's plain words: `**…**`/`<b>` and `*…*`/`<i>` read as styling, not text.
+    A mark opens on a non-space and closes after a non-space, as markdown reads it, so
+    `2 * 3 * 4` is not a mark. Any other tag stays literal text."""
+    lower = text.lower()
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        mark = next((m for m in _MARKS if lower.startswith(m[0], i)), None)
+        end = -1
+        if mark is not None:
+            open_, close = mark
+            s = i + len(open_)
+            if s < len(text) and not text[s].isspace():
+                e = lower.find(close, s + 1)
+                while e >= 0 and text[e - 1].isspace():
+                    e = lower.find(close, e + len(close))
+                if e >= 0:
+                    out.append(_mindmap_plain_marks(text[s:e]))
+                    end = e + len(close)
+        if end < 0:
+            out.append(text[i])
+            i += 1
+        else:
+            i = end
+    return "".join(out)
 
 
 def _mindmap_statement(lines: list[str], start: int) -> tuple[str, int] | None:
@@ -1276,7 +1310,8 @@ def read_mindmap(source: str) -> list[dict] | None:
 
     Each node is `{id, label, depth, line, parent, children}`; `id` is `n<line>`, the
     line it is written on (1-based in the fence), so the reader and this service name
-    the same branch. Depth comes from indentation, as mermaid reads it. An empty mind
+    the same branch. `label` is the plain words, bold/italic marks read as styling
+    (GRPH-3332). Depth comes from indentation, as mermaid reads it. An empty mind
     map returns `[]` — no branches, which is not the same as not a mind map.
     """
     lines = (source or "").split("\n")
@@ -1326,6 +1361,7 @@ def read_mindmap(source: str) -> list[dict] | None:
         if stmt is None:
             return None
         label, consumed = stmt
+        label = _mindmap_plain_marks(label)
         while stack and stack[-1][0] >= indent:
             stack.pop()
         parent = stack[-1][1] if stack else None
@@ -1406,7 +1442,8 @@ def start_flow(db: Session, *, project_id: str, doc_id: str, branch: str, kind: 
     citation is a link and not a dependency: a later change to the source changes nothing
     in the new diagram's text, and a source that is gone leaves the citation unresolved.
 
-    `branch` is the branch's or section's label as written. A label two nodes share is
+    `branch` is the branch's or section's label as the reader names it — plain words,
+    marks read as styling (GRPH-3332). A label two nodes share is
     refused, not guessed at. The default slug is the branch's words plus the kind, made
     unique so every start is a new idea; an explicit slug keeps put_idea's versioning.
     """
@@ -1461,7 +1498,7 @@ def start_flow(db: Session, *, project_id: str, doc_id: str, branch: str, kind: 
     if not picked:
         raise errors.Validation(
             f"no mind map branch or board section named {branch!r} in {doc_id}",
-            hint="the branch is the label as written in the mind map or on the board")
+            hint="the branch is the label as the reader names it: plain words, marks read as styling")
     if len(picked) > 1:
         raise errors.Validation(
             f"{branch!r} names {len(picked)} branches or sections in {doc_id}",
