@@ -1497,10 +1497,15 @@ def _record_seat_launch(client: Graphban, seat: Seat, launch: Launch) -> None:
     With neither, this is still a launch (GRPH-3348). `gbfleet up` with a worker seat and a
     literal command names no model, and the supervisor that holds the minter key can record
     the host. An empty body is that host-only post: the client adds this machine. The server
-    merges the host into a model already stored and does not replace it. An outside
-    reviewer's seat key cannot reach the route; `post_seat_launch` swallows that and leaves
-    the minter's record as it was.
+    merges the host into a model already stored and does not replace it.
+
+    Nothing is posted when the program that started this `up` says it recorded the launch
+    (`seat.LAUNCH_RECORDED_ENV`). That is the outside reviewer's container: its key does not
+    reach the route, its hostname is the container's, and the watcher on the host has posted
+    the model and the machine with the key that minted the seat.
     """
+    if os.environ.get(seat_mod.LAUNCH_RECORDED_ENV):
+        return
     launched = dict(seat.declare or {})
     if launch.model and launched.get("model") != launch.model:
         launched = matrix_mod.declaration(launch.adapter, launch.model)

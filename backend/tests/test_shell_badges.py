@@ -54,14 +54,15 @@ def key(db):
     return row
 
 
-def _agent(db, key, project_id, *, label="", host=None, seen_ago=0, dismissed=False):
+def _agent(db, key, project_id, *, label="", host=None, seen_ago=0, dismissed=False,
+           worktree=""):
     from app.services import fleet as fleet_svc
 
     caps = {"vendor": "anthropic"}
     if host is not None:
         caps["host"] = host
     a = fleet_svc.register_agent(db, project_id=project_id, api_key=key, label=label,
-                                 capabilities=caps)
+                                 capabilities=caps, worktree=worktree)
     a.last_seen_at = datetime.now(timezone.utc) - timedelta(seconds=seen_ago)
     if dismissed:
         a.dismissed_at = datetime.now(timezone.utc)
@@ -172,6 +173,47 @@ def test_outposts_groups_hosts_the_way_the_page_does(db, pids, key):
     _agent(db, key, other, host="elsewhere")
 
     assert _counts(db, pid)["outposts"] == 3
+
+
+def test_outposts_does_not_count_an_agents_own_worktree_folder_as_a_host(db, pids, key):
+    """GRPH-3348. gbfleet names a worktree `<wave>-<slot>`: the default wave gives `wave-1`,
+    a watcher's `watch-review-ready-GRPH-3336-1`, a bounce `line-89-bounce`. A child that
+    writes that folder after `@` has named its checkout, and the badge reads it through the
+    database on both engines: these agents are one unspecified bucket, not three hosts."""
+    pid, _other = pids
+    _agent(db, key, pid, host="mac")
+    _agent(db, key, pid, label="opus @ wave-1", worktree="/home/u/repo-gbfleet/wave-1")
+    _agent(db, key, pid, label="opus @ watch-review-ready-GRPH-3336-1 GRPH-3336",
+           worktree="/home/u/repo-gbfleet/watch-review-ready-GRPH-3336-1/")
+    _agent(db, key, pid, label="fable @ line-89-bounce GRPH-3348",
+           worktree="C:\\drain\\repo-gbfleet\\line-89-bounce")
+    assert _counts(db, pid)["outposts"] == 2  # mac, and one unspecified bucket
+
+    # The same word from an agent that registered somewhere else is still a host: it is
+    # the folder this agent runs in that says the word is a checkout.
+    _agent(db, key, pid, label="opus @ wave-1", worktree="/srv/other")
+    assert _counts(db, pid)["outposts"] == 3
+    # The documented form keeps its host even from a folder of the same name.
+    _agent(db, key, pid, label="opus @ studio:wt-2", worktree="/Users/u/studio")
+    assert _counts(db, pid)["outposts"] == 4
+
+
+def test_outpost_host_does_not_read_the_agents_own_worktree_folder_as_a_host():
+    host = proj_svc.outpost_host
+    assert host(None, "opus @ wave-1", "/home/u/repo-gbfleet/wave-1") == ""
+    assert host(None, "opus @ watch-review-ready-GRPH-3336-1 GRPH-3336",
+                "/home/u/repo-gbfleet/watch-review-ready-GRPH-3336-1/") == ""
+    assert host(None, "fable @ line-89-bounce", "C:\\drain\\line-89-bounce") == ""
+    # Another folder, no folder, or one that is not a string: the word stays a host.
+    assert host(None, "opus @ wave-1", "/srv/other") == "wave-1"
+    assert host(None, "opus @ wave-1") == "wave-1"
+    assert host(None, "opus @ wave-1", "") == "wave-1"
+    assert host(None, "opus @ wave-1", 7) == "wave-1"
+    # The documented `host:worktree` form is a host whatever the folder is called.
+    assert host(None, "opus @ mac:wt-2", "/Users/u/mac") == "mac"
+    # A recorded host wins over all of it.
+    assert host("box-9", "opus @ wave-1", "/home/u/repo-gbfleet/wave-1") == "box-9"
+    assert proj_svc.worktree_name("/a/b/") == "b" and proj_svc.worktree_name(None) == ""
 
 
 def test_outpost_host_matches_the_page_rule():

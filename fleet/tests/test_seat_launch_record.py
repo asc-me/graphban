@@ -89,6 +89,29 @@ def test_what_is_recorded(declare, model, want):
     assert seen == ([] if want is None else [("W-1", want)])
 
 
+@pytest.mark.parametrize("declare, model", [
+    (None, ""),
+    (None, "opus"),
+    ({"vendor": "anthropic", "model": "opus", "tier": "s"}, "opus"),
+])
+def test_nothing_is_posted_when_the_starter_recorded_the_launch(monkeypatch, declare, model):
+    """The outside reviewer's container (GRPH-3348). The watcher on the host posted the
+    launch with the key that minted the seat and set `LAUNCH_RECORDED_ENV`. The container's
+    key does not reach the launch route and its hostname is not the machine, so `up` posts
+    nothing there, model named or not. Without the marker the same seat is posted."""
+    from gbfleet.seat import LAUNCH_RECORDED_ENV
+
+    seen = []
+    client = SimpleNamespace(post_seat_launch=lambda code, launched: seen.append(code))
+    seat = replace(Seat(code="W-1", server_url="", api_key="k", review_only=True), declare=declare)
+    monkeypatch.setenv(LAUNCH_RECORDED_ENV, "1")
+    supervisor._record_seat_launch(client, seat, _launch(model))
+    assert seen == []
+    monkeypatch.delenv(LAUNCH_RECORDED_ENV)
+    supervisor._record_seat_launch(client, seat, _launch(model))
+    assert seen == ["W-1"]
+
+
 def test_the_client_records_this_machine_even_with_nothing_else_known(monkeypatch):
     """GRPH-3348: the launching process knows its machine. An empty declaration still posts a
     host, so a child that registers without one is stored on the host it ran on."""

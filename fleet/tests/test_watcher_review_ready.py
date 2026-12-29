@@ -896,6 +896,49 @@ def test_cli_review_ready_without_merge_passes_no_merge_hooks(tmp_path, monkeypa
     assert len(_CliClient.made) == 1
 
 
+@pytest.mark.parametrize("outside", [False, True])
+def test_cli_review_ready_records_this_machine_before_it_starts_a_reviewer(
+        tmp_path, monkeypatch, outside):
+    """GRPH-3348. The watcher is the program that starts the reviewer, so it posts the
+    seat's launch — and with it this machine — before the child exists. For an outside
+    reviewer it is the ONLY post: the container is told the launch is recorded
+    (`seat.LAUNCH_RECORDED_ENV`) and its key does not reach the route."""
+    import argparse
+    from types import SimpleNamespace
+
+    from gbfleet import cli
+    order: list = []
+
+    class Client(_CliClient):
+        def post_seat_launch(self, code, launched):
+            order.append(("launch", code, dict(launched)))
+
+    monkeypatch.setattr(cli, "Graphban", Client)
+    monkeypatch.setattr(cli, "remote_for", lambda repo: "origin")
+    monkeypatch.setattr(cli, "resolve_wave_base",
+                        lambda repo, client, base_branch="": SimpleNamespace(ref="origin/main"))
+    monkeypatch.setattr(watcher, "reviewer_up_args",
+                        lambda adapter, **kw: ("anthropic", "opus", ["up"]))
+    monkeypatch.setattr(watcher, "spawn_reviewer",
+                        lambda up_args, directory, item, code: order.append(("child", code)))
+    monkeypatch.setattr(watcher, "spawn_outside_reviewer",
+                        lambda row, code, **kw: order.append(("container", code)))
+    seen: dict = {}
+    monkeypatch.setattr(watcher, "watch_reviews", lambda view, **kw: seen.update(kw))
+    args = argparse.Namespace(server="http://x", project="P", adapter="claude", repo=tmp_path,
+                              binary=None, on="review-ready", merge=False, base=None,
+                              allow_outside_review=outside)
+    assert cli._watch_reviews(args, "KEY", tmp_path, gate=lambda: "") == 0
+    if outside:
+        seen["start_outside"]({"id": "GRPH-9"}, "WORKER-OUT")
+        assert order == [
+            ("launch", "WORKER-OUT", cli.matrix_mod.declaration("anthropic", "opus")),
+            ("container", "WORKER-OUT")]
+    else:
+        seen["start"]("GRPH-9", "WORKER-IN")
+        assert order == [("launch", "WORKER-IN", {}), ("child", "WORKER-IN")]
+
+
 # ---- an unknown model is not the same model (GRPH-2360) ------------------------------------------
 
 def test_item_built_by_anthropic_with_no_model_is_started_by_a_claude_opus_watcher(tmp_path):
