@@ -860,9 +860,9 @@ class ItemOut(ORMModel):
     #: When it last reached `done` (GRPH-1134); null while it is not done. The board's
     #: done-window and auto-hide read this, not `updated_at`, which any edit bumps.
     done_at: datetime | None = None
-    #: A decision wait's public read (GRPH-1137, GRPH-3347): question, asker, and this
-    #: version's ruling and arbiter identity. Null on every other item. Reads
-    #: `Item.decision_public` so GET /api/items carries the same facts as Triage.
+    #: A decision wait's public read (GRPH-1137, GRPH-3347, GRPH-3351): question, asker, this
+    #: version's ruling and arbiter identity, and live arbiter status. Null on every other item.
+    #: Reads `Item.decision_public` so GET /api/items carries the same facts as Triage.
     decision: dict | None = Field(
         default=None, validation_alias=AliasChoices("decision_public", "decision"))
     #: Hidden from triage until this time (GRPH-1137).
@@ -920,9 +920,12 @@ class ItemOut(ORMModel):
         # GRPH-3347 bounce: a visible recommendation's model and harness ride the item read,
         # the same `current_for_person` payload Triage already shows. Hidden answer-first
         # rows stay stubs because that function already hides them.
+        # GRPH-3351: live arbiter status is present only while a child is working.
         for key in ("question_version", "rulings", "arbiter_tries", "arbiter_left_to_person"):
             if key in v:
                 out[key] = v[key]
+        if v.get("arbiter_working"):
+            out["arbiter_working"] = v["arbiter_working"]
         return out
 
     @field_validator("touchpoints", "evidence", mode="before")

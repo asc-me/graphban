@@ -1106,6 +1106,17 @@ class Item(Base):
         return items.holder_identity(object_session(self), self)
 
     @property
+    def decision_public(self) -> dict | None:
+        """What GET /api/items returns for a decision wait (GRPH-3347, GRPH-3351): asker
+        identity, this version's ruling and arbiter tries, and live arbiter status.
+        `waits.decision_read` decides."""
+        if not self.decision:
+            return None
+        from app.services import waits
+
+        return waits.decision_read(self)
+
+    @property
     def question_state(self) -> str | None:
         """`checking` | `response_needed` | None (GRPH-P75 D1); `waits.question_state` decides.
         None when detached: serialization must not raise over a field absent on most rows."""
@@ -1115,16 +1126,6 @@ class Item(Base):
         from app.services import waits
 
         return waits.question_state(session, self)
-
-    @property
-    def decision_public(self) -> dict | None:
-        """What GET /api/items returns for a decision wait (GRPH-3347): asker identity plus
-        this version's ruling and arbiter tries. `waits.decision_read` decides."""
-        if not self.decision:
-            return None
-        from app.services import waits
-
-        return waits.decision_read(self)
 
     @property
     def key(self) -> str:
