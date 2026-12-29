@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
@@ -24,21 +24,33 @@ const blocker: TriageFeedRow = {
   id: "GRPH-905", kind: "blocker", title: "Decider falls back silently", age_seconds: 7200,
   paths: ["server/decider.py"], owner: "worker-3", blocked_seconds: 7200, reason: "Needs the key API",
   waiting_on: { id: "GRPH-898", title: "Credentials panel", status: "in_progress" },
+  view: "waiting", rank_reason: "waiting on other work",
+  next_step: "Waiting on GRPH-898", issue: "Needs the key API", work: "not_filed",
+  prd: null, holds_up: [], outpost: "No agent has worked on this", agent: null,
 };
 const bug: TriageFeedRow = {
   id: "CORE-R1", kind: "bug", title: "Crash on empty project", age_seconds: 3600, paths: [],
   by: "dana", votes: 3, source: "Public form", body: "It crashed.", duplicate: null,
   suggested_prd: { id: "PRD-46", score: 0.62 },
+  view: "needs_you", group: "other", rank_reason: "needs triage",
+  next_step: "You accept or decline this request", issue: "It crashed.", work: "not_filed",
+  prd: null, holds_up: [], outpost: "No agent has worked on this", agent: null,
 };
 const feature: TriageFeedRow = {
   id: "CORE-R9", kind: "feature", title: "Dark mode", age_seconds: 3600, paths: [],
   by: "dana", votes: 1, source: "Public form", body: "", duplicate: null,
   suggested_prd: { id: "PRD-46", score: 0.62 },
+  view: "needs_you", group: "other", rank_reason: "needs triage",
+  next_step: "You accept or decline this request", issue: "Not recorded", work: "not_filed",
+  prd: null, holds_up: [], outpost: "No agent has worked on this", agent: null,
 };
 const dupBug: TriageFeedRow = {
   id: "CORE-R2", kind: "bug", title: "Sidebar collapses on resize", age_seconds: 1800, paths: [],
   by: "sam", votes: 5, source: "In-app widget", body: "",
   duplicate: { id: "CORE-R7", title: "Sidebar collapse bug", score: 0.86, status: "new" },
+  view: "needs_you", group: "other", rank_reason: "needs triage",
+  next_step: "You accept or decline this request", issue: "Not recorded", work: "not_filed",
+  prd: null, holds_up: [], outpost: "No agent has worked on this", agent: null,
 };
 const collisionBlocked: TriageFeedRow = {
   id: "col:abc", kind: "collision", title: "2 items touch the same code", age_seconds: 600,
@@ -48,6 +60,9 @@ const collisionBlocked: TriageFeedRow = {
     { id: "GRPH-1", title: "One", owner: "w1", status: "in_progress" },
     { id: "GRPH-2", title: "Two", owner: null, status: "next" },
   ],
+  view: "needs_you", group: "other", rank_reason: "needs a decision on the overlap",
+  next_step: "You decide how these run", issue: "2 items touch the same code", work: "not_filed",
+  prd: null, holds_up: [], outpost: "No agent has worked on this", agent: null,
 };
 const collisionSerialize: TriageFeedRow = {
   ...collisionBlocked,
@@ -63,11 +78,10 @@ const collisionSerialize: TriageFeedRow = {
 const feed = (rows: TriageFeedRow[], failed: string[] = []): TriageFeed => ({
   rows,
   counts: {
-    all: rows.length,
-    bugs: rows.filter((r) => r.kind === "bug").length,
-    requests: 0,
-    blockers: rows.filter((r) => r.kind === "blocker").length,
-    collisions: rows.filter((r) => r.kind === "collision").length,
+    needs_you: rows.filter((r) => r.view === "needs_you").length,
+    waiting: rows.filter((r) => r.view === "waiting").length,
+    no_reason: rows.filter((r) => r.view === "no_reason").length,
+    all: rows.filter((r) => r.view !== "receipt").length,
   },
   failed_sources: failed,
 });
@@ -121,6 +135,17 @@ function renderTriage(path = "/p/CORE/triage") {
 
 const selected = () => document.querySelector('[role="option"][aria-selected="true"]');
 
+/** The page opens on Needs you (GRPH-3344); receipts and waiting rows are under All. */
+async function openAll() {
+  await userEvent.setup().keyboard("4");
+}
+
+/** The queue's rows only: the filter selects' <option>s share the role, so scope to the listbox. */
+const queueOptions = () => {
+  const list = screen.queryByRole("listbox");
+  return list ? within(list).queryAllByRole("option") : [];
+};
+
 beforeEach(() => {
   vi.clearAllMocks();
   m.projectTriage.mockResolvedValue(feed([blocker, bug, dupBug, collisionBlocked]));
@@ -150,7 +175,7 @@ describe("Arbiter switch (GRPH-3110)", () => {
   it("is not shown to a member who cannot change it", async () => {
     m.arbiter.mockResolvedValue(arbiterState({ can_change: false, on: true }));
     renderTriage();
-    await screen.findByText("Decider falls back silently", { selector: "span" });
+    await screen.findByText("Crash on empty project", { selector: "span" });
     await waitFor(() => expect(m.arbiter).toHaveBeenCalled());
     expect(screen.queryByTestId("arbiter-switch")).toBeNull();
   });
@@ -251,44 +276,51 @@ describe("Triage inbox", () => {
   });
 
   it("a hand-off nobody could be alerted about says so on the row (GRPH-1527)", async () => {
-    m.projectTriage.mockResolvedValue(feed([{ ...blocker, question_state: "response_needed", nobody_alerted: true }]));
+    m.projectTriage.mockResolvedValue(feed([{ ...blocker, question_state: "response_needed", nobody_alerted: true, view: "needs_you", group: "questions" }]));
     renderTriage();
     expect(await screen.findByTestId("nobody-alerted")).toHaveTextContent(/Nobody could be alerted/);
   });
 
-  it("lists the queue with the first row selected and counts on the tabs", async () => {
+  it("opens on Needs you, oldest first, with the first row selected and counts on the views", async () => {
     renderTriage();
-    expect(await screen.findByText("Decider falls back silently", { selector: "span" })).toBeInTheDocument();
-    expect(selected()).toHaveTextContent("Decider falls back silently");
-    expect(screen.getByText("4", { selector: "span.text-fg" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Bugs\s*2/ })).toBeInTheDocument();
+    // Needs you: the bug (3600s), the dup bug (1800s), the collision (600s) — oldest first.
+    // The written-reason blocker is Waiting on other work, not here.
+    expect(await screen.findByText("Crash on empty project", { selector: "span" })).toBeInTheDocument();
+    expect(selected()).toHaveTextContent("Crash on empty project");
+    expect(screen.queryByText("Decider falls back silently", { selector: "[role=option] span" })).not.toBeInTheDocument();
+    expect(screen.getByText("3", { selector: "span.text-fg" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Needs you\s*3/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /Waiting on other work\s*1/ })).toBeInTheDocument();
+    expect(queueOptions()).toHaveLength(3);
   });
 
-  it("moves with J/K and switches tabs with 1–5", async () => {
+  it("moves with J/K and switches views with 1–4", async () => {
     renderTriage();
-    await screen.findByText("Crash on empty project");
+    await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     const user = userEvent.setup();
     await user.keyboard("j");
-    expect(selected()).toHaveTextContent("Crash on empty project");
+    expect(selected()).toHaveTextContent("Sidebar collapses on resize");
     await user.keyboard("k");
+    expect(selected()).toHaveTextContent("Crash on empty project");
+    await user.keyboard("2"); // Waiting on other work: the written-reason blocker
+    expect(queueOptions()).toHaveLength(1);
     expect(selected()).toHaveTextContent("Decider falls back silently");
-    await user.keyboard("2");
-    expect(screen.queryByText("Decider falls back silently", { selector: "[role=option] span" })).not.toBeInTheDocument();
-    expect(screen.getAllByRole("option")).toHaveLength(2);
-    await user.keyboard("5");
-    expect(screen.getAllByRole("option")).toHaveLength(1);
-    await user.keyboard("3");
-    expect(screen.getByText("No requests waiting.")).toBeInTheDocument();
+    await user.keyboard("3"); // No reason recorded: none here
+    expect(screen.getByText("No blocked ticket is without a recorded reason.")).toBeInTheDocument();
+    await user.keyboard("4"); // All
+    expect(queueOptions()).toHaveLength(4);
   });
 
   it("runs an action on its letter and on ↵ for the primary, then selects the next row", async () => {
     renderTriage();
-    await screen.findByText("Crash on empty project");
+    await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     const user = userEvent.setup();
+    await user.keyboard("2"); // the blocker is Waiting on other work
     await user.keyboard("{Enter}"); // blocker primary: Mark unblocked
     await waitFor(() => expect(m.blockerAction).toHaveBeenCalledWith("GRPH-905", "unblock"));
+    await waitFor(() => expect(queueOptions()).toHaveLength(0));
+    await user.keyboard("1"); // back to Needs you
     await waitFor(() => expect(selected()).toHaveTextContent("Crash on empty project"));
-    expect(screen.getAllByRole("option")).toHaveLength(3);
     await waitFor(() => expect(m.line).toHaveBeenCalled());
     await user.keyboard("n"); // Accept to Next
     await waitFor(() => expect(m.acceptRequestTo).toHaveBeenCalledWith("CORE-R1", "next"));
@@ -357,12 +389,12 @@ describe("Triage inbox", () => {
 
   it("answers a decision's third option on its own letter", async () => {
     const decide: TriageFeedRow = {
-      ...blocker, id: "GRPH-906",
+      ...blocker, id: "GRPH-906", view: "needs_you", group: "questions", question_state: "response_needed",
       decision: { question: "Which store?", options: ["Postgres", "SQLite", "Both", "Neither"] },
     };
     m.projectTriage.mockResolvedValue(feed([decide, bug]));
     renderTriage();
-    await screen.findByText("Crash on empty project");
+    await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     // Option keys are A B D F G H — C is the comment box, so the third option is D.
     const user = userEvent.setup();
     await user.keyboard("c");
@@ -374,7 +406,7 @@ describe("Triage inbox", () => {
 
   it("after a person answers, the Processed line names the person and the restart command", async () => {
     const decide: TriageFeedRow = {
-      ...blocker, id: "GRPH-906",
+      ...blocker, id: "GRPH-906", view: "needs_you", group: "questions", question_state: "response_needed",
       decision: { question: "Which store?", options: ["Postgres", "SQLite", "Both", "Neither"] },
     };
     m.projectTriage.mockResolvedValue(feed([decide, bug]));
@@ -388,7 +420,7 @@ describe("Triage inbox", () => {
       },
     });
     renderTriage();
-    await screen.findByText("Crash on empty project");
+    await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     const user = userEvent.setup();
     await user.keyboard("d");
     await screen.findByText(/No drain is running for GRPH-P75/);
@@ -406,12 +438,14 @@ describe("Triage inbox", () => {
       status: "not_live", prd: "GRPH-P75", message: "No drain is running for GRPH-P75.",
       command: "gban fleet until --prd GRPH-P75",
     },
+    view: "receipt", rank_reason: "answered", next_step: "Answered",
     ...over,
   });
 
   it("answering a question opened from an alert keeps the answered card selected (GRPH-1655)", async () => {
     const ask: TriageFeedRow = {
       ...blocker, id: "GRPH-906", blocks: { id: "CORE-3", title: "Ticket three" },
+      view: "needs_you", group: "blocks", question_state: "response_needed",
       decision: { question: "Which store?", options: ["Postgres", "SQLite"] },
     };
     m.projectTriage.mockResolvedValueOnce(feed([ask, bug]));
@@ -431,6 +465,7 @@ describe("Triage inbox", () => {
   it("an own-words answer to a question opened from an alert keeps the answered card selected (GRPH-1655)", async () => {
     const ask: TriageFeedRow = {
       ...blocker, id: "GRPH-906", blocks: { id: "CORE-3", title: "Ticket three" },
+      view: "needs_you", group: "blocks", question_state: "response_needed",
       decision: { question: "Which store?", options: [] },
     };
     m.projectTriage.mockResolvedValueOnce(feed([ask, bug]));
@@ -458,6 +493,7 @@ describe("Triage inbox", () => {
   it("an agent's answered row shows BY AN AGENT, its source line, quote and the restart command", async () => {
     m.projectTriage.mockResolvedValue(feed([answered()]));
     renderTriage();
+    await openAll();
     const by = await screen.findByTestId("answered-by");
     expect(by).toHaveTextContent("BY AN AGENT");
     expect(screen.getByTestId("answered-source")).toHaveTextContent("answered from this session by GRPH-A7");
@@ -477,6 +513,7 @@ describe("Triage inbox", () => {
       quote: "", source: { kind: "prd", ref: "GRPH-P75" }, answered_by: "answered by GRPH-A7",
     })]));
     renderTriage();
+    await openAll();
     expect(await screen.findByTestId("answered-by")).toHaveTextContent("BY AN AGENT");
     expect(screen.getByTestId("agent-quote")).toHaveTextContent(
       "No quote given. Check the source (GRPH-P75) before relying on this. If it's wrong, tell the PRD owner.");
@@ -493,6 +530,7 @@ describe("Triage inbox", () => {
   ])("a %s source renders its line and links the ref", async (kind, ref, line, href) => {
     m.projectTriage.mockResolvedValue(feed([answered({ source: { kind, ref } })]));
     renderTriage();
+    await openAll();
     expect(await screen.findByTestId("answered-source")).toHaveTextContent(line);
     expect(screen.getByRole("link", { name: ref })).toHaveAttribute("href", href);
   });
@@ -500,6 +538,7 @@ describe("Triage inbox", () => {
   it("on a flat (self-host) path the source link has no project prefix", async () => {
     m.projectTriage.mockResolvedValue(feed([answered({ source: { kind: "decision", ref: "GRPH-44" } })]));
     renderTriage("/triage");
+    await openAll();
     await screen.findByTestId("answered-source");
     expect(screen.getByRole("link", { name: "GRPH-44" })).toHaveAttribute("href", "/tracker?select=GRPH-44");
   });
@@ -507,6 +546,7 @@ describe("Triage inbox", () => {
   it("an agent answer's list meta line reads 'answered by <agent> (agent)' in purple", async () => {
     m.projectTriage.mockResolvedValue(feed([answered({ quote: "" })]));
     renderTriage();
+    await openAll();
     const meta = await screen.findByTestId("answered-meta");
     expect(meta).toHaveTextContent("answered by GRPH-A7 (agent)");
     expect(meta).toHaveClass("text-purple");
@@ -515,6 +555,7 @@ describe("Triage inbox", () => {
   it("a session source has no link", async () => {
     m.projectTriage.mockResolvedValue(feed([answered()]));
     renderTriage();
+    await openAll();
     await screen.findByTestId("answered-source");
     expect(screen.queryByRole("link", { name: /GRPH/ })).not.toBeInTheDocument();
   });
@@ -525,6 +566,7 @@ describe("Triage inbox", () => {
       drain: { status: "live", prd: "GRPH-P75", message: "A drain is running for GRPH-P75. It will pick this ticket up." },
     })]));
     renderTriage();
+    await openAll();
     expect(await screen.findByTestId("answered-by")).toHaveTextContent(/answered by alex$/);
     expect(screen.queryByText("BY AN AGENT")).not.toBeInTheDocument();
     expect(screen.getByTestId("drain-note")).toHaveTextContent("A drain is running for GRPH-P75.");
@@ -542,6 +584,7 @@ describe("Triage inbox", () => {
       },
     })]));
     renderTriage();
+    await openAll();
     const note = await screen.findByTestId("drain-note");
     expect(note).toHaveTextContent("The drain for GRPH-P75 is between runs. It will pick this ticket up on its next cycle.");
     expect(screen.getByTestId("drain-block")).toHaveAttribute("data-status", "scheduled");
@@ -557,6 +600,7 @@ describe("Triage inbox", () => {
       drain: { status: "unknown", prd: null, message: "whatever", command: "gban fleet until --prd X" },
     })]));
     renderTriage();
+    await openAll();
     expect(await screen.findByTestId("drain-note")).toHaveTextContent("Could not check for a running drain.");
     expect(screen.queryByText(/No drain is running/)).not.toBeInTheDocument();
     expect(screen.queryByText(/gban fleet until/)).not.toBeInTheDocument();
@@ -566,6 +610,7 @@ describe("Triage inbox", () => {
   it("a missing drain reads as unknown", async () => {
     m.projectTriage.mockResolvedValue(feed([answered({ drain: undefined as never })]));
     renderTriage();
+    await openAll();
     expect(await screen.findByTestId("drain-note")).toHaveTextContent("Could not check for a running drain.");
   });
 
@@ -574,6 +619,7 @@ describe("Triage inbox", () => {
       drain: { status: "not_live", prd: null, message: "No drain is running.", command: "gban fleet until" },
     })]));
     renderTriage();
+    await openAll();
     expect(await screen.findByTestId("drain-tag")).toHaveTextContent("PROJECT-WIDE · NO PRD");
     expect(screen.getByText("$ gban fleet until")).toBeInTheDocument();
   });
@@ -582,7 +628,7 @@ describe("Triage inbox", () => {
     renderTriage();
     await screen.findByText("Sidebar collapses on resize");
     const user = userEvent.setup();
-    await user.keyboard("jj"); // dup bug
+    await user.keyboard("j"); // dup bug (Needs you opens on the bug)
     await user.keyboard("m");
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(m.mergeRequest).not.toHaveBeenCalled();
@@ -590,7 +636,8 @@ describe("Triage inbox", () => {
     await waitFor(() => expect(m.mergeRequest).toHaveBeenCalledWith("CORE-R2", "CORE-R7"));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
-    await user.keyboard("5");
+    // The merge selects the next Needs-you row: the collision.
+    await waitFor(() => expect(selected()).toHaveTextContent("2 items touch the same code"));
     await user.keyboard("o");
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     await user.keyboard("{Escape}");
@@ -603,27 +650,28 @@ describe("Triage inbox", () => {
 
   it("undoes the last action with ⌫ and the row returns to the queue, selected", async () => {
     renderTriage();
-    await screen.findByText("Crash on empty project");
+    await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     const user = userEvent.setup();
+    await user.keyboard("2"); // the blocker is Waiting on other work
     await user.keyboard("u");
-    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(3));
+    await waitFor(() => expect(m.blockerAction).toHaveBeenCalledWith("GRPH-905", "unblock"));
     await user.keyboard("{Backspace}");
     await waitFor(() => expect(m.undoBlocker).toHaveBeenCalledWith("GRPH-905"));
-    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(4));
+    await waitFor(() => expect(queueOptions()).toHaveLength(4));
     expect(selected()).toHaveTextContent("Decider falls back silently");
   });
 
   it("does not fire action keys while typing in a text field", async () => {
     renderTriage();
-    await screen.findByText("Crash on empty project");
+    await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     const box = document.createElement("textarea");
     document.body.appendChild(box);
     const user = userEvent.setup();
     box.focus();
     await user.keyboard("ujk{Enter}{Backspace}2");
     expect(m.blockerAction).not.toHaveBeenCalled();
-    expect(selected()).toHaveTextContent("Decider falls back silently");
-    expect(screen.getAllByRole("option")).toHaveLength(4);
+    expect(selected()).toHaveTextContent("Crash on empty project");
+    expect(queueOptions()).toHaveLength(3);
     box.remove();
   });
 
@@ -651,14 +699,19 @@ describe("Triage inbox", () => {
     expect(screen.queryByText(/nothing to collide/i)).not.toBeInTheDocument();
   });
 
-  it("shows the clusters empty copy on an empty Collisions tab", async () => {
+  it("a view emptied by a filter says so, and Clear filters brings the rows back", async () => {
     m.projectTriage.mockResolvedValue(feed([bug]));
     renderTriage();
     await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     const user = userEvent.setup();
-    await user.keyboard("5");
-    expect(await screen.findByText(/the check found no work rather than no conflict/)).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Kind"), "collision");
+    const emptyNote = await screen.findByTestId("filtered-empty");
+    expect(emptyNote).toHaveTextContent("No rows match the filters.");
     expect(screen.queryByText("Triage clear")).not.toBeInTheDocument();
+    expect(queueOptions()).toHaveLength(0);
+    await user.click(within(emptyNote).getByRole("button", { name: "Clear filters" }));
+    expect(await screen.findByText("Crash on empty project", { selector: "[role=option] span" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
   });
 
   it("renders the empty queue as a card outside the list, with no 'Nothing selected.' pane", async () => {
@@ -681,28 +734,30 @@ describe("Triage inbox", () => {
   it("colours the blocker kind pill with the danger token", async () => {
     m.projectTriage.mockResolvedValue(feed([blocker]));
     renderTriage();
+    await openAll();
     const pill = (await screen.findAllByText("blocker")).find((e) => e.className.includes("rounded-full"));
     expect(pill).toHaveClass("text-st-blocked");
   });
 
-  it("puts the tab row above both columns, not inside the list", async () => {
+  it("puts the view row above both columns, not inside the list", async () => {
     renderTriage();
-    await screen.findByText("Crash on empty project");
-    const tabs = screen.getByRole("tablist", { name: "Triage tabs" });
-    expect(tabs.contains(screen.getByRole("tab", { name: /Collisions/ }))).toBe(true);
+    await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
+    const tabs = screen.getByRole("tablist", { name: "Triage views" });
+    expect(tabs.contains(screen.getByRole("tab", { name: /All/ }))).toBe(true);
     expect(tabs.contains(screen.getByRole("listbox"))).toBe(false);
     expect(screen.getByRole("listbox").closest("[role=tablist]")).toBeNull();
   });
 
   it("hides the Processed card until something is processed", async () => {
     renderTriage();
-    await screen.findByText("Crash on empty project");
+    await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     expect(screen.queryByRole("button", { name: /Undo last/ })).not.toBeInTheDocument();
   });
 
   it("renders the blocker callout with the agent's options as chips", async () => {
     m.projectTriage.mockResolvedValue(feed([
-      { ...blocker, decision: { question: "Which key?", options: ["Use env", "Use vault"] } } as TriageFeedRow,
+      { ...blocker, decision: { question: "Which key?", options: ["Use env", "Use vault"] },
+        view: "needs_you", group: "questions", question_state: "response_needed" } as TriageFeedRow,
     ]));
     renderTriage();
     const label = await screen.findByText("AGENT ASKED");
@@ -717,13 +772,15 @@ describe("Triage inbox", () => {
   it("shows Checking context and Response Needed on decision-wait rows (P75 D1)", async () => {
     const d = { question: "Which key?", options: ["Use env"] };
     m.projectTriage.mockResolvedValue(feed([
-      { ...blocker, decision: d, question_state: "checking" } as TriageFeedRow,
+      { ...blocker, decision: d, question_state: "checking", view: "waiting" } as TriageFeedRow,
     ]));
     const first = renderTriage();
+    await userEvent.setup().keyboard("2"); // Checking context is Waiting on other work
     expect(await screen.findAllByText(/Checking context/)).not.toHaveLength(0);
     first.unmount();
     m.projectTriage.mockResolvedValue(feed([
-      { ...blocker, decision: d, question_state: "response_needed" } as TriageFeedRow,
+      { ...blocker, decision: d, question_state: "response_needed",
+        view: "needs_you", group: "questions" } as TriageFeedRow,
     ]));
     renderTriage();
     expect(await screen.findAllByText(/Response Needed/)).not.toHaveLength(0);
@@ -769,7 +826,7 @@ describe("Triage inbox", () => {
     expect(await screen.findByText("looks like CORE-R7 — 86% similar")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "How Triage works" }));
     expect(screen.getByText(/galaxy edge, not a collision/)).toBeInTheDocument();
-    await user.keyboard("5");
+    await user.keyboard("j"); // the blocked collision (Needs you, oldest first)
     expect(
       await screen.findByText(
         "the overlap is already held, so a second claim would be refused rather than queued",
@@ -864,6 +921,7 @@ describe("Triage request comments", () => {
   it("does not mount a thread on blockers", async () => {
     m.projectTriage.mockResolvedValue(feed([blocker]));
     renderTriage();
+    await openAll();
     await screen.findByText("Needs the key API");
     expect(screen.queryByRole("textbox", { name: "Comment" })).not.toBeInTheDocument();
     expect(m.requestComments).not.toHaveBeenCalled();
@@ -872,7 +930,9 @@ describe("Triage request comments", () => {
 
 describe("Triage: every question can be answered (GRPH-1572)", () => {
   const ask = (options: string[]): TriageFeedRow =>
-    ({ ...blocker, id: "GRPH-910", decision: { question: "Which store?", options } }) as TriageFeedRow;
+    ({ ...blocker, id: "GRPH-910", view: "needs_you", group: "questions",
+      question_state: "response_needed",
+      decision: { question: "Which store?", options } }) as TriageFeedRow;
 
   it("8 options render all 8; 7 and 8 sit under More options with no key and send on click", async () => {
     const opts = ["o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8"];
@@ -919,12 +979,16 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
   describe("question rows, state tags, tabs (GRPH-1573)", () => {
     const q = (extra: Record<string, unknown>): TriageFeedRow =>
       ({ ...blocker, id: "GRPH-W1", title: "wait: pick a store", decision: { question: "Which store?", options: ["A", "B"] },
-        blocks: { id: "GRPH-412", title: "Build the store" }, waiting_on: undefined, ...extra }) as TriageFeedRow;
+        blocks: { id: "GRPH-412", title: "Build the store" }, waiting_on: undefined,
+        view: extra.question_state === "response_needed" ? "needs_you" : "waiting",
+        group: extra.question_state === "response_needed" ? "blocks" : undefined,
+        ...extra }) as TriageFeedRow;
 
     it("a question row is titled by the question, meta says blocks <ticket>, detail has a BLOCKS line", async () => {
       m.projectTriage.mockResolvedValue(feed([q({ question_state: "response_needed" })]));
       renderTriage();
-      const row = await screen.findByRole("option");
+      await waitFor(() => expect(queueOptions()).toHaveLength(1));
+      const row = queueOptions()[0];
       expect(row).toHaveTextContent("Which store?");
       expect(row).not.toHaveTextContent("wait: pick a store");
       expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Which store?");
@@ -940,8 +1004,9 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
         q({ id: "W-C", question_state: "response_needed", nobody_alerted: true }),
       ]));
       renderTriage();
-      await screen.findAllByRole("option");
-      const [a, b, c] = screen.getAllByRole("option");
+      await openAll(); // the Checking row is Waiting on other work, not Needs you
+      await waitFor(() => expect(queueOptions()).toHaveLength(3));
+      const [a, b, c] = queueOptions();
       expect(a.querySelector(".text-st-review")).toHaveTextContent("Response Needed");
       expect(a.querySelector('[data-testid="row-edge"]')).toHaveClass("bg-st-review");
       expect(b.querySelector(".text-muted")).toHaveTextContent("Checking context");
@@ -953,7 +1018,7 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
     it("?item=<ticket key> selects the question row; an unknown key shows the banner", async () => {
       m.projectTriage.mockResolvedValue(feed([bug, q({ question_state: "checking" })]));
       const { unmount } = renderTriage("/p/CORE/triage?item=GRPH-412");
-      await screen.findAllByRole("option");
+      await waitFor(() => expect(queueOptions().length).toBeGreaterThan(0));
       await waitFor(() => expect(selected()).toHaveTextContent("Which store?"));
       expect(screen.getByTestId("checking-note")).toBeInTheDocument();
       unmount();
@@ -970,30 +1035,32 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
       ]));
       renderTriage();
       const user = userEvent.setup();
+      await openAll(); // the ticket is Waiting on other work
       expect(await screen.findByText(/\+ a question/)).toBeInTheDocument();
       await user.click(await screen.findByRole("button", { name: "Open the question" }));
       await waitFor(() => expect(selected()).toHaveTextContent("Which store?"));
     });
 
-    it("ArrowRight on the focused Bugs tab selects and focuses Requests; the panel is labelled by the tab", async () => {
+    it("ArrowRight on the focused Needs-you tab selects and focuses Waiting; the panel is labelled by the tab", async () => {
       renderTriage();
-      await screen.findByText("Crash on empty project");
+      await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
       const user = userEvent.setup();
-      screen.getByRole("tab", { name: /Bugs/ }).focus();
+      screen.getByRole("tab", { name: /Needs you/ }).focus();
       await user.keyboard("{ArrowRight}");
-      const req = screen.getByRole("tab", { name: /Requests/ });
-      expect(req).toHaveAttribute("aria-selected", "true");
-      expect(req).toHaveFocus();
-      expect(req).toHaveAttribute("tabindex", "0");
-      expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", req.id);
+      const waiting = screen.getByRole("tab", { name: /Waiting on other work/ });
+      expect(waiting).toHaveAttribute("aria-selected", "true");
+      expect(waiting).toHaveFocus();
+      expect(waiting).toHaveAttribute("tabindex", "0");
+      expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", waiting.id);
     });
 
     it("z does nothing; Backspace undoes", async () => {
       renderTriage();
-      await screen.findByText("Crash on empty project");
+      await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
       const user = userEvent.setup();
+      await user.keyboard("2"); // the blocker is Waiting on other work
       await user.keyboard("u");
-      await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(3));
+      await waitFor(() => expect(m.blockerAction).toHaveBeenCalledWith("GRPH-905", "unblock"));
       await user.keyboard("z");
       expect(m.undoBlocker).not.toHaveBeenCalled();
       await user.keyboard("{Backspace}");
@@ -1015,10 +1082,14 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     age_seconds: 600, paths: [], by: "agent-a (Ann)", reason: "need the contract",
     from: { id: "PAA-P1" }, to: { id: "PBB-P2", title: "B two" },
     can_decide: true,
+    view: "needs_you", group: "other", rank_reason: "a link to decide",
+    next_step: "You accept or decline the link", issue: "need the contract", work: "not_filed",
+    prd: { id: "PBB-P2", title: "B two" }, holds_up: [],
+    outpost: "No agent has worked on this", agent: null,
   };
   const linkFeed: TriageFeed = {
     rows: [prdLink],
-    counts: { all: 1, bugs: 0, requests: 1, blockers: 0, collisions: 0 },
+    counts: { needs_you: 1, waiting: 0, no_reason: 0, all: 1 },
     failed_sources: [],
   };
 
@@ -1027,7 +1098,7 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     renderTriage();
     expect(await screen.findByRole("heading", { name: "PRD link request: need the contract" }))
       .toBeInTheDocument();
-    expect(screen.getByText("PRD link")).toBeInTheDocument();
+    expect(screen.getByText("PRD link", { selector: "span" })).toBeInTheDocument();
     expect(screen.getByText(/PAA-P1 → PBB-P2 · asked by agent-a/)).toBeInTheDocument();
     expect(screen.getByText("PRD LINK REQUEST")).toBeInTheDocument();
     expect(screen.getByText("need the contract")).toBeInTheDocument();
@@ -1038,7 +1109,7 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
 
   const heading = () => screen.findByRole("heading", { name: "PRD link request: need the contract" });
   const empty: TriageFeed = {
-    rows: [], counts: { all: 0, bugs: 0, requests: 0, blockers: 0, collisions: 0 }, failed_sources: [],
+    rows: [], counts: { needs_you: 0, waiting: 0, no_reason: 0, all: 0 }, failed_sources: [],
   };
 
   it("a person who can decide accepts here, and the row leaves Triage (GRPH-2810)", async () => {
@@ -1052,7 +1123,7 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     await user.click(within(dialog).getByRole("button", { name: /Accept/ }));
     expect(m.acceptPrdLink).toHaveBeenCalledWith("plk_abc123");
     expect(await screen.findByText("Triage clear")).toBeInTheDocument();
-    expect(screen.queryByRole("option")).not.toBeInTheDocument();
+    expect(queueOptions()).toHaveLength(0);
     expect(screen.queryByTestId("link-cannot-decide")).not.toBeInTheDocument();
   });
 
@@ -1105,12 +1176,12 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     expect(screen.getByRole("link", { name: "Decide in Link oversight" })).toBeInTheDocument();
   });
 
-  it("sits under the Requests tab", async () => {
+  it("sits in Needs you — a link request is a person's to decide", async () => {
     m.projectTriage.mockResolvedValue(linkFeed);
     renderTriage();
     await screen.findByRole("heading", { name: "PRD link request: need the contract" });
-    await userEvent.setup().keyboard("3");
-    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(screen.getByRole("tab", { name: /Needs you/ })).toHaveAttribute("aria-selected", "true");
+    expect(queueOptions()).toHaveLength(1);
     expect(screen.getByRole("heading", { name: "PRD link request: need the contract" }))
       .toBeInTheDocument();
   });
@@ -1118,7 +1189,7 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
   it("a bell link (?item=<link id>) opens on the request row", async () => {
     m.projectTriage.mockResolvedValue(linkFeed);
     renderTriage("/p/CORE/triage?item=plk_abc123");
-    await screen.findAllByRole("option");
+    await waitFor(() => expect(queueOptions().length).toBeGreaterThan(0));
     expect(selected()).toHaveTextContent("PRD link request: need the contract");
   });
 
@@ -1138,7 +1209,8 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     sources: [{ kind: "memory", ref: "m_store", quote: "postgres everywhere" }],
   };
   const withRuling = (extra: Partial<NonNullable<Extract<TriageFeedRow, { kind: "blocker" }>["decision"]>> = {}) =>
-    ({ ...blocker, id: "GRPH-920", decision: {
+    ({ ...blocker, id: "GRPH-920", view: "needs_you", group: "questions",
+      question_state: "response_needed", decision: {
       question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
       rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null, ...extra } }) as TriageFeedRow;
 
@@ -1220,12 +1292,13 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
   it("with the agreement numbers open, undoing an answer re-reads them (GRPH-3112)", async () => {
     m.rulingsSummary.mockResolvedValue(summary);
     renderTriage();
-    await screen.findByText("Crash on empty project");
+    await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: /Agreement numbers/ }));
     await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(1));
+    await user.keyboard("2"); // the blocker is Waiting on other work
     await user.keyboard("u");
-    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(3));
+    await waitFor(() => expect(m.blockerAction).toHaveBeenCalledWith("GRPH-905", "unblock"));
     await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(2));
     await user.keyboard("{Backspace}");
     await waitFor(() => expect(m.undoBlocker).toHaveBeenCalledWith("GRPH-905"));
@@ -1345,11 +1418,124 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
       question: "Which store?", answer: "redis", by: { agent: null, user: "dana" }, source: null,
       quote: null, answered_by: "answered by dana",
       drain: { status: "not_live", prd: null, message: "" }, rulings: [{ ...ruling, outcome }],
+      view: "receipt",
     };
     m.projectTriage.mockResolvedValue(feed([row]));
     renderTriage();
+    await userEvent.setup().keyboard("4"); // a receipt is listed under All
     const card = await screen.findByTestId("recommendation");
     expect(card).toHaveTextContent(sentence);
     expect(card.textContent).not.toMatch(/\bYou (answered|passed|accepted)/);
+  });
+});
+
+describe("Triage: the approved design's list (GRPH-3344)", () => {
+  const question: TriageFeedRow = {
+    ...blocker, id: "GRPH-W1", title: "wait: pick a store",
+    decision: { question: "Which store?", options: ["A", "B"] },
+    question_state: "response_needed", view: "needs_you", group: "blocks",
+    blocks: { id: "GRPH-412", title: "Build the store" },
+    holds_up: [{ id: "GRPH-412", title: "Build the store", status: "blocked" }],
+    rank_reason: "blocks 1 ticket", next_step: "You choose an answer",
+    issue: "The store is undecided.", work: "feature",
+    prd: { id: "GRPH-P75", title: "Store" },
+    outpost: "mac-1", agent: { id: "core-A1", vendor: "anthropic", model: "opus" },
+    waiting_on: undefined,
+  };
+
+  it("groups Needs you and says each row's next step, rank reason, work, PRD, outpost and bot", async () => {
+    m.projectTriage.mockResolvedValue(feed([question, bug]));
+    renderTriage();
+    const headers = await screen.findAllByTestId("needs-you-group");
+    expect(headers.map((h) => h.textContent)).toEqual([
+      "Holding up other work", "Everything else for you",
+    ]);
+    const row = queueOptions()[0];
+    expect(row).toHaveTextContent("You choose an answer");
+    expect(row).toHaveTextContent("blocks 1 ticket");
+    expect(row).toHaveTextContent("Feature · GRPH-P75");
+    expect(row).toHaveTextContent("mac-1");
+    expect(within(row).getByTestId("agent-face")).toBeInTheDocument();
+  });
+
+  it("no recorded model means no bot, not a default one", async () => {
+    m.projectTriage.mockResolvedValue(feed([
+      { ...question, agent: { id: "core-A1", vendor: "", model: "" } },
+    ]));
+    renderTriage();
+    await waitFor(() => expect(queueOptions()).toHaveLength(1));
+    expect(within(queueOptions()[0]).queryByTestId("agent-face")).not.toBeInTheDocument();
+  });
+
+  it("the page's waiting number is the Needs-you count, the same number the view tab shows", async () => {
+    m.projectTriage.mockResolvedValue(feed([question, bug, blocker]));
+    renderTriage();
+    await waitFor(() => expect(queueOptions()).toHaveLength(2));
+    expect(screen.getByText("2", { selector: "span.text-fg" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Needs you\s*2/ })).toBeInTheDocument();
+  });
+
+  it("filters by text, work, age and recommendation; Clear filters shows only while one is on", async () => {
+    const ruling = {
+      id: 7, kind: "recommend" as const, question_version: "v1", answer_first: false,
+      hidden: false, outcome: "" as const, option: "A",
+    };
+    const withRec: TriageFeedRow = {
+      ...question, decision: { question: "Which store?", options: ["A", "B"], rulings: [ruling] },
+    };
+    m.projectTriage.mockResolvedValue(feed([withRec, bug]));
+    renderTriage();
+    await waitFor(() => expect(queueOptions()).toHaveLength(2));
+    const user = userEvent.setup();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Search the queue"), "store");
+    expect(queueOptions()).toHaveLength(1);
+    expect(queueOptions()[0]).toHaveTextContent("Which store?");
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(queueOptions()).toHaveLength(2);
+
+    await user.selectOptions(screen.getByLabelText("Work"), "not_filed");
+    expect(queueOptions()).toHaveLength(1);
+    expect(queueOptions()[0]).toHaveTextContent("Crash on empty project");
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+
+    await user.selectOptions(screen.getByLabelText("Waiting"), "7d");
+    expect(queueOptions()).toHaveLength(0); // both rows are hours old, not days
+    await user.click(within(screen.getByTestId("filtered-empty")).getByRole("button", { name: "Clear filters" }));
+
+    await user.click(screen.getByLabelText("Has a recommendation"));
+    expect(queueOptions()).toHaveLength(1);
+    expect(queueOptions()[0]).toHaveTextContent("Which store?");
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(queueOptions()).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
+  });
+
+  it("a second bell click clears the filters and opens its row whatever view is on", async () => {
+    function Bell() {
+      const nav = useNavigate();
+      return <button onClick={() => nav("/p/CORE/triage?item=GRPH-W1")}>bell</button>;
+    }
+    m.projectTriage.mockResolvedValue(feed([question, bug]));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/p/CORE/triage"]}>
+          <ProjectProvider>
+            <TriageView />
+            <Bell />
+          </ProjectProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(queueOptions()).toHaveLength(2));
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Search the queue"), "zzz-no-match");
+    expect(queueOptions()).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "bell" }));
+    await waitFor(() => expect(selected()).toHaveTextContent("Which store?"));
+    expect(screen.getByLabelText("Search the queue")).toHaveValue("");
+    expect(screen.getByRole("tab", { name: /All/ })).toHaveAttribute("aria-selected", "true");
   });
 });
