@@ -51,11 +51,13 @@ def _clean(db):
 def _project(db, pid, providers=None):
     """A project configured the OLD way — blob AND `active_chat_provider`.
 
-    **Setting `active_chat_provider` is what makes these fixtures real.** `_chat_params` reads
-    it first and falls through to `llm_mode` when it is empty, so a blob without it never
-    resolved via step 0 in the first place. The initial version of this file omitted it, and
-    `test_step_0_is_gone` consequently passed with step 0 fully restored — it was asserting a
-    difference that could not exist. Found by that sabotage surviving.
+    **Setting `active_chat_provider` is what makes these fixtures real.** `collect_entries`
+    marks an entry active only when it equals `active_chat_provider`, and only the active
+    entry claims the project's pointer — a blob without it never pointed anywhere. (The
+    legacy resolver `_chat_params`, removed in GRPH-3309, read it the same way.) The initial
+    version of this file omitted it, and `test_step_0_is_gone` consequently passed with step
+    0 fully restored — it was asserting a difference that could not exist. Found by that
+    sabotage surviving.
     """
     if db.get(Project, pid) is None:
         db.add(Project(id=pid, name=pid.upper(), tag=pid.upper()[:6]))

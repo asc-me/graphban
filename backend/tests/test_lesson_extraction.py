@@ -21,11 +21,20 @@ Two fixes with very different strength, and the tests are split to keep that vis
 The narrowness test matters as much as the veto itself: an ordinary agent write must still
 auto-publish exactly as before, or this "fix" has quietly disabled AL-227.
 """
-import pytest
+import json
+import logging
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler
 
+import pytest
+from sqlalchemy import select
+
+from app.models import Credential, DeploymentConfig, LlmCallSpan, Organization, Project
 from app.services import insights as insights_svc
 from app.services import memory as mem_svc
+from app.services import platform as platform_svc
 from tests import attest
+from tests.stubserver import StubServer
 
 
 def _mcp(client, key, tool, args):
@@ -282,3 +291,242 @@ def test_a_lesson_from_closing_an_item_is_not_published(client, auth):
     shards = client.get(f"/api/memory/shards?project_id={pid}", headers=auth).json()
     lessons = [s for s in shards if s["source"] == f"lesson from {item['id']}"]
     assert all(s["status"] != "published" for s in lessons)
+
+
+# ---- the extractor resolves like chat (GRPH-3309) ------------------------------------------
+#
+# The measured incident: prd.judge ran on the project's credential model, and 25 seconds
+# later lesson extraction ran on the deployment default — with OLLAMA_KEEP_ALIVE=30m both
+# stayed resident, ~38 GB together on a 60 GB host, and the OOM kills took CI's test
+# processes with them. extractor_for read the legacy per-project blob while every other
+# call used resolve_chat. These tests drive the real close path (and the explicit tool)
+# against scripted local ollama endpoints, so the claim is about where the HTTP call
+# actually went — and about the span and log line that recorded it, which in the incident
+# carried an empty model name and no row findable under the model that ran.
+
+
+def _ollama_endpoint():
+    """A stub Ollama server: records every (path, body), answers one lesson on /api/chat."""
+
+    class Handler(BaseHTTPRequestHandler):
+        requests: list = []
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            type(self).requests.append((self.path, body))
+            raw = ("\n".join([
+                json.dumps({"message": {"content": "a durable lesson"}, "done": False}),
+                json.dumps({"done": True, "prompt_eval_count": 12, "eval_count": 4}),
+            ]) + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_args):
+            pass
+
+    httpd = StubServer(("127.0.0.1", 0), Handler).start()
+    return httpd, Handler
+
+
+def _extract_spans(project_id: str) -> list[LlmCallSpan]:
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        return list(s.scalars(select(LlmCallSpan).where(
+            LlmCallSpan.project_id == project_id, LlmCallSpan.kind == "extract")))
+    finally:
+        s.close()
+
+
+@contextmanager
+def _llm_log_records():
+    """Captured on the logger itself, not caplog: configure_logging REPLACES the root
+    handlers, caplog's among them (the pattern test_fallback_says_so records)."""
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger("graphban.llm")
+    handler = Capture(level=logging.INFO)
+    logger.addHandler(handler)
+    previous = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous)
+
+
+def _close_item(client, auth, pid):
+    item = client.post("/api/items", json={
+        "title": "An item", "description": "Some plan.", "project_id": pid,
+    }, headers=auth).json()
+    client.patch(f"/api/items/{item['id']}", headers=auth, json=attest.complete_body())
+    return item
+
+
+def test_closing_an_item_extracts_on_the_projects_credential_not_the_default(client, auth, db):
+    """THE POINT, on the path that actually fires. The incident's configuration: the
+    project points at a credential whose model and endpoint differ from the deployment
+    default, and the legacy blob still holds the default. Closing the item must call the
+    CREDENTIAL's endpoint and model. extractor_for going back to the old settings sends
+    the call to the default server instead, and this test goes red."""
+    pid = _proj(client, auth, "ExtractCred")
+    httpd_p, hp = _ollama_endpoint()
+    httpd_d, hd = _ollama_endpoint()
+    try:
+        url_p = f"http://127.0.0.1:{httpd_p.server_address[1]}"
+        url_d = f"http://127.0.0.1:{httpd_d.server_address[1]}"
+        db.add_all([
+            Credential(id="cred_3309_proj", kind="ollama", base_url=url_p,
+                       model="qwen3.6:35b-a3b-coding", label="proj", state="valid"),
+            Credential(id="cred_3309_default", kind="ollama", base_url=url_d,
+                       model="mistral-small3.1:24b", label="default", state="valid"),
+        ])
+        db.add(DeploymentConfig(scope="", default_credential_id="cred_3309_default"))
+        db.get(Project, pid).credential_id = "cred_3309_proj"
+        cfg = platform_svc.get_config(db, pid)
+        cfg.active_chat_provider = "ollama"
+        cfg.providers = {"ollama": {"base_url": url_d, "chat_model": "mistral-small3.1:24b"}}
+        db.commit()
+
+        with _llm_log_records() as records:
+            _close_item(client, auth, pid)
+
+        assert hp.requests, "extraction never called the project's credential endpoint"
+        path, body = hp.requests[0]
+        assert path == "/api/chat"
+        assert body["model"] == "qwen3.6:35b-a3b-coding"
+        assert hd.requests == [], (
+            "extraction ran on the deployment default beside the project's credential — "
+            "two large models resident at once is the defect this item closes")
+    finally:
+        httpd_p.server_close()
+        httpd_d.server_close()
+
+    spans = _extract_spans(pid)
+    assert len(spans) == 1, f"expected one extract span, got {[(r.provider, r.model) for r in spans]}"
+    assert (spans[0].provider, spans[0].model) == ("ollama", "qwen3.6:35b-a3b-coding")
+    assert spans[0].feature == "lessons.extract"
+    assert spans[0].base_url == url_p
+
+    extract_logs = [r for r in records if getattr(r, "llm", {}).get("kind") == "extract"]
+    assert len(extract_logs) == 1
+    msg = extract_logs[0].getMessage()
+    assert "ollama" in msg and "qwen3.6:35b-a3b-coding" in msg, msg
+    assert extract_logs[0].llm["project_id"] == pid
+
+
+def test_extraction_uses_the_scope_default_when_the_project_has_no_credential(client, auth, db):
+    """The fallback half of 'the same way as resolve_chat': no project pointer means the
+    scope's default credential answers — not the legacy blob, and not the env model."""
+    pid = _proj(client, auth, "ExtractDefault")
+    httpd, hd = _ollama_endpoint()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        db.add(Credential(id="cred_3309_scope_default", kind="ollama", base_url=url,
+                          model="mistral-small3.1:24b", label="default", state="valid"))
+        db.add(DeploymentConfig(scope="", default_credential_id="cred_3309_scope_default"))
+        db.commit()
+
+        _close_item(client, auth, pid)
+
+        assert hd.requests, "extraction never called the scope default's endpoint"
+        assert hd.requests[0][1]["model"] == "mistral-small3.1:24b"
+    finally:
+        httpd.server_close()
+
+    spans = _extract_spans(pid)
+    assert len(spans) == 1
+    assert (spans[0].provider, spans[0].model) == ("ollama", "mistral-small3.1:24b")
+    assert spans[0].feature == "lessons.extract"
+
+
+def test_a_project_with_nothing_configured_stays_on_the_stub(client, auth, db):
+    """No credential, no default: the offline stub extracts and nothing leaves the process.
+    The legacy blob holds the old local-ollama configuration pointing at a live external
+    endpoint — extractor_for going back to _chat_params would send the lesson there and
+    this test goes red. The stub still leaves a lesson, as it does today."""
+    pid = _proj(client, auth, "ExtractOffline")
+    httpd, he = _ollama_endpoint()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        cfg = platform_svc.get_config(db, pid)
+        cfg.llm_mode = "local"
+        cfg.local_base_url = url
+        cfg.local_model = "mistral-small3.1:24b"
+        db.commit()
+
+        item = _close_item(client, auth, pid)
+
+        assert he.requests == [], (
+            "a project with no credential sent its lesson to an external endpoint")
+    finally:
+        httpd.server_close()
+
+    spans = _extract_spans(pid)
+    assert len(spans) == 1
+    assert spans[0].provider == "stub"
+    shards = client.get(f"/api/memory/shards?project_id={pid}", headers=auth).json()
+    assert [s for s in shards if s["source"] == f"lesson from {item['id']}"], (
+        "the stub must still leave a lesson, as it does today")
+
+
+def test_a_credential_outside_the_projects_scope_is_never_used_for_extraction(client, auth, db):
+    """The scope check is the 'not allowed to use an external provider' gate: an org's
+    default pointing at ANOTHER org's credential must not send this project's lessons
+    there. resolve_chat refuses the cross-scope row; extraction inherits the refusal."""
+    pid = _proj(client, auth, "ExtractScope")
+    httpd, he = _ollama_endpoint()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        db.add_all([Organization(id="org_3309_mine", name="mine"),
+                    Organization(id="org_3309_other", name="other")])
+        db.commit()
+        db.add(Credential(id="cred_3309_theirs", kind="ollama", org_id="org_3309_other",
+                          base_url=url, model="their-model:24b", label="theirs", state="valid"))
+        db.add(DeploymentConfig(scope="org_3309_mine", default_credential_id="cred_3309_theirs"))
+        db.get(Project, pid).org_id = "org_3309_mine"
+        db.commit()
+
+        _close_item(client, auth, pid)
+
+        assert he.requests == [], "extraction used a credential from another org's scope"
+    finally:
+        httpd.server_close()
+
+    spans = _extract_spans(pid)
+    assert len(spans) == 1
+    assert spans[0].provider == "stub"
+
+
+def test_the_extract_lessons_tool_uses_the_projects_credential(client, auth, db):
+    """The second caller of extractor_for: the explicit MCP tool. GRPH-358's lesson was a
+    fix tested on one path while the other stayed broken — both callers are pinned here."""
+    pid = _proj(client, auth, "ExtractTool")
+    key = _key(client, auth, project_id=pid)
+    httpd, hp = _ollama_endpoint()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        db.add(Credential(id="cred_3309_tool", kind="ollama", base_url=url,
+                          model="qwen3.6:35b-a3b-coding", label="proj", state="valid"))
+        db.get(Project, pid).credential_id = "cred_3309_tool"
+        db.commit()
+
+        item = client.post("/api/items", json={
+            "title": "An item", "description": "Some plan.", "project_id": pid,
+        }, headers=auth).json()
+        _mcp(client, key, "extract_lessons", {"id": item["id"]})
+
+        assert hp.requests, "the tool never called the project's credential endpoint"
+        assert hp.requests[0][1]["model"] == "qwen3.6:35b-a3b-coding"
+    finally:
+        httpd.server_close()

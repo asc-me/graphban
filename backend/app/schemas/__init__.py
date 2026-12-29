@@ -1382,7 +1382,7 @@ class PlatformConfigOut(ORMModel):
     @property
     def effective_chat_provider(self) -> str:
         """Provider that will actually serve chat for THIS project, resolved from its own
-        config (mirrors platform._chat_params). 'stub' means no real AI is in effect, which
+        config (the legacy `active_chat_provider` / `llm_mode` fields). 'stub' means no real AI is in effect, which
         the UI surfaces as a no-model banner. Per-project — one project's provider is never
         conflated with another's."""
         if self.active_chat_provider:
