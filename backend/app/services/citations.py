@@ -47,36 +47,37 @@ def _tokens_in(text: str, pattern: re.Pattern) -> list[str]:
             out.append(raw)
 
 
-def _prose_tokens(text: str) -> list[str]:
+def _prose_tokens(text: str, pattern: re.Pattern = _PROSE_RE) -> list[str]:
     out: list[str] = []
     last = 0
     for m in _INLINE.finditer(text):
-        out += _tokens_in(text[last:m.start()], _PROSE_RE)
+        out += _tokens_in(text[last:m.start()], pattern)
         tok = m.group(0)
         if tok.startswith("**"):
-            out += _tokens_in(tok[2:-2], _PROSE_RE)
+            out += _tokens_in(tok[2:-2], pattern)
         elif tok.startswith("*"):
-            out += _tokens_in(tok[1:-1], _PROSE_RE)
+            out += _tokens_in(tok[1:-1], pattern)
         # A code span or a link is never read for tokens.
         last = m.end()
-    out += _tokens_in(text[last:], _PROSE_RE)
+    out += _tokens_in(text[last:], pattern)
     return out
 
 
-def _fence_tokens(lang: str, inner: str) -> list[str]:
+def _fence_tokens(lang: str, inner: str, pattern: re.Pattern = _LABEL_RE) -> list[str]:
     if lang == "mermaid":
         text = "\n".join(ln for ln in inner.split("\n") if not ln.strip().startswith("%%"))
-        return _tokens_in(text, _LABEL_RE)
+        return _tokens_in(text, pattern)
     if lang == "sketch":
         try:
             scene = _parse_sketch(inner)
         except DiagramError:
             return []
-        return [t for shape in scene["shapes"] for t in _tokens_in(shape["label"], _LABEL_RE)]
+        return [t for shape in scene["shapes"] for t in _tokens_in(shape["label"], pattern)]
     return []
 
 
-def citation_tokens(body: str | None) -> list[str]:
+def citation_tokens(body: str | None, *, prose: re.Pattern = _PROSE_RE,
+                    label: re.Pattern = _LABEL_RE) -> list[str]:
     """Every citation in the body, once each, in first-seen order."""
     text = body or ""
     lines = text.split("\n")
@@ -85,14 +86,32 @@ def citation_tokens(body: str | None) -> list[str]:
     cursor = 0
     for fence in [*fences, None]:
         stop = fence.start if fence is not None else len(lines)
-        prose = _COMMENT.sub("", "\n".join(lines[cursor:stop]))
-        for line in prose.split("\n"):
-            found += _prose_tokens(line)
+        prose_text = _COMMENT.sub("", "\n".join(lines[cursor:stop]))
+        for line in prose_text.split("\n"):
+            found += _prose_tokens(line, prose)
         if fence is None:
             break
-        found += _fence_tokens(fence.lang, fence.inner)
+        found += _fence_tokens(fence.lang, fence.inner, label)
         cursor = fence.end
     return list(dict.fromkeys(found))
+
+
+# Whole `@spec:` token first, then keep it only when ALL of it is a local slug with an
+# optional `@major.minor` (GRPH-3263, P156). A partial match used to pin a prefix the
+# author did not write (`@spec:auth-flow@2`, `@spec:auth_flow`, `@spec:auth/auth-flow`).
+# The cross-project form is GRPH-3264; until then it is not a token this reader records.
+_SPEC_RAW = re.compile(r"@spec:[^\s\"'`\[\](){}|]+")
+_SPEC_VALID = re.compile(r"^@spec:[a-z0-9]+(?:-[a-z0-9]+)*(?:@[0-9]+\.[0-9]+)?$")
+
+
+def spec_tokens(body: str | None) -> list[str]:
+    """Every well-formed local `@spec:` citation in the body, once each, in first-seen
+    order, read the way `citation_tokens` reads the others. The whole token is read
+    before it is accepted: a malformed or cross-project form is not returned, so
+    approval records nothing for it. A token with no `@<version>` means the live
+    version at the moment of approval."""
+    return [t for t in citation_tokens(body, prose=_SPEC_RAW, label=_SPEC_RAW)
+            if _SPEC_VALID.match(t)]
 
 
 def unresolved_citations(db: Session, project_id: str | None, body: str | None) -> list[dict]:

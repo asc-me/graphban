@@ -95,9 +95,17 @@ and the marked fallback answers, both panels label it **fallback** (GRPH-3326). 
 start, Next keeps a saved provider such as OpenAI or an active fallback unless you choose
 another option.
 
-Offline does **not** cover embeddings or the decider: embedding stays the deploy-time
-`EMBED_PROVIDER` setting (its dimension is fixed in the schema), and decider resolution is
-unchanged by the choice.
+Offline stops the decider models too (GRPH-3336). With a deployment default decider or a
+project decider pointer set, `memory.decide`, `grill.classify` and `delegation.tier` (when it
+points at a model) resolve to **no decider**, and each job takes the path it takes with no
+decider configured — similarity, the chat judge, or today's tier rule. Turning Offline off
+restores the same deciders. Setting a per-task model while Offline is in effect is refused
+with a message naming Offline, not silently ignored.
+
+Offline does **not** cover embeddings or the in-server tier scorer: embedding stays the
+deploy-time `EMBED_PROVIDER` setting (its dimension is fixed in the schema), and a
+`delegation.tier` pointer at a `tier_scorer` credential keeps working for an Offline project —
+that scorer is arithmetic inside the server and sends no text anywhere.
 
 ### Failover order (GRPH-3326)
 

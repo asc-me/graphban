@@ -25,7 +25,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import ts_symbols
-from .worktree import Worktree, default_ref, is_ancestor, is_seat_relative, remote_for
+from .worktree import Worktree, branch_rev, default_ref, is_ancestor, is_seat_relative, remote_for
 
 # New-side hunk: `@@ -old +start[,count] @@`. A count of 0 is a deletion.
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -53,9 +53,9 @@ def own_base(tree: Worktree) -> str:
     is the branch's own earlier head (a salvage resume), which no trunk commit descends from.
     With no remote, no trunk ref or no merge-base, the start stands.
     """
-    start = _git_merge_base(tree.repo, tree.base, tree.branch) or tree.base
+    start = _git_merge_base(tree.repo, tree.base, branch_rev(tree.repo, tree.branch)) or tree.base
     ref = default_ref(tree.repo, remote_for(tree.repo))
-    shared = _git_merge_base(tree.repo, ref, tree.branch) if ref else ""
+    shared = _git_merge_base(tree.repo, ref, branch_rev(tree.repo, tree.branch)) if ref else ""
     if not shared or is_ancestor(tree.repo, shared, start):
         return start
     return shared
@@ -80,7 +80,7 @@ def measure(tree: Worktree) -> list[str]:
         )
 
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{own_base(tree)}..{tree.branch}"],
+        ["git", "diff", "--name-only", f"{own_base(tree)}..{branch_rev(tree.repo, tree.branch)}"],
         cwd=str(tree.repo),
         capture_output=True,
         text=True,
@@ -119,7 +119,7 @@ def _pushed_diff(tree: Worktree, branch: str) -> dict | None:
     left = own_base(stand)
     if not left:
         return None
-    spec = f"{left}...{branch}"
+    spec = f"{left}...{branch_rev(tree.repo, branch)}"
     names = subprocess.run(
         ["git", "-c", "core.quotepath=false", "diff", "--name-status", spec],
         cwd=str(tree.repo), capture_output=True, text=True,
@@ -255,7 +255,8 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
     if not tree.base:
         return None
     base = own_base(tree)
-    spec = f"{base}..{tree.branch}"
+    rev = branch_rev(tree.repo, tree.branch)
+    spec = f"{base}..{rev}"
     names = subprocess.run(
         ["git", "diff", "--name-only", spec],
         cwd=str(tree.repo), capture_output=True, text=True,
@@ -282,7 +283,7 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
         if diff.returncode != 0:
             return None
         show = subprocess.run(
-            ["git", "show", f"{tree.branch}:{path}"],
+            ["git", "show", f"{rev}:{path}"],
             cwd=str(tree.repo), capture_output=True, text=True,
         )
         if show.returncode != 0:
