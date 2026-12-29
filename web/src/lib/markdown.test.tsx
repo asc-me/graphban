@@ -429,6 +429,9 @@ describe("GRPH-2706 mermaid failure and security", () => {
       "```mermaid",
       "sequenceDiagram",
       "  Alice->>Bob: <b>Hi</b>",
+      "  par both",
+      "    Alice->>Bob: <i>Again</i>",
+      "  end",
       "```",
     ].join("\n");
     const { container } = render(<Markdown source={source} />);
@@ -1170,13 +1173,40 @@ describe("GRPH-3003 citations in every body", () => {
 
 describe("GRPH-3237 a diagram the canvas cannot read", () => {
   it("is drawn by Mermaid with the reason shown", async () => {
-    const source = ["```mermaid", "sequenceDiagram", "  Alice->>Bob: Hello", "```"].join("\n");
+    const source = [
+      "```mermaid",
+      "sequenceDiagram",
+      "  Alice->>Bob: Hello",
+      "  par both",
+      "    Alice->>Bob: Again",
+      "  end",
+      "```",
+    ].join("\n");
     render(<Markdown source={source} />);
     const diagram = await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
     expect(diagram.querySelector("svg")).not.toBeNull();
     expect(screen.getByTestId("diagram-canvas-reason").textContent).toBe(
-      "Drawn by Mermaid: the canvas does not read sequenceDiagram diagrams yet.",
+      "Drawn by Mermaid: the canvas does not read par blocks in a sequenceDiagram yet.",
     );
+  });
+
+  it("reads a sequence diagram in the sequence reader, not Mermaid (GRPH-3254)", async () => {
+    const source = [
+      "```mermaid",
+      "sequenceDiagram",
+      "  Alice->>Bob: Hello",
+      "  alt ok",
+      "    Bob-->>Alice: Hi",
+      "  else denied",
+      "    Bob-->>Alice: No",
+      "  end",
+      "```",
+    ].join("\n");
+    render(<Markdown source={source} />);
+    const reader = await screen.findByTestId("sequence-reader");
+    expect(reader.textContent).toContain("Hello");
+    expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
+    expect(screen.queryByTestId("mermaid-pending")).toBeNull();
   });
 
   it("names the flowchart line it cannot read, and says nothing for one it can", async () => {
