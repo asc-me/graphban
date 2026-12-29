@@ -477,3 +477,122 @@ def test_a_section_only_in_the_live_draft_of_an_approved_prd_is_unresolved(db, c
 def test_a_prd_never_approved_is_cited_by_its_live_body(db):
     target = prds_svc.create_prd(db, title="Target", project_id="core", body="## Goals\n\nx\n")
     assert citations_svc.unresolved_citations(db, "core", f"@prd:{target.key}#Goals") == []
+
+
+# ---------------------------------------------------------------------------------------
+# GRPH-3263 — approval pins exact spec versions; a later lock moves only live_version
+# and behind.
+# ---------------------------------------------------------------------------------------
+
+PERSON = "user:owner"
+
+
+def _lock_spec(db, slug, body, *, base=""):
+    """A spec locked at its next major by a PRD of its own; returns (prd, locked row)."""
+    from tests.prd_approve import approve
+
+    prd = prds_svc.create_prd(db, title=f"{slug} change", project_id="core",
+                              body="## Flow\nchange\n\n### Acceptance\n- the flow changes\n")
+    documents_svc.put_document(db, project_id="core", kind="system_spec", slug=slug,
+                               title=slug, body=body, prd_id=prd.id, created_by=PERSON,
+                               base=base)
+    approve(db, prd)
+    rows = db.scalars(select(Document).where(
+        Document.project_id == "core", Document.kind == "system_spec",
+        Document.slug == slug).order_by(Document.version)).all()
+    return prd, rows[-1]
+
+
+def _specs_by_slug(client, key, prd_id):
+    got = _call(client, key, "get_prd", prd_id=prd_id)
+    return {s["slug"]: s for s in got["specs"]}
+
+
+def test_spec_tokens_are_read_like_the_reader_reads_them():
+    from app.services.citations import spec_tokens
+
+    body = ("Prose cites @spec:auth-flow@1.0 and @spec:auth-flow. Then more.\n"
+            "A `@spec:b@2.0` code span and a [@spec:c@3.0](https://x.test) link are not read.\n"
+            "<!-- @spec:d@4.0 -->\n"
+            "```python\n@spec:e@5.0\n```\n"
+            "```mermaid\nflowchart LR\n  A[\"@spec:f@6.0\"] --> B\n%% @spec:g@7.0\n```\n"
+            "- list @spec:auth-flow@1.0\n")
+    assert spec_tokens(body) == ["@spec:auth-flow@1.0", "@spec:auth-flow", "@spec:f@6.0"]
+
+
+def test_approval_records_exact_versions_and_a_later_lock_moves_only_live_and_behind(
+        client, mcp_key, db):
+    """Acceptance: after approval get_prd returns each relied-on version, and the base
+    and produced version of each changed spec. A later live version changes only
+    live_version and behind."""
+    from tests.prd_approve import approve
+
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    reader = prds_svc.create_prd(
+        db, title="Reader", project_id="core",
+        body="## Flow\nRely on @spec:auth-flow@1.0.\n\n"
+             "### Acceptance\n- the flow follows auth-flow 1.0\n")
+    documents_svc.put_document(db, project_id="core", kind="system_spec", slug="billing-flow",
+                               title="billing-flow", body="## Flow\nbilling v1",
+                               prd_id=reader.id, created_by=PERSON)
+    approve(db, reader)
+
+    before = _specs_by_slug(client, mcp_key, reader.id)
+    assert before == {
+        "auth-flow": {"project": "core", "slug": "auth-flow", "relation": "relies",
+                      "base": None, "version": "1.0", "live_version": "1.0", "behind": 0},
+        "billing-flow": {"project": "core", "slug": "billing-flow", "relation": "changes",
+                         "base": None, "version": "1.0", "live_version": "1.0", "behind": 0},
+    }
+
+    _lock_spec(db, "auth-flow", "## Flow\nv2", base="1.0")
+    after = _specs_by_slug(client, mcp_key, reader.id)
+    assert after["auth-flow"] == {**before["auth-flow"], "live_version": "2.0", "behind": 1}
+    assert after["billing-flow"] == before["billing-flow"]
+
+
+def test_a_versionless_citation_pins_the_live_version_at_approval(client, mcp_key, db):
+    """Acceptance: a PRD whose body cites @spec:auth-flow and is approved while 2.0 is
+    live still reports 2.0 after 3.0 goes live."""
+    from tests.prd_approve import approve
+
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    _lock_spec(db, "auth-flow", "## Flow\nv2", base="1.0")
+    reader = prds_svc.create_prd(
+        db, title="Reader", project_id="core",
+        body="## Flow\nRely on @spec:auth-flow.\n\n"
+             "### Acceptance\n- the flow follows the live auth flow\n")
+    approve(db, reader)
+    before = _specs_by_slug(client, mcp_key, reader.id)["auth-flow"]
+    assert before == {"project": "core", "slug": "auth-flow", "relation": "relies",
+                      "base": None, "version": "2.0", "live_version": "2.0", "behind": 0}
+
+    _lock_spec(db, "auth-flow", "## Flow\nv3", base="2.0")
+    after = _specs_by_slug(client, mcp_key, reader.id)["auth-flow"]
+    assert after == {**before, "live_version": "3.0", "behind": 1}
+
+
+def test_an_idea_or_unknown_version_pins_nothing_and_a_changed_spec_keeps_its_row(
+        client, mcp_key, db):
+    """A cited idea and a version nobody locked pin nothing; a token in a code span is
+    not read; a PRD that changes a spec it also cites keeps its change row."""
+    from tests.prd_approve import approve
+
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    _lock_spec(db, "data-model", "## Model\nv1")
+    documents_svc.put_document(db, project_id="core", kind="system_spec", slug="sketchpad",
+                               title="sketchpad", body="## Ideas\nan idea", prd_id=None,
+                               created_by=PERSON)
+    reader = prds_svc.create_prd(
+        db, title="Reader", project_id="core",
+        body="## Flow\nChange @spec:auth-flow@1.0. Idea @spec:sketchpad. "
+             "Unknown @spec:data-model@9.9.\n`@spec:data-model`\n\n"
+             "### Acceptance\n- the flow changes\n")
+    documents_svc.put_document(db, project_id="core", kind="system_spec", slug="auth-flow",
+                               title="auth-flow", body="## Flow\nv2", prd_id=reader.id,
+                               created_by=PERSON, base="1.0")
+    approve(db, reader)
+    assert _specs_by_slug(client, mcp_key, reader.id) == {
+        "auth-flow": {"project": "core", "slug": "auth-flow", "relation": "changes",
+                      "base": "1.0", "version": "2.0", "live_version": "2.0", "behind": 0},
+    }

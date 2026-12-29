@@ -52,6 +52,10 @@ can draft from the same approved base at once — minors are allocated across th
 and never reused. A draft whose base is older than the newest approved version holds its
 PRD's approval, naming both versions. A draft identical to its base locks no new version:
 the approval records the PRD as relying on the base (`prd_specs`, read by `specs_for_prd`).
+Approval also pins every `@spec:` citation in the PRD's body to an exact version — a
+versionless citation pins the live version at that moment (GRPH-3263). `specs_for_prd`
+reports the live version and how many majors behind it the pinned one is; those move when
+a later version locks, while the pinned versions move only through a rebaseline.
 A cited idea is never linked, so citing neither locks it nor records reliance.
 
 Above an approved version each PRD has its own line of drafts, and a withdrawn PRD leaves
@@ -1017,7 +1021,8 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     approved base locks nothing new — the PRD is recorded as relying on the base. Every
     approval act writes a `prd_specs` reliance row: what it relied on, what it produced,
     and how far it settled this PRD's drafts, which are history from then on.
-    A cited idea is not a draft and is never locked or recorded here.
+    A cited idea is not a draft and is never locked here; a citation of a LOCKED version
+    is pinned as a reliance by `_record_cited_specs` (GRPH-3263).
     """
     bad = unlockable_drafts(db, prd)
     if bad:
@@ -1026,6 +1031,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
             hint="save a new draft based on the newest approved version, or unlink "
                  "the spec from this PRD (put_document with unlink=true) and link it again")
     locked = []
+    acted: set[str] = set()
     for slug in _owned_draft_slugs(db, prd):
         rows = _spec_rows(db, prd.project_id, slug)
         live = _own_live_drafts(db, rows, prd)
@@ -1041,6 +1047,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
             # comparable", never "unchanged", so a legacy row still takes a version.
             _record_reliance(db, prd, slug, relies_on=base_label, produces="",
                              settled_version=current.version)
+            acted.add(slug)
             continue
         nxt_major = current.spec_major + 1
         for row in rows:
@@ -1061,9 +1068,39 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
         citations_svc.record_document(db, doc)
         _record_reliance(db, prd, slug, relies_on=base_label, produces=f"{nxt_major}.0",
                          settled_version=doc.version)
+        acted.add(slug)
         locked.append(doc)
+    _record_cited_specs(db, prd, acted)
     _settle(db, commit)
     return [to_dict(d) for d in locked]
+
+
+def _record_cited_specs(db: Session, prd: Prd, acted: set[str]) -> None:
+    """Pin every `@spec:` citation in the PRD's body to an exact version (GRPH-3263).
+
+    A versioned token pins the locked version it names; a versionless one pins the live
+    version at this approval — the version it meant at that moment. A citation that
+    names no locked version pins nothing: an idea is not a reliance. A slug this PRD
+    produced a version of keeps its change row, whose base IS the version relied on;
+    `acted` carries the slugs this approval already recorded. Does not commit."""
+    produced = set(db.scalars(select(PrdSpec.slug).where(
+        PrdSpec.prd_id == prd.id, PrdSpec.produces != "")))
+    for token in citations_svc.spec_tokens(prd.body):
+        slug, _, version = token[len("@spec:"):].partition("@")
+        if slug in acted or slug in produced:
+            continue
+        rows = _spec_rows(db, prd.project_id, slug)
+        if version:
+            if not any(r.status == LOCKED and spec_label(r) == version for r in rows):
+                continue
+            label = version
+        else:
+            lock = _newest_lock(rows)
+            if lock is None:
+                continue
+            label = spec_label(lock)
+        _record_reliance(db, prd, slug, relies_on=label, produces="", settled_version=0)
+        acted.add(slug)
 
 
 def _record_reliance(
@@ -1080,18 +1117,35 @@ def _record_reliance(
 
 
 def specs_for_prd(db: Session, prd_id: str) -> list[dict]:
-    """The specs this PRD's approvals relied on and produced (GRPH-3261), newest act per
-    slug. `relies_on` null: no approved base existed. `produces` null: no change, no
-    version — the PRD relied on the base and locked nothing new. A cited idea was never
-    linked, so it is not listed: citing is not relying. Empty: the PRD locked no spec.
+    """The exact spec versions this PRD's approvals recorded (GRPH-3261, GRPH-3263),
+    newest act per slug: `{project, slug, relation, base, version, live_version, behind}`.
+
+    `relation` is `changes` when the approval produced a version — `base` the version it
+    started from (null when no approved base existed), `version` the one produced — and
+    `relies` otherwise: `base` null, `version` the exact version relied on. `live_version`
+    is the spec's newest locked version NOW (null when none is locked), and `behind` how
+    many major versions the recorded one is behind it: a flag that never blocks a build,
+    a review or a merge. A later lock moves only those two; the recorded `base`/`version`
+    move only through a rebaseline. A cited idea was never linked, so it is not listed:
+    citing is not relying. Empty: no approval of this PRD recorded a spec.
     """
     rows = list(db.scalars(select(PrdSpec).where(PrdSpec.prd_id == prd_id)
                            .order_by(PrdSpec.created_at, PrdSpec.id)))
     latest: dict[str, PrdSpec] = {}
     for r in rows:
         latest[r.slug] = r
-    return [{"slug": r.slug, "relies_on": r.relies_on or None, "produces": r.produces or None}
-            for r in latest.values()]
+    out = []
+    for r in latest.values():
+        lock = _newest_lock(_spec_rows(db, r.project_id, r.slug))
+        live = spec_label(lock) if lock is not None else None
+        version = r.produces or r.relies_on or None
+        behind = (max(0, _version_key(live)[0] - _version_key(version)[0])
+                  if live is not None and version is not None else 0)
+        out.append({"project": r.project_id, "slug": r.slug,
+                    "relation": "changes" if r.produces else "relies",
+                    "base": (r.relies_on or None) if r.produces else None,
+                    "version": version, "live_version": live, "behind": behind})
+    return out
 
 
 def release_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> int:
