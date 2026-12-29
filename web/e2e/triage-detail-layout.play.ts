@@ -61,6 +61,11 @@ test("question detail at phone width: no sideways scroll, sections in order, arb
   const options = page.getByTestId("answer-options");
   await expect(rec).toBeVisible();
   await expect(rec.getByRole("button", { name: /Accept recommendation/ })).toBeVisible();
+  // The stub feed matches the ledger: vendor and model for the asker, model only for the ruling.
+  await expect(page.getByTestId("context-fields")).toContainText("opus · harness not recorded");
+  await expect(page.getByTestId("context-fields")).not.toContainText("in anthropic");
+  await expect(rec.getByTestId("ruling-maker")).toContainText(
+    "Made by an agent (opus · harness not recorded · vendor not recorded). You decide.");
   const recBox = await rec.boundingBox();
   const optBox = await options.boundingBox();
   expect(recBox!.y).toBeLessThan(optBox!.y);

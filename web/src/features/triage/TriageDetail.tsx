@@ -181,18 +181,42 @@ function Affects({ row }: { row: TriageFeedRow }) {
   );
 }
 
-/** Asked by: the agent's bot, name and model in its harness; no recorded model means no bot. */
+function recorded(value: string | undefined): string {
+  return (value ?? "").trim();
+}
+
+/** Model in its recorded harness. A missing model, harness or vendor is named.
+ *  Vendor is never printed in the harness's place, and a blank one is not dropped. */
+function modelInHarness(model?: string, harness?: string, vendor?: string): string {
+  const m = recorded(model);
+  const h = recorded(harness);
+  const parts: string[] = [];
+  if (m && h) parts.push(`${m} in ${h}`);
+  else if (m) parts.push(m, "harness not recorded");
+  else parts.push("model not recorded", h ? `harness ${h}` : "harness not recorded");
+  if (!recorded(vendor)) parts.push("vendor not recorded");
+  return parts.join(" · ");
+}
+
+/** What the bot is drawn from: a recorded harness, else the recorded vendor.
+ *  Empty means neither was recorded. The sentence names that; it never calls the vendor a harness. */
+function faceVendor(harness?: string, vendor?: string): string {
+  return recorded(harness) || recorded(vendor);
+}
+
+/** Asked by: the agent's bot, name, and model in its harness. No recorded model means no bot.
+ *  A harness or vendor the feed did not record is said, not omitted or filled from the other. */
 function AskedBy({ row }: { row: TriageFeedRow }) {
   const agent = row.agent;
-  if (agent?.model) {
+  if (agent && recorded(agent.model)) {
     return (
-      <span className="flex flex-wrap items-center gap-1.5">
-        <ThemedAgentFace size={14} vendor={agent.vendor} model={agent.model} name={agent.id} />
-        <span className="break-words">{agent.id} · {agent.model}{agent.vendor ? ` in ${agent.vendor}` : ""}</span>
+      <span className="flex flex-wrap items-center gap-1.5" data-face-vendor={faceVendor(agent.harness, agent.vendor)}>
+        <ThemedAgentFace size={14} vendor={faceVendor(agent.harness, agent.vendor)} model={agent.model} name={agent.id} />
+        <span className="break-words">{agent.id} · {modelInHarness(agent.model, agent.harness, agent.vendor)}</span>
       </span>
     );
   }
-  if (agent) return <>{agent.id} · model not recorded</>;
+  if (agent) return <>{agent.id} · {modelInHarness(agent.model, agent.harness, agent.vendor)}</>;
   if (row.kind === "blocker") return <>{row.owner || "Not recorded"}</>;
   if (row.kind === "prd_link") return <>{row.by || "Not recorded"}</>;
   if (row.kind === "bug" || row.kind === "feature" || row.kind === "enhancement" || row.kind === "feedback") {
@@ -565,8 +589,8 @@ function RulingCard({ r }: { r: TriageRuling }) {
           })}
         </ul>
       )}
-      <div className="mt-1 font-mono text-micro text-faint-2">
-        Made by an agent{r.model ? ` (${r.model})` : ""}. You decide.
+      <div className="mt-1 font-mono text-micro text-faint-2" data-testid="ruling-maker">
+        Made by an agent ({modelInHarness(r.model, r.harness, r.vendor)}). You decide.
         {r.outcome && <> {OUTCOME_COPY[r.outcome] ?? r.outcome}</>}
       </div>
     </div>
@@ -589,11 +613,18 @@ function Recommendation({ decision, acceptAction, onAction }: {
   const shown = rulings.filter((r) => !r.hidden);
   const recommends = shown.some((r) => r.kind === "recommend");
   // The arbiter's bot from its recorded model; no recorded model means no bot, not a default one.
-  const arbiterModel = shown.find((r) => r.model)?.model;
+  // The face takes a recorded harness, else a recorded vendor. An empty pair is named in the card.
+  const arbiter = shown.find((r) => recorded(r.model));
+  const arbiterModel = arbiter ? recorded(arbiter.model) : "";
   return (
     <div data-testid="recommendation" className="mt-3 rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5">
-      <div className="flex flex-wrap items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-purple">
-        {arbiterModel && <ThemedAgentFace size={12} vendor="" model={arbiterModel} />}
+      <div
+        className="flex flex-wrap items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-purple"
+        data-face-vendor={arbiterModel ? faceVendor(arbiter?.harness, arbiter?.vendor) : ""}
+      >
+        {arbiterModel && (
+          <ThemedAgentFace size={12} vendor={faceVendor(arbiter?.harness, arbiter?.vendor)} model={arbiterModel} />
+        )}
         {recommends ? "The arbiter recommends" : "The arbiter"}
       </div>
       {rulings.map((r) => r.hidden ? (

@@ -1465,8 +1465,9 @@ interface TriageFeedBase {
   holds_up?: { id: string; title: string; status: string }[];
   /** The host the agent ran on: "Host not recorded" / "No agent has worked on this" when unknown. */
   outpost?: string;
-  /** The asking agent (a question) or the last builder. No recorded model means no bot. */
-  agent?: { id: string; vendor: string; model: string } | null;
+  /** The asking agent (a question) or the last builder. No recorded model means no bot.
+   *  `harness` is the program it ran in, when the feed recorded one. Vendor is not a harness. */
+  agent?: { id: string; vendor: string; model: string; harness?: string } | null;
 }
 
 export interface TriageRequestRow extends TriageFeedBase {
@@ -1497,6 +1498,10 @@ export interface TriageRuling {
   sources?: { kind: string; ref?: string; quote?: string }[];
   nothing_recorded?: string;
   model?: string;
+  /** The program the arbiter ran in, when the feed recorded one. Absent is not a guess. */
+  harness?: string;
+  /** The arbiter's vendor, when the feed recorded one. A completed ruling often has neither. */
+  vendor?: string;
   /** GRPH-3156. The preamble version in force when made: 0 = the project had none; null =
    *  made before the arbiter read the preamble (say neither). */
   preamble_version?: number | null;

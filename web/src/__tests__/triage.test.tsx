@@ -1225,7 +1225,9 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     expect(within(card).getByText("one store to run")).toBeInTheDocument();
     expect(within(card).getByText(/What would change it: a cache-only workload/)).toBeInTheDocument();
     expect(within(card).getByRole("link", { name: "m_store" })).toBeInTheDocument();
-    expect(within(card).getByText(/Made by an agent \(opus\)/)).toBeInTheDocument();
+    // The feed's completed ruling carries the model only. The harness and vendor are named as missing.
+    expect(within(card).getByTestId("ruling-maker")).toHaveTextContent(
+      "Made by an agent (opus · harness not recorded · vendor not recorded). You decide.");
   });
 
   it("shows each industry standard with its title, link and line, labelled as not checked (GRPH-3200)", async () => {
@@ -1587,7 +1589,10 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     const ctx = await screen.findByTestId("context-fields");
     expect(ctx).toHaveTextContent("Feature");
     expect(ctx).toHaveTextContent("PRD-7 — Store");
-    expect(ctx).toHaveTextContent("core-A1 · opus in anthropic");
+    // Vendor colours the bot. It is not the harness, and a missing harness is said.
+    expect(ctx).toHaveTextContent("core-A1 · opus · harness not recorded");
+    expect(ctx).not.toHaveTextContent("in anthropic");
+    expect(ctx.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "anthropic");
     expect(ctx).toHaveTextContent("mac-1");
     expect(ctx).toHaveTextContent("Not recorded"); // no affects recorded
     expect(within(ctx).getByTestId("agent-face")).toBeInTheDocument();
@@ -1598,7 +1603,28 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     renderTriage();
     const ctx = await screen.findByTestId("context-fields");
     expect(within(ctx).queryByTestId("agent-face")).not.toBeInTheDocument();
-    expect(ctx).toHaveTextContent("core-A1 · model not recorded");
+    expect(ctx).toHaveTextContent("core-A1 · model not recorded · harness not recorded · vendor not recorded");
+  });
+
+  it("a blank vendor is said, not dropped, and is not printed as the harness", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ agent: { id: "core-A1", vendor: "", model: "opus" } })]));
+    renderTriage();
+    const ctx = await screen.findByTestId("context-fields");
+    expect(ctx).toHaveTextContent("core-A1 · opus · harness not recorded · vendor not recorded");
+    expect(ctx).not.toHaveTextContent("in anthropic");
+    expect(within(ctx).getByTestId("agent-face")).toBeInTheDocument();
+    expect(ctx.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "");
+  });
+
+  it("a recorded harness is shown as the harness, and the vendor is not put in its place", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({
+      agent: { id: "core-A1", vendor: "anthropic", model: "opus", harness: "claude" } })]));
+    renderTriage();
+    const ctx = await screen.findByTestId("context-fields");
+    expect(ctx).toHaveTextContent("core-A1 · opus in claude");
+    expect(ctx).not.toHaveTextContent("harness not recorded");
+    expect(ctx).not.toHaveTextContent("in anthropic");
+    expect(ctx.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "claude");
   });
 
   it("the arbiter's section is headed 'The arbiter recommends', carries its bot and its own Accept above the options", async () => {
@@ -1607,6 +1633,10 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     const card = await screen.findByTestId("recommendation");
     expect(card).toHaveTextContent("The arbiter recommends");
     expect(within(card).getByTestId("agent-face")).toBeInTheDocument();
+    // The completed ruling on the feed has a model and no harness or vendor. Both gaps are said.
+    expect(within(card).getByTestId("ruling-maker")).toHaveTextContent(
+      "Made by an agent (opus · harness not recorded · vendor not recorded). You decide.");
+    expect(card.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "");
     expect(within(card).getByText("Postgres")).toBeInTheDocument();
     expect(within(card).getByText("one store to run")).toBeInTheDocument();
     expect(within(card).getByText(/What would change it: a cache-only workload/)).toBeInTheDocument();
@@ -1668,6 +1698,18 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     expect(screen.queryByText("one store to run")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
     expect(screen.queryByTestId("recommended-option")).not.toBeInTheDocument();
+  });
+
+  it("a recorded arbiter harness is shown, and a recorded vendor is not left blank on the face", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      rulings: [{ ...ruling, harness: "claude", vendor: "anthropic" }] } })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByTestId("ruling-maker")).toHaveTextContent(
+      "Made by an agent (opus in claude). You decide.");
+    expect(card).not.toHaveTextContent("harness not recorded");
+    expect(card.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "claude");
   });
 
   it("a decline says the arbiter left it to the person in the same section, with no Accept", async () => {
