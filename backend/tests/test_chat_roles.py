@@ -161,17 +161,31 @@ def test_the_role_chain_walks_default_then_fallback(db, project, monkeypatch):
     assert fakes["claude-default"].calls == 1
 
 
-def test_an_unreachable_role_credential_skips_an_unusable_default(db, project):
-    broken = _credential(db, "cred_dead", state="unreachable")
-    default = _credential(db, "cred_default", state="unreachable")
-    fb = _credential(db, "cred_fb", model="claude-fb")
-    db.add(DeploymentConfig(scope="", default_credential_id=default.id,
-                            fallback_credential_id=fb.id))
+def test_an_unreachable_role_credential_skips_an_unusable_default(db, project, monkeypatch):
+    """Call counts, not only the resolved id: an unusable default must not be asked
+    when a usable fallback exists."""
+    from app import providers
+
+    broken = _credential(db, "cred_dead", model="m_dead", state="unreachable")
+    _credential(db, "cred_default", model="m_default", state="unreachable")
+    _credential(db, "cred_fb", model="m_fb")
+    db.add(DeploymentConfig(scope="", default_credential_id="cred_default",
+                            fallback_credential_id="cred_fb"))
     db.commit()
     platform_svc.set_project_roles(db, "p1", {
         "memory.judge": {"credential_id": broken.id},
     })
+    fakes = {"m_dead": _Spy(answer="role"),
+             "m_default": _Spy(answer="default"),
+             "m_fb": _Spy(answer="fallback")}
+    monkeypatch.setattr(providers, "build_chat",
+                        lambda provider="stub", **kw: fakes[kw["model"]])
+
     role = platform_svc.resolve_role(db, "p1", "memory.judge")
+    answer = role.chat.chat(system="s", context="c", question="q")
+
+    assert (answer, fakes["m_dead"].calls, fakes["m_default"].calls,
+            fakes["m_fb"].calls) == ("fallback", 0, 0, 1)
     assert role.credential_id == "cred_fb"
     assert role.fell_back_from == "cred_dead"
 

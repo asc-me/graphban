@@ -55,7 +55,9 @@ Two independent selectors:
   provider that cannot be asked saves as `pending_validation` and is retried in the
   background).
 - **Set default** on a credential makes it the scope's default: a project with no credential
-  of its own resolves to it (an unreachable default is still returned, never skipped). The New
+  of its own resolves to it. An unreachable default is still returned when no usable fallback
+  is set, so a broken default stays visible; when a fallback is usable, resolution uses the
+  fallback and does not call the default (GRPH-3326). The New
   project wizard and Quick start Model steps read it through
   `GET /api/platform/credentials/scope-default` and offer it FIRST, preselected, as
   "Deployment default · <label>" — choosing it stores nothing on the project and records no

@@ -461,6 +461,44 @@ def test_resolution_when_every_credential_fails_names_each_one(db, project, monk
     ]
 
 
+def test_an_unreachable_default_is_skipped_when_the_project_has_no_credential(
+        db, project, monkeypatch):
+    """No project pointer: the deployment default is what would have been returned. An
+    unreachable one must not be promoted to primary while a usable fallback exists."""
+    _chain_fixture(db, project, default_state="unreachable")
+    project.credential_id = None
+    db.commit()
+    fakes = {"m_default": _Spy(answer="default"), "m_fb": _Spy(answer="fallback")}
+    _fake_build(monkeypatch, fakes)
+
+    answer = platform_svc.resolve_chat(db, "p1").chat.chat(
+        system="s", context="c", question="q")
+
+    assert (answer, fakes["m_default"].calls, fakes["m_fb"].calls) == ("fallback", 0, 1)
+
+
+def test_an_unreachable_project_pointer_skips_an_unreachable_default(
+        db, project, monkeypatch):
+    """The same branch serves an unreachable project pointer. With a usable fallback,
+    neither unusable credential is called."""
+    _chain_fixture(db, project, default_state="unreachable")
+    dead = _cred(db, "cred_dead", model="m_dead", state="unreachable")
+    project.credential_id = dead.id
+    db.commit()
+    fakes = {"m_dead": _Spy(answer="project"),
+             "m_default": _Spy(answer="default"),
+             "m_fb": _Spy(answer="fallback")}
+    _fake_build(monkeypatch, fakes)
+
+    resolved = platform_svc.resolve_chat(db, "p1")
+    answer = resolved.chat.chat(system="s", context="c", question="q")
+
+    assert (answer, fakes["m_dead"].calls, fakes["m_default"].calls,
+            fakes["m_fb"].calls) == ("fallback", 0, 0, 1)
+    assert resolved.credential_id == "cred_fb"
+    assert resolved.fell_back_from == "cred_dead"
+
+
 def test_resolution_skips_an_unusable_default_without_a_call(db, project, monkeypatch):
     _chain_fixture(db, project, default_state="unreachable")
     fakes = {"m_own": _Spy(exc=_http_error(429)),

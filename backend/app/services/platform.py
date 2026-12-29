@@ -184,9 +184,10 @@ def usable(cred: "Credential | None") -> bool:
     nobody has asked yet, and treating unproven as broken would drop a project onto the
     default the moment it was configured, before a single probe ran.
 
-    This is about a PROJECT pointer. The deployment default is deliberately returned even when
-    unreachable: there is nothing below it but the stub, so routing around it would hide a
-    broken default forever.
+    This is about a PROJECT pointer. An unreachable deployment default is still returned when
+    no usable fallback is set — nothing would sit below it but the stub, and routing around
+    it would hide a broken default. A usable fallback does sit below it, so `resolve_chat`
+    skips that default without a call (GRPH-3326).
     """
     return cred is not None and cred.state != UNREACHABLE
 
@@ -341,9 +342,9 @@ def _default_for(db: Session, scope: str, primary_id: str):
 
     The owner's rule (GRPH-3326): a model that stops answering falls to the designated
     default BEFORE the marked fallback. An unusable default is skipped without a call,
-    same as the fallback — the asymmetry in `resolve_chat` (an unreachable default is
-    still RETURNED) is about resolution, where nothing sits below it; here the fallback
-    does, so routing around a broken default is right.
+    same as the fallback. `resolve_chat` does the same when the default is the credential
+    it would have returned: a usable fallback is used instead, and the no-fallback case
+    still returns the unreachable default so a broken one stays visible.
     """
     row = db.get(DeploymentConfig, scope or "")
     default_id = row.default_credential_id if row else None
@@ -540,11 +541,22 @@ def resolve_chat(db: Session, project_id: str) -> Resolved:
 
     row = db.get(DeploymentConfig, scope)
     default = credential_in_scope(db, row.default_credential_id if row else None, scope)
+    # Reached with no project pointer and with an unreachable one — both have already
+    # fallen out of the project credential above. A usable default is the next credential.
+    # An unreachable default is still returned when no usable fallback is set: nothing
+    # would sit below it but the stub, and skipping it would hide a broken default
+    # (`test_the_default_is_NOT_fallen_past_when_unreachable`). A usable fallback does
+    # sit below it, so the default is not promoted to primary and is not called (GRPH-3326).
+    if usable(default):
+        return _from_credential(default, "deployment", fell_back_from=wanted,
+                                db=db, scope=scope, project_id=project_id)
     if default is not None:
-        # **An unreachable DEFAULT is still returned** — deliberately asymmetric with the
-        # project credential above. There is nothing below the default but the stub, so
-        # routing around it would hide a broken default forever; a project credential has
-        # somewhere to fall to, so it falls.
+        fallback = _fallback_for(db, scope, default.id)
+        if fallback is not None:
+            return _from_credential(
+                fallback, "deployment", fell_back_from=wanted or default.id,
+                db=db, scope=scope, project_id=project_id,
+            )
         return _from_credential(default, "deployment", fell_back_from=wanted,
                                 db=db, scope=scope, project_id=project_id)
 
@@ -1395,8 +1407,9 @@ def list_credentials(db: Session, scope: str = "") -> list[dict]:
 #: choice; at runtime an unreachable fallback is skipped and the primary failure is terminal.
 UNPROVEN = "pending_validation"
 
-#: Asked, and did not answer. A PROJECT credential in this state is fallen past (GRPH-525);
-#: the deployment default in this state is still returned. See the asymmetry in `resolve_chat`.
+#: Asked, and did not answer. A PROJECT credential in this state is fallen past (GRPH-525).
+#: An unreachable deployment default is still returned when no usable fallback is set; with
+#: one, `resolve_chat` skips the default and uses the fallback. See `resolve_chat`.
 UNREACHABLE = "unreachable"
 
 
@@ -1591,9 +1604,10 @@ def scope_default_credential(db: Session, scope: str) -> dict | None:
     """The scope's default chat credential, reduced to what a model picker shows (GRPH-2119).
 
     The New project wizard and Quick start run before a project exists, so they cannot read
-    `list_credentials` through one. This is the same row `resolve_chat` falls back to for a
-    project with no pointer of its own — including an unreachable one, which resolution still
-    returns, so the picker must not hide it either. The api_key is never part of it.
+    `list_credentials` through one. This is the row configured as the scope default, including
+    an unreachable one: the picker must not hide a broken default. Chat resolution may answer
+    from a usable fallback instead of calling it; with no usable fallback, resolution still
+    returns it. The api_key is never part of it.
     """
     row = db.get(DeploymentConfig, scope or "")
     cred = credential_in_scope(db, row.default_credential_id if row else None, scope or "")
