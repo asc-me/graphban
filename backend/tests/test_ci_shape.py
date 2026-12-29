@@ -420,6 +420,92 @@ def test_self_hosted_suites_keep_uv_cache_out_of_the_runner_temp_dir():
     )
 
 
+PNPM_SETUP = "pnpm/action-setup"
+
+# One spelling per value, compared whole (as HOSTED_ONLY above): dest under the job's own
+# runner.temp, store under the runner's own tool cache. A second legitimate form is an edit
+# here, where it is visible.
+PNPM_DEST = "${{ runner.temp }}/setup-pnpm"
+PNPM_STORE = "${{ runner.tool_cache }}/pnpm-store"
+
+
+def _pnpm_setup_steps() -> list[tuple[str, str, dict, dict]]:
+    """`(workflow file, job name, job, step)` for every pnpm/action-setup step in any workflow."""
+    out = []
+    for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        for name, job in (doc.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                if str(step.get("uses") or "").split("@")[0] == PNPM_SETUP:
+                    out.append((path.name, name, job, step))
+    return out
+
+
+def _pnpm_setup_problem(job: dict, step: dict) -> str | None:
+    """Why this pnpm setup would touch a folder another runner on the host uses, or None."""
+    dest = (step.get("with") or {}).get("dest")
+    if dest != PNPM_DEST:
+        return f"`dest: {dest}` is not `{PNPM_DEST}`"
+    store = (job.get("env") or {}).get("NPM_CONFIG_STORE_DIR")
+    if store != PNPM_STORE:
+        return f"`NPM_CONFIG_STORE_DIR: {store}` is not `{PNPM_STORE}`"
+    return None
+
+
+def test_every_pnpm_setup_installs_into_a_folder_only_its_job_uses():
+    """GRPH-3313: concurrent setups deleted the shared ~/setup-pnpm out from under each other.
+
+    pnpm/action-setup@v4 installs into ~/setup-pnpm unless `dest` is set, and starts by
+    deleting that folder (`rm(dest, {recursive: true, force: true})` in its
+    src/install-pnpm/run.ts). Every runner on a host is the same user, so three runs on
+    2026-12-29 lost pnpm to a neighbour's setup: `Cannot find module .../pnpm/dist/worker.js`,
+    ENOTEMPTY, and a frontend test's `spawnSync pnpm ENOENT` while another runner's setup
+    ran (run 52468890836). PNPM_HOME defaults to dest, so the package store lived there too
+    and every setup wiped it ("reused 0, downloaded 189").
+
+    dest must be under runner.temp, which belongs to one job; the store must be under
+    runner.tool_cache, which belongs to one runner and outlives the job — outside dest, so
+    no setup deletes it, and one per runner rather than shared across the host.
+
+    Sabotage: remove `dest` from either pnpm/action-setup step in ci.yml, point it back at
+    ~/setup-pnpm, or drop NPM_CONFIG_STORE_DIR from either job.
+    """
+    steps = _pnpm_setup_steps()
+    assert steps, f"no `{PNPM_SETUP}` step in any workflow — this guard read nothing"
+    offenders = [(f, name, why) for f, name, job, step in steps
+                 if (why := _pnpm_setup_problem(job, step))]
+    assert not offenders, (
+        f"pnpm setup step(s) {offenders}: the default dest ~/setup-pnpm is shared by every "
+        f"runner on the host and each setup deletes it, and the default store lives inside "
+        f"it (GRPH-3313). Use `dest: {PNPM_DEST}` and `NPM_CONFIG_STORE_DIR: {PNPM_STORE}`."
+    )
+
+
+@pytest.mark.parametrize(
+    ("with_", "env", "refused"),
+    [
+        ({"dest": PNPM_DEST}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, False),
+        ({}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, True),
+        ({"dest": "~/setup-pnpm"}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, True),
+        ({"dest": "${{ runner.temp }}"}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, True),
+        ({"dest": "${{ runner.tool_cache }}/setup-pnpm"}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, True),
+        ({"dest": PNPM_DEST}, {}, True),
+        ({"dest": PNPM_DEST}, {"NPM_CONFIG_STORE_DIR": "${{ runner.temp }}/pnpm-store"}, True),
+        ({"dest": PNPM_DEST}, {"NPM_CONFIG_STORE_DIR": "~/setup-pnpm/store"}, True),
+    ],
+)
+def test_the_pnpm_setup_guard_tells_a_private_folder_from_a_shared_one(with_, env, refused):
+    """The workflows have one honest shape today, so every other shape is pinned here rather
+    than by editing ci.yml: no dest, the shared default, dest at runner.temp itself (the
+    action would delete the job's whole temp dir), dest in the persistent tool cache, no
+    store, a store in the per-job temp dir (wiped every job, so never warm), and the old
+    store inside the shared folder are all refused; the one accepted pair is not.
+    """
+    step = {"uses": f"{PNPM_SETUP}@v4", "with": with_}
+    job = {"env": env}
+    assert bool(_pnpm_setup_problem(job, step)) is refused, _pnpm_setup_problem(job, step)
+
+
 def _runs_pytest(run: str) -> bool:
     """Whether a `run` script invokes pytest, not merely names it in a comment."""
     return any(re.search(r"(-m\s+|^\s*|[/\s])pytest(\s|$)", line.split("#", 1)[0])
