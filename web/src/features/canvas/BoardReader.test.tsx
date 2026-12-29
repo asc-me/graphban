@@ -1,11 +1,13 @@
 /** GRPH-3255 — a freeform board read as notes, named sections and drawing. Notes drag in
- *  the reader (saving positions is GRPH-3256); a section opens to fill the view and can
- *  start a flow. The dispatch test renders `Markdown` itself. */
+ *  the reader; a caller that owns the document text saves the position through `onMove`
+ *  (GRPH-3256). A section opens to fill the view and can start a flow. The dispatch test
+ *  renders `Markdown` itself. */
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { BoardReader } from "@/features/canvas/BoardReader";
+import { moveNote } from "@/lib/canvas";
 import { Markdown, type SketchScene } from "@/lib/markdown";
 
 vi.mock("@/lib/queries", async (importOriginal) => {
@@ -118,6 +120,42 @@ describe("GRPH-3255: a board's sections and notes", () => {
     render(<BoardReader scene={scene} />);
     expect(screen.queryByTestId("board-sections")).toBeNull();
     expect(drawnIds()).toEqual(["f1"]);
+  });
+});
+
+describe("GRPH-3256: a drag writes through when the caller owns the text", () => {
+  const drag = (el: Element) => {
+    fireEvent.pointerDown(el, { clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(el, { clientX: 25, clientY: 4, pointerId: 1 });
+    fireEvent.pointerUp(el, { clientX: 25, clientY: 4, pointerId: 1 });
+  };
+
+  it("onMove receives the note's new position; the text stays the source until the caller writes it", () => {
+    const onMove = vi.fn();
+    const { container } = render(<BoardReader scene={SCENE} onMove={onMove} />);
+    drag(container.querySelector('[data-shape-id="t1"]')!);
+    expect(onMove).toHaveBeenCalledWith("t1", 45, 24);
+    // No reader-local copy: until the caller writes the text and hands back the moved
+    // scene, the drawing stays where the text says.
+    expect(container.querySelector('[data-shape-id="t1"] text')!.getAttribute("x")).toBe("60");
+  });
+
+  it("the moved scene the caller writes back draws the note where it was left", () => {
+    const { container, rerender } = render(<BoardReader scene={SCENE} onMove={vi.fn()} />);
+    drag(container.querySelector('[data-shape-id="t1"]')!);
+    rerender(<BoardReader scene={moveNote(SCENE, "t1", 45, 24)} onMove={vi.fn()} />);
+    const text = container.querySelector('[data-shape-id="t1"] text')!;
+    expect(text.getAttribute("x")).toBe("85"); // 45 + 80/2
+    expect(text.getAttribute("y")).toBe("34"); // 24 + 20/2
+  });
+
+  it("only notes write through; a section, an ellipse and drawing call nothing", () => {
+    const onMove = vi.fn();
+    const { container } = render(<BoardReader scene={SCENE} onMove={onMove} />);
+    drag(container.querySelector('[data-shape-id="sec"]')!);
+    drag(container.querySelector('[data-shape-id="e1"]')!);
+    drag(container.querySelector('[data-shape-id="f1"]')!);
+    expect(onMove).not.toHaveBeenCalled();
   });
 });
 
