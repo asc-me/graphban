@@ -63,6 +63,9 @@ Post the report. Then:
 - `WAVE_IDLE` in the result → `scheduler_delete` that task. The remaining work
   is review or a human decision, not more polling. A `wait:decision` is
   `graphban-answer`.
+- A fire reports a question handed to a person → the arbiter's follow-up is
+  `graphban-answer`'s: read the question's current recommendation there and post
+  one follow-up. This loop still clears no wait.
 - Bounce / quiet / expired-nothing-claimed → say so. Do not respawn unless
   they already asked for retries.
 - Unchanged one-liner → do not add commentary.

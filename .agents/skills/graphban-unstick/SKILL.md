@@ -29,4 +29,8 @@ Do not start a second `until` on the same repo. It mints another child onto the 
 
 Do not `sign_off` the item. You did not review it.
 
-Tell the user the item, the holder, and what clears it. Then stop.
+Tell the user the item, the holder, and what clears it.
+
+When clearing the drain needs a person's choice, do not ask in chat alone: file the question through `graphban-answer` — `create_item` with `question`, `options`, `subject`, and `question_kind` when one fits, or reuse the open question on that subject — hand it over with `answer_wait(needs_person=true)`, and ask the person in chat in the same turn with a link to the question. Asking never waits for the arbiter. A question that was not filed is one the arbiter never sees; `graphban-answer` then adds the arbiter's recommendation as a follow-up when it is ready.
+
+Then stop.

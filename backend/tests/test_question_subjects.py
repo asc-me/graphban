@@ -162,3 +162,83 @@ def test_rest_files_kind_and_subject_and_refuses_a_second_open_one(client, auth)
 def test_the_rules_are_registered():
     ids = {r.id for r in rules.RULES}
     assert {"decision.one_open_per_subject", "decision.subject_names_project"} <= ids
+
+
+# --- GRPH-3342: a session watching a drain files its question before asking in chat, and
+# adds the arbiter's recommendation as a follow-up. The deliverable is prose, so these tests
+# assert each statement is in the skill text — the source and both generated copies — and in
+# the stored scheduler prompt. The copies-match-source check is gen_subagents.py --check. ---
+
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SKILL_COPIES = ("cli/src/gban/skills/{slug}/SKILL.md",
+                 ".claude/skills/{slug}/SKILL.md",
+                 ".agents/skills/{slug}/SKILL.md")
+
+
+def _skill_bodies(slug):
+    return [(_ROOT / rel.format(slug=slug)).read_text(encoding="utf-8")
+            for rel in _SKILL_COPIES]
+
+
+def _stored_prompt(slug):
+    # The skill's single fenced block is the self-contained scheduler prompt.
+    body = (_ROOT / _SKILL_COPIES[0].format(slug=slug)).read_text(encoding="utf-8")
+    return body.split("```")[1]
+
+
+def test_answer_files_and_hands_over_in_the_same_turn_it_asks():
+    for body in _skill_bodies("graphban-answer"):
+        assert "ask the person in chat in the same turn" in body
+        assert "answer_wait(needs_person=true)" in body
+        assert "Asking never waits for the arbiter" in body
+        assert "with a link to the question" in body
+        assert "create_item" in body and "question_kind" in body
+
+
+def test_stored_prompt_reads_the_handed_question_and_prints_one_follow_up():
+    prompt = _stored_prompt("graphban-answer")
+    assert "already handed to a person" in prompt
+    assert "needs_person_at" in prompt
+    assert "rulings" in prompt and "out_of_date" in prompt
+    assert "follow-up" in prompt and "decline" in prompt
+    # Dedup across fires that share no memory: the marker is an evidence note on the question.
+    assert "share no memory" in prompt
+    assert "evidence" in prompt
+    assert "ruling id" in prompt and "already printed" in prompt
+
+
+def test_hidden_recommendation_only_exists_and_none_after_answered():
+    for body in _skill_bodies("graphban-answer"):
+        assert "says only that a recommendation exists" in body
+        assert "None after the question is answered" in body
+    prompt = _stored_prompt("graphban-answer")
+    assert "say only that a recommendation exists" in prompt
+    assert "none after the question is answered" in prompt
+
+
+def test_recommendation_is_neither_source_nor_answer_and_accept_stays_on_triage():
+    for body in _skill_bodies("graphban-answer"):
+        assert "It is not a source and not an answer" in body
+        assert "Accept stays on the Triage page" in body
+
+
+def test_unstick_files_a_question_through_graphban_answer():
+    for body in _skill_bodies("graphban-unstick"):
+        assert "graphban-answer" in body
+        assert "person's choice" in body
+        assert "answer_wait(needs_person=true)" in body
+        assert "in the same turn" in body
+
+
+def test_watch_wave_points_the_follow_up_at_graphban_answer():
+    for body in _skill_bodies("watch-wave"):
+        assert "follow-up" in body and "graphban-answer" in body
+        assert "clears no wait" in body
+
+
+def test_triage_doc_says_chat_follow_up_and_accept_stays_on_triage():
+    text = " ".join((_ROOT / "docs/triage.md").read_text(encoding="utf-8").split())
+    assert "in chat as a follow-up" in text
+    assert "Accept stays on the Triage page" in text
