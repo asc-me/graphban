@@ -2130,6 +2130,9 @@ def test_every_unlink_advice_names_a_call_that_exists(db, pid):
 # ---- GRPH-3269 (PRD-156): accepting an idea as built records the person and the commit ----
 
 ACCEPT_COMMIT = "73108480f86c522c5d06e0de990b8c91b1254804"
+# Accepting needs at least one diagram that can be a spec (GRPH-3334): a body that is
+# meant to accept carries one; a body meant to be refused names what it is missing.
+_SPEC_DIAGRAM = _mm("%% type: user-flow\n" + _FLOW)
 
 
 def _accept(db, pid, *, slug="auth-flow", by="user:u1", commit=ACCEPT_COMMIT, actor="user:u1"):
@@ -2142,7 +2145,7 @@ def _accept(db, pid, *, slug="auth-flow", by="user:u1", commit=ACCEPT_COMMIT, ac
 def test_accepting_an_idea_as_built_locks_the_next_major_live_with_person_and_commit(db, pid):
     """Acceptance: a person accepting an idea as built makes it the next major version,
     locked and live, with their identity and the commit recorded."""
-    idea = _idea(db, pid, "## Flow\nalready built\n\n## Rules\nmust hold")
+    idea = _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "already built\n\n## Rules\nmust hold")
     out = _accept(db, pid)
     assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
     assert out["governing"] is True and out["prd_id"] is None
@@ -2154,7 +2157,8 @@ def test_accepting_an_idea_as_built_locks_the_next_major_live_with_person_and_co
     # Live: the accepted row governs and the idea's history stops governing, unchanged.
     assert [r.governing for r in rows] == [False, True]
     assert rows[0].id == idea["id"] and rows[0].status == docs.IDEA
-    assert docs.body_text(rows[-1]) == "## Flow\nalready built\n\n## Rules\nmust hold"
+    assert docs.body_text(rows[-1]) == \
+        "## Flow\n" + _SPEC_DIAGRAM + "already built\n\n## Rules\nmust hold"
     # An unaccepted row omits the fields: absent is not "nobody accepted".
     assert "accepted_by" not in docs.to_dict(rows[0])
 
@@ -2203,7 +2207,7 @@ def test_accept_refuses_a_named_agent_or_credential_as_the_person(client, auth, 
 def test_mcp_accept_relays_a_named_person_and_records_the_commit(client, auth, db, pid):
     """An agent key may relay a real member's acceptance: the lock records the person as
     user:<id>, the relaying key, and the commit, and get_document reads them back."""
-    _idea(db, pid, "## Flow\nagent drafted, person accepts\n\n## Rules\nmust hold")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "agent drafted, person accepts\n\n## Rules\nmust hold")
     key = client.post("/api/api-keys", json={"name": "accept-relay"},
                       headers=auth).json()["plaintext"]
     h = {"X-API-Key": key}
@@ -2227,7 +2231,7 @@ def test_rest_accept_route_records_the_signed_in_person(client, auth, db, pid):
     an empty commit is refused, and a signed-in stranger without write changes nothing."""
     from app.models import User
 
-    idea = _idea(db, pid, "## Flow\nbuilt\n\n## Rules\nmust hold")
+    idea = _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "built\n\n## Rules\nmust hold")
     # Before acceptance the person's reader omits the fields: absent is not "nobody accepted".
     pre = client.get(f"/api/specs/documents/{idea['id']}",
                      params={"project_id": pid}, headers=auth)
@@ -2274,7 +2278,7 @@ def test_accept_refuses_what_is_not_an_idea(db, pid):
     """An unknown slug is 404; a locked spec and a PRD's draft have no idea to accept."""
     with pytest.raises(errors.NotFound, match="not found"):
         _accept(db, pid, slug="no-such-spec")
-    _idea(db, pid, "## Flow\nv1\n\n## Rules\nmust hold")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "v1\n\n## Rules\nmust hold")
     _accept(db, pid)
     with pytest.raises(errors.Validation, match="no idea to accept"):
         _accept(db, pid)
@@ -2323,12 +2327,12 @@ def test_accept_refuses_a_real_member_without_write(db, pid):
 def test_accept_records_the_relay_and_omits_it_when_signed_in(db, pid):
     """A relayed acceptance shows the person and the credential that passed it on, in
     to_dict and in the reader; a signed-in acceptance has no relay in either."""
-    _idea(db, pid, "## Flow\nagent drafted, member accepts\n\n## Rules\nmust hold")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "agent drafted, member accepts\n\n## Rules\nmust hold")
     out = _accept(db, pid, by="dev_ren", actor="key:relay")
     assert out["accepted_by"] == "user:u2" and out["relayed_by"] == "key:relay"
     view = specs_svc.reference_view(db, pid, out["id"])
     assert view["accepted_by"] == "user:u2" and view["relayed_by"] == "key:relay"
-    _idea(db, pid, "## Flow\nbuilt\n\n## Rules\nmust hold", slug="signed")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "built\n\n## Rules\nmust hold", slug="signed")
     mine = _accept(db, pid, slug="signed")
     assert "relayed_by" not in mine
     assert "relayed_by" not in specs_svc.reference_view(db, pid, mine["id"])
@@ -2362,12 +2366,13 @@ def test_accept_resolves_the_org_seat_handle_and_not_the_account_handle(db):
     picks u_b and never u_a (whose account handle that is); an account handle that is no
     seat handle here resolves to nobody (GRPH-3269 handle-read regression)."""
     pid = _spec_org_project(db)
-    _idea(db, pid, "## Flow\nbuilt\n\n## Rules\nmust hold", by="user:u_a")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "built\n\n## Rules\nmust hold", by="user:u_a")
     out = docs.accept_spec(db, project_id=pid, slug="auth-flow", accepted_by="seat-a",
                            at_commit=ACCEPT_COMMIT, actor="key:relay")
     assert out["accepted_by"] == "user:u_a" and out["status"] == docs.LOCKED
     # 'shared-name' is u_a's account handle but u_b's seat handle in this org: it picks u_b.
-    _idea(db, pid, "## Flow\nbuilt again\n\n## Rules\nmust hold", slug="second", by="user:u_a")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "built again\n\n## Rules\nmust hold",
+          slug="second", by="user:u_a")
     out2 = docs.accept_spec(db, project_id=pid, slug="second", accepted_by="shared-name",
                             at_commit=ACCEPT_COMMIT, actor="key:relay")
     assert out2["accepted_by"] == "user:u_b"
@@ -2395,7 +2400,7 @@ def test_accept_refuses_an_ambiguous_name_and_locks_nothing(db):
         Membership(user_id="u_q", project_id="p_amb", role="member", access="write"),
     ])
     db.commit()
-    _idea(db, "p_amb", "## Flow\nbuilt\n\n## Rules\nmust hold", by="user:u_p")
+    _idea(db, "p_amb", "## Flow\n" + _SPEC_DIAGRAM + "built\n\n## Rules\nmust hold", by="user:u_p")
     with pytest.raises(errors.Validation, match="more than one person"):
         docs.accept_spec(db, project_id="p_amb", slug="auth-flow", accepted_by="dup-name",
                          at_commit=ACCEPT_COMMIT, actor="key:relay")
@@ -2413,7 +2418,7 @@ def test_accepting_an_idea_with_no_rules_section_is_refused_naming_it(client, au
     """Acceptance: accepting an idea with no Rules section is refused with an error naming
     it, through the service and the MCP accept path; nothing locks. Adding the section
     clears the gate and the same flow accepts at 1.0."""
-    _idea(db, pid, "## Flow\nbuilt but no rules")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "built but no rules")
     with pytest.raises(errors.Validation, match="Rules"):
         _accept(db, pid)
     # The MCP accept path consults the same gate (the caller, not just the function).
@@ -2427,7 +2432,7 @@ def test_accepting_an_idea_with_no_rules_section_is_refused_naming_it(client, au
     rows = _history(db, pid, "auth-flow")
     assert [r.status for r in rows] == [docs.IDEA] and not rows[0].governing
     # A Rules section clears the gate: the idea now accepts as built at 1.0.
-    _idea(db, pid, "## Flow\nbuilt but no rules\n\n## Rules\nmust hold")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "built but no rules\n\n## Rules\nmust hold")
     out = _accept(db, pid)
     assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
     assert out["governing"] is True
@@ -2437,18 +2442,20 @@ def test_a_correction_from_the_live_version_accepts_at_the_next_major_and_supers
     """Part 4: start an idea from the live 1.0, change it, a person accepts it as built —
     the result is 2.0 and live, 1.0 no longer governs, and its text is unchanged in the
     history. The locked 1.0 is never edited, not even renamed by a same-text save."""
-    _idea(db, pid, "## Flow\nthe wrong flow\n\n## Rules\nmust hold")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "the wrong flow\n\n## Rules\nmust hold")
     live = _accept(db, pid)
     assert live["spec_version"] == "1.0" and live["governing"] is True
     locked = _history(db, pid, "auth-flow")[-1]
     before = (locked.content_hash, locked.spec_text_hash, locked.title)
 
     # A same-text save on the live lock is a no-op: it returns the lock, never a rename.
-    same = _idea(db, pid, "## Flow\nthe wrong flow\n\n## Rules\nmust hold", title="Renamed")
+    same = _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "the wrong flow\n\n## Rules\nmust hold",
+                 title="Renamed")
     assert same["id"] == locked.id and same["title"] == before[2]
 
     # The correction is a new idea row above the lock, based on the live version.
-    fix = _idea(db, pid, "## Flow\nthe corrected flow\n\n## Rules\nmust hold", base="1.0")
+    fix = _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "the corrected flow\n\n## Rules\nmust hold",
+                base="1.0")
     assert fix["status"] == docs.IDEA and fix["spec_version"] == "1.1"
     assert fix["id"] != locked.id and fix["prd_id"] is None
     db.refresh(locked)
@@ -2469,30 +2476,34 @@ def test_a_correction_from_the_live_version_accepts_at_the_next_major_and_supers
     assert "the corrected flow" in docs.body_text(rows[-1])
 
 
-def test_a_correction_idea_is_refused_while_a_prd_holds_the_draft(db, pid):
-    """Same-version decision: while a PRD holds the spec's newest draft, a correction idea
-    cannot be started over it — the save is refused naming the PRD, and the draft stays."""
-    _idea(db, pid, "## Flow\nlive\n\n## Rules\nmust hold")
+def test_an_idea_save_with_no_base_or_the_drafts_base_is_refused_as_linked(db, pid):
+    """Acceptance (GRPH-3334): while a PRD holds the spec's newest draft, an idea save
+    naming no base, or naming the draft 1.1, is still refused naming the PRD — nobody
+    forks a draft by accident. Only a base naming the live version starts a correction."""
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "live\n\n## Rules\nmust hold")
     _accept(db, pid)  # 1.0, accepted as built
     prd = prd_svc.create_prd(db, title="Drafting the change", project_id=pid, body=BODY)
     draft = _save_draft(db, pid, prd, "## Flow\nthe PRD's change\n\n## Rules\nmust hold",
                         base="1.0")
     assert draft["status"] == docs.DRAFT and draft["spec_version"] == "1.1"
-    with pytest.raises(errors.Validation, match="linked to a PRD"):
-        _idea(db, pid, "## Flow\na correction\n\n## Rules\nmust hold")
+    for kw in ({}, {"base": "1.1"}):
+        with pytest.raises(errors.Validation, match="linked to a PRD"):
+            _idea(db, pid, "## Flow\na correction\n\n## Rules\nmust hold", **kw)
     db.expire_all()
     rows = _history(db, pid, "auth-flow")
     assert rows[-1].id == draft["id"] and rows[-1].status == docs.DRAFT
     assert rows[-1].prd_id == prd.id
+    assert len(rows) == 3  # idea 0.1, lock 1.0, draft 1.1: neither refusal stored a row
 
 
 def test_accepting_a_correction_leaves_a_prds_draft_from_the_same_base_stale(db, pid):
     """Same-version decision: a PRD draft based on the live 1.0 is never edited or stolen
     by a correction accepted as built. The correction makes 2.0 live; the PRD's draft stays
     its own, based on 1.0, and is now stale — its approval is held until it re-bases."""
-    _idea(db, pid, "## Flow\nlive\n\n## Rules\nmust hold")
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "live\n\n## Rules\nmust hold")
     _accept(db, pid)  # 1.0, accepted as built
-    fix = _idea(db, pid, "## Flow\nthe correction\n\n## Rules\nmust hold", base="1.0")
+    fix = _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "the correction\n\n## Rules\nmust hold",
+                base="1.0")
     prd = prd_svc.create_prd(db, title="Also drafting", project_id=pid, body=BODY)
     # Naming the approved base opens a fresh draft from it and leaves the correction idea.
     draft = _save_draft(db, pid, prd, "## Flow\nthe PRD's change\n\n## Rules\nmust hold",
@@ -2525,7 +2536,8 @@ def test_a_correction_from_a_prd_approved_live_version_accepts_at_2_0(db, pid):
     assert locked.prd_id == prd.id and locked.governing is True
     same = _idea(db, pid, original, title="Renamed")
     assert same["id"] == locked.id and same["title"] == before[2]
-    fix = _idea(db, pid, "## Flow\nthe corrected flow\n\n## Rules\nmust hold", base="1.0")
+    fix = _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "the corrected flow\n\n## Rules\nmust hold",
+                base="1.0")
     assert fix["status"] == docs.IDEA and fix["spec_version"] == "1.1"
     assert fix["id"] != locked.id and fix["prd_id"] is None
     db.refresh(locked)
@@ -2547,7 +2559,7 @@ def test_accepting_an_unchanged_correction_is_refused_and_1_0_still_governs(db, 
     """No change, no version (P156): accept 1.0, save a changed idea (1.1), save the
     original text again (1.2), then accept — refused, nothing locks, 1.0 still governs.
     put_idea compares only with the newest idea, so accept_spec compares with the lock."""
-    original = "## Flow\nlive\n\n## Rules\nmust hold"
+    original = "## Flow\n" + _SPEC_DIAGRAM + "live\n\n## Rules\nmust hold"
     _idea(db, pid, original)
     live = _accept(db, pid)
     assert live["spec_version"] == "1.0" and live["governing"] is True
@@ -2564,6 +2576,72 @@ def test_accepting_an_unchanged_correction_is_refused_and_1_0_still_governs(db, 
     live_row = next(r for r in rows if r.id == locked.id)
     assert live_row.governing is True and live_row.spec_major == 1
     assert not any(r.spec_major == 2 for r in rows)
+
+
+# ---- GRPH-3334 (PRD-156): the diagram gate, and a correction while a PRD drafts ----
+
+
+def test_accepting_an_idea_with_rules_but_no_diagram_is_refused_naming_it(client, auth, db, pid):
+    """Acceptance: a Rules section alone is not a spec — accepting an idea with no diagram
+    that can be a spec is refused naming the missing diagram, through the service and the
+    MCP accept path; nothing locks. One diagram tagged as a spec type clears the gate and
+    the same idea accepts at 1.0."""
+    _idea(db, pid, "## Flow\nbuilt, rules but no diagram\n\n## Rules\nmust hold")
+    with pytest.raises(errors.Validation, match="diagram"):
+        _accept(db, pid)
+    # The MCP accept path consults the same gate (the caller, not just the function).
+    key = client.post("/api/api-keys", json={"name": "diagram-gate"},
+                      headers=auth).json()["plaintext"]
+    res = _mcp(client, {"X-API-Key": key}, "put_document", {
+        "kind": "system_spec", "slug": "auth-flow", "accept": True,
+        "accepted_by": "dev_ren", "commit": ACCEPT_COMMIT, "project_id": pid})
+    assert _refused(res) and "diagram" in res.text
+    db.expire_all()
+    rows = _history(db, pid, "auth-flow")
+    assert [r.status for r in rows] == [docs.IDEA] and not rows[0].governing
+    # A diagram tagged as a spec type clears the gate: the idea now accepts as built.
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "built, rules but no diagram\n\n## Rules\nmust hold")
+    out = _accept(db, pid)
+    assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
+    assert out["governing"] is True
+
+
+def test_a_correction_naming_the_live_base_is_stored_while_a_prd_holds_the_draft(db, pid):
+    """Acceptance: with 1.0 live and a PRD's draft 1.1 based on it, an idea save naming
+    base 1.0 is stored as 1.2 and the PRD's draft is unchanged. Accepting the correction
+    makes 2.0 live; the draft stays the PRD's and is stale against 2.0. The outcome does
+    not depend on who saved first (GRPH-3270's test covers the other order)."""
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "live\n\n## Rules\nmust hold")
+    _accept(db, pid)  # 1.0, accepted as built
+    prd = prd_svc.create_prd(db, title="Drafting the change", project_id=pid, body=BODY)
+    draft = _save_draft(db, pid, prd, "## Flow\nthe PRD's change\n\n## Rules\nmust hold",
+                        base="1.0")
+    assert draft["status"] == docs.DRAFT and draft["spec_version"] == "1.1"
+
+    fix = _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "the correction\n\n## Rules\nmust hold",
+                base="1.0")
+    assert fix["status"] == docs.IDEA and fix["spec_version"] == "1.2"
+    assert fix["prd_id"] is None and fix["id"] != draft["id"]
+    db.expire_all()
+    rows = {r.id: r for r in _history(db, pid, "auth-flow")}
+    mine = rows[draft["id"]]
+    assert mine.status == docs.DRAFT and mine.prd_id == prd.id
+    assert (mine.spec_major, mine.spec_minor) == (1, 1) and mine.spec_base == "1.0"
+    assert "the PRD's change" in docs.body_text(mine)
+
+    out = _accept(db, pid)  # accepts the correction idea, not the PRD's draft
+    assert out["spec_version"] == "2.0" and out["status"] == docs.LOCKED
+    assert out["governing"] is True and out["spec_base"] == "1.0"
+    db.expire_all()
+    rows = {r.id: r for r in _history(db, pid, "auth-flow")}
+    mine = rows[draft["id"]]
+    assert mine.status == docs.DRAFT and mine.prd_id == prd.id
+    assert mine.spec_base == "1.0" and not mine.governing
+    assert "the PRD's change" in docs.body_text(mine)
+    assert rows[fix["id"]].status == docs.IDEA  # the accepted idea stays history
+    # The draft is stale against the new live version, and the hold names both versions.
+    held = docs.unlockable_drafts(db, prd)
+    assert any("auth-flow" in s and "1.0" in s and "2.0" in s for s in held)
 
 
 # ---- GRPH-3299: a draft save needs a body; unlink takes none ----
