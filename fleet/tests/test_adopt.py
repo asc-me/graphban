@@ -1038,6 +1038,76 @@ def test_corrupt_roster_leaves_live_workspace_process_running_and_names_it(
         _stop_leftovers(child)
 
 
+def test_corrupt_roster_never_commits_a_locked_worktrees_edits(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """GRPH-3319: `reap` salvages (commits) BEFORE it asks about the lock, so the
+    workspace fallback must skip a locked tree itself — on every pass, with the edits
+    still uncommitted. An unlocked sibling keeps the existing fallback behaviour.
+
+    Sabotage: drop the `worktree_is_locked` check in `_salvage_workspace`; the first
+    pass commits wip.py onto the locked tree's branch and this fails.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    locked = create(git_repo, workspace / "wave-1", "wave", "1")
+    unlocked = create(git_repo, workspace / "wave-2", "wave", "2")
+    (locked.path / "wip.py").write_text("work in progress\n", encoding="utf-8")
+    (unlocked.path / "wip.py").write_text("also work\n", encoding="utf-8")
+    subprocess.run(["git", "worktree", "lock", str(locked.path)], cwd=str(git_repo),
+                   check=True, capture_output=True)
+    path = adopt.children_path(git_repo, state)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    head = _head(git_repo, locked.branch)
+    try:
+        for pass_no in range(2):
+            recovered = adopt.recover(git_repo, workspace, state)
+            assert _head(git_repo, locked.branch) == head, \
+                "recovery committed inside a locked worktree"
+            assert (locked.path / "wip.py").read_text(encoding="utf-8") == "work in progress\n"
+            status = subprocess.run(["git", "status", "--porcelain"], cwd=str(locked.path),
+                                    capture_output=True, text=True, check=True).stdout
+            assert "?? wip.py" in status, "the locked tree's edits are no longer uncommitted"
+            mine = [n for n in recovered.notes if str(locked.path) in n]
+            assert mine and "locked" in mine[0] and "uncommitted" in mine[0], recovered.notes
+            assert not any("wave-1: salvaged" in n for n in recovered.notes)
+            if pass_no == 0:
+                assert any("wave-2: salvaged unadoptable tree" in n for n in recovered.notes)
+                assert not unlocked.path.exists()
+    finally:
+        subprocess.run(["git", "worktree", "unlock", str(locked.path)], cwd=str(git_repo),
+                       check=False, capture_output=True)
+
+
+def test_corrupt_roster_skips_salvage_when_the_lock_state_cannot_be_read(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch,
+):
+    """GRPH-3319: None — git could not be asked — is not 'unlocked'. Salvage is
+    skipped and the note says which of the two reasons left the tree.
+
+    Sabotage: `if locked:` instead of `if locked is not False` in `_salvage_workspace`;
+    the None answer falls through to reap and this fails.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "wip.py").write_text("work in progress\n", encoding="utf-8")
+    path = adopt.children_path(git_repo, state)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    head = _head(git_repo, tree.branch)
+    monkeypatch.setattr(adopt, "worktree_is_locked", lambda path: None)
+
+    recovered = adopt.recover(git_repo, workspace, state)
+
+    assert _head(git_repo, tree.branch) == head
+    assert (tree.path / "wip.py").read_text(encoding="utf-8") == "work in progress\n"
+    mine = [n for n in recovered.notes if str(tree.path) in n]
+    assert mine and "could not ask git" in mine[0], recovered.notes
+    assert not any("salvaged unadoptable tree" in n for n in recovered.notes)
+
+
 @posix_only
 def test_recover_does_not_signal_a_live_child_with_no_start_token(
     git_repo: Path, tmp_path: Path, state: Path,
