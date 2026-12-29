@@ -198,7 +198,7 @@ describe("GRPH-3238 groups", () => {
     );
     expect(diagram.boxes.g).toBeUndefined();
     expect(diagram.groups.outer.members).toEqual(["n"]);
-    expect(diagram.groups.g).toEqual({ id: "g", label: "G", parent: null, members: ["a"] });
+    expect(diagram.groups.g).toEqual({ id: "g", label: "G", parent: null, members: ["a"], lane: false });
     expect(drawnIds(diagram)).toEqual(["g:group", "a:box", "outer:group", "n:box"]);
     expect(visibleScene(diagram, new Set(["g"])).connections).toEqual([
       { from: "g", to: "n", label: "", joined: 1 },
@@ -348,5 +348,33 @@ describe("GRPH-3238 groups", () => {
     expect(groupsAround(diagram, "t")).toEqual(["inner", "outer"]);
     expect(groupsAround(diagram, "inner")).toEqual(["outer"]);
     expect(groupsAround(diagram, "outer")).toEqual([]);
+  });
+});
+
+describe("GRPH-3252 lanes read as roles", () => {
+  it("a %% lane line groups its members and marks the group a lane", () => {
+    const diagram = read("flowchart TD", "  a --> b", '  %% lane role "Role": a, b');
+    expect(diagram.groups.role.lane).toBe(true);
+    expect(diagram.groups.role.label).toBe("Role");
+    expect(diagram.groups.role.members).toEqual(["a", "b"]);
+    const scene = visibleScene(diagram, new Set());
+    expect(scene.boxes.find((box) => box.id === "role")?.lane).toBe(true);
+    expect(scene.boxes.find((box) => box.id === "a")?.parent).toBe("role");
+    expect(scene.boxes.find((box) => box.id === "b")?.parent).toBe("role");
+  });
+
+  it("a subgraph is not a lane, and a connection from a lane stays one connection", () => {
+    const diagram = read(
+      "flowchart LR",
+      '  subgraph g["G"]',
+      "    a[A]",
+      "  end",
+      "  g --> n[N]",
+      '  %% lane role "Role": a',
+    );
+    expect(diagram.groups.g.lane).toBe(false);
+    // The subgraph holds `a` already, so the lane takes nothing from it.
+    expect(diagram.boxes.a.group).toBe("g");
+    expect(diagram.connections).toEqual([{ from: "g", to: "n", label: "" }]);
   });
 });

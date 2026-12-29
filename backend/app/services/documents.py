@@ -426,10 +426,11 @@ def _check_base(slug: str, current: str, base: str) -> None:
 
 
 def _refuse_idea_only(slug: str, body: str) -> None:
-    """A system spec linked to a PRD holds no idea-only diagram (GRPH-3262, P156). A mind
-    map, a freeform sketch, a block with no tag or a tag nobody knows (both Freeform), or a
-    tag that does not fit the drawing keeps the whole document an idea. The refusal names
-    the block and its type. An idea with no PRD is never gated: it may hold any diagram."""
+    """Linking or starting a system spec draft refuses an idea-only diagram (GRPH-3262,
+    P156). A mind map, a freeform sketch, a block with no tag or a tag nobody knows (both
+    Freeform), or a tag that does not fit the drawing keeps the whole document an idea.
+    The refusal names the block and its type. A later save of the PRD's own linked draft
+    is stored and holds the grill instead; an idea with no PRD is never gated."""
     from app.services.diagrams import idea_only_blocks
 
     bad = idea_only_blocks(body)
@@ -529,7 +530,7 @@ def _draft_prd(db: Session, project_id: str, prd_id: str) -> Prd:
     return prd
 
 
-def _adopt_ideas(rows: list[Document], prd: Prd) -> Document:
+def _adopt_ideas(rows: list[Document], prd: Prd, *, text: str = "") -> Document:
     """Link a spec's idea to this PRD: its idea rows become this PRD's drafts, with
     text, number and history unchanged. Returns the newest. Does not commit.
 
@@ -537,11 +538,15 @@ def _adopt_ideas(rows: list[Document], prd: Prd) -> Document:
     locked version, which is the base the draft has from here on. A row another PRD owns
     is that PRD's draft or its history, and a row at or before a lock is the locked
     spec's past: neither is touched, whoever links.
+
+    `text` is the body the caller is saving, when there is one: the gate checks the text
+    that will become the draft, so a save that removes the idea-only block links the
+    spec in the same call (GRPH-3262).
     """
     lock = _newest_lock(rows)
     ideas = _idea_rows(rows)
     if ideas:
-        _refuse_idea_only(rows[0].slug, body_text(ideas[-1]))
+        _refuse_idea_only(rows[0].slug, text if text.strip() else body_text(ideas[-1]))
     for row in ideas:
         row.prd_id = prd.id
         row.status = DRAFT
@@ -720,7 +725,7 @@ def put_draft(
         # The spec's idea becomes this PRD's draft. Naming the approved version as the
         # base instead opens a fresh draft from it and leaves the idea an idea.
         _check_base(slug, spec_label(ideas[-1]), base)
-        current = _adopt_ideas(rows, prd)
+        current = _adopt_ideas(rows, prd, text=body)
     else:
         # The next change on a locked spec, or a draft beside another PRD's.
         source = _draft_source(db, prd, slug, rows)
@@ -742,7 +747,11 @@ def put_draft(
                 current.title = title
             db.commit()
             return to_dict(current)
-    _refuse_idea_only(slug, body)
+    if current is None:
+        # Starting a spec from the PRD is gated; a later save of the PRD's own linked
+        # draft is stored and holds the grill (P156), never refused. The adopt path was
+        # gated in _adopt_ideas on the text that becomes the draft.
+        _refuse_idea_only(slug, body)
     doc = Document(
         id=new_id(), project_id=project_id, kind=SYSTEM_SPEC,
         title=title or current.title, slug=slug, screen=slug, prd_id=prd.id,
