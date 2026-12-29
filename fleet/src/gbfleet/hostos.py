@@ -971,6 +971,33 @@ def process_parents() -> dict[int, int] | None:
     return out
 
 
+def _marker_in_environment_suffix(command: str, combined: str) -> str | None:
+    """The marker in the environment `ps -E` appends after the argv-only command.
+
+    `ps -Eww -o command=` is the command line and then the environment, separated by
+    whitespace. Searching that whole line treats an argument as proof of ownership:
+    a process whose argv ends in `GBFLEET_CHILD_MARKER=<hex>` and whose environment
+    has no such entry was stopped (GRPH-3294). `command` is the same column without
+    `-E`. The suffix past it is the environment; a token only in the command is not.
+
+    None when the two readings do not split on a whitespace boundary, so the caller
+    must not guess. "" when the suffix carries no marker. The marker is random hex
+    with no spaces, so one token match is enough. The readings themselves are never
+    logged: both can hold secrets.
+    """
+    argv = command.rstrip("\r\n")
+    full = combined.rstrip("\r\n")
+    if full == argv:
+        return ""
+    if not full.startswith(argv):
+        return None
+    rest = full[len(argv):]
+    if not rest[0].isspace():
+        return None
+    match = re.search(r"(?:^|\s)" + re.escape(CHILD_MARKER_ENV) + r"=(\S+)", rest)
+    return match.group(1) if match else ""
+
+
 def process_env_marker(pid: int) -> str | None:
     """The child marker in `pid`'s environment, if it carries one (GRPH-3294).
 
@@ -980,10 +1007,10 @@ def process_env_marker(pid: int) -> str | None:
     not on either. Only the marker is ever returned: the rest of the environment is
     never logged, stored or put in an exception, because it can hold secrets.
 
-    Linux reads `/proc/<pid>/environ`. macOS has no `/proc`, so `ps -E` appends the
-    environment after the command for this user's own processes (checked on a Mac
-    with a node process). The marker is random hex with no spaces, so one token
-    match finds it without parsing the whole environment.
+    Linux reads `/proc/<pid>/environ`, which is the environment alone. macOS has no
+    `/proc`. `ps -Eww -o command=` appends the environment after the command, so the
+    command is read again without `-E` and only that suffix is searched. A `ps -Eww`
+    that exits non-zero, times out, or cannot be split from the command is None.
     """
     if pid <= 0 or WINDOWS:
         return None
@@ -997,11 +1024,17 @@ def process_env_marker(pid: int) -> str | None:
             if entry.startswith(prefix):
                 return entry[len(prefix):].decode("utf-8", "replace")
         return ""
-    listed = _proc_tool(["ps", "-Eww", "-o", "command=", "-p", str(pid)])
-    if listed is None:
+    combined = _proc_tool(["ps", "-Eww", "-o", "command=", "-p", str(pid)])
+    if combined is None:
         return None
-    match = re.search(r"(?:^|\s)" + CHILD_MARKER_ENV + r"=(\S+)", listed.stdout)
-    return match.group(1) if match else ""
+    # No token in the command or the environment: the suffix cannot hold one either,
+    # and the second read is what distinguishes an argument from an entry.
+    if re.search(r"(?:^|\s)" + re.escape(CHILD_MARKER_ENV) + r"=", combined.stdout) is None:
+        return ""
+    command = _proc_tool(["ps", "-ww", "-o", "command=", "-p", str(pid)])
+    if command is None:
+        return None
+    return _marker_in_environment_suffix(command.stdout, combined.stdout)
 
 
 def process_name(pid: int) -> str | None:
