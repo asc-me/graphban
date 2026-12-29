@@ -19,8 +19,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .hostos import (pid_is_alive, pid_is_zombie, process_identity_match, process_start_token,
-                     restrict_to_owner)
+from .hostos import (WINDOWS, pid_is_alive, pid_is_zombie, process_env_marker,
+                     process_identity_match, process_start_token, restrict_to_owner)
 from .lock import LockState, sweep_hold
 from .observe import emit
 from .progress import Output
@@ -166,14 +166,19 @@ def snapshot_of(child: Child, slot: str = "") -> Snapshot:
 
 
 def persist(path: Path, children: list[Child]) -> None:
-    """Running children only. A reaped child is gone from the file so the next
-    takeover does not salvage a tree that is already gone.
+    """Running children, plus the record of every live child not being written.
+
+    A reaped child is gone from the file so the next takeover does not salvage a tree
+    that is already gone. But a live child that could not be adopted keeps its record
+    (GRPH-3302): dropping it is how an upgraded supervisor loses a running rc23 child —
+    nothing then applies its time limit, renews its lease or salvages its work. A later
+    pass finishes it once it exits.
 
     The roster is a convenience for re-adoption: a failed write (a full /tmp) is
     logged once per errno and retried on the next tick, never raised into the loop."""
     key = str(path)
     try:
-        save(path, [snapshot_of(c) for c in children if c.running])
+        save(path, [snapshot_of(c) for c in children if c.running] + _kept_live(path, children))
     except OSError as exc:
         errno_ = exc.errno
         if _persist_failed.get(key, "unset") != errno_:
@@ -188,23 +193,70 @@ def persist(path: Path, children: list[Child]) -> None:
 _persist_failed: dict[str, int | None] = {}
 
 
+def _kept_live(path: Path, children: list[Child]) -> list[Snapshot]:
+    """Records of live children this persist is not writing (GRPH-3302).
+
+    Only a live, non-zombie pid whose worktree still stands is kept. A salvaged or reaped
+    tree is gone, and a dead pid is salvage's business — neither is a record to preserve.
+    A pid this persist already writes is left to that write, so a reaped child whose pid
+    was since reused is not kept alive by the stranger now holding it.
+    """
+    represented = {c.pid for c in children}
+    existing = load(path)
+    if isinstance(existing, UnadoptableFile):
+        return []
+    kept: list[Snapshot] = []
+    for snap in existing:
+        if snap.pid in represented:
+            continue
+        if pid_is_alive(snap.pid) and not pid_is_zombie(snap.pid) and Path(snap.worktree).exists():
+            kept.append(snap)
+    return kept
+
+
+def _live_pid_reuse_proven(snap: Snapshot) -> bool:
+    """Whether a token mismatch on a LIVE pid is proof the pid was reused (GRPH-3302).
+
+    A mismatch alone is not proof: GRPH-3298 keeps a live child's tree whichever way the
+    token check comes out, because the reading can be stale. The environment is the second
+    witness. With a recorded marker, `process_identity_match` already read it and found a
+    different (or absent) one — that is proof. With no recorded marker (an rc23 record), a
+    process carrying ANY fleet marker may be the child itself or another fleet child, so
+    only a process with no marker at all is proven a stranger. An unreadable environment,
+    or Windows (no reader), leaves identity unknown.
+    """
+    if WINDOWS:
+        return False
+    if snap.marker:
+        return True
+    carries = process_env_marker(snap.pid)
+    if carries is None:
+        return False
+    return carries == ""
+
+
 def classify(snap: Snapshot) -> Verdict:
     """Alive + matching start token → attach. ESRCH → gone. Anything else → unadoptable.
 
-    A token that cannot be compared (missing, unreadable, or an older format) is
-    unknown, not a reused pid (GRPH-3298). A live pid that still carries the
-    recorded marker IS that child — the marker is random per child and everything
-    it starts inherits it — so it attaches even when the token cannot vouch for it,
-    and the token is refreshed to the current reading (or to unknown).
+    A token that cannot be compared (missing or unreadable) is unknown, not a reused pid
+    (GRPH-3298). An untagged rc23 token is compared by re-reading the start time in rc23's
+    own form (GRPH-3302), so a child started by the previous fleet version still attaches.
+    A live pid that still carries the recorded marker IS that child — the marker is random
+    per child and everything it starts inherits it — so it attaches even when the token
+    cannot vouch for it, and the token is refreshed to the current reading.
+
+    A token mismatch only reads as "pid was reused" when the environment confirms it
+    (`_live_pid_reuse_proven`); otherwise identity stays unknown and the live child keeps
+    its tree and its record.
     """
     if not pid_is_alive(snap.pid):
         return Verdict(snap, "gone", "pid is not running")
     now = process_start_token(snap.pid)
-    match = process_identity_match(snap.pid, snap.start_token, now, snap.marker)
+    match = process_identity_match(snap.pid, snap.start_token, now, snap.marker, read_legacy=True)
     if match is True:
         snap.start_token = now
         return Verdict(snap, "attached")
-    if match is False:
+    if match is False and _live_pid_reuse_proven(snap):
         return Verdict(snap, "unadoptable", "pid was reused")
     return Verdict(
         snap, "unadoptable",
@@ -300,11 +352,18 @@ def recover(
         elif verdict.fate == "unadoptable":
             notes.append(f"{snap.branch}: unadoptable ({verdict.why})")
         if pid_is_alive(snap.pid) and not pid_is_zombie(snap.pid):
-            # GRPH-3298: an unadoptable LIVE pid is not evidence the child is gone.
-            # Sweeping its tree signalled its detached helpers (init is their parent,
-            # so the keep-list walk does not protect them) and removed the tree. A
-            # live pid keeps its tree whichever way the token check comes out; the
-            # cost is disk, and a reused pid is somebody else's process to decide about.
+            if verdict.why == "pid was reused":
+                # GRPH-3302: the environment proved the pid now belongs to another
+                # process, so the recorded child is dead. Salvage its work and remove
+                # its folder. The process holding the pid is in keep_pids and is never
+                # signalled — it is somebody else's process to decide about.
+                _salvage_snapshot(repo, snap, notes, salvaged, keep_pids=keep_pids)
+                continue
+            # GRPH-3298: an unadoptable LIVE pid whose identity is unknown is not
+            # evidence the child is gone. Sweeping its tree signalled its detached
+            # helpers (init is their parent, so the keep-list walk does not protect
+            # them) and removed the tree. A live pid keeps its tree, and persist keeps
+            # its record so a later pass can finish it (GRPH-3302).
             notes.append(
                 f"{snap.branch}: pid {snap.pid} is alive; tree left in place, nothing signalled"
             )

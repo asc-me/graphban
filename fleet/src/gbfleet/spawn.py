@@ -177,6 +177,13 @@ class AttachedProcess:
                 raise subprocess.TimeoutExpired(f"pid {self.pid}", timeout)
             time.sleep(0.05)
 
+    def identity_match(self) -> bool | None:
+        """Positive identity for `stop` (GRPH-3302): True only on a matching start token or
+        marker. Unknown (None) or a proven mismatch (False) both mean "do not signal". The
+        legacy re-read is on so an rc23 token still proves identity after an upgrade."""
+        now = process_start_token(self.pid)
+        return process_identity_match(self.pid, self._token, now, self._marker, read_legacy=True)
+
 
 class LaunchFailed(RuntimeError):
     """The child could not be started, or died before registering.
@@ -1013,6 +1020,10 @@ class Stopped:
 def stop(child: Child, reason: Reason, grace: float = TERM_GRACE) -> Stopped:
     """Ask the child's whole tree to stop, then make it.
 
+    An adopted child is signalled only on a positive identity match (GRPH-3302); an
+    unknown identity sends no signal and is reported, so a reused pid's new holder is
+    never killed.
+
     Signals the TREE, not the pid: a vendor CLI's helper processes are children of the
     child, and killing only the leader leaves them holding file handles and, worse,
     still working.
@@ -1031,6 +1042,19 @@ def stop(child: Child, reason: Reason, grace: float = TERM_GRACE) -> Stopped:
     child.stopped_because = reason
     if not child.running:
         return Stopped(reason=reason, escalated=False, exit_code=child.process.returncode)
+
+    # GRPH-3302: an adopted pid is only ours to signal on a POSITIVE identity match (start
+    # token or marker). The pid may have been reused by a stranger whose environment we
+    # cannot read; signalling its group would kill somebody else's process. Unknown sends
+    # nothing and is reported. A child this supervisor spawned is ours by its handle.
+    if child.attached and isinstance(child.process, AttachedProcess):
+        if child.process.identity_match() is not True:
+            observe.emit(
+                "stop_refused_unknown_identity", pid=child.pid, branch=child.branch,
+                reason=reason.value,
+                detail="no matching start token or marker; nothing signalled",
+            )
+            return Stopped(reason=reason, escalated=False, exit_code=None)
 
     tree = child.tree or ProcessTree(child.process, attached=child.attached)
     tree.terminate()

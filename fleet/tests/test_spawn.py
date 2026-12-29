@@ -643,3 +643,75 @@ def test_attached_process_still_exits_on_a_reused_pid(monkeypatch, marker):
         proc.kill()
         proc.wait(timeout=5)
 
+
+# --- GRPH-3302: stop() signals an adopted child only on a positive identity match ------
+
+
+def _adopted_child(pid: int, token, tmp_path: Path, marker: str = "") -> Child:
+    from gbfleet.spawn import AttachedProcess
+
+    return Child(
+        adapter="fake", worktree=tmp_path, branch="gb/w-1", base="",
+        seat_path=tmp_path / ".seat", process=AttachedProcess(pid, token, marker=marker),
+        started_at=time.monotonic(), log_dir=tmp_path, attached=True, marker=marker,
+    )
+
+
+def test_stop_refuses_an_adopted_child_whose_identity_is_unknown(tmp_path, monkeypatch):
+    """GRPH-3302: an adopted pid whose identity cannot be proven is not signalled — it may
+    have been reused by a stranger. The refusal is reported.
+
+    Sabotage: drop the identity gate in `stop` and the stranger's group is signalled.
+    """
+    from gbfleet import hostos, observe
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **spawn_kwargs(),
+    )
+    try:
+        # An untagged token that does not match, and no marker: poll reads unknown (still
+        # running), but there is no positive identity to signal on.
+        child = _adopted_child(proc.pid, "Mon Jan  1 00:00:00 2024", tmp_path)
+        assert child.running
+        signalled = []
+        monkeypatch.setattr(hostos, "_signal_group_posix",
+                            lambda pid, sig: signalled.append((pid, sig)))
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            result = stop(child, Reason.WALL_CLOCK, grace=0.1)
+        assert not signalled, "an unknown-identity adopted pid was signalled"
+        assert result.exit_code is None
+        assert any(e == "stop_refused_unknown_identity" for e, _ in heard), heard
+        assert proc.poll() is None, "the stranger was killed"
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_stop_signals_an_adopted_child_on_a_positive_identity_match(tmp_path, monkeypatch):
+    """The control: a matching start token is a positive identity, so stop() signals.
+
+    Sabotage: make the gate refuse on `is not False` (instead of `is not True`) and a
+    matched child is no longer signalled.
+    """
+    from gbfleet import hostos
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **spawn_kwargs(),
+    )
+    try:
+        token = hostos.process_start_token(proc.pid)
+        assert token
+        child = _adopted_child(proc.pid, token, tmp_path)
+        signalled = []
+        monkeypatch.setattr(hostos, "_signal_group_posix",
+                            lambda pid, sig: signalled.append((pid, sig)))
+        stop(child, Reason.WALL_CLOCK, grace=0.1)
+        assert signalled, "a positively-identified adopted child was not signalled"
+        assert all(pid == proc.pid for pid, _ in signalled)
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
