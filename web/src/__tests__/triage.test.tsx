@@ -505,7 +505,7 @@ describe("Triage inbox", () => {
     expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
     expect(screen.getByText("Leaves Triage 24h after the answer.")).toBeInTheDocument();
     // Nothing to act on: the row carries no action buttons.
-    expect(screen.getByRole("toolbar", { name: "Actions" }).children).toHaveLength(0);
+    expect(screen.queryByRole("toolbar", { name: "Actions" })).not.toBeInTheDocument();
   });
 
   it("an agent answer with an empty quote is still an agent's, with the no-quote note", async () => {
@@ -731,11 +731,11 @@ describe("Triage inbox", () => {
     expect(toolbar.compareDocumentPosition(rule) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("colours the blocker kind pill with the danger token", async () => {
+  it("colours the blocked state pill with the danger token", async () => {
     m.projectTriage.mockResolvedValue(feed([blocker]));
     renderTriage();
     await openAll();
-    const pill = (await screen.findAllByText("blocker")).find((e) => e.className.includes("rounded-full"));
+    const pill = (await screen.findAllByText("Blocked")).find((e) => e.className.includes("rounded-full"));
     expect(pill).toHaveClass("text-st-blocked");
   });
 
@@ -754,19 +754,17 @@ describe("Triage inbox", () => {
     expect(screen.queryByRole("button", { name: /Undo last/ })).not.toBeInTheDocument();
   });
 
-  it("renders the blocker callout with the agent's options as chips", async () => {
+  it("renders a question as the title with its options as buttons under What moves it forward", async () => {
     m.projectTriage.mockResolvedValue(feed([
       { ...blocker, decision: { question: "Which key?", options: ["Use env", "Use vault"] },
         view: "needs_you", group: "questions", question_state: "response_needed" } as TriageFeedRow,
     ]));
     renderTriage();
-    const label = await screen.findByText("AGENT ASKED");
-    expect(label.parentElement).toHaveClass("border-st-blocked/30");
-    expect(screen.getByText("Which key?", { selector: "p" })).toBeInTheDocument();
-    const chips = screen.getByLabelText("Agent's options");
-    expect(chips).toHaveTextContent("Use env");
-    expect(chips).toHaveTextContent("Use vault");
-    expect(document.querySelector("ul")).toBeNull();
+    expect(await screen.findByRole("heading", { name: "Which key?" })).toBeInTheDocument();
+    expect(screen.getByText("WHAT MOVES IT FORWARD")).toBeInTheDocument();
+    const options = screen.getByTestId("answer-options");
+    expect(within(options).getByRole("button", { name: /Use env/ })).toBeInTheDocument();
+    expect(within(options).getByRole("button", { name: /Use vault/ })).toBeInTheDocument();
   });
 
   it("shows Checking context and Response Needed on decision-wait rows (P75 D1)", async () => {
@@ -922,7 +920,8 @@ describe("Triage request comments", () => {
     m.projectTriage.mockResolvedValue(feed([blocker]));
     renderTriage();
     await openAll();
-    await screen.findByText("Needs the key API");
+    // The issue and the openable full blocker text can carry the same words.
+    expect((await screen.findAllByText("Needs the key API")).length).toBeGreaterThan(0);
     expect(screen.queryByRole("textbox", { name: "Comment" })).not.toBeInTheDocument();
     expect(m.requestComments).not.toHaveBeenCalled();
   });
@@ -961,7 +960,7 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
     m.projectTriage.mockResolvedValue(feed([ask(["Postgres", "SQLite"]), bug]));
     renderTriage();
     const user = userEvent.setup();
-    await screen.findByText("Which store?", { selector: "p" });
+    await screen.findByRole("heading", { name: "Which store?" });
     await user.keyboard("c");
     const box = await screen.findByLabelText("Your answer");
     await waitFor(() => expect(box).toHaveFocus());
@@ -1098,10 +1097,14 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     renderTriage();
     expect(await screen.findByRole("heading", { name: "PRD link request: need the contract" }))
       .toBeInTheDocument();
-    expect(screen.getByText("PRD link", { selector: "span" })).toBeInTheDocument();
-    expect(screen.getByText(/PAA-P1 → PBB-P2 · asked by agent-a/)).toBeInTheDocument();
+    const statePill = screen.getAllByText("PRD link", { selector: "span" })
+      .find((e) => e.className.includes("rounded-full"));
+    expect(statePill).toBeTruthy();
     expect(screen.getByText("PRD LINK REQUEST")).toBeInTheDocument();
-    expect(screen.getByText("need the contract")).toBeInTheDocument();
+    // The reason is both the issue and the card's own line; the pair is named in the card.
+    expect(screen.getAllByText("need the contract").length).toBeGreaterThan(0);
+    expect(screen.getByText("PAA-P1")).toBeInTheDocument();
+    expect(screen.getByText("PBB-P2")).toBeInTheDocument();
     expect(screen.getByText(/Asked by agent-a \(Ann\)/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Decide in Link oversight" }))
       .toHaveAttribute("href", "/p/CORE/oversight");
@@ -1170,7 +1173,7 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     m.projectTriage.mockResolvedValue({ ...linkFeed, rows: [{ ...prdLink, can_decide: false }] });
     renderTriage();
     await heading();
-    expect(screen.getByRole("toolbar", { name: "Actions" }).children).toHaveLength(0);
+    expect(screen.queryByRole("toolbar", { name: "Actions" })).not.toBeInTheDocument();
     expect(screen.getByTestId("link-cannot-decide"))
       .toHaveTextContent("Only a person with write access to this project can accept or decline this request.");
     expect(screen.getByRole("link", { name: "Decide in Link oversight" })).toBeInTheDocument();
@@ -1222,7 +1225,9 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     expect(within(card).getByText("one store to run")).toBeInTheDocument();
     expect(within(card).getByText(/What would change it: a cache-only workload/)).toBeInTheDocument();
     expect(within(card).getByRole("link", { name: "m_store" })).toBeInTheDocument();
-    expect(within(card).getByText(/Made by an agent \(opus\)/)).toBeInTheDocument();
+    // The feed's completed ruling carries the model only. The harness and vendor are named as missing.
+    expect(within(card).getByTestId("ruling-maker")).toHaveTextContent(
+      "Made by an agent (opus · harness not recorded · vendor not recorded). You decide.");
   });
 
   it("shows each industry standard with its title, link and line, labelled as not checked (GRPH-3200)", async () => {
@@ -1537,5 +1542,222 @@ describe("Triage: the approved design's list (GRPH-3344)", () => {
     await waitFor(() => expect(selected()).toHaveTextContent("Which store?"));
     expect(screen.getByLabelText("Search the queue")).toHaveValue("");
     expect(screen.getByRole("tab", { name: /All/ })).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+describe("Triage: the approved design's detail (GRPH-3343)", () => {
+  const ruling = {
+    id: 7, kind: "recommend" as const, question_version: "v1", answer_first: false, hidden: false,
+    outcome: "" as const, option: "Postgres", reason: "one store to run",
+    would_change: "a cache-only workload", model: "opus",
+    sources: [{ kind: "memory", ref: "m_store", quote: "postgres everywhere" }],
+  };
+  const question = (extra: Record<string, unknown> = {}): TriageFeedRow =>
+    ({ ...blocker, id: "GRPH-920", view: "needs_you", group: "questions",
+      question_state: "response_needed", issue: "The store is undecided.",
+      next_step: "You choose an answer", work: "feature", prd: { id: "PRD-7", title: "Store" },
+      outpost: "mac-1", agent: { id: "core-A1", vendor: "anthropic", model: "opus" },
+      holds_up: [{ id: "GRPH-412", title: "Build the store", status: "blocked" }],
+      decision: { question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+        rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null }, ...extra }) as TriageFeedRow;
+  const follows = (a: Element, b: Element) =>
+    !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  it("draws state, id, age, title, then the context, issue, holds-up and moves-forward sections in order", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    await screen.findByRole("heading", { name: "Which store?" });
+    expect(screen.getByText("Question for you", { selector: "span.rounded-full" })).toBeInTheDocument();
+    expect(screen.getByText("GRPH-920")).toBeInTheDocument();
+    expect(screen.getByTestId("context-fields")).toBeInTheDocument();
+    const issue = screen.getByText("THE ISSUE");
+    const holds = screen.getByText("WHAT IT HOLDS UP");
+    const moves = screen.getByText("WHAT MOVES IT FORWARD");
+    expect(follows(issue, holds)).toBe(true);
+    expect(follows(holds, moves)).toBe(true);
+    // The arbiter's Accept and the options sit under the next step; snooze and escalate come last.
+    const rule = screen.getByTestId("triage-rule");
+    expect(follows(moves, screen.getByTestId("recommendation"))).toBe(true);
+    expect(follows(screen.getByTestId("recommendation"), screen.getByTestId("answer-options"))).toBe(true);
+    expect(follows(rule, screen.getByRole("button", { name: /Escalate/ }))).toBe(true);
+    expect(follows(rule, screen.getByRole("button", { name: /Snooze/ }))).toBe(true);
+  });
+
+  it("shows the design's context fields, including the outpost, and the asking agent's bot", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    const ctx = await screen.findByTestId("context-fields");
+    expect(ctx).toHaveTextContent("Feature");
+    expect(ctx).toHaveTextContent("PRD-7 — Store");
+    // Vendor colours the bot. It is not the harness, and a missing harness is said.
+    expect(ctx).toHaveTextContent("core-A1 · opus · harness not recorded");
+    expect(ctx).not.toHaveTextContent("in anthropic");
+    expect(ctx.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "anthropic");
+    expect(ctx).toHaveTextContent("mac-1");
+    expect(ctx).toHaveTextContent("Not recorded"); // no affects recorded
+    expect(within(ctx).getByTestId("agent-face")).toBeInTheDocument();
+  });
+
+  it("an asking agent with no recorded model has no bot, and says the model is not recorded", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ agent: { id: "core-A1", vendor: "", model: "" } })]));
+    renderTriage();
+    const ctx = await screen.findByTestId("context-fields");
+    expect(within(ctx).queryByTestId("agent-face")).not.toBeInTheDocument();
+    expect(ctx).toHaveTextContent("core-A1 · model not recorded · harness not recorded · vendor not recorded");
+  });
+
+  it("a blank vendor is said, not dropped, and is not printed as the harness", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ agent: { id: "core-A1", vendor: "", model: "opus" } })]));
+    renderTriage();
+    const ctx = await screen.findByTestId("context-fields");
+    expect(ctx).toHaveTextContent("core-A1 · opus · harness not recorded · vendor not recorded");
+    expect(ctx).not.toHaveTextContent("in anthropic");
+    expect(within(ctx).getByTestId("agent-face")).toBeInTheDocument();
+    expect(ctx.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "");
+  });
+
+  it("a recorded harness is shown as the harness, and the vendor is not put in its place", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({
+      agent: { id: "core-A1", vendor: "anthropic", model: "opus", harness: "claude" } })]));
+    renderTriage();
+    const ctx = await screen.findByTestId("context-fields");
+    expect(ctx).toHaveTextContent("core-A1 · opus in claude");
+    expect(ctx).not.toHaveTextContent("harness not recorded");
+    expect(ctx).not.toHaveTextContent("in anthropic");
+    expect(ctx.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "claude");
+  });
+
+  it("the arbiter's section is headed 'The arbiter recommends', carries its bot and its own Accept above the options", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(card).toHaveTextContent("The arbiter recommends");
+    expect(within(card).getByTestId("agent-face")).toBeInTheDocument();
+    // The completed ruling on the feed has a model and no harness or vendor. Both gaps are said.
+    expect(within(card).getByTestId("ruling-maker")).toHaveTextContent(
+      "Made by an agent (opus · harness not recorded · vendor not recorded). You decide.");
+    expect(card.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "");
+    expect(within(card).getByText("Postgres")).toBeInTheDocument();
+    expect(within(card).getByText("one store to run")).toBeInTheDocument();
+    expect(within(card).getByText(/What would change it: a cache-only workload/)).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "m_store" })).toBeInTheDocument();
+    const accept = within(card).getByRole("button", { name: /Accept recommendation/ });
+    expect(accept).toBeInTheDocument();
+    // It is no longer in the general toolbar: a question has no move toolbar at all.
+    expect(screen.queryByRole("toolbar", { name: "Actions" })).not.toBeInTheDocument();
+  });
+
+  it("Accept records through acceptRuling with the question version the page showed", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    await waitFor(() => expect(m.acceptRuling).toHaveBeenCalledWith("GRPH-920", 7, "v1"));
+  });
+
+  it("the r key still accepts the recommendation", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    await screen.findByRole("button", { name: /Accept recommendation/ });
+    await userEvent.setup().keyboard("r");
+    await waitFor(() => expect(m.acceptRuling).toHaveBeenCalledWith("GRPH-920", 7, "v1"));
+  });
+
+  it("Enter never accepts a recommendation", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    await screen.findByRole("button", { name: /Accept recommendation/ });
+    await userEvent.setup().keyboard("{Enter}");
+    expect(m.acceptRuling).not.toHaveBeenCalled();
+  });
+
+  it("marks the option the arbiter recommends with text, not colour alone", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    const options = await screen.findByTestId("answer-options");
+    const marked = within(options).getByTestId("recommended-option");
+    expect(marked).toHaveTextContent("Arbiter's answer");
+    expect(marked.closest("button")).toHaveTextContent("Postgres");
+    expect(within(options).getAllByTestId("recommended-option")).toHaveLength(1);
+  });
+
+  it("choosing another option still answers with it", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    const options = await screen.findByTestId("answer-options");
+    await userEvent.setup().click(within(options).getByRole("button", { name: /SQLite/ }));
+    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "SQLite"));
+  });
+
+  it("a recommendation held back shows neither its text, its Accept nor the marked option", async () => {
+    const hidden = { ...ruling, answer_first: true, hidden: true, option: undefined, reason: undefined,
+      would_change: undefined, sources: undefined, model: undefined };
+    m.projectTriage.mockResolvedValue(feed([question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1", rulings: [hidden] } })]));
+    renderTriage();
+    expect(await screen.findByTestId("ruling-hidden")).toBeInTheDocument();
+    expect(screen.queryByText("one store to run")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("recommended-option")).not.toBeInTheDocument();
+  });
+
+  it("a recorded arbiter harness is shown, and a recorded vendor is not left blank on the face", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      rulings: [{ ...ruling, harness: "claude", vendor: "anthropic" }] } })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByTestId("ruling-maker")).toHaveTextContent(
+      "Made by an agent (opus in claude). You decide.");
+    expect(card).not.toHaveTextContent("harness not recorded");
+    expect(card.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "claude");
+  });
+
+  it("a decline says the arbiter left it to the person in the same section, with no Accept", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      rulings: [{ ...ruling, kind: "decline", reason: "a person should weigh this" }] } })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByTestId("ruling-decline")).toHaveTextContent("a person should weigh this");
+    expect(within(card).queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("recommended-option")).not.toBeInTheDocument();
+  });
+
+  it("a question the arbiter left to the person says so, with no Accept", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      rulings: [], arbiter_left_to_person: { reason: "the record does not settle it" } } })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByTestId("left-to-person")).toHaveTextContent("the record does not settle it");
+    expect(within(card).queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
+  });
+
+  it("a blocked ticket shows its next step in words and its full original blocker text can be opened", async () => {
+    const blocked = { ...blocker, issue: "The decider falls back without telling anyone.",
+      reason: "Needs the key API before it can decide.", next_step: "Waiting on GRPH-898" } as TriageFeedRow;
+    m.projectTriage.mockResolvedValue(feed([blocked]));
+    renderTriage();
+    await openAll();
+    await screen.findByRole("heading", { name: "Decider falls back silently" });
+    // The next step in words is on the row and in the detail's moves-forward line.
+    expect(screen.getAllByText("Waiting on GRPH-898").length).toBeGreaterThan(0);
+    const details = screen.getByText("Full blocker text").closest("details")!;
+    expect(details).not.toHaveAttribute("open");
+    await userEvent.setup().click(screen.getByText("Full blocker text"));
+    expect(details).toHaveAttribute("open");
+    expect(details).toHaveTextContent("Needs the key API before it can decide.");
+  });
+
+  it("says what it holds up with each ticket's status, and 'Nothing is waiting on this.' when none", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    const first = renderTriage();
+    await screen.findByText("1 ticket is waiting on this.");
+    expect(screen.getByText("GRPH-412")).toBeInTheDocument();
+    expect(screen.getByText("blocked", { selector: "span.uppercase" })).toBeInTheDocument();
+    first.unmount();
+    m.projectTriage.mockResolvedValue(feed([bug]));
+    renderTriage();
+    expect(await screen.findByText("Nothing is waiting on this.")).toBeInTheDocument();
   });
 });

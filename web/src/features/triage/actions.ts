@@ -14,6 +14,8 @@ export interface TriageAction {
   option?: boolean;
   /** Answers a decision wait (an option or own words): the row comes back as its answered receipt, so it stays selected. */
   answers?: boolean;
+  /** The arbiter recommendation's own Accept: drawn in its section, never the general toolbar (GRPH-3343). */
+  acceptsRuling?: boolean;
   /** Override, Merge and a PRD-link decision: the actions Undo does not reverse cleanly ask first. */
   confirm?: string;
   /** The confirm dialog also asks for a reason, required, and passes it to `run`. */
@@ -50,6 +52,31 @@ export const NEEDS_YOU_GROUP_LABEL: Record<string, string> = {
 export const WORK_WORD: Record<string, string> = {
   feature: "Feature", maintenance: "Maintenance", not_filed: "Not filed",
 };
+
+/** The detail's Type of work, spelled out (the approved design); the list row uses the short WORK_WORD. */
+export const WORK_WORD_DETAIL: Record<string, string> = {
+  feature: "Feature", maintenance: "Maintenance", not_filed: "Not filed under a PRD or maintenance",
+};
+
+/** The detail's state word (the approved design): what this row is to the person, not its feed kind. */
+export function stateWord(row: TriageFeedRow): string {
+  switch (row.kind) {
+    case "blocker": return row.decision ? "Question for you" : "Blocked";
+    case "collision": return "Collision";
+    case "answered": return "Answered";
+    case "prd_link": return "PRD link";
+    case "bug": return "Bug";
+    default: return "Your step"; // feature / enhancement / feedback: the person's to triage
+  }
+}
+
+/** Part of: the PRD, the maintenance line, or a recorded absence — the page never guesses one. */
+export function partOfCopy(row: TriageFeedRow): string {
+  if (row.prd) return row.prd.title ? `${row.prd.id} — ${row.prd.title}` : row.prd.id;
+  if (row.work === "maintenance") return "Maintenance line, no PRD";
+  if (row.work === "not_filed") return "Not filed";
+  return "Not recorded";
+}
 
 /** The list filters (the approved design): search, Kind, Work, Waiting, Has a recommendation. */
 export interface TriageFilters {
@@ -243,7 +270,7 @@ export function actionsFor(
       const rec = acceptableRuling(row);
       // Never primary: ↵ must not answer a human decision, and Accept is the person's own press.
       const accept: TriageAction[] = rec ? [{
-        key: "r", label: "Accept recommendation", answers: true,
+        key: "r", label: "Accept recommendation", answers: true, acceptsRuling: true,
         run: answerRun(row, (who) => `Accepted the recommendation — ${who} resumed`,
           () => api.acceptRuling(row.id, rec.id, row.decision?.question_version)),
       }] : [];
