@@ -293,19 +293,45 @@ def test_a_person_with_no_step_is_refused_over_rest(client, auth, db):
     assert (db.get(Item, it["id"]).blocker or "") == ""
 
 
-def test_a_person_with_a_step_is_accepted(client, auth, key, db):
+@pytest.mark.parametrize("text", [
+    "a person installs 2026.12.88, then the drain continues",
+    "needs a person to renew the certificate",
+    "needs a person to rerun CI",
+    "the deploy failed. A human must reconcile the two manifests",
+    "waiting on a person. Please reissue the certificate",
+    "a person renews the certificate today",
+    "needs a person: rerun CI",
+])
+def test_a_person_with_a_step_is_accepted(client, auth, key, db, text):
     it = _item(client, auth)
-    text = "a person installs 2026.12.88, then the drain continues"
     _ok(_mcp(client, key, "update_item", {"id": it["id"], "status": "blocked",
                                           "blocker": text}))
     db.expire_all()
     row = db.get(Item, it["id"])
     assert row.status == "blocked" and row.blocker == text
 
+    other = _item(client, auth, "rest action")
+    r = client.patch(f"/api/items/{other['id']}",
+                     json={"status": "blocked", "blocker": text}, headers=auth)
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    row = db.get(Item, other["id"])
+    assert row.status == "blocked" and row.blocker == text
+
 
 @pytest.mark.parametrize("text", [
     "still waiting on a person here",
     "still waiting on a person today",
+    "waiting on a person. Deploy failed",
+    "waiting on a person. Review is pending",
+    "waiting on a person. The deploy needs to be retried",
+    "waiting on a person: review is pending",
+    "waiting on a person: deploy failed",
+    "waiting on a person: today",
+    "a person is reviewing the release",
+    "needs a human to be available",
+    "needs a person to act",
+    "waiting on a person today for the release",
     "waiting on a human until Friday",
     "waiting on a person in legal",
     "needs a person urgently",

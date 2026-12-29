@@ -269,20 +269,30 @@ _BLOCKER_KEY = re.compile(
 )
 _PERSON_OR_DECISION = re.compile(r"\b(?:person|human|decision)\b", re.IGNORECASE)
 
-#: Positive evidence of work (GRPH-3352). Match the action in a request or instruction,
-#: not just a word next to "person". For example, "for the release" is a reason to wait,
-#: while "to approve the release" tells the person what to do.
-_BLOCKER_ACTION = re.compile(
-    r"(?:^|[.!?:]\s+|\b(?:person|human|owner|operator|reviewer|they|please|to|must|"
-    r"should|will|can)\s+)(?:please\s+)?"
-    r"(?:accept|add|answer|apply|approve|authorize|change|check|choose|clear|close|"
-    r"complete|confirm|create|decide|deploy|enable|file|grant|install|inspect|look|"
-    r"merge|open|pick|provide|publish|push|read|reject|release|remove|replace|resolve|"
-    r"restart|restore|review|revoke|rotate|run|select|send|set|share|sign|submit|test|"
-    r"unlock|update|validate|verify|vote|write)(?:s|es)?\b"
-    r"|\b(?:say yes|say no|re-cut|roll back|sign off|take a look)\b",
+#: A request supplies its own verb. Keep the actor and the request in the same
+#: sentence so that a subsequent "Deploy failed" cannot supply a step (GRPH-3352).
+_BLOCKER_REQUEST = re.compile(
+    r"\b(?:person|human)\b(?:\s*/\s*\w+|\s+owner)?\s+(?:to|(?:has|needs)\s+to)\s+"
+    r"|\b(?:person|human)\b[^.!?;\n]*?\b(?:must|should|will|can)\s+"
+    r"|\bplease\s+|\b(?:person|human)\s*:\s*",
     re.IGNORECASE,
 )
+#: A state ("be available"), a placeholder ("do something") or a report
+#: ("review is pending") does not name an action. A colon needs a target too.
+_BLOCKER_ACTION = re.compile(
+    r"(?!be\b|do\b|wait\b|act\b|help\b)[a-z]+(?:-[a-z]+)*"
+    r"(?:\s+(?!is\b|was\b|has\b|failed\b|pending\b|something\b|anything\b)(?P<target>[\w`])"
+    r"|(?=[,.!?;]|$))",
+    re.IGNORECASE,
+)
+#: A subject followed by a present-tense action and its object, as in
+#: "a person installs 2026.12.88".
+_BLOCKER_ACTOR_ACTION = re.compile(
+    r"\b(?:person|human)\s+(?!is\b|has\b|was\b|needs\b|waits\b|this\b)"
+    r"[a-z]+s\s+[\w`]",
+    re.IGNORECASE,
+)
+
 
 #: A decision can name its subject instead of using a verb. "On Friday" supplies
 #: a deadline, whereas "on the approach" supplies the question to settle.
@@ -297,7 +307,13 @@ _BLOCKER_DECISION = re.compile(
 
 def _blocker_states_a_step(text: str) -> bool:
     """A requested action or the subject of a decision, even alongside time or place."""
-    return bool(_BLOCKER_ACTION.search(text) or _BLOCKER_DECISION.search(text))
+    if _BLOCKER_DECISION.search(text) or _BLOCKER_ACTOR_ACTION.search(text):
+        return True
+    for request in _BLOCKER_REQUEST.finditer(text):
+        action = _BLOCKER_ACTION.match(text, request.end())
+        if action and (action.group("target") or ":" not in request.group()):
+            return True
+    return False
 
 
 #: The three exits an agent that finds a defect has. Every fix refusal quotes them.
@@ -5881,7 +5897,7 @@ def blocker_names_person_or_decision(text: str) -> bool:
 BLOCKER_MUST_NAME_RULE = "build.blocker_names_what_it_waits_on"
 #: A hold gbfleet writes and lifts itself (`[gbfleet dependency hold]`, `[gbfleet external
 #: check hold]`): released by its writer when the merge or the check lands, so not a stale note.
-_GBFLEET_HOLD = re.compile(r"\[gbfleet [a-z ]+ hold\]")
+_GBFLEET_HOLD = re.compile(r"\[gbfleet(?: [a-z ]+ hold|:no-progress)\]")
 
 
 def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,

@@ -766,7 +766,8 @@ blocked keeps its status and stays editable. `update_item(blocker=...)`, over MC
 becomes a `dependency` link with reason `blocker`, and the blocker clears when they are all
 done), names a person or a decision **and the step they take**. State the action ("a person
 installs 2026.12.88, then the drain continues") or the choice ("decision between SQLite and
-Postgres"). "Still waiting on a person today" gives only a time and is refused. The rule
+Postgres"). "Needs a person to rerun CI" requests a step. "Waiting on a person. Deploy failed"
+reports a status, and "still waiting on a person today" gives only a time. Both are refused. The rule
 also accepts a typed wait (a `wait:*` tag on the item as the call leaves it), a blocking-fix
 filing, or a hold mark gbfleet writes and lifts itself
 (`[gbfleet dependency hold]`, `[gbfleet external check hold]`). The item's own key does not count.
