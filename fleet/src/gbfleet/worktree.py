@@ -2225,11 +2225,14 @@ def worktree_is_locked(path: Path | str) -> bool | None:
 
 
 def _sweep_still_running(pid: int) -> bool | None:
-    """A zombie still answers kill(pid, 0). A failed state read proves neither state."""
+    """None means the PID still exists but its state could not be read."""
     if not hostos.pid_is_alive(pid):
         return False
     zombie = hostos.pid_zombie_status(pid)
-    return None if zombie is None else not zombie
+    if zombie is not None:
+        return not zombie
+    # The parent may have reaped the process between kill(pid, 0) and ps.
+    return None if hostos.pid_is_alive(pid) else False
 
 
 def sweep_worktree_processes(

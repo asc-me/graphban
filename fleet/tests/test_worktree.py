@@ -891,6 +891,7 @@ def test_sigterm_goes_first_and_sigkill_only_to_what_outlives_it(
         monkeypatch.setattr(hostos, "end_pid", recording)
         monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", 0.5)
         sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert not sweep.skipped, sweep.reason
         assert {polite.pid, stubborn.pid} <= set(sweep.stopped)
         assert not _running(polite.pid) and not _running(stubborn.pid)
         first = {}
@@ -906,6 +907,36 @@ def test_sigterm_goes_first_and_sigkill_only_to_what_outlives_it(
         )
     finally:
         _stop_leftovers(polite, stubborn)
+
+
+@posix_only
+@pytest.mark.parametrize("term_wait", [0, 0.5], ids=["escalation", "term_wait"])
+def test_reaped_during_state_lookup_is_a_successful_sweep(
+    tmp_path: Path, monkeypatch, term_wait: float
+):
+    proc = _detached_server(tmp_path, marker=MARK)
+    read_state = hostos.pid_zombie_status
+
+    def reap_before_ps(pid: int):
+        # The sweep has already seen a live PID. Reap it before the real ps
+        # sees the vanished process, as an init process can do on Linux.
+        assert proc.wait(timeout=5) == -signal.SIGTERM
+        return read_state(pid)
+
+    try:
+        monkeypatch.setattr(hostos, "own_live_pids", lambda: [proc.pid])
+        monkeypatch.setattr(hostos, "pid_zombie_status", reap_before_ps)
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", term_wait)
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(tmp_path, keep_pids=(), marker=MARK)
+        assert not sweep.skipped, sweep.reason
+        assert sweep.stopped == (proc.pid,)
+        assert any(e == "worktree_sweep" and f["stopped"] == [proc.pid] for e, f in heard)
+        assert not any(e == "worktree_sweep_skipped" for e, _ in heard)
+    finally:
+        if proc.poll() is None:
+            _stop_leftovers(proc)
 
 
 @posix_only
