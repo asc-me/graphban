@@ -33,6 +33,7 @@ from app.models import Credential, DeploymentConfig, LlmCallSpan, Organization, 
 from app.services import insights as insights_svc
 from app.services import memory as mem_svc
 from app.services import platform as platform_svc
+from app.services import setup as setup_svc
 from tests import attest
 from tests.stubserver import StubServer
 
@@ -300,9 +301,12 @@ def test_a_lesson_from_closing_an_item_is_not_published(client, auth):
 # stayed resident, ~38 GB together on a 60 GB host, and the OOM kills took CI's test
 # processes with them. extractor_for read the legacy per-project blob while every other
 # call used resolve_chat. These tests drive the real close path (and the explicit tool)
-# against scripted local ollama endpoints, so the claim is about where the HTTP call
-# actually went — and about the span and log line that recorded it, which in the incident
-# carried an empty model name and no row findable under the model that ran.
+# against scripted local endpoints, so the claim is about where the HTTP call actually
+# went — and about the span and log line that recorded it, which in the incident carried
+# an empty model name and no row findable under the model that ran. The close-item test
+# gives the project an OpenAI-compatible credential and leaves the deployment default on
+# Ollama: same provider on both sides let a hardcoded "ollama" at build_extractor pass
+# while the endpoint and model were still the project's.
 
 
 def _ollama_endpoint():
@@ -321,6 +325,43 @@ def _ollama_endpoint():
             ]) + "\n").encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_args):
+            pass
+
+    httpd = StubServer(("127.0.0.1", 0), Handler).start()
+    return httpd, Handler
+
+
+def _openai_endpoint():
+    """A stub OpenAI-compat server: records every (path, body), answers one lesson as SSE.
+
+    The wire is not Ollama's. `/chat/completions` plus `stream_options` is what
+    `OpenAICompatChat.stream` posts; `/api/chat` plus `think` is what `OllamaChat` posts.
+    A resolver that keeps the project's URL and model but forces the deployment's
+    provider still lands on this host, and the path is what says which provider ran.
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+        requests: list = []
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            type(self).requests.append((self.path, body))
+            raw = "\n".join([
+                'data: {"choices":[{"delta":{"content":"a durable lesson"}}]}',
+                "",
+                'data: {"usage":{"prompt_tokens":12,"completion_tokens":4}}',
+                "",
+                "data: [DONE]",
+                "",
+            ]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -374,20 +415,29 @@ def _close_item(client, auth, pid):
 
 
 def test_closing_an_item_extracts_on_the_projects_credential_not_the_default(client, auth, db):
-    """THE POINT, on the path that actually fires. The incident's configuration: the
-    project points at a credential whose model and endpoint differ from the deployment
-    default, and the legacy blob still holds the default. Closing the item must call the
-    CREDENTIAL's endpoint and model. extractor_for going back to the old settings sends
-    the call to the default server instead, and this test goes red."""
+    """THE POINT, on the path that actually fires. The project credential's provider AND
+    model differ from the deployment default: OpenAI at gpt-4.1-project, against an
+    Ollama default (mistral-small3.1:24b) that the legacy blob still names. Closing the
+    item must post the OpenAI chat-completions body to the credential, and the span and
+    log must name that provider and model.
+
+    Two regressions this used to miss, because both credentials were Ollama:
+
+    - extractor_for going back to the legacy blob sends the call to the default server.
+    - build_extractor called with the deployment provider ("ollama") while still
+      passing the credential's URL and model posts Ollama's /api/chat to the project's
+      host and records provider ollama. The path, the body, and the span all go red.
+    """
     pid = _proj(client, auth, "ExtractCred")
-    httpd_p, hp = _ollama_endpoint()
+    httpd_p, hp = _openai_endpoint()
     httpd_d, hd = _ollama_endpoint()
+    project_model = "gpt-4.1-project"
     try:
         url_p = f"http://127.0.0.1:{httpd_p.server_address[1]}"
         url_d = f"http://127.0.0.1:{httpd_d.server_address[1]}"
         db.add_all([
-            Credential(id="cred_3309_proj", kind="ollama", base_url=url_p,
-                       model="qwen3.6:35b-a3b-coding", label="proj", state="valid"),
+            Credential(id="cred_3309_proj", kind="openai", base_url=url_p,
+                       model=project_model, label="proj", state="valid"),
             Credential(id="cred_3309_default", kind="ollama", base_url=url_d,
                        model="mistral-small3.1:24b", label="default", state="valid"),
         ])
@@ -403,8 +453,12 @@ def test_closing_an_item_extracts_on_the_projects_credential_not_the_default(cli
 
         assert hp.requests, "extraction never called the project's credential endpoint"
         path, body = hp.requests[0]
-        assert path == "/api/chat"
-        assert body["model"] == "qwen3.6:35b-a3b-coding"
+        assert path == "/chat/completions", (
+            f"extraction did not speak the credential's provider (openai); "
+            f"posted {path} — Ollama's /api/chat is the deployment default")
+        assert body["model"] == project_model
+        assert body.get("stream") is True and "stream_options" in body, body
+        assert "think" not in body, "Ollama's think flag on an OpenAI credential's call"
         assert hd.requests == [], (
             "extraction ran on the deployment default beside the project's credential — "
             "two large models resident at once is the defect this item closes")
@@ -414,14 +468,15 @@ def test_closing_an_item_extracts_on_the_projects_credential_not_the_default(cli
 
     spans = _extract_spans(pid)
     assert len(spans) == 1, f"expected one extract span, got {[(r.provider, r.model) for r in spans]}"
-    assert (spans[0].provider, spans[0].model) == ("ollama", "qwen3.6:35b-a3b-coding")
+    assert (spans[0].provider, spans[0].model) == ("openai", project_model)
     assert spans[0].feature == "lessons.extract"
     assert spans[0].base_url == url_p
 
     extract_logs = [r for r in records if getattr(r, "llm", {}).get("kind") == "extract"]
     assert len(extract_logs) == 1
     msg = extract_logs[0].getMessage()
-    assert "ollama" in msg and "qwen3.6:35b-a3b-coding" in msg, msg
+    assert "openai" in msg and project_model in msg, msg
+    assert "ollama" not in msg, msg
     assert extract_logs[0].llm["project_id"] == pid
 
 
@@ -448,6 +503,26 @@ def test_extraction_uses_the_scope_default_when_the_project_has_no_credential(cl
     assert len(spans) == 1
     assert (spans[0].provider, spans[0].model) == ("ollama", "mistral-small3.1:24b")
     assert spans[0].feature == "lessons.extract"
+
+
+def test_offline_project_closes_on_the_stub_even_with_an_openai_default(client, auth, db):
+    pid = _proj(client, auth, "ExtractExplicitOffline")
+    httpd, hd = _openai_endpoint()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        db.add(Credential(id="cred_3309_openai", kind="openai", base_url=url,
+                          model="gpt-4.1", label="default", state="valid"))
+        db.add(DeploymentConfig(scope="", default_credential_id="cred_3309_openai"))
+        setup_svc.confirm(db, pid, "offline")
+
+        _close_item(client, auth, pid)
+
+        assert hd.requests == []
+    finally:
+        httpd.server_close()
+
+    assert platform_svc.resolve_chat(db, pid).provider_id == "stub"
+    assert [span.provider for span in _extract_spans(pid)] == ["stub"]
 
 
 def test_a_project_with_nothing_configured_stays_on_the_stub(client, auth, db):

@@ -96,8 +96,9 @@ class Resolved:
     chat: ChatModel
     model: str = ""
     credential_id: str = ""
-    #: `project` the project's credential pointer · `deployment` the scope default · `stub`
-    #: nothing is configured · `dangling` a pointer was set and did not resolve, and nothing
+    #: `offline` the project chose the stub · `project` the project's credential pointer ·
+    #: `deployment` the scope default · `stub` nothing is configured · `dangling` a pointer
+    #: was set and did not resolve, and nothing
     #: downstream caught it.
     #:
     #: `legacy` is GONE (S6). It marked a resolution from the per-project blob, and existed so
@@ -442,26 +443,7 @@ DECIDER_ROLE_NONE = "none"
 
 
 def resolve_chat(db: Session, project_id: str) -> Resolved:
-    """Which chat provider a project gets, in the transitional order of PRD-25 S1.
-
-    ```
-    0. the project's legacy `providers` blob     ← S1-S5 ONLY, removed by S6
-    1. the project's `credential_id`             ← nothing sets this yet
-    2. the scope's default credential            ← nothing sets this yet
-    3. the stub
-    ```
-
-    **Step 0 is what makes "S1 changes no behaviour" true rather than hoped.** Every project
-    that has configured its own provider today is holding it in that blob, and if the new
-    pointers were consulted first they would all be unset — so every one of those projects
-    would silently drop to a deployment default nobody has configured, which is the stub. A
-    slice advertised as additive would have turned off everyone's LLM.
-
-    Steps 1 and 2 read storage that no product code writes yet. They are implemented here, and
-    tested, because a branch that ships unexercised is a branch nobody has checked: S2 adds the
-    surface that sets these pointers, and finds the ordering already proven rather than
-    discovering it against live data.
-    """
+    """Honor Offline first, then try the project credential, the scope default and the stub."""
     # STEP 0 IS GONE (PRD-25 S6). The project's legacy `providers` blob used to be consulted
     # first, so that S1-S5 could ship without moving anyone's configuration. GRPH-512 migrated
     # every entry into a credential row, and the step died with the data it read: a resolution
@@ -472,8 +454,14 @@ def resolve_chat(db: Session, project_id: str) -> Resolved:
     # old configuration in the same breath as writing the new one is what makes a bad migration
     # unrecoverable. Resolution never reads it; the boot migration still does — guarded by
     # `credential_migrated` so a pointer an operator cleared is not re-pointed from here.
-    scope = scope_for(db, project_id)
     project = db.get(Project, project_id)
+    # The wizard leaves the pointer empty for both Offline and Deployment default.
+    # Quick start can also record Offline on a project with an existing pointer.
+    if project is not None and (project.setup_decisions or {}).get("offline"):
+        return Resolved(provider_id="stub", source="offline",
+                        chat=providers.build_chat("stub", project_id=project_id))
+
+    scope = scope_for(db, project_id)
     pointer = getattr(project, "credential_id", None) if project is not None else None
 
     cred = credential_in_scope(db, pointer, scope)
@@ -1042,8 +1030,8 @@ def extractor_for(db: Session, project_id: str) -> Extractor:
     project whose model lives on a credential had its lessons written by whatever that
     blob held — the deployment default — while every other call ran on the credential.
     Two large models resident at once on a host that could only hold one. The credential
-    is the authority now: the project's pointer, else the scope default, else the stub,
-    with the same scope check and the same model override `resolve_chat` applies.
+    is the authority now, with the same Offline decision, scope check and model override
+    `resolve_chat` applies.
     """
     resolved = resolve_chat(db, project_id)
     cred = (credential_in_scope(db, resolved.credential_id, scope_for(db, project_id))
@@ -1663,6 +1651,9 @@ def set_project_credential(db: Session, project_id: str, *,
             if cred is None:
                 raise LookupError(credential_id)
             project.credential_id = credential_id
+        # Selecting a credential or explicitly returning to inheritance supersedes Offline.
+        if (project.setup_decisions or {}).get("offline"):
+            project.setup_decisions = {**project.setup_decisions, "offline": False}
         # Any explicit operator decision on this pointer makes the legacy blob vestigial for
         # this project. Without the flag, a pointer set and removed through the console with
         # no boot in between is invisible to the migration's own marking — and the next boot
