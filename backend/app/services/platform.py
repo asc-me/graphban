@@ -493,10 +493,18 @@ class _ChatTarget:
     credential: Credential | None = None
     model: str = ""
     fell_back_from: str = ""
+    #: Why the project's own pointer was passed over, for the warning `resolve_chat` logs.
+    #: Empty when the project set no pointer, or its pointer answered.
+    pointer_problem: str = ""
 
 
 def _chat_target(db: Session, project_id: str) -> _ChatTarget:
-    """Select the primary model without decrypting keys or constructing adapters on reads."""
+    """Select the primary model without decrypting keys or constructing adapters on reads.
+
+    Offline outranks every pointer (GRPH-3320). Otherwise the first usable project, default
+    or fallback credential in scope (GRPH-3326). With no usable credential, keep an
+    unreachable default visible or use the stub.
+    """
     # STEP 0 IS GONE (PRD-25 S6). The project's legacy `providers` blob used to be consulted
     # first, so that S1-S5 could ship without moving anyone's configuration. GRPH-512 migrated
     # every entry into a credential row, and the step died with the data it read: a resolution
@@ -509,13 +517,25 @@ def _chat_target(db: Session, project_id: str) -> _ChatTarget:
     # `credential_migrated` so a pointer an operator cleared is not re-pointed from here.
     project = db.get(Project, project_id)
     if setup_svc.offline_in_effect(project.setup_decisions if project is not None else None):
+        # Before any pointer, the default and the fallback: an Offline project never enters
+        # the failover chain (GRPH-3320, GRPH-3326).
         return _ChatTarget("offline")
 
     scope = scope_for(db, project_id)
-    pointer = project.credential_id if project is not None else None
+    pointer = getattr(project, "credential_id", None) if project is not None else None
     cred = credential_in_scope(db, pointer, scope)
     if usable(cred):
-        return _ChatTarget("project", cred, project.model_override or cred.model)
+        return _ChatTarget("project", cred,
+                           getattr(project, "model_override", "") or cred.model)
+
+    # The project asked for something it is not getting. `fell_back_from` carries that the
+    # whole way down, so every outcome below reports the substitution rather than looking
+    # like an ordinary resolution (GRPH-525).
+    wanted = pointer or ""
+    problem = ""
+    if wanted:
+        problem = ("is unreachable" if cred is not None
+                   else "does not resolve in this scope")
 
     row = db.get(DeploymentConfig, scope)
     default = credential_in_scope(db, row.default_credential_id if row else None, scope)
@@ -525,14 +545,21 @@ def _chat_target(db: Session, project_id: str) -> _ChatTarget:
     # would sit below it but the stub, and skipping it would hide a broken default
     # (`test_the_default_is_NOT_fallen_past_when_unreachable`). A usable fallback does
     # sit below it, so the default is not promoted to primary and is not called (GRPH-3326).
-    if not usable(default):
-        default_id = default.id if default is not None else ""
-        fallback = _fallback_for(db, scope, default_id)
-        if fallback is not None:
-            return _ChatTarget("deployment", fallback, fallback.model, pointer or default_id)
+    if usable(default):
+        return _ChatTarget("deployment", default, default.model, wanted, problem)
+    default_id = default.id if default is not None else ""
+    fallback = _fallback_for(db, scope, default_id)
+    if fallback is not None:
+        return _ChatTarget("deployment", fallback, fallback.model,
+                           wanted or default_id, problem)
     if default is not None:
-        return _ChatTarget("deployment", default, default.model, pointer or "")
-    return _ChatTarget("dangling" if pointer else "stub", fell_back_from=pointer or "")
+        return _ChatTarget("deployment", default, default.model, wanted, problem)
+
+    # Nothing resolved. `dangling` when a pointer was SET and did not survive — the operator
+    # has something to fix, and it is not the same situation as never having configured one.
+    return _ChatTarget("dangling" if pointer else "stub", fell_back_from=wanted,
+                       pointer_problem=problem)
+
 
 def chat_reading(db: Session, project_id: str) -> dict | None:
     """The primary chat model for Settings and Quick start, with no credential secrets."""
@@ -545,16 +572,20 @@ def chat_reading(db: Session, project_id: str) -> dict | None:
 
 
 def resolve_chat(db: Session, project_id: str) -> Resolved:
-    """Offline outranks every pointer. Otherwise use the project, scope default, then fallback or stub."""
+    """Offline outranks every pointer (GRPH-3320). Otherwise choose the first usable project,
+    default or fallback credential in scope (GRPH-3326).
+
+    With no usable credential, keep an unreachable default visible or use the stub.
+    """
     target = _chat_target(db, project_id)
-    if target.fell_back_from:
-        scope = scope_for(db, project_id)
-        wanted = credential_in_scope(db, target.fell_back_from, scope)
-        why = "is unreachable" if wanted is not None else "does not resolve in this scope"
-        logger.warning("project %s asked for credential %s, which %s; falling back",
-                       project_id, target.fell_back_from, why)
+    if target.pointer_problem:
+        logger.warning(
+            "project %s asked for credential %s, which %s; falling back",
+            project_id, target.fell_back_from, target.pointer_problem,
+        )
     if target.credential is None:
-        # Return before building a FailoverChat, even when the scope has a fallback.
+        # Return before building a FailoverChat, even when the scope has a default or a
+        # fallback: an Offline project makes no model call at all.
         return Resolved(provider_id="stub", source=target.source,
                         chat=providers.build_chat("stub", project_id=project_id),
                         fell_back_from=target.fell_back_from)
