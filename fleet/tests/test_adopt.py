@@ -2263,10 +2263,15 @@ def test_a_timezone_change_does_not_read_a_live_rc23_child_as_a_reused_pid(
     Sabotage: make `_live_pid_reuse_proven` treat a readable empty environment as proof when
     the roster recorded no marker. This child is then salvaged while it is still running.
     """
+    # A gbfleet drain runner carries GBFLEET_CHILD_MARKER, and a child started with no
+    # explicit env inherits it (GRPH-3349). Model that runner here so the strip below is
+    # load-bearing even where the real runner carries no marker (CI).
+    monkeypatch.setenv(hostos.CHILD_MARKER_ENV, "a-drain-runners-marker")
     workspace = tmp_path / "ws"
     workspace.mkdir()
     tree = create(git_repo, workspace / "wave-1", "wave", "1")
     (tree.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.delenv(hostos.CHILD_MARKER_ENV)
     child = _detached_server(tree.path)  # rc23 children carried no marker
     try:
         monkeypatch.setenv("TZ", "America/New_York")
