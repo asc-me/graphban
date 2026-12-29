@@ -802,8 +802,10 @@ def process_start_token(pid: int) -> str | None:
     `ps` and `lsof` calls do not — macOS `lsof` in the C locale escapes non-ASCII
     paths, and a cwd would then miss its worktree. A token in a format the reader
     cannot compare counts as unknown, not as a reused pid. Roster files written by
-    older supervisors carry untagged `lstart` text; `start_tokens_match` reads them
-    and answers unknown rather than guessing.
+    older supervisors carry untagged `lstart` text; `start_tokens_match` alone answers
+    unknown for those, and `process_identity_match(read_legacy=True)` re-reads the start
+    time in that older form (`legacy_start_token`) so the child can still be adopted
+    (GRPH-3302).
     """
     if WINDOWS:
         try:
@@ -826,6 +828,26 @@ def process_start_token(pid: int) -> str | None:
         return None
     token = listed.stdout.strip()
     return "utc:" + token if token else None
+
+
+def legacy_start_token(pid: int) -> str | None:
+    """The start time read the way fleet 0.18.78rc23 read it (GRPH-3302).
+
+    rc23 ran `ps -o lstart=` with NO `TZ`/`LC_ALL` override and stored the text untagged,
+    so it rendered in the reader's own timezone and locale. To compare a roster token rc23
+    wrote, the current start time must be read in that same form — the normalized `utc:`
+    reading is a different string for the same instant. None when the host cannot answer.
+
+    On Windows rc23 used the same untagged `wmic CreationDate` line `process_start_token`
+    still returns, so there is nothing to re-read differently.
+    """
+    if WINDOWS:
+        return process_start_token(pid)
+    listed = _proc_tool(["ps", "-o", "lstart=", "-p", str(pid)])
+    if listed is None:
+        return None
+    token = listed.stdout.strip()
+    return token or None
 
 
 def _start_token_format(token: str) -> str:
@@ -851,7 +873,8 @@ def start_tokens_match(recorded: str | None, current: str | None) -> bool | None
 
 
 def process_identity_match(
-    pid: int, recorded: str | None, current: str | None, marker: str
+    pid: int, recorded: str | None, current: str | None, marker: str,
+    *, read_legacy: bool = False,
 ) -> bool | None:
     """Check a live pid at takeover and on later polls (GRPH-3298).
 
@@ -859,8 +882,18 @@ def process_identity_match(
     can still prove identity. If the environment is temporarily unreadable, leave
     identity unknown rather than treating a changed reading as proof of reuse.
     Windows has no environment reader and uses the creation token alone.
+
+    `read_legacy` (GRPH-3302) additionally compares an untagged rc23 start token by
+    re-reading the start time in rc23's own form (`legacy_start_token`). Adoption and the
+    arbiter watcher pass it so a child started by the previous fleet version is still
+    recognised; `AttachedProcess.poll` leaves it off so an incomparable token on a later
+    poll stays unknown rather than reading as exit (GRPH-3298).
     """
     match = start_tokens_match(recorded, current)
+    if match is None and read_legacy and recorded and _start_token_format(recorded) == "legacy":
+        legacy = legacy_start_token(pid)
+        if legacy is not None:
+            match = recorded == legacy
     if match is True or not marker or WINDOWS:
         return match
     carries = process_env_marker(pid)

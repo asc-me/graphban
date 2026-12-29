@@ -2,7 +2,7 @@
 
 import type { CanvasDiagram } from "./read";
 import type { VisibleBox, VisibleConnection, VisibleScene } from "./collapse";
-import { TRACK, routeConnections } from "./route";
+import { LABEL_H, TRACK, labelRect, routeConnections } from "./route";
 
 export interface LaidBox {
   id: string;
@@ -26,6 +26,9 @@ export interface LaidConnection {
   labelY: number;
   /** A label on a steep line sits beside it, on the outer side of its track. */
   labelAnchor: "start" | "middle" | "end";
+  /** The opaque background drawn behind the label, so no line crosses out its text. */
+  labelW: number;
+  labelH: number;
   label: string;
   joined: number;
 }
@@ -463,9 +466,12 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
   scene.connections.forEach((edge, i) => {
     const route = routed.routes[i];
     if (!route) return;
-    const reach =
-      edge.label.length * LABEL_CHAR_W * (route.labelAnchor === "start" ? 1 : route.labelAnchor === "middle" ? 0.5 : 0);
-    width = Math.max(width, route.labelX + reach + MARGIN);
+    const labelW = edge.label.length * LABEL_CHAR_W;
+    if (edge.label) {
+      const rect = labelRect(route, labelW);
+      width = Math.max(width, rect.x + rect.w + MARGIN);
+      height = Math.max(height, rect.y + rect.h + MARGIN);
+    }
     connections.push({
       ...edge,
       x1: route.x1,
@@ -476,6 +482,8 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
       labelX: route.labelX,
       labelY: route.labelY,
       labelAnchor: route.labelAnchor,
+      labelW,
+      labelH: LABEL_H,
     });
   });
   return { width, height, boxes, connections };

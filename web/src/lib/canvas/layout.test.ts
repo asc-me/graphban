@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  LABEL_H,
   TRACK,
   anySharedTrack,
   boxesOfConnection,
+  labelRect,
   layoutScene,
   lineCrossesBox,
   lineEntersBox,
@@ -195,7 +197,7 @@ describe("GRPH-3238 layout ends on a diagram with a cycle", () => {
 });
 
 /** `groups` groups of 15 boxes, and `edges` connections spread over all of them. */
-function generated(direction = "LR", groups = 10, edges = 300): string {
+function generated(direction = "LR", groups = 10, edges = 300, labeled = false): string {
   const boxes = groups * 15;
   const lines = [`flowchart ${direction}`];
   for (let g = 0; g < groups; g++) {
@@ -203,7 +205,10 @@ function generated(direction = "LR", groups = 10, edges = 300): string {
     for (let b = 0; b < 15; b++) lines.push(`    b${g * 15 + b}[Box ${g * 15 + b}]`);
     lines.push("  end");
   }
-  for (let e = 0; e < edges; e++) lines.push(`  b${(e * 7) % boxes} --> b${(e * 13 + 5) % boxes}`);
+  for (let e = 0; e < edges; e++) {
+    const label = labeled ? `|connection ${e}|` : "";
+    lines.push(`  b${(e * 7) % boxes} -->${label} b${(e * 13 + 5) % boxes}`);
+  }
   return lines.join("\n");
 }
 
@@ -268,22 +273,26 @@ function expectSizeHolds(
 }
 
 describe("GRPH-3243 size", () => {
-  it("lays out the generated diagram of 150 boxes and 300 connections within a load-independent size budget", () => {
-    const closedAll = Array.from({ length: 10 }, (_, g) => `g${g}`);
-    for (const direction of ["LR", "RL", "TD", "BT"]) {
+  const closedAll = Array.from({ length: 10 }, (_, g) => `g${g}`);
+  const cases = ["LR", "RL", "TD", "BT"].flatMap((direction) =>
+    [[], closedAll].map((closed) => ({ direction, closed, name: `${direction} closed=${closed.length}` })),
+  );
+  // GRPH-3310: one test per case. All eight in one test ran past the 5000ms timeout
+  // on a loaded host even though every ratio held; a case alone stays far under it.
+  it.each(cases)(
+    "lays out the generated diagram of 150 boxes and 300 connections ($name) within a load-independent size budget",
+    ({ direction, closed, name }) => {
       const diagram = readCanvasDiagram(generated(direction));
       expect(diagram).not.toBeNull();
       expect(Object.keys(diagram!.boxes)).toHaveLength(150);
       expect(diagram!.connections).toHaveLength(300);
-      for (const closed of [[], closedAll]) {
-        const { scene, layout } = expectSizeHolds(diagram!, direction, closed, `${direction} closed=${closed.length}`);
-        if (closed.length === 0) {
-          expect(scene.boxes.filter((box) => box.kind === "box")).toHaveLength(150);
-          expect(layout.connections).toHaveLength(300);
-        }
+      const { scene, layout } = expectSizeHolds(diagram!, direction, closed, name);
+      if (closed.length === 0) {
+        expect(scene.boxes.filter((box) => box.kind === "box")).toHaveLength(150);
+        expect(layout.connections).toHaveLength(300);
       }
-    }
-  });
+    },
+  );
 });
 
 describe("GRPH-3238 layout keeps what the text says", () => {
@@ -672,5 +681,130 @@ describe("GRPH-3252 lanes", () => {
       expect(gap(0), `${direction}: A–B gap sized by its twelve lines`).toBe(base + 12 * TRACK);
       expect(gap(1), `${direction}: B–C gap untouched by the A–B lines`).toBe(base);
     }
+  });
+});
+
+describe("GRPH-3304 connection labels stay readable", () => {
+  // The first diagram of DOC-647c7c2dfe ("How the two apps fit together"), verbatim:
+  // 9 boxes, 3 groups, 12 connections, 7 labels. Lines ran through 5 of the labels.
+  const REPORTED = [
+    "flowchart LR",
+    "  %% type: architecture",
+    '  %% flow "An hourly check"',
+    "  %%   1. checker > run: Asks for the live spec's expectations",
+    "  %%   2. run > specs: Reads the live version only",
+    "  %%   3. checker > product: Reads the facts, changes nothing",
+    "  %%   4. checker > run: Posts what it found",
+    '  %% flow "A difference that needs code"',
+    "  %%   1. run > line: A person releases one fix",
+    "  %%   2. build > line: Agents pick up the fix, build it and review it",
+    "  %%   3. build > product: A release is installed",
+    "  %%   4. checker > product: The next check sees it is fixed",
+    '  %% flow "The spec was wrong"',
+    "  %%   1. run > specs: A person accepts a corrected version",
+    "  subgraph server [One Graphban server]",
+    "    build[Build]",
+    "    run[Run]",
+    "    subgraph shared [Shared by both]",
+    "      specs[(Specs)]",
+    "      line[Maintenance line]",
+    "      rules[Rules]",
+    "      stack[Stack map]",
+    "      audit[People and history]",
+    "    end",
+    "  end",
+    "  subgraph site [Where the product runs]",
+    "    checker[Run checker]",
+    "    product[Live product]",
+    "  end",
+    "  build -->|writes and locks| specs",
+    "  build -->|takes fixes from| line",
+    "  build --> rules",
+    "  build --> audit",
+    "  run -->|reads the live version| specs",
+    "  run -->|adds released fixes| line",
+    "  run --> rules",
+    "  run --> stack",
+    "  run --> audit",
+    "  checker -->|expectations and results| run",
+    "  checker -->|reads only| product",
+    "  build -->|release| product",
+  ];
+
+  /** Every label carries a background that covers its text, and no two backgrounds overlap. */
+  function expectReadable(layout: CanvasLayout): void {
+    const labeled = layout.connections.filter((edge) => edge.label);
+    expect(labeled.length, "the diagram has labels to check").toBeGreaterThan(0);
+    for (const edge of labeled) {
+      expect(edge.labelW, `${edge.label}: background as wide as the text`).toBeGreaterThanOrEqual(
+        edge.label.length * 6,
+      );
+      expect(edge.labelH, `${edge.label}: background has height`).toBe(LABEL_H);
+      const rect = labelRect(edge, edge.labelW);
+      expect(rect.x).toBeLessThan(edge.labelX);
+      expect(rect.x + rect.w).toBeGreaterThan(edge.labelX);
+      expect(rect.y).toBeLessThan(edge.labelY);
+      expect(rect.y + rect.h).toBeGreaterThan(edge.labelY);
+    }
+    const rects = labeled.map((edge) => labelRect(edge, edge.labelW));
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        const apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+        expect(apart, `"${labeled[i].label}" and "${labeled[j].label}" do not overlap`).toBe(true);
+      }
+    }
+  }
+
+  /** The rules the router already kept: no line through a foreign box, no shared track. */
+  function expectRoutesHold(layout: CanvasLayout): void {
+    const paths = layout.connections.map((edge) => pointsFromPath(edge.d));
+    layout.connections.forEach((edge, i) => {
+      const own = boxesOfConnection(layout.boxes, edge.from, edge.to);
+      for (const box of Object.values(layout.boxes)) {
+        if (own.has(box.id)) continue;
+        expect(lineCrossesBox(paths[i], box), `${edge.from}->${edge.to} clears ${box.id}`).toBe(false);
+      }
+    });
+    expect(anySharedTrack(paths), "no two lines share a track").toBe(false);
+  }
+
+  it("the reported diagram: every label has a background, none overlap, none runs up against a box", () => {
+    const { scene, layout } = lay(REPORTED);
+    expectPlaced(scene, layout);
+    expect(layout.connections).toHaveLength(12);
+    expect(layout.connections.filter((edge) => edge.label)).toHaveLength(7);
+    expectReadable(layout);
+    expectRoutesHold(layout);
+    // A label that runs up against a box is covered by the box's fill: keep it clear
+    // of every box that is not an open frame around other boxes.
+    const all = Object.values(layout.boxes);
+    const leaves = all.filter((box) => !all.some((other) => other.id !== box.id &&
+      other.x >= box.x && other.y >= box.y &&
+      other.x + other.w <= box.x + box.w && other.y + other.h <= box.y + box.h));
+    for (const edge of layout.connections.filter((e) => e.label)) {
+      const rect = labelRect(edge, edge.labelW);
+      for (const box of leaves) {
+        const overlaps =
+          rect.x < box.x + box.w && box.x < rect.x + rect.w &&
+          rect.y < box.y + box.h && box.y < rect.y + rect.h;
+        expect(overlaps, `"${edge.label}" clears box ${box.id}`).toBe(false);
+      }
+    }
+    expect(lay(REPORTED).layout, "the same text gives the same positions").toEqual(layout);
+  });
+
+  it("the generated diagram of 150 boxes and 300 labeled connections keeps every label readable", () => {
+    const diagram = readCanvasDiagram(generated("LR", 10, 300, true))!;
+    expect(Object.keys(diagram.boxes)).toHaveLength(150);
+    expect(diagram.connections).toHaveLength(300);
+    const scene = visibleScene(diagram, new Set());
+    const layout = layoutScene(diagram, scene);
+    expect(layout.connections).toHaveLength(300);
+    expectReadable(layout);
+    expectRoutesHold(layout);
+    const again = layoutScene(diagram, visibleScene(diagram, new Set()));
+    expect(again, "the same text gives the same positions").toEqual(layout);
   });
 });

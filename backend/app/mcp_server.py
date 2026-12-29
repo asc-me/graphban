@@ -46,7 +46,7 @@ from app.config import settings
 from app.version import __version__
 from app.db import get_db
 from app.models import (Agent, ApiKey, ArtifactRecommendation, Item, Link, MemoryShard,
-                        Prd, Project, User)
+                        Prd, PrdLink, Project, User)
 from app.security import authz
 from app.security.deps import get_mcp_key
 from app.services import alerts as alerts_svc
@@ -3645,6 +3645,105 @@ class ToolCall:
     pid: str | None
 
 
+#: Tools whose named row IS the call's target (GRPH-3305): the handler resolves that row
+#: and acts in ITS project, so the id decides the project and nothing is guessed.
+#:
+#: kind is how the handler finds the row, and `_project_named_by` finds it the same way:
+#:   prd — `prd_svc.get_prd(…, project_ids=<the call's scope>)`, the lookup every `prd_id`
+#:     handler makes. Inside the scope a bare number (`789`) and a stored id another
+#:     project also holds (`PRD-2`) each name one PRD (GRPH-2718). `keys.find` refuses
+#:     both, which left those calls on the sort-order guess.
+#:   prd_any — `request_prd_link` looks its PRD up box-wide (`links._get_prd`), so a
+#:     number or a shared stored id names nothing there. `keys.find`.
+#:   item / agent — `keys.find` (a rendered key or a stored id)
+#:   shard — `MemoryShard` primary key. `reject_memory` and `publish_memory` load it in
+#:     `_adjudicable_shard` and never read `call.pid`.
+#:   artifact — `ArtifactRecommendation` integer id. `review_recommendation` always;
+#:     `learning_loop` only for `view=artifact` (the other views read `call.pid`).
+#:   prd_link_b — `PrdLink` id. `decide_prd_link` writes the receiving side (`project_b_id`).
+#:
+#: Audited and left out, because the id does not by itself choose the project:
+#:   `create_item`, `add_memory`, `put_document`, `open_design`, `link_code` reference a
+#:     row while creating one of their own in the resolved project.
+#:   `get_document`, the design-set tools, `set_entitlement`, `record_scan`, and the
+#:     search and claim tools look the id up inside the resolved project. A foreign id
+#:     is a miss there, not a redirect.
+#:   `get_lessons(shard_id=…)` loads the shard, then filters it through
+#:     `viewer_project_id=call.pid`. Retargeting would change which lesson comes back.
+#:   `post_comment`, `list_threads` and `file_suggested_item` name a two-project link.
+#:     The side written is the caller's side, or the receiver of one message, not one
+#:     `row.project_id`.
+_TARGET_ROW_ARG: dict[str, tuple[str, str]] = {
+    "get_prd": ("prd_id", "prd"),
+    "update_prd": ("prd_id", "prd"),
+    "grill_prd": ("prd_id", "prd"),
+    "answer_grill": ("prd_id", "prd"),
+    "decompose_prd": ("prd_id", "prd"),
+    "close_prd": ("prd_id", "prd"),
+    "prd_coverage": ("prd_id", "prd"),
+    "prd_acceptance": ("prd_id", "prd"),
+    "request_rebaseline": ("prd_id", "prd"),
+    "submit_verdict": ("prd_id", "prd"),
+    "get_item_details": ("id", "item"),
+    "update_item": ("id", "item"),
+    "heartbeat": ("id", "item"),
+    "release_item": ("id", "item"),
+    "delegate": ("id", "item"),
+    "sign_off": ("id", "item"),
+    "bounce": ("id", "item"),
+    "extract_lessons": ("id", "item"),
+    "related_work": ("id", "item"),
+    "answer_wait": ("wait", "item"),
+    "recommend_ruling": ("wait", "item"),
+    "mint_enrolment": ("item", "item"),
+    "link_items": ("a", "item"),
+    "unlink_items": ("a", "item"),
+    "request_prd_link": ("prd", "prd_any"),
+    "decide_prd_link": ("link", "prd_link_b"),
+    "assign_role": ("target_agent_id", "agent"),
+    "reject_memory": ("shard_id", "shard"),
+    "publish_memory": ("shard_id", "shard"),
+    "review_recommendation": ("id", "artifact"),
+    "learning_loop": ("id", "artifact"),
+}
+
+
+def _project_named_by(db: Session, ref: Any, kind: str, allowed: list[str]) -> str | None:
+    """The project of the row `ref` names, or None when it names nothing.
+
+    `allowed` is the scope the handler resolves a PRD in: the projects this call may act
+    on. A ref two of them answer to names nothing, here as in the handler (GRPH-2674).
+    """
+    if kind == "prd":
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        row = prd_svc.get_prd(db, ref, project_ids=allowed)
+        return row.project_id if row is not None else None
+    if kind in ("prd_any", "item", "agent"):
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        row = keys.find(db, ref, "prd" if kind == "prd_any" else kind)
+        return row.project_id if row is not None else None
+    if kind == "shard":
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        row = db.get(MemoryShard, ref.strip())
+        return row.project_id if row is not None else None
+    if kind == "artifact":
+        try:
+            pk = int(ref)
+        except (TypeError, ValueError):
+            return None
+        row = db.get(ArtifactRecommendation, pk)
+        return row.project_id if row is not None else None
+    if kind == "prd_link_b":
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        row = db.get(PrdLink, ref.strip())
+        return row.project_b_id if row is not None else None
+    return None
+
+
 def _resolve_call_project(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                           session_id: str | None, allowed: list[str]) -> tuple[str | None, bool]:
     """`(project, decided)` for one call. `decided` is False when only sort order chose it."""
@@ -3654,10 +3753,30 @@ def _resolve_call_project(db: Session, name: str, args: dict[str, Any], key: Api
         or (key.project_id if key.project_id in allowed else None)
         or (allowed[0] if allowed else None)
     )
-    # Whether something more authoritative than sort order chose the project below — the seat
-    # at registration, or the agent's own registration afterwards. Neither is a guess, and
-    # the GRPH-482 note must stay quiet for them or it teaches clients to ignore it.
+    # Whether something more authoritative than sort order chose the project below — the
+    # call's own target row, the seat at registration, or the agent's own registration
+    # afterwards. None is a guess, and the GRPH-482 note must stay quiet for them or it
+    # teaches clients to ignore it.
     decided = False
+    if not requested:
+        # THE ID DECIDES (GRPH-3305). `get_prd(prd_id=…)` on a multi-project key read the
+        # right PRD and then named whichever project sorts first in `resolved_project`,
+        # the audit row and the metering — a caller trusting it would think it had written
+        # to a benchmark project. The row's project outranks even the agent's registration:
+        # it is what THIS call acts on. Only within the key's scope; a row reached through
+        # a link keeps the handler's own boundary. An ambiguous ref resolves to no row,
+        # which is not a decision either. The row is found the way the handler finds it:
+        # a second lookup that disagrees with the handler's is the same fault again.
+        target = _TARGET_ROW_ARG.get(name)
+        # `learning_loop` carries an artifact id only for `view=artifact`. The other
+        # views read the resolved project; an id riding along must not move them.
+        if name == "learning_loop" and args.get("view") != "artifact":
+            target = None
+        if target is not None:
+            project_id = _project_named_by(db, args.get(target[0]), target[1], allowed)
+            if project_id is not None and project_id in allowed:
+                pid = project_id
+                decided = True
     if name == "register_agent" and not requested and args.get("enrolment_code"):
         # The seat names its project. A spawned child holds a code and a credential, not a
         # project id, and on a key spanning several projects the guess below would land it
@@ -3667,7 +3786,7 @@ def _resolve_call_project(db: Session, name: str, args: dict[str, Any], key: Api
         if seat_pid and seat_pid in allowed:
             pid = seat_pid
             decided = True
-    elif not requested:
+    elif not requested and not decided:
         # A REGISTERED AGENT'S PROJECT WINS OVER THE KEY'S DEFAULT. The seat named the project
         # at registration (above); every later call from that agent lands there too, or the
         # guess below sends it to whichever project sorts first. Found on the PRD-39
