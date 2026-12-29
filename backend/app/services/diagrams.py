@@ -110,12 +110,17 @@ _SHAPES = (("(((", ")))"), ("([", "])"), ("[[", "]]"), ("[(", ")]"), ("((", "))"
 _OPAQUE = re.compile(r"^(?:classDef|class|style|linkStyle|click|direction|accTitle|accDescr)\b")
 _STYLED = re.compile(rf"^(?:style|click)\s+({_NAME})(?!\S)")
 _CLASSED = re.compile(r"^class\s+(\S+)\s+\S+\s*;?$")
-_SUBGRAPH = re.compile(rf'^subgraph\s+(?:({_NAME})\s*(?:\[\s*"?(.*?)"?\s*\])?|"(.*)")\s*$')
+# The bracket title is captured raw and trimmed in `_flow_line`: `\s*"?(.*?)"?\s*`
+# let three parts of the pattern share a run of spaces, so a long run with no `]`
+# backtracked over every split of it. `\s*+` never gives a space back.
+_SUBGRAPH = re.compile(rf'^subgraph\s+(?:({_NAME})\s*+(?:\[(.*?)\])?|"(.*)")\s*$')
 _FLOW_LINE = re.compile(r'^flow\s+"([^"]+)"\s*$')
 _STEP_LINE = re.compile(
     rf"^(\d+)\.\s*(?:\((\w+)\)\s*)?({_NAME})\s*>\s*({_NAME})\s*:\s*(\S.*)$")
 _BASE_LINE = re.compile(r"^base\s*:\s*(\S.*?)\s*$")
-_GROUP_LINE = re.compile(rf'^(group|lane)\s+({_NAME})\s*(?:"([^"]*)")?\s*:\s*(.*)$')
+# Possessive `\s*+`: two plain `\s*` around the optional title re-split a long run
+# of spaces on every backtrack when the colon is absent, which is quadratic.
+_GROUP_LINE = re.compile(rf'^(group|lane)\s+({_NAME})\s*+(?:"([^"]*)")?\s*+:\s*(.*)$')
 _SECTION_LINE = re.compile(r'^section\s+"([^"]+)"\s*$')
 _SECTION_WORD = re.compile(r"^section\b")
 _SEQ_OPEN = re.compile(r"^(?:alt|opt|loop|par|critical|break|rect|box)\b")
@@ -425,12 +430,21 @@ def _flow_line(d: DiagramText, cur: _Cursor, text: str, lineno: int) -> list[Spa
             return None
         at = 1 if m.group(1) else 3
         gid = m.group(at)
+        title = m.group(2)
+        if title is not None:
+            # What `\s*"?(.*?)"?\s*` used to capture: whitespace off both ends,
+            # then at most one quote off each end, independently.
+            title = title.strip()
+            if title.startswith('"'):
+                title = title[1:]
+            if title.endswith('"'):
+                title = title[:-1]
         if gid not in d.groups:
             # A connection above can name the group before this line opens it.
             early = d.boxes.pop(gid, None)
             if early is not None and early.group is not None:
                 d.groups[early.group].members.remove(gid)
-            d.groups[gid] = Group(id=gid, label=m.group(2) or m.group(3) or gid, line=lineno, parent=parent)
+            d.groups[gid] = Group(id=gid, label=title or m.group(3) or gid, line=lineno, parent=parent)
             if parent is not None:
                 d.groups[parent].members.append(gid)
         cur.stack.append((gid, lineno))
