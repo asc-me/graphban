@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
+import { Markdown } from "@/lib/markdown";
 import type { HarnessCell, HarnessReport, Item } from "@/lib/types";
 import "@/index.css";
 
@@ -126,8 +127,45 @@ function harnessReport(): HarnessReport {
 
 const view = new URLSearchParams(location.search).get("view");
 
+/**
+ * `?view=mermaid-contrast` (GRPH-3306): a state and an ER diagram — the two kinds the
+ * canvas does not draw — on the app's dark page, so a Playwright test can measure the
+ * ink Mermaid actually paints. The ER fence carries all three cardinality marks
+ * (||, o{, |{), attribute rows and three entities, so every mark kind is measured.
+ */
+const MERMAID_CONTRAST_SOURCE = [
+  "```mermaid",
+  "stateDiagram-v2",
+  "  [*] --> Idle",
+  "  Idle --> Running: start",
+  "  Running --> Idle: stop",
+  "  Running --> [*]",
+  "```",
+  "",
+  "```mermaid",
+  "erDiagram",
+  "  CUSTOMER ||--o{ ORDER : places",
+  "  ORDER ||--|{ LINE_ITEM : contains",
+  "  CUSTOMER {",
+  "    string name",
+  "    string email",
+  "  }",
+  "  ORDER {",
+  "    int number",
+  "  }",
+  "```",
+].join("\n");
+
 createRoot(document.getElementById("root")!).render(
-  view === "harness-grid" ? (
+  view === "mermaid-contrast" ? (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/p/CP/prds/documents/DOC-1"]}>
+        <main className="p-6">
+          <Markdown source={MERMAID_CONTRAST_SOURCE} />
+        </main>
+      </MemoryRouter>
+    </QueryClientProvider>
+  ) : view === "harness-grid" ? (
     // The grid reads the recommendation cards for its Recommendations button and cell panel
     // (GRPH-1422), so it needs a query client like every other mount of it.
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
