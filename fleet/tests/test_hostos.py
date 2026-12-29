@@ -884,3 +884,21 @@ def test_process_name_is_the_program_and_never_the_arguments():
     finally:
         proc.kill()
         proc.wait(timeout=5)
+
+
+def test_hostos_imports_where_signal_has_no_sigkill():
+    """Windows' signal module has no SIGKILL. A default argument naming it is
+    evaluated at import, so every fleet test module that imports hostos failed
+    collection on the Windows CI legs (GRPH-3294: all three shards exit 2, the
+    error hidden in the redirected collect-only output). Import in a subprocess
+    with SIGKILL absent — on Windows it already is."""
+    code = (
+        "import signal\n"
+        "if hasattr(signal, 'SIGKILL'):\n"
+        "    del signal.SIGKILL\n"
+        "import gbfleet.hostos\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr

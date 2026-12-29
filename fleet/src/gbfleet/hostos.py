@@ -737,7 +737,7 @@ def pid_has_path_open(pid: int, path: Path) -> bool | None:
     return target in names or str(path) in names
 
 
-def end_pid(pid: int, sig: int = signal.SIGKILL) -> None:
+def end_pid(pid: int, sig: int | None = None) -> None:
     """Stop this one process. Not the children it spawned.
 
     A supervisor's children are supposed to outlive it: the next supervisor
@@ -745,9 +745,12 @@ def end_pid(pid: int, sig: int = signal.SIGKILL) -> None:
     signal goes to the pid alone. Refuses to signal this process — a lock
     reclaim that kills its caller cannot report what it did.
 
-    `sig` defaults to SIGKILL. The worktree sweep passes SIGTERM first and
-    SIGKILL only to what outlives a bounded wait (GRPH-3294); Windows has no
-    graceful equivalent here and `taskkill /F` is the whole answer.
+    `sig` defaults to SIGKILL, resolved in the POSIX branch: Windows' signal
+    module has no SIGKILL, so naming it in the signature broke importing this
+    module there — every fleet test that imports it failed collection on the
+    Windows CI legs. The worktree sweep passes SIGTERM first and the default
+    only to what outlives a bounded wait (GRPH-3294); Windows has no graceful
+    equivalent here, `taskkill /F` is the whole answer, and `sig` is not read.
     """
     if pid <= 0 or pid == os.getpid():
         return
@@ -758,7 +761,7 @@ def end_pid(pid: int, sig: int = signal.SIGKILL) -> None:
         )
         return
     try:
-        os.kill(pid, sig)
+        os.kill(pid, signal.SIGKILL if sig is None else sig)
     except (ProcessLookupError, PermissionError, OSError):
         return
 
