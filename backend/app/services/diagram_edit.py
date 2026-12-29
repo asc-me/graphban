@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
+from app import errors
 from app.models import Item, Prd
 
 _KINDS = frozenset({"rectangle", "ellipse", "diamond", "text", "freehand"})
@@ -1150,3 +1151,217 @@ def canvas_edit(source: str, op: str, args: dict | None = None, *, locked: str |
     if fn is None:
         raise DiagramError(f'unknown canvas edit "{op}"')
     return fn(source, args or {})
+
+
+# ---- Mind maps and boards: start a flow from a branch or a section (GRPH-3255, PRD-157) ----
+
+#: The diagram kinds a branch or a section can start. Each is a spec type tag (PRD-156).
+FLOW_KINDS = frozenset({"user-flow", "logic-flow", "architecture"})
+
+# A mind map node is its words, optionally wrapped in a shape, optionally after an id:
+# `root((mindmap))`, `id1[Square]`, `))Bang((`, or plain `Origins`. The id is not the
+# label; the words inside the shape are. A space before the wrapper is not an id —
+# `Research (on effectiveness)` is one plain node.
+_MINDMAP_NODE = re.compile(
+    r"^(?:[A-Za-z_][\w-]*)?(\(\(.*\)\)|\)\).*\(\(|\{\{.*\}\}|\[.*\]|\(.*\)|\).*\()$")
+_BR = re.compile(r"\s*<br\s*/?>\s*", re.IGNORECASE)
+
+
+def _mindmap_label(text: str) -> str:
+    m = _MINDMAP_NODE.match(text)
+    if m:
+        wrapped = m.group(1)
+        text = wrapped[2:-2] if wrapped[:2] in ("((", "))", "{{") else wrapped[1:-1]
+    text = text.strip()
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]
+    return _BR.sub(" ", text).strip()
+
+
+def read_mindmap(source: str) -> list[dict] | None:
+    """The nodes of a mermaid mind map, in text order, or None when it is not one.
+
+    Each node is `{id, label, depth, line, parent, children}`; `id` is `n<line>`, the
+    line it is written on (1-based in the fence), so the reader and this service name
+    the same branch. Depth comes from indentation, as mermaid reads it. An empty mind
+    map returns `[]` — no branches, which is not the same as not a mind map.
+    """
+    lines = (source or "").split("\n")
+    first = next((i for i, ln in enumerate(lines) if ln.strip() != ""), None)
+    if first is None:
+        return None
+    start = 0
+    if lines[first].strip() == "---":
+        close = next((i for i in range(first + 1, len(lines)) if lines[i].strip() == "---"), None)
+        if close is None:
+            return None
+        start = close + 1
+    header = next((i for i in range(start, len(lines))
+                   if lines[i].strip() != "" and not lines[i].strip().startswith("%%")), None)
+    if header is None or lines[header].strip().split()[0].lower() != "mindmap":
+        return None
+    nodes: list[dict] = []
+    stack: list[tuple[int, dict]] = []
+    for i in range(header + 1, len(lines)):
+        raw = lines[i]
+        text = raw.strip()
+        if text == "" or text.startswith("%%"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        parent = stack[-1][1] if stack else None
+        node = {"id": f"n{i + 1}", "label": _mindmap_label(text), "depth": len(stack),
+                "line": i + 1, "parent": parent["id"] if parent else None, "children": []}
+        if parent is not None:
+            parent["children"].append(node["id"])
+        nodes.append(node)
+        stack.append((indent, node))
+    return nodes
+
+
+def _mindmap_subtree(nodes: list[dict], root_id: str) -> list[dict]:
+    by_id = {n["id"]: n for n in nodes}
+    out: list[dict] = []
+
+    def walk(nid: str) -> None:
+        node = by_id[nid]
+        out.append(node)
+        for child in node["children"]:
+            walk(child)
+
+    walk(root_id)
+    return out
+
+
+def _seeded_flow(labels: list[tuple[str, int | None]], kind: str) -> str:
+    """A flowchart seeded from `(label, parent_index)` pairs, tagged with its kind.
+    The first label is the root (parent None); every other node hangs off its parent."""
+    used: set[str] = set()
+    ids = [_node_id("", used) for _ in labels]
+    lines = ["flowchart TD", f"  %% type: {kind}"]
+    for nid, (label, _parent) in zip(ids, labels):
+        lines.append("  " + _node_line(nid, "rectangle", label))
+    for i, (_label, parent) in enumerate(labels):
+        if parent is None:
+            continue
+        lines.append(f"  {ids[parent]} --> {ids[i]}")
+    return "\n".join(lines)
+
+
+def _board_sections(shapes: list[dict]) -> list[dict]:
+    """A freeform board's named sections: the rectangles that carry a label."""
+    return [s for s in shapes if s.get("kind") == "rectangle" and str(s.get("label", "")).strip()]
+
+
+def _notes_in_section(shapes: list[dict], section: dict) -> list[dict]:
+    """The board's notes (text shapes) whose centre the section holds, reading order.
+    A note belongs to the smallest section that holds it, so nested sections keep theirs."""
+    sections = _board_sections(shapes)
+
+    def holds(s: dict, note: dict) -> bool:
+        nx, ny = note["x"] + note["w"] / 2, note["y"] + note["h"] / 2
+        return s["x"] <= nx <= s["x"] + s["w"] and s["y"] <= ny <= s["y"] + s["h"]
+
+    out = []
+    for note in (s for s in shapes if s.get("kind") == "text"):
+        containing = [s for s in sections if holds(s, note)]
+        if not containing:
+            continue
+        smallest = min(containing, key=lambda s: s["w"] * s["h"])
+        if smallest["id"] == section["id"]:
+            out.append(note)
+    return sorted(out, key=lambda s: (s["y"], s["x"]))
+
+
+def _flow_slug(branch: str, kind: str) -> str:
+    words = re.sub(r"[^a-z0-9]+", "-", branch.lower()).strip("-")
+    return f"{words}-{kind}" if words else f"flow-{kind}"
+
+
+def start_flow(db: Session, *, project_id: str, doc_id: str, branch: str, kind: str,
+               created_by: str, slug: str = "", title: str = "") -> dict:
+    """Start a user flow, logic flow or architecture diagram from a mind map branch or a
+    board section (GRPH-3255). The new diagram is an idea that cites the document it came
+    from (`@doc:`); the source is read, never written, so its hash is unchanged. The
+    citation is a link and not a dependency: a later change to the source changes nothing
+    in the new diagram's text, and a source that is gone leaves the citation unresolved.
+
+    `branch` is the branch's or section's label as written. A label two nodes share is
+    refused, not guessed at. The default slug is the branch's words plus the kind, made
+    unique so every start is a new idea; an explicit slug keeps put_idea's versioning.
+    """
+    from app.models import Document
+    from app.services import documents as docs_svc
+    from app.services.specs import _reference_text
+
+    if kind not in FLOW_KINDS:
+        raise errors.Validation(
+            f"kind must be one of {', '.join(sorted(FLOW_KINDS))}: {kind!r}",
+            hint="a branch or section starts a user flow, a logic flow or an architecture diagram")
+    branch = (branch or "").strip()
+    if not branch:
+        raise errors.Validation("branch is empty",
+                                hint="name the mind map branch or board section to start from")
+    doc = db.get(Document, doc_id)
+    if doc is None or doc.project_id != project_id:
+        raise errors.NotFound(f"document not found in this project: {doc_id}")
+    body = _reference_text(doc)
+    if body is None:
+        raise errors.Validation(
+            f"the body of {doc_id} could not be read back to its hash",
+            hint="the stored text does not rebuild this row; save it again before starting a flow")
+
+    picked: list[tuple[str, list[tuple[str, int | None]]]] = []
+    for fence in _fences(body):
+        if fence.lang == "mermaid":
+            nodes = read_mindmap(fence.inner)
+            if nodes is None:
+                continue
+            for node in nodes:
+                if node["label"] == branch:
+                    subtree = _mindmap_subtree(nodes, node["id"])
+                    index = {n["id"]: i for i, n in enumerate(subtree)}
+                    # The branch itself is the new flow's root, even when the map has a
+                    # root above it: that parent is not part of the branch.
+                    labels = [(n["label"], None if i == 0 else index[n["parent"]])
+                              for i, n in enumerate(subtree)]
+                    picked.append(("mind map branch", labels))
+        elif fence.lang == "sketch":
+            try:
+                _parse_sketch(fence.inner)
+                shapes = json.loads(fence.inner)["shapes"]
+            except (DiagramError, json.JSONDecodeError):
+                continue
+            for section in _board_sections(shapes):
+                if str(section["label"]).strip() == branch:
+                    notes = _notes_in_section(shapes, section)
+                    labels = [(str(section["label"]).strip(), None)] + [
+                        (str(n["label"]), 0) for n in notes]
+                    picked.append(("board section", labels))
+    if not picked:
+        raise errors.Validation(
+            f"no mind map branch or board section named {branch!r} in {doc_id}",
+            hint="the branch is the label as written in the mind map or on the board")
+    if len(picked) > 1:
+        raise errors.Validation(
+            f"{branch!r} names {len(picked)} branches or sections in {doc_id}",
+            hint="rename one so the label names a single branch or section")
+    surface, labels = picked[0]
+
+    flow = _seeded_flow(labels, kind)
+    # No trailing newline: the row's chunks strip it, and a body that does not rebuild
+    # its hash reads as `unreadable` in the Spec reader.
+    new_body = (f'Started from @doc:{doc_id} — {surface} "{branch}".\n\n'
+                f"```mermaid\n{flow}\n```")
+    if not title:
+        title = f"{branch} — {kind.replace('-', ' ')}"
+    if not slug:
+        base_slug = _flow_slug(branch, kind)
+        slug = base_slug
+        n = 2
+        while docs_svc._spec_rows(db, project_id, slug):
+            slug = f"{base_slug}-{n}"
+            n += 1
+    return docs_svc.put_idea(db, project_id=project_id, body=new_body, title=title,
+                             slug=slug, created_by=created_by)

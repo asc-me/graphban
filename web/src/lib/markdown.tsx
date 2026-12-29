@@ -29,9 +29,12 @@ import {
   type EditorEdge,
   type EditorNode,
 } from "@/lib/diagram-edit";
+import { BoardReader } from "@/features/canvas/BoardReader";
 import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
+import { MindMapReader } from "@/features/canvas/MindMapReader";
 import { SequenceReader } from "@/features/canvas/SequenceReader";
-import { readSequenceDiagram, sequenceUnreadableReason } from "@/lib/canvas";
+import type { FlowSource } from "@/features/canvas/StartFlowControl";
+import { readMindMap, readSequenceDiagram, sequenceUnreadableReason } from "@/lib/canvas";
 import { useLocation } from "react-router-dom";
 
 import type { DiagramCitationBatch } from "@/lib/api";
@@ -1013,7 +1016,7 @@ function ShapeGlyph({
   );
 }
 
-function SketchDrawing({
+export function SketchDrawing({
   scene,
   citationVerdicts,
   onCommit,
@@ -1315,10 +1318,12 @@ function MermaidDiagram({
   source,
   citationVerdicts,
   citations,
+  flowSource,
 }: {
   source: string;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
   citations?: CitationView[];
+  flowSource?: FlowSource;
 }) {
   const reactId = React.useId();
   const seq = React.useRef(0);
@@ -1328,11 +1333,12 @@ function MermaidDiagram({
   const canvasReason = React.useMemo(() => canvasUnreadableReason(source), [source]);
   const sequence = React.useMemo(() => readSequenceDiagram(source), [source]);
   const sequenceReason = React.useMemo(() => sequenceUnreadableReason(source), [source]);
+  const mindmap = React.useMemo(() => readMindMap(source), [source]);
   const reason = sequenceReason ?? canvasReason;
   const drawCanvas = canvasReason === null && diagramKind(source).family === "flowchart";
 
   React.useEffect(() => {
-    if (source.trim() === "" || drawCanvas || sequence) return;
+    if (source.trim() === "" || drawCanvas || sequence || mindmap) return;
     let cancelled = false;
     const n = ++seq.current;
     const id = `gb-mmd-${reactId.replace(/[^A-Za-z0-9_-]/g, "")}-${n}`;
@@ -1373,9 +1379,21 @@ function MermaidDiagram({
     return () => {
       cancelled = true;
     };
-  }, [drawCanvas, prepared.source, reactId, sequence, source]);
+  }, [drawCanvas, mindmap, prepared.source, reactId, sequence, source]);
 
   const list = <CitationList citations={citations ?? []} />;
+  if (mindmap) {
+    return (
+      <>
+        {list}
+        <MindMapReader
+          map={mindmap}
+          flowSource={flowSource}
+          header={<UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />}
+        />
+      </>
+    );
+  }
   if (drawCanvas) {
     return (
       <>
