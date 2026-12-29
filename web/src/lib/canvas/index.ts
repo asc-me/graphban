@@ -7,8 +7,10 @@ export {
   type CanvasDiagram,
   type CanvasFlow,
   type CanvasGroup,
+  type CanvasShape,
   type CanvasStep,
 } from "./read";
+export { SHAPE_WORDS, meetEdge, outlineOf, pathMeetingShapes, type ShapeOutline } from "./shape";
 export {
   closedGroupOfStep,
   drawnInFlow,
