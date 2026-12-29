@@ -421,10 +421,22 @@ export function DiagramCanvas({
   const dimmed = (id: string) =>
     Boolean((inFlow && !drawnInFlow(diagram, id, inFlow)) || (neighbors && !neighbors.has(id)));
   const showWord = (id: string): string | null => {
-    if (showBy !== "group") return null;
-    const parent = scene.boxes.find((box) => box.id === id)?.parent;
-    if (!parent) return "ungrouped";
-    return diagram.groups[parent]?.label ?? parent;
+    if (showBy === "group") {
+      const parent = scene.boxes.find((box) => box.id === id)?.parent;
+      if (!parent) return "ungrouped";
+      return diagram.groups[parent]?.label ?? parent;
+    }
+    if (showBy === "kind") {
+      // A step's kind names the box it arrives at; a source reads a kind only when some
+      // step arrives there too. A followed flow reads alone.
+      for (const item of flow ? [flow] : diagram.flows) {
+        for (const s of item.steps) {
+          if (!s.kind) continue;
+          if (representative(diagram, s.to, closed) === id) return s.kind;
+        }
+      }
+    }
+    return null;
   };
   const numbers = (id: string) => (flow ? numbersOnDrawn(diagram, flow, id, closed) : []);
   const currentEnds = step
@@ -530,6 +542,7 @@ export function DiagramCanvas({
           >
             <option value="">None</option>
             <option value="group">By group</option>
+            <option value="kind">By kind</option>
           </select>
         </label>
       </div>
@@ -678,6 +691,7 @@ export function DiagramCanvas({
                   onFocus={() => kb.setFocusId(box.id)}
                   data-canvas-id={box.id}
                   data-canvas-group={box.id}
+                  data-lane={box.lane ? box.id : undefined}
                   data-closed="false"
                   data-dimmed={faded ? "true" : undefined}
                   data-selected={selected === box.id ? "true" : undefined}
@@ -803,6 +817,7 @@ export function DiagramCanvas({
                   data-canvas-id={box.id}
                   data-canvas-box={box.kind === "box" ? box.id : undefined}
                   data-canvas-group={closedGroup ? box.id : undefined}
+                  data-lane={closedGroup && box.lane ? box.id : undefined}
                   data-closed={closedGroup ? "true" : undefined}
                   data-box-count={closedGroup ? box.count : undefined}
                   data-dimmed={faded ? "true" : undefined}
