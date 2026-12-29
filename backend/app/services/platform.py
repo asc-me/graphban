@@ -82,25 +82,6 @@ def apply_llm(cfg: PlatformConfig) -> None:
     providers.reset()
 
 
-def _chat_params(cfg: PlatformConfig) -> tuple[str, str, str, str]:
-    """(provider, base_url, api_key, model) for a project's own saved config. This is the
-    per-project resolver — the live chat/extraction provider is derived here at call time,
-    NOT from the process-global providers._active, which can only hold one project at once."""
-    if cfg.active_chat_provider:
-        pconf = (cfg.providers or {}).get(cfg.active_chat_provider, {})
-        return (
-            cfg.active_chat_provider,
-            pconf.get("base_url", ""),
-            secrets.decrypt(pconf.get("api_key", "")),
-            pconf.get("chat_model", ""),
-        )
-    if cfg.llm_mode == "local":
-        return ("ollama", cfg.local_base_url, "", cfg.local_model)
-    if cfg.llm_mode == "cloud":
-        return ("anthropic", "", "", cfg.cloud_model)
-    return ("stub", "", "", "")
-
-
 @dataclass(frozen=True)
 class Resolved:
     """What a project's chat resolution actually landed on, and by which route (PRD-25 D-g).
@@ -1091,9 +1072,23 @@ def chat_model_for(db: Session, project_id: str) -> ChatModel:
 
 
 def extractor_for(db: Session, project_id: str) -> Extractor:
-    provider, base_url, api_key, model = _chat_params(get_config(db, project_id))
-    return providers.build_extractor(provider, base_url=base_url, api_key=api_key,
-                                     model=model, project_id=project_id)
+    """Lesson extraction resolves exactly like chat (GRPH-3309).
+
+    This used to build from the legacy per-project blob through `_chat_params`, so a
+    project whose model lives on a credential had its lessons written by whatever that
+    blob held — the deployment default — while every other call ran on the credential.
+    Two large models resident at once on a host that could only hold one. Use the
+    credential and model selected by `resolve_chat`. A stub result ends resolution
+    even when a default exists. GRPH-3320 owns how Offline choices affect that result.
+    """
+    resolved = resolve_chat(db, project_id)
+    cred = (credential_in_scope(db, resolved.credential_id, scope_for(db, project_id))
+            if resolved.credential_id else None)
+    if cred is None:
+        return providers.build_extractor("stub", project_id=project_id)
+    return providers.build_extractor(
+        cred.kind, base_url=cred.base_url, api_key=secrets.decrypt(cred.api_key),
+        model=resolved.model, project_id=project_id)
 
 
 # ---- Per-conversation model picker (AL-176) --------------------------------------------

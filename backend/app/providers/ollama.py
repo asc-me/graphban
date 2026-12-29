@@ -224,6 +224,18 @@ class OllamaExtractor:
     def __init__(self, base_url: str, model: str, auth_key: str = ""):
         self._chat = OllamaChat(base_url, model, auth_key)
 
+    # The meter reads these at construction (llm_meter.metered's getattr fallback) to name
+    # the span and log line. Without them an extraction logged "llm ollama  extract ok" —
+    # empty model — and its span was unfindable under the model that ran (GRPH-3309).
+    # Delegation, not a second copy: the chat adapter is what resolves the settings default.
+    @property
+    def model(self) -> str:
+        return self._chat.model
+
+    @property
+    def base_url(self) -> str:
+        return self._chat.base_url
+
     def extract(self, *, title: str, description: str) -> list[str]:
         system = (
             "You distill a completed dev task into 1-3 durable, reusable memory shards "

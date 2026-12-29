@@ -59,8 +59,8 @@ def check_security() -> None:
 
     # NO CHAT GUARD HERE, deliberately. `settings.chat_provider` looks like the chat
     # equivalent of the check above, but it is a legacy MIRROR that `platform.apply_llm`
-    # writes at runtime — the resolver (`platform._chat_params`) reads
-    # `PlatformConfig.active_chat_provider` from the DB, per project. So at boot this
+    # writes at runtime — the resolver (`platform.resolve_chat`) reads the project's
+    # credential pointer from the DB, per project. So at boot this
     # field is always the env default regardless of what any project has configured:
     # a guard on it warns forever on a correctly-configured instance, and refusing on it
     # would strand a healthy one. Chat is per-project BYOK, not an instance property.
