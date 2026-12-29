@@ -29,7 +29,7 @@ from app.models import Credential, DeploymentConfig, Project
 from app.providers.base import RETRYABLE_STATUSES, provider_errors
 from app.security import secrets
 from app.services import platform as platform_svc
-from app.services.failover import BothFailed, FailoverChat, is_retryable
+from app.services.failover import BothFailed, FailoverChat, FailoverExtractor, is_retryable
 
 
 @pytest.fixture()
@@ -557,3 +557,137 @@ def test_the_default_is_not_a_second_rung_when_it_is_the_project_credential(db, 
     assert resolved.chat.primary_id == "cred_a"
     assert resolved.chat.default_id == "", "the primary was repeated as the default rung"
     assert resolved.chat.fallback_id == "cred_b"
+
+
+# ---- the extractor walks the same chain (GRPH-3337) ----------------------------------------
+#
+# Lesson extraction resolves exactly like chat, so it must fail over exactly like chat. These
+# mirror the chat chain tests above on the Extractor capability: the walk is shared, but the
+# method invoked and the wiring that builds it are the extractor's own, and a fix that only
+# wrapped chat would leave every one of these red.
+
+
+class _ExtractSpy:
+    """Answers or raises on extract(), and counts every call — 'was not called' is measured."""
+
+    def __init__(self, answer=None, exc=None):
+        self.answer = ["a lesson"] if answer is None else answer
+        self.exc = exc
+        self.calls = 0
+
+    def extract(self, *, title, description):
+        self.calls += 1
+        if self.exc is not None:
+            raise self.exc
+        return self.answer
+
+
+def _extract_raising(exc):
+    class Boom:
+        def extract(self, *, title, description):
+            raise exc
+
+    return Boom()
+
+
+def test_extractor_a_retryable_primary_failure_is_answered_by_the_default():
+    default, fallback = _ExtractSpy(answer=["from the default"]), _ExtractSpy(answer=["from fb"])
+    ex = FailoverExtractor(primary=_extract_raising(_http_error(429)), primary_id="cred_a",
+                           default=default, default_id="cred_d",
+                           fallback=fallback, fallback_id="cred_b")
+
+    assert ex.extract(title="t", description="d") == ["from the default"]
+    assert ex.answered_by == "cred_d" and ex.failed_over is True
+    assert fallback.calls == 0, "the fallback was called while the default was healthy"
+
+
+def test_extractor_the_fallback_answers_when_the_default_also_fails_retryably():
+    fallback = _ExtractSpy(answer=["from the fallback"])
+    ex = FailoverExtractor(primary=_extract_raising(_http_error(429)), primary_id="cred_a",
+                           default=_extract_raising(_http_error(503)), default_id="cred_d",
+                           fallback=fallback, fallback_id="cred_b")
+
+    assert ex.extract(title="t", description="d") == ["from the fallback"]
+    assert ex.answered_by == "cred_b" and ex.failed_over is True
+    assert fallback.calls == 1
+
+
+def test_extractor_a_terminal_primary_failure_tries_neither_default_nor_fallback():
+    original = _http_error(401)
+    default, fallback = _ExtractSpy(), _ExtractSpy()
+    ex = FailoverExtractor(primary=_extract_raising(original), primary_id="cred_a",
+                           default=default, default_id="cred_d",
+                           fallback=fallback, fallback_id="cred_b")
+
+    with pytest.raises(Unavailable) as caught:
+        ex.extract(title="t", description="d")
+
+    assert caught.value is original, "the error was wrapped or replaced"
+    assert (default.calls, fallback.calls) == (0, 0)
+    assert ex.answered_by == "" and ex.failed_over is False
+
+
+def test_extractor_every_credential_failing_leads_with_the_first_and_names_each_later_one():
+    first, second, third = _http_error(429), _http_error(503), _http_error(500)
+    ex = FailoverExtractor(primary=_extract_raising(first), primary_id="cred_a",
+                           default=_extract_raising(second), default_id="cred_d",
+                           fallback=_extract_raising(third), fallback_id="cred_b")
+
+    with pytest.raises(BothFailed) as caught:
+        ex.extract(title="t", description="d")
+
+    err = caught.value.as_error()
+    assert err["credential_id"] == "cred_a"
+    assert err["message"] == str(first), "the first credential's failure must lead"
+    assert err["also_failed"] == [
+        {"credential_id": "cred_d", "message": str(second)},
+        {"credential_id": "cred_b", "message": str(third)},
+    ]
+
+
+def test_extractor_a_credential_appearing_twice_in_the_chain_is_called_once():
+    primary = _ExtractSpy(exc=_http_error(429))
+    dup, fallback = _ExtractSpy(answer=["dup"]), _ExtractSpy(answer=["fb"])
+    ex = FailoverExtractor(primary=primary, primary_id="cred_a",
+                           default=dup, default_id="cred_a",
+                           fallback=fallback, fallback_id="cred_b")
+
+    assert ex.extract(title="t", description="d") == ["fb"]
+    assert (primary.calls, dup.calls, fallback.calls) == (1, 0, 1)
+
+
+def test_extractor_with_no_default_or_fallback_the_error_surfaces_unchanged():
+    original = _http_error(429)
+    ex = FailoverExtractor(primary=_extract_raising(original), primary_id="cred_a")
+
+    with pytest.raises(Unavailable) as caught:
+        ex.extract(title="t", description="d")
+
+    assert caught.value is original
+
+
+def test_extractor_for_wraps_the_chain_when_a_default_and_fallback_are_configured(db, project):
+    """The CALL site: extractor_for must build the same chain resolve_chat builds for chat.
+    A pure FailoverExtractor with thorough unit tests and no wiring would pass everything
+    above while extraction still failed on a dead project model."""
+    own = _cred(db, "cred_own", model="m_own")
+    default = _cred(db, "cred_default", model="m_default")
+    fb = _cred(db, "cred_fb", model="m_fb")
+    db.add(DeploymentConfig(scope="", default_credential_id=default.id,
+                            fallback_credential_id=fb.id))
+    project.credential_id = own.id
+    db.commit()
+
+    ex = platform_svc.extractor_for(db, "p1")
+
+    assert isinstance(ex, FailoverExtractor)
+    assert (ex.primary_id, ex.default_id, ex.fallback_id) == (
+        "cred_own", "cred_default", "cred_fb")
+
+
+def test_extractor_for_does_not_wrap_when_no_default_or_fallback_is_set(db, project):
+    own = _cred(db, "cred_own", model="m_own")
+    project.credential_id = own.id
+    db.commit()
+
+    assert not isinstance(platform_svc.extractor_for(db, "p1"), FailoverExtractor)
