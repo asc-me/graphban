@@ -604,12 +604,12 @@ export function DiagramCanvas({
       toBox ? { shape: toBox.shape, box: layout.boxes[edge.to] } : null,
     );
     const faded = Boolean(flow && !connectionInFlow(diagram, flow, edge.from, edge.to, closed));
+    // The number belongs to the connection in the step's direction only:
+    // with a --> b and b --> a, the reverse line is not this step.
     const onStep = Boolean(
       step &&
-        ((representative(diagram, step.from, closed) === edge.from &&
-          representative(diagram, step.to, closed) === edge.to) ||
-          (representative(diagram, step.from, closed) === edge.to &&
-            representative(diagram, step.to, closed) === edge.from)),
+        representative(diagram, step.from, closed) === edge.from &&
+        representative(diagram, step.to, closed) === edge.to,
     );
     return { edge, i, d, faded, onStep, labelBox: edge.label ? labelRect(edge, edge.labelW) : null };
   });
