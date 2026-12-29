@@ -63,15 +63,16 @@ class FakeServer:
             out["standards"] = self.standards
         return out
 
-    def record(self, *, wait, model, ended, detail, question_version=""):
+    def record(self, *, wait, model, ended, detail, question_version="", seat=""):
         q = self.questions[wait]
         if ended == "started":
             # GRPH-3351: a start is recorded as working, not as a try — it costs the question
             # nothing, exactly as the server's record_try treats it.
             self.starts.append({"wait": wait, "model": model, "detail": detail,
-                                "question_version": question_version})
+                                "question_version": question_version, "seat": seat})
             return {"try": None, "working": {"question_version": question_version},
                     "left_to_person": None}
+        self.ended_seats = [*getattr(self, "ended_seats", []), seat]
         if ended == "exited":
             ended = "recommended" if q["recommended"] else "no_recommendation"
         entry = {"n": len(q["tries"]) + 1, "model": model, "ended": ended, "detail": detail}
@@ -243,13 +244,15 @@ def test_a_recommendation_ends_the_tries(tmp_path):
 
 def test_the_watcher_reports_the_start_with_the_model_and_harness(tmp_path):
     """GRPH-3351: when the watcher starts an arbiter it tells the server, with the model and the
-    harness, so the question reads as being looked at. The start costs no try."""
+    harness, so the question reads as being looked at. The start costs no try. It names the id
+    of the seat minted for that child — never the seat's code — so the server can tell this
+    child's "writing" from another attempt's, and the child's ending names the same seat."""
     server = FakeServer()
     procs = []
 
     def start(wait, n, version="", **_):
         p = watcher.spawn_arbiter([sys.executable, "-c", "import time; time.sleep(30)"],
-                                  tmp_path, wait, code="S", seat_id="", key=ARBITER_KEY,
+                                  tmp_path, wait, code="S", seat_id="seat_7", key=ARBITER_KEY,
                                   server="http://x", watcher_key=WATCHER_KEY, model="opus",
                                   adapter="claude", n=n, question_version=version)
         procs.append(p)
@@ -258,12 +261,16 @@ def test_the_watcher_reports_the_start_with_the_model_and_harness(tmp_path):
         assert watcher.cycle_rulings(server, directory=tmp_path, start=start,
                                      log=lambda s: None) == ["GRPH-9"]
         assert server.starts == [{"wait": "GRPH-9", "model": "opus", "detail": "claude",
-                                  "question_version": "v1"}]
+                                  "question_version": "v1", "seat": "seat_7"}]
         assert server.recorded == [] and server.questions["GRPH-9"]["tries"] == []
     finally:
         for p in procs:
             p.kill()
             p.wait()
+    # The child ended: its try is recorded with the seat its start named.
+    assert watcher.reap_arbiters(server, tmp_path, log=lambda s: None) == ["GRPH-9"]
+    assert server.ended_seats == ["seat_7"]
+    assert len(server.starts) == 1, "an ending is not a start"
 
 
 def test_a_start_report_that_did_not_land_is_logged_and_the_child_still_runs(tmp_path):
@@ -604,8 +611,10 @@ def test_the_server_view_sends_the_version_with_the_try():
             sent.update(kw)
             return {"try": {}}
     watcher.ArbiterServerView(C(), project="core").record(
-        wait="GRPH-9", model="opus", ended="exited", detail="", question_version="v1")
+        wait="GRPH-9", model="opus", ended="exited", detail="", question_version="v1",
+        seat="seat_7")
     assert sent["question_version"] == "v1" and sent["project_id"] == "core"
+    assert sent["seat"] == "seat_7"  # GRPH-3351: the attempt's seat reaches the wire
 
 
 def test_a_host_that_cannot_read_a_start_token_starts_no_arbiter(tmp_path, monkeypatch):
