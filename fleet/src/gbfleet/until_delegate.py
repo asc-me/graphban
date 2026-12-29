@@ -776,6 +776,7 @@ def _spawn_one(
             str(last.get("item") or seat.item or ""),
             str(last.get("branch") or ""),
             str(last.get("worktree") or ""),
+            str(last.get("reason") or ""),
         )
     if len(wave.spawned) == before and wave.slots_exhausted:
         stalled = dict(wave.slots_exhausted)

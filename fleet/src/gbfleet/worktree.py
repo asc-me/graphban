@@ -3446,16 +3446,35 @@ def prior_branch_of(repo: Path | str, row: dict | None, base: str, item: str = "
 
 
 def _ensure_local_branch(repo: Path, branch: str) -> None:
-    """Make `branch` a local ref, fetching from the remote when that is where it lives."""
+    """Make `branch` a local ref, fetching from the remote when that is where it lives.
+
+    The fetch names its destination ref explicitly (GRPH-3329): a single-branch clone's
+    configured refspec covers only the default branch, so a bare `git fetch <remote>
+    <branch>` there writes FETCH_HEAD and no tracking ref, and the resume read the branch
+    as deleted. The one-shot refspec leaves the clone's configured refspec unchanged.
+    A fetch that failed or timed out is reported as that, not as a branch that is gone.
+    """
     if branch_exists(repo, branch):
         return
     remote = remote_for(repo)
     if remote:
-        _bounded_git(["git", "fetch", "--quiet", remote, branch], repo)
+        proc = _bounded_git(
+            ["git", "fetch", "--quiet", remote,
+             f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"], repo)
         tracking = f"refs/remotes/{remote}/{branch}"
-        if _git(repo, "rev-parse", "--verify", "--quiet", tracking, check=False).strip():
+        if proc.returncode == 0 and _git(
+                repo, "rev-parse", "--verify", "--quiet", tracking, check=False).strip():
             _git(repo, "branch", branch, f"{remote}/{branch}")
             return
+        detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:200]
+        if proc.returncode != 0 and "couldn't find remote ref" in detail.lower():
+            raise ResumeFailed(
+                f"{branch} is gone locally and not on the remote; not resuming"
+            )
+        raise ResumeFailed(
+            f"{branch} could not be fetched from {remote} "
+            f"({detail or 'the tracking ref did not appear'}); not resuming"
+        )
     raise ResumeFailed(
         f"{branch} is gone locally and not on the remote; not resuming"
     )
@@ -3794,7 +3813,11 @@ def refresh_ref(repo: Path | str, remote: str, ref: str) -> bool:
     if not remote or not ref.startswith(f"{remote}/"):
         return False
     branch = ref.split("/", 1)[1]
-    proc = _bounded_git(["git", "fetch", "--quiet", remote, branch], repo)
+    # Explicit destination: a single-branch clone's refspec covers only the default
+    # branch, and `ref` may be a non-default base (GRPH-3329).
+    proc = _bounded_git(
+        ["git", "fetch", "--quiet", remote,
+         f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"], repo)
     return proc.returncode == 0
 
 
@@ -3815,7 +3838,12 @@ def resolve_base(repo: Path | str, remote: str, branch: str) -> str:
             f"--base {branch}: repository has no remote to resolve it against"
         )
     ref = f"{remote}/{branch}"
-    proc = _bounded_git(["git", "fetch", "--quiet", remote, branch], repo)
+    # Explicit destination: a single-branch clone's refspec covers only the default
+    # branch, so a non-default `--base` fetched by bare name writes FETCH_HEAD only
+    # and the tracking-ref probe below would read it as missing (GRPH-3329).
+    proc = _bounded_git(
+        ["git", "fetch", "--quiet", remote,
+         f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"], repo)
     if proc.returncode != 0:
         raise BaseBranchNotFound(
             f"--base {branch}: could not fetch {ref} from {remote} "
