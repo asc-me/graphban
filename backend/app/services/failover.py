@@ -1,4 +1,7 @@
-"""Failing over to a second credential, and saying which one answered (PRD-25 S3, D-h).
+"""Failing over along a credential chain, and saying which one answered (PRD-25 S3, D-h).
+
+The chain is the chosen model, then the deployment default, then the marked fallback
+(GRPH-3326): a model that stops answering must not skip the default the operator designated.
 
 **Failover is about the response in hand, never about a provider's future.** There is no attempt
 to tell "permanently broken" from "temporarily throttled" — that is a judgement nobody can make
@@ -36,23 +39,25 @@ def is_retryable(exc: BaseException) -> bool:
 
 
 class BothFailed(Exception):
-    """Primary and fallback both failed.
+    """Every credential in the chain failed.
 
-    **The primary's failure leads and the fallback's sits under its own key.** The operator
-    configured the default; that is the failure they must act on, and it belongs in the
-    ordinary message field every existing log and alert path already reads.
+    **The first credential's failure leads and each later one sits under its own key.** The
+    operator configured the first credential; that is the failure they must act on, and it
+    belongs in the ordinary message field every existing log and alert path already reads.
 
     They are NOT concatenated. A single string is what a downstream logger would flatten them
     into, and then nobody can tell which credential produced which half — the shape is the
-    guarantee, not the wording.
+    guarantee, not the wording. `also_failed` carries one `{credential_id, message}` entry
+    per later credential, in the order they were tried (GRPH-3326).
     """
 
     def __init__(self, primary: BaseException, primary_id: str,
-                 fallback: BaseException, fallback_id: str) -> None:
+                 others: list[tuple[str, BaseException]]) -> None:
         self.primary = primary
         self.primary_id = primary_id
-        self.fallback = fallback
-        self.fallback_id = fallback_id
+        self.others = list(others)
+        #: The last credential tried, kept under the two-credential names callers read.
+        self.fallback_id, self.fallback = self.others[-1]
         super().__init__(str(primary))
 
     @property
@@ -64,16 +69,19 @@ class BothFailed(Exception):
             "code": "provider_failed",
             "message": str(self.primary),
             "credential_id": self.primary_id,
-            "also_failed": {
-                "credential_id": self.fallback_id,
-                "message": str(self.fallback),
-            },
+            "also_failed": [
+                {"credential_id": cid, "message": str(exc)}
+                for cid, exc in self.others
+            ],
         }
 
 
 @dataclass
 class FailoverChat:
-    """A `ChatModel` that tries the fallback when the primary fails retryably.
+    """A `ChatModel` that walks a chain when a credential fails retryably (GRPH-3326).
+
+    The order is the owner's rule: the chosen model, then the deployment default, then the
+    marked fallback. A credential that appears twice in the chain is called once.
 
     Wrapping the model rather than the resolution is deliberate: failover is a property of the
     CALL, and resolution has already finished by the time a 429 exists. It also means every
@@ -84,12 +92,25 @@ class FailoverChat:
     primary_id: str
     fallback: ChatModel | None = None
     fallback_id: str = ""
+    #: The scope default, tried between the primary and the fallback.
+    default: ChatModel | None = None
+    default_id: str = ""
     #: The credential that produced the last answer. Empty until a call has been made.
     answered_by: str = ""
-    #: Whether the last answer came from the fallback.
+    #: Whether the last answer came from a credential other than the primary.
     failed_over: bool = False
     #: Every failure seen, for a caller that wants to report a degraded-but-working state.
     failures: list = field(default_factory=list)
+
+    def _chain(self) -> list[tuple[str, ChatModel]]:
+        chain = [(self.primary_id, self.primary)]
+        seen = {self.primary_id}
+        for cid, model in ((self.default_id, self.default),
+                           (self.fallback_id, self.fallback)):
+            if model is not None and cid not in seen:
+                chain.append((cid, model))
+                seen.add(cid)
+        return chain
 
     def chat(self, *, system: str, context: str, question: str,
              temperature: float | None = None) -> str:
@@ -98,29 +119,29 @@ class FailoverChat:
             kwargs["temperature"] = temperature
 
         self.failed_over = False
-        try:
-            answer = self.primary.chat(**kwargs)
-        except Exception as exc:  # noqa: BLE001 — classified immediately below
-            self.failures.append((self.primary_id, exc))
-            if self.fallback is None or not is_retryable(exc):
-                # Terminal, or nothing to fall over to. The original error survives INTACT —
-                # not wrapped, not reworded — because a caller that already handles it must
-                # keep handling it the same way.
-                self.answered_by = ""
-                raise
-            logger.warning(
-                "credential %s failed retryably (%s); trying fallback %s",
-                self.primary_id, exc, self.fallback_id,
-            )
+        chain = self._chain()
+        failed: list[tuple[str, BaseException]] = []
+        for position, (cid, model) in enumerate(chain):
             try:
-                answer = self.fallback.chat(**kwargs)
-            except Exception as second:  # noqa: BLE001
-                self.failures.append((self.fallback_id, second))
-                self.answered_by = ""
-                raise BothFailed(exc, self.primary_id, second, self.fallback_id) from second
-            self.answered_by = self.fallback_id
-            self.failed_over = True
+                answer = model.chat(**kwargs)
+            except Exception as exc:  # noqa: BLE001 — classified immediately below
+                self.failures.append((cid, exc))
+                failed.append((cid, exc))
+                if not is_retryable(exc):
+                    # A terminal error takes precedence even after earlier retries.
+                    self.answered_by = ""
+                    raise
+                if position == len(chain) - 1:
+                    # Only an exhausted chain of retryable failures needs an aggregate.
+                    self.answered_by = ""
+                    if len(failed) == 1:
+                        raise
+                    raise BothFailed(failed[0][1], failed[0][0], failed[1:]) from exc
+                logger.warning(
+                    "credential %s failed retryably (%s); trying %s",
+                    cid, exc, chain[position + 1][0],
+                )
+                continue
+            self.answered_by = cid
+            self.failed_over = position > 0
             return answer
-
-        self.answered_by = self.primary_id
-        return answer
