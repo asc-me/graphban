@@ -1861,3 +1861,56 @@ def test_an_idea_under_another_prd_s_newer_draft_is_still_edited_and_linked_as_t
     # With no idea left, an idea save is refused naming the draft's PRD.
     with pytest.raises(errors.Validation, match="linked to a PRD"):
         _idea(db, pid, "## Flow\nno idea here")
+
+
+# ---- GRPH-3262 (PRD-156): the type tag must fit the drawing to link as a spec ----
+
+
+def _mm(inner):
+    return "```mermaid\n" + inner + "```\n"
+
+
+_FLOW = "flowchart LR\n  A-->B\n"
+_MINDMAP = "mindmap\n  root((x))\n"
+
+
+def test_a_mixed_document_is_refused_a_link_and_links_once_the_mind_map_is_removed(db, pid):
+    """Acceptance: a flowchart tagged User flow plus a mind map is refused a link; the
+    flowchart alone links once the mind map is moved out."""
+    mixed = "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW) + _mm(_MINDMAP)
+    _idea(db, pid, mixed)
+    prd = prd_svc.create_prd(db, title="Mixed spec", project_id=pid, body=BODY)
+    with pytest.raises(errors.Validation, match="mind map"):
+        docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    # The refusal left the idea an idea: nothing was adopted.
+    assert all(r.status == docs.IDEA for r in _history(db, pid, "auth-flow"))
+
+    _idea(db, pid, "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW))
+    linked = docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    assert linked["status"] == docs.DRAFT and linked["prd_id"] == prd.id
+
+
+def test_the_same_flowchart_links_only_with_a_spec_type_tag(db, pid):
+    """Acceptance: no tag, Freeform and an unknown tag are each refused a link; User flow
+    is accepted. A missing tag is never a spec type."""
+    prd = prd_svc.create_prd(db, title="Tag gate", project_id=pid, body=BODY)
+    for inner in (_FLOW, "%% type: freeform\n" + _FLOW, "%% type: bogus\n" + _FLOW):
+        _idea(db, pid, "## Flow\n" + _mm(inner), slug="gate")
+        with pytest.raises(errors.Validation):
+            docs.link_spec(db, project_id=pid, slug="gate", prd_id=prd.id)
+    _idea(db, pid, "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW), slug="gate")
+    linked = docs.link_spec(db, project_id=pid, slug="gate", prd_id=prd.id)
+    assert linked["status"] == docs.DRAFT and linked["prd_id"] == prd.id
+
+
+def test_put_draft_refuses_an_idea_only_body(db, pid):
+    """The draft write is gated too: a mind-map body cannot start a spec from a PRD."""
+    prd = prd_svc.create_prd(db, title="Draft gate", project_id=pid, body=BODY)
+    with pytest.raises(errors.Validation, match="mind map"):
+        docs.put_document(db, project_id=pid, kind="system_spec",
+                          body="## Flow\n" + _mm(_MINDMAP), title="Mind", slug="draft-gate",
+                          prd_id=prd.id, created_by=PERSON)
+    ok = docs.put_document(db, project_id=pid, kind="system_spec",
+                           body="## Flow\n" + _mm("%% type: user-flow\n" + _FLOW),
+                           title="Flow", slug="draft-gate", prd_id=prd.id, created_by=PERSON)
+    assert ok["status"] == docs.DRAFT

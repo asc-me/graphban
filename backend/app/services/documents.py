@@ -425,6 +425,22 @@ def _check_base(slug: str, current: str, base: str) -> None:
             hint="a save names the version it was based on; read the newer version and save again")
 
 
+def _refuse_idea_only(slug: str, body: str) -> None:
+    """A system spec linked to a PRD holds no idea-only diagram (GRPH-3262, P156). A mind
+    map, a freeform sketch, a block with no tag or a tag nobody knows (both Freeform), or a
+    tag that does not fit the drawing keeps the whole document an idea. The refusal names
+    the block and its type. An idea with no PRD is never gated: it may hold any diagram."""
+    from app.services.diagrams import idea_only_blocks
+
+    bad = idea_only_blocks(body)
+    if bad:
+        b = bad[0]
+        raise errors.Validation(
+            f"{slug} cannot be linked as a spec: block {b['block']} {b['reason']}",
+            hint="move the idea-only diagram to an idea of its own, or tag the block with a "
+                 "type that fits the drawing and can be a spec")
+
+
 def _version_key(label: str) -> tuple[int, int]:
     """`major.minor` as a comparable pair. Empty is (0, 0): a draft with no approved
     base is older than any approved version."""
@@ -524,6 +540,8 @@ def _adopt_ideas(rows: list[Document], prd: Prd) -> Document:
     """
     lock = _newest_lock(rows)
     ideas = _idea_rows(rows)
+    if ideas:
+        _refuse_idea_only(rows[0].slug, body_text(ideas[-1]))
     for row in ideas:
         row.prd_id = prd.id
         row.status = DRAFT
@@ -573,6 +591,7 @@ def _open_draft(
     An empty body copies the source's text (a link with no edit yet).
     """
     text = body if (body or "").strip() else body_text(source)
+    _refuse_idea_only(slug, text)
     doc = Document(
         id=new_id(), project_id=prd.project_id, kind=SYSTEM_SPEC,
         title=title or source.title, slug=slug, screen=slug, prd_id=prd.id,
@@ -723,6 +742,7 @@ def put_draft(
                 current.title = title
             db.commit()
             return to_dict(current)
+    _refuse_idea_only(slug, body)
     doc = Document(
         id=new_id(), project_id=project_id, kind=SYSTEM_SPEC,
         title=title or current.title, slug=slug, screen=slug, prd_id=prd.id,
