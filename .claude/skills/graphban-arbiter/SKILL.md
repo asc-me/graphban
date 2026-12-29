@@ -74,6 +74,8 @@ You never do any of these acts yourself: you do not build, review, sign off, sen
 
 ## The recommendation
 
+When you begin writing your recommendation, `heartbeat` with `status="writing recommendation"` and no `id` (pass the `agent_id` you registered with). Repeat it while you write. The person on Triage then sees the arbiter is writing, not just looking. The watcher already recorded that you started; you do not report the start yourself.
+
 One `recommend_ruling` call on your question, on its current version:
 
 - `wait`: the question.

@@ -289,14 +289,16 @@ def for_item(db: Session, item: Item, rows: list[Ruling] | None = None) -> list[
 def current_for_person(db: Session, item: Item, rows: list[Ruling] | None = None) -> dict:
     """What the Triage row shows beside the question: this version's recommendation (hidden when
     answer-first and still open), the arbiter's tries and why it left the question to the
-    person. Only the current version of the question is shown."""
+    person, and whether an arbiter is working on it now (GRPH-3351). Only the current version of
+    the question is shown."""
     version = question_version(item)
     out = [r for r in for_item(db, item, rows) if r["question_version"] == version]
     d = _decision(item)
     left = d.get("arbiter_left_to_person")
     return {"question_version": version, "rulings": out, "arbiter_tries": _tries(item, version),
             "arbiter_left_to_person": left if isinstance(left, dict)
-            and left.get("question_version") == version else None}
+            and left.get("question_version") == version else None,
+            "arbiter_working": working_state(db, item)}
 
 
 def _governing_preamble(db: Session, project_id: str):
@@ -420,6 +422,15 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
     except IntegrityError as e:
         raise AlreadyRecommended(
             f"{wait.key} already has a recommendation on this version of the question") from e
+    # GRPH-3351. The recommendation (or decline) is saved: the arbiter's working status ends.
+    # Only touched when one is stored, so a recommendation on a question nobody started an
+    # arbiter for changes nothing else.
+    from sqlalchemy.orm.attributes import flag_modified
+
+    wd = dict(_decision(wait))
+    if wd.pop("arbiter_working", None) is not None:
+        wait.decision = wd
+        flag_modified(wait, "decision")
     db.commit()
     return {"wait": wait.key, "ruling": to_dict(row, version), "rulings": for_item(db, wait)}
 
@@ -446,6 +457,20 @@ LEFT_TO_PERSON = ("{n} arbiter tries on this version of the question ended witho
 #: so the first one is final: the person reads why on the Triage page, where a try's `detail`
 #: is not shown.
 COULD_NOT_START = "The arbiter could not start{why}; it is left to the person"
+
+#: GRPH-3351. The event a watcher sends when it STARTS an arbiter child — not an ending. It
+#: records `decision.arbiter_working` (the question reads as being looked at) and costs no try.
+START_EVENT = "started"
+#: How long a started arbiter reads as working before it expires on its own (GRPH-3351). The
+#: watcher stops its child at the same limit (`gbfleet.watcher.ARBITER_LIMIT`, owner decision
+#: 2026-12-25); a backend test pins the two equal. A child that dies or never reports back stops
+#: reading as working once this passes, with nobody having to clear it.
+WORKING_SECONDS = 15 * 60
+#: The status an arbiter heartbeats when it begins writing its recommendation (GRPH-3351). The
+#: skill instructs it; a live arbiter agent reporting it turns the stored "looking" into
+#: "writing" on reads. Matched as a prefix, so "writing recommendation" and "writing the answer"
+#: both read as writing.
+WRITING_STATUS_PREFIX = "writing"
 
 
 class ArbiterTryRefused(RulingRefused):
@@ -521,10 +546,20 @@ def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
 
 
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
-               detail: str = "", question_version: str = "") -> dict:
+               detail: str = "", question_version: str = "", seat: str = "") -> dict:
     """Record one arbiter child on the question it ran for: its model, the asker's model beside
     it, and how it ended. The last try on a version that left no recommendation, and one that
     never started, also record `decision.arbiter_left_to_person` with why. Touches nothing but `decision`.
+
+    `ended=START_EVENT` is the watcher saying it STARTED a child (GRPH-3351), not an ending: it
+    writes `decision.arbiter_working` (the question reads as being looked at, with the start
+    time, the model and the harness carried in `detail`) and appends no try, so a start costs the
+    question nothing. A terminal ending clears that working status on the version it ran on.
+
+    `seat` is the id of the seat the watcher minted for that one child — an id, never the seat's
+    code. The start stores it, and it is what binds "writing" to this attempt: only the agent
+    registered on the key limited to that seat and this question turns the status to writing
+    (`_arbiter_writing`). An ending that names a seat ends only the status its own child started.
 
     The try counts on `question_version`, the version the child was started for, so an edit
     while it ran neither costs the new version a try nor turns a recommendation made on the old
@@ -537,8 +572,8 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     from app.models import utcnow
 
     ended = (ended or "").strip().lower()
-    if ended not in TRY_ENDINGS:
-        raise ArbiterTryRefused(f"`ended` is one of {', '.join(TRY_ENDINGS)}")
+    if ended != START_EVENT and ended not in TRY_ENDINGS:
+        raise ArbiterTryRefused(f"`ended` is one of {', '.join(TRY_ENDINGS)} or {START_EVENT!r}")
     try:
         found = waits_svc._get(db, wait_ref)
     except Exception as e:  # noqa: BLE001 - the router answers 404 the same way for both
@@ -553,11 +588,41 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     try:
         wait = db.execute(select(Item).where(Item.id == found.id).with_for_update()
                           .execution_options(populate_existing=True)).scalar_one()
-        version = (question_version or "").strip()[:64] or _version_of(wait)
+        current_version = _version_of(wait)
+        version = (question_version or "").strip()[:64] or current_version
+        if ended == START_EVENT:
+            # GRPH-3351. The watcher started a child: the question reads as being looked at,
+            # with the start time, the model and the harness (`detail`). No try is appended, so
+            # a start costs the question nothing. An older watcher never sends this, and the
+            # question then reads as it does today. A version already carrying a recommendation
+            # is not working — nothing to look at.
+            # A delayed start for an edited-away question must leave the current child's
+            # status intact. Compare against the version re-read under the lock.
+            working = None
+            if version == current_version and not _has_ruling(db, wait, version):
+                working = {"question_version": version, "started_at": utcnow().isoformat(),
+                           "model": model, "harness": detail, "limit_seconds": WORKING_SECONDS}
+                # The seat stays server-side: reads carry the phase it decides, never the id.
+                d = dict(_decision(wait))
+                d["arbiter_working"] = {**working, "seat": (seat or "").strip()[:64]}
+                wait.decision = d
+                flag_modified(wait, "decision")
+            db.commit()
+            return {"wait": wait.key, "try": None, "working": working, "left_to_person": None}
         recommended = _has_ruling(db, wait, version)
         if ended == "exited":
             ended = "recommended" if recommended else "no_recommendation"
         d = dict(_decision(wait))
+        # GRPH-3351. The attempt ended: the working status it carried ends with it, on the
+        # version it ran on. A start on a newer version (the question was edited) is left alone,
+        # and so is one another child started: an ending that names its seat ends only the
+        # status stored for that seat. An ending with no seat (an older watcher) ends the
+        # version's status, as does one on a start that stored none.
+        working = d.get("arbiter_working")
+        ended_seat = (seat or "").strip()[:64]
+        if isinstance(working, dict) and working.get("question_version") == version and (
+                not ended_seat or not working.get("seat") or working["seat"] == ended_seat):
+            d.pop("arbiter_working", None)
         tries = list(d.get("arbiter_tries") or [])
         entry = {"n": len(_tries(wait, version)) + 1, "question_version": version,
                  "model": model, "asker_model": asker,
@@ -581,6 +646,88 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     left = d.get("arbiter_left_to_person") or {}
     return {"wait": wait.key, "try": entry,
             "left_to_person": left if left.get("question_version") == version else None}
+
+
+def _parse_iso(value):
+    from datetime import datetime, timezone
+
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def _arbiter_writing(db: Session, item: Item, seat: str) -> bool:
+    """Is the arbiter of THIS attempt reporting that it is writing (GRPH-3351)?
+
+    The attempt is the seat the watcher minted for one child and named when it recorded the
+    start. Only an agent registered on the key limited to that seat and this question counts, so
+    another attempt on the same question — an earlier child still heartbeating, or one started
+    for a version the question has since left — never turns this start into writing. Binding by
+    seat rather than by time also means the order of the child's first heartbeat and the
+    watcher's start report does not matter: the watcher spawns the child before it reports the
+    start, and a child that was already writing when the report landed reads as writing.
+
+    The child heartbeats the status the skill names; only a status renewed within the presence
+    TTL counts, so a child that died after saying "writing" does not keep the question reading
+    as writing. A start that named no seat cannot be bound to an agent and reads as looking."""
+    from app.models import ApiKey
+    from app.services import fleet as fleet_svc
+
+    if not seat:
+        return False
+    agents = db.scalars(select(Agent).join(ApiKey, Agent.api_key_id == ApiKey.id)
+                        .where(ApiKey.arbiter_question_id == item.id,
+                               ApiKey.arbiter_seat_id == seat)).all()
+    return any(fleet_svc.status_state(agent) == "reported"
+               and (agent.status_text or "").strip().lower().startswith(WRITING_STATUS_PREFIX)
+               for agent in agents)
+
+
+def working_state(db: Session | None, item: Item, *, now=None) -> dict | None:
+    """The arbiter's live status on this question (GRPH-3351), or None when it is not working.
+
+    Derived on every read, never stored as a flag to clear: the question reads as working only
+    while the stored start is on the CURRENT version, the question is unanswered, no
+    recommendation or decline is saved on it, and the time limit has not passed. So an edited
+    question drops the old version's status, a saved recommendation ends it, and a child that
+    dies or never reports back stops reading as working once its limit passes — nobody clears it.
+
+    `phase` is "looking" until the arbiter of this attempt reports it is writing, then
+    "writing". The attempt is the seat the start named (`_arbiter_writing`), so a new start
+    after an edit or a restart does not inherit another attempt's writing, whichever of the two
+    reported last. The status carries only the start time, model, harness and phase: never the
+    seat, the recommendation, nor whether one exists while it is held back until the person
+    answers. `db` may be None on a detached read; the version and expiry checks still apply, the
+    ruling and writing checks need a session.
+    """
+    from datetime import datetime, timezone
+
+    w = _decision(item).get("arbiter_working")
+    if not isinstance(w, dict):
+        return None
+    version = question_version(item)
+    if w.get("question_version") != version or _answered(item):
+        return None
+    started = _parse_iso(w.get("started_at"))
+    if started is None:
+        return None
+    limit = w.get("limit_seconds")
+    if not isinstance(limit, (int, float)) or limit <= 0:
+        limit = WORKING_SECONDS
+    now = now or datetime.now(timezone.utc)
+    if (now - started).total_seconds() >= limit:
+        return None
+    if db is not None and _has_ruling(db, item, version):
+        return None
+    seat = w.get("seat") if isinstance(w.get("seat"), str) else ""
+    phase = "writing" if db is not None and _arbiter_writing(db, item, seat) else "looking"
+    return {"question_version": version, "phase": phase, "started_at": w.get("started_at"),
+            "model": w.get("model") or "", "harness": w.get("harness") or "",
+            "limit_seconds": int(limit)}
 
 
 # ---- the person's answer (GRPH-P153 "The person's answer", GRPH-3111) --------------------------

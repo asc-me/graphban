@@ -1106,6 +1106,13 @@ class Item(Base):
         return items.holder_identity(object_session(self), self)
 
     @property
+    def decision_public(self) -> dict | None:
+        """The same decision read as MCP, with live status derived from the current question."""
+        from app.services import waits
+
+        return waits.decision_dict(self)
+
+    @property
     def question_state(self) -> str | None:
         """`checking` | `response_needed` | None (GRPH-P75 D1); `waits.question_state` decides.
         None when detached: serialization must not raise over a field absent on most rows."""

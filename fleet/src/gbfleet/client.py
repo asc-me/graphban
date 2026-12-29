@@ -1544,15 +1544,17 @@ class Graphban:
         return parsed
 
     def post_arbiter_try(self, *, wait: str, model: str, ended: str, detail: str = "",
-                         question_version: str = "", project_id: str = "", timeout: float = 20.0,
-                         strict: bool = False) -> dict | None:
+                         question_version: str = "", seat: str = "", project_id: str = "",
+                         timeout: float = 20.0, strict: bool = False) -> dict | None:
         """Record one arbiter child on its question (GRPH-3110), with the watcher's own key.
         None when it did not land, or with `strict` an ObservationRefused naming the status:
-        the watcher keeps the record and posts it next cycle unless the server refused it."""
+        the watcher keeps the record and posts it next cycle unless the server refused it.
+        `seat` is the id of the seat minted for that child (GRPH-3351), never its code: it is
+        how the server tells this child's "writing" from another attempt's."""
         project = project_id or self.project_id
         return self._post(ARBITER_TRIES_PATH.format(project=project),
                           {"wait": wait, "model": model, "ended": ended, "detail": detail,
-                           "question_version": question_version},
+                           "question_version": question_version, "seat": seat},
                           timeout=timeout, strict=strict)
 
     def post_gitlab_token(self, *, agent_id: str, drain: str = "", scope: str = "",

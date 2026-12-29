@@ -1149,3 +1149,447 @@ def test_a_try_that_timed_out_is_still_tried_again(client, auth, db):
     # Without a detail the sentence still stands alone.
     assert rulings.record_try(db, "core", wait.key, model="", ended="failed_to_start")[
         "left_to_person"]["reason"] == "The arbiter could not start; it is left to the person"
+
+
+# ---- the arbiter's live status (GRPH-3351) ---------------------------------------------------
+
+
+def _start(client, key, wait, *, model="opus", harness="claude", version="", seat=""):
+    body = {"wait": wait.key, "model": model, "ended": "started", "detail": harness}
+    if version:
+        body["question_version"] = version
+    if seat:
+        body["seat"] = seat
+    r = client.post("/api/projects/core/arbiter/tries", headers=key, json=body)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _working_row(client, auth, wait):
+    return [r for r in client.get("/api/projects/core/triage", headers=auth).json()["rows"]
+            if r["id"] == wait.key][0]["decision"]["arbiter_working"]
+
+
+def _item_decision(client, wkey, wait):
+    return _rpc(client, wkey, "get_item_details",
+                {"id": wait.key})["structuredContent"]["decision"]
+
+
+def _rest_decision(client, auth, wait):
+    response = client.get(f"/api/items/{wait.key}", headers=auth)
+    assert response.status_code == 200, response.text
+    return response.json()["decision"]
+
+
+def test_a_start_reads_as_looking_with_the_time_model_and_harness_and_costs_no_try(
+        client, auth, db):
+    """Acceptance: when the watcher starts an arbiter the question reads as being looked at,
+    with the start time, the model and the harness — on the item read and the Triage row — and
+    recording the start uses up none of the question's tries."""
+    wkey = _key(client, auth)
+    key = {"X-API-Key": wkey}
+    _arbiter_on(client, auth)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    version = rulings.question_version(wait)
+    out = _start(client, key, wait)
+    assert out["try"] is None
+    w = out["working"]
+    assert (w["question_version"], w["model"], w["harness"]) == (version, "opus", "claude")
+    assert w["started_at"] and w["limit_seconds"] == rulings.WORKING_SECONDS
+    db.refresh(wait)
+    assert not wait.decision.get("arbiter_tries"), "a start costs no try"
+    wanted = client.get("/api/projects/core/arbiter", headers=key).json()["wanted"]
+    assert [x["id"] for x in wanted] == [wait.key] and wanted[0]["tries"] == []
+    row = _working_row(client, auth, wait)
+    assert (row["phase"], row["model"], row["harness"]) == ("looking", "opus", "claude")
+    assert set(row) == {"question_version", "phase", "started_at", "model", "harness",
+                        "limit_seconds"}, "the status carries no recommendation"
+    assert _item_decision(client, wkey, wait)["arbiter_working"]["phase"] == "looking"
+    assert _rest_decision(client, auth, wait)["arbiter_working"] == row
+
+
+def test_a_live_arbiter_reporting_writing_turns_the_status_to_writing(client, auth, db):
+    """Acceptance: when the arbiter starts writing its recommendation the question reads as
+    being written. A status the child stopped renewing reads as looking again, not writing.
+    The seat the start named is stored server-side and is on neither read."""
+    from datetime import timedelta
+
+    from app.models import ApiKey, User
+
+    wkey = _key(client, auth)
+    key = {"X-API-Key": wkey}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _start(client, key, wait, seat="seat_a")
+    db.refresh(wait)
+    assert wait.decision["arbiter_working"]["seat"] == "seat_a"
+    uid = db.query(User).filter(User.email == "alex@ascme-labs.com").one().id
+    db.add(ApiKey(id="k_arb", user_id=uid, project_id="core", name="arbiter", prefix="gb_sk_x",
+                  hashed_key="x", scopes=["read", "write"], arbiter_question_id=wait.id,
+                  arbiter_seat_id="seat_a"))
+    db.flush()
+    db.add(Agent(id="GRPH-ARB", project_id="core", number=900, api_key_id="k_arb",
+                 capabilities={"model": "opus"}, status_text="reading the PRD",
+                 status_at=utcnow(), last_seen_at=utcnow()))
+    db.commit()
+    assert rulings.working_state(db, wait)["phase"] == "looking", "not every status is writing"
+    agent = db.get(Agent, "GRPH-ARB")
+    agent.status_text = "writing recommendation"
+    db.commit()
+    assert rulings.working_state(db, wait)["phase"] == "writing"
+    row = _working_row(client, auth, wait)
+    assert row["phase"] == "writing" and "seat" not in row
+    read = _item_decision(client, wkey, wait)["arbiter_working"]
+    assert read["phase"] == "writing" and "seat" not in read
+    agent.status_at = utcnow() - timedelta(seconds=10000)  # the child stopped reporting
+    db.commit()
+    assert rulings.working_state(db, wait)["phase"] == "looking"
+
+
+def test_a_start_that_names_no_seat_reads_as_looking_whoever_reports_writing(client, auth, db):
+    """Writing is bound to the attempt the start named. A start with no seat names no attempt,
+    so an arbiter on the question reporting writing does not turn it to writing: it cannot be
+    told from another attempt's child."""
+    from app.models import ApiKey, User
+
+    key = {"X-API-Key": _key(client, auth)}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _start(client, key, wait)
+    uid = db.query(User).filter(User.email == "alex@ascme-labs.com").one().id
+    for kid, seat in (("k_seated", "seat_a"), ("k_bare", None)):
+        db.add(ApiKey(id=kid, user_id=uid, project_id="core", name="arbiter", prefix=kid,
+                      hashed_key=kid, scopes=["read", "write"], arbiter_question_id=wait.id,
+                      arbiter_seat_id=seat))
+        db.flush()
+        db.add(Agent(id=f"GRPH-{kid}", project_id="core", number=900 + len(kid),
+                     api_key_id=kid, capabilities={"model": "opus"},
+                     status_text="writing recommendation", status_at=utcnow(),
+                     last_seen_at=utcnow()))
+    db.commit()
+    db.refresh(wait)
+    assert rulings.working_state(db, wait)["phase"] == "looking"
+    assert _working_row(client, auth, wait)["phase"] == "looking"
+
+
+def test_the_status_ends_when_the_recommendation_is_saved(client, auth, db):
+    """Acceptance: the status ends when the recommendation is saved."""
+    key = {"X-API-Key": _key(client, auth)}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _start(client, key, wait)
+    db.refresh(wait)
+    assert rulings.working_state(db, wait) is not None
+    db.add(Agent(id="GRPH-A9", project_id="core", number=9, capabilities={"model": "opus"}))
+    db.commit()
+    rulings.recommend(db, wait.key, agent="GRPH-A9", option="postgres", reason="one store",
+                      nothing_recorded=True)
+    db.refresh(wait)
+    assert "arbiter_working" not in wait.decision
+    assert rulings.working_state(db, wait) is None
+
+
+def test_the_status_ends_when_the_arbiter_declines(client, auth, db):
+    """Acceptance: the status ends when the decline is saved."""
+    key = {"X-API-Key": _key(client, auth)}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _start(client, key, wait)
+    db.refresh(wait)
+    assert rulings.working_state(db, wait) is not None
+    db.add(Agent(id="GRPH-A9", project_id="core", number=9, capabilities={"model": "opus"}))
+    db.commit()
+    rulings.recommend(db, wait.key, agent="GRPH-A9", kind="decline", reason="a person's alone")
+    db.refresh(wait)
+    assert "arbiter_working" not in wait.decision
+    assert rulings.working_state(db, wait) is None
+
+
+def test_the_status_ends_when_the_attempt_ends_for_any_other_reason(client, auth, db):
+    """Acceptance: the status ends when the attempt ends for any other reason (a timed-out or
+    exited try recorded by the watcher)."""
+    key = {"X-API-Key": _key(client, auth)}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _start(client, key, wait)
+    db.refresh(wait)
+    assert rulings.working_state(db, wait) is not None
+    client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "timed_out"})
+    db.refresh(wait)
+    assert "arbiter_working" not in wait.decision
+    assert rulings.working_state(db, wait) is None
+
+
+def test_a_child_that_never_reports_back_stops_reading_as_working_at_its_limit(client, auth, db):
+    """Acceptance: an arbiter that dies or never reports back stops reading as working once its
+    time limit has passed, with no one having to clear it."""
+    from datetime import timedelta
+
+    key = {"X-API-Key": _key(client, auth)}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _start(client, key, wait)
+    db.refresh(wait)
+    started = rulings._parse_iso(wait.decision["arbiter_working"]["started_at"])
+    limit = rulings.WORKING_SECONDS
+    assert rulings.working_state(
+        db, wait, now=started + timedelta(seconds=limit - 1)) is not None
+    assert rulings.working_state(db, wait, now=started + timedelta(seconds=limit)) is None
+    # The record is still stored — the read derives the end; nobody cleared it.
+    assert "arbiter_working" in wait.decision
+
+
+def test_an_edited_question_does_not_show_the_old_versions_status(client, auth, db):
+    """Acceptance: a question edited while the arbiter works does not show the old version's
+    status."""
+    wkey = _key(client, auth)
+    key = {"X-API-Key": wkey}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    old = rulings.question_version(wait)
+    _start(client, key, wait, version=old)
+    db.refresh(wait)
+    assert rulings.working_state(db, wait) is not None
+    wait.decision = {**wait.decision, "question": "Which store, now?"}
+    db.commit()
+    assert rulings.working_state(db, wait) is None
+    assert _working_row(client, auth, wait) is None
+    assert "arbiter_working" not in _item_decision(client, wkey, wait)
+    assert "arbiter_working" not in _rest_decision(client, auth, wait)
+
+
+def test_a_delayed_start_for_an_edited_question_preserves_the_current_start(client, auth, db):
+    key = {"X-API-Key": _key(client, auth)}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    old = rulings.question_version(wait)
+    wait.decision = {**wait.decision, "question": "Which store, now?"}
+    db.commit()
+    current = rulings.question_version(wait)
+    _start(client, key, wait, version=current, seat="seat_b")
+    row = _working_row(client, auth, wait)
+    assert row["phase"] == "looking" and row["question_version"] == current
+
+    late = _start(client, key, wait, version=old, seat="seat_a")
+    assert _working_row(client, auth, wait) == row
+    assert late["working"] is None and late["try"] is None
+    db.refresh(wait)
+    assert wait.decision["arbiter_working"]["seat"] == "seat_b"
+    assert not wait.decision.get("arbiter_tries")
+
+
+def test_an_older_watcher_that_reports_no_start_leaves_the_question_as_today(client, auth, db):
+    """Acceptance: an older watcher that reports no start leaves the question reading as it does
+    today, not as working."""
+    wkey = _key(client, auth)
+    key = {"X-API-Key": wkey}
+    _arbiter_on(client, auth)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    # An older watcher records only the ending, never a start.
+    client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "timed_out"})
+    assert rulings.working_state(db, wait) is None
+    assert _working_row(client, auth, wait) is None
+    assert "arbiter_working" not in _item_decision(client, wkey, wait)
+
+
+def test_the_status_never_reveals_a_held_back_recommendation(client, auth, db):
+    """Acceptance: the status never reveals the recommendation, nor whether there is one while
+    it is held back until the person answers. Once one is saved the status is gone — and even a
+    stale stored start (a write race) cannot resurrect it beside a saved recommendation."""
+    key = {"X-API-Key": _key(client, auth)}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _start(client, key, wait)
+    db.add(Agent(id="GRPH-A9", project_id="core", number=9, capabilities={"model": "opus"}))
+    db.commit()
+    rulings.recommend(db, wait.key, agent="GRPH-A9", option="postgres", reason="one store",
+                      nothing_recorded=True)
+    db.refresh(wait)
+    wait.decision = {**wait.decision, "arbiter_working": {
+        "question_version": rulings.question_version(wait), "started_at": utcnow().isoformat(),
+        "model": "opus", "harness": "claude", "limit_seconds": rulings.WORKING_SECONDS}}
+    db.commit()
+    assert rulings.working_state(db, wait) is None
+    assert _working_row(client, auth, wait) is None
+
+
+def _real_children(client, wkey):
+    """`child(wait)` mints one arbiter child the way the watcher does — the real gbfleet client
+    and `Minter` against this app: a seat, the key limited to that seat and the question, and an
+    agent registered on it through the real MCP dispatcher. Returns `(seat_id, key, agent_id)`.
+    Each call is a distinct attempt on a distinct key. `started(wait, seat)` is the watcher's
+    own start report, `ArbiterServerView.record` through the real client to the real route."""
+    import sys
+    from pathlib import Path
+
+    import httpx
+
+    src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from gbfleet import watcher
+    from gbfleet.client import Graphban
+
+    class _Bridge(httpx.BaseTransport):
+        def handle_request(self, request):
+            headers = {k: v for k, v in request.headers.items()
+                       if k.lower() not in {"host", "content-length"}}
+            sent = client.request(request.method, request.url.path, content=request.content,
+                                  headers=headers)
+            return httpx.Response(sent.status_code, content=sent.content, headers={
+                "content-type": sent.headers.get("content-type", "application/json")})
+
+    gb = Graphban(base_url="http://testserver", api_key=wkey,
+                  allowed=watcher.WATCHER_TOOLS, project_id="core", transport=_Bridge())
+    minter = watcher.Minter(gb, label="gbfleet until --on ruling-wanted")
+
+    def child(wait):
+        code, seat_id, akey = minter.arbiter_credentials(wait.key, project="core")
+        me = _rpc(client, akey, "register_agent", {
+            "label": "arbiter", "enrolment_code": code,
+            "capabilities": {"vendor": "anthropic", "model": "opus"}})["structuredContent"]
+        return seat_id, akey, me["agent_id"]
+
+    def started(wait, seat):
+        got = watcher.ArbiterServerView(gb, project="core").record(
+            wait=wait.key, model="opus", ended="started", detail="claude",
+            question_version=rulings.question_version(wait), seat=seat)
+        assert got["try"] is None and got["working"], got
+    return child, started
+
+
+def _writing(client, akey, agent_id):
+    """The heartbeat the skill names: no id (an arbiter holds no item), a writing status."""
+    hb = _rpc(client, akey, "heartbeat", {"agent_id": agent_id,
+                                          "status": "writing recommendation"})
+    assert not hb.get("isError"), hb
+
+
+def _phases(client, auth, wkey, wait):
+    """`(Triage row phase, item read phase)`: the two reads the status is on."""
+    return (_working_row(client, auth, wait)["phase"],
+            _item_decision(client, wkey, wait)["arbiter_working"]["phase"])
+
+
+def test_the_real_arbiter_heartbeat_turns_the_status_to_writing(client, auth, db):
+    """GRPH-3351, the real path: the watcher records the start with its child's seat, the
+    arbiter child registers on its question-only key and heartbeats that it is writing (the call
+    the skill names), and the Triage row and item read turn from looking to writing — then the
+    status ends when it recommends. Drives the real MCP heartbeat and its arbiter-key authz, not
+    a stored status."""
+    wkey = _key(client, auth, scopes=("read", "write", "gate"))
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _arbiter_on(client, auth)
+    child, started = _real_children(client, wkey)
+    seat, akey, me = child(wait)
+    started(wait, seat)  # the watcher's report, through the real gbfleet client
+    assert _phases(client, auth, wkey, wait) == ("looking", "looking")
+    _writing(client, akey, me)
+    assert _phases(client, auth, wkey, wait) == ("writing", "writing")
+    assert _rest_decision(client, auth, wait)["arbiter_working"] == _working_row(client, auth, wait)
+    rec = _rpc(client, akey, "recommend_ruling", {
+        "wait": wait.key, "agent_id": me, "option": "postgres", "reason": "one store",
+        "nothing_recorded": True})
+    assert not rec.get("isError"), rec
+    assert _working_row(client, auth, wait) is None
+    assert "arbiter_working" not in _rest_decision(client, auth, wait)
+
+
+def test_a_child_already_writing_when_its_start_is_recorded_reads_as_writing(client, auth, db):
+    """The watcher spawns the child before it reports the start (`cycle_rulings`), so the
+    child's first writing heartbeat can land first. The status is bound to the child's seat, not
+    to which of the two arrived first: once the start is recorded it reads as writing."""
+    wkey = _key(client, auth, scopes=("read", "write", "gate"))
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _arbiter_on(client, auth)
+    child, started = _real_children(client, wkey)
+    seat, akey, me = child(wait)
+    _writing(client, akey, me)  # before the watcher's start report
+    assert _working_row(client, auth, wait) is None, "no start recorded: not working"
+    started(wait, seat)
+    assert _phases(client, auth, wkey, wait) == ("writing", "writing")
+
+
+def test_an_edited_questions_new_start_ignores_the_old_attempts_writing(client, auth, db):
+    """Acceptance: a question edited while the arbiter works does not show the old version's
+    status — nor the old attempt's writing on the new version's start, in either order. Two
+    real children on distinct keys: A started on the first version, B on the edited one."""
+    wkey = _key(client, auth, scopes=("read", "write", "gate"))
+    key = {"X-API-Key": wkey}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _arbiter_on(client, auth)
+    child, _ = _real_children(client, wkey)
+    seat_a, key_a, a = child(wait)
+    _start(client, key, wait, seat=seat_a, version=rulings.question_version(wait))
+    _writing(client, key_a, a)  # A was writing before the edit
+    assert _phases(client, auth, wkey, wait) == ("writing", "writing")
+    db.refresh(wait)
+    wait.decision = {**wait.decision, "question": "Which store, now?"}
+    db.commit()
+    db.refresh(wait)
+    assert _working_row(client, auth, wait) is None
+    seat_b, key_b, b = child(wait)
+    assert seat_b != seat_a and key_b != key_a
+    _start(client, key, wait, seat=seat_b, version=rulings.question_version(wait))
+    # A's writing from before B's start is still fresh, and is not B's.
+    assert _phases(client, auth, wkey, wait) == ("looking", "looking")
+    _writing(client, key_a, a)  # ...and A alone renewing it AFTER B's start is not B's either
+    assert _phases(client, auth, wkey, wait) == ("looking", "looking")
+    _writing(client, key_b, b)
+    assert _phases(client, auth, wkey, wait) == ("writing", "writing")
+
+
+def test_a_restart_on_the_same_version_ignores_the_earlier_childs_writing(client, auth, db):
+    """The same question version, two attempts: A is stopped at its limit while still reporting
+    writing, B is started. B reads as looking until B itself writes, and A's ending recorded
+    late — it names A's seat — does not end the status B's start stored."""
+    wkey = _key(client, auth, scopes=("read", "write", "gate"))
+    key = {"X-API-Key": wkey}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _arbiter_on(client, auth)
+    child, _ = _real_children(client, wkey)
+    version = rulings.question_version(wait)
+    seat_a, key_a, a = child(wait)
+    _start(client, key, wait, seat=seat_a, version=version)
+    _writing(client, key_a, a)
+    assert _phases(client, auth, wkey, wait) == ("writing", "writing")
+    seat_b, key_b, b = child(wait)
+    _start(client, key, wait, seat=seat_b, version=version)
+    assert _phases(client, auth, wkey, wait) == ("looking", "looking")
+    _writing(client, key_a, a)
+    assert _phases(client, auth, wkey, wait) == ("looking", "looking")
+    ended = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "timed_out", "question_version": version,
+        "seat": seat_a})
+    assert ended.status_code == 201, ended.text
+    assert _phases(client, auth, wkey, wait) == ("looking", "looking"), \
+        "A's ending is not B's: B is still working"
+    _writing(client, key_b, b)
+    assert _phases(client, auth, wkey, wait) == ("writing", "writing")
+    ended = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "timed_out", "question_version": version,
+        "seat": seat_b})
+    assert ended.status_code == 201, ended.text
+    assert _working_row(client, auth, wait) is None, "B's own ending ends it"
+
+
+def test_the_working_limit_is_the_watchers_arbiter_limit():
+    """The server expires a started arbiter at the same limit the watcher stops its child at, so
+    the two cannot drift (the tools grant is pinned the same way)."""
+    import sys
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from gbfleet import watcher
+
+    assert rulings.WORKING_SECONDS == watcher.ARBITER_LIMIT
