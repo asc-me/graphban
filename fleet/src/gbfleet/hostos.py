@@ -566,22 +566,41 @@ def pid_is_alive(pid: int) -> bool:
     return True
 
 
-def _proc_tool(argv: list[str]) -> subprocess.CompletedProcess | None:
+def _proc_tool(
+    argv: list[str], *, env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess | None:
     """One bounded `ps`/`lsof` ask. None means the question was not answered.
 
     The tool missing, hanging past `PROC_TOOL_TIMEOUT`, or exiting non-zero are all
     the same answer: we could not look. The tool's output is never propagated into
     an exception or an event — command lines and environments can hold secrets
     (GRPH-3294).
+
+    `env` is for the `ps lstart` call only. That rendering follows the reader's
+    timezone and locale, so the start token is read under TZ=UTC and LC_ALL=C
+    (GRPH-3298). The same override on every call is wrong: macOS `lsof` in the C
+    locale writes non-ASCII path bytes as ``\\xNN``, and `process_cwds` then misses
+    a worktree under such a path. Other calls inherit the process environment.
     """
+    kwargs: dict = {}
+    if env is not None:
+        kwargs["env"] = env
     try:
         listed = subprocess.run(
-            argv, capture_output=True, text=True, check=False, timeout=PROC_TOOL_TIMEOUT,
+            argv, capture_output=True, check=False, timeout=PROC_TOOL_TIMEOUT,
+            **kwargs,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
     if listed.returncode != 0:
         return None
+    # A process name can hold bytes that are not valid UTF-8 (the kernel cuts comm
+    # at 15 bytes, possibly inside a character). Decoding strictly raised out of a
+    # host-wide listing and stopped every reap (GRPH-3298).
+    if isinstance(listed.stdout, bytes):
+        listed.stdout = listed.stdout.decode("utf-8", "replace")
+    if isinstance(listed.stderr, bytes):
+        listed.stderr = listed.stderr.decode("utf-8", "replace")
     return listed
 
 
@@ -776,6 +795,15 @@ def process_start_token(pid: int) -> str | None:
     Adoption needs this: `os.kill(pid, 0)` is true of a reused pid too. A missing
     token on a live pid is unadoptable — we cannot tell live from reused (P30 D7).
     A sandbox that refuses `ps`/`wmic` is that case, not a crash.
+
+    The token is tagged with the format it was read in (`utc:` for the normalized
+    `ps lstart`), because the comparison must not change with the reader's timezone
+    or locale (GRPH-3298): this one `ps` runs under TZ=UTC and LC_ALL=C. Other
+    `ps` and `lsof` calls do not — macOS `lsof` in the C locale escapes non-ASCII
+    paths, and a cwd would then miss its worktree. A token in a format the reader
+    cannot compare counts as unknown, not as a reused pid. Roster files written by
+    older supervisors carry untagged `lstart` text; `start_tokens_match` reads them
+    and answers unknown rather than guessing.
     """
     if WINDOWS:
         try:
@@ -790,11 +818,84 @@ def process_start_token(pid: int) -> str | None:
             if line.startswith("CreationDate=") and line.strip() != "CreationDate=":
                 return line.strip()
         return None
-    listed = _proc_tool(["ps", "-o", "lstart=", "-p", str(pid)])
+    listed = _proc_tool(
+        ["ps", "-o", "lstart=", "-p", str(pid)],
+        env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
+    )
     if listed is None:
         return None
     token = listed.stdout.strip()
-    return token or None
+    return "utc:" + token if token else None
+
+
+def _start_token_format(token: str) -> str:
+    for tag in ("proc:", "utc:"):
+        if token.startswith(tag):
+            return tag
+    return "legacy"
+
+
+def start_tokens_match(recorded: str | None, current: str | None) -> bool | None:
+    """Whether two start tokens name the same process. None when they cannot be compared.
+
+    True/False only for two tokens in the same format; a missing token, or two
+    different formats (an older supervisor's untagged `lstart` text against a
+    tagged reading), is unknown — and a caller that would signal or drop a live
+    pid on a mismatch must treat unknown as "do not" (GRPH-3298).
+    """
+    if not recorded or not current:
+        return None
+    if _start_token_format(recorded) != _start_token_format(current):
+        return None
+    return recorded == current
+
+
+def process_identity_match(
+    pid: int, recorded: str | None, current: str | None, marker: str
+) -> bool | None:
+    """Check a live pid at takeover and on later polls (GRPH-3298).
+
+    A matching token needs no environment read. Otherwise the child's unique marker
+    can still prove identity. If the environment is temporarily unreadable, leave
+    identity unknown rather than treating a changed reading as proof of reuse.
+    Windows has no environment reader and uses the creation token alone.
+    """
+    match = start_tokens_match(recorded, current)
+    if match is True or not marker or WINDOWS:
+        return match
+    carries = process_env_marker(pid)
+    if carries is None:
+        return None
+    if carries == marker:
+        return True
+    return match
+
+
+def process_has_controlling_tty(pid: int) -> bool | None:
+    """Whether `pid` has a controlling terminal. None when the question cannot be asked.
+
+    A process with a controlling terminal is somebody's interactive session — a
+    person's shell can inherit the child marker through a tmux server the child
+    started — and is left running even when it carries the marker (GRPH-3298).
+    Linux reads tty_nr (field 7) from `/proc/<pid>/stat`; elsewhere `ps -o tty=`
+    answers `?`/`??`/`-` for no terminal.
+    """
+    if pid <= 0 or WINDOWS:
+        return None
+    if Path("/proc").is_dir():
+        try:
+            text = Path(f"/proc/{pid}/stat").read_bytes().decode("utf-8", "replace")
+            fields = text.rsplit(")", 1)[1].split()
+            return fields[4] != "0"
+        except (OSError, IndexError):
+            return None
+    listed = _proc_tool(["ps", "-o", "tty=", "-p", str(pid)])
+    if listed is None:
+        return None
+    text = listed.stdout.strip()
+    if not text:
+        return None
+    return text not in ("?", "??", "-")
 
 
 # --- reading where a process works, so a reap can stop what a child left behind ------
@@ -952,7 +1053,9 @@ def process_parents() -> dict[int, int] | None:
             if not entry.name.isdigit():
                 continue
             try:
-                text = (entry / "stat").read_text()
+                # comm can hold bytes cut inside a multi-byte character; a strict
+                # decode raised and stopped the whole listing (GRPH-3298).
+                text = (entry / "stat").read_bytes().decode("utf-8", "replace")
             except OSError:
                 continue
             ppid = _ppid_from_stat(text)
@@ -1058,7 +1161,7 @@ def process_name(pid: int) -> str | None:
         return None
     if Path("/proc").is_dir():
         try:
-            return Path(f"/proc/{pid}/comm").read_text().strip() or None
+            return Path(f"/proc/{pid}/comm").read_bytes().decode("utf-8", "replace").strip() or None
         except OSError:
             return None
     listed = _proc_tool(["ps", "-o", "comm=", "-p", str(pid)])

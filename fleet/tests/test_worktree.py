@@ -1047,6 +1047,7 @@ def test_events_list_at_most_twenty_processes_with_the_full_count(
 
     monkeypatch.setattr(hostos, "process_cwds", lambda ps: {p: str(wt.path) for p in ps})
     monkeypatch.setattr(hostos, "process_env_marker", lambda p: MARK)
+    monkeypatch.setattr(hostos, "process_has_controlling_tty", lambda p: False)
     monkeypatch.setattr(hostos, "process_start_token", lambda p: "t")
     monkeypatch.setattr(hostos, "end_pid", lambda p, sig=signal.SIGKILL: None)
     monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", 0.05)
@@ -1130,6 +1131,14 @@ def test_marker_text_outside_the_marker_entry_does_not_prove_ownership(
     monkeypatch.setattr(
         hostos, "end_pid", lambda p, sig=signal.SIGKILL: signalled.append(p))
     try:
+        # macOS makes the environment readable a few ms after Popen returns; reading
+        # immediately raced it and failed 10 of 12 reruns (GRPH-3298). Wait for the
+        # kernel record to be readable before asserting what it does NOT contain.
+        deadline = time.monotonic() + 10
+        while hostos.process_env_marker(proc.pid) is None:
+            if time.monotonic() > deadline:
+                pytest.fail("the process environment never became readable")
+            time.sleep(0.02)
         assert hostos.process_env_marker(proc.pid) == ""
         sweep = sweep_worktree_processes(tmp_path, keep_pids=(), marker=marker)
         assert not sweep.skipped, sweep.reason
@@ -1139,6 +1148,61 @@ def test_marker_text_outside_the_marker_entry_does_not_prove_ownership(
         assert proc.poll() is None
     finally:
         _stop_leftovers(proc)
+
+
+@posix_only
+@pytest.mark.parametrize("entry", ["reap", "reap_held"])
+def test_a_sweep_that_raises_still_salvages_the_childs_work(
+    git_repo: Path, tmp_path: Path, monkeypatch, entry: str
+):
+    """GRPH-3298 defect 1: a host-wide read raised and the exception left reap before
+    salvage, so the child's uncommitted work never reached its branch. The sweep is
+    best-effort; the salvage must happen anyway, and the skip is recorded with a reason.
+
+    Sabotage: drop the try/except around the sweep in `reap` and this raises.
+    """
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    (wt.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("a host-wide read blew up")
+
+    monkeypatch.setattr(gbfleet.worktree, "sweep_worktree_processes", boom)
+    heard: list = []
+    with observe.listening(lambda e, f: heard.append((e, f))):
+        if entry == "reap":
+            result = reap(wt, keep_pids=(), marker=MARK)
+        else:
+            result = reap_held(wt, "fake", ["GRPH-A1"], keep_pids=(), marker=MARK)
+    assert result.removed
+    assert result.salvage and result.salvage.committed, "the work was not salvaged"
+    skipped = [f for e, f in heard if e == "worktree_sweep_skipped"]
+    assert skipped and "RuntimeError" in skipped[0]["reason"], heard
+
+
+@posix_only
+def test_a_process_with_a_controlling_terminal_is_left_running_and_named(
+    git_repo: Path, tmp_path: Path
+):
+    """A person's shell can inherit the marker through a tmux server the child started.
+    Even carrying the marker, a process with a controlling terminal is left running and
+    named — while a genuine leftover without one in the same tree is still stopped."""
+    from tests.test_hostos import _pty_child
+
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    shell, master = _pty_child(wt.path, marker=MARK)
+    leak = _detached_server(wt.path, marker=MARK)
+    try:
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert not sweep.skipped, sweep.reason
+        assert shell.pid not in sweep.stopped
+        assert shell.pid in sweep.uncertain, "the interactive shell was not named as left running"
+        assert leak.pid in sweep.stopped, "a genuine leftover was spared along with the shell"
+        assert shell.poll() is None
+        assert not _running(leak.pid)
+    finally:
+        os.close(master)
+        _stop_leftovers(shell, leak)
 
 
 @posix_only

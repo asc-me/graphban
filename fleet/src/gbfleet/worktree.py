@@ -2248,7 +2248,9 @@ def sweep_worktree_processes(
     show who started a process: a person's shell, an editor or a live sibling's detached
     helper can all work inside the tree. No recorded marker (a child that predates this
     change), no marker in the environment, or an environment that cannot be read all
-    mean not proven, and the process is left running.
+    mean not proven, and the process is left running. A process with a controlling
+    terminal is left running and named even when it carries the marker: it is an
+    interactive session, not a leftover (GRPH-3298).
 
     By default (`keep_pids` None), report a skipped sweep and leave every process
     running. Pass the live children's pids to enable signalling, including an empty
@@ -2388,6 +2390,15 @@ def sweep_worktree_processes(
             continue
         if carries != marker:
             continue  # proven NOT the ended child's: left running, not named
+        tty = hostos.process_has_controlling_tty(pid)
+        if tty is None:
+            return _lookup_failed(pid, "controlling-terminal")
+        if tty:
+            # A controlling terminal means an interactive session — a person's shell
+            # can carry the marker through a tmux server the child started. Left
+            # running and named, even though the marker matches (GRPH-3298).
+            uncertain.append(pid)
+            continue
         token = hostos.process_start_token(pid)
         if token is None:
             return _lookup_failed(pid, "start-time")
@@ -2522,7 +2533,17 @@ def reap(
     marker (GRPH-3294): only processes proven to carry it are stopped, and a child with
     no recorded marker leaves everything running.
     """
-    sweep_worktree_processes(wt.path, keep_pids=keep_pids, marker=marker)
+    try:
+        sweep_worktree_processes(wt.path, keep_pids=keep_pids, marker=marker)
+    except Exception as exc:  # noqa: BLE001 — salvage must survive a broken sweep
+        # GRPH-3298: a host-wide read raised (a non-UTF-8 process name) and the
+        # exception left reap before salvage, so the child's uncommitted work never
+        # reached its branch. The sweep is best-effort; the salvage is the point.
+        from . import observe
+        observe.emit(
+            "worktree_sweep_skipped", worktree=str(wt.path),
+            reason=f"the process sweep raised {type(exc).__name__}; it stopped early",
+        )
 
     result: Salvage | None = None
     disposition = Disposition.CLEAN

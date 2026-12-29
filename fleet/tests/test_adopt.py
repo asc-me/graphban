@@ -17,12 +17,13 @@ from gbfleet.adopt import Snapshot, UnadoptableFile, classify, load, save
 from gbfleet.hostos import spawn_kwargs
 from gbfleet.lock import RepoLocked, hold
 from gbfleet.spawn import Child
-from gbfleet.supervisor import Limits, up, watch_tick
+from gbfleet.supervisor import Limits, Wave, _reap_exited, up, watch_tick
 from gbfleet.worktree import create, registered_worktrees
 
 from tests.test_supervisor import _factory, _seats, _server
 from tests.test_worktree import (
-    _detached_server, _running, _sibling_waiting, _stop_leftovers, posix_only,
+    _child_with_server, _detached_server, _running, _sibling_waiting, _stop_leftovers,
+    posix_only,
 )
 
 
@@ -1057,6 +1058,147 @@ def test_recover_does_not_signal_a_live_child_with_no_start_token(
         assert child.poll() is None
     finally:
         _stop_leftovers(child)
+
+
+@posix_only
+@pytest.mark.parametrize("case", ["missing", "unreadable", "legacy", "different", "no_marker"])
+def test_recover_leaves_a_live_childs_tree_when_the_token_cannot_vouch_for_it(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch, case: str
+):
+    """GRPH-3298 defect 2 (restarted supervisor): a live child the token check cannot
+    vouch for keeps its tree, and its detached helper — whose parent is init, so the
+    keep-list walk does not protect it — is not signalled. A recorded marker proves the
+    live pid is that child; without one the tree is simply left in place.
+
+    Sabotage: salvage an unadoptable live pid (drop the alive guard in `recover`) and the
+    helper is signalled and the tree removed.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    marker = "live-childs-marker"
+    child = _detached_server(tree.path, marker=marker)
+    helper = _detached_server(tree.path, marker=marker)
+    try:
+        snap = _snap(tree, child.pid)
+        snap.marker = marker
+        if case == "missing":
+            snap.start_token = None
+        elif case == "unreadable":
+            snap.start_token = hostos.process_start_token(child.pid)
+            monkeypatch.setattr(adopt, "process_start_token", lambda pid: None)
+        elif case == "legacy":
+            snap.start_token = "Mon Dec 28 10:00:00 2026"  # untagged rc23 lstart text
+        elif case == "different":
+            snap.start_token = "utc:not-the-recorded-start"
+            snap.marker = ""  # nothing to rescue identity: the alive guard must hold
+        elif case == "no_marker":
+            snap.start_token = None
+            snap.marker = ""
+        save(adopt.children_path(git_repo, state), [snap])
+
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert tree.path.exists(), "a live child's tree was removed"
+        assert _running(child.pid), "the live child was signalled"
+        assert _running(helper.pid), "the live child's detached helper was signalled"
+        if case in ("missing", "unreadable", "legacy"):
+            # The recorded marker proves the live pid is that child, so it attaches.
+            assert [c.pid for c in recovered.children] == [child.pid], recovered.notes
+        else:
+            assert not recovered.children
+            assert any("alive" in note for note in recovered.notes), recovered.notes
+    finally:
+        _stop_leftovers(child, helper)
+
+
+@posix_only
+def test_recover_attaches_a_live_child_across_a_timezone_change(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch
+):
+    """GRPH-3298 defect 2: the start token must not move with the reader's TZ/locale.
+    No marker is recorded, so only a TZ-independent token comparison can attach the child.
+
+    Sabotage: drop the TZ=UTC/LC_ALL=C env on the lstart call in
+    `hostos.process_start_token` and the token reads differently under the new TZ,
+    so the child is not attached.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    child = _detached_server(tree.path)
+    try:
+        snap = _snap(tree, child.pid)
+        snap.start_token = hostos.process_start_token(child.pid)
+        assert snap.start_token and snap.start_token.startswith("utc:")
+        save(adopt.children_path(git_repo, state), [snap])
+
+        monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+        monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert [c.pid for c in recovered.children] == [child.pid], recovered.notes
+        assert tree.path.exists()
+        assert _running(child.pid)
+    finally:
+        _stop_leftovers(child)
+
+
+@posix_only
+@pytest.mark.parametrize("case", ["timezone", "failed_lookup", "different", "unreadable_marker"])
+def test_supervisor_keeps_the_adopted_child_and_its_detached_helper(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch, case: str
+):
+    """GRPH-3298: a false exit in poll lets the supervisor sweep both sessions."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    monkeypatch.setenv("TZ", "UTC")
+    marker = "adopted-child-marker"
+    proc, helper = _child_with_server(tree.path, tmp_path / "helper.pid", "sleep", marker)
+    try:
+        snap = _snap(tree, proc.pid)
+        snap.marker = marker
+        snap.start_token = hostos.process_start_token(proc.pid)
+        assert snap.start_token and snap.start_token.startswith("utc:")
+        save(adopt.children_path(git_repo, state), [snap])
+        monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+        monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+        assert hostos.process_start_token(proc.pid) == snap.start_token
+        recovered = adopt.recover(git_repo, workspace, state)
+        (child,) = recovered.children
+        assert child.running
+        # The helper may have published its pid before macOS exposes its environment.
+        deadline = time.monotonic() + 10
+        while hostos.process_env_marker(helper) is None:
+            if time.monotonic() > deadline:
+                pytest.fail("the helper environment never became readable")
+            time.sleep(0.02)
+        assert hostos.process_env_marker(proc.pid) == marker
+        assert hostos.process_env_marker(helper) == marker
+
+        signalled = []
+        monkeypatch.setattr(hostos, "end_pid", lambda pid, *args: signalled.append(pid))
+        monkeypatch.setattr("gbfleet.supervisor._publish", lambda *args, **kwargs: "")
+        wave = Wave(spawned=[child])
+        with monkeypatch.context() as reading:
+            if case == "failed_lookup":
+                reading.setattr("gbfleet.spawn.process_start_token", lambda pid: None)
+            elif case in ("different", "unreadable_marker"):
+                reading.setattr(
+                    "gbfleet.spawn.process_start_token", lambda pid: "utc:Mon Dec 28 10:00:00 2026"
+                )
+                if case == "unreadable_marker":
+                    reading.setattr(hostos, "process_env_marker", lambda pid: None)
+            _reap_exited(wave, wave.spawned)
+
+        assert not signalled
+        assert tree.path.exists()
+        assert not child.reaped
+        assert child.running
+        assert _running(proc.pid) and _running(helper)
+    finally:
+        _stop_leftovers(proc, helper)
 
 
 @posix_only

@@ -11,6 +11,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -576,4 +577,69 @@ def test_a_child_that_exited_without_registering_is_still_called_broken(
     with pytest.raises(LaunchFailed) as exc:
         await_registration(child, _roster(), window=5, poll=0.05)
     assert "codex" in str(exc.value) and "3" in str(exc.value)
+
+
+# --- GRPH-3298: an adopted child's token must not read as exit when it cannot be compared ---
+
+
+@pytest.mark.parametrize("case", ["no_token", "unreadable", "legacy", "tz_change"])
+def test_attached_process_does_not_read_an_unknown_token_as_exit(case, monkeypatch):
+    """GRPH-3298 defect 2 (adopted child): a missing, unreadable or differently-formatted
+    start token is unknown, not exit. Reading it as exit dropped the live child from the
+    keep list and let the sweep signal it and its helper.
+
+    Sabotage: restore `now != self._token` in `AttachedProcess.poll` (legacy case), or drop
+    the TZ=UTC/LC_ALL=C env on the lstart call in `hostos.process_start_token`
+    (tz_change case), and poll reads exit.
+    """
+    from gbfleet import hostos
+    from gbfleet.spawn import AttachedProcess
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Windows can lack WMIC. Exercise each isolated comparison even when
+        # the host cannot supply a token, keeping the real read for the TZ case.
+        token = "utc:Tue Dec 29 04:45:06 2026"
+        if case == "tz_change":
+            token = hostos.process_start_token(proc.pid)
+            if not hostos.WINDOWS:
+                assert token
+            monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+            monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+        else:
+            current = None if case == "unreadable" else token
+            monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: current)
+        if case == "no_token":
+            adopted = AttachedProcess(proc.pid, None)
+        elif case == "legacy":
+            adopted = AttachedProcess(proc.pid, "Mon Dec 28 10:00:00 2026")
+        else:
+            adopted = AttachedProcess(proc.pid, token)
+        assert adopted.poll() is None, "an unknown or changed-format token read as exit"
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("marker", ["", "recorded-marker"])
+def test_attached_process_still_exits_on_a_reused_pid(monkeypatch, marker):
+    """A different token and no matching marker mean the pid was reused."""
+    from gbfleet.spawn import AttachedProcess
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: "utc:different")
+        monkeypatch.setattr("gbfleet.hostos.process_env_marker", lambda pid: "another-child")
+        adopted = AttachedProcess(proc.pid, "utc:recorded", marker=marker)
+        assert adopted.poll() == 0
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
 
