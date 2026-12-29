@@ -32,6 +32,11 @@ An agent may write the idea and cannot accept it: the call with no person named 
 a named person who is an agent or a credential is refused, and the name must resolve to a
 real user with write on the project — an invented person is refused too. When an agent
 relays a real member's acceptance, `relayed_by` records the credential that passed it on.
+Accepting requires a Rules section (`_refuse_no_rules`, GRPH-3270): an idea with none is
+refused naming it. The same act corrects a live spec that turned out to be wrong: a changed
+idea save above the lock starts a correction idea (GRPH-3270, P156) — a new row, never an
+edit of the lock — and accepting it supersedes the wrong version, which stays in the history
+unchanged while a PRD draft based on it is left stale.
 
 Whether a save changed the text is one comparison, `spec_text_hash` (GRPH-3259): trailing
 spaces on a line and the line-ending style are ignored, and nothing else is. An idea or a
@@ -340,6 +345,11 @@ def put_idea(
     not a new version. A new title on the same text is stored on the current unlocked
     version. Linking to a PRD is a later write.
 
+    A changed save above a locked version starts a correction idea (GRPH-3270, P156): a
+    new row continuing the lock's major (1.0 -> 1.1), never an edit of the lock, which a
+    person can then accept as built at the next major (2.0). The locked row itself never
+    changes — not even its title — so a same-text save returns it as it is.
+
     `base` names the `major.minor` the save was edited from (GRPH-3261). When it is not
     the version that is there now, the save is refused naming the newer one: two people
     editing the same idea never overwrite each other.
@@ -369,20 +379,18 @@ def put_idea(
             hint=f"{spec_label(current)} is a draft of {current.prd_id}, not an idea; "
                  "save it as that PRD's draft, or unlink it first "
                  "(put_document with unlink=true, slug and prd_id)")
-    if current is not None and current.status == LOCKED:
-        raise errors.Validation(
-            f"{slug} is locked at {spec_label(current)}",
-            hint="a locked version does not change; a later PRD opens a new draft")
     _check_base(slug, spec_label(current) if current is not None else "", base)
     if current is not None and _same_spec_text(current, identity):
-        # Text is the only thing compared (P156). A rename is not a new version:
-        # the unlocked row keeps its id and number, and the new title is stored.
-        if title and current.title != title:
+        # Text is the only thing compared (P156). A rename is not a new version: an
+        # unlocked row keeps its id and number and takes the new title. A locked version
+        # never changes, not even its title (GRPH-3270): a same-text save returns it as is.
+        if current.status != LOCKED and title and current.title != title:
             current.title = title
             db.commit()
         return to_dict(current)
     # The number continues the idea's own series (GRPH-3261): an idea left by a withdrawn
     # 2.1 is edited as 2.2, never back at 0.x. Minors are never reused across the spec.
+    # Above a lock this is a correction idea (GRPH-3270): a new row, the lock untouched.
     major = current.spec_major if current else 0
     doc = Document(
         id=new_id(), project_id=project_id, kind=SYSTEM_SPEC, title=title, slug=slug,
@@ -450,6 +458,17 @@ def _refuse_idea_only(slug: str, body: str) -> None:
             f"{slug} cannot be linked or accepted as a spec: block {b['block']} {b['reason']}",
             hint="move the idea-only diagram to an idea of its own, or tag the block with a "
                  "type that fits the drawing and can be a spec")
+
+
+def _refuse_no_rules(slug: str, body: str) -> None:
+    """Accepting a spec requires a Rules section (GRPH-3270, P156): the rules that must
+    hold. Everything else is free-form and an idea needs none, so the gate runs at
+    acceptance, not at the save. The refusal names the missing section."""
+    if not any(heading.strip().casefold() == "rules" for heading, _ in extract(body)):
+        raise errors.Validation(
+            f"{slug} has no Rules section",
+            hint="a spec needs a Rules section stating the rules that must hold; "
+                 "add a `## Rules` section to the idea before accepting it")
 
 
 def _version_key(label: str) -> tuple[int, int]:
@@ -709,9 +728,13 @@ def accept_spec(
     row, with `relayed_by` naming the credential that passed the act on — empty when the
     person accepted signed in.
 
-    Only an idea above the newest locked version is accepted, and every diagram in it must
-    be a type that can be a spec (`_refuse_idea_only`). The idea rows stay as history below
-    the lock; nothing of another PRD's is touched.
+    Only an idea above the newest locked version is accepted, every diagram in it must be
+    a type that can be a spec (`_refuse_idea_only`), and it must carry a Rules section
+    (`_refuse_no_rules`, GRPH-3270). The idea rows stay as history below the lock; nothing
+    of another PRD's is touched. This is also how a live spec that turned out to be wrong
+    is corrected (GRPH-3270, P156): a correction idea saved from the live version is
+    accepted at the next major, the wrong lock stops governing and stays in the history
+    unchanged, and a PRD draft based on the old version is left stale, never edited.
     """
     from app.services import design_sets
 
@@ -740,6 +763,7 @@ def accept_spec(
                  "draft to the PRD that changes the system")
     current = ideas[-1]
     _refuse_idea_only(slug, body_text(current))
+    _refuse_no_rules(slug, body_text(current))
     lock = _newest_lock(rows)
     nxt_major = current.spec_major + 1
     for row in rows:
