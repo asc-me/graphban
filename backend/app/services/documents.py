@@ -40,7 +40,11 @@ edit of the lock — whether that lock came from a PRD approval or from acceptin
 built. While a PRD holds a draft of the same spec, an idea save naming the live version as
 its base still starts a correction and leaves the PRD's draft alone (GRPH-3334). Accepting the correction supersedes the wrong version, which stays in the history
 unchanged while a PRD draft based on it is left stale. An idea whose text matches the live
-lock is refused: a new major version always means something changed.
+lock is refused: a new major version always means something changed. An idea numbered on an
+older line than the live lock is refused naming both versions (GRPH-3338): it was edited
+from an older version, so accepting it would replace what is live with a text nobody
+rebased. The next major is the one above the newest locked version, on both the accept and
+the approval path, so two locked versions of one spec never carry the same number.
 
 Whether a save changed the text is one comparison, `spec_text_hash` (GRPH-3259): trailing
 spaces on a line and the line-ending style are ignored, and nothing else is. An idea or a
@@ -404,6 +408,12 @@ def put_idea(
                 hint=f"{spec_label(current)} is a draft of {current.prd_id}, not an idea; "
                      "save it as that PRD's draft, or unlink it first "
                      "(put_document with unlink=true, slug and prd_id)")
+    elif current is not None and base and lock is not None and base == spec_label(lock) \
+            and _stale_line(current, lock):
+        # The way out of the stale-idea refusal (GRPH-3338): naming the live version as
+        # the base starts the correction from the lock, not from the older line the idea
+        # sits on — otherwise every later save continues that line and none can accept.
+        current = lock
     _check_base(slug, spec_label(current) if current is not None else "", base)
     if current is not None and _same_spec_text(current, identity):
         # Text is the only thing compared (P156). A rename is not a new version: an
@@ -565,6 +575,16 @@ def _stale(draft: Document, lock: Document | None) -> bool:
     return lock is not None and _version_key(draft.spec_base) < _version_key(spec_label(lock))
 
 
+def _stale_line(doc: Document, lock: Document | None) -> bool:
+    """A row numbered on an older line than the live lock (GRPH-3338).
+
+    Unlinking a draft and withdrawing a PRD clear `spec_base`, so an idea records no base
+    to compare: the major it carries is what survives to say which version it was edited
+    from. Below the live lock's major, it is a stale idea whatever its text says.
+    """
+    return lock is not None and doc.spec_major < lock.spec_major
+
+
 def _is_prd(db: Session, project_id: str, ref: str | None, prd: Prd) -> bool:
     """Whether `ref` names `prd` under any reference `get_prd` takes."""
     if not ref:
@@ -604,9 +624,11 @@ def _adopt_ideas(rows: list[Document], prd: Prd, *, text: str = "") -> Document:
     text, number and history unchanged. Returns the newest. Does not commit.
 
     Only `_idea_rows` (GRPH-3261): rows that are ideas now and are newer than the newest
-    locked version, which is the base the draft has from here on. A row another PRD owns
-    is that PRD's draft or its history, and a row at or before a lock is the locked
-    spec's past: neither is touched, whoever links.
+    locked version. An idea on the live line records that lock as its base; an idea on an
+    older line records the version it was edited from (its own major), so linking cannot
+    hide a stale draft (GRPH-3338). A row another PRD owns is that PRD's draft or its
+    history, and a row at or before a lock is the locked spec's past: neither is touched,
+    whoever links.
 
     `text` is the body the caller is saving, when there is one: the gate checks the text
     that will become the draft, so a save that removes the idea-only block links the
@@ -619,7 +641,15 @@ def _adopt_ideas(rows: list[Document], prd: Prd, *, text: str = "") -> Document:
     for row in ideas:
         row.prd_id = prd.id
         row.status = DRAFT
-        row.spec_base = spec_label(lock) if lock is not None else ""
+        if lock is None:
+            row.spec_base = ""
+        elif _stale_line(row, lock):
+            # Unlink cleared spec_base. The surviving major is the version this idea
+            # was edited from; writing the live lock here would make `_stale` false
+            # and approval would lock the old text over the correction (GRPH-3338).
+            row.spec_base = f"{row.spec_major}.0"
+        else:
+            row.spec_base = spec_label(lock)
         if row.spec_minor == 0 and row.version:
             row.spec_major, row.spec_minor = 0, row.version
     return ideas[-1]
@@ -772,11 +802,14 @@ def accept_spec(
     a type that can be a spec (`_refuse_idea_only`), it must carry a Rules section
     (`_refuse_no_rules`, GRPH-3270) and at least one diagram that can be a spec
     (`_refuse_no_diagram`, GRPH-3334). An idea whose text matches the live lock is refused
-    (P156: no change, no version). The idea rows stay as history below the lock; nothing
-    of another PRD's is touched. This is also how a live spec that turned out to be wrong
-    is corrected (GRPH-3270, P156): a correction idea saved from the live version is
-    accepted at the next major, the wrong lock stops governing and stays in the history
-    unchanged, and a PRD draft based on the old version is left stale, never edited.
+    (P156: no change, no version). An idea numbered on an older line than the live lock is
+    refused naming both versions and the correction to save instead (GRPH-3338): a stale
+    draft saved again and unlinked is not a correction of what is live. The idea rows stay
+    as history below the lock; nothing of another PRD's is touched. This is also how a live
+    spec that turned out to be wrong is corrected (GRPH-3270, P156): a correction idea saved
+    from the live version is accepted at the next major, the wrong lock stops governing and
+    stays in the history unchanged, and a PRD draft based on the old version is left stale,
+    never edited.
     """
     from app.services import design_sets
 
@@ -808,6 +841,15 @@ def accept_spec(
     _refuse_no_rules(slug, body_text(current))
     _refuse_no_diagram(slug, body_text(current))
     lock = _newest_lock(rows)
+    if _stale_line(current, lock):
+        # GRPH-3338: an idea edited from an older version is not a correction of the live
+        # one. Accepting it would supersede the live lock with a text nobody rebased, and
+        # number it from the idea's own older line — a second version of the same number.
+        raise errors.Validation(
+            f"{slug} idea {spec_label(current)} is based on an older version than "
+            f"{spec_label(lock)}, which is live",
+            hint=f"read {spec_label(lock)} and save a correction based on it "
+                 f"(put_document with base={spec_label(lock)}), then accept that")
     body = body_text(current)
     identity = current.spec_text_hash or spec_text_hash(body)
     if lock is not None and _same_spec_text(lock, identity):
@@ -815,7 +857,9 @@ def accept_spec(
             f"{slug} is unchanged from {spec_label(lock)}",
             hint="a new major version always means something changed; "
                  "edit the correction idea before accepting it")
-    nxt_major = current.spec_major + 1
+    # The next major above the newest LOCK, never above the idea's own line: two locked
+    # versions of one spec can then never carry the same number (GRPH-3338).
+    nxt_major = (lock.spec_major if lock is not None else current.spec_major) + 1
     for row in rows:
         row.governing = False
         for c in row.chunks:
@@ -1044,6 +1088,29 @@ def unlockable_drafts_hold(db: Session, prd: Prd | None) -> str:
     return "A system spec this PRD owns cannot be locked: " + "; ".join(bad)
 
 
+def _lock_hold_hint(db: Session, prd: Prd) -> str:
+    """The way out of a lock refusal. Unlink-and-link-again is right for a passed-over
+    draft and wrong for a stale one: linking again would adopt the same older line
+    (GRPH-3338)."""
+    stale = False
+    passed = False
+    for slug in _owned_draft_slugs(db, prd):
+        rows = _spec_rows(db, prd.project_id, slug)
+        live = _own_live_drafts(db, rows, prd)
+        if not live:
+            continue
+        mine = live[-1]
+        lock = _newest_lock(rows)
+        if _stale(mine, lock):
+            stale = True
+        elif _passed_over(db, prd, rows, mine, lock) is not None:
+            passed = True
+    if passed and not stale:
+        return ("unlink the spec from this PRD (put_document with unlink=true) "
+                "and link it again")
+    return "save a new draft based on the newest approved version"
+
+
 def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]:
     """Lock each draft this PRD owns at the next major version (GRPH-3258).
 
@@ -1060,10 +1127,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     """
     bad = unlockable_drafts(db, prd)
     if bad:
-        raise errors.Validation(
-            "; ".join(bad),
-            hint="save a new draft based on the newest approved version, or unlink "
-                 "the spec from this PRD (put_document with unlink=true) and link it again")
+        raise errors.Validation("; ".join(bad), hint=_lock_hold_hint(db, prd))
     locked = []
     # slug -> the versions this approval's own row already names (base and produced).
     acted: dict[str, set[str]] = {}
@@ -1084,7 +1148,11 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
                              settled_version=current.version)
             acted[slug] = {base_label}
             continue
-        nxt_major = current.spec_major + 1
+        # Above the newest LOCK, not the draft's own line: a linked stale idea keeps
+        # the older number it was edited on, so numbering from the draft would lock a
+        # second version of the number already live (GRPH-3338).
+        lock = _newest_lock(rows)
+        nxt_major = (lock.spec_major if lock is not None else current.spec_major) + 1
         for row in rows:
             row.governing = False
             for c in row.chunks:

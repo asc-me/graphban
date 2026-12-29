@@ -864,6 +864,12 @@ def test_a_draft_the_prd_owns_and_cannot_lock_holds_approval_and_is_named(db, pi
     rows = _history(db, pid, "auth-flow")
     assert [r.status for r in rows] == ["draft", "draft"]
 
+    with pytest.raises(errors.Validation) as held:
+        docs.lock_prd_drafts(db, prd, commit=False)
+    assert "unlink" in (held.value.hint or "").lower()
+    assert "link it again" in (held.value.hint or "").lower()
+    db.rollback()
+
     # Unlinked and linked again, the same PRD approves and the spec locks.
     docs.unlink_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
     assert {(r.status, r.prd_id) for r in _history(db, pid, "auth-flow")} == {("idea", None)}
@@ -2642,6 +2648,155 @@ def test_a_correction_naming_the_live_base_is_stored_while_a_prd_holds_the_draft
     # The draft is stale against the new live version, and the hold names both versions.
     held = docs.unlockable_drafts(db, prd)
     assert any("auth-flow" in s and "1.0" in s and "2.0" in s for s in held)
+
+
+# ---- GRPH-3338 (PRD-156): a stale idea is never accepted over the live version ----
+
+
+def _stale_idea_over_a_correction(db, pid, slug="auth-flow"):
+    """GRPH-3338's first three steps: 1.0 live, a PRD's draft based on it, a correction
+    accepted as 2.0, then that PRD's stale draft saved again and unlinked — so an idea
+    edited from 1.0 sits above the live 2.0. Returns the PRD, the live correction, the idea.
+    """
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "live\n\n## Rules\nmust hold", slug=slug)
+    _accept(db, pid, slug=slug)  # 1.0, accepted as built
+    prd = prd_svc.create_prd(db, title="Stale drafting", project_id=pid, body=BODY)
+    draft = _save_draft(db, pid, prd, "## Flow\n" + _SPEC_DIAGRAM + "the PRD's change\n\n"
+                        "## Rules\nmust hold", base="1.0", slug=slug)
+    assert draft["spec_version"] == "1.1" and draft["spec_base"] == "1.0"
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "the correction\n\n## Rules\nmust hold",
+          base="1.0", slug=slug)
+    live = _accept(db, pid, slug=slug)
+    assert live["spec_version"] == "2.0" and live["governing"] is True
+    # Saving the stale draft again is allowed, and keeps the base it records: only an
+    # author naming the live version rebases it on purpose.
+    again = _save_draft(db, pid, prd, "## Flow\n" + _SPEC_DIAGRAM + "the PRD's change again\n\n"
+                        "## Rules\nmust hold", base="1.1", slug=slug)
+    assert again["spec_version"] == "1.3" and again["spec_base"] == "1.0"
+    stale = docs.unlink_spec(db, project_id=pid, slug=slug, prd_id=prd.id)
+    assert stale["status"] == docs.IDEA and stale["spec_version"] == "1.3"
+    return prd, live, stale
+
+
+def test_accepting_a_stale_idea_is_refused_and_the_correction_stays_live(db, pid):
+    """Acceptance (GRPH-3338): accepting the idea the four steps leave is refused naming
+    both versions and the way out — it was edited from 1.0 while 2.0 is live. Nothing
+    locks, the correction keeps governing, and no second 2.0 exists. The way out works:
+    a correction based on the live 2.0 accepts at 3.0, and every locked number is unique."""
+    _, live, stale = _stale_idea_over_a_correction(db, pid)
+    before = _snap(db, pid)
+    with pytest.raises(errors.Validation) as ei:
+        _accept(db, pid)
+    message = f"{ei.value} {ei.value.hint}"
+    assert stale["spec_version"] in message and live["spec_version"] in message
+    assert "put_document" in message and "base=" in message
+    db.expire_all()
+    assert _snap(db, pid) == before  # the refusal stored and changed nothing
+    rows = _history(db, pid, "auth-flow")
+    assert [docs.spec_label(r) for r in rows if r.status == docs.LOCKED] == ["1.0", "2.0"]
+    assert next(r for r in rows if r.id == live["id"]).governing is True
+
+    fix = _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "rebased correction\n\n"
+                "## Rules\nmust hold", base="2.0")
+    assert fix["status"] == docs.IDEA and fix["spec_version"] == "2.1"
+    out = _accept(db, pid)
+    assert out["spec_version"] == "3.0" and out["governing"] is True
+    assert out["spec_base"] == "2.0"
+    db.expire_all()
+    labels = [docs.spec_label(r) for r in _history(db, pid, "auth-flow")
+              if r.status == docs.LOCKED]
+    assert labels == ["1.0", "2.0", "3.0"] and len(labels) == len(set(labels))
+
+
+def test_mcp_accept_refuses_a_stale_idea_and_still_accepts_one_from_the_live_version(
+        client, auth, db, pid):
+    """The caller, not just the function: the MCP accept path refuses the stale idea with
+    nothing locked, and an idea based on the live version still accepts through it."""
+    _, live, stale = _stale_idea_over_a_correction(db, pid)
+    h = _write_key(client, auth, "stale-accept")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow", "accept": True,
+            "accepted_by": "dev_ren", "commit": ACCEPT_COMMIT}
+    res = _mcp(client, h, "put_document", args)
+    assert _refused(res), res.text
+    assert stale["spec_version"] in res.text and live["spec_version"] in res.text
+    db.expire_all()
+    rows = _history(db, pid, "auth-flow")
+    assert [docs.spec_label(r) for r in rows if r.status == docs.LOCKED] == ["1.0", "2.0"]
+    assert next(r for r in rows if r.id == live["id"]).governing is True
+
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "rebased correction\n\n## Rules\nmust hold",
+          base="2.0")
+    res = _mcp(client, h, "put_document", args, 2)
+    assert not _refused(res), res.text
+    out = res.json()["result"]["structuredContent"]
+    assert out["spec_version"] == "3.0" and out["governing"] is True
+
+
+def _assert_stale_link_holds(db, pid, prd, live, slug):
+    """Linking a stale idea leaves the PRD held, the correction live, locks 1.0 and 2.0."""
+    held = docs.unlockable_drafts(db, prd)
+    assert any(slug in s and "1.0" in s and "2.0" in s for s in held), held
+    with pytest.raises(errors.Validation) as ei:
+        docs.lock_prd_drafts(db, prd, commit=False)
+    message = f"{ei.value} {ei.value.hint}"
+    assert "1.0" in message and "2.0" in message
+    assert "unlink" not in (ei.value.hint or "").lower()
+    assert "link it again" not in (ei.value.hint or "").lower()
+    db.rollback()
+    approve(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status != "approved"
+    db.expire_all()
+    rows = _history(db, pid, slug)
+    assert [docs.spec_label(r) for r in rows if r.status == docs.LOCKED] == ["1.0", "2.0"]
+    assert next(r for r in rows if r.id == live["id"]).governing is True
+
+
+def test_linking_a_stale_idea_holds_approval_until_saved_from_the_live_version(db, pid):
+    """Linking a stale idea records the version it was edited from, so approval stays
+    held and the live correction keeps governing. Three routes: another PRD's link_spec,
+    another PRD's put_draft naming 1.3, and the same PRD linking again. Saving from 2.0
+    then lets approval lock 3.0 with the new text live."""
+    stale_body = ("## Flow\n" + _SPEC_DIAGRAM + "the PRD's change again\n\n"
+                  "## Rules\nmust hold")
+
+    # Route 1: link_spec to another PRD.
+    _, live, stale = _stale_idea_over_a_correction(db, pid, slug="stale-link")
+    other = prd_svc.create_prd(db, title="Takes the stale idea", project_id=pid, body=BODY)
+    adopted = docs.link_spec(db, project_id=pid, slug="stale-link", prd_id=other.id)
+    assert adopted["id"] == stale["id"] and adopted["status"] == docs.DRAFT
+    assert adopted["spec_base"] == "1.0"
+    _assert_stale_link_holds(db, pid, other, live, "stale-link")
+
+    # Route 2: put_draft on another PRD naming the stale idea.
+    _, live, stale = _stale_idea_over_a_correction(db, pid, slug="stale-draft")
+    other = prd_svc.create_prd(db, title="Saves the stale idea", project_id=pid, body=BODY)
+    adopted = _save_draft(
+        db, pid, other, stale_body + "\nedited", base="1.3", slug="stale-draft")
+    assert adopted["spec_version"] == "1.4" and adopted["spec_base"] == "1.0"
+    _assert_stale_link_holds(db, pid, other, live, "stale-draft")
+
+    # Route 3: the same PRD unlinked and links again — the hint that used to lose the hold.
+    original, live, stale = _stale_idea_over_a_correction(db, pid, slug="stale-relink")
+    adopted = docs.link_spec(db, project_id=pid, slug="stale-relink", prd_id=original.id)
+    assert adopted["id"] == stale["id"] and adopted["spec_base"] == "1.0"
+    _assert_stale_link_holds(db, pid, original, live, "stale-relink")
+
+    # The way out: save from the live version, then approval locks 3.0.
+    fresh = _save_draft(
+        db, pid, original,
+        "## Flow\n" + _SPEC_DIAGRAM + "rebased on the correction\n\n## Rules\nmust hold",
+        base="2.0", slug="stale-relink")
+    assert fresh["spec_base"] == "2.0"
+    approve(db, original)
+    assert prd_svc.get_prd(db, original.id).status == "approved"
+    db.expire_all()
+    rows = _history(db, pid, "stale-relink")
+    labels = [docs.spec_label(r) for r in rows if r.status == docs.LOCKED]
+    assert labels == ["1.0", "2.0", "3.0"] and len(labels) == len(set(labels))
+    newest = rows[-1]
+    assert newest.governing is True and newest.prd_id == original.id
+    assert "rebased on the correction" in docs.body_text(newest)
+    assert next(r for r in rows if r.id == live["id"]).governing is False
 
 
 # ---- GRPH-3299: a draft save needs a body; unlink takes none ----
