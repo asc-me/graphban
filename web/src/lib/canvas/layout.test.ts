@@ -268,22 +268,26 @@ function expectSizeHolds(
 }
 
 describe("GRPH-3243 size", () => {
-  it("lays out the generated diagram of 150 boxes and 300 connections within a load-independent size budget", () => {
-    const closedAll = Array.from({ length: 10 }, (_, g) => `g${g}`);
-    for (const direction of ["LR", "RL", "TD", "BT"]) {
+  const closedAll = Array.from({ length: 10 }, (_, g) => `g${g}`);
+  const cases = ["LR", "RL", "TD", "BT"].flatMap((direction) =>
+    [[], closedAll].map((closed) => ({ direction, closed, name: `${direction} closed=${closed.length}` })),
+  );
+  // GRPH-3310: one test per case. All eight in one test ran past the 5000ms timeout
+  // on a loaded host even though every ratio held; a case alone stays far under it.
+  it.each(cases)(
+    "lays out the generated diagram of 150 boxes and 300 connections ($name) within a load-independent size budget",
+    ({ direction, closed, name }) => {
       const diagram = readCanvasDiagram(generated(direction));
       expect(diagram).not.toBeNull();
       expect(Object.keys(diagram!.boxes)).toHaveLength(150);
       expect(diagram!.connections).toHaveLength(300);
-      for (const closed of [[], closedAll]) {
-        const { scene, layout } = expectSizeHolds(diagram!, direction, closed, `${direction} closed=${closed.length}`);
-        if (closed.length === 0) {
-          expect(scene.boxes.filter((box) => box.kind === "box")).toHaveLength(150);
-          expect(layout.connections).toHaveLength(300);
-        }
+      const { scene, layout } = expectSizeHolds(diagram!, direction, closed, name);
+      if (closed.length === 0) {
+        expect(scene.boxes.filter((box) => box.kind === "box")).toHaveLength(150);
+        expect(layout.connections).toHaveLength(300);
       }
-    }
-  });
+    },
+  );
 });
 
 describe("GRPH-3238 layout keeps what the text says", () => {
