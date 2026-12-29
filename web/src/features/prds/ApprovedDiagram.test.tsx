@@ -111,6 +111,11 @@ beforeEach(() => {
 
 describe("approved diagrams", () => {
   it("refuses the text editor, the visual editor and an approved chat proposal, and the body hash is unchanged", async () => {
+    // GRPH-3311: the assertions are sentinels (refusal text, rebaseline links, body
+    // hash), but the walk renders Mermaid and mounts the assistant panel — real work
+    // whose wall time scales with host load. The implicit 5s default test timeout read
+    // load as failure; explicit budgets match the other Mermaid-path tests
+    // (SpecReaderView, AssistantPanel: 15000 waits, 20000 test).
     mocks.prd.mockResolvedValue({
       id: "GRPH-P2", title: "Diagrams", status: "approved", version: "v1.0",
       linked: [], updated_at: "2026-12-01", project_id: "core",
@@ -129,7 +134,7 @@ describe("approved diagrams", () => {
       </QueryClientProvider>,
     );
 
-    await waitFor(() => expect(source()).toHaveValue(FLOW));
+    await waitFor(() => expect(source()).toHaveValue(FLOW), { timeout: 5000 });
     const hash = await bodyHash(FLOW);
     const action = document.getElementById("request-rebaseline");
     expect(action).not.toBeNull();
@@ -156,10 +161,10 @@ describe("approved diagrams", () => {
     expect(source()).toHaveValue(FLOW);
 
     await user.click(screen.getByRole("button", { name: "Assistant" }));
-    const approve = await screen.findByTestId("proposal-approve");
+    const approve = await screen.findByTestId("proposal-approve", {}, { timeout: 15000 });
     await user.click(approve);
     expect(mocks.apply).toHaveBeenCalledWith("pa-1");
-    const said = await screen.findByTestId("diagram-proposal-refusal");
+    const said = await screen.findByTestId("diagram-proposal-refusal", {}, { timeout: 15000 });
     expect(said.textContent).toContain("request_rebaseline");
     expect(said.textContent).toContain("this diagram is part of its frozen baseline");
     const card = said.parentElement as HTMLElement;
@@ -167,12 +172,12 @@ describe("approved diagrams", () => {
     expect(screen.queryByText("applied")).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Preview" }));
-    await waitFor(() => expect(source()).toHaveValue(FLOW));
+    await waitFor(() => expect(source()).toHaveValue(FLOW), { timeout: 5000 });
     expect(await bodyHash(source().value)).toBe(hash);
     expect(mocks.updatePrd).not.toHaveBeenCalled();
 
     fireEvent.change(source(), { target: { value: FLOW.replace("Intro line.", "Intro line!") } });
     expect(source().value).toContain("Intro line!");
     expect(source().value).toContain("A[Start]");
-  });
+  }, 20000);
 });
