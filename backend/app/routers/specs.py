@@ -104,6 +104,9 @@ class IdeaIn(BaseModel):
     slug: str
     title: str
     body: str
+    # The spec version this save was edited from (GRPH-3261). A stale one is refused
+    # naming the newer version; empty continues the version that is there.
+    base: str = ""
 
 
 @router.put("/ideas")
@@ -113,7 +116,7 @@ def put_idea(body: IdeaIn, db: Session = Depends(get_db),
     authz.require_writable(db, user.id, body.project_id)
     return _call(docs_svc.put_document, db, project_id=body.project_id, kind="system_spec",
                  body=body.body, prd_id=None, title=body.title, slug=body.slug,
-                 created_by=f"user:{user.id}")
+                 base=body.base, created_by=f"user:{user.id}")
 
 
 class PreambleIn(BaseModel):

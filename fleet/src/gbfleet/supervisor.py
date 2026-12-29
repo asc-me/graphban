@@ -2234,7 +2234,7 @@ def _start(
                 # Nothing ever ran in it, so there is nothing to salvage — but reap it
                 # rather than unlinking, so the one code path that removes worktrees
                 # stays the one that knows about seat files.
-                wave.reaped.append(wt_mod.reap(tree))
+                wave.reaped.append(wt_mod.reap(tree, keep_pids=_live_keep_pids(wave, started)))
             # The one that failed AND every one after it. Counting only the failure
             # leaves the caller to work the rest out from len(spawned), which is the
             # inference this field exists to remove — and a short list reads as
@@ -3421,6 +3421,34 @@ def note_requeued_offline(wave: Wave, roster: dict | None) -> None:
         observe.emit("claim_requeued_offline", item=item_id)
 
 
+def _live_keep_pids(wave: Wave, children: list[Child]) -> tuple[int, ...]:
+    """Pids of children still running, from both lists this reap can see.
+
+    `reap_stragglers` hands `_reap_all` only the children that have exited
+    (GRPH-3289). Their worktrees are swept by cwd, and with an empty keep list
+    that sweep has nobody to protect: a live sibling's helper whose cwd is
+    inside the tree being removed is signalled. The running children are on
+    `wave.spawned` even when this call was not given them. `children` is unioned
+    in because a caller can be reaping from a list that is not the wave's yet.
+    Descendants of these pids are kept by the sweep; this is only the roots.
+
+    A wave stand-in that never recorded spawns (the piece-report call test)
+    has no `spawned`. That is "this object does not carry the list", and the
+    children argument is then the whole set — not a crash before the reap.
+    """
+    seen: set[int] = set()
+    ordered: list[int] = []
+    spawned = getattr(wave, "spawned", ()) or ()
+    for child in (*children, *spawned):
+        if not child.running:
+            continue
+        pid = child.pid
+        if pid > 0 and pid not in seen:
+            seen.add(pid)
+            ordered.append(pid)
+    return tuple(ordered)
+
+
 def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = None,
                  *, base_branch: str = "") -> None:
     """Salvage a child's work onto its branch as soon as it exits (PRD-38 walk finding).
@@ -3452,7 +3480,8 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
             tree = Worktree(path=child.worktree, branch=child.branch, repo=_repo_of(child),
                             base=child.base)
             held = _salvage_items(child)
-            reaped = wt_mod.reap_held(tree, child.adapter, held)
+            reaped = wt_mod.reap_held(tree, child.adapter, held,
+                                      keep_pids=_live_keep_pids(wave, children))
         except Exception as exc:  # noqa: BLE001 — a failed reap is reported, never fatal
             wave.failures.append(f"{child.branch}: reap failed ({exc})")
             continue
@@ -8032,7 +8061,8 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             held = list(child.held_items) or [
                 i for i in (wave.partition.held.get(child.agent_id) or []) if i
             ]
-        reaped = wt_mod.reap_held(tree, child.adapter, held)
+        reaped = wt_mod.reap_held(tree, child.adapter, held,
+                                  keep_pids=_live_keep_pids(wave, children))
         wave.reaped.append(reaped)
         child.diff_shape = reaped.diff_shape
 

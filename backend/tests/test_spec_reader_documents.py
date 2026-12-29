@@ -60,12 +60,13 @@ def test_reference_document_returns_body_state_and_versions(client, auth, db, pi
     # The text as written, mermaid fence included, because it hashes to the row.
     assert out["body_state"] == "stored" and out["body"] == SPACED
     assert [s["heading"] for s in out["sections"]] == ["", "Paging", "After"]
-    # Every version of this title and no other title's, oldest first.
+    # Every version of this title and no other title's, oldest first. A reference row
+    # carries its row status and an empty spec number (GRPH-3261).
     assert out["history"] == [
         {"id": first["id"], "version": 1, "content_hash": content_hash("first text"),
-         "created_by": KEY, "current": False},
+         "created_by": KEY, "current": False, "status": "active", "spec_version": ""},
         {"id": second["id"], "version": 2, "content_hash": content_hash(SPACED),
-         "created_by": KEY, "current": True},
+         "created_by": KEY, "current": True, "status": "active", "spec_version": ""},
     ]
     # An older version is read by its id, and is not marked current.
     old = _get(client, auth, pid, first["id"]).json()
