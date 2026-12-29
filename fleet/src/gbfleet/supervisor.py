@@ -8062,9 +8062,15 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             held = list(child.held_items) or [
                 i for i in (wave.partition.held.get(child.agent_id) or []) if i
             ]
-        reaped = wt_mod.reap_held(tree, child.adapter, held,
-                                  keep_pids=_live_keep_pids(wave, children),
-                                  marker=child.marker)
+        try:
+            reaped = wt_mod.reap_held(tree, child.adapter, held,
+                                      keep_pids=_live_keep_pids(wave, children),
+                                      marker=child.marker)
+        except Exception as exc:  # noqa: BLE001 — a failed reap is reported, never fatal
+            # GRPH-3298: one child's reap raising must not end the loop and strand
+            # every later child's work, the same guard `_reap_exited` already has.
+            wave.failures.append(f"{child.branch}: reap failed ({exc})")
+            continue
         wave.reaped.append(reaped)
         child.diff_shape = reaped.diff_shape
 

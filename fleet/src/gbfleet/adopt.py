@@ -19,7 +19,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .hostos import pid_is_alive, process_start_token, restrict_to_owner
+from .hostos import (pid_is_alive, pid_is_zombie, process_identity_match, process_start_token,
+                     restrict_to_owner)
 from .lock import LockState, sweep_hold
 from .observe import emit
 from .progress import Output
@@ -188,18 +189,27 @@ _persist_failed: dict[str, int | None] = {}
 
 
 def classify(snap: Snapshot) -> Verdict:
-    """Alive + matching start token → attach. ESRCH → gone. Anything else → unadoptable."""
+    """Alive + matching start token → attach. ESRCH → gone. Anything else → unadoptable.
+
+    A token that cannot be compared (missing, unreadable, or an older format) is
+    unknown, not a reused pid (GRPH-3298). A live pid that still carries the
+    recorded marker IS that child — the marker is random per child and everything
+    it starts inherits it — so it attaches even when the token cannot vouch for it,
+    and the token is refreshed to the current reading (or to unknown).
+    """
     if not pid_is_alive(snap.pid):
         return Verdict(snap, "gone", "pid is not running")
     now = process_start_token(snap.pid)
-    if snap.start_token is None or now is None:
-        return Verdict(
-            snap, "unadoptable",
-            "cannot tell this live pid from a reused one",
-        )
-    if now != snap.start_token:
+    match = process_identity_match(snap.pid, snap.start_token, now, snap.marker)
+    if match is True:
+        snap.start_token = now
+        return Verdict(snap, "attached")
+    if match is False:
         return Verdict(snap, "unadoptable", "pid was reused")
-    return Verdict(snap, "attached")
+    return Verdict(
+        snap, "unadoptable",
+        "cannot tell this live pid from a reused one",
+    )
 
 
 @dataclass
@@ -289,6 +299,16 @@ def recover(
                 notes.append(f"{snap.branch}: attach failed ({exc}); treating as unadoptable")
         elif verdict.fate == "unadoptable":
             notes.append(f"{snap.branch}: unadoptable ({verdict.why})")
+        if pid_is_alive(snap.pid) and not pid_is_zombie(snap.pid):
+            # GRPH-3298: an unadoptable LIVE pid is not evidence the child is gone.
+            # Sweeping its tree signalled its detached helpers (init is their parent,
+            # so the keep-list walk does not protect them) and removed the tree. A
+            # live pid keeps its tree whichever way the token check comes out; the
+            # cost is disk, and a reused pid is somebody else's process to decide about.
+            notes.append(
+                f"{snap.branch}: pid {snap.pid} is alive; tree left in place, nothing signalled"
+            )
+            continue
         _salvage_snapshot(repo, snap, notes, salvaged, keep_pids=keep_pids)
 
     persist(path, attached)
@@ -299,7 +319,7 @@ def attach(snap: Snapshot) -> Child:
     """Rebuild a Child around a still-running pid. The original Popen is gone."""
     from .spawn import AttachedProcess
 
-    process = AttachedProcess(snap.pid, snap.start_token)
+    process = AttachedProcess(snap.pid, snap.start_token, marker=snap.marker)
     started_at = time.monotonic() - max(0.0, time.time() - (snap.started_wall or time.time()))
     log_dir = Path(snap.log_dir) if snap.log_dir else Path(snap.worktree)
     logs = [p for p in (log_dir / "stdout.log", log_dir / "stderr.log") if p.exists()]
