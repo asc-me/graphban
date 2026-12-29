@@ -84,6 +84,31 @@ test("question detail at phone width: no sideways scroll, sections in order, arb
   await shot(page, "question-375");
 });
 
+for (const activation of ["r", "click"] as const) {
+  test(`focused Accept ignores Enter and sends the versioned ruling once on ${activation}`, async ({ page }) => {
+    await open(page, 375);
+    // The harness serves fetch in the page, before a network request reaches Playwright.
+    const answers = await page.evaluateHandle(() => {
+      const bodies: unknown[] = [];
+      const fetch = window.fetch;
+      window.fetch = (input, init) => {
+        if (String(input).endsWith("/answer")) bodies.push(JSON.parse(String(init?.body)));
+        return fetch(input, init);
+      };
+      return bodies;
+    });
+    const accept = page.getByRole("button", { name: /Accept recommendation/ });
+    await accept.focus();
+    await expect(accept).toBeFocused();
+    await page.keyboard.press("Enter");
+    expect(await answers.jsonValue()).toEqual([]);
+
+    if (activation === "r") await page.keyboard.press("r");
+    else await accept.click();
+    expect(await answers.jsonValue()).toEqual([{ accept_ruling: 7, question_version: "v1" }]);
+  });
+}
+
 test("bug detail at phone width: no sideways scroll and sections in order", async ({ page }) => {
   await open(page, 375);
   await selectRow(page, "Export to CSV drops the last row");

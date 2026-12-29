@@ -642,6 +642,10 @@ function Recommendation({ decision, acceptAction, onAction }: {
       )}
       {acceptAction && onAction && (
         <button
+          // Even without a primary action, Enter on a focused button triggers a native click.
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.preventDefault();
+          }}
           onClick={() => onAction(acceptAction)}
           className="mt-2 flex min-h-8 items-center gap-2 rounded-md border border-accent bg-accent px-3 py-1 text-small font-semibold text-bg"
         >
