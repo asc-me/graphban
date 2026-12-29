@@ -764,11 +764,11 @@ reason: a blocker text, an unfinished dependency, or a `wait:*` tag. A question 
 blocked keeps its status and stays editable. `update_item(blocker=...)`, over MCP and
 `PATCH /api/items/{id}`, accepts a blocker that names at least one existing item key (each
 becomes a `dependency` link with reason `blocker`, and the blocker clears when they are all
-done), names a person or a decision **and the step they take** ("waiting on a person" alone
-is refused, and so is "still waiting on a person here" — "here" names no act and no work;
-"a person installs 2026.12.88, then the drain continues" is accepted), sits on a
-typed wait (a `wait:*` tag on the item as the call leaves it), is a blocking-fix filing, or
-carries a hold mark gbfleet writes and lifts itself
+done), names a person or a decision **and the step they take**. State the action ("a person
+installs 2026.12.88, then the drain continues") or the choice ("decision between SQLite and
+Postgres"). "Still waiting on a person today" gives only a time and is refused. The rule
+also accepts a typed wait (a `wait:*` tag on the item as the call leaves it), a blocking-fix
+filing, or a hold mark gbfleet writes and lifts itself
 (`[gbfleet dependency hold]`, `[gbfleet external check hold]`). The item's own key does not count.
 Anything else — "Needs the import command, which
 is not in this branch" — is refused `conflict` with rule `build.blocker_names_what_it_waits_on`

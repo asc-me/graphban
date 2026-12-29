@@ -121,6 +121,8 @@ def test_the_1950_text_gives_two_links_and_releases_when_both_are_done(client, a
     "waiting on a decision about the schema",
     "needs a person to rotate the token",
     "the human owner has to say yes",
+    "a person in legal must approve the release",
+    "waiting on a decision between SQLite and Postgres",
 ])
 def test_a_person_or_decision_is_accepted(client, key, auth, db, text):
     it = _item(client, auth)
@@ -301,13 +303,19 @@ def test_a_person_with_a_step_is_accepted(client, auth, key, db):
     assert row.status == "blocked" and row.blocker == text
 
 
-def test_here_alone_does_not_mark_blocked(client, auth, key, db):
-    """The bounce repro: MCP update_item status=blocked, blocker='still waiting on a person here'.
-
-    'here' states no action. The same text over REST is the page. A real step that also
-    says 'here' still blocks.
-    """
-    text = "still waiting on a person here"
+@pytest.mark.parametrize("text", [
+    "still waiting on a person here",
+    "still waiting on a person today",
+    "waiting on a human until Friday",
+    "waiting on a person in legal",
+    "needs a person urgently",
+    "waiting on a decision next week",
+    "waiting on a decision on Friday",
+    "waiting on a person for the release",
+    "a person is needed to do something",
+    "waiting on a person for 2026.12.88",
+])
+def test_wait_without_a_step_does_not_mark_blocked(client, auth, key, db, text):
     it = _item(client, auth)
     e = _err(_mcp(client, key, "update_item",
                   {"id": it["id"], "status": "blocked", "blocker": text}))
@@ -318,7 +326,7 @@ def test_here_alone_does_not_mark_blocked(client, auth, key, db):
     row = db.get(Item, it["id"])
     assert row.status != "blocked" and (row.blocker or "") == ""
 
-    other = _item(client, auth, "rest here")
+    other = _item(client, auth, "rest wait")
     r = client.patch(f"/api/items/{other['id']}",
                      json={"status": "blocked", "blocker": text}, headers=auth)
     assert r.status_code == 409, r.text
@@ -328,12 +336,25 @@ def test_here_alone_does_not_mark_blocked(client, auth, key, db):
     row = db.get(Item, other["id"])
     assert row.status != "blocked" and (row.blocker or "") == ""
 
-    kept = "a person installs the release here, then the drain continues"
+    kept = "a person installs the release here today, then the drain continues"
     _ok(_mcp(client, key, "update_item",
              {"id": it["id"], "status": "blocked", "blocker": kept}))
     db.expire_all()
     row = db.get(Item, it["id"])
     assert row.status == "blocked" and row.blocker == kept
+
+
+def test_a_person_wait_can_name_an_existing_ticket(client, auth, key, db):
+    dep = _item(client, auth, "Review the release")
+    it = _item(client, auth)
+    for ref in (_key(db, it), "ZZZZ-999"):
+        e = _err(_mcp(client, key, "update_item", {"id": it["id"], "status": "blocked",
+                                                   "blocker": f"waiting on a person for {ref}"}))
+        assert e["code"] == "conflict" and e["rule_id"] == RULE
+    text = f"waiting on a person for {_key(db, dep)}"
+    _ok(_mcp(client, key, "update_item", {"id": it["id"], "status": "blocked",
+                                          "blocker": text}))
+    assert _blocker(db, it["id"]) == text
 
 
 def test_an_already_blocked_ticket_stays_editable_without_a_reason(client, auth, key, db):

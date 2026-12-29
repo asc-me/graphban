@@ -269,44 +269,36 @@ _BLOCKER_KEY = re.compile(
 )
 _PERSON_OR_DECISION = re.compile(r"\b(?:person|human|decision)\b", re.IGNORECASE)
 
-#: Words that say a ticket waits without saying what moves it forward (GRPH-3352). A
-#: blocker naming a person or a decision must carry at least one word outside this set
-#: and outside `_BLOCKER_NON_STEPS`: "waiting on a person" names no step, and neither
-#: does "still waiting on a person here". "a person installs 2026.12.88, then the drain
-#: continues" does, and so does a noun that names the work ("rotate the token",
-#: "about the schema"). Item-key tokens count as content, so a person wait naming a
-#: ticket keeps its release path.
-_BLOCKER_WAIT_WORDS = frozenset("""
-a an the on for to of by from with and or is are was were be been being it its this that
-these those now currently still some any no not but at in out outside external graphban
-wait waits waited waiting await awaits awaited awaiting pending blocked block blocks
-blocking stuck held hold holds holding need needs needed needing require requires
-required requiring person persons human humans people somebody someone anybody anyone
-everyone everybody decision decisions decide decides decided deciding something anything
-thing things input again more us we you your they them their he she his her will would
-can could should shall may might must do does did done doing has have had having
-""".split())
+#: Positive evidence of work (GRPH-3352). Match the action in a request or instruction,
+#: not just a word next to "person". For example, "for the release" is a reason to wait,
+#: while "to approve the release" tells the person what to do.
+_BLOCKER_ACTION = re.compile(
+    r"(?:^|[.!?:]\s+|\b(?:person|human|owner|operator|reviewer|they|please|to|must|"
+    r"should|will|can)\s+)(?:please\s+)?"
+    r"(?:accept|add|answer|apply|approve|authorize|change|check|choose|clear|close|"
+    r"complete|confirm|create|decide|deploy|enable|file|grant|install|inspect|look|"
+    r"merge|open|pick|provide|publish|push|read|reject|release|remove|replace|resolve|"
+    r"restart|restore|review|revoke|rotate|run|select|send|set|share|sign|submit|test|"
+    r"unlock|update|validate|verify|vote|write)(?:s|es)?\b"
+    r"|\b(?:say yes|say no|re-cut|roll back|sign off|take a look)\b",
+    re.IGNORECASE,
+)
 
-#: Closed-class leftovers that name neither an act nor the work. Any token outside
-#: `_BLOCKER_WAIT_WORDS` used to count as a step, so "here" alone passed. These do not.
-_BLOCKER_NON_STEPS = frozenset("""
-here there where somewhere anywhere everywhere
-please just only also too very really actually simply
-soon later eventually asap meanwhile
-ok okay yeah yep
-then about
-""".split())
+#: A decision can name its subject instead of using a verb. "On Friday" supplies
+#: a deadline, whereas "on the approach" supplies the question to settle.
+_BLOCKER_DECISION = re.compile(
+    r"\b(?:product|rollout|schema|release|design|deployment|pricing|scope)\s+decision\b"
+    r"|\bdecision\s+(?:between\s+\S+\s+and\s+\S+|"
+    r"(?:(?:about|on)\s+)?(?:whether|which)\s+\w+|"
+    r"(?:about|on)\s+(?:the|a|an|our)\s+\w+)",
+    re.IGNORECASE,
+)
 
 
 def _blocker_states_a_step(text: str) -> bool:
-    """Whether a person/decision blocker says what happens next.
+    """A requested action or the subject of a decision, even alongside time or place."""
+    return bool(_BLOCKER_ACTION.search(text) or _BLOCKER_DECISION.search(text))
 
-    A token counts when it names an act or the work: not a waiting word, and not a
-    closed-class leftover such as "here", "please" or "soon".
-    """
-    return any(tok not in _BLOCKER_WAIT_WORDS and tok not in _BLOCKER_NON_STEPS
-               and len(tok) >= 2
-               for tok in re.findall(r"[a-z0-9]+", text.lower()))
 
 #: The three exits an agent that finds a defect has. Every fix refusal quotes them.
 FIX_EXITS = (
@@ -5915,9 +5907,23 @@ def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,
     # text may name a person and nothing else.
     if _GBFLEET_HOLD.search(text) or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX):
         return
-    if blocker_names_person_or_decision(text):
-        if _blocker_states_a_step(text):
+    # gbfleet's merge and planner holds name the work in their fixed prefixes.
+    if text.startswith(("needs a person: merge did not land",
+                        "planner decision: duplicate or superseded")):
+        return
+    person_wait = blocker_names_person_or_decision(text)
+    if person_wait and _blocker_states_a_step(text):
+        return
+    if not person_wait:
+        from app.services.waits import WAIT_TAGS
+        after_tags = tags if tags is not None else (item.tags or [])
+        if any(str(t).lower() in WAIT_TAGS for t in after_tags):
             return
+    named = keys_named_in(text)
+    # The item's own key is not something it waits on: `record_blocker_dependencies` skips it.
+    if any(keys.resolve_item(db, token) not in (None, item.id) for token in named):
+        return
+    if person_wait:
         raise Refused(
             409,
             f"{item.key}: a blocker waiting on a person or a decision must say what they do "
@@ -5927,14 +5933,6 @@ def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,
             rule_id=BLOCKER_MUST_NAME_RULE,
             hint="say what the person does, not only that a person is needed",
         )
-    from app.services.waits import WAIT_TAGS
-    after_tags = tags if tags is not None else (item.tags or [])
-    if any(str(t).lower() in WAIT_TAGS for t in after_tags):
-        return
-    named = keys_named_in(text)
-    # The item's own key is not something it waits on: `record_blocker_dependencies` skips it.
-    if any(keys.resolve_item(db, token) not in (None, item.id) for token in named):
-        return
     unknown = f" ({', '.join(named)} resolve to no item)" if named else ""
     raise Refused(
         409,
