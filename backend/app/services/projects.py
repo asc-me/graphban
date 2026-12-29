@@ -457,7 +457,8 @@ _LABEL_HOST = re.compile(r"@\s*([^:\s]+)")
 # machine. The label fallback keeps the documented `model @ host[:worktree]` form and reads
 # these as unspecified instead of inventing an outpost per checkout. Kept in step with
 # `outpostHost` in web/src/features/fleet/outposts.ts.
-_WORKTREE_TOKEN = re.compile(r"^(?:line|wt)-\d+$")
+# gbfleet also names reviewer worktrees review-<item key>-<slot>, e.g. review-GRPH-3336-1.
+_WORKTREE_TOKEN = re.compile(r"^(?:line|wt|review-[A-Za-z][A-Za-z0-9]{1,3}-\d+)-\d+$")
 
 
 def outpost_host(capabilities_host: object, label: str | None) -> str:

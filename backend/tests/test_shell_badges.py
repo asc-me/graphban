@@ -167,6 +167,7 @@ def test_outposts_groups_hosts_the_way_the_page_does(db, pids, key):
     _agent(db, key, pid, label="sonnet @ linux-box:wt-1")  # a second host
     _agent(db, key, pid, host="  ")                       # blank -> unspecified
     _agent(db, key, pid, label="no host here")            # unspecified, same bucket
+    _agent(db, key, pid, label="opus @ review-GRPH-3336-1 GRPH-3336")
     _agent(db, key, pid, host="gone", dismissed=True)
     _agent(db, key, other, host="elsewhere")
 
@@ -185,6 +186,9 @@ def test_outpost_host_does_not_read_a_worktree_or_line_name_as_a_host():
     fallback reads it as unspecified; the documented `model @ host[:worktree]` form still works."""
     assert proj_svc.outpost_host(None, "qwen4-max @ line-86 GRPH-3344") == ""
     assert proj_svc.outpost_host(None, "opus @ wt-2") == ""
+    assert proj_svc.outpost_host(None, "opus @ review-GRPH-3336-1 GRPH-3336") == ""
+    assert proj_svc.outpost_host(None, "opus @ review-A1-42-12") == ""
+    assert proj_svc.outpost_host(None, "opus @ review-box-1:wt-2") == "review-box-1"
     assert proj_svc.outpost_host(None, "opus @ line-86:wt") == ""
     # A recorded host still wins, even over a worktree-shaped label.
     assert proj_svc.outpost_host("box-9", "qwen4-max @ line-86 GRPH-3344") == "box-9"

@@ -121,7 +121,8 @@ export function outpostHost(agent: FleetAgent): string {
   if (fromCaps) return fromCaps;
   const match = /@\s*([^:\s]+)/.exec(agent.label || "");
   const token = match ? match[1].trim() : "";
-  return /^(?:line|wt)-\d+$/.test(token) ? "" : token;
+  // gbfleet also names reviewer worktrees review-<item key>-<slot>, e.g. review-GRPH-3336-1.
+  return /^(?:line|wt|review-[A-Za-z][A-Za-z0-9]{1,3}-\d+)-\d+$/.test(token) ? "" : token;
 }
 
 export function outpostAgent(agent: FleetAgent): OutpostAgent {

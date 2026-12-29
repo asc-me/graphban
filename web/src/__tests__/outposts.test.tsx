@@ -48,6 +48,9 @@ describe("groupOutposts", () => {
   it("does not read a worktree or line name in the label as a host", () => {
     expect(outpostHost(agent({ label: "qwen4-max @ line-86 GRPH-3344" }))).toBe("");
     expect(outpostHost(agent({ label: "opus @ wt-2" }))).toBe("");
+    expect(outpostHost(agent({ label: "opus @ review-GRPH-3336-1 GRPH-3336" }))).toBe("");
+    expect(outpostHost(agent({ label: "opus @ review-A1-42-12" }))).toBe("");
+    expect(outpostHost(agent({ label: "opus @ review-box-1:wt-2" }))).toBe("review-box-1");
     // A recorded host still wins over a worktree-shaped label.
     expect(outpostHost(agent({ label: "qwen4-max @ line-86", capabilities: { host: "box-9" } })))
       .toBe("box-9");
@@ -59,6 +62,7 @@ describe("groupOutposts", () => {
   it("groups a worktree-labelled agent with no host under unspecified, not its checkout", () => {
     const posts = groupOutposts([
       agent({ id: "1", key: "A1", label: "qwen4-max @ line-86 GRPH-3344" }),
+      agent({ id: "2", key: "A2", label: "opus @ review-GRPH-3336-1 GRPH-3336" }),
     ]);
     expect(posts.map((p) => p.host)).toEqual(["unspecified"]);
     expect(posts[0].specified).toBe(false);
