@@ -185,9 +185,10 @@ def usable(cred: "Credential | None") -> bool:
     nobody has asked yet, and treating unproven as broken would drop a project onto the
     default the moment it was configured, before a single probe ran.
 
-    This is about a PROJECT pointer. The deployment default is deliberately returned even when
-    unreachable: there is nothing below it but the stub, so routing around it would hide a
-    broken default forever.
+    This is about a PROJECT pointer. An unreachable deployment default is still returned when
+    no usable fallback is set — nothing would sit below it but the stub, and routing around
+    it would hide a broken default. A usable fallback does sit below it, so `resolve_chat`
+    skips that default without a call (GRPH-3326).
     """
     return cred is not None and cred.state != UNREACHABLE
 
@@ -337,6 +338,23 @@ def _fallback_for(db: Session, scope: str, primary_id: str):
     return cred if usable(cred) else None
 
 
+def _default_for(db: Session, scope: str, primary_id: str):
+    """The scope's default credential as a failover rung, if usable and not the primary.
+
+    The owner's rule (GRPH-3326): a model that stops answering falls to the designated
+    default BEFORE the marked fallback. An unusable default is skipped without a call,
+    same as the fallback. `resolve_chat` does the same when the default is the credential
+    it would have returned: a usable fallback is used instead, and the no-fallback case
+    still returns the unreachable default so a broken one stays visible.
+    """
+    row = db.get(DeploymentConfig, scope or "")
+    default_id = row.default_credential_id if row else None
+    if not default_id or default_id == primary_id:
+        return None
+    cred = credential_in_scope(db, default_id, scope)
+    return cred if usable(cred) else None
+
+
 def _from_credential(cred: Credential, source: str, model_override: str = "",
                      *, fell_back_from: str = "", db: Session | None = None,
                      scope: str = "", project_id: str = "") -> Resolved:
@@ -355,18 +373,26 @@ def _from_credential(cred: Credential, source: str, model_override: str = "",
         api_key=secrets.decrypt(cred.api_key), model=model, project_id=project_id,
     )
 
-    # Wrapped only when a usable fallback exists, so a deployment without one gets exactly the
-    # object it got before this slice — and its provider errors surface unchanged.
+    # Wrapped when a usable default or fallback exists (GRPH-3326): the chain is the chosen
+    # model, then the scope default, then the marked fallback. A deployment with neither gets
+    # exactly the object it got before — its provider errors surface unchanged.
+    middle = _default_for(db, scope, cred.id) if db is not None else None
     second = _fallback_for(db, scope, cred.id) if db is not None else None
-    if second is not None:
+    if middle is not None or second is not None:
         chat = failover.FailoverChat(
             primary=chat, primary_id=cred.id,
+            default=providers.build_chat(
+                middle.kind, base_url=middle.base_url,
+                api_key=secrets.decrypt(middle.api_key), model=middle.model,
+                project_id=project_id,
+            ) if middle is not None else None,
+            default_id=middle.id if middle is not None else "",
             fallback=providers.build_chat(
                 second.kind, base_url=second.base_url,
                 api_key=secrets.decrypt(second.api_key), model=second.model,
                 project_id=project_id,
-            ),
-            fallback_id=second.id,
+            ) if second is not None else None,
+            fallback_id=second.id if second is not None else "",
         )
 
     return Resolved(
@@ -471,6 +497,16 @@ class _ChatTarget:
 
 def _chat_target(db: Session, project_id: str) -> _ChatTarget:
     """Select the primary model without decrypting keys or constructing adapters on reads."""
+    # STEP 0 IS GONE (PRD-25 S6). The project's legacy `providers` blob used to be consulted
+    # first, so that S1-S5 could ship without moving anyone's configuration. GRPH-512 migrated
+    # every entry into a credential row, and the step died with the data it read: a resolution
+    # branch that outlives its data is a branch nothing exercises.
+    #
+    # The blob itself is still on disk, deliberately. The grill amended "delete it in the same
+    # transaction" to "leave it as a read-only vestige", because deleting the only copy of the
+    # old configuration in the same breath as writing the new one is what makes a bad migration
+    # unrecoverable. Resolution never reads it; the boot migration still does — guarded by
+    # `credential_migrated` so a pointer an operator cleared is not re-pointed from here.
     project = db.get(Project, project_id)
     if setup_svc.offline_in_effect(project.setup_decisions if project is not None else None):
         return _ChatTarget("offline")
@@ -481,14 +517,22 @@ def _chat_target(db: Session, project_id: str) -> _ChatTarget:
     if usable(cred):
         return _ChatTarget("project", cred, project.model_override or cred.model)
 
-    # An unreachable default is still returned. Skipping it would hide a broken default
-    # behind the stub. Only project pointers fall through on an unreachable credential.
     row = db.get(DeploymentConfig, scope)
     default = credential_in_scope(db, row.default_credential_id if row else None, scope)
+    # Reached with no project pointer and with an unreachable one — both have already
+    # fallen out of the project credential above. A usable default is the next credential.
+    # An unreachable default is still returned when no usable fallback is set: nothing
+    # would sit below it but the stub, and skipping it would hide a broken default
+    # (`test_the_default_is_NOT_fallen_past_when_unreachable`). A usable fallback does
+    # sit below it, so the default is not promoted to primary and is not called (GRPH-3326).
+    if not usable(default):
+        default_id = default.id if default is not None else ""
+        fallback = _fallback_for(db, scope, default_id)
+        if fallback is not None:
+            return _ChatTarget("deployment", fallback, fallback.model, pointer or default_id)
     if default is not None:
         return _ChatTarget("deployment", default, default.model, pointer or "")
     return _ChatTarget("dangling" if pointer else "stub", fell_back_from=pointer or "")
-
 
 def chat_reading(db: Session, project_id: str) -> dict | None:
     """The primary chat model for Settings and Quick start, with no credential secrets."""
@@ -501,11 +545,14 @@ def chat_reading(db: Session, project_id: str) -> dict | None:
 
 
 def resolve_chat(db: Session, project_id: str) -> Resolved:
-    """Offline outranks every pointer. Otherwise use the project, scope default or stub."""
+    """Offline outranks every pointer. Otherwise use the project, scope default, then fallback or stub."""
     target = _chat_target(db, project_id)
     if target.fell_back_from:
-        logger.warning("project %s asked for unavailable credential %s; falling back",
-                       project_id, target.fell_back_from)
+        scope = scope_for(db, project_id)
+        wanted = credential_in_scope(db, target.fell_back_from, scope)
+        why = "is unreachable" if wanted is not None else "does not resolve in this scope"
+        logger.warning("project %s asked for credential %s, which %s; falling back",
+                       project_id, target.fell_back_from, why)
     if target.credential is None:
         # Return before building a FailoverChat, even when the scope has a fallback.
         return Resolved(provider_id="stub", source=target.source,
@@ -520,9 +567,11 @@ def resolve_role(db: Session, project_id: str, role: str) -> Resolved:
     """Chat resolution for one named task (GRPH-316).
 
     Unset inherits `resolve_chat` exactly — anyone who does not care keeps one
-    setting. A role that NAMES a credential and cannot use it is `role_unusable`
-    (stub), not a silent fall back to the project's model: grading with a weaker
-    bar is the grill's recorded failure, and it applies here too.
+    setting. A role that names an UNREACHABLE credential follows the owner's rule
+    (GRPH-3326): the scope default, then the marked fallback, reporting
+    `fell_back_from`. A role that names a credential which does not exist in scope
+    is a configuration mistake, not an unresponsive model, and stays
+    `role_unusable` (stub) — the GRPH-316 choice.
     """
     if role not in CHAT_ROLES:
         raise ValueError(f"unknown chat role {role!r}; known: {', '.join(CHAT_ROLES)}")
@@ -542,13 +591,25 @@ def resolve_role(db: Session, project_id: str, role: str) -> Resolved:
     scope = scope_for(db, project_id)
     if cred_id:
         cred = credential_in_scope(db, cred_id, scope)
-        if (cred is not None and role in HARNESS_EXCLUDED_ROLES
-                and provider_registry.is_local_harness(cred.kind)):
-            cred = None  # D7: refused at write; a pointer that predates that is unusable
-        if usable(cred):
+        harness_refused = (cred is not None and role in HARNESS_EXCLUDED_ROLES
+                           and provider_registry.is_local_harness(cred.kind))
+        if usable(cred) and not harness_refused:
             model = model_over or (project.model_override if project is not None else "")
             return _from_credential(cred, "role", model,
                                     db=db, scope=scope, project_id=project_id)
+        if cred is not None and not harness_refused:
+            # An unreachable model falls to the default, then the fallback (GRPH-3326).
+            # A credential absent from scope — or a harness pointer D7 refuses — is a
+            # configuration mistake and stays role_unusable below.
+            row = db.get(DeploymentConfig, scope)
+            default = credential_in_scope(db, row.default_credential_id if row else None, scope)
+            if usable(default):
+                return _from_credential(default, "deployment", fell_back_from=cred_id,
+                                        db=db, scope=scope, project_id=project_id)
+            fallback = _fallback_for(db, scope, cred_id)
+            if fallback is not None:
+                return _from_credential(fallback, "deployment", fell_back_from=cred_id,
+                                        db=db, scope=scope, project_id=project_id)
         return Resolved(
             provider_id="stub",
             chat=providers.build_chat("stub", project_id=project_id),
@@ -1354,8 +1415,9 @@ def list_credentials(db: Session, scope: str = "") -> list[dict]:
 #: choice; at runtime an unreachable fallback is skipped and the primary failure is terminal.
 UNPROVEN = "pending_validation"
 
-#: Asked, and did not answer. A PROJECT credential in this state is fallen past (GRPH-525);
-#: the deployment default in this state is still returned. See the asymmetry in `resolve_chat`.
+#: Asked, and did not answer. A PROJECT credential in this state is fallen past (GRPH-525).
+#: An unreachable deployment default is still returned when no usable fallback is set; with
+#: one, `resolve_chat` skips the default and uses the fallback. See `resolve_chat`.
 UNREACHABLE = "unreachable"
 
 
@@ -1550,9 +1612,10 @@ def scope_default_credential(db: Session, scope: str) -> dict | None:
     """The scope's default chat credential, reduced to what a model picker shows (GRPH-2119).
 
     The New project wizard and Quick start run before a project exists, so they cannot read
-    `list_credentials` through one. This is the same row `resolve_chat` falls back to for a
-    project with no pointer of its own — including an unreachable one, which resolution still
-    returns, so the picker must not hide it either. The api_key is never part of it.
+    `list_credentials` through one. This is the row configured as the scope default, including
+    an unreachable one: the picker must not hide a broken default. Chat resolution may answer
+    from a usable fallback instead of calling it; with no usable fallback, resolution still
+    returns it. The api_key is never part of it.
     """
     row = db.get(DeploymentConfig, scope or "")
     cred = credential_in_scope(db, row.default_credential_id if row else None, scope or "")
