@@ -714,3 +714,171 @@ def test_an_items_brief_carries_the_base_and_produced_version(client, mcp_key, d
         "project": "core", "slug": "auth-flow", "relation": "changes",
         "base": "1.0", "version": "2.0", "live_version": "2.0", "behind": 0}]
     assert "auth-flow 1.0 -> 2.0" in details["brief"]["text"]
+
+
+# ---- GRPH-3263 (second review): project scope, the back read, a cited older version ----
+
+SHARED = "PRD-9263"  # a stored id two projects hold (GRPH-2537): the bare id names nobody
+
+
+def _other_project(db, project_id="spec-twin"):
+    from app.models import Project
+
+    db.add(Project(id=project_id, name=project_id.title(), tag=project_id[:4].upper(),
+                   org_id=db.get(Project, "core").org_id))
+    db.commit()
+    return project_id
+
+
+def _lock_spec_in(db, project_id, slug, body, *, base=""):
+    """`_lock_spec` for a project other than core."""
+    from tests.prd_approve import approve
+
+    prd = prds_svc.create_prd(db, title=f"{project_id} {slug} change", project_id=project_id,
+                              body="## Flow\nchange\n\n### Acceptance\n- the flow changes\n")
+    documents_svc.put_document(db, project_id=project_id, kind="system_spec", slug=slug,
+                               title=slug, body=body, prd_id=prd.id, created_by=PERSON,
+                               base=base)
+    approve(db, prd)
+    return prd
+
+
+def _shared_prd(db, project_id, body, number):
+    from app.models import Prd
+
+    row = Prd(id=SHARED, number=number, project_id=project_id, title="Shared", status="draft",
+              version="v0.1", body=body, linked=[])
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_two_projects_sharing_a_stored_prd_id_keep_and_read_only_their_own_specs(
+        client, mcp_key, db):
+    """A PRD is (project_id, id). Approving core's PRD must not delete the citation
+    pins of web's PRD under the same stored id, and each reads only its own rows:
+    get_prd, the item read and the brief."""
+    from app.models import Item, PrdSpec
+
+    web = _other_project(db)
+    _lock_spec(db, "auth-flow", "## Flow\ncore v1")
+    _lock_spec_in(db, web, "auth-flow", "## Flow\nweb v1")
+    _lock_spec_in(db, web, "auth-flow", "## Flow\nweb v2", base="1.0")
+
+    theirs = _shared_prd(db, web, "## Flow\nRely on @spec:auth-flow@2.0.\n\n"
+                                  "### Acceptance\n- the flow follows web's 2.0\n", 9263)
+    documents_svc.put_document(db, project_id=web, kind="system_spec", slug="billing-flow",
+                               title="billing-flow", body="## Flow\nweb billing",
+                               prd_id=SHARED, created_by=PERSON)
+    ours = _shared_prd(db, "core", "## Flow\nRely on @spec:auth-flow@1.0.\n\n"
+                                   "### Acceptance\n- the flow follows core's 1.0\n", 9264)
+    assert prds_svc.get_prd(db, SHARED) is None, "the id is not shared; nothing to prove"
+
+    documents_svc.lock_prd_drafts(db, theirs)
+    want_theirs = [
+        {"project": web, "slug": "billing-flow", "relation": "changes", "base": None,
+         "version": "1.0", "live_version": "1.0", "behind": 0},
+        {"project": web, "slug": "auth-flow", "relation": "relies", "base": None,
+         "version": "2.0", "live_version": "2.0", "behind": 0},
+    ]
+    assert documents_svc.specs_for_prd(db, SHARED, web) == want_theirs
+    assert documents_svc.specs_for_prd(db, SHARED, "core") == []
+
+    # Core approves, twice: each approval rewrites core's pins and nobody else's.
+    want_ours = [{"project": "core", "slug": "auth-flow", "relation": "relies", "base": None,
+                  "version": "1.0", "live_version": "1.0", "behind": 0}]
+    for _ in range(2):
+        documents_svc.lock_prd_drafts(db, ours)
+        assert documents_svc.specs_for_prd(db, SHARED, web) == want_theirs
+        assert documents_svc.specs_for_prd(db, SHARED, "core") == want_ours
+    stored = sorted((r.project_id, r.slug, r.relies_on, r.produces) for r in db.scalars(
+        select(PrdSpec).where(PrdSpec.prd_id == SHARED)))
+    assert stored == [("core", "auth-flow", "1.0", ""), (web, "auth-flow", "2.0", ""),
+                      (web, "billing-flow", "", "1.0")]
+
+    # Every reader is scoped: core's key and core's item see core's PRD, never web's change.
+    assert _call(client, mcp_key, "get_prd", prd_id=SHARED, project_id="core")["specs"] == want_ours
+    item = Item(id="IT-9263", number=9263, project_id="core", title="Build the flow",
+                prd_id=SHARED, status="next")
+    db.add(item)
+    db.commit()
+    details = _call(client, mcp_key, "get_item_details", id=item.id)
+    assert details["specs"] == [] and details["brief"]["specs"] == []
+    assert documents_svc.changed_specs_for_item(db, item) == []
+    theirs_item = Item(id="IT-9264", number=9264, project_id=web, title="Build billing",
+                       prd_id=SHARED, status="next")
+    db.add(theirs_item)
+    db.commit()
+    assert documents_svc.changed_specs_for_item(db, theirs_item) == want_theirs[:1]
+
+
+def test_the_filing_project_reading_its_item_back_is_given_no_specs(client, auth, db):
+    """The receiving project's spec slugs and versions are not the filing side's to read:
+    get_item_details read back across a link carries no `specs`, as get_prd carries none."""
+    from app.models import Item
+    from tests.prd_approve import approve
+    from tests.test_project_link_reach import _back, _fix, _ok, _stored_item, world
+
+    w = world(client, auth, source="Spec Back Source", target="Spec Back Target")
+    key, _key_id, agent, _line_id = _back(client, auth, w)
+    filed = _ok(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent,
+        **_fix("Found in the linker", "backend/app/services/documents.py"),
+    })
+    changer = prds_svc.create_prd(
+        db, title="Changer", project_id=w.source,
+        body="## Flow\nChange the flow.\n\n### Acceptance\n- the flow changes\n")
+    documents_svc.put_document(db, project_id=w.source, kind="system_spec", slug="auth-flow",
+                               title="auth-flow", body="## Flow\nv1", prd_id=changer.id,
+                               created_by=PERSON)
+    approve(db, changer)
+    row = db.get(Item, _stored_item(filed["id"]))
+    row.prd_id = changer.id
+    db.commit()
+
+    # The item's own project reads the change; the project that filed it does not.
+    own = _ok(client, w.worker_key, "get_item_details", {"id": filed["id"], "agent_id": w.worker})
+    assert [(s["slug"], s["base"], s["version"]) for s in own["specs"]] == [
+        ("auth-flow", None, "1.0")]
+    back = _ok(client, key, "get_item_details", {"id": filed["id"], "agent_id": agent})
+    assert back["project_id"] == w.source
+    assert "specs" not in back and "brief" not in back
+
+
+def test_a_prd_that_changes_a_spec_and_cites_an_older_version_returns_both(
+        client, mcp_key, db):
+    """A PRD drafting 2.0 -> 3.0 whose body cites 1.0 relied on 1.0 too: the first
+    approval returns the change and the reliance, and so does a second approval of the
+    same body. A citation of the base, of the produced version, or a versionless one
+    adds nothing to the change row."""
+    from app.models import PrdSpec
+    from tests.prd_approve import approve
+
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    _lock_spec(db, "auth-flow", "## Flow\nv2", base="1.0")
+    changer = prds_svc.create_prd(
+        db, title="Changer", project_id="core",
+        body="## Flow\nChange @spec:auth-flow@2.0, still honouring @spec:auth-flow@1.0. "
+             "See @spec:auth-flow and @spec:auth-flow@3.0.\n\n"
+             "### Acceptance\n- the flow changes\n")
+    documents_svc.put_document(db, project_id="core", kind="system_spec", slug="auth-flow",
+                               title="auth-flow", body="## Flow\nv3", prd_id=changer.id,
+                               created_by=PERSON, base="2.0")
+    approve(db, changer)
+    want = [
+        {"project": "core", "slug": "auth-flow", "relation": "changes", "base": "2.0",
+         "version": "3.0", "live_version": "3.0", "behind": 0},
+        {"project": "core", "slug": "auth-flow", "relation": "relies", "base": None,
+         "version": "1.0", "live_version": "3.0", "behind": 2},
+    ]
+    assert _specs_list(client, mcp_key, changer.id) == want
+    # Only 1.0 is stored as a pin: the change row already names 2.0 and 3.0.
+    pins = [(r.slug, r.relies_on) for r in db.scalars(select(PrdSpec).where(
+        PrdSpec.project_id == "core", PrdSpec.prd_id == changer.id,
+        PrdSpec.settled_version == 0))]
+    assert pins == [("auth-flow", "1.0")]
+
+    prds_svc.request_rebaseline(db, changer, reason_type="learning",
+                                reason="approve the same body again", requested_by=PERSON)
+    approve(db, changer)
+    assert _specs_list(client, mcp_key, changer.id) == want

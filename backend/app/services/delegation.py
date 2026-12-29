@@ -1035,10 +1035,8 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     lane = lane_for(touchpoints, path_classes)
     # GRPH-3263: base and produced version of each spec this item's PRD changes.
     from app.services import documents as documents_svc
-    specs = (
-        [{"slug": s["slug"], "base": s["base"], "version": s["version"]}
-         for s in documents_svc.specs_for_prd(db, item.prd_id) if s["relation"] == "changes"]
-        if item.prd_id else [])
+    specs = [{"slug": s["slug"], "base": s["base"], "version": s["version"]}
+             for s in documents_svc.changed_specs_for_item(db, item)]
     out = {
         "item": item.key,
         "title": item.title,

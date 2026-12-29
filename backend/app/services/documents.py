@@ -1065,7 +1065,8 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
             hint="save a new draft based on the newest approved version, or unlink "
                  "the spec from this PRD (put_document with unlink=true) and link it again")
     locked = []
-    acted: set[str] = set()
+    # slug -> the versions this approval's own row already names (base and produced).
+    acted: dict[str, set[str]] = {}
     for slug in _owned_draft_slugs(db, prd):
         rows = _spec_rows(db, prd.project_id, slug)
         live = _own_live_drafts(db, rows, prd)
@@ -1081,7 +1082,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
             # comparable", never "unchanged", so a legacy row still takes a version.
             _record_reliance(db, prd, slug, relies_on=base_label, produces="",
                              settled_version=current.version)
-            acted.add(slug)
+            acted[slug] = {base_label}
             continue
         nxt_major = current.spec_major + 1
         for row in rows:
@@ -1102,14 +1103,14 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
         citations_svc.record_document(db, doc)
         _record_reliance(db, prd, slug, relies_on=base_label, produces=f"{nxt_major}.0",
                          settled_version=doc.version)
-        acted.add(slug)
+        acted[slug] = {base_label, f"{nxt_major}.0"}
         locked.append(doc)
     _record_cited_specs(db, prd, acted)
     _settle(db, commit)
     return [to_dict(d) for d in locked]
 
 
-def _record_cited_specs(db: Session, prd: Prd, acted: set[str]) -> None:
+def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> None:
     """Pin every `@spec:` citation in the PRD's body to an exact version (GRPH-3263).
 
     A versioned token pins the locked version it names; a versionless one pins the live
@@ -1118,15 +1119,20 @@ def _record_cited_specs(db: Session, prd: Prd, acted: set[str]) -> None:
     locked version the body cites is recorded, including two versions of one slug.
     Citation pins (`settled_version` 0) are rewritten on each approval so a rebaseline
     drops a removed citation; lock rows stay, and `_settled_through` still reads them.
-    A slug this approval already recorded as a draft lock keeps that change row; a
-    citation of a spec this PRD produced on an earlier approval is still recorded.
+    A slug this approval already recorded as a draft lock keeps that change row: a
+    citation of its base or of the version it produced, and a versionless one, add
+    nothing to it. A citation of ANY OTHER locked version of that slug is still a
+    reliance and is recorded, as is a citation of a spec this PRD produced on an
+    earlier approval. A PRD is (project_id, id) (GRPH-2537): only this project's rows
+    of the stored id are rewritten, never another project's PRD that shares it.
     Does not commit."""
     db.execute(delete(PrdSpec).where(
-        PrdSpec.prd_id == prd.id, PrdSpec.settled_version == 0, PrdSpec.produces == ""))
+        PrdSpec.project_id == prd.project_id, PrdSpec.prd_id == prd.id,
+        PrdSpec.settled_version == 0, PrdSpec.produces == ""))
     seen: set[tuple[str, str]] = set()
     for token in citations_svc.spec_tokens(prd.body):
         slug, _, version = token[len("@spec:"):].partition("@")
-        if slug in acted:
+        if slug in acted and (not version or version in acted[slug]):
             continue
         rows = _spec_rows(db, prd.project_id, slug)
         if version:
@@ -1169,7 +1175,7 @@ def _spec_entry(db: Session, r: PrdSpec) -> dict:
             "version": version, "live_version": live, "behind": behind}
 
 
-def specs_for_prd(db: Session, prd_id: str) -> list[dict]:
+def specs_for_prd(db: Session, prd_id: str, project_id: str) -> list[dict]:
     """The exact spec versions this PRD's latest approval recorded (GRPH-3261, GRPH-3263):
     `{project, slug, relation, base, version, live_version, behind}`.
 
@@ -1184,9 +1190,13 @@ def specs_for_prd(db: Session, prd_id: str) -> list[dict]:
     moves only those two; the recorded `base`/`version` move only through a rebaseline.
     A cited idea was never linked, so it is not listed: citing is not relying. Empty:
     no approval of this PRD recorded a spec.
+
+    `project_id` is the PRD's own project and is required: a PRD is (project_id, id)
+    (GRPH-2537), so the stored id alone can name another project's PRD and its specs.
     """
-    rows = list(db.scalars(select(PrdSpec).where(PrdSpec.prd_id == prd_id)
-                           .order_by(PrdSpec.created_at, PrdSpec.id)))
+    rows = list(db.scalars(select(PrdSpec).where(
+        PrdSpec.project_id == project_id, PrdSpec.prd_id == prd_id)
+        .order_by(PrdSpec.created_at, PrdSpec.id)))
     settled: dict[str, PrdSpec] = {}
     cited: list[PrdSpec] = []
     for r in rows:
@@ -1209,6 +1219,18 @@ def specs_for_prd(db: Session, prd_id: str) -> list[dict]:
         covered.add((r.slug, label))
         out.append(_spec_entry(db, r))
     return out
+
+
+def changed_specs_for_item(db: Session, item) -> list[dict]:
+    """The `specs_for_prd` entries of each spec this item's PRD CHANGES (GRPH-3263):
+    what a builder handed the item is given. The PRD is the item's own project's when
+    two projects share the stored id. Empty: no PRD, or its approvals changed no spec."""
+    if not item.prd_id:
+        return []
+    prd = prd_svc._item_prd(db, item)
+    if prd is None:
+        return []
+    return [s for s in specs_for_prd(db, prd.id, prd.project_id) if s["relation"] == "changes"]
 
 
 def release_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> int:

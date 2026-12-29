@@ -4964,6 +4964,9 @@ def tool_get_item_details(call: ToolCall) -> Any:
         raise errors.NotFound(f"item not found: {args['id']}")
     if back_read:
         details.pop("brief", None)
+        # GRPH-3263: the receiving project's spec slugs and versions are not the filing
+        # side's to read, as on get_prd. Absent, not `[]`: not "there are none".
+        details.pop("specs", None)
         details["brief_ms"] = {
             "total": 0.0, "decider": 0.0, "measured": 0.0, "other": 0.0, "skipped": True}
         return details
@@ -6186,7 +6189,7 @@ def tool_get_prd(call: ToolCall) -> Any:
         # GRPH-3263: the exact spec versions this PRD's approvals relied on and produced,
         # with the live version and how many majors behind. The receiving project's spec
         # versions are not the filing side's to read either.
-        **({} if back_read else {"specs": documents_svc.specs_for_prd(db, prd.id)}),
+        **({} if back_read else {"specs": documents_svc.specs_for_prd(db, prd.id, prd.project_id)}),
         # GRPH-3008: what cites this PRD, from the stored table. Null with `not_built`
         # while the table is not built, never `[]`. Not the filing side's to read either.
         **({} if back_read else citations_svc.cited_by_prd(db, prd)),
