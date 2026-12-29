@@ -1388,19 +1388,23 @@ describe("GRPH-3303 tables, quotes, deep headings and nested lists", () => {
   });
 
   it("renders a nested list inside its parent item and keeps a wrapped bullet one item", () => {
+    // The wrap under "a bullet that wraps" has no indent. Two spaces still continue
+    // the following item. Either way the line stays in that li, not a new paragraph.
     const source = [
       "- parent",
       "  - child one",
       "  - child two",
       "- a bullet that wraps",
-      "  onto a second line",
+      "onto a second line",
+      "- indented wrap",
+      "  stays one item",
       "- last",
     ].join("\n");
     const { container } = render(<Markdown source={source} />);
     const lists = container.querySelectorAll("ul");
     expect(lists).toHaveLength(2); // the outer list and one nested inside its first item
     const topItems = [...lists[0].children].filter((el) => el.tagName === "LI");
-    expect(topItems).toHaveLength(3);
+    expect(topItems).toHaveLength(4);
     const nested = topItems[0].querySelector("ul");
     expect(nested).not.toBeNull();
     expect([...nested!.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
@@ -1410,9 +1414,45 @@ describe("GRPH-3303 tables, quotes, deep headings and nested lists", () => {
     expect(topItems[1].textContent!.replace(/\s+/g, " ")).toBe(
       "a bullet that wraps onto a second line",
     );
-    expect(topItems[2].textContent).toBe("last");
+    expect(topItems[2].textContent!.replace(/\s+/g, " ")).toBe("indented wrap stays one item");
+    expect(topItems[3].textContent).toBe("last");
     // No stray paragraph: the wrap and the children stayed in the list.
     expect(container.querySelectorAll("p")).toHaveLength(0);
+  });
+
+  it("keeps an unindented wrap in the item and leaves the next block outside it", () => {
+    const source = [
+      "- a bullet that wraps",
+      "onto a second line",
+      "- last",
+      "#### Heading",
+      "> a quote",
+      "---",
+      "```",
+      "code",
+      "```",
+      "| A | B |",
+      "| --- | --- |",
+      "| c | d |",
+      "",
+      "a paragraph",
+    ].join("\n");
+    const { container } = render(<Markdown source={source} />);
+    const topItems = [...container.querySelectorAll("ul")[0].children].filter((el) => el.tagName === "LI");
+    expect(topItems).toHaveLength(2);
+    expect(topItems[0].textContent!.replace(/\s+/g, " ").trim()).toBe(
+      "a bullet that wraps onto a second line",
+    );
+    expect(topItems[1].textContent).toBe("last");
+    expect(topItems[0].querySelector("h4, blockquote, hr, pre, table, p")).toBeNull();
+    expect(container.querySelector("h4")!.textContent).toBe("Heading");
+    expect(container.querySelector("blockquote")!.textContent).toBe("a quote");
+    expect(container.querySelector("hr")).not.toBeNull();
+    expect(container.querySelector("pre")!.textContent).toBe("code");
+    const table = container.querySelector("table")!;
+    expect([...table.querySelectorAll("thead th")].map((th) => th.textContent)).toEqual(["A", "B"]);
+    expect([...table.querySelectorAll("tbody td")].map((td) => td.textContent)).toEqual(["c", "d"]);
+    expect(container.querySelector("p")!.textContent).toBe("a paragraph");
   });
 
   it("finds citations in a table cell, a quote and a nested item, and resolves them in one request", async () => {

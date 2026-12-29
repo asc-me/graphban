@@ -471,8 +471,21 @@ function indentOf(line: string): number {
   return /^\s*/.exec(line)![0].length;
 }
 
+/** A line parseBlocks would open as its own block. It is not a wrapped continuation. */
+function isOwnBlock(lines: string[], i: number): boolean {
+  const line = lines[i];
+  return (
+    line.startsWith("```") ||
+    /^(#{1,6})\s+/.test(line) ||
+    line.trim() === "---" ||
+    QUOTE.test(line) ||
+    isTableStart(lines, i)
+  );
+}
+
 /** A list from `start`: items at its own indent, deeper-indented lists as children of the
- *  item above them, and an indented plain line as the wrapped continuation of that item. */
+ *  item above them, and a plain line — indented or not — as the wrapped continuation of
+ *  that item. A blank line or another block at the marker's column ends the list. */
 function parseList(lines: string[], start: number): { block: ListBlock; next: number } {
   const ordered = ORDERED.test(lines[start]);
   const base = indentOf(lines[start]);
@@ -498,7 +511,10 @@ function parseList(lines: string[], start: number): { block: ListBlock; next: nu
       i = nested.next;
       continue;
     }
-    if (!isItem && ind > base) {
+    // ind > base: an indented plain line. ind === base: the same line with no extra
+    // indent ("- a bullet that wraps\nonto a second line"). A heading, quote, fence,
+    // rule or table at that column stays its own block.
+    if (!isItem && (ind > base || (ind === base && !isOwnBlock(lines, i)))) {
       last.text += "\n" + line.trim();
       i++;
       continue;
