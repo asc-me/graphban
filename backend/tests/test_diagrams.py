@@ -526,3 +526,39 @@ def test_a_lane_or_group_line_with_extra_spaces_reads_the_same():
     assert d.groups["one"].members == ["a", "b"]
     assert d.groups["two"].lane is False and d.groups["two"].members == ["b"]
     assert d.boxes["a"].group == "one" and d.boxes["b"].group == "one"
+
+
+def test_diagram_problems_reports_a_malformed_section_line_with_its_line_number():
+    body = "\n".join([
+        "Intro",
+        "```mermaid",
+        "sequenceDiagram",
+        "  A->>B: hi",
+        "  %% section Sign in",
+        "```",
+    ])
+    assert diagram_problems(body) == [{
+        "block": 1, "lang": "mermaid", "line": 5,
+        "reason": "could not read the line: %% section Sign in",
+    }]
+    nested = "\n".join([
+        "```mermaid",
+        "sequenceDiagram",
+        "  alt ok",
+        '    %% section "Inside"',
+        "    A->>B: hi",
+        "  end",
+        "```",
+    ])
+    assert diagram_problems(nested) == [{
+        "block": 1, "lang": "mermaid", "line": 4,
+        "reason": "a %% section line sits inside a block",
+    }]
+    ok = "\n".join([
+        "```mermaid",
+        "sequenceDiagram",
+        '  %% section "Sign in"',
+        "  A->>B: hi",
+        "```",
+    ])
+    assert diagram_problems(ok) == []

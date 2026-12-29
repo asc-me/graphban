@@ -30,6 +30,8 @@ import {
   type EditorNode,
 } from "@/lib/diagram-edit";
 import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
+import { SequenceReader } from "@/features/canvas/SequenceReader";
+import { readSequenceDiagram, sequenceUnreadableReason } from "@/lib/canvas";
 import { useLocation } from "react-router-dom";
 
 import type { DiagramCitationBatch } from "@/lib/api";
@@ -1216,10 +1218,13 @@ function MermaidDiagram({
   const [svg, setSvg] = React.useState<string | null>(null);
   const [failure, setFailure] = React.useState<string | null>(null);
   const canvasReason = React.useMemo(() => canvasUnreadableReason(source), [source]);
+  const sequence = React.useMemo(() => readSequenceDiagram(source), [source]);
+  const sequenceReason = React.useMemo(() => sequenceUnreadableReason(source), [source]);
+  const reason = sequenceReason ?? canvasReason;
   const drawCanvas = canvasReason === null && diagramKind(source).family === "flowchart";
 
   React.useEffect(() => {
-    if (source.trim() === "" || drawCanvas) return;
+    if (source.trim() === "" || drawCanvas || sequence) return;
     let cancelled = false;
     const n = ++seq.current;
     const id = `gb-mmd-${reactId.replace(/[^A-Za-z0-9_-]/g, "")}-${n}`;
@@ -1258,7 +1263,7 @@ function MermaidDiagram({
     return () => {
       cancelled = true;
     };
-  }, [drawCanvas, prepared.source, reactId, source]);
+  }, [drawCanvas, prepared.source, reactId, sequence, source]);
 
   const list = <CitationList citations={citations ?? []} />;
   if (drawCanvas) {
@@ -1267,6 +1272,18 @@ function MermaidDiagram({
         {list}
         <DiagramCanvas
           source={source}
+          citationVerdicts={citationVerdicts}
+          header={<UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />}
+        />
+      </>
+    );
+  }
+  if (sequence) {
+    return (
+      <>
+        {list}
+        <SequenceReader
+          diagram={sequence}
           citationVerdicts={citationVerdicts}
           header={<UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />}
         />
@@ -1304,10 +1321,10 @@ function MermaidDiagram({
       {list}
       <div data-testid="mermaid-diagram" className="my-3 overflow-x-auto">
         <UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />
-        {canvasReason ? (
+        {reason ? (
           // GRPH-3237: a diagram the canvas cannot read is drawn by Mermaid as before, and says why.
           <p data-testid="diagram-canvas-reason" className="mb-1 text-[12px] text-muted">
-            Drawn by Mermaid: {canvasReason}.
+            Drawn by Mermaid: {reason}.
           </p>
         ) : null}
         <div

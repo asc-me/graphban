@@ -24,13 +24,15 @@ viewers ignore:
     %% base: @spec:stack@3.0
     %% group edge "Edge": browser, cdn
     %% lane person "Person signing up": browser, web
+    %% section "Sign in"
 
 A step names two boxes and must follow a connection that exists, in either direction.
 A step kind, in brackets after the number, is one of `STEP_KINDS`. A `%% group` names a
 group and its members, for a type with no `subgraph`. A `%% lane` is read the same way
 and marks the group a lane: the canvas draws it as one role's band in a logic flow. A
-bad line is reported by `diagram_problems` with its line number in the body; it never
-refuses the write.
+`%% section "Name"` names a stretch of a sequence diagram; it sits at the top level,
+not inside `alt`, `opt` or `loop`. A bad line is reported by `diagram_problems` with
+its line number in the body; it never refuses the write.
 
 Boxes and connections are read for flowcharts, state diagrams and ER diagrams, without
 the full Mermaid grammar. A line of one of these that is not read here is listed in
@@ -119,6 +121,10 @@ _BASE_LINE = re.compile(r"^base\s*:\s*(\S.*?)\s*$")
 # Possessive `\s*+`: two plain `\s*` around the optional title re-split a long run
 # of spaces on every backtrack when the colon is absent, which is quadratic.
 _GROUP_LINE = re.compile(rf'^(group|lane)\s+({_NAME})\s*+(?:"([^"]*)")?\s*+:\s*(.*)$')
+_SECTION_LINE = re.compile(r'^section\s+"([^"]+)"\s*$')
+_SECTION_WORD = re.compile(r"^section\b")
+_SEQ_OPEN = re.compile(r"^(?:alt|opt|loop|par|critical|break|rect|box)\b")
+_SEQ_END = re.compile(r"^end\b")
 _KEYWORD = re.compile(r"^(?:flow|base|group|lane)\b|^\d+\.")
 _STATE_END = rf"(\[\*\]|{_NAME})(?::::{_NAME})?"
 _STATE_EDGE = re.compile(rf"^{_STATE_END}\s*-->\s*{_STATE_END}\s*(?::.*)?$")
@@ -517,6 +523,9 @@ def read_diagram(inner: str) -> DiagramText:
     read_line = _LINE.get(family)
     cur = _Cursor()
     comments: list[tuple[int, int, str]] = []
+    seq_depth = 0
+    seq_depth_at: dict[int, int] = {}
+    sequence = word == "sequenceDiagram"
     for idx, raw in enumerate(lines):
         text = raw.strip()
         lineno = idx + 1
@@ -525,7 +534,15 @@ def read_diagram(inner: str) -> DiagramText:
             if not text.startswith("%%{"):
                 said = text[2:].lstrip()
                 comments.append((lineno, off + len(text) - len(said), said))
+            if sequence:
+                seq_depth_at[lineno] = seq_depth
             continue
+        if sequence and text:
+            if _SEQ_OPEN.match(text):
+                seq_depth += 1
+            elif _SEQ_END.match(text) and seq_depth:
+                seq_depth -= 1
+            seq_depth_at[lineno] = seq_depth
         if idx < head or not text or read_line is None:
             continue
         if idx == head:
@@ -546,15 +563,25 @@ def read_diagram(inner: str) -> DiagramText:
     # A group left open: Mermaid does not draw the block.
     d.unread = sorted({*d.unread, *(line for _gid, line in cur.stack)})
     d.names_known = read_line is not None and not d.unread
-    _read_comments(d, comments)
+    _read_comments(d, comments, seq_depth_at)
     d.problems.sort(key=lambda p: p["line"])
     return d
 
 
-def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]]) -> None:
+def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]],
+                   seq_depth_at: dict[int, int] | None = None) -> None:
     flow: Flow | None = None
     declared: list[tuple[Group, list[str]]] = []
+    depth_at = seq_depth_at or {}
     for lineno, off, text in comments:
+        if d.type == "sequenceDiagram" and _SECTION_WORD.match(text):
+            m = _SECTION_LINE.match(text)
+            if not m:
+                d.problem(lineno, f"could not read the line: %% {text}")
+                continue
+            if depth_at.get(lineno, 0) > 0:
+                d.problem(lineno, "a %% section line sits inside a block")
+            continue
         if not _KEYWORD.match(text):
             continue
         m = _FLOW_LINE.match(text)
