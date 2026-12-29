@@ -132,6 +132,39 @@ def test_a_linked_decision_after_the_last_listing_names_the_wait_item():
     assert body["past_refused"] == [{"item": "GRPH-3309", "reason": "delegate_refused: moved"}]
 
 
+def test_a_prd_with_a_refused_item_blocked_on_a_linked_decision_ends_idle_with_waits():
+    rows = {
+        "GRPH-3309": _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3320"),
+        "GRPH-3320": _item("GRPH-3320", "blocked", prd_id=PRD, tags=["wait:decision"]),
+    }
+    server = FakeServer(list(rows.values()), rows)
+    wave = _wave_refused("GRPH-3309", "delegate_refused: moved")
+    report = _exit(server, wave, prd=PRD, waits=[])
+
+    assert server.detail_calls == ["GRPH-3309", "GRPH-3320"]
+    body = report.as_json()
+    assert body["waits"] == ["GRPH-3320: wait:decision"]
+    assert body["refused"] == []
+    assert body["past_refused"] == [{"item": "GRPH-3309", "reason": "delegate_refused: moved"}]
+    assert report.reason == "idle-with-waits" and report.exit == 0 and report.ok is True
+    assert report.stuck is None
+
+
+def test_a_prd_still_names_ordinary_blockers_alongside_a_linked_decision():
+    rows = {
+        "GRPH-3320": _item("GRPH-3320", "blocked", prd_id=PRD, tags=["wait:decision"]),
+        "GRPH-3309": _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3320"),
+        "GRPH-3310": _item("GRPH-3310", "blocked", prd_id=PRD, blocker="GRPH-3311"),
+        "GRPH-3311": _item("GRPH-3311", "blocked", prd_id=PRD, blocker="waiting on CI"),
+    }
+    server = FakeServer(list(rows.values()), rows)
+    report = _exit(server, _wave_refused("GRPH-3309", "delegate_refused: moved"), prd=PRD)
+
+    assert report.reason == "stuck" and report.exit == 1
+    assert report.waits == ["GRPH-3320: wait:decision"]
+    assert {row["item"] for row in report.stuck} == {"GRPH-3310", "GRPH-3311"}
+
+
 def test_a_listed_decision_needs_no_second_lookup_or_duplicate_entry():
     server = FakeServer([], details={
         "GRPH-3309": _item("GRPH-3309", "blocked", blocker="GRPH-3320"),
