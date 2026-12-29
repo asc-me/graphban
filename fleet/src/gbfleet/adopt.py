@@ -201,7 +201,9 @@ def _kept_live(path: Path, children: list[Child]) -> list[Snapshot]:
     A pid this persist already writes is left to that write, so a reaped child whose pid
     was since reused is not kept alive by the stranger now holding it.
     """
-    represented = {c.pid for c in children}
+    # A server-error stop persists after the child is already stopped. That stand-in
+    # has no pid (it never became a process). It is not a roster row.
+    represented = {c.pid for c in children if getattr(c, "pid", None)}
     existing = load(path)
     if isinstance(existing, UnadoptableFile):
         return []

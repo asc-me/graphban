@@ -2197,3 +2197,18 @@ def test_a_timezone_change_does_not_read_a_live_rc23_child_as_a_reused_pid(
         assert _committed(git_repo, tree.branch, "wip.py") == "x = 1\n"
     finally:
         _stop_leftovers(child)
+
+
+def test_persist_tolerates_a_stopped_child_with_no_pid(tmp_path: Path):
+    """A server-error stop persists the wave after the child is stopped. That stand-in
+    has `running` and no pid (see test_until_stops_and_reaps_the_children_it_started).
+    Keeping live roster rows must not read `.pid` on it.
+
+    Sabotage: `represented = {c.pid for c in children}` with no guard. This raises.
+    """
+    class Stopped:
+        running = False
+
+    path = tmp_path / "children.json"
+    adopt.persist(path, [Stopped()])
+    assert load(path) == []
