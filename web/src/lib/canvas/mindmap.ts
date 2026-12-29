@@ -94,55 +94,106 @@ function normalizeLabel(text: string): string {
   return text.replace(/<br\s*\/?>/gi, " ").replace(/\s+/g, " ").trim();
 }
 
-// The marks mermaid 13 draws styled in a mind map label (GRPH-3332), bold before
-// italic so `**` is not read as two `*`. Mirrored by `_mindmap_plain_marks` on the
-// server, which keeps only the plain words.
-const MARKS: ReadonlyArray<readonly [string, string, "bold" | "italic"]> = [
-  ["**", "**", "bold"], ["*", "*", "italic"],
-  ["<b>", "</b>", "bold"], ["<i>", "</i>", "italic"],
-];
+// Mermaid 13's label reader (`emphasisAt` + `formattingTagAt` in core/src/text/label.ts),
+// walked on the original string. `**` and `*` toggle, so `***Both***` is one bold
+// delimiter and one italic delimiter, and the trailing `***` of `**Bold *inner***`
+// closes both. `<b>`/`<i>` are counters (case-insensitive, attributes allowed) and may
+// hold whitespace; edge spaces come off the way mermaid's `tidy` + `trimEnds` trim a
+// drawn line. Any other tag stays literal text. Mirrored by `_mindmap_plain_marks`.
+// Never lowercase the whole label: İ (U+0130) lowercases to two code points, and those
+// indexes slice the original into `İ *old*`.
+const BOLD = 1;
+const ITALIC = 2;
+const HTML_MARK = /^<(\/?)(b|i)(?:\s[^<>]*)?\/?>/i;
 
-/** The label's words as styled spans: `**…**`/`<b>` bold, `*…*`/`<i>` italic. A mark
- *  opens on a non-space and closes after a non-space, as markdown reads it, so
- *  `2 * 3 * 4` is not a mark. Any other tag stays literal text — the reader draws the
- *  spans as React elements, so no source ever reaches the page as HTML. */
-export function markSpans(text: string, bold = false, italic = false): MindMapMark[] {
-  const out: MindMapMark[] = [];
-  const lower = text.toLowerCase();
-  const push = (t: string, b: boolean, i: boolean) => {
-    const last = out[out.length - 1];
-    if (last && last.bold === b && last.italic === i) last.text += t;
-    else out.push({ text: t, bold: b, italic: i });
+function emphasisLen(source: string, i: number, marked: number): number {
+  if (source[i] !== "*") return 0;
+  const double = source[i + 1] === "*";
+  const len = double ? 2 : 1;
+  const prev = source[i - 1] ?? " ";
+  const next = source[i + len] ?? " ";
+  const bit = double ? BOLD : ITALIC;
+  const opening = (marked & bit) === 0;
+  const can = opening
+    ? next.trim() !== "" && source.includes(double ? "**" : "*", i + len + 1)
+    : prev.trim() !== "";
+  return can ? len : 0;
+}
+
+/** The label's words as styled spans: `**`/`<b>` bold, `*`/`<i>` italic, including
+ *  where the delimiters overlap and where an HTML mark holds whitespace. A `*` opens
+ *  on a non-space only when a closer exists, and closes after a non-space, so
+ *  `2 * 3 * 4` is not a mark. The reader draws the spans as React elements, so no
+ *  source ever reaches the page as HTML. */
+export function markSpans(text: string): MindMapMark[] {
+  const pieces: { text: string; style: number }[] = [];
+  let buf = "";
+  let marked = 0;
+  const tags = [0, 0];
+  let style = 0;
+  const flush = () => {
+    if (buf === "") return;
+    const last = pieces[pieces.length - 1];
+    if (last && last.style === style) last.text += buf;
+    else pieces.push({ text: buf, style });
+    buf = "";
   };
-  let plain = "";
-  let i = 0;
-  while (i < text.length) {
-    const mark = MARKS.find(([open]) => lower.startsWith(open, i));
-    let end = -1;
-    if (mark) {
-      const [open, close, style] = mark;
-      const s = i + open.length;
-      if (text[s] !== undefined && !/\s/.test(text[s])) {
-        let e = lower.indexOf(close, s + 1);
-        while (e >= 0 && /\s/.test(text[e - 1])) e = lower.indexOf(close, e + close.length);
-        if (e >= 0) {
-          if (plain !== "") { push(plain, bold, italic); plain = ""; }
-          for (const span of markSpans(text.slice(s, e), bold || style === "bold", italic || style === "italic")) {
-            push(span.text, span.bold, span.italic);
-          }
-          end = e + close.length;
-        }
+  const restyle = (next: number) => {
+    if (next === style) return;
+    flush();
+    style = next;
+  };
+  const styleNow = () => marked | (tags[0] > 0 ? BOLD : 0) | (tags[1] > 0 ? ITALIC : 0);
+  for (let i = 0; i < text.length; ) {
+    if (text[i] === "<") {
+      const m = HTML_MARK.exec(text.slice(i));
+      if (m) {
+        const bit = m[2].toLowerCase() === "b" ? 0 : 1;
+        tags[bit] = Math.max(0, tags[bit] + (m[1] === "/" ? -1 : 1));
+        restyle(styleNow());
+        i += m[0].length;
+        continue;
       }
     }
-    if (end < 0) {
-      plain += text[i];
-      i += 1;
-    } else {
-      i = end;
+    const len = emphasisLen(text, i, marked);
+    if (len > 0) {
+      marked ^= len === 2 ? BOLD : ITALIC;
+      restyle(styleNow());
+      i += len;
+      continue;
     }
+    buf += text[i];
+    i += 1;
   }
-  if (plain !== "") push(plain, bold, italic);
-  return out;
+  flush();
+  return tidyMarks(pieces);
+}
+
+/** Mermaid's `tidy` then `trimEnds` for one already-collapsed line: one leading space
+ *  drops when the previous run ended on one, one trailing space drops off the last
+ *  run, then the line's remaining edge whitespace goes. */
+function tidyMarks(pieces: { text: string; style: number }[]): MindMapMark[] {
+  const out: { text: string; style: number }[] = [];
+  let space = true;
+  for (const piece of pieces) {
+    let t = piece.text.replace(/[ \t]+/g, " ");
+    if (space && t.startsWith(" ")) t = t.slice(1);
+    if (t === "") continue;
+    space = t.endsWith(" ");
+    const last = out[out.length - 1];
+    if (last && last.style === piece.style) last.text += t;
+    else out.push({ text: t, style: piece.style });
+  }
+  if (out.length > 0) {
+    out[out.length - 1].text = out[out.length - 1].text.replace(/ $/, "");
+    out[0].text = out[0].text.trimStart();
+    out[out.length - 1].text = out[out.length - 1].text.trimEnd();
+  }
+  return out.filter((p) => p.text !== "").map((p) => ({
+    text: p.text,
+    bold: (p.style & BOLD) !== 0,
+    italic: (p.style & ITALIC) !== 0,
+  }));
 }
 
 /** One node statement at `start`: its label and the lines it spans, or null when the

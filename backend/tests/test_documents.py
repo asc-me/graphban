@@ -2877,6 +2877,32 @@ def test_start_flow_from_a_branch_with_marks_seeds_the_plain_words(db, pid):
     assert after.id == idea["id"] and after.content_hash == idea["content_hash"]
 
 
+def test_start_flow_from_overlapping_marks_seeds_the_plain_words(db, pid):
+    """The words mermaid draws from overlapping delimiters, spaced HTML and a dotted
+    capital I are the branch name and the seeded boxes (GRPH-3332)."""
+    dotted = "\u0130"
+    body = (
+        "A map.\n\n```mermaid\n"
+        "mindmap\n"
+        "  root((Product))\n"
+        "    ***Both***\n"
+        "      **Bold *inner***\n"
+        "      <b> Bold </b>\n"
+        f"      {dotted} **bold**\n"
+        "```"
+    )
+    idea = _idea(db, pid, body, slug="overlap-map", title="Overlap map")
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Both",
+                                      kind="user-flow", created_by=PERSON)
+    text = _text_of(db, created["id"])
+    assert 'n1["Both"]' in text
+    assert 'n2["Bold inner"]' in text
+    assert 'n3["Bold"]' in text
+    assert f'n4["{dotted} bold"]' in text
+    assert "***" not in text and "<b>" not in text and "*inner*" not in text and "*old*" not in text
+    assert created["slug"] == "both-user-flow"
+
+
 def test_rest_start_flow_round_trip(client, auth, db, pid):
     idea = _map_idea(db, pid)
     res = client.post("/api/specs/ideas/start-flow", headers=auth, json={

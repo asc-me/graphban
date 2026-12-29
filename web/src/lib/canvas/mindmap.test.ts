@@ -98,6 +98,31 @@ describe("readMindMap", () => {
     expect(map.nodes[5].marks).toEqual([{ text: "<u>Under</u> word", bold: false, italic: false }]);
   });
 
+  it("GRPH-3332: overlapping delimiters, HTML whitespace and a dotted capital I", () => {
+    const dotted = "\u0130";
+    const map = readMindMap([
+      "mindmap",
+      "  root",
+      "    ***Both***",
+      "    **Bold *inner***",
+      "    <b> Bold </b>",
+      `    ${dotted} **bold**`,
+    ].join("\n"))!;
+    expect(map.nodes.map((n) => n.label)).toEqual([
+      "root", "Both", "Bold inner", "Bold", `${dotted} bold`,
+    ]);
+    expect(map.nodes[1].marks).toEqual([{ text: "Both", bold: true, italic: true }]);
+    expect(map.nodes[2].marks).toEqual([
+      { text: "Bold ", bold: true, italic: false },
+      { text: "inner", bold: true, italic: true },
+    ]);
+    expect(map.nodes[3].marks).toEqual([{ text: "Bold", bold: true, italic: false }]);
+    expect(map.nodes[4].marks).toEqual([
+      { text: `${dotted} `, bold: false, italic: false },
+      { text: "bold", bold: true, italic: false },
+    ]);
+  });
+
   it("reads the shared mermaid-13 sources the same way the server does", () => {
     for (const c of fixtures.cases) {
       const map = readMindMap(c.source);

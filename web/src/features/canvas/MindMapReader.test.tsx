@@ -115,6 +115,44 @@ describe("GRPH-3332: marks in a label are drawn styled, never as typed or as HTM
     expect(italic.textContent).toBe("it plain");
   });
 
+  it("overlapping delimiters and spaced HTML marks draw as combined styles", () => {
+    const dotted = "\u0130";
+    const map = readMindMap([
+      "mindmap",
+      "  root",
+      "    ***Both***",
+      "    **Bold *inner***",
+      "    <b> Bold </b>",
+      `    ${dotted} **bold**`,
+    ].join("\n"))!;
+    render(<MindMapReader map={map} />);
+
+    const both = screen.getByRole("button", { name: "Both" });
+    const bothEm = both.querySelector("em")!;
+    expect(both.textContent).toBe("Both");
+    expect(bothEm.textContent).toBe("Both");
+    expect(bothEm.parentElement!.tagName).toBe("STRONG");
+    expect(both.textContent).not.toContain("*");
+
+    const inner = screen.getByRole("button", { name: "Bold inner" });
+    const innerEm = inner.querySelector("em")!;
+    expect(inner.textContent).toBe("Bold inner");
+    expect(innerEm.textContent).toBe("inner");
+    expect(innerEm.parentElement!.tagName).toBe("STRONG");
+    expect([...inner.querySelectorAll("strong")].some((s) => s.textContent === "Bold")).toBe(true);
+    expect(inner.textContent).not.toContain("*");
+
+    const spaced = screen.getByRole("button", { name: "Bold" });
+    expect(spaced.querySelector("strong")!.textContent).toBe("Bold");
+    expect(spaced.textContent).toBe("Bold");
+    expect(spaced.textContent).not.toContain("<");
+
+    const capital = screen.getByRole("button", { name: `${dotted} bold` });
+    expect(capital.textContent).toBe(`${dotted} bold`);
+    expect(capital.querySelector("strong")!.textContent).toBe("bold");
+    expect(capital.textContent).not.toContain("*");
+  });
+
   it("<b> and <i> are drawn styled; any other tag never reaches the page as HTML", () => {
     const { container } = render(<MindMapReader map={marked} />);
     const html = screen.getByRole("button", { name: "Bold and italic word" });
