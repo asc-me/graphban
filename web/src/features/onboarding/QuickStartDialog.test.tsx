@@ -113,6 +113,7 @@ vi.mock("@/lib/api", () => ({
       if (!srv.confirmIsNoop) {
         if (body.decision === "workspace") srv.statuses[1] = "done";
         if (body.decision === "offline") srv.offline = true;
+        if (body.decision === "model") srv.offline = false;
         if (body.decision === "server") {
           srv.statuses[0] = "done";
           srv.details[0] = body.where === "dedicated_server" ? `dedicated_server at ${body.address}` : "this_computer";
@@ -1313,6 +1314,24 @@ describe("② Model offers this computer's harnesses (GRPH-2096)", () => {
     expect(api.setProjectCredential).toHaveBeenCalledWith("core", { credential_id: "c-new" });
   });
 
+  it("with Offline in effect, re-picking the harness already serving this project clears Offline and stores nothing", async () => {
+    srv.offline = true;
+    srv.credentials = [harnessCredential("core", "claude")];
+    srv.harnesses = [offer("claude", "Claude Code", "available", { token_held: true })];
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.useHarness).mockClear();
+    vi.mocked(api.createCredential).mockClear();
+    vi.mocked(api.setProjectCredential).mockClear();
+    const user = userEvent.setup();
+    await openModel(user);
+    expect(await screen.findByRole("radio", { name: /Offline/ })).toBeChecked();
+    await user.click(screen.getByTestId("qs-model-harness:claude").querySelector("input")!);
+    await user.click(screen.getByRole("button", { name: "Next →" }));
+    await waitFor(() => expect(srv.confirms).toContainEqual({ decision: "model" }));
+    expect(api.useHarness).not.toHaveBeenCalled();
+    expect(api.setProjectCredential).not.toHaveBeenCalled();
+  });
+
   for (const [name, harnesses] of [["an empty offer", []], ["a failed read", null]] as const) {
     it(`with ${name}, shows exactly the three choices with Offline selected`, async () => {
       srv.harnesses = harnesses === null ? null : [...harnesses];
@@ -1426,6 +1445,24 @@ describe("② Model offers the scope's default credential first (GRPH-2119)", ()
     expect(modelRadios()[0]).toBeEnabled();
     expect(screen.getByTestId("qs-model-default")).toHaveTextContent("anthropic/claude-x");
     expect(screen.getByTestId("qs-model-default")).toHaveTextContent("unreachable");
+  });
+
+  it("with Offline in effect, picking the deployment default and Next clears the choice", async () => {
+    srv.offline = true;
+    srv.scopeDefault = { id: "cred_team", kind: "anthropic", label: "Team Claude", model: "claude-x", state: "valid" };
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.createCredential).mockClear();
+    vi.mocked(api.setProjectCredential).mockClear();
+    const user = userEvent.setup();
+    await openModel(user);
+    await waitFor(() => expect(modelRadios()).toHaveLength(4));
+    expect(screen.getByRole("radio", { name: /Offline/ })).toBeChecked();
+    await user.click(screen.getByTestId("qs-model-default").querySelector("input")!);
+    await user.click(screen.getByRole("button", { name: "Next →" }));
+    await waitFor(() => expect(srv.confirms).toContainEqual({ decision: "model" }));
+    expect(srv.confirms).not.toContainEqual({ decision: "offline" });
+    expect(api.createCredential).not.toHaveBeenCalled();
+    expect(api.setProjectCredential).not.toHaveBeenCalled();
   });
 
   it("with no default, Offline is checked and the base three are all there is", async () => {

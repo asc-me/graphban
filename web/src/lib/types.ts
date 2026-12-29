@@ -416,6 +416,7 @@ export interface WaitingOnYou {
 export type SetupConfirm =
   | { decision: "workspace" }
   | { decision: "offline" }
+  | { decision: "model" }
   | { decision: "server"; where: "this_computer" | "dedicated_server"; address?: string };
 
 /** GET /api/platform/update-check (P32). `unknown` is not current. */

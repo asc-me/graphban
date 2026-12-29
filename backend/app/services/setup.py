@@ -66,8 +66,13 @@ def _decisions(db: Session, project_id: str) -> dict:
 
 def confirm(db: Session, project_id: str, decision: str, *, where: str | None = None,
             address: str = "") -> dict:
-    """Store ONE human decision. Only `workspace`, `offline` and `server` exist; anything else
-    is refused here, not by the caller, so every surface shares the same boundary."""
+    """Store ONE human decision. Only `workspace`, `offline`, `server` and `model` exist;
+    anything else is refused here, not by the caller, so every surface shares the same boundary.
+
+    `model` is the inverse of `offline`: choosing a model, including the deployment default
+    or a harness already pointed at the project, turns Offline off (GRPH-3320). It stores
+    no credential. A no-op when Offline is not in effect, so a bare pre-change flag stays.
+    """
     project = db.get(Project, project_id)
     if project is None:
         raise ValueError("project not found")
@@ -81,6 +86,10 @@ def confirm(db: Session, project_id: str, decision: str, *, where: str | None = 
         # The stamp is what makes this a choice under GRPH-3320 semantics; bare flags
         # recorded before it are ignored by `offline_in_effect`.
         d["offline_chosen_at"] = datetime.now(timezone.utc).isoformat()
+    elif decision == "model":
+        if not offline_in_effect(d):
+            return d  # nothing in effect to clear: a bare flag is not this choice
+        d = without_offline(d)
     elif decision == "server":
         if where not in _WHERE:
             raise ValueError(f"where must be one of {', '.join(_WHERE)}")
@@ -88,7 +97,7 @@ def confirm(db: Session, project_id: str, decision: str, *, where: str | None = 
             raise ValueError("a dedicated server needs an address")
         d["server"] = {"where": where, "address": address.strip() if where == "dedicated_server" else ""}
     else:
-        raise ValueError("decision must be one of: workspace, offline, server")
+        raise ValueError("decision must be one of: workspace, offline, server, model")
     project.setup_decisions = d  # reassign: a mutated JSON dict is not change-tracked
     db.commit()
     return d

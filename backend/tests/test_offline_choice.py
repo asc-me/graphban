@@ -243,6 +243,49 @@ def test_confirm_over_rest_stamps_the_choice_and_the_checklist_shows_it(client, 
     assert platform_svc.resolve_chat(db, pid).source == "offline"
 
 
+def test_confirm_model_clears_offline_so_the_scope_default_answers(client, auth, db):
+    """Quick start's deployment-default card stores no credential. `{decision: model}`
+    is the write that turns Offline off, and the project then uses the scope default."""
+    from app.models import DeploymentConfig
+
+    proj = client.post("/api/projects", json={"name": "ModelClears"}, headers=auth).json()
+    pid = proj["id"]
+    project = db.get(Project, pid)
+    scope = project.org_id or ""
+    default = Credential(id="cred_qs_default", kind="anthropic", model="claude-default",
+                         api_key=secrets.encrypt("sk-live"), label="default",
+                         org_id=project.org_id)
+    db.add(default)
+    row = db.get(DeploymentConfig, scope)
+    if row is None:
+        db.add(DeploymentConfig(scope=scope, default_credential_id=default.id))
+    else:
+        row.default_credential_id = default.id
+    db.commit()
+
+    stamped = client.post(f"/api/projects/{pid}/setup/confirm",
+                          json={"decision": "offline"}, headers=auth)
+    assert stamped.status_code == 200 and stamped.json()["offline"] is True
+    db.expire_all()
+    assert platform_svc.resolve_chat(db, pid).source == "offline"
+
+    cleared = client.post(f"/api/projects/{pid}/setup/confirm",
+                          json={"decision": "model"}, headers=auth)
+    assert cleared.status_code == 200
+    assert cleared.json()["offline"] is False
+    db.expire_all()
+    resolved = platform_svc.resolve_chat(db, pid)
+    assert resolved.source == "deployment"
+    assert resolved.credential_id == default.id
+    decisions = db.get(Project, pid).setup_decisions or {}
+    assert "offline" not in decisions and "offline_chosen_at" not in decisions
+
+    # A second clear changes nothing, and a bare flag is not this decision.
+    again = client.post(f"/api/projects/{pid}/setup/confirm",
+                        json={"decision": "model"}, headers=auth)
+    assert again.status_code == 200 and again.json()["offline"] is False
+
+
 # ---- what Offline does NOT cover -----------------------------------------------------------
 
 

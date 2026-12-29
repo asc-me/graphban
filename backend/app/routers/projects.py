@@ -618,9 +618,14 @@ def project_counts(project_id: str, include: str | None = None,
 
 
 class SetupConfirmIn(BaseModel):
-    """The only three human decisions guided setup stores; unknown fields are refused."""
+    """The human decisions guided setup stores; unknown fields are refused.
+
+    `model` clears an Offline choice that is in effect (GRPH-3320). It stores no credential:
+    Quick start sends it when the owner picks the deployment default, or a harness already
+    pointed at the project, while Offline is on.
+    """
     model_config = ConfigDict(extra="forbid")
-    decision: Literal["workspace", "offline", "server"]
+    decision: Literal["workspace", "offline", "server", "model"]
     where: Literal["this_computer", "dedicated_server"] | None = None
     address: str = ""
 
@@ -648,8 +653,13 @@ def project_waiting_on_you(project_id: str, db: Session = Depends(get_db),
 def project_setup_confirm(project_id: str, body: SetupConfirmIn, db: Session = Depends(get_db),
                           user: User = Depends(get_current_user)):
     authz.require_writable(db, user.id, project_id)
-    already = body.decision == "workspace" and bool(
-        setup_svc._decisions(db, project_id).get("workspace_confirmed_at"))
+    prior = setup_svc._decisions(db, project_id)
+    # Re-confirming a stored workspace, or clearing Offline when it is not in effect,
+    # changes nothing, so neither writes an event.
+    already = (
+        (body.decision == "workspace" and bool(prior.get("workspace_confirmed_at")))
+        or (body.decision == "model" and not setup_svc.offline_in_effect(prior))
+    )
     try:
         setup_svc.confirm(db, project_id, body.decision, where=body.where, address=body.address)
     except ValueError as e:

@@ -1434,6 +1434,18 @@ function ModelStep({
         setError(`Could not record "stay offline": ${errText(e)}`);
         return;
       }
+    } else if (offline && choice !== "offline") {
+      // A new harness is stored above, and that credential write clears Offline.
+      // Everything else — the deployment default, the harness already pointed at
+      // this project, Ollama, Claude — stores nothing here, so Next used to leave
+      // the stamp in place and the project on the stub (GRPH-3320). Picking any
+      // model, including the inherited default, turns Offline off.
+      try {
+        await confirm.mutateAsync({ projectId, body: { decision: "model" } });
+      } catch (e) {
+        setError(`Could not turn Offline off: ${errText(e)}`);
+        return;
+      }
     }
     onDone();
   }

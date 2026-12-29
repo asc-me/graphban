@@ -851,7 +851,8 @@ export const api = {
     request<WaitingOnYou>(`/projects/${encodeURIComponent(projectId)}/waiting-on-you`),
   // Admin-only; a 403 means "not yours to see", so callers treat an error as hidden.
   instancePosture: () => request<InstancePosture>("/setup/instance"),
-  // The only human decisions setup stores: workspace confirm, stay offline, step ⓪'s answer.
+  // Human decisions setup stores: workspace confirm, stay offline, turn Offline off
+  // (`model` — the deployment default or a harness already in use), step ⓪'s answer.
   confirmSetup: (projectId: string, body: SetupConfirm) =>
     request<ProjectSetup>(`/projects/${encodeURIComponent(projectId)}/setup/confirm`, {
       method: "POST",

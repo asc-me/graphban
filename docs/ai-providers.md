@@ -73,8 +73,11 @@ and a per-task model pointer set before Offline was chosen is not called either.
 
 Choosing a credential later — through Quick start, Settings, or `set_project_credential`
 (`PUT /api/platform/credentials/project`) — turns Offline off, and the project uses that
-credential. Clearing the pointer back to inheritance is not choosing a model, so it leaves
-Offline in effect.
+credential. Picking the deployment default in Quick start, or the harness already pointed
+at the project, does the same without storing a credential: Next sends
+`{decision: model}` to `POST /api/projects/{id}/setup/confirm`, which clears the stamp, and
+the project then uses the scope default or that harness. Clearing the pointer back to
+inheritance is not choosing a model, so it leaves Offline in effect.
 
 **Projects marked Offline before this release need to choose it again.** The old
 `setup_decisions.offline` flag was set once and never cleared, so projects that clicked
