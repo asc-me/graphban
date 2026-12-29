@@ -1138,7 +1138,8 @@ describe("GRPH-3307 box shapes", () => {
 
   function endsOf(from: string, to: string) {
     const el = connections().find((c) => c.dataset.from === from && c.dataset.to === to)!;
-    const d = el.querySelector("path")!.getAttribute("d")!;
+    // The line is in the wire layer, ahead of every label, not inside the connection group.
+    const d = connectionPath(el).getAttribute("d")!;
     const nums = d.match(/-?[\d.]+/g)!.map(Number);
     const pts: { x: number; y: number }[] = [];
     for (let i = 0; i + 1 < nums.length; i += 2) pts.push({ x: nums[i], y: nums[i + 1] });
