@@ -63,6 +63,22 @@ Two independent selectors:
 - **`EMBED_PROVIDER`** — `stub | ollama | openai`. Drives memory embedding + search and
   duplicate detection. This is a **deploy-time** setting.
 
+### Failover order (GRPH-3326)
+
+When a chat call fails **retryably** (throttling, upstream faults, timeouts, blank answers),
+the next credential in the chain answers, in this order:
+
+1. the chosen model — the project's credential, or a role's pointer,
+2. the scope's **default** credential,
+3. the scope's marked **fallback**.
+
+A credential that appears twice in the chain is called once; an unusable default or fallback
+is skipped without a call. A terminal failure (a bad key, an unknown status) surfaces
+unchanged and tries nothing else. `answered_by` and `failed_over` name the credential that
+really answered. A role pointing at an unreachable credential walks the same chain and
+reports `fell_back_from`; a role pointing at a credential that does not exist in scope is a
+configuration mistake and stays `role_unusable`.
+
 ### Why embeddings are deploy-time
 
 The pgvector column dimension is fixed when the schema is created. Different embedders have

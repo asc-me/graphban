@@ -336,6 +336,23 @@ def _fallback_for(db: Session, scope: str, primary_id: str):
     return cred if usable(cred) else None
 
 
+def _default_for(db: Session, scope: str, primary_id: str):
+    """The scope's default credential as a failover rung, if usable and not the primary.
+
+    The owner's rule (GRPH-3326): a model that stops answering falls to the designated
+    default BEFORE the marked fallback. An unusable default is skipped without a call,
+    same as the fallback — the asymmetry in `resolve_chat` (an unreachable default is
+    still RETURNED) is about resolution, where nothing sits below it; here the fallback
+    does, so routing around a broken default is right.
+    """
+    row = db.get(DeploymentConfig, scope or "")
+    default_id = row.default_credential_id if row else None
+    if not default_id or default_id == primary_id:
+        return None
+    cred = credential_in_scope(db, default_id, scope)
+    return cred if usable(cred) else None
+
+
 def _from_credential(cred: Credential, source: str, model_override: str = "",
                      *, fell_back_from: str = "", db: Session | None = None,
                      scope: str = "", project_id: str = "") -> Resolved:
@@ -354,18 +371,26 @@ def _from_credential(cred: Credential, source: str, model_override: str = "",
         api_key=secrets.decrypt(cred.api_key), model=model, project_id=project_id,
     )
 
-    # Wrapped only when a usable fallback exists, so a deployment without one gets exactly the
-    # object it got before this slice — and its provider errors surface unchanged.
+    # Wrapped when a usable default or fallback exists (GRPH-3326): the chain is the chosen
+    # model, then the scope default, then the marked fallback. A deployment with neither gets
+    # exactly the object it got before — its provider errors surface unchanged.
+    middle = _default_for(db, scope, cred.id) if db is not None else None
     second = _fallback_for(db, scope, cred.id) if db is not None else None
-    if second is not None:
+    if middle is not None or second is not None:
         chat = failover.FailoverChat(
             primary=chat, primary_id=cred.id,
+            default=providers.build_chat(
+                middle.kind, base_url=middle.base_url,
+                api_key=secrets.decrypt(middle.api_key), model=middle.model,
+                project_id=project_id,
+            ) if middle is not None else None,
+            default_id=middle.id if middle is not None else "",
             fallback=providers.build_chat(
                 second.kind, base_url=second.base_url,
                 api_key=secrets.decrypt(second.api_key), model=second.model,
                 project_id=project_id,
-            ),
-            fallback_id=second.id,
+            ) if second is not None else None,
+            fallback_id=second.id if second is not None else "",
         )
 
     return Resolved(
@@ -535,9 +560,11 @@ def resolve_role(db: Session, project_id: str, role: str) -> Resolved:
     """Chat resolution for one named task (GRPH-316).
 
     Unset inherits `resolve_chat` exactly — anyone who does not care keeps one
-    setting. A role that NAMES a credential and cannot use it is `role_unusable`
-    (stub), not a silent fall back to the project's model: grading with a weaker
-    bar is the grill's recorded failure, and it applies here too.
+    setting. A role that names an UNREACHABLE credential follows the owner's rule
+    (GRPH-3326): the scope default, then the marked fallback, reporting
+    `fell_back_from`. A role that names a credential which does not exist in scope
+    is a configuration mistake, not an unresponsive model, and stays
+    `role_unusable` (stub) — the GRPH-316 choice.
     """
     if role not in CHAT_ROLES:
         raise ValueError(f"unknown chat role {role!r}; known: {', '.join(CHAT_ROLES)}")
@@ -553,13 +580,25 @@ def resolve_role(db: Session, project_id: str, role: str) -> Resolved:
     scope = scope_for(db, project_id)
     if cred_id:
         cred = credential_in_scope(db, cred_id, scope)
-        if (cred is not None and role in HARNESS_EXCLUDED_ROLES
-                and provider_registry.is_local_harness(cred.kind)):
-            cred = None  # D7: refused at write; a pointer that predates that is unusable
-        if usable(cred):
+        harness_refused = (cred is not None and role in HARNESS_EXCLUDED_ROLES
+                           and provider_registry.is_local_harness(cred.kind))
+        if usable(cred) and not harness_refused:
             model = model_over or (project.model_override if project is not None else "")
             return _from_credential(cred, "role", model,
                                     db=db, scope=scope, project_id=project_id)
+        if cred is not None and not harness_refused:
+            # An unreachable model falls to the default, then the fallback (GRPH-3326).
+            # A credential absent from scope — or a harness pointer D7 refuses — is a
+            # configuration mistake and stays role_unusable below.
+            row = db.get(DeploymentConfig, scope)
+            default = credential_in_scope(db, row.default_credential_id if row else None, scope)
+            if usable(default):
+                return _from_credential(default, "deployment", fell_back_from=cred_id,
+                                        db=db, scope=scope, project_id=project_id)
+            fallback = _fallback_for(db, scope, cred_id)
+            if fallback is not None:
+                return _from_credential(fallback, "deployment", fell_back_from=cred_id,
+                                        db=db, scope=scope, project_id=project_id)
         return Resolved(
             provider_id="stub",
             chat=providers.build_chat("stub", project_id=project_id),

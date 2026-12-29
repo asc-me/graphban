@@ -1,11 +1,16 @@
-"""Per-task chat roles (GRPH-316).
+"""Per-task chat roles (GRPH-316, GRPH-3326).
 
-Unset inherits the project pointer. A role that names an unusable credential is
-stub/`role_unusable`, not a silent fall back to the project's model.
+Unset inherits the project pointer. A role that names an UNREACHABLE credential follows
+the owner's rule: the scope default, then the marked fallback, reporting `fell_back_from`.
+A role that names a credential which does not exist in scope is a configuration mistake
+and stays stub/`role_unusable`.
 """
+import httpx
 import pytest
 
-from app.models import Credential, MemoryShard, Project
+from app.errors import Unavailable
+from app.models import Credential, DeploymentConfig, MemoryShard, Project
+from app.providers.base import provider_errors
 from app.security import secrets
 from app.services import platform as platform_svc
 
@@ -70,8 +75,9 @@ def test_a_role_override_uses_that_credential(db, project):
     assert chat.credential_id == "cred_p"
 
 
-def test_an_unusable_role_credential_is_not_a_weaker_grade(db, project):
-    """The grill's rule: record nothing rather than grade with a weaker bar."""
+def test_an_unusable_role_credential_with_nowhere_to_fall_is_role_unusable(db, project):
+    """No default and no fallback configured: an unreachable role credential has no chain
+    to walk, so it stays `role_unusable` rather than silently using the project's model."""
     project_cred = _credential(db, "cred_p", model="claude-project")
     broken = _credential(db, "cred_dead", model="claude-dead", state="unreachable")
     project.credential_id = project_cred.id
@@ -85,6 +91,121 @@ def test_an_unusable_role_credential_is_not_a_weaker_grade(db, project):
     assert role.fell_back_from == "cred_dead"
     chat = platform_svc.resolve_chat(db, "p1")
     assert chat.credential_id == "cred_p"
+
+
+def _retryable_error(status=503):
+    """Produced the way production produces one — through `provider_errors`."""
+    request = httpx.Request("POST", "http://provider.test/v1/chat")
+    response = httpx.Response(status, request=request, text="upstream said no")
+    try:
+        with provider_errors("anthropic", endpoint="http://provider.test"):
+            raise httpx.HTTPStatusError("boom", request=request, response=response)
+    except Unavailable as e:
+        return e
+    raise AssertionError("provider_errors did not convert the error")
+
+
+class _Spy:
+    def __init__(self, answer=None, exc=None):
+        self.answer = answer
+        self.exc = exc
+        self.calls = 0
+
+    def chat(self, **kw):
+        self.calls += 1
+        if self.exc is not None:
+            raise self.exc
+        return self.answer
+
+
+def test_an_unreachable_role_credential_falls_to_the_default(db, project):
+    """GRPH-3326 replaces the GRPH-316 stub choice for an UNREACHABLE model: the owner's
+    rule covers roles too. The substitution is reported, never silent."""
+    broken = _credential(db, "cred_dead", state="unreachable")
+    default = _credential(db, "cred_default", model="claude-default")
+    db.add(DeploymentConfig(scope="", default_credential_id=default.id))
+    db.commit()
+    platform_svc.set_project_roles(db, "p1", {
+        "memory.judge": {"credential_id": broken.id},
+    })
+    role = platform_svc.resolve_role(db, "p1", "memory.judge")
+    assert role.credential_id == "cred_default"
+    assert role.source == "deployment"
+    assert role.fell_back_from == "cred_dead"
+
+
+def test_the_role_chain_walks_default_then_fallback(db, project, monkeypatch):
+    """Sabotage the CALL: a role that stopped at the default would never reach the
+    fallback when the default also fails retryably."""
+    from app import providers
+
+    broken = _credential(db, "cred_dead", state="unreachable")
+    default = _credential(db, "cred_default", model="claude-default")
+    fb = _credential(db, "cred_fb", model="claude-fb")
+    db.add(DeploymentConfig(scope="", default_credential_id=default.id,
+                            fallback_credential_id=fb.id))
+    db.commit()
+    platform_svc.set_project_roles(db, "p1", {
+        "memory.judge": {"credential_id": broken.id},
+    })
+    fakes = {"claude-default": _Spy(exc=_retryable_error()),
+             "claude-fb": _Spy(answer="from the fallback")}
+    monkeypatch.setattr(providers, "build_chat",
+                        lambda provider="stub", **kw: fakes[kw["model"]])
+
+    role = platform_svc.resolve_role(db, "p1", "memory.judge")
+    assert role.fell_back_from == "cred_dead"
+    assert role.chat.chat(system="s", context="c", question="q") == "from the fallback"
+    assert role.chat.answered_by == "cred_fb"
+    assert role.chat.failed_over is True
+    assert fakes["claude-default"].calls == 1
+
+
+def test_an_unreachable_role_credential_skips_an_unusable_default(db, project):
+    broken = _credential(db, "cred_dead", state="unreachable")
+    default = _credential(db, "cred_default", state="unreachable")
+    fb = _credential(db, "cred_fb", model="claude-fb")
+    db.add(DeploymentConfig(scope="", default_credential_id=default.id,
+                            fallback_credential_id=fb.id))
+    db.commit()
+    platform_svc.set_project_roles(db, "p1", {
+        "memory.judge": {"credential_id": broken.id},
+    })
+    role = platform_svc.resolve_role(db, "p1", "memory.judge")
+    assert role.credential_id == "cred_fb"
+    assert role.fell_back_from == "cred_dead"
+
+
+def test_a_role_credential_not_in_scope_stays_role_unusable(db, project):
+    """A configuration mistake, not an unresponsive model — even with a healthy default
+    configured, a pointer at a credential that does not exist in scope is not walked."""
+    default = _credential(db, "cred_default")
+    db.add(DeploymentConfig(scope="", default_credential_id=default.id))
+    db.commit()
+    project.chat_roles = {"memory.judge": {"credential_id": "cred_ghost"}}
+    db.commit()
+    role = platform_svc.resolve_role(db, "p1", "memory.judge")
+    assert role.provider_id == "stub"
+    assert role.source == "role_unusable"
+    assert role.fell_back_from == "cred_ghost"
+
+
+def test_a_role_credential_from_another_org_stays_role_unusable(db, project):
+    from app.models import Organization
+
+    default = _credential(db, "cred_default")
+    db.add(Organization(id="org_other", name="org_other"))
+    db.commit()
+    theirs = _credential(db, "cred_theirs")
+    theirs.org_id = "org_other"
+    db.add(DeploymentConfig(scope="", default_credential_id=default.id))
+    db.commit()
+    project.chat_roles = {"memory.judge": {"credential_id": theirs.id}}
+    db.commit()
+    role = platform_svc.resolve_role(db, "p1", "memory.judge")
+    assert role.provider_id == "stub"
+    assert role.source == "role_unusable"
+    assert role.fell_back_from == "cred_theirs"
 
 
 def test_review_judge_asks_the_memory_judge_role(db, monkeypatch):
