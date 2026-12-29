@@ -18,6 +18,9 @@ const PROJECT = {
   agent_adjudication: false, allow_self_review: false,
 };
 const LINE = { id: "line1", title: "Maintenance" };
+// Neither the recommended answer nor its source has a space to wrap at.
+const STORE = "storage.export.primary.tenant.application.regional.cluster.production.postgres";
+const SOURCE_REF = "m_store_export_primary_tenant_application_regional_cluster_production_postgres";
 const QUESTION = {
   id: "CP-W1", kind: "blocker", title: "wait: pick a store", age_seconds: 7200, paths: ["server/store.py"],
   owner: "core-A1", blocked_seconds: 7200, reason: "The store is undecided.",
@@ -29,12 +32,12 @@ const QUESTION = {
   outpost: "mac-1", agent: { id: "core-A1", vendor: "anthropic", model: "opus" },
   blocks: { id: "CP-412", title: "Build the store" },
   decision: {
-    question: "Which store should the export use?", options: ["Postgres", "SQLite"], question_version: "v1",
+    question: "Which store should the export use?", options: [STORE, "SQLite"], question_version: "v1",
     rulings: [{
       id: 7, kind: "recommend", question_version: "v1", answer_first: false, hidden: false, outcome: "",
-      option: "Postgres", reason: "One store to run, and the board already reads from it.",
+      option: STORE, reason: "One store to run, and the board already reads from it.",
       would_change: "a cache-only workload", model: "opus",
-      sources: [{ kind: "memory", ref: "m_store", quote: "postgres everywhere" }],
+      sources: [{ kind: "memory", ref: SOURCE_REF, quote: "postgres everywhere" }],
     }],
     arbiter_tries: [], arbiter_left_to_person: null,
   },

@@ -617,7 +617,7 @@ function Recommendation({ decision, acceptAction, onAction }: {
   const arbiter = shown.find((r) => recorded(r.model));
   const arbiterModel = arbiter ? recorded(arbiter.model) : "";
   return (
-    <div data-testid="recommendation" className="mt-3 rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5">
+    <div data-testid="recommendation" className="mt-3 break-words rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5">
       <div
         className="flex flex-wrap items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-purple"
         data-face-vendor={arbiterModel ? faceVendor(arbiter?.harness, arbiter?.vendor) : ""}

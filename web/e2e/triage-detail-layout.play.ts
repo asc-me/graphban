@@ -31,10 +31,11 @@ async function selectRow(page: Page, title: string) {
 async function overflow(page: Page) {
   return page.evaluate(() => {
     const doc = document.documentElement;
-    const detail = document.querySelector("h2")?.closest(".overflow-y-auto") as HTMLElement | null;
+    const detail = document.querySelector("h2")?.closest(".overflow-y-auto");
+    if (!detail) throw new Error("Missing Triage detail pane");
     return {
       page: doc.scrollWidth - window.innerWidth,
-      detail: detail ? detail.scrollWidth - detail.clientWidth : 0,
+      detail: detail.scrollWidth - detail.clientWidth,
     };
   });
 }
@@ -60,6 +61,10 @@ test("question detail at phone width: no sideways scroll, sections in order, arb
   const rec = page.getByTestId("recommendation");
   const options = page.getByTestId("answer-options");
   await expect(rec).toBeVisible();
+  await expect(rec.getByTestId("ruling")).toContainText(
+    "storage.export.primary.tenant.application.regional.cluster.production.postgres");
+  await expect(rec.getByTestId("ruling-source")).toContainText(
+    "m_store_export_primary_tenant_application_regional_cluster_production_postgres");
   await expect(rec.getByRole("button", { name: /Accept recommendation/ })).toBeVisible();
   // The stub feed matches the ledger: vendor and model for the asker, model only for the ruling.
   await expect(page.getByTestId("context-fields")).toContainText("opus · harness not recorded");
