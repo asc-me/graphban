@@ -1,3 +1,4 @@
+import * as React from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -681,6 +682,7 @@ describe("GRPH-3250 editing on the canvas", () => {
     expect(readCanvasDiagram(writes.at(-1)!)!.boxes.N1).toMatchObject({ label: "New" });
     select("b");
     fireEvent.change(screen.getByTestId("canvas-rename"), { target: { value: "Bee" } });
+    fireEvent.blur(screen.getByTestId("canvas-rename"));
     expect(readCanvasDiagram(writes.at(-1)!)!.boxes.b.label).toBe("Bee");
     fireEvent.click(screen.getByTestId("canvas-connect"));
     expect(readCanvasDiagram(writes.at(-1)!)!.connections.map((c) => [c.from, c.to])).toContainEqual(["b", "a"]);
@@ -714,6 +716,28 @@ describe("GRPH-3250 editing on the canvas", () => {
     expect(screen.queryByTestId("canvas-edit-bar")).toBeNull();
     select("b");
     expect(screen.queryByTestId("canvas-box-edit")).toBeNull();
+  });
+
+  it("a stateful host keeps the rename input while a name with a space is typed", () => {
+    function Host() {
+      const [source, setSource] = React.useState(EDIT);
+      return <DiagramCanvas source={source} onSource={setSource} />;
+    }
+    render(<Host />);
+    select("a");
+    const input = screen.getByTestId("canvas-rename") as HTMLInputElement;
+    let typed = "";
+    for (const ch of "Hello world") {
+      typed += ch;
+      fireEvent.change(input, { target: { value: typed } });
+      expect(screen.getByTestId("canvas-rename")).toBeTruthy();
+      expect((screen.getByTestId("canvas-rename") as HTMLInputElement).value).toBe(typed);
+    }
+    fireEvent.blur(screen.getByTestId("canvas-rename"));
+    expect(screen.getByTestId("canvas-inspector")).toBeTruthy();
+    expect(screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="a"]')?.getAttribute("aria-label")).toContain(
+      "Hello world",
+    );
   });
 });
 

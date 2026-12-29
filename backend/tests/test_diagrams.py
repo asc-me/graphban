@@ -505,6 +505,109 @@ def test_canvas_edit_dispatches_each_operation():
     assert "G1" in read_diagram(canvas_edit(SIMPLE, "add_group", {"label": "G"})).groups
 
 
+def test_relabel_box_quotes_brackets_and_decodes_quotes():
+    source = "flowchart LR\n  a[Alpha] --> b[Beta]"
+    brackets = read_diagram(relabel_box(source, "a", "Hi [x]"))
+    assert brackets.unread == [] and brackets.problems == []
+    assert brackets.boxes["a"].label == "Hi [x]"
+    assert brackets.boxes["b"].label == "Beta"
+    quoted = read_diagram(relabel_box(source, "a", 'say "hi"'))
+    assert quoted.unread == [] and quoted.problems == []
+    assert quoted.boxes["a"].label == 'say "hi"'
+    assert quoted.boxes["b"].label == "Beta"
+
+
+def test_move_last_member_drops_the_emptied_comment_group():
+    source = "\n".join([
+        "flowchart LR",
+        "  a[A]",
+        "  b[B]",
+        '  %% group g "G": a',
+        '  %% group h "H": b',
+    ])
+    after = move_to_group(source, "a", "h")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["a"].group == "h" and d.boxes["b"].group == "h"
+    assert "g" not in d.groups
+    assert '%% group g' not in after
+
+
+def test_move_box_defined_on_a_connection_inside_a_subgraph():
+    source = "\n".join([
+        "flowchart LR",
+        '  subgraph s["S"]',
+        "    a[A] --> b[B]",
+        "  end",
+        '  subgraph t["T"]',
+        "    c[C]",
+        "  end",
+    ])
+    into_t = read_diagram(move_to_group(source, "a", "t"))
+    assert into_t.unread == [] and into_t.problems == []
+    assert into_t.boxes["a"].group == "t"
+    assert into_t.boxes["b"].group == "s"
+    assert into_t.boxes["c"].group == "t"
+    assert ("a", "b") in [(c.source, c.target) for c in into_t.connections]
+    with_comment = source + '\n  %% group h "H": c'
+    into_h = read_diagram(move_to_group(with_comment, "a", "h"))
+    assert into_h.unread == [] and into_h.problems == []
+    assert into_h.boxes["a"].group == "h"
+    assert into_h.boxes["b"].group == "s"
+    assert ("a", "b") in [(c.source, c.target) for c in into_h.connections]
+
+
+def test_remove_box_keeps_ampersand_joins():
+    after = remove_box("flowchart LR\n  a[A] & b[B] --> c[C]", "c")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert set(d.boxes) == {"a", "b"}
+    assert "&" in after
+    after = remove_box("flowchart LR\n  a & b & d --> c", "a")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert set(d.boxes) == {"b", "d", "c"}
+    assert "b & d --> c" in after.replace("  ", " ")
+
+
+def test_move_group_into_another_group_moves_the_subgraph_block():
+    source = "\n".join([
+        "flowchart LR",
+        '  subgraph s["S"]',
+        "    a[A]",
+        "  end",
+        '  subgraph t["T"]',
+        "    c[C]",
+        "  end",
+    ])
+    after = move_to_group(source, "s", "t")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert d.groups["s"].parent == "t"
+    assert d.boxes["a"].group == "s"
+    assert d.boxes["c"].group == "t"
+
+
+def test_each_canvas_edit_reads_back_the_change_and_leaves_the_rest():
+    diagrams = [
+        SIMPLE,
+        "flowchart LR\n  a[Alpha] --> b[Beta]",
+        "\n".join(["flowchart LR", '  subgraph g["G"]', "    a[A]", "  end", "  b[B]"]),
+    ]
+    for source in diagrams:
+        before = read_diagram(source)
+        renamed = read_diagram(relabel_box(source, "a", "Ay"))
+        assert renamed.unread == [] and renamed.problems == []
+        assert renamed.boxes["a"].label == "Ay"
+        for nid, box in before.boxes.items():
+            if nid != "a":
+                assert renamed.boxes[nid].label == box.label
+        added = read_diagram(add_box(source, "Fresh"))
+        assert added.unread == [] and added.problems == []
+        assert added.boxes["N1"].label == "Fresh"
+        assert set(added.boxes) - {"N1"} == set(before.boxes)
+
+
 def test_canvas_edits_refuse_a_non_flowchart_and_an_unreadable_line():
     with pytest.raises(DiagramError):
         add_box("stateDiagram-v2\n  [*] --> Idle", "X")

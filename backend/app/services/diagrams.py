@@ -233,7 +233,7 @@ def _read_shape(line: str, i: int) -> tuple[str, int] | None:
     label = line[i + opened:end].strip()
     if len(label) >= 2 and label[0] == '"' and label[-1] == '"':
         label = label[1:-1]
-    return label, end + closed
+    return label.replace("#quot;", '"'), end + closed
 
 
 def _flow_tokens(line: str) -> list[tuple[str, int, int, str | None, str | None]]:

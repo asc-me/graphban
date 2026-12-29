@@ -494,6 +494,15 @@ def _canvas_label(label: str) -> str:
     return (label or "New").replace('"', "#quot;").replace("\n", " ").replace("\r", "")
 
 
+def _canvas_written_label(label: str) -> str:
+    """Quote a label that holds a shape character or a quote, so the line still reads."""
+    encoded = _canvas_label(label)
+    raw = label or ""
+    if any(ch in raw for ch in '[](){}"') or "#quot;" in encoded:
+        return f'"{encoded}"'
+    return encoded
+
+
 def _subgraph_open_line(lines: list[str], gid: str) -> int | None:
     pat = re.compile(rf'^subgraph\s+(?:{re.escape(gid)}\b|"{re.escape(gid)}")')
     for i, line in enumerate(lines):
@@ -626,14 +635,17 @@ def relabel_box(source: str, box: str, label: str) -> str:
             j = end
             while j < len(line) and line[j] in " \t":
                 j += 1
-            for open_, close in sorted(_CANVAS_SHAPES, key=lambda s: -len(s[0])):
-                if not line.startswith(open_, j):
-                    continue
-                close_at = line.find(close, j + len(open_))
-                if close_at < 0:
-                    continue
-                lines[lineno - 1] = line[: j + len(open_)] + _canvas_label(label) + line[close_at:]
-                return "\n".join(lines)
+            from app.services.diagrams import _read_shape
+
+            shape = _read_shape(line, j)
+            if shape is None:
+                continue
+            written = _canvas_written_label(label)
+            opener = next((open_ for open_, _close in sorted(_CANVAS_SHAPES, key=lambda s: -len(s[0]))
+                           if line.startswith(open_, j)), "[")
+            closer = next((close for open_, close in _CANVAS_SHAPES if open_ == opener), "]")
+            lines[lineno - 1] = line[:j] + opener + written + closer + line[shape[1]:]
+            return "\n".join(lines)
     lines.append(f'{_canvas_indent(lines)}{box}["{_canvas_label(label)}"]')
     return "\n".join(lines)
 
@@ -660,16 +672,20 @@ def _remove_box_from_line(line: str, box: str) -> str | None:
     out: list[str] = []
     prev_kept = False
     pending_link: str | None = None
+    pending_amp: str | None = None
     emitted_link = False
     for kind, start, end, a, _b in toks:
         if kind == "node":
             if a == box:
                 pending_link = None
+                pending_amp = None
                 prev_kept = False
                 continue
             if pending_link is not None and prev_kept:
                 out.append(pending_link)
                 emitted_link = True
+            elif pending_amp is not None and prev_kept:
+                out.append(pending_amp)
             # The token span is the id alone; keep the shape and class that follow it.
             j = end
             while j < len(line) and line[j] in " \t":
@@ -683,11 +699,12 @@ def _remove_box_from_line(line: str, box: str) -> str | None:
             out.append(line[start:node_end])
             prev_kept = True
             pending_link = None
+            pending_amp = None
         elif kind == "link":
             pending_link = line[start:end]
+            pending_amp = None
         elif kind in ("&", ";"):
-            pending_link = None
-            prev_kept = False
+            pending_amp = kind
         else:
             out.append(line[start:end])
     if not out:
@@ -736,6 +753,71 @@ def _extract_definition(lines: list[str], box: str) -> str:
     if idx is not None:
         return lines.pop(idx).strip()
     return box
+
+
+def _drop_member(lines: list[str], box: str) -> list[str]:
+    out: list[str] = []
+    for line in lines:
+        if re.match(r"^\s*%%\s*(?:group|lane)\b", line.strip()):
+            stripped = _strip_from_member_list(line, box)
+            if stripped is not None:
+                out.append(stripped)
+        else:
+            out.append(line)
+    return out
+
+
+def _box_definition_text(known, lines: list[str], box: str) -> str:
+    idx = _definition_line(lines, box)
+    if idx is not None:
+        return lines[idx].strip()
+    return f'{box}["{_canvas_label(known.boxes[box].label)}"]'
+
+
+def _pull_box_out_of_subgraph(lines: list[str], box: str, group: str) -> tuple[list[str], list[tuple[str, str]]]:
+    from app.services.diagrams import _scan_flow_line
+
+    open_idx = _subgraph_open_line(lines, group)
+    if open_idx is None:
+        return lines, []
+    end_idx = _subgraph_end_line(lines, open_idx)
+    if end_idx is None:
+        return lines, []
+    edges: list[tuple[str, str]] = []
+    next_lines = list(lines)
+    for i in range(end_idx - 1, open_idx, -1):
+        scan = _scan_flow_line(next_lines[i].strip())
+        if scan is None:
+            continue
+        boxes, found, _spans = scan
+        if not any(nid == box for nid, _label in boxes):
+            continue
+        for src, dst, _label in found:
+            if src == box or dst == box:
+                edges.append((src, dst))
+        kept = _remove_box_from_line(next_lines[i], box)
+        if kept is not None and kept.strip():
+            next_lines[i] = kept
+        else:
+            others = [nid for nid, _label in boxes if nid != box]
+            if not others:
+                next_lines.pop(i)
+            else:
+                indent = next_lines[i][: len(next_lines[i]) - len(next_lines[i].lstrip())]
+                next_lines[i] = indent + " ".join(others)
+    return next_lines, edges
+
+
+def _extract_subgraph_block(lines: list[str], gid: str) -> list[str] | None:
+    open_idx = _subgraph_open_line(lines, gid)
+    if open_idx is None:
+        return None
+    end_idx = _subgraph_end_line(lines, open_idx)
+    if end_idx is None:
+        return None
+    block = lines[open_idx:end_idx + 1]
+    del lines[open_idx:end_idx + 1]
+    return block
 
 
 def _move_into_group(lines: list[str], node_text: str, gid: str, indent: str, box: str) -> None:
@@ -793,13 +875,34 @@ def move_to_group(source: str, box: str, group: str) -> str:
             inner = known.groups[inner].parent if inner in known.groups else None
     lines = source.split("\n")
     indent = _canvas_indent(lines)
-    node_text = _extract_definition(lines, box)
-    for i, line in enumerate(lines):
-        if re.match(r"^\s*%%\s*(?:group|lane)\b", line.strip()):
-            stripped = _strip_from_member_list(line, box)
-            if stripped is not None:
-                lines[i] = stripped
+    if box in known.groups:
+        if _subgraph_open_line(lines, group) is None:
+            raise DiagramError(f'group "{box}" can only move into a subgraph')
+        block = _extract_subgraph_block(lines, box)
+        if block is None:
+            raise DiagramError(f'group "{box}" has no subgraph block to move')
+        lines = _drop_member(lines, box)
+        open_idx = _subgraph_open_line(lines, group)
+        end_idx = _subgraph_end_line(lines, open_idx) if open_idx is not None else None
+        if open_idx is None or end_idx is None:
+            raise DiagramError(f'group "{group}" is not closed with end')
+        lines[end_idx:end_idx] = block
+        return "\n".join(lines)
+    node_text = _box_definition_text(known, lines, box)
+    current = known.boxes[box].group
+    edges: list[tuple[str, str]] = []
+    if current is not None and _subgraph_open_line(lines, current) is not None:
+        lines, edges = _pull_box_out_of_subgraph(lines, box, current)
+    else:
+        _extract_definition(lines, box)
+    lines = _drop_member(lines, box)
     _move_into_group(lines, node_text, group, indent, box)
+    present = {(c.source, c.target) for c in _canvas_read("\n".join(lines)).connections}
+    for src, dst in edges:
+        if (src, dst) in present:
+            continue
+        lines.append(f"{indent}{src} --> {dst}")
+        present.add((src, dst))
     return "\n".join(lines)
 
 

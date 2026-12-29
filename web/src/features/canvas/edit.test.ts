@@ -139,6 +139,76 @@ describe("GRPH-3250 editing on the canvas — each edit writes text that reads b
     expect(after).not.toContain("a[]");
   });
 
+  it("rename to a label with brackets or quotes reads back as typed", () => {
+    const source = ["flowchart LR", "  a[Alpha] --> b[Beta]"].join("\n");
+    const brackets = boxes(canvasRenameBox(source, "a", "Hi [x]"));
+    expect(brackets.boxes.a.label).toBe("Hi [x]");
+    expect(brackets.boxes.b.label).toBe("Beta");
+    const quoted = boxes(canvasRenameBox(source, "a", 'say "hi"'));
+    expect(quoted.boxes.a.label).toBe('say "hi"');
+    expect(quoted.boxes.b.label).toBe("Beta");
+  });
+
+  it("moving the last member out of a comment group drops the emptied group", () => {
+    const source = [
+      "flowchart LR",
+      "  a[A]",
+      "  b[B]",
+      '  %% group g "G": a',
+      '  %% group h "H": b',
+    ].join("\n");
+    const after = canvasMoveToGroup(source, "a", "h");
+    const diagram = boxes(after);
+    expect(diagram.boxes.a.group).toBe("h");
+    expect(diagram.boxes.b.group).toBe("h");
+    expect(diagram.groups.g).toBeUndefined();
+    expect(after).not.toMatch(/%% group g\b/);
+  });
+
+  it("move of a box defined on a connection inside a subgraph reads back in the target", () => {
+    const source = [
+      "flowchart LR",
+      '  subgraph s["S"]',
+      "    a[A] --> b[B]",
+      "  end",
+      '  subgraph t["T"]',
+      "    c[C]",
+      "  end",
+    ].join("\n");
+    const intoT = boxes(canvasMoveToGroup(source, "a", "t"));
+    expect(intoT.boxes.a.group).toBe("t");
+    expect(intoT.boxes.b.group).toBe("s");
+    expect(intoT.boxes.c.group).toBe("t");
+    expect(intoT.connections.map((c) => [c.from, c.to])).toContainEqual(["a", "b"]);
+    const withComment = [
+      source,
+      '  %% group h "H": c',
+    ].join("\n");
+    const intoH = boxes(canvasMoveToGroup(withComment, "a", "h"));
+    expect(intoH.boxes.a.group).toBe("h");
+    expect(intoH.boxes.b.group).toBe("s");
+    expect(intoH.connections.map((c) => [c.from, c.to])).toContainEqual(["a", "b"]);
+  });
+
+  it("each edit over small diagrams reads back the change and leaves the rest", () => {
+    const diagrams = [
+      SIMPLE,
+      ["flowchart LR", "  a[Alpha] --> b[Beta]"].join("\n"),
+      ["flowchart LR", '  subgraph g["G"]', "    a[A]", "  end", "  b[B]"].join("\n"),
+    ];
+    for (const source of diagrams) {
+      const before = boxes(source);
+      const renamed = boxes(canvasRenameBox(source, "a", "Ay"));
+      expect(renamed.boxes.a.label).toBe("Ay");
+      for (const id of Object.keys(before.boxes)) {
+        if (id !== "a") expect(renamed.boxes[id].label).toBe(before.boxes[id].label);
+      }
+      const added = boxes(canvasAddBox(source, "Fresh"));
+      expect(added.boxes.N1.label).toBe("Fresh");
+      expect(Object.keys(added.boxes).filter((id) => id !== "N1").sort()).toEqual(Object.keys(before.boxes).sort());
+    }
+  });
+
   it("an edit that cannot find its target leaves the text as it was", () => {
     expect(canvasRenameBox(SIMPLE, "nope", "X")).toBe(SIMPLE);
     expect(canvasConnect(SIMPLE, "a", "nope")).toBe(SIMPLE);

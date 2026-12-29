@@ -314,6 +314,8 @@ export function DiagramCanvas({
   const [showBy, setShowBy] = React.useState<string>("");
   const [connectTo, setConnectTo] = React.useState("");
   const [moveTo, setMoveTo] = React.useState("");
+  const [renameDraft, setRenameDraft] = React.useState("");
+  const renameFocused = React.useRef(false);
   const [revealId, setRevealId] = React.useState<string | null>(null);
   const [full, setFull] = React.useState(false);
   const rootRef = React.useRef<HTMLDivElement | null>(null);
@@ -334,14 +336,32 @@ export function DiagramCanvas({
   });
 
   React.useEffect(() => {
-    setClosed(new Set());
-    setFlowName(null);
-    setStepIndex(0);
-    setSelected(null);
-    setShowBy("");
-    setRevealId(null);
-    find.clear();
-  }, [source, find.clear]);
+    const boxIds = new Set(diagram ? Object.keys(diagram.boxes) : []);
+    const groupIdsNow = new Set(diagram ? Object.keys(diagram.groups) : []);
+    setSelected((cur) => (cur && (boxIds.has(cur) || groupIdsNow.has(cur)) ? cur : null));
+    setClosed((prev) => {
+      let dropped = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (groupIdsNow.has(id)) next.add(id);
+        else dropped = true;
+      }
+      return dropped ? next : prev;
+    });
+    setFlowName((name) => {
+      if (name && diagram?.flows.some((item) => item.name === name)) return name;
+      setStepIndex(0);
+      return null;
+    });
+  }, [source, diagram]);
+
+  React.useEffect(() => {
+    if (!selected || !diagram?.boxes[selected]) {
+      if (!renameFocused.current) setRenameDraft("");
+      return;
+    }
+    if (!renameFocused.current) setRenameDraft(diagram.boxes[selected].label);
+  }, [selected, diagram]);
 
   React.useEffect(() => {
     const onFull = () => setFull(document.fullscreenElement === rootRef.current);
@@ -629,8 +649,21 @@ export function DiagramCanvas({
               <input
                 aria-label={`Rename ${selected}`}
                 data-testid="canvas-rename"
-                value={diagram.boxes[selected].label}
-                onChange={(event) => commit(canvasRenameBox(source, selected, event.target.value))}
+                value={renameDraft}
+                onChange={(event) => setRenameDraft(event.target.value)}
+                onFocus={() => {
+                  renameFocused.current = true;
+                }}
+                onBlur={() => {
+                  renameFocused.current = false;
+                  commit(canvasRenameBox(source, selected, renameDraft));
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.target as HTMLInputElement).blur();
+                  }
+                }}
                 className="rounded border border-control bg-surface px-2 py-1 text-fg"
               />
               <select
