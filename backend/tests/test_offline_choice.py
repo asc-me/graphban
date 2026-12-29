@@ -137,12 +137,10 @@ def test_an_assistant_threads_stored_pick_is_overridden(db, project):
     assert isinstance(chat, StubChat)
 
 
-def test_lesson_extraction_with_a_configured_blob_still_goes_to_the_stub(db, project):
-    cfg = platform_svc.get_config(db, "p1")
-    cfg.active_chat_provider = "anthropic"
-    cfg.providers = {"anthropic": {"api_key": secrets.encrypt("sk-live"),
-                                   "chat_model": "claude-x"}}
-    db.commit()
+def test_lesson_extraction_with_a_project_credential_still_goes_to_the_stub(db, project):
+    _scope_default_and_fallback(db)
+    own = _credential(db, "cred_own", model="claude-own")
+    platform_svc.set_project_credential(db, "p1", credential_id=own.id)
     assert not isinstance(platform_svc.extractor_for(db, "p1"), StubExtractor)
 
     _choose_offline(db)

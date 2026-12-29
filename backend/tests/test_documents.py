@@ -2671,3 +2671,201 @@ def test_rest_unlink_refuses_a_body_sent_with_unlink(client, auth, db, pid):
     assert res.status_code == 422, res.text
     db.expire_all()
     assert _snap(db, pid) == before
+
+
+# ---- GRPH-3255: a branch or a section starts a flow; the source is never written ----
+
+import json  # noqa: E402
+
+from app.services import diagram_edit  # noqa: E402
+
+MINDMAP_BODY = (
+    "A map of the product.\n\n"
+    "```mermaid\n"
+    "mindmap\n"
+    "  root((Product))\n"
+    "    Sign in\n"
+    "      Email\n"
+    "      SSO\n"
+    "    Billing\n"
+    "```"
+)
+
+
+def _map_idea(db, pid, body=MINDMAP_BODY):
+    return _idea(db, pid, body, slug="product-map", title="Product map")
+
+
+def _text_of(db, doc_id):
+    return docs.body_text(db.get(Document, doc_id))
+
+
+def test_starting_a_user_flow_from_a_branch_cites_the_mind_map_and_its_hash_is_unchanged(db, pid):
+    """Acceptance: starting a user flow from a branch makes a new idea that cites the mind
+    map, and the mind map's hash is unchanged. Both are asserted."""
+    idea = _map_idea(db, pid)
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Sign in",
+                                      kind="user-flow", created_by=PERSON)
+    assert created["status"] == "idea" and created["prd_id"] is None
+    assert created["governing"] is False and created["slug"] == "sign-in-user-flow"
+    text = _text_of(db, created["id"])
+    assert f"@doc:{idea['id']}" in text
+    assert "%% type: user-flow" in text
+    assert 'n1["Sign in"]' in text and 'n2["Email"]' in text and 'n3["SSO"]' in text
+    assert "n1 --> n2" in text and "n1 --> n3" in text
+    assert "Billing" not in text  # the branch, not the whole map
+    token = f"@doc:{idea['id']}"
+    rows = prd_svc.resolve_diagram_citations(db, pid, [token])["citations"]
+    assert rows[0]["status"] == "resolved", rows
+    # The new idea reads back as stored text, not an unreadable row.
+    assert specs_svc.reference_view(db, pid, created["id"])["body_state"] == "stored"
+    db.expire_all()
+    after = _history(db, pid, "product-map")[-1]  # the current version
+    assert after.id == idea["id"] and after.content_hash == idea["content_hash"]
+    assert _text_of(db, after.id) == MINDMAP_BODY
+
+
+def test_changing_the_mind_map_afterwards_leaves_the_new_diagram_s_text_unchanged(db, pid):
+    """Acceptance: changing the mind map afterwards leaves the new diagram's text
+    unchanged. The citation is a link, not a dependency."""
+    idea = _map_idea(db, pid)
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Sign in",
+                                      kind="user-flow", created_by=PERSON)
+    # A new idea, not the source or one of its versions: an old version's text is also
+    # "unchanged", and would pass this test while no new diagram exists at all.
+    assert created["id"] != idea["id"]
+    assert f"@doc:{idea['id']}" in _text_of(db, created["id"])
+    before = _text_of(db, created["id"])
+    edited = _idea(db, pid, MINDMAP_BODY.replace("Email", "Email and password"),
+                   slug="product-map", title="Product map")
+    assert edited["content_hash"] != idea["content_hash"]  # the source really changed
+    db.expire_all()
+    assert _text_of(db, created["id"]) == before
+
+
+def test_start_flow_from_a_board_section_seeds_its_notes_and_tags_the_kind(db, pid):
+    scene = {"shapes": [
+        {"id": "s1", "kind": "rectangle", "x": 0, "y": 0, "w": 200, "h": 100,
+         "label": "Onboarding", "style": {}},
+        {"id": "t1", "kind": "text", "x": 10, "y": 10, "w": 80, "h": 20,
+         "label": "Welcome", "style": {}},
+        {"id": "t2", "kind": "text", "x": 10, "y": 40, "w": 80, "h": 20,
+         "label": "Invite", "style": {}},
+        {"id": "t3", "kind": "text", "x": 300, "y": 10, "w": 80, "h": 20,
+         "label": "Elsewhere", "style": {}},
+        {"id": "f1", "kind": "freehand", "x": 0, "y": 0, "w": 5, "h": 5,
+         "label": "", "style": {}},
+    ], "arrows": []}
+    board = _idea(db, pid, "A board.\n\n```sketch\n" + json.dumps(scene) + "\n```",
+                  slug="onboarding-board", title="Onboarding board")
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=board["id"],
+                                      branch="Onboarding", kind="logic-flow", created_by=PERSON)
+    text = _text_of(db, created["id"])
+    assert f"@doc:{board['id']}" in text and "%% type: logic-flow" in text
+    assert 'n1["Onboarding"]' in text and 'n2["Welcome"]' in text and 'n3["Invite"]' in text
+    assert "n1 --> n2" in text and "n1 --> n3" in text
+    assert "Elsewhere" not in text  # a note outside the section is not seeded
+    arch = diagram_edit.start_flow(db, project_id=pid, doc_id=board["id"],
+                                   branch="Onboarding", kind="architecture", created_by=PERSON)
+    assert "%% type: architecture" in _text_of(db, arch["id"])
+    db.expire_all()
+    current = _history(db, pid, "onboarding-board")[-1]
+    assert current.id == board["id"] and current.content_hash == board["content_hash"]
+
+
+def test_start_flow_refuses_an_unknown_kind_an_empty_or_missing_branch_and_a_missing_doc(db, pid):
+    idea = _map_idea(db, pid)
+    with pytest.raises(errors.Validation, match="kind"):
+        diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Sign in",
+                                kind="sequence", created_by=PERSON)
+    with pytest.raises(errors.Validation, match="branch is empty"):
+        diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="  ",
+                                kind="user-flow", created_by=PERSON)
+    with pytest.raises(errors.Validation, match="no mind map branch"):
+        diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Nope",
+                                kind="user-flow", created_by=PERSON)
+    with pytest.raises(errors.NotFound):
+        diagram_edit.start_flow(db, project_id=pid, doc_id="DOC-missing", branch="Sign in",
+                                kind="user-flow", created_by=PERSON)
+    doubled = MINDMAP_BODY.replace("    Billing", "    Sign in")
+    other = _idea(db, pid, doubled, slug="doubled-map", title="Doubled map")
+    with pytest.raises(errors.Validation, match="names 2"):
+        diagram_edit.start_flow(db, project_id=pid, doc_id=other["id"], branch="Sign in",
+                                kind="user-flow", created_by=PERSON)
+
+
+def test_start_flow_citation_is_unresolved_when_the_source_is_gone(db, pid):
+    idea = _map_idea(db, pid)
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Sign in",
+                                      kind="user-flow", created_by=PERSON)
+    db.delete(db.get(Document, idea["id"]))
+    db.commit()
+    token = f"@doc:{idea['id']}"
+    rows = prd_svc.resolve_diagram_citations(db, pid, [token])["citations"]
+    assert rows[0]["status"] == "unresolved", rows
+    assert _text_of(db, created["id"]).count(token) == 1  # the link stays as written
+
+
+def test_a_second_start_is_a_new_idea_not_a_new_version(db, pid):
+    idea = _map_idea(db, pid)
+    first = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Sign in",
+                                    kind="user-flow", created_by=PERSON)
+    second = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Sign in",
+                                     kind="user-flow", created_by=PERSON)
+    assert second["id"] != first["id"]
+    assert second["slug"] == "sign-in-user-flow-2" and second["version"] == 1
+
+
+def test_mindmap_parsers_read_the_shared_mermaid_sources():
+    """One set of sources, expected labels from mermaid 13.0.0: web and server alike."""
+    from pathlib import Path
+
+    fixtures = json.loads(
+        (Path(__file__).resolve().parents[2] / "web/src/lib/canvas/mindmap.fixtures.json").read_text()
+    )
+    for case in fixtures["cases"]:
+        nodes = diagram_edit.read_mindmap(case["source"])
+        got = None if nodes is None else [n["label"] for n in nodes]
+        assert got == case["labels"], case["name"]
+
+
+def test_start_flow_from_a_branch_holding_an_icon_line_adds_no_box_for_it(db, pid):
+    body = (
+        "A map.\n\n```mermaid\n"
+        "mindmap\n"
+        "  root((mindmap))\n"
+        "    Origins\n"
+        "      Long history\n"
+        "      ::icon(fa fa-book)\n"
+        "      Popularisation\n"
+        "```"
+    )
+    idea = _idea(db, pid, body, slug="origins-map", title="Origins map")
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Origins",
+                                      kind="user-flow", created_by=PERSON)
+    text = _text_of(db, created["id"])
+    assert 'n1["Origins"]' in text
+    assert 'n2["Long history"]' in text and 'n3["Popularisation"]' in text
+    assert "::icon" not in text
+    db.expire_all()
+    after = _history(db, pid, "origins-map")[-1]
+    assert after.id == idea["id"] and after.content_hash == idea["content_hash"]
+
+
+def test_rest_start_flow_round_trip(client, auth, db, pid):
+    idea = _map_idea(db, pid)
+    res = client.post("/api/specs/ideas/start-flow", headers=auth, json={
+        "project_id": pid, "doc_id": idea["id"], "branch": "Sign in", "kind": "user-flow"})
+    assert res.status_code == 200, res.text
+    out = res.json()
+    assert out["status"] == "idea" and out["prd_id"] is None
+    assert f"@doc:{idea['id']}" in out["chunks"][0]["text"]
+    bad = client.post("/api/specs/ideas/start-flow", headers=auth, json={
+        "project_id": pid, "doc_id": idea["id"], "branch": "Sign in", "kind": "sequence"})
+    assert bad.status_code == 422
+    missing = client.post("/api/specs/ideas/start-flow", headers=auth, json={
+        "project_id": pid, "doc_id": "DOC-missing", "branch": "Sign in", "kind": "user-flow"})
+    assert missing.status_code == 404
+    db.expire_all()
+    current = _history(db, pid, "product-map")[-1]
+    assert current.id == idea["id"] and current.content_hash == idea["content_hash"]

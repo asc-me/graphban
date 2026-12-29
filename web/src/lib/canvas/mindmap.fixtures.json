@@ -1,0 +1,110 @@
+{
+  "scope": "GRPH-3255: one set of mind map sources both parsers must read alike — web/src/lib/canvas/mindmap.ts and backend/app/services/diagram_edit.py:read_mindmap. Expected labels were probed from mermaid 13.0.0's own mindmap parser (web/node_modules/mermaid, diagram-mindmap chunk): labels in text order, <br/> and line joins read as spaces, entities decoded as the browser draws them. labels: null means the reader must fall back — the web reader lets Mermaid draw the map, the server reads no mind map in the fence.",
+  "cases": [
+    {
+      "name": "mermaid's own example: an ::icon line decorates the node above, it is not a branch",
+      "source": "mindmap\n  root((mindmap))\n    Origins\n      Long history\n      ::icon(fa fa-book)\n      Popularisation\n        British popular psychology author Tony Buzan\n    Research\n      On effectiveness<br/>and features\n      On Automatic creation\n        Uses\n            Creative techniques\n            Strategic planning\n            Argument mapping\n    Tools\n      Pen and paper\n      Mermaid",
+      "labels": ["mindmap", "Origins", "Long history", "Popularisation", "British popular psychology author Tony Buzan", "Research", "On effectiveness and features", "On Automatic creation", "Uses", "Creative techniques", "Strategic planning", "Argument mapping", "Tools", "Pen and paper", "Mermaid"]
+    },
+    {
+      "name": "ids mermaid accepts: dots and a leading digit",
+      "source": "mindmap\n  root\n    a.b(Round)\n    1st[Numbered]",
+      "labels": ["root", "Round", "Numbered"]
+    },
+    {
+      "name": "a space before a shape is an id, not a plain node: mermaid reads the shape's words",
+      "source": "mindmap\n  root\n    Research (on effectiveness)",
+      "labels": ["root", "on effectiveness"]
+    },
+    {
+      "name": "a :::class line decorates the node above, it is not a branch",
+      "source": "mindmap\n  root\n    Urgent\n    :::urgent\n    Calm",
+      "labels": ["root", "Urgent", "Calm"]
+    },
+    {
+      "name": "a markdown label over two lines is one node",
+      "source": "mindmap\n  root\n    id1[\"`**Root** with\na second line`\"]\n    Next",
+      "labels": ["root", "**Root** with a second line", "Next"]
+    },
+    {
+      "name": "a quoted label over two lines is one node",
+      "source": "mindmap\n  root\n    id1[\"line one\nline two\"]\n    Next",
+      "labels": ["root", "line one line two", "Next"]
+    },
+    {
+      "name": "mermaid entities decode as the browser draws them",
+      "source": "mindmap\n  root\n    A #quot;q#quot; B",
+      "labels": ["root", "A \"q\" B"]
+    },
+    {
+      "name": "a numeric entity decodes to its character",
+      "source": "mindmap\n  root\n    A #35; B",
+      "labels": ["root", "A # B"]
+    },
+    {
+      "name": "an HTML entity in the source decodes as the browser draws it",
+      "source": "mindmap\n  root\n    A &amp; B",
+      "labels": ["root", "A & B"]
+    },
+    {
+      "name": "an entity the reader cannot decode falls back to mermaid",
+      "source": "mindmap\n  root\n    A #nosuch; B",
+      "labels": null
+    },
+    {
+      "name": "a decoration before any node is an error mermaid reports: fall back",
+      "source": "mindmap\n  ::icon(fa fa-book)\n  root",
+      "labels": null
+    },
+    {
+      "name": "a second root is an error mermaid reports: fall back",
+      "source": "mindmap\n  root\n    A\n  B",
+      "labels": null
+    },
+    {
+      "name": "an unclosed shape falls back to mermaid",
+      "source": "mindmap\n  root\n    id1[\"unclosed",
+      "labels": null
+    },
+    {
+      "name": "a bare ::: with no class word is an error mermaid reports: fall back",
+      "source": "mindmap\n  root\n    A\n    :::\n    B",
+      "labels": null
+    },
+    {
+      "name": "the shape wrappers mermaid reads, including (- whose text keeps the trailing dash",
+      "source": "mindmap\n  root((Product))\n    id1[Square]\n    ))Bang((\n    {{Hex}}\n    (Round)\n    )Cloud(\n    id2(-Stadium-)",
+      "labels": ["Product", "Square", "Bang", "Hex", "Round", "Cloud", "Stadium-"]
+    },
+    {
+      "name": "an icon whose text spans lines still decorates, not branches",
+      "source": "mindmap\n  root\n    A\n    ::icon(fa\nfa-book)\n    B",
+      "labels": ["root", "A", "B"]
+    },
+    {
+      "name": "a decoration indented deeper than its node does not change the tree",
+      "source": "mindmap\n  root\n    A\n      ::icon(fa fa-book)\n      B",
+      "labels": ["root", "A", "B"]
+    },
+    {
+      "name": "a bare quoted line is an id with quotes, as mermaid reads it",
+      "source": "mindmap\n  root\n    \"Quoted words\"",
+      "labels": ["root", "\"Quoted words\""]
+    },
+    {
+      "name": "frontmatter and comment lines are skipped",
+      "source": "---\ntitle: A map\n---\n%% a comment\nmindmap\n  root((Product))\n  %% another\n    Sign in",
+      "labels": ["Product", "Sign in"]
+    },
+    {
+      "name": "an empty mind map is a map with no branches",
+      "source": "mindmap",
+      "labels": []
+    },
+    {
+      "name": "anything that is not a mind map reads as null",
+      "source": "flowchart TD\n  A --> B",
+      "labels": null
+    }
+  ]
+}
