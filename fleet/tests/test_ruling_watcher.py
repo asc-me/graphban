@@ -977,3 +977,26 @@ def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_
 
     assert rc == 0 and started == ["GRPH-9"]
     assert watcher.ARBITER_SEARCH_PROMPT in prompt.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(hostos.WINDOWS, reason="the rc23 lstart token is POSIX")
+def test_ours_recognises_an_arbiter_child_started_by_rc23():
+    """GRPH-3302: `_ours` uses the same comparison helper as adoption, with the legacy
+    re-read, so an arbiter child whose untagged rc23 token was recorded before the upgrade
+    is still recognised.
+
+    Sabotage: drop `read_legacy=True` from `_ours` and the rc23 token reads as not ours.
+    """
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        legacy = hostos.legacy_start_token(proc.pid)
+        assert legacy and not legacy.startswith(("utc:", "proc:")), legacy
+        assert watcher._ours(proc.pid, legacy) is True
+        assert watcher._ours(proc.pid, "Mon Jan  1 00:00:00 2024") is False
+        assert watcher._ours(proc.pid, None) is False
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)

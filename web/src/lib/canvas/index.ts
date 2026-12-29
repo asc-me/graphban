@@ -13,6 +13,7 @@ export {
 export { SHAPE_WORDS, meetEdge, outlineOf, pathMeetingShapes, type ShapeOutline } from "./shape";
 export {
   closedGroupOfStep,
+  connectionInFlow,
   drawnInFlow,
   flowIds,
   numbersOnDrawn,
