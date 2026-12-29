@@ -17,7 +17,7 @@ import {
 } from "@/lib/api";
 import type { CitedBy, CitedByState } from "@/lib/types";
 import { cn } from "@/lib/cn";
-import { Markdown } from "@/lib/markdown";
+import { Markdown, serialiseSketch, type BoardMoves, type SketchScene } from "@/lib/markdown";
 import {
   keys,
   useItems,
@@ -30,7 +30,7 @@ import {
   useSpecPreamble,
 } from "@/lib/queries";
 
-import { DiagramTextSlot } from "./DiagramTextEditor";
+import { DiagramTextSlot, replaceDiagramText } from "./DiagramTextEditor";
 
 /**
  * The Spec reader (GRPH-1319 / GRPH-P66). One reader, five documents: a PRD (the editor in
@@ -142,7 +142,7 @@ export function useOpenAtHeading(ready: boolean) {
 }
 
 /** A body that is not `stored` is said, never drawn as a blank document. */
-export function BodyView({ state, body, absent, flowSource }: { state: SpecBodyState; body: string | null; absent: string; flowSource?: FlowSource }) {
+export function BodyView({ state, body, absent, flowSource, boardMoves }: { state: SpecBodyState; body: string | null; absent: string; flowSource?: FlowSource; boardMoves?: BoardMoves }) {
   if (state === "pending") {
     return <p className="text-body text-muted" data-testid="body-pending">The body is pending: the row exists and its text has not landed yet. This is not an empty spec.</p>;
   }
@@ -155,7 +155,7 @@ export function BodyView({ state, body, absent, flowSource }: { state: SpecBodyS
   if (body.trim() === "") {
     return <p className="text-body text-muted" data-testid="body-empty">The stored body is empty, and its hash matches.</p>;
   }
-  return <Markdown source={body} flowSource={flowSource} />;
+  return <Markdown source={body} flowSource={flowSource} boardMoves={boardMoves} />;
 }
 
 function NotFound({ kind, what }: { kind: SpecKind; what: string }) {
@@ -410,7 +410,7 @@ const hasText = (sections: SpecReferenceDocument["sections"]) => sections.some((
 /** A reference body. `stored` is the text as written. A row whose sections do not rebuild its
  *  hash still holds those sections, so they are drawn under a line that says what they are;
  *  a pending body, or a row with nothing in it, is said and never drawn as a blank page. */
-export function ReferenceBody({ doc, flowSource }: { doc: SpecReferenceDocument; flowSource?: FlowSource }) {
+export function ReferenceBody({ doc, flowSource, boardMoves }: { doc: SpecReferenceDocument; flowSource?: FlowSource; boardMoves?: BoardMoves }) {
   if (doc.body_state === "unreadable" && hasText(doc.sections)) {
     const rebuilt = doc.sections.map((s) => (s.heading ? `## ${s.heading}\n\n${s.text}` : s.text)).join("\n\n");
     return (
@@ -419,11 +419,11 @@ export function ReferenceBody({ doc, flowSource }: { doc: SpecReferenceDocument;
           These are the sections this row holds. They do not rebuild the row's hash, so the spacing or a heading may
           differ from the text as written.
         </p>
-        <Markdown source={rebuilt} flowSource={flowSource} />
+        <Markdown source={rebuilt} flowSource={flowSource} boardMoves={boardMoves} />
       </div>
     );
   }
-  return <BodyView state={doc.body_state} body={doc.body} absent="No text has been written for this reference document." flowSource={flowSource} />;
+  return <BodyView state={doc.body_state} body={doc.body} absent="No text has been written for this reference document." flowSource={flowSource} boardMoves={boardMoves} />;
 }
 
 /** One reference document, read-only (GRPH-2998). The History tab lists every version of the
@@ -434,9 +434,16 @@ export function ReferenceReaderView() {
   const { docId = "" } = useParams();
   const { activeId } = useProjectCtx();
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const { data: doc, error, isLoading } = useSpecDocument(activeId, docId);
   const [tab, setTab] = React.useState<DocTab>("preview");
+  // Board moves collected for one save (GRPH-3256): every changed save is a new version,
+  // so a drag never writes on its own. Keyed by the fence's diagram index.
+  const [moves, setMoves] = React.useState<Record<number, SketchScene>>({});
+  const [saving, setSaving] = React.useState(false);
+  const [saveErr, setSaveErr] = React.useState("");
   useOpenAtHeading(!!doc && tab === "preview");
+  React.useEffect(() => { setMoves({}); setSaveErr(""); }, [docId]);
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
   const spec = doc?.kind === "system_spec";
@@ -447,6 +454,39 @@ export function ReferenceReaderView() {
   }
   const newest = doc.history.find((h) => h.current);
   const specNumber = spec && doc.spec_version ? doc.spec_version : "";
+  // A position can be saved only on the newest idea whose stored text is shown. A locked
+  // version, a PRD's draft, an older version, a reference document or a body that is not
+  // stored gets no drag at all: a move that is silently lost is the defect (GRPH-3256).
+  const canSavePositions = spec && state === "idea" && doc.body_state === "stored"
+    && !!doc.body && !!doc.slug && newest?.id === doc.id;
+  const boardMoves: BoardMoves = canSavePositions
+    ? (index, scene) => setMoves((prev) => ({ ...prev, [index]: scene }))
+    : "off";
+
+  async function savePositions() {
+    if (!doc || !doc.slug || !doc.body) return;
+    setSaving(true);
+    setSaveErr("");
+    try {
+      let body = doc.body;
+      for (const [index, scene] of Object.entries(moves)) {
+        body = replaceDiagramText(body, Number(index), serialiseSketch(scene));
+      }
+      const out = await api.putIdea(activeId, {
+        slug: doc.slug, title: doc.title, body, base: doc.spec_version ?? "",
+      });
+      qc.invalidateQueries({ queryKey: keys.specDocument(activeId, doc.id) });
+      qc.invalidateQueries({ queryKey: keys.specLibrary(activeId) });
+      setMoves({});
+      navigate(`/prds/documents/${out.id}`);
+    } catch (e) {
+      // A refused save (a newer version is there) keeps the moves: the person can read
+      // the newer version and save again without dragging everything back.
+      setSaveErr(errText(e));
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="reference-reader">
@@ -461,6 +501,11 @@ export function ReferenceReaderView() {
             {locked ? "locked" : state}
           </span>
         )}
+        {canSavePositions && Object.keys(moves).length > 0 && (
+          <Button size="sm" onClick={savePositions} disabled={saving} data-testid="save-positions">
+            {saving ? "Saving…" : "Save positions"}
+          </Button>
+        )}
       </ReaderHeader>
       <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-2 text-small text-muted">
         <span data-testid="reference-note">
@@ -474,10 +519,11 @@ export function ReferenceReaderView() {
         )}
         <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
       </div>
+      {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {tab === "preview" ? (
           <div className="space-y-6">
-            <ReferenceBody doc={doc} flowSource={{ projectId: activeId, docId: doc.id }} />
+            <ReferenceBody key={doc.id} doc={doc} flowSource={{ projectId: activeId, docId: doc.id }} boardMoves={boardMoves} />
             <CitedByList citedBy={doc.cited_by} state={doc.cited_by_state} />
           </div>
         ) : (

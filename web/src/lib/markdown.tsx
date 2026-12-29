@@ -1867,6 +1867,13 @@ function renderList(block: ListBlock, keyBase: string, nested: boolean): React.R
   );
 }
 
+/** How a read-only sketch board drags (GRPH-3256). Absent: reader-local, as GRPH-3255
+ *  pinned. `"off"`: no drag — a position this reader cannot save is not offered as a move
+ *  that would be silently lost. A callback: drags stay in the reader, and each commit
+ *  reports the fence's moved scene with its diagram index — the order `diagramBlocks`
+ *  counts mermaid and sketch fences — so the caller can collect moves and save once. */
+export type BoardMoves = "off" | ((diagramIndex: number, scene: SketchScene) => void);
+
 function MarkdownBody({
   source,
   citationVerdicts,
@@ -1874,6 +1881,7 @@ function MarkdownBody({
   onChange,
   diagramLocked,
   flowSource,
+  boardMoves,
 }: {
   source: string;
   /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
@@ -1886,14 +1894,17 @@ function MarkdownBody({
   /** The document this body is shown in: a mind map branch or a board section can start a
    *  flow from it (GRPH-3255). Absent: the readers draw without the start control. */
   flowSource?: FlowSource;
+  boardMoves?: BoardMoves;
 }) {
   const nodes: React.ReactNode[] = [];
   let key = 0;
+  let diagramIndex = 0;
 
   for (const block of parseBlocks(source)) {
     if (block.kind === "fence") {
       const { lang, body } = block;
       const thisFence = block.index;
+      const thisDiagram = lang === "mermaid" || lang === "sketch" ? diagramIndex++ : -1;
       // A locked diagram still offers the editor so the refusal is visible on the
       // control the person used. The write is dropped; the body stays the baseline.
       const writeBody = onChange
@@ -1927,7 +1938,14 @@ function MarkdownBody({
         } else {
           const parsed = parseSketch(body);
           place(parsed.ok ? (
-            <BoardReader scene={parsed.scene} flowSource={flowSource} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+            <BoardReader
+              scene={parsed.scene}
+              flowSource={flowSource}
+              citationVerdicts={citationVerdicts}
+              citations={fenceCitations}
+              noDrag={boardMoves === "off"}
+              onMoved={typeof boardMoves === "function" ? (moved) => boardMoves(thisDiagram, moved) : undefined}
+            />
           ) : (
             <SketchUnrendered source={body} reason={parsed.reason} />
           ));
@@ -2072,12 +2090,14 @@ function MarkdownResolving({
   onChange,
   diagramLocked,
   flowSource,
+  boardMoves,
 }: {
   source: string;
   tokens: readonly string[];
   onChange?: (next: string) => void;
   diagramLocked?: { prdId: string };
   flowSource?: FlowSource;
+  boardMoves?: BoardMoves;
 }) {
   const { projectId, pending } = useCitationProjectId();
   const query = useDiagramCitations(projectId, tokens);
@@ -2093,6 +2113,7 @@ function MarkdownResolving({
       onChange={onChange}
       diagramLocked={diagramLocked}
       flowSource={flowSource}
+      boardMoves={boardMoves}
     />
   );
 }
@@ -2103,6 +2124,7 @@ export function Markdown({
   onChange,
   diagramLocked,
   flowSource,
+  boardMoves,
 }: {
   source: string;
   /** Keyed by the token as written. When set, the caller already checked; no request is made. */
@@ -2113,6 +2135,8 @@ export function Markdown({
   /** The document this body is shown in (GRPH-3255): mind map branches and board sections
    *  offer to start a flow from it. Absent: the readers draw without the start control. */
   flowSource?: FlowSource;
+  /** How read-only sketch boards drag in this document (GRPH-3256). Absent: reader-local. */
+  boardMoves?: BoardMoves;
 }) {
   const tokens = React.useMemo(() => documentCitationTokens(source), [source]);
   // A caller that already holds verdicts, or a document with nothing to check, draws
@@ -2125,6 +2149,7 @@ export function Markdown({
         onChange={onChange}
         diagramLocked={diagramLocked}
         flowSource={flowSource}
+        boardMoves={boardMoves}
       />
     );
   }
@@ -2135,6 +2160,7 @@ export function Markdown({
       onChange={onChange}
       diagramLocked={diagramLocked}
       flowSource={flowSource}
+      boardMoves={boardMoves}
     />
   );
 }
