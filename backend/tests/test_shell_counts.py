@@ -388,11 +388,13 @@ def test_each_measure_is_defined_once_with_exact_values(db):
     assert c["memory_to_review"] == 2 == c["review"]
     assert c["shards"] == 3
     assert c["code_nodes"] == 0
-    # Waiting is the Triage page's own `all` count — every non-receipt row it lists —
-    # not the "new requests" subset Home used to show.
+    # Waiting is the Triage page's own Needs-you count — the rows a person can act on now
+    # (GRPH-3344) — not the "new requests" subset Home used to show. The three written-reason
+    # blockers are Waiting on other work, not Needs you.
     feed = triage_svc.feed(db, pid)
-    assert c["triage_waiting"] == feed["counts"]["all"]
-    assert c["triage_waiting"] >= 3 + 3  # three untriaged requests and three blockers
+    assert c["triage_waiting"] == feed["counts"]["needs_you"]
+    assert c["triage_waiting"] >= 3  # three untriaged requests
+    assert feed["counts"]["waiting"] >= 3  # the three written-reason blockers
     assert c["triage_new"] == 3
 
 
@@ -450,8 +452,9 @@ def test_the_shell_read_stays_flat_as_items_blockers_and_collisions_grow(db):
     assert c["blocked"] == 2 + 15 + 15
     asked = proj_svc.shell_counts(db, pid, include={"triage_waiting"})
     from app.services import triage as triage_svc
-    assert asked["triage_waiting"] == triage_svc.feed(db, pid)["counts"]["all"]
-    assert asked["triage_waiting"] >= 32
+    feed = triage_svc.feed(db, pid)
+    assert asked["triage_waiting"] == feed["counts"]["needs_you"]
+    assert feed["counts"]["waiting"] >= 32  # the written-reason blockers wait on other work
 
 
 def test_the_counts_endpoint_includes_triage_waiting_only_when_asked(client, auth):
@@ -520,9 +523,11 @@ def _blocked_and_colliding(db, pid: str, tag: str):
     return made
 
 
-def test_triage_waiting_counts_blockers_and_collisions_with_no_requests(db):
-    """GRPH-2352: the sidebar badge read 0 ("untriaged requests") above a Triage page saying
-    112 waiting — blockers and collisions, no requests. `triage_waiting` is the page's number."""
+def test_triage_waiting_counts_what_needs_a_person_with_no_requests(db):
+    """GRPH-2352 / GRPH-3344: the sidebar badge read 0 ("untriaged requests") above a Triage
+    page saying 112 waiting. `triage_waiting` is the page's Needs-you number: the collision
+    cluster is a person's to decide; the two written-reason blockers are Waiting on other
+    work, not Needs you."""
     from app.services import triage as triage_svc
 
     pid = "gr2352a"
@@ -530,8 +535,9 @@ def test_triage_waiting_counts_blockers_and_collisions_with_no_requests(db):
     c = proj_svc.shell_counts(db, pid, include={"triage_waiting"})
     assert c["triage_new"] == 0
     feed = triage_svc.feed(db, pid)
-    assert feed["counts"]["collisions"] >= 1
-    assert c["triage_waiting"] == feed["counts"]["all"] >= 3
+    assert feed["counts"]["needs_you"] >= 1  # the collision cluster
+    assert c["triage_waiting"] == feed["counts"]["needs_you"]
+    assert feed["counts"]["waiting"] >= 2  # the two written-reason blockers
 
 
 def test_the_shell_read_with_triage_waiting_is_bounded_once_held(db):
@@ -559,7 +565,7 @@ def test_the_shell_read_with_triage_waiting_is_bounded_once_held(db):
         f"a held triage_waiting read made {len(held)} statements; the plain read makes "
         f"{len(plain)}")
     again = proj_svc.shell_counts(db, pid, include=want)
-    assert again["triage_waiting"] == first["triage_waiting"] == triage_svc.feed(db, pid)["counts"]["all"]
+    assert again["triage_waiting"] == first["triage_waiting"] == triage_svc.feed(db, pid)["counts"]["needs_you"]
 
 
 def test_the_held_waiting_count_moves_when_its_sources_do(db, monkeypatch):
@@ -570,17 +576,25 @@ def test_the_held_waiting_count_moves_when_its_sources_do(db, monkeypatch):
     from app.services import triage as triage_svc
 
     pid = "gr2352c"
-    made = _blocked_and_colliding(db, pid, "WTC")
+    _blocked_and_colliding(db, pid, "WTC")
     triage_svc.forget_held_waiting(pid)
     want = {"triage_waiting"}
 
     def page() -> int:
-        return triage_svc.feed(db, pid)["counts"]["all"]
+        return triage_svc.feed(db, pid)["counts"]["needs_you"]
 
     before = proj_svc.shell_counts(db, pid, include=want)["triage_waiting"]
     assert before == page()
-    items_svc.update_item(db, made[0].id, status="next", blocker="")
-    assert proj_svc.shell_counts(db, pid, include=want)["triage_waiting"] == page() < before
+    # A question handed to a person is Needs you; answering it takes it out again (GRPH-3344).
+    from app.services import waits as waits_svc
+
+    q = items_svc.create_item(db, project_id=pid, title="which?", status="blocked",
+                              question="which?", options=["a", "b"])
+    q.decision = {**q.decision, "needs_person_at": "2026-12-29T10:00:00+00:00"}
+    db.commit()
+    assert proj_svc.shell_counts(db, pid, include=want)["triage_waiting"] == page() == before + 1
+    waits_svc.answer_wait(db, q.id, choice="a")
+    assert proj_svc.shell_counts(db, pid, include=want)["triage_waiting"] == page() == before
 
     req_svc.create_request(db, type_="feedback", title="new one", project_id=pid)
     assert proj_svc.shell_counts(db, pid, include=want)["triage_waiting"] == page()

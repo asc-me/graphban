@@ -838,6 +838,15 @@ def _run_for_drain(db: Session, row: Alert, *, lookup: _Lookup | None = None) ->
     return runs[0].id if runs else None
 
 
+def impact_of(drain: str, blocks_ticket: bool) -> str:
+    """The ONE priority rule (GRPH-1607, GRPH-3344): a live or scheduled drain waiting on
+    this PRD, else a ticket blocked on the wait, else a plain question. The bell and Triage
+    both rank by this — never a second rule. An `unknown` drain read claims nothing."""
+    if drain in ("live", "scheduled"):
+        return "drain_waiting"
+    return "blocks" if blocks_ticket else "question"
+
+
 def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dict:
     """One alert as the bell renders it. `lookup` carries a list's shared reads; without it
     this row's own are made here."""
@@ -902,7 +911,7 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
     drain = "unknown"
     if wait is not None:
         drain = seen.drain(wait.project_id, holder.prd_id if holder is not None else None)
-    impact = "drain_waiting" if drain in ("live", "scheduled") else "blocks" if ticket is not None else "question"
+    impact = impact_of(drain, ticket is not None)
     project = seen.projects.get(row.project_id)
     return {
         "id": row.id, "kind": row.kind, "project": row.project_id,
