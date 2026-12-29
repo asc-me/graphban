@@ -585,8 +585,8 @@ def _proc_tool(argv: list[str]) -> subprocess.CompletedProcess | None:
     return listed
 
 
-def pid_is_zombie(pid: int) -> bool:
-    """True when `pid` has exited and its parent has not reaped it.
+def pid_zombie_status(pid: int) -> bool | None:
+    """True for an unreaped exit, False for a live process, None on a failed lookup.
 
     `pid_is_alive` is still true here: `kill(pid, 0)` succeeds on a zombie.
     The process has already closed its file descriptors, so a flock it held is
@@ -596,9 +596,14 @@ def pid_is_zombie(pid: int) -> bool:
     if WINDOWS or pid <= 0:
         return False
     listed = _proc_tool(["ps", "-o", "state=", "-p", str(pid)])
-    if listed is None:
-        return False
+    if listed is None or not listed.stdout.strip():
+        return None
     return listed.stdout.strip().startswith("Z")
+
+
+def pid_is_zombie(pid: int) -> bool:
+    """Whether the process is known to be a zombie."""
+    return pid_zombie_status(pid) is True
 
 
 def process_command(pid: int) -> str | None:

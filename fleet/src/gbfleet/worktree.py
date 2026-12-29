@@ -2224,10 +2224,12 @@ def worktree_is_locked(path: Path | str) -> bool | None:
     return False
 
 
-def _sweep_still_running(pid: int) -> bool:
-    """Alive and not a zombie — a corpse still answers `kill(pid, 0)`, and waiting
-    for it to disappear is waiting for a parent this process does not have."""
-    return hostos.pid_is_alive(pid) and not hostos.pid_is_zombie(pid)
+def _sweep_still_running(pid: int) -> bool | None:
+    """A zombie still answers kill(pid, 0). A failed state read proves neither state."""
+    if not hostos.pid_is_alive(pid):
+        return False
+    zombie = hostos.pid_zombie_status(pid)
+    return None if zombie is None else not zombie
 
 
 def sweep_worktree_processes(
@@ -2297,10 +2299,26 @@ def sweep_worktree_processes(
         return WorktreeSweep(stopped=tuple(stopped), uncertain=tuple(uncertain or ()),
                              skipped=True, reason=reason)
 
-    def _start_lookup_failed(pid: int) -> WorktreeSweep:
+    def _lookup_failed(pid: int, field: str) -> WorktreeSweep:
         # A recheck can fail after earlier signals. Report those and stop immediately.
         outcome = "no further signals sent" if stopped else "nothing was signalled"
-        return _skip(f"the process start-time lookup (ps) failed or timed out: {outcome}", [pid])
+        return _skip(f"the process {field} lookup (ps) failed or timed out: {outcome}", [pid])
+
+    def _wait_for_exit(seconds: float) -> WorktreeSweep | None:
+        deadline = time.monotonic() + seconds
+        pending = stopped
+        while pending and time.monotonic() < deadline:
+            running = []
+            for pid in pending:
+                alive = _sweep_still_running(pid)
+                if alive is None:
+                    return _lookup_failed(pid, "state")
+                if alive:
+                    running.append(pid)
+            pending = running
+            if pending:
+                time.sleep(0.05)
+        return None
 
     parents = hostos.process_parents()
     if parents is None:
@@ -2359,14 +2377,17 @@ def sweep_worktree_processes(
             continue
         carries = hostos.process_env_marker(pid)
         if carries is None:
-            if _sweep_still_running(pid):
+            alive = _sweep_still_running(pid)
+            if alive is None:
+                return _lookup_failed(pid, "state")
+            if alive:
                 unreadable.append(pid)
             continue
         if carries != marker:
             continue  # proven NOT the ended child's: left running, not named
         token = hostos.process_start_token(pid)
         if token is None:
-            return _start_lookup_failed(pid)
+            return _lookup_failed(pid, "start-time")
         proven.append((pid, token))
 
     if unreadable:
@@ -2380,7 +2401,7 @@ def sweep_worktree_processes(
         # proof and the kill is a different process and is not signalled.
         current = hostos.process_start_token(pid)
         if current is None:
-            return _start_lookup_failed(pid)
+            return _lookup_failed(pid, "start-time")
         if current != token:
             uncertain.append(pid)
             continue
@@ -2388,28 +2409,40 @@ def sweep_worktree_processes(
         stopped.append(pid)
 
     if stopped:
-        deadline = time.monotonic() + SWEEP_TERM_WAIT
-        while time.monotonic() < deadline and any(_sweep_still_running(p) for p in stopped):
-            time.sleep(0.05)
+        failure = _wait_for_exit(SWEEP_TERM_WAIT)
+        if failure:
+            return failure
         signalled = set(stopped)
         for pid, token in proven:
-            if pid not in signalled or not _sweep_still_running(pid):
+            if pid not in signalled:
+                continue
+            alive = _sweep_still_running(pid)
+            if alive is None:
+                return _lookup_failed(pid, "state")
+            if not alive:
                 continue
             current = hostos.process_start_token(pid)
             if current is None:
-                return _start_lookup_failed(pid)
+                return _lookup_failed(pid, "start-time")
             if current != token:
                 continue
             hostos.end_pid(pid)  # SIGKILL, only to what outlived SIGTERM
-        deadline = time.monotonic() + SWEEP_EXIT_WAIT
-        while time.monotonic() < deadline and any(_sweep_still_running(p) for p in stopped):
-            time.sleep(0.05)
+        failure = _wait_for_exit(SWEEP_EXIT_WAIT)
+        if failure:
+            return failure
 
     # A pid whose cwd could not be read may simply have exited between the enumeration
     # and the read. Only name one that is still running: "left running and uncertain" is
     # not true of a process that is already gone — and a zombie answers `kill(pid, 0)`
     # while being exactly that, so it is excluded too rather than named on every sweep.
-    uncertain = [p for p in uncertain if _sweep_still_running(p)]
+    still_uncertain = []
+    for pid in uncertain:
+        alive = _sweep_still_running(pid)
+        if alive is None:
+            return _lookup_failed(pid, "state")
+        if alive:
+            still_uncertain.append(pid)
+    uncertain = still_uncertain
 
     if keep_pids is None:
         return _skip(

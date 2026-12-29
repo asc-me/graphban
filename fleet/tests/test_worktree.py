@@ -909,6 +909,49 @@ def test_sigterm_goes_first_and_sigkill_only_to_what_outlives_it(
 
 
 @posix_only
+@pytest.mark.parametrize("term_wait", [0, 0.5], ids=["escalation", "term_wait"])
+def test_failed_state_lookup_after_sigterm_skips_escalation(
+    tmp_path: Path, monkeypatch, term_wait: float
+):
+    proc = _detached_server(tmp_path, marker=MARK)
+    signals = []
+    real_run = hostos.subprocess.run
+
+    def end_pid(pid, sig=signal.SIGKILL):
+        signals.append((pid, sig))
+        if sig == signal.SIGTERM:
+            proc.terminate()
+            # Leave the exited child unreaped so kill(pid, 0) still succeeds.
+            deadline = time.monotonic() + 5
+            while not hostos.pid_is_zombie(pid):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            monkeypatch.setattr(hostos.subprocess, "run", fail_state)
+
+    def fail_state(argv, *args, **kwargs):
+        if argv == ["ps", "-o", "state=", "-p", str(proc.pid)]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        return real_run(argv, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(hostos, "own_live_pids", lambda: [proc.pid])
+        monkeypatch.setattr(hostos, "end_pid", end_pid)
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", term_wait)
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_EXIT_WAIT", 0)
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(tmp_path, keep_pids=(), marker=MARK)
+        assert signals == [(proc.pid, signal.SIGTERM)]
+        assert sweep.skipped and "state" in sweep.reason
+        assert sweep.stopped == (proc.pid,)
+        event = next(f for e, f in heard if e == "worktree_sweep_skipped")
+        assert event["reason"] == sweep.reason
+        assert event["stopped"] == [proc.pid] and event["stopped_count"] == 1
+    finally:
+        _stop_leftovers(proc)
+
+
+@posix_only
 def test_events_name_pid_and_program_only_never_arguments_or_environment(
     git_repo: Path, tmp_path: Path, monkeypatch
 ):
@@ -960,7 +1003,7 @@ def test_events_list_at_most_twenty_processes_with_the_full_count(
     pids = list(range(900001, 900026))
     monkeypatch.setattr(hostos, "own_live_pids", lambda: pids)
     monkeypatch.setattr(hostos, "pid_is_alive", lambda p: True)
-    monkeypatch.setattr(hostos, "pid_is_zombie", lambda p: False)
+    monkeypatch.setattr(hostos, "pid_zombie_status", lambda p: False)
     monkeypatch.setattr(hostos, "process_name", lambda p: "python")
     monkeypatch.setattr(hostos, "process_cwds", lambda ps: {})
     heard: list = []
