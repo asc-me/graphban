@@ -437,3 +437,65 @@ describe("GRPH-3244 small edits stay small", () => {
     expect(along(after.layout, ["d", "e"])).toEqual(along(before.layout, ["d", "e"]));
   });
 });
+
+describe("GRPH-3252 lanes", () => {
+  const LANES = [
+    "flowchart TD",
+    "  person[Person] --> form[Sign-up form]",
+    "  form --> check{Valid?}",
+    "  check -->|yes| account[Account]",
+    "  check -->|no| form",
+    "  account --> welcome[Welcome email]",
+    '  %% lane user "Person": person, form',
+    '  %% lane app "App": check, account',
+    '  %% lane email "Email": welcome',
+  ];
+
+  it("places each box in its role's lane, the lanes beside each other", () => {
+    const { scene, layout } = lay(LANES);
+    expectPlaced(scene, layout);
+    const laneOf: Record<string, string> = {
+      person: "user",
+      form: "user",
+      check: "app",
+      account: "app",
+      welcome: "email",
+    };
+    for (const [id, lane] of Object.entries(laneOf)) {
+      const b = layout.boxes[id];
+      const f = layout.boxes[lane];
+      expect(b.x, `${id} sits in lane ${lane}`).toBeGreaterThanOrEqual(f.x);
+      expect(b.y).toBeGreaterThanOrEqual(f.y);
+      expect(b.x + b.w).toBeLessThanOrEqual(f.x + f.w);
+      expect(b.y + b.h).toBeLessThanOrEqual(f.y + f.h);
+    }
+    // TD: lanes are columns side by side, and the flow reads down each one.
+    expect(layout.boxes.user.x + layout.boxes.user.w).toBeLessThanOrEqual(layout.boxes.app.x);
+    expect(layout.boxes.app.x + layout.boxes.app.w).toBeLessThanOrEqual(layout.boxes.email.x);
+    expect(layout.boxes.person.y).toBeLessThan(layout.boxes.form.y);
+    expect(layout.boxes.check.y).toBeLessThan(layout.boxes.account.y);
+  });
+
+  it("a closed lane is one box, and the same text and closed lanes give the same picture", () => {
+    const first = lay(LANES, ["app"]);
+    const second = lay(LANES, ["app"]);
+    expect(first.layout).toEqual(second.layout);
+    expect(first.scene.boxes.find((box) => box.id === "app")?.closed).toBe(true);
+    expect(first.layout.boxes.check).toBeUndefined();
+    expect(first.layout.boxes.app).toBeDefined();
+  });
+
+  it("LR lanes are rows, and a box no lane names still has a place", () => {
+    const { scene, layout } = lay([
+      "flowchart LR",
+      "  a[A] --> b[B]",
+      "  b --> loose[Loose]",
+      '  %% lane one "One": a',
+      '  %% lane two "Two": b',
+    ]);
+    expectPlaced(scene, layout);
+    expect(layout.boxes.one.y + layout.boxes.one.h).toBeLessThanOrEqual(layout.boxes.two.y);
+    expect(layout.boxes.a.x).toBeLessThan(layout.boxes.b.x);
+    expect(layout.boxes.loose).toBeDefined();
+  });
+});

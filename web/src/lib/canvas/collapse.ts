@@ -13,6 +13,7 @@ export interface VisibleBox {
   closed: boolean;
   count: number;
   parent: string | null;
+  lane: boolean;
 }
 
 export interface VisibleConnection {
@@ -137,6 +138,7 @@ export function visibleScene(
         closed: shut,
         count: boxesInside(diagram, id).length,
         parent: visibleParent(diagram, id, closed),
+        lane: group.lane,
       });
       if (!shut) {
         for (const child of childrenOf(diagram, id)) visit(child);
@@ -152,6 +154,7 @@ export function visibleScene(
       closed: false,
       count: 1,
       parent: visibleParent(diagram, id, closed),
+      lane: false,
     });
   };
   for (const id of childrenOf(diagram, null)) visit(id);

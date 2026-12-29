@@ -664,3 +664,121 @@ describe("GRPH-3243 size", () => {
     expect(connections()).toHaveLength(300);
   });
 });
+
+describe("GRPH-3252 user flows and logic flows", () => {
+  const LANES = [
+    "flowchart TD",
+    "  person[Person] --> form[Sign-up form]",
+    "  form --> check{Valid?}",
+    "  check -->|yes| account[Account]",
+    "  check -->|no| form",
+    "  account --> welcome[Welcome email]",
+    '  %% lane user "Person": person, form',
+    '  %% lane app "App": check, account',
+    '  %% lane email "Email": welcome',
+  ].join("\n");
+
+  function rectOf(el: Element) {
+    const rect = el.querySelector("rect")!;
+    const at = (name: string) => Number(rect.getAttribute(name));
+    return { x: at("x"), y: at("y"), w: at("width"), h: at("height") };
+  }
+
+  it("a lane diagram places each step in its role's lane", () => {
+    render(<DiagramCanvas source={LANES} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const laneOf: Record<string, string> = {
+      person: "user",
+      form: "user",
+      check: "app",
+      account: "app",
+      welcome: "email",
+    };
+    const frames = ["user", "app", "email"].map((lane) => ({
+      lane,
+      rect: rectOf(canvas.querySelector(`[data-lane="${lane}"]`)!),
+    }));
+    for (const { lane, rect } of frames) {
+      expect(canvas.querySelector(`[data-lane="${lane}"]`)!.textContent).toContain(
+        lane === "user" ? "Person" : lane === "app" ? "App" : "Email",
+      );
+      expect(rect.w).toBeGreaterThan(0);
+      expect(rect.h).toBeGreaterThan(0);
+    }
+    for (const [box, lane] of Object.entries(laneOf)) {
+      const b = rectOf(canvas.querySelector(`[data-canvas-box="${box}"]`)!);
+      const f = frames.find((frame) => frame.lane === lane)!.rect;
+      expect(b.x, `${box} sits in lane ${lane}`).toBeGreaterThanOrEqual(f.x);
+      expect(b.y).toBeGreaterThanOrEqual(f.y);
+      expect(b.x + b.w).toBeLessThanOrEqual(f.x + f.w);
+      expect(b.y + b.h).toBeLessThanOrEqual(f.y + f.h);
+    }
+    // TD lanes stand beside each other as columns, in the order the text names them.
+    const [user, app, email] = frames.map((frame) => frame.rect);
+    expect(user.x + user.w).toBeLessThanOrEqual(app.x);
+    expect(app.x + app.w).toBeLessThanOrEqual(email.x);
+    // The flow reads down each lane: a step sits above the step it leads to.
+    const yOf = (id: string) => rectOf(canvas.querySelector(`[data-canvas-box="${id}"]`)!).y;
+    expect(yOf("person")).toBeLessThan(yOf("form"));
+    expect(yOf("check")).toBeLessThan(yOf("account"));
+    // The loop back to the form and the decision are drawn as connections.
+    expect(connections()).toHaveLength(5);
+  });
+
+  const STATES = [
+    "flowchart LR",
+    '  subgraph hold["Hold"]',
+    "    waiting[Waiting]",
+    "    paused[Paused]",
+    "  end",
+    "  expired[Expired]",
+    "  hold -->|the hold runs out| expired",
+  ].join("\n");
+
+  it("a connection from a group leaves the group's edge when open and its box when closed", () => {
+    render(<DiagramCanvas source={STATES} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const fromGroup = () => connections().filter((el) => el.dataset.from === "hold");
+    const firstPoint = () => {
+      const d = fromGroup()[0].querySelector("path")!.getAttribute("d")!;
+      const [x, y] = d.match(/-?[\d.]+/g)!.map(Number);
+      return { x, y };
+    };
+    const onEdge = (p: { x: number; y: number }, r: { x: number; y: number; w: number; h: number }) => {
+      const near = (a: number, b: number) => Math.abs(a - b) < 0.01;
+      const vertical = (near(p.x, r.x) || near(p.x, r.x + r.w)) && p.y >= r.y - 0.01 && p.y <= r.y + r.h + 0.01;
+      const horizontal = (near(p.y, r.y) || near(p.y, r.y + r.h)) && p.x >= r.x - 0.01 && p.x <= r.x + r.w + 0.01;
+      return vertical || horizontal;
+    };
+    // Open: one arrow from the group's frame, not one per state in it.
+    expect(fromGroup()).toHaveLength(1);
+    expect(fromGroup()[0]).toHaveAttribute("data-to", "expired");
+    const open = rectOf(canvas.querySelector('[data-canvas-group="hold"]')!);
+    expect(onEdge(firstPoint(), open)).toBe(true);
+
+    fireEvent.click(screen.getByText("Hold"));
+    const closed = canvas.querySelector('[data-canvas-group="hold"]')!;
+    expect(closed).toHaveAttribute("data-closed", "true");
+    expect(fromGroup()).toHaveLength(1);
+    expect(onEdge(firstPoint(), rectOf(closed))).toBe(true);
+  });
+
+  const KINDS = [
+    "flowchart LR",
+    "  a[Form] --> b[Server]",
+    "  b --> c[Inbox]",
+    '  %% flow "Sign-up"',
+    "  %%   1. (screen) a > b: Submit the form",
+    "  %%   2. (email) b > c: Send the message",
+  ].join("\n");
+
+  it("Show colors the steps by kind, and each color has its word", async () => {
+    const user = userEvent.setup();
+    render(<DiagramCanvas source={KINDS} />);
+    await user.selectOptions(screen.getByLabelText("Show"), "kind");
+    const canvas = screen.getByTestId("diagram-canvas");
+    expect(canvas.querySelector('[data-canvas-box="a"] [data-show-word="screen"]')).not.toBeNull();
+    expect(canvas.querySelector('[data-canvas-box="b"] [data-show-word="screen"]')).not.toBeNull();
+    expect(canvas.querySelector('[data-canvas-box="c"] [data-show-word="email"]')).not.toBeNull();
+  });
+});

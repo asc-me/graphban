@@ -17,6 +17,8 @@ export interface CanvasGroup {
   label: string;
   parent: string | null;
   members: string[];
+  /** A lane is a role's band in a logic flow, laid out beside the other lanes. */
+  lane: boolean;
 }
 
 export interface CanvasStep {
@@ -46,6 +48,7 @@ const NAME = /^[A-Za-z_][\w-]*/;
 const SUBGRAPH =
   /^subgraph\s+(?:([A-Za-z_][\w-]*)\s*(?:\[\s*"?(.*?)"?\s*\])?|"(.*)")\s*$/;
 const GROUP_LINE = /^group\s+([A-Za-z_][\w-]*)\s*(?:"([^"]*)")?\s*:\s*(.*)$/;
+const LANE_LINE = /^lane\s+([A-Za-z_][\w-]*)\s*(?:"([^"]*)")?\s*:\s*(.*)$/;
 const FLOW_LINE = /^flow\s+"([^"]+)"\s*$/;
 const STEP_LINE =
   /^(\d+)\.\s*(?:\((\w+)\)\s*)?([A-Za-z_][\w-]*)\s*>\s*([A-Za-z_][\w-]*)\s*:\s*(\S.*)$/;
@@ -281,18 +284,21 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
         continue;
       }
       const grouped = GROUP_LINE.exec(comment);
-      if (!grouped) continue;
-      const id = grouped[1];
+      const laned = grouped ? null : LANE_LINE.exec(comment);
+      const declared = grouped ?? laned;
+      if (!declared) continue;
+      const id = declared[1];
       if (diagram.groups[id] || diagram.boxes[id]) continue;
-      const members = grouped[3]
+      const members = declared[3]
         .split(",")
         .map((part) => part.trim())
         .filter(Boolean);
       const group: CanvasGroup = {
         id,
-        label: grouped[2] || id,
+        label: declared[2] || id,
         parent: null,
         members: [],
+        lane: laned !== null,
       };
       diagram.groups[id] = group;
       note(id);
@@ -322,7 +328,7 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
           }
           delete diagram.boxes[id];
         }
-        diagram.groups[id] = { id, label, parent: null, members: [] };
+        diagram.groups[id] = { id, label, parent: null, members: [], lane: false };
         note(id);
         if (outer !== null && diagram.groups[outer]) moveInto(diagram, id, outer);
       } else {

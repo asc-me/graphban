@@ -270,9 +270,160 @@ function pack(
   return { w: width, h: height, boxes: placed };
 }
 
+/**
+ * Swimlanes: one band per role beside the others across the flow, each step placed
+ * along the flow at the rank the connections give it. A closed lane is one box in a
+ * band of its own; boxes no lane names follow in a band with no frame.
+ */
+function lanePack(
+  scene: VisibleScene,
+  direction: CanvasDiagram["direction"],
+  order: readonly string[],
+  degree: Map<string, number>,
+): Packed {
+  const horizontal = direction === "LR" || direction === "RL";
+  const rank = new Map(order.map((id, i) => [id, i]));
+  const inOrder = (a: VisibleBox, b: VisibleBox) =>
+    (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length);
+  const lanes = scene.boxes
+    .filter((box) => box.parent === null && box.kind === "group" && box.lane)
+    .sort(inOrder);
+  const bands: { lane: VisibleBox | null; cells: VisibleBox[] }[] = lanes.map((lane) =>
+    lane.closed
+      ? { lane: null, cells: [lane] }
+      : { lane, cells: childrenOfVisible(scene, lane.id, order) },
+  );
+  const loose = scene.boxes
+    .filter((box) => box.parent === null && !(box.kind === "group" && box.lane))
+    .sort(inOrder);
+  if (loose.length) bands.push({ lane: null, cells: loose });
+
+  // One ranking across every lane, so a step sits at the same place along the flow
+  // whichever role owns it. A connection into a nested group orders its cell here.
+  const cells = bands.flatMap((band) => band.cells);
+  const cellIds = new Set(cells.map((cell) => cell.id));
+  const parents = new Map(scene.boxes.map((box) => [box.id, box.parent]));
+  const lift = (id: string): string | null => {
+    let at: string | null | undefined = id;
+    for (let hops = 0; at != null && !cellIds.has(at) && hops <= scene.boxes.length; hops++) at = parents.get(at);
+    return at != null && cellIds.has(at) ? at : null;
+  };
+  const lifted: VisibleConnection[] = [];
+  for (const edge of scene.connections) {
+    const from = lift(edge.from);
+    const to = lift(edge.to);
+    if (from !== null && to !== null && from !== to) lifted.push({ ...edge, from, to });
+  }
+  const ranks = ranksOf(cells, lifted);
+  const columns = [...new Set(cells.map((cell) => ranks.get(cell.id) ?? 0))].sort((a, b) => a - b);
+  const columnOf = new Map(columns.map((r, i) => [r, i]));
+
+  const inner: Record<string, Packed> = {};
+  const size = new Map<string, { w: number; h: number }>();
+  for (const cell of cells) {
+    if (cell.kind === "group" && !cell.closed) {
+      const packed = pack(scene, cell.id, direction, order, degree);
+      inner[cell.id] = packed;
+      const title = Math.min(BOX_MAX_W, cell.label.length * TITLE_CHAR_W + 20);
+      size.set(cell.id, { w: Math.max(packed.w + PAD * 2, title), h: packed.h + PAD * 2 + TITLE });
+    } else {
+      size.set(cell.id, sizeOf(cell, degree.get(cell.id) ?? 0));
+    }
+  }
+  const alongOf = (s: { w: number; h: number }) => (horizontal ? s.w : s.h);
+  const crossOf = (s: { w: number; h: number }) => (horizontal ? s.h : s.w);
+
+  let longest = 0;
+  for (const edge of lifted) longest = Math.max(longest, edge.label.length);
+  const labelGap = longest ? longest * LABEL_CHAR_W + 24 : 0;
+  const turns = columns.map(() => 0);
+  const bandOf = new Map<string, number>();
+  bands.forEach((band, i) => band.cells.forEach((cell) => bandOf.set(cell.id, i)));
+  let crossTurns = 0;
+  for (const edge of lifted) {
+    const a = columnOf.get(ranks.get(edge.from) ?? 0) ?? 0;
+    const b = columnOf.get(ranks.get(edge.to) ?? 0) ?? 0;
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    if (lo !== hi) {
+      turns[lo]++;
+      if (hi - 1 > lo) turns[hi - 1]++;
+    }
+    if (bandOf.get(edge.from) !== bandOf.get(edge.to)) crossTurns++;
+  }
+  const colAlong = columns.map((r) =>
+    Math.max(...cells.filter((cell) => (ranks.get(cell.id) ?? 0) === r).map((cell) => alongOf(size.get(cell.id)!))),
+  );
+  const gapAfter = (i: number): number =>
+    horizontal
+      ? Math.max(GAP_X, labelGap, TURN_ROOM_X + turns[i] * TRACK)
+      : Math.max(GAP_Y, TURN_ROOM_Y + turns[i] * (TRACK / 2));
+  const colStart: number[] = [];
+  let cursor = 0;
+  columns.forEach((_, i) => {
+    colStart.push(cursor);
+    cursor += colAlong[i] + (i + 1 < columns.length ? gapAfter(i) : 0);
+  });
+  const totalAlong = cursor;
+
+  const gapCross = horizontal ? GAP_Y : GAP_X;
+  const laneGap = gapCross + crossTurns * TRACK;
+  const place = (along: number, cross: number, alongSize: number, crossSize: number) =>
+    horizontal
+      ? { x: along, y: cross, w: alongSize, h: crossSize }
+      : { x: cross, y: along, w: crossSize, h: alongSize };
+
+  const own: LaidBox[] = [];
+  let laneCross = 0;
+  for (const band of bands) {
+    const stacks = columns.map((r) => band.cells.filter((cell) => (ranks.get(cell.id) ?? 0) === r));
+    const stackCross = stacks.map(
+      (stack) =>
+        stack.reduce((sum, cell) => sum + crossOf(size.get(cell.id)!), 0) +
+        Math.max(0, stack.length - 1) * gapCross,
+    );
+    const thickness = Math.max(0, ...stackCross) + PAD * 2;
+    if (band.lane) {
+      own.push({ id: band.lane.id, ...place(0, laneCross, totalAlong + PAD * 2 + TITLE, thickness) });
+    }
+    stacks.forEach((stack, i) => {
+      let cross = laneCross + PAD;
+      for (const cell of stack) {
+        const s = size.get(cell.id)!;
+        const centering = (colAlong[i] - alongOf(s)) / 2;
+        own.push({
+          id: cell.id,
+          ...place(PAD + (band.lane ? TITLE : 0) + colStart[i] + centering, cross, alongOf(s), crossOf(s)),
+        });
+        cross += crossOf(s) + gapCross;
+      }
+    });
+    laneCross += thickness + laneGap;
+  }
+  const width = horizontal ? totalAlong + PAD * 2 : laneCross - laneGap;
+  const height = horizontal ? laneCross - laneGap : totalAlong + PAD * 2;
+
+  if (direction === "RL") for (const box of own) box.x = width - box.x - box.w;
+  if (direction === "BT") for (const box of own) box.y = height - box.y - box.h;
+
+  const placed: Record<string, LaidBox> = {};
+  for (const box of own) {
+    placed[box.id] = box;
+    const packed = inner[box.id];
+    if (!packed) continue;
+    for (const [id, within] of Object.entries(packed.boxes)) {
+      placed[id] = { id, x: within.x + box.x + PAD, y: within.y + box.y + PAD + TITLE, w: within.w, h: within.h };
+    }
+  }
+  return { w: width, h: height, boxes: placed };
+}
+
 /** Lay out a visible scene. Direction comes from the diagram header. */
 export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): CanvasLayout {
-  const packed = pack(scene, null, diagram.direction, diagram.order, degreesOf(scene));
+  const hasLanes = scene.boxes.some((box) => box.parent === null && box.kind === "group" && box.lane);
+  const packed = hasLanes
+    ? lanePack(scene, diagram.direction, diagram.order, degreesOf(scene))
+    : pack(scene, null, diagram.direction, diagram.order, degreesOf(scene));
   const boxes: Record<string, LaidBox> = {};
   for (const [id, box] of Object.entries(packed.boxes)) {
     boxes[id] = { ...box, x: box.x + MARGIN, y: box.y + MARGIN };
