@@ -490,3 +490,31 @@ details[open] > summary .u-chev { transform: rotate(90deg); }
 @media (prefers-reduced-motion: reduce) {
   .qs-hero-flow { animation: none; }
 }
+
+/* Mermaid diagrams on paper (GRPH-3306). The screen theme is dark (markdown.tsx passes
+   theme: "dark"); printers drop the page background, so its light lines would land on white
+   at ~1.2:1. Mermaid 13 reads its colours from --mermaid-* custom properties, so print
+   re-inks them to the light theme's own values — dark lines and text on white — without a
+   re-render. The ER entity outlines are hardcoded palette attributes, not variables; a CSS
+   stroke beats a presentation attribute, so they get the same ink. */
+@media print {
+  [data-testid="mermaid-diagram"] {
+    --mermaid-mainBkg: #f0f1fe;
+    --mermaid-nodeBorder: #6a6fdc;
+    --mermaid-nodeTextColor: #1f2240;
+    --mermaid-lineColor: #1f2240;
+    --mermaid-background: #ffffff;
+    --mermaid-dropShadow: none;
+  }
+  [data-testid="mermaid-diagram"] .mermaid-er .outer-path,
+  [data-testid="mermaid-diagram"] .mermaid-er .divider {
+    stroke: #1f2240;
+  }
+  /* Mermaid's state edges carry a `transition` class, which Tailwind's .transition
+     utility animates (stroke included). The re-ink above must land instantly, or the
+     print snapshot catches a half-transitioned stroke. Unlayered, so it beats the
+     utilities layer. */
+  [data-testid="mermaid-diagram"] * {
+    transition: none;
+  }
+}
