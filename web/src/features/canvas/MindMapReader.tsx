@@ -4,9 +4,34 @@
 
 import * as React from "react";
 
-import { dimmedBySelection, hiddenByFolds, type MindMap } from "@/lib/canvas";
+import { dimmedBySelection, hiddenByFolds, type MindMap, type MindMapMark } from "@/lib/canvas";
 
 import { StartFlowControl, type FlowSource } from "./StartFlowControl";
+
+/** One run of a label in the styles mermaid draws it in, as elements — the label's
+ *  source is never inserted as HTML. Edge spaces of a styled run stay text nodes: a
+ *  button's accessible name trims each child element, so the space in
+ *  `<strong>Bold </strong><strong><em>inner</em></strong>` would be announced as
+ *  Boldinner. */
+function drawnMark(mark: MindMapMark): React.ReactNode {
+  const styled = mark.bold || mark.italic || mark.mono || mark.underline || mark.strike
+    || mark.sub || mark.sup;
+  if (!styled) return mark.text;
+  const lead = /^\s*/.exec(mark.text)?.[0] ?? "";
+  const rest = mark.text.slice(lead.length);
+  const trail = /\s*$/.exec(rest)?.[0] ?? "";
+  const core = rest.slice(0, rest.length - trail.length);
+  if (core === "") return mark.text;
+  let drawn: React.ReactNode = core;
+  if (mark.mono) drawn = <code>{drawn}</code>;
+  if (mark.sub) drawn = <sub>{drawn}</sub>;
+  if (mark.sup) drawn = <sup>{drawn}</sup>;
+  if (mark.strike) drawn = <s>{drawn}</s>;
+  if (mark.underline) drawn = <u>{drawn}</u>;
+  if (mark.italic) drawn = <em>{drawn}</em>;
+  if (mark.bold) drawn = <strong>{drawn}</strong>;
+  return <>{lead}{drawn}{trail}</>;
+}
 
 export function MindMapReader({
   map,
@@ -67,7 +92,9 @@ export function MindMapReader({
             onClick={() => setSelected(isSelected ? null : id)}
             className={`rounded px-1 text-left hover:bg-surface-4 ${isSelected ? "bg-surface-4 font-semibold text-fg" : ""}`}
           >
-            {node.label}
+            {node.marks.map((mark, i) => (
+              <React.Fragment key={i}>{drawnMark(mark)}</React.Fragment>
+            ))}
           </button>
           {isSelected && flowSource ? (
             <StartFlowControl projectId={flowSource.projectId} docId={flowSource.docId} branch={node.label} />
