@@ -113,6 +113,18 @@ step. Its new cross-project wait pass killed every `--line` and `--drain` run fo
 (GRPH-2614). One `--line` cycle on one host would have shown `stall … last action: start`
 in two minutes, before the rest were upgraded.
 
+## Downgrading: let running children finish first
+
+Before going back to an older fleet version, let every running child finish (or stop it
+yourself). A supervisor records each child's start time in the roster, and the format of
+that token changed: since 0.18.78rc24 it is a `utc:`-tagged reading taken under `TZ=UTC`
+and `LC_ALL=C`, where 0.18.78rc23 and earlier wrote the untagged `ps lstart` text in the
+reader's own timezone and locale. The newer fleet reads both forms (GRPH-3302), but rc23
+cannot read the new tagged token — it compares the two as different strings, concludes the
+pid was reused, and drops the child from the roster without salvaging its work. So a
+downgrade while children are running strands them: nothing applies their time limit,
+renews their lease or collects their work. Drain first, then downgrade.
+
 ## Major versions and their release notes
 
 Both workflows also run `scripts/graphban_release.py check-major-bump <tag>` before they

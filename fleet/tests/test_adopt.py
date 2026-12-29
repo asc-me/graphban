@@ -1185,12 +1185,20 @@ def test_supervisor_keeps_the_adopted_child_and_its_detached_helper(
             if case == "failed_lookup":
                 reading.setattr("gbfleet.spawn.process_start_token", lambda pid: None)
             elif case in ("different", "unreadable_marker"):
-                reading.setattr(
-                    "gbfleet.spawn.process_start_token", lambda pid: "utc:Mon Dec 28 10:00:00 2026"
-                )
+                changed = "utc:Mon Dec 28 10:00:00 2026"
+                reading.setattr("gbfleet.spawn.process_start_token", lambda pid: changed)
                 if case == "unreadable_marker":
                     reading.setattr(hostos, "process_env_marker", lambda pid: None)
+                    reading.setattr(adopt, "process_start_token", lambda pid: changed)
             _reap_exited(wave, wave.spawned)
+            if case == "unreadable_marker":
+                # An unverified reading must never become proof at the next takeover.
+                path = adopt.children_path(git_repo, state)
+                adopt.persist(path, wave.spawned)
+                rows = load(path)
+                assert not isinstance(rows, UnadoptableFile)
+                assert rows[0].start_token == snap.start_token
+                assert not adopt.recover(git_repo, workspace, state).children
 
         assert not signalled
         assert tree.path.exists()
@@ -1961,3 +1969,290 @@ def test_the_gc_command_exits_nonzero_when_something_needs_a_person(
         assert tree.branch in captured.out, captured.out
     finally:
         _unlock_worktree(git_repo, tree)
+
+
+# --- GRPH-3302: a child recorded by fleet 0.18.78rc23 survives the upgrade ------------
+
+
+def _committed(repo: Path, branch: str, name: str) -> str:
+    got = subprocess.run(["git", "show", f"{branch}:{name}"], cwd=repo,
+                         capture_output=True, text=True, check=False)
+    return got.stdout if got.returncode == 0 else ""
+
+
+@posix_only
+def test_an_rc23_roster_adopts_a_live_child_and_salvages_its_work_on_exit(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """THE acceptance case (GRPH-3302). A roster EXACTLY as rc23 wrote it — an untagged
+    start token and no marker field — with a real running child and an uncommitted file.
+    The upgraded supervisor adopts it, keeps its record, and salvages the work after exit.
+
+    Sabotage: drop the legacy re-read (`read_legacy=True` in `classify`, or the
+    `legacy_start_token` branch in `process_identity_match`) and the untagged token reads
+    as unknown, so the child is not adopted and this fails.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    child = _detached_server(tree.path)  # rc23 children carried no marker
+    try:
+        token = hostos.legacy_start_token(child.pid)
+        assert token and not token.startswith(("utc:", "proc:")), token
+        # The row rc23 wrote: untagged token, and no marker key at all.
+        row = {
+            "pid": child.pid, "start_token": token, "worktree": str(tree.path),
+            "branch": tree.branch, "adapter": "fake", "slot": "1", "base": tree.base,
+            "started_wall": time.time(),
+        }
+        assert "marker" not in row
+        path = adopt.children_path(git_repo, state)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"generation": 1, "children": [row]}), encoding="utf-8")
+
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert [c.pid for c in recovered.children] == [child.pid], recovered.notes
+        assert recovered.children[0].attached
+        assert tree.path.exists()
+        kept = load(path)
+        assert not isinstance(kept, UnadoptableFile)
+        assert [s.pid for s in kept] == [child.pid], "the adopted child's record was dropped"
+
+        # The child exits; a later pass salvages its uncommitted work and removes the folder.
+        child.kill()
+        child.wait(timeout=10)
+        again = adopt.recover(git_repo, workspace, state)
+        assert not again.children
+        assert not tree.path.exists(), f"the dead child's folder stayed: {again.notes}"
+        assert any("salvaged" in note for note in again.notes), again.notes
+        assert _committed(git_repo, tree.branch, "wip.py") == "x = 1\n"
+    finally:
+        _stop_leftovers(child)
+
+
+@posix_only
+def test_a_live_unadoptable_child_keeps_its_record_and_is_salvaged_after_exit(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """GRPH-3302: the roster keeps the record of a live child that is not adopted, so a
+    later pass can finish it; once it exits, a later pass salvages the work and removes
+    the folder. An intervening `persist([])` — the supervisor writing the children it
+    still holds, between the exit and that recover — must not drop the row first.
+
+    Sabotage: drop `_outstanding` from `persist`, or keep a row only while its pid is
+    alive. The record is lost and the work is not salvaged.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    child = _detached_server(tree.path)
+    try:
+        snap = _snap(tree, child.pid)  # no start token, no marker: identity unknown
+        path = adopt.children_path(git_repo, state)
+        save(path, [snap])
+
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert not recovered.children
+        assert tree.path.exists() and _running(child.pid)
+        kept = load(path)
+        assert not isinstance(kept, UnadoptableFile)
+        assert [s.pid for s in kept] == [child.pid], "the live unadoptable record was dropped"
+
+        child.kill()
+        child.wait(timeout=10)
+        # The normal loop writes the roster of children it still holds between the
+        # exit and the next recover. This child was never adopted, so that write is
+        # empty. The outstanding record has to survive it or the work is never salvaged.
+        adopt.persist(path, [])
+        kept_dead = load(path)
+        assert not isinstance(kept_dead, UnadoptableFile)
+        assert [s.pid for s in kept_dead] == [child.pid], (
+            "an intervening persist dropped the dead child before recover"
+        )
+        again = adopt.recover(git_repo, workspace, state)
+        assert not tree.path.exists(), f"the exited child's folder stayed: {again.notes}"
+        assert any("salvaged" in note for note in again.notes), again.notes
+        assert _committed(git_repo, tree.branch, "wip.py") == "x = 1\n"
+        assert not load(path), "the record of the salvaged child was kept"
+    finally:
+        _stop_leftovers(child)
+
+
+def test_persist_keeps_both_worktrees_when_a_new_child_reuses_a_pid(tmp_path: Path):
+    """The new child owns a different tree. Its snapshot cannot replace the dead
+    child's pending salvage, even when the OS has handed it the same PID."""
+    path = tmp_path / "children.json"
+    old_tree = tmp_path / "old"
+    old_tree.mkdir()
+    new_tree = tmp_path / "new"
+    new_tree.mkdir()
+    proc = _detached_server(new_tree)
+    try:
+        old = Snapshot(pid=proc.pid, worktree=str(old_tree), branch="gb/wave-1", adapter="fake")
+        save(path, [old])
+        new = adopt.attach(Snapshot(
+            pid=proc.pid, start_token=hostos.process_start_token(proc.pid),
+            worktree=str(new_tree), branch="gb/wave-2", adapter="fake",
+        ))
+        adopt.persist(path, [new])
+        rows = load(path)
+        assert not isinstance(rows, UnadoptableFile)
+        assert [row.branch for row in rows] == ["gb/wave-2", "gb/wave-1"]
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+@posix_only
+def test_a_reused_pid_salvages_the_dead_childs_work_and_never_signals_the_new_holder(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """GRPH-3302: the token differs and the environment is readable without the recorded
+    marker, so the pid is known to be reused. The dead child's work is salvaged and its
+    folder removed; the process now holding the pid is not signalled.
+
+    Sabotage: drop the `verdict.why == "pid was reused"` salvage branch in `recover` and
+    the folder stays (the alive guard keeps it) while the record is dropped.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    # A stranger now holds the pid the dead child's record names. It works OUTSIDE the
+    # tree and carries no marker.
+    stranger = _detached_server(tmp_path)
+    try:
+        snap = _snap(tree, stranger.pid)
+        snap.start_token = "utc:not-the-recorded-start"
+        snap.marker = "the-dead-childs-marker"  # the stranger does not carry it
+        save(adopt.children_path(git_repo, state), [snap])
+
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert not recovered.children
+        assert not tree.path.exists(), f"the dead child's folder stayed: {recovered.notes}"
+        assert any("salvaged" in note for note in recovered.notes), recovered.notes
+        assert _running(stranger.pid), "the process now holding the pid was signalled"
+        assert _committed(git_repo, tree.branch, "wip.py") == "x = 1\n"
+    finally:
+        _stop_leftovers(stranger)
+
+
+@posix_only
+def test_unknown_identity_keeps_the_tree_and_record_and_says_why(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """GRPH-3302: when identity stays unknown nothing is signalled, the folder and the
+    record are kept, and the note says why. A marker-carrying live pid with no recorded
+    marker may be the child itself, so a token mismatch alone is not proof of reuse.
+
+    Sabotage: make `_live_pid_reuse_proven` return True for a marker-less record and the
+    live child's tree is salvaged away.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    marker = "a-live-childs-marker"
+    child = _detached_server(tree.path, marker=marker)
+    helper = _detached_server(tree.path, marker=marker)
+    try:
+        snap = _snap(tree, child.pid)
+        snap.start_token = "utc:not-the-recorded-start"
+        snap.marker = ""  # nothing recorded to rescue identity
+        path = adopt.children_path(git_repo, state)
+        save(path, [snap])
+
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert not recovered.children
+        assert tree.path.exists(), "the live child's tree was removed"
+        assert _running(child.pid) and _running(helper.pid), "a live process was signalled"
+        kept = load(path)
+        assert not isinstance(kept, UnadoptableFile)
+        assert [s.pid for s in kept] == [child.pid], "the unknown-identity record was dropped"
+        assert any("alive" in note and "nothing signalled" in note for note in recovered.notes), \
+            recovered.notes
+    finally:
+        _stop_leftovers(child, helper)
+
+
+@posix_only
+def test_a_timezone_change_does_not_read_a_live_rc23_child_as_a_reused_pid(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch,
+):
+    """GRPH-3302 bounce. An rc23 roster has an untagged start time and no marker. `ps lstart`
+    renders in the reader's timezone, so the same live child reads as a different token when
+    TZ changes between the roster write and recover. An empty environment is also expected:
+    rc23 never wrote a marker. Neither is proof the pid was reused. The tree and the record
+    stay, nothing is signalled, and a later pass salvages the work after the child exits.
+
+    Sabotage: make `_live_pid_reuse_proven` treat a readable empty environment as proof when
+    the roster recorded no marker. This child is then salvaged while it is still running.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    child = _detached_server(tree.path)  # rc23 children carried no marker
+    try:
+        monkeypatch.setenv("TZ", "America/New_York")
+        token = hostos.legacy_start_token(child.pid)
+        assert token and not token.startswith(("utc:", "proc:")), token
+        monkeypatch.setenv("TZ", "UTC")
+        reread = hostos.legacy_start_token(child.pid)
+        assert reread and reread != token, (token, reread)
+        assert hostos.process_env_marker(child.pid) == ""
+        assert hostos.process_identity_match(
+            child.pid, token, hostos.process_start_token(child.pid), "", read_legacy=True,
+        ) is False
+
+        row = {
+            "pid": child.pid, "start_token": token, "worktree": str(tree.path),
+            "branch": tree.branch, "adapter": "fake", "slot": "1", "base": tree.base,
+            "started_wall": time.time(),
+        }
+        assert "marker" not in row
+        path = adopt.children_path(git_repo, state)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"generation": 1, "children": [row]}), encoding="utf-8")
+
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert child.poll() is None, "the live child was signalled"
+        assert tree.path.exists(), f"the live child's tree was removed: {recovered.notes}"
+        assert not recovered.children, recovered.notes
+        assert not any("pid was reused" in note or "salvaged" in note for note in recovered.notes), \
+            recovered.notes
+        assert any("alive" in note and "nothing signalled" in note for note in recovered.notes), \
+            recovered.notes
+        kept = load(path)
+        assert not isinstance(kept, UnadoptableFile)
+        assert [s.pid for s in kept] == [child.pid], "the uncertain child's record was dropped"
+
+        child.kill()
+        child.wait(timeout=10)
+        again = adopt.recover(git_repo, workspace, state)
+        assert not tree.path.exists(), f"the exited child's folder stayed: {again.notes}"
+        assert any("salvaged" in note for note in again.notes), again.notes
+        assert _committed(git_repo, tree.branch, "wip.py") == "x = 1\n"
+    finally:
+        _stop_leftovers(child)
+
+
+def test_persist_tolerates_a_stopped_child_with_no_pid(tmp_path: Path):
+    """A server-error stop persists the wave after the child is stopped. That stand-in
+    has `running` and no pid (see test_until_stops_and_reaps_the_children_it_started).
+    Keeping live roster rows must not read `.pid` on it.
+
+    Sabotage: read `c.pid` on every child before checking whether it is running.
+    """
+    class Stopped:
+        running = False
+
+    path = tmp_path / "children.json"
+    adopt.persist(path, [Stopped()])
+    assert load(path) == []
