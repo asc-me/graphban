@@ -398,16 +398,19 @@ def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
         agents = _agents_many(db, agent_ids)
         prd_ids = {h.prd_id for h in holders.values()} | {
             o.prd_id for ends in affects.values() for o in ends}
-        # One drain read per (project, PRD) the rows name, never one per question (GRPH-3344).
-        drain_cache: dict[tuple[str, str | None], str] = {}
+        # One drain read for the project, never one per distinct PRD (GRPH-3344).
+        # `drain_status` itself re-reads the project's agents and scheduled services, so a
+        # cache keyed by PRD still grew two statements for every PRD a Needs-you row named.
+        from app.services import fleet as fleet_svc
+
+        drain_cache = fleet_svc.drain_status_many(
+            db, project_id, {h.prd_id for h in holders.values()})
 
         def drain_of(prd_id: str | None) -> str:
-            key = (project_id, prd_id)
-            if key not in drain_cache:
-                from app.services import fleet as fleet_svc
-
-                drain_cache[key] = fleet_svc.drain_status(db, project_id, prd_id)
-            return drain_cache[key]
+            if prd_id not in drain_cache:
+                drain_cache.update(
+                    fleet_svc.drain_status_many(db, project_id, [prd_id]))
+            return drain_cache[prd_id]
 
         with _holding_prds(db, prd_ids):
             rows = []

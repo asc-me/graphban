@@ -437,6 +437,21 @@ def test_a_live_seat_still_wins_and_a_failed_read_is_unknown(db):
     assert fleet_svc.drain_status(Boom(), "core", prd.id) == "unknown"
 
 
+def test_drain_status_many_matches_one_prd_at_a_time(db):
+    """Batching the drain read changes what it costs, not what it says (GRPH-3344)."""
+    from app.models import utcnow
+    from app.services import fleet as fleet_svc
+    from app.services import prds as prds_svc
+
+    prd, _, _ = _answered_pair(db)
+    other = prds_svc.create_prd(db, project_id="core", title="Other", body="## A\n\nx\n")
+    _supervisor(db, 91, utcnow() - timedelta(seconds=200), every=300, prd=prd.key)
+    named = [prd.id, other.id, None]
+    many = fleet_svc.drain_status_many(db, "core", named)
+    assert many == {p: fleet_svc.drain_status(db, "core", p) for p in named}
+    assert many[prd.id] == "scheduled" and many[other.id] == "not_live"
+
+
 def test_register_agent_keeps_the_drain_record(client, auth, db):
     """The record arrives on the supervisor's own `register_agent` and is stored as sent."""
     from app.models import Agent
@@ -512,7 +527,7 @@ def frozen_feed_clock(monkeypatch):
     return now
 
 
-def _seed_blockers(db, project, units, start=0):
+def _seed_blockers(db, project, units, start=0, *, with_prds=False):
     """`units` more blocker triples, in every shape whose rendering used to cost statements.
 
     Each unit is a decision wait, a ticket blocked behind it AND behind a gate wait (so the
@@ -526,16 +541,24 @@ def _seed_blockers(db, project, units, start=0):
     that declares none — one embedding and one code-node search each — so a touchpoint-less
     fixture would drown the blocker count this test is about in statements from a different
     source. Unique paths also keep the triples out of each other's clusters.
+
+    `with_prds` puts each unit on a PRD of its own. The drain lookup is per (project, PRD),
+    and a fixture with no PRDs never asks it more than once (GRPH-3344).
     """
     from app.services import items as items_svc
     from app.services import links as links_svc
+    from app.services import prds as prds_svc
 
     made = []
     for i in range(start, start + units):
         question = f"q{i}?"
+        prd_id = None
+        if with_prds:
+            prd_id = prds_svc.create_prd(
+                db, project_id=project, title=f"prd {i}", body="## A\n\nx\n").id
         wait = items_svc.create_item(db, project_id=project, title=question, status="blocked",
                                      question=question, options=["a", "b"],
-                                     touchpoints=[f"app/u{i}/wait.py"])
+                                     touchpoints=[f"app/u{i}/wait.py"], prd_id=prd_id)
         if i % 3 == 0:
             wait.decision = {**wait.decision, "needs_person_at": "2026-11-24T00:00:00+00:00"}
         alerted = i % 5 == 0
@@ -543,9 +566,10 @@ def _seed_blockers(db, project, units, start=0):
             wait.decision = {**wait.decision, "nobody_alerted": True}
         gate = items_svc.create_item(db, project_id=project, title=f"gate {i}",
                                      status="blocked", tags=["wait:merge"],
-                                     touchpoints=[f"app/u{i}/gate.py"])
+                                     touchpoints=[f"app/u{i}/gate.py"], prd_id=prd_id)
         ticket = items_svc.create_item(db, project_id=project, title=f"ticket {i}",
-                                       status="in_progress", touchpoints=[f"app/u{i}/work.py"])
+                                       status="in_progress", touchpoints=[f"app/u{i}/work.py"],
+                                       prd_id=prd_id)
         links_svc.create_link(db, a=ticket.id, b=wait.id, type_="dependency", project_id=project)
         links_svc.create_link(db, a=ticket.id, b=gate.id, type_="dependency", project_id=project)
         items_svc.update_item(db, ticket.id, status="blocked")
@@ -553,7 +577,7 @@ def _seed_blockers(db, project, units, start=0):
         if i % 7 == 0:
             extra = items_svc.create_item(db, project_id=project, title=f"extra {i}",
                                           status="in_progress",
-                                          touchpoints=[f"app/u{i}/extra.py"])
+                                          touchpoints=[f"app/u{i}/extra.py"], prd_id=prd_id)
             links_svc.create_link(db, a=extra.id, b=wait.id, type_="dependency",
                                   project_id=project)
             items_svc.update_item(db, extra.id, status="blocked")
@@ -605,12 +629,12 @@ def _reverse_dependency_rows(db):
 
 def test_the_blocker_feed_statement_count_does_not_grow_with_the_row_count(
         client, auth, db, perf_project):
-    _seed_blockers(db, perf_project, SMALL_UNITS)
+    _seed_blockers(db, perf_project, SMALL_UNITS, with_prds=True)
     db.expire_all()
     with _Count(db) as small:
         little = _blockers(client, auth, perf_project)
 
-    _seed_blockers(db, perf_project, BIG_UNITS - SMALL_UNITS, start=SMALL_UNITS)
+    _seed_blockers(db, perf_project, BIG_UNITS - SMALL_UNITS, start=SMALL_UNITS, with_prds=True)
     db.expire_all()
     with _Count(db) as big:
         rows = _blockers(client, auth, perf_project)
@@ -628,6 +652,9 @@ def test_the_blocker_feed_statement_count_does_not_grow_with_the_row_count(
     assert sum(1 for r in rows.values() if r.get("nobody_alerted")) >= BIG_UNITS // 5 * 2
     assert sum(1 for r in rows.values() if r.get("also_questions")) >= BIG_UNITS
     assert sum(1 for r in rows.values() if r.get("waiting_on")) >= BIG_UNITS
+    # Distinct PRDs: a cache keyed by PRD still grew two statements per PRD when
+    # `drain_status` re-read the project's agents and scheduled services each time.
+    assert len({r["prd"]["id"] for r in rows.values() if r.get("prd")}) >= BIG_UNITS
 
 
 def test_the_blocker_rows_are_the_ones_a_row_at_a_time_render_builds(
