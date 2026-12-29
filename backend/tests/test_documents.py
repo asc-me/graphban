@@ -1961,3 +1961,155 @@ def test_one_call_links_a_spec_when_the_save_removes_the_idea_only_block(db, pid
                           title="Auth flow", slug="one-call-bad", prd_id=prd.id,
                           created_by=PERSON)
     assert all(r.status == docs.IDEA for r in _history(db, pid, "one-call-bad"))
+
+
+# ---- GRPH-3293: unlink is reachable — a REST route and put_document unlink=true ----
+
+
+def _two_prds_on_a_locked_spec(db, pid):
+    """1.0 locked; A holds a live 1.1 and B a live 1.2 of the same spec."""
+    first, locked = _locked_at_1_0(db, pid)
+    a = prd_svc.create_prd(db, title="Change A", project_id=pid, body=BODY)
+    b = prd_svc.create_prd(db, title="Change B", project_id=pid, body=BODY)
+    da = _save_draft(db, pid, a, "## Flow\nAAA", base="1.0")
+    dbb = _save_draft(db, pid, b, "## Flow\nBBB", base="1.0")
+    return first, locked, a, b, da, dbb
+
+
+def test_mcp_put_document_unlink_frees_only_that_prds_live_drafts(client, auth, db, pid):
+    """Acceptance: the existing document MCP surface unlinks one PRD's live drafts of one
+    spec through unlink_spec, with no body. Another PRD's drafts and every locked version
+    stay unchanged. A handler that ignores `unlink` falls into a draft save and fails here."""
+    first, locked, a, b, da, dbb = _two_prds_on_a_locked_spec(db, pid)
+    before = _snap(db, pid)
+    key = client.post("/api/api-keys", json={"name": "spec-unlink"},
+                      headers=auth).json()["plaintext"]
+    h = {"X-API-Key": key}
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow",
+            "prd_id": a.id, "unlink": True}
+    res = _mcp(client, h, "put_document", args)
+    assert "error" not in res.json(), res.text
+    back = res.json()["result"]["structuredContent"]
+    assert back["id"] == da["id"] and back["status"] == docs.IDEA and back["prd_id"] is None
+    db.expire_all()
+    after = _snap(db, pid)
+    assert after[2] == ("1.1", docs.IDEA, None, "", da["content_hash"])
+    assert after[:2] == before[:2]  # the settled 0.1 and the 1.0 lock are history
+    assert after[3] == before[3] and after[3][1:3] == (docs.DRAFT, b.id)
+    # unlink is a system_spec act; another kind is refused, not silently rerouted.
+    wrong = _mcp(client, h, "put_document", {**args, "kind": "reference"}, 2)
+    assert "error" in wrong.json() or wrong.json()["result"].get("isError"), wrong.text
+    assert "system_spec" in wrong.text
+
+
+def test_rest_unlink_route_frees_only_that_prds_live_drafts(client, auth, db, pid):
+    """Acceptance: POST /api/specs/unlink unlinks one PRD's live drafts of one spec through
+    unlink_spec. Another PRD's drafts and every locked version stay unchanged."""
+    first, locked, a, b, da, dbb = _two_prds_on_a_locked_spec(db, pid)
+    before = _snap(db, pid)
+    res = client.post("/api/specs/unlink", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "prd_id": a.id})
+    assert res.status_code == 200, res.text
+    assert res.json()["id"] == da["id"] and res.json()["status"] == docs.IDEA
+    assert res.json()["prd_id"] is None
+    db.expire_all()
+    after = _snap(db, pid)
+    assert after[2] == ("1.1", docs.IDEA, None, "", da["content_hash"])
+    assert after[:2] == before[:2]
+    assert after[3] == before[3] and after[3][1:3] == (docs.DRAFT, b.id)
+    # A holds nothing now: a second unlink is a 422, an unknown slug a 404.
+    again = client.post("/api/specs/unlink", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "prd_id": a.id})
+    assert again.status_code == 422 and "no draft" in again.json()["detail"]
+    missing = client.post("/api/specs/unlink", headers=auth, json={
+        "project_id": pid, "slug": "no-such-spec", "prd_id": a.id})
+    assert missing.status_code == 404
+
+
+def test_unlink_needs_the_same_write_permission_as_linking(client, auth, db, pid):
+    """Acceptance: a caller without the write permission linking needs is refused — a
+    read-only key, a key from another project, and a signed-in stranger — and nothing moves."""
+    first, locked, a, b, da, dbb = _two_prds_on_a_locked_spec(db, pid)
+    before = _snap(db, pid)
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow",
+            "prd_id": a.id, "unlink": True}
+
+    read_key = client.post("/api/api-keys", json={"name": "unlink-read", "scopes": ["read"]},
+                           headers=auth).json()["plaintext"]
+    refused = _mcp(client, {"X-API-Key": read_key}, "put_document", args)
+    assert "error" in refused.json() or refused.json()["result"].get("isError"), refused.text
+    assert "write" in refused.text
+
+    other = client.post("/api/projects", json={"name": "Elsewhere"}, headers=auth).json()["id"]
+    stranger_key = client.post("/api/api-keys", json={
+        "name": "unlink-elsewhere", "project_id": other, "scopes": ["read", "write"]},
+        headers=auth).json()["plaintext"]
+    refused = _mcp(client, {"X-API-Key": stranger_key}, "put_document", args)
+    assert "error" in refused.json() or refused.json()["result"].get("isError"), refused.text
+    assert "scope" in refused.text
+    db.expire_all()
+    assert _snap(db, pid) == before
+
+    assert client.post("/api/auth/register", json={
+        "name": "No Seat", "handle": "noseat", "email": "noseat@example.com",
+        "password": "sup3rsecret", "accept_license": True}).status_code == 201
+    login = client.post("/api/auth/login", json={"email": "noseat@example.com",
+                                                 "password": "sup3rsecret"})
+    stranger = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    res = client.post("/api/specs/unlink", headers=stranger, json={
+        "project_id": pid, "slug": "auth-flow", "prd_id": a.id})
+    assert res.status_code in (403, 404), res.text
+    db.expire_all()
+    assert _snap(db, pid) == before
+
+
+def test_every_unlink_advice_names_a_call_that_exists(db, pid):
+    """Acceptance: every message that says to unlink names the call that does it, and the
+    named call exists. The four advice surfaces: the idea-save refusal, the link refusal on
+    a draft stored under another reference, the approval hold, and the lock refusal's hint."""
+    import re
+
+    from app.mcp_server import TOOL_HANDLERS
+
+    messages = []
+
+    # An idea save on a spec that is a PRD's draft.
+    _idea(db, pid, "## Flow\nv1", slug="advice-linked")
+    prd = prd_svc.create_prd(db, title="Advice linked", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="advice-linked", prd_id=prd.id)
+    with pytest.raises(errors.Validation) as ei:
+        _idea(db, pid, "## Flow\nedit", slug="advice-linked")
+    messages.append(ei.value.hint)
+
+    # A link on a draft stored under another reference to the same PRD.
+    prd2 = prd_svc.create_prd(db, title="Advice reference", project_id=pid, body=BODY)
+    _draft(db, pid, "## Flow\nv1", prd2.id, slug="advice-ref")
+    _history(db, pid, "advice-ref")[-1].prd_id = prd2.id.lower()
+    db.commit()
+    with pytest.raises(errors.Validation) as ei:
+        docs.link_spec(db, project_id=pid, slug="advice-ref", prd_id=prd2.id)
+    messages.append(ei.value.hint)
+
+    # The approval hold and the lock refusal on a passed-over draft.
+    prd3 = prd_svc.create_prd(db, title="Advice hold", project_id=pid, body=BODY)
+    _draft(db, pid, "## Flow\nv1", prd3.id, slug="advice-hold")
+    _draft(db, pid, "## Flow\nv2", prd3.id, slug="advice-hold")
+    _history(db, pid, "advice-hold")[-1].prd_id = prd3.id.lower()
+    db.commit()
+    messages.append(docs.unlockable_drafts_hold(db, prd3))
+    with pytest.raises(errors.Validation) as ei:
+        docs.lock_prd_drafts(db, prd3, commit=False)
+    messages.append(ei.value.hint)
+    db.rollback()
+
+    assert len(messages) == 4
+    for m in messages:
+        assert m and "unlink" in m.lower()
+        named = re.findall(r"(\w+) with unlink=true", m)
+        assert named, f"advice names no call that does it: {m}"
+        for tool in named:
+            entry = next((t for t in TOOLS if t["name"] == tool), None)
+            assert entry is not None, f"{tool} is not a tool in the manifest"
+            assert tool in TOOL_HANDLERS, f"{tool} has no handler"
+            assert "unlink" in entry["inputSchema"]["properties"], \
+                f"{tool} does not take unlink"

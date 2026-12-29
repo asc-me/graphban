@@ -24,7 +24,7 @@ from app.services import tool_tiers
 #
 # Raising CEILING is a decision, not a fix. The history below is a series of raises that the
 # docstring itself argues should have been trims.
-CEILING = 21179
+CEILING = 21207
 # 13592 -> 13595 (GRPH-146). `get_code_map` gained `limit`/`offset` so a bounded read is
 # possible at all, and that two-property addition did NOT fit: it cost ~73 tokens against 8 of
 # headroom. It was paid for inside the manifest rather than by raising the ceiling — four
@@ -315,7 +315,14 @@ CEILING = 21179
 # CORE_TOKENS does not move. Three-line description, nine properties, a one-field
 # outputSchema. Subtracting the tool leaves 20965, under the old ceiling: the raise is the
 # new tool, which this guard permits. Headroom 11.
-MEASURED_TOKENS = 21178  # GRPH-3261: +6, put_document gains `base` (schema and prose) and the system-spec lifecycle description; was 21172. GRPH-3280: get_document gains slug stack, paid by trimming its description; was 21171. GRPH-3257: put_document gains system_spec and slug, paid by trimming its description; was 21177. GRPH-3159: +8, record_scan category enum gains secrets/inventory/config/branch_protection, paid partly by trimming its description; was 21169. GRPH-3156: +1, recommend_ruling gains `purpose_conflict`, paid by trimming its own description; was 21168. GRPH-3113: -5, search_items also matches a question subject; its description trimmed; was 21173. GRPH-3123: +10, report_graphban_issue gains `component` (grph/gbc/gbr) paid partly by trimming its own description and `detail`; was 21163. GRPH-3108: -5, create_item question_kind + subject paid by trimming setup_project; was 21168. P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 21178 -> 21195, and CEILING 21179 -> 21207 with it (GRPH-3293): `put_document` gains
+# `unlink` (one boolean and one clause) and `body` leaves `required`, because an unlink
+# carries no body. The refusals told readers to unlink a spec with no call that did it;
+# this is that call, on the existing document tool rather than a new one. The description
+# was already one line, so there was nothing left to trim there without losing the
+# lifecycle contract; the whole bill lands in the opt-in `prd` tier
+# (TIER_TOKENS["prd"] 3890 -> 3907) and CORE_TOKENS does not move. Headroom 12.
+MEASURED_TOKENS = 21195  # GRPH-3293: +17, put_document gains `unlink` and `body` leaves required; was 21178. GRPH-3261: +6, put_document gains `base` (schema and prose) and the system-spec lifecycle description; was 21172. GRPH-3280: get_document gains slug stack, paid by trimming its description; was 21171. GRPH-3257: put_document gains system_spec and slug, paid by trimming its description; was 21177. GRPH-3159: +8, record_scan category enum gains secrets/inventory/config/branch_protection, paid partly by trimming its description; was 21169. GRPH-3156: +1, recommend_ruling gains `purpose_conflict`, paid by trimming its own description; was 21168. GRPH-3113: -5, search_items also matches a question subject; its description trimmed; was 21173. GRPH-3123: +10, report_graphban_issue gains `component` (grph/gbc/gbr) paid partly by trimming its own description and `detail`; was 21163. GRPH-3108: -5, create_item question_kind + subject paid by trimming setup_project; was 21168. P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

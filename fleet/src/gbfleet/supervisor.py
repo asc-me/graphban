@@ -3481,7 +3481,8 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
                             base=child.base)
             held = _salvage_items(child)
             reaped = wt_mod.reap_held(tree, child.adapter, held,
-                                      keep_pids=_live_keep_pids(wave, children))
+                                      keep_pids=_live_keep_pids(wave, children),
+                                      marker=child.marker)
         except Exception as exc:  # noqa: BLE001 — a failed reap is reported, never fatal
             wave.failures.append(f"{child.branch}: reap failed ({exc})")
             continue
@@ -8062,7 +8063,8 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
                 i for i in (wave.partition.held.get(child.agent_id) or []) if i
             ]
         reaped = wt_mod.reap_held(tree, child.adapter, held,
-                                  keep_pids=_live_keep_pids(wave, children))
+                                  keep_pids=_live_keep_pids(wave, children),
+                                  marker=child.marker)
         wave.reaped.append(reaped)
         child.diff_shape = reaped.diff_shape
 

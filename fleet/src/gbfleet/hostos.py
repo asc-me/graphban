@@ -58,6 +58,17 @@ WINDOWS = os.name == "nt"
 WINDOWS_COMMAND_LOOKUP_ROUNDS = 3
 WINDOWS_COMMAND_LOOKUP_PAUSE = 0.5
 
+#: Bound on every `ps` and `lsof` call (GRPH-3294). A hung tool used to block the
+#: supervisor loop forever. A timeout reads exactly like a failed call: the answer
+#: is None, the caller signals nothing and reports the sweep as skipped.
+PROC_TOOL_TIMEOUT = 10.0
+
+#: The environment variable carrying a child's unique random marker (GRPH-3294).
+#: Written by `spawn.spawn`, read by `process_env_marker`. Not a credential: it
+#: proves only that a process descends from one particular ended child, which is
+#: what lets the worktree sweep stop that child's leaks and nothing else.
+CHILD_MARKER_ENV = "GBFLEET_CHILD_MARKER"
+
 #: Limit flags applied to a child's job object. **Zero, deliberately.**
 #:
 #: The tempting one is `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (0x2000), which was verified
@@ -555,8 +566,27 @@ def pid_is_alive(pid: int) -> bool:
     return True
 
 
-def pid_is_zombie(pid: int) -> bool:
-    """True when `pid` has exited and its parent has not reaped it.
+def _proc_tool(argv: list[str]) -> subprocess.CompletedProcess | None:
+    """One bounded `ps`/`lsof` ask. None means the question was not answered.
+
+    The tool missing, hanging past `PROC_TOOL_TIMEOUT`, or exiting non-zero are all
+    the same answer: we could not look. The tool's output is never propagated into
+    an exception or an event — command lines and environments can hold secrets
+    (GRPH-3294).
+    """
+    try:
+        listed = subprocess.run(
+            argv, capture_output=True, text=True, check=False, timeout=PROC_TOOL_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if listed.returncode != 0:
+        return None
+    return listed
+
+
+def pid_zombie_status(pid: int) -> bool | None:
+    """True for an unreaped exit, False for a live process, None on a failed lookup.
 
     `pid_is_alive` is still true here: `kill(pid, 0)` succeeds on a zombie.
     The process has already closed its file descriptors, so a flock it held is
@@ -565,16 +595,15 @@ def pid_is_zombie(pid: int) -> bool:
     """
     if WINDOWS or pid <= 0:
         return False
-    try:
-        listed = subprocess.run(
-            ["ps", "-o", "state=", "-p", str(pid)],
-            capture_output=True, text=True, check=False,
-        )
-    except OSError:
-        return False
-    if listed.returncode != 0:
-        return False
+    listed = _proc_tool(["ps", "-o", "state=", "-p", str(pid)])
+    if listed is None or not listed.stdout.strip():
+        return None
     return listed.stdout.strip().startswith("Z")
+
+
+def pid_is_zombie(pid: int) -> bool:
+    """Whether the process is known to be a zombie."""
+    return pid_zombie_status(pid) is True
 
 
 def process_command(pid: int) -> str | None:
@@ -589,14 +618,8 @@ def process_command(pid: int) -> str | None:
         return None
     if WINDOWS:
         return _windows_process_command(pid)
-    try:
-        listed = subprocess.run(
-            ["ps", "-ww", "-o", "command=", "-p", str(pid)],
-            capture_output=True, text=True, check=False,
-        )
-    except OSError:
-        return None
-    if listed.returncode != 0:
+    listed = _proc_tool(["ps", "-ww", "-o", "command=", "-p", str(pid)])
+    if listed is None:
         return None
     text = listed.stdout.strip()
     return text or None
@@ -706,9 +729,9 @@ def pid_has_path_open(pid: int, path: Path) -> bool | None:
     try:
         listed = subprocess.run(
             ["lsof", "-n", "-P", "-p", str(pid), "-F", "n"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=PROC_TOOL_TIMEOUT,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if listed.returncode not in (0, 1):
         return None
@@ -718,13 +741,20 @@ def pid_has_path_open(pid: int, path: Path) -> bool | None:
     return target in names or str(path) in names
 
 
-def end_pid(pid: int) -> None:
+def end_pid(pid: int, sig: int | None = None) -> None:
     """Stop this one process. Not the children it spawned.
 
     A supervisor's children are supposed to outlive it: the next supervisor
     adopts them. `killpg` and `taskkill /T` would destroy that work, so this
     signal goes to the pid alone. Refuses to signal this process — a lock
     reclaim that kills its caller cannot report what it did.
+
+    `sig` defaults to SIGKILL, resolved in the POSIX branch: Windows' signal
+    module has no SIGKILL, so naming it in the signature broke importing this
+    module there — every fleet test that imports it failed collection on the
+    Windows CI legs. The worktree sweep passes SIGTERM first and the default
+    only to what outlives a bounded wait (GRPH-3294); Windows has no graceful
+    equivalent here, `taskkill /F` is the whole answer, and `sig` is not read.
     """
     if pid <= 0 or pid == os.getpid():
         return
@@ -735,7 +765,7 @@ def end_pid(pid: int) -> None:
         )
         return
     try:
-        os.kill(pid, signal.SIGKILL)
+        os.kill(pid, signal.SIGKILL if sig is None else sig)
     except (ProcessLookupError, PermissionError, OSError):
         return
 
@@ -747,27 +777,24 @@ def process_start_token(pid: int) -> str | None:
     token on a live pid is unadoptable — we cannot tell live from reused (P30 D7).
     A sandbox that refuses `ps`/`wmic` is that case, not a crash.
     """
-    try:
-        if WINDOWS:
+    if WINDOWS:
+        try:
             listed = subprocess.run(
                 ["wmic", "process", "where", f"ProcessId={pid}", "get", "CreationDate",
                  "/value"],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, check=False, timeout=PROC_TOOL_TIMEOUT,
             )
-            for line in listed.stdout.splitlines():
-                if line.startswith("CreationDate=") and line.strip() != "CreationDate=":
-                    return line.strip()
+        except (OSError, subprocess.TimeoutExpired):
             return None
-        listed = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
-            capture_output=True, text=True, check=False,
-        )
-        if listed.returncode != 0:
-            return None
-        token = listed.stdout.strip()
-        return token or None
-    except OSError:
+        for line in listed.stdout.splitlines():
+            if line.startswith("CreationDate=") and line.strip() != "CreationDate=":
+                return line.strip()
         return None
+    listed = _proc_tool(["ps", "-o", "lstart=", "-p", str(pid)])
+    if listed is None:
+        return None
+    token = listed.stdout.strip()
+    return token or None
 
 
 # --- reading where a process works, so a reap can stop what a child left behind ------
@@ -792,7 +819,7 @@ def cwd_sweep_supported() -> bool:
     return Path("/proc").is_dir() or shutil.which("lsof") is not None
 
 
-def own_live_pids() -> list[int]:
+def own_live_pids() -> list[int] | None:
     """Live pids this user owns — the only ones a child of this supervisor could have
     started, and the only ones it may signal.
 
@@ -802,7 +829,9 @@ def own_live_pids() -> list[int]:
     working directories this user cannot read — would fill every sweep's uncertain list
     with processes nobody could act on.
 
-    Empty when the platform cannot enumerate (Windows).
+    None when the listing failed or timed out (GRPH-3294): a failed `ps` used to answer
+    an empty list, which read as a clean sweep — nothing stopped, nothing uncertain, no
+    event. Empty when the platform cannot enumerate (Windows).
     """
     if WINDOWS:
         return []
@@ -819,14 +848,9 @@ def own_live_pids() -> list[int]:
             except OSError:
                 continue
         return sorted(out)
-    try:
-        listed = subprocess.run(
-            ["ps", "-axo", "pid=,uid="], capture_output=True, text=True, check=False,
-        )
-    except OSError:
-        return []
-    if listed.returncode != 0:
-        return []
+    listed = _proc_tool(["ps", "-axo", "pid=,uid="])
+    if listed is None:
+        return None
     out = []
     for line in listed.stdout.splitlines():
         parts = line.split()
@@ -841,12 +865,16 @@ def own_live_pids() -> list[int]:
     return sorted(out)
 
 
-def process_cwds(pids) -> dict[int, str]:
+def process_cwds(pids) -> dict[int, str] | None:
     """The working directories of `pids` that can be read, keyed by pid.
 
     A pid missing from the result is one whose working directory could NOT be read — not
     one that is outside every worktree. The caller must treat the absence as "I could not
     look" and leave that process running, the same rule `process_command` lives by.
+
+    None when the whole listing failed or timed out (GRPH-3294) — distinct from an empty
+    dict, which is "nothing was asked". A failed `lsof` used to answer {}, and the sweep
+    then named every candidate as uncertain with its full command line in one event.
 
     Linux reads `/proc/<pid>/cwd` per pid. macOS has no `/proc`, so one `lsof` call lists
     the cwd of every process it can read, which is both faster than one call per pid and
@@ -863,15 +891,9 @@ def process_cwds(pids) -> dict[int, str]:
             except OSError:
                 continue
         return out
-    try:
-        listed = subprocess.run(
-            ["lsof", "-a", "-d", "cwd", "-F", "pn"],
-            capture_output=True, text=True, check=False,
-        )
-    except OSError:
-        return {}
-    if listed.returncode != 0:
-        return {}
+    listed = _proc_tool(["lsof", "-a", "-d", "cwd", "-F", "pn"])
+    if listed is None:
+        return None
     out = {}
     pid = None
     for line in listed.stdout.splitlines():
@@ -903,7 +925,7 @@ def _ppid_from_stat(text: str) -> int | None:
         return None
 
 
-def process_parents() -> dict[int, int]:
+def process_parents() -> dict[int, int] | None:
     """Every pid whose parent this user can read, mapped to that parent.
 
     A pid absent from the result is one whose parent could not be read. Callers
@@ -913,6 +935,9 @@ def process_parents() -> dict[int, int]:
     a walk has to step through ancestors the caller did not name, including ones
     this user does not own, and a chain that stops at the edge of the request
     would read as unreadable for a process whose parent is simply outside it.
+
+    None when the listing failed or timed out (GRPH-3294), so a failed `ps`
+    cannot read as an empty-but-successful table.
 
     Linux reads `/proc/<pid>/stat`. macOS has no `/proc`, so one `ps` lists
     every pid and its parent. Windows has no sweep (see `cwd_sweep_supported`),
@@ -934,15 +959,9 @@ def process_parents() -> dict[int, int]:
             if ppid is not None:
                 out[int(entry.name)] = ppid
         return out
-    try:
-        listed = subprocess.run(
-            ["ps", "-axo", "pid=,ppid="],
-            capture_output=True, text=True, check=False,
-        )
-    except OSError:
-        return {}
-    if listed.returncode != 0:
-        return {}
+    listed = _proc_tool(["ps", "-axo", "pid=,ppid="])
+    if listed is None:
+        return None
     out = {}
     for line in listed.stdout.splitlines():
         parts = line.split()
@@ -954,6 +973,101 @@ def process_parents() -> dict[int, int]:
             continue
         out[pid] = ppid
     return out
+
+
+def _marker_from_environ(raw: bytes) -> str:
+    prefix = (CHILD_MARKER_ENV + "=").encode()
+    for entry in raw.split(b"\0"):
+        if entry.startswith(prefix):
+            return entry[len(prefix):].decode("utf-8", "replace")
+    return ""
+
+
+def _darwin_env_marker(pid: int) -> str | None:
+    """Read the same kernel record as macOS ps, before it flattens the strings.
+
+    A space in another variable's value can introduce a convincing marker in
+    `ps -E` output. KERN_PROCARGS2 preserves the NUL boundaries and the argument
+    count, so even an argument spelling the marker exactly gives no proof.
+    """
+    import ctypes
+
+    try:
+        sysctl = ctypes.CDLL(None).sysctl
+    except (OSError, AttributeError):
+        return None
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
+    size = ctypes.c_size_t()
+    if sysctl(mib, len(mib), None, ctypes.byref(size), None, 0) != 0:
+        return None
+    buffer = ctypes.create_string_buffer(size.value)
+    if sysctl(mib, len(mib), buffer, ctypes.byref(size), None, 0) != 0:
+        return None
+
+    # Native int argc, then the executable path padded to pointer alignment,
+    # argc NUL-terminated arguments, then the environment. Skip only the path
+    # padding: an empty argv[0] or other empty argument still counts.
+    raw = buffer.raw[:size.value]
+    header_size = ctypes.sizeof(ctypes.c_int)
+    argc = int.from_bytes(raw[:header_size], sys.byteorder, signed=True)
+    strings = raw[header_size:]
+    path_size = strings.find(b"\0") + 1
+    if argc <= 0 or path_size <= 1:
+        return None
+    alignment = ctypes.sizeof(ctypes.c_void_p)
+    argv_start = path_size + (-path_size % alignment)
+    if strings[path_size:argv_start].strip(b"\0"):
+        return None
+    fields = strings[argv_start:].split(b"\0", argc)
+    if len(fields) <= argc:
+        return None
+    # The kernel's apple strings follow the environment after an empty entry.
+    # For protected binaries such as /bin/sleep, macOS can return just argv
+    # even with a marker set. A missing environment is unreadable, not empty.
+    environ, terminator, _ = fields[-1].partition(b"\0\0")
+    return _marker_from_environ(environ) if terminator else None
+
+
+def process_env_marker(pid: int) -> str | None:
+    """The child marker in `pid`'s environment, if it carries one (GRPH-3294).
+
+    The value when the marker is there; "" when the environment was readable and
+    carries no marker; None when it could not be read at all. Only the marker is
+    ever returned: the rest of the environment is never logged, stored or put in
+    an exception, because it can hold secrets.
+    """
+    if pid <= 0 or WINDOWS:
+        return None
+    if sys.platform == "darwin":
+        return _darwin_env_marker(pid)
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    return _marker_from_environ(raw)
+
+
+def process_name(pid: int) -> str | None:
+    """The program name of `pid` — never its arguments (GRPH-3294).
+
+    Events name processes by pid and program name only. A full command line can
+    hold secrets, and one failed sweep named about 520 processes with theirs in a
+    single 155 KB event. None when the name could not be read.
+    """
+    if pid <= 0 or WINDOWS:
+        return None
+    if Path("/proc").is_dir():
+        try:
+            return Path(f"/proc/{pid}/comm").read_text().strip() or None
+        except OSError:
+            return None
+    listed = _proc_tool(["ps", "-o", "comm=", "-p", str(pid)])
+    if listed is None:
+        return None
+    text = listed.stdout.strip()
+    if not text:
+        return None
+    return Path(text).name or None
 
 
 # --- controlling a process AND everything it spawned -------------------------------

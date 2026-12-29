@@ -516,3 +516,39 @@ def test_a_failed_closer_search_does_not_change_what_the_next_lines_read():
     assert d.problems == [] and d.unread == [2, 4]
     assert [(c.source, c.target, c.label) for c in d.connections] == [("c", "e", "d"), ("h", "j", "i")]
     assert sorted(d.boxes) == ["c", "e", "h", "j"]
+
+
+def test_diagram_problems_reports_a_malformed_section_line_with_its_line_number():
+    body = "\n".join([
+        "Intro",
+        "```mermaid",
+        "sequenceDiagram",
+        "  A->>B: hi",
+        "  %% section Sign in",
+        "```",
+    ])
+    assert diagram_problems(body) == [{
+        "block": 1, "lang": "mermaid", "line": 5,
+        "reason": "could not read the line: %% section Sign in",
+    }]
+    nested = "\n".join([
+        "```mermaid",
+        "sequenceDiagram",
+        "  alt ok",
+        '    %% section "Inside"',
+        "    A->>B: hi",
+        "  end",
+        "```",
+    ])
+    assert diagram_problems(nested) == [{
+        "block": 1, "lang": "mermaid", "line": 4,
+        "reason": "a %% section line sits inside a block",
+    }]
+    ok = "\n".join([
+        "```mermaid",
+        "sequenceDiagram",
+        '  %% section "Sign in"',
+        "  A->>B: hi",
+        "```",
+    ])
+    assert diagram_problems(ok) == []

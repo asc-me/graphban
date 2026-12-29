@@ -457,7 +457,10 @@ CORE_TOKENS = 9834  # GRPH-3113: -5, search_items also matches a question subjec
 # prd 3883 -> 3885 (GRPH-3280): `get_document` gains `slug` for the generated Stack map.
 # prd 3885 -> 3890 (GRPH-3261): `put_document` gains `base` and says the system-spec
 # lifecycle (idea, draft, stale-base refusal). CORE_TOKENS does not move.
-TIER_TOKENS = {"prd": 3890, "codegraph": 1819, "fleet": 2302, "misc": 3328}
+# prd 3890 -> 3907 (GRPH-3293): `put_document` gains `unlink` and `body` leaves `required`
+# (an unlink carries no body). The whole bill is this tier; CORE_TOKENS does not move.
+# MEASURED_TOKENS 21178 -> 21195 with it.
+TIER_TOKENS = {"prd": 3907, "codegraph": 1819, "fleet": 2302, "misc": 3328}
 # misc 3329 -> 3328: `propose_rule` says a `change` may loosen, paid inside its description.
 # misc 3113 -> 3317 (GRPH-3107): `recommend_ruling`, the arbiter's recommendation.
 # misc 2975 -> 3114 (GRPH-3048): `request_review`. 3114 -> 3113 (GRPH-3049): `summary`, a
