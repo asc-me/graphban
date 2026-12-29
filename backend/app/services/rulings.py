@@ -546,7 +546,7 @@ def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
 
 
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
-               detail: str = "", question_version: str = "") -> dict:
+               detail: str = "", question_version: str = "", seat: str = "") -> dict:
     """Record one arbiter child on the question it ran for: its model, the asker's model beside
     it, and how it ended. The last try on a version that left no recommendation, and one that
     never started, also record `decision.arbiter_left_to_person` with why. Touches nothing but `decision`.
@@ -555,6 +555,11 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     writes `decision.arbiter_working` (the question reads as being looked at, with the start
     time, the model and the harness carried in `detail`) and appends no try, so a start costs the
     question nothing. A terminal ending clears that working status on the version it ran on.
+
+    `seat` is the id of the seat the watcher minted for that one child — an id, never the seat's
+    code. The start stores it, and it is what binds "writing" to this attempt: only the agent
+    registered on the key limited to that seat and this question turns the status to writing
+    (`_arbiter_writing`). An ending that names a seat ends only the status its own child started.
 
     The try counts on `question_version`, the version the child was started for, so an edit
     while it ran neither costs the new version a try nor turns a recommendation made on the old
@@ -595,7 +600,8 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
             if not _has_ruling(db, wait, version):
                 working = {"question_version": version, "started_at": utcnow().isoformat(),
                            "model": model, "harness": detail, "limit_seconds": WORKING_SECONDS}
-                d["arbiter_working"] = working
+                # The seat stays server-side: reads carry the phase it decides, never the id.
+                d["arbiter_working"] = {**working, "seat": (seat or "").strip()[:64]}
             wait.decision = d
             flag_modified(wait, "decision")
             db.commit()
@@ -605,9 +611,14 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
             ended = "recommended" if recommended else "no_recommendation"
         d = dict(_decision(wait))
         # GRPH-3351. The attempt ended: the working status it carried ends with it, on the
-        # version it ran on. A start on a newer version (the question was edited) is left alone.
+        # version it ran on. A start on a newer version (the question was edited) is left alone,
+        # and so is one another child started: an ending that names its seat ends only the
+        # status stored for that seat. An ending with no seat (an older watcher) ends the
+        # version's status, as does one on a start that stored none.
         working = d.get("arbiter_working")
-        if isinstance(working, dict) and working.get("question_version") == version:
+        ended_seat = (seat or "").strip()[:64]
+        if isinstance(working, dict) and working.get("question_version") == version and (
+                not ended_seat or not working.get("seat") or working["seat"] == ended_seat):
             d.pop("arbiter_working", None)
         tries = list(d.get("arbiter_tries") or [])
         entry = {"n": len(_tries(wait, version)) + 1, "question_version": version,
@@ -646,21 +657,31 @@ def _parse_iso(value):
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
-def _arbiter_writing(db: Session, item: Item) -> bool:
-    """Is a live arbiter on this question reporting that it is writing (GRPH-3351)? The child
-    heartbeats the status the skill names; only a status renewed within the presence TTL counts,
-    so a child that died after saying "writing" does not keep the question reading as writing."""
+def _arbiter_writing(db: Session, item: Item, seat: str) -> bool:
+    """Is the arbiter of THIS attempt reporting that it is writing (GRPH-3351)?
+
+    The attempt is the seat the watcher minted for one child and named when it recorded the
+    start. Only an agent registered on the key limited to that seat and this question counts, so
+    another attempt on the same question — an earlier child still heartbeating, or one started
+    for a version the question has since left — never turns this start into writing. Binding by
+    seat rather than by time also means the order of the child's first heartbeat and the
+    watcher's start report does not matter: the watcher spawns the child before it reports the
+    start, and a child that was already writing when the report landed reads as writing.
+
+    The child heartbeats the status the skill names; only a status renewed within the presence
+    TTL counts, so a child that died after saying "writing" does not keep the question reading
+    as writing. A start that named no seat cannot be bound to an agent and reads as looking."""
     from app.models import ApiKey
     from app.services import fleet as fleet_svc
 
+    if not seat:
+        return False
     agents = db.scalars(select(Agent).join(ApiKey, Agent.api_key_id == ApiKey.id)
-                        .where(ApiKey.arbiter_question_id == item.id)).all()
-    for agent in agents:
-        if fleet_svc.status_state(agent) != "reported":
-            continue
-        if (agent.status_text or "").strip().lower().startswith(WRITING_STATUS_PREFIX):
-            return True
-    return False
+                        .where(ApiKey.arbiter_question_id == item.id,
+                               ApiKey.arbiter_seat_id == seat)).all()
+    return any(fleet_svc.status_state(agent) == "reported"
+               and (agent.status_text or "").strip().lower().startswith(WRITING_STATUS_PREFIX)
+               for agent in agents)
 
 
 def working_state(db: Session | None, item: Item, *, now=None) -> dict | None:
@@ -672,10 +693,13 @@ def working_state(db: Session | None, item: Item, *, now=None) -> dict | None:
     question drops the old version's status, a saved recommendation ends it, and a child that
     dies or never reports back stops reading as working once its limit passes — nobody clears it.
 
-    `phase` is "looking" until a live arbiter reports it is writing, then "writing". The status
-    carries only the start time, model, harness and phase: never the recommendation, nor whether
-    one exists while it is held back until the person answers. `db` may be None on a detached
-    read; the version and expiry checks still apply, the ruling and writing checks need a session.
+    `phase` is "looking" until the arbiter of this attempt reports it is writing, then
+    "writing". The attempt is the seat the start named (`_arbiter_writing`), so a new start
+    after an edit or a restart does not inherit another attempt's writing, whichever of the two
+    reported last. The status carries only the start time, model, harness and phase: never the
+    seat, the recommendation, nor whether one exists while it is held back until the person
+    answers. `db` may be None on a detached read; the version and expiry checks still apply, the
+    ruling and writing checks need a session.
     """
     from datetime import datetime, timezone
 
@@ -696,7 +720,8 @@ def working_state(db: Session | None, item: Item, *, now=None) -> dict | None:
         return None
     if db is not None and _has_ruling(db, item, version):
         return None
-    phase = "writing" if db is not None and _arbiter_writing(db, item) else "looking"
+    seat = w.get("seat") if isinstance(w.get("seat"), str) else ""
+    phase = "writing" if db is not None and _arbiter_writing(db, item, seat) else "looking"
     return {"question_version": version, "phase": phase, "started_at": w.get("started_at"),
             "model": w.get("model") or "", "harness": w.get("harness") or "",
             "limit_seconds": int(limit)}
