@@ -1,5 +1,5 @@
 {
-  "scope": "GRPH-3255: one set of mind map sources both parsers must read alike — web/src/lib/canvas/mindmap.ts and backend/app/services/diagram_edit.py:read_mindmap. Expected labels were probed from mermaid 13.0.0's own mindmap parser (web/node_modules/mermaid, diagram-mindmap chunk): labels in text order, <br/> and line joins read as spaces, entities decoded as the browser draws them. labels: null means the reader must fall back — the web reader lets Mermaid draw the map, the server reads no mind map in the fence.",
+  "scope": "GRPH-3255: one set of mind map sources both parsers must read alike — web/src/lib/canvas/mindmap.ts and backend/app/services/diagram_edit.py:read_mindmap. Expected labels were probed from mermaid 13.0.0's own mindmap parser (web/node_modules/mermaid, diagram-mindmap chunk): labels in text order, <br/> and line joins read as spaces, entities decoded as the browser draws them. GRPH-3332: labels are the plain words — bold/italic marks (**…**, *…*, <b>, <i>) read as styling, not text; any other tag stays literal. labels: null means the reader must fall back — the web reader lets Mermaid draw the map, the server reads no mind map in the fence.",
   "cases": [
     {
       "name": "mermaid's own example: an ::icon line decorates the node above, it is not a branch",
@@ -24,7 +24,37 @@
     {
       "name": "a markdown label over two lines is one node",
       "source": "mindmap\n  root\n    id1[\"`**Root** with\na second line`\"]\n    Next",
-      "labels": ["root", "**Root** with a second line", "Next"]
+      "labels": ["root", "Root with a second line", "Next"]
+    },
+    {
+      "name": "italic marks read as styling, not text",
+      "source": "mindmap\n  root\n    *it* plain",
+      "labels": ["root", "it plain"]
+    },
+    {
+      "name": "bold marks in a quoted label read as styling, not text",
+      "source": "mindmap\n  root\n    id2[\"**raw** quoted\"]",
+      "labels": ["root", "raw quoted"]
+    },
+    {
+      "name": "b and i tags read as styling, not text",
+      "source": "mindmap\n  root\n    <b>Bold</b> and <i>italic</i> word",
+      "labels": ["root", "Bold and italic word"]
+    },
+    {
+      "name": "nested marks read as styling, not text",
+      "source": "mindmap\n  root\n    <b>bold <i>both</i></b>",
+      "labels": ["root", "bold both"]
+    },
+    {
+      "name": "a mark flanked by spaces is not a mark",
+      "source": "mindmap\n  root\n    2 * 3 * 4",
+      "labels": ["root", "2 * 3 * 4"]
+    },
+    {
+      "name": "any other tag stays literal text, never HTML",
+      "source": "mindmap\n  root\n    <u>Under</u> word",
+      "labels": ["root", "<u>Under</u> word"]
     },
     {
       "name": "a quoted label over two lines is one node",

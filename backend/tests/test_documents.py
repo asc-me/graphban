@@ -2852,6 +2852,31 @@ def test_start_flow_from_a_branch_holding_an_icon_line_adds_no_box_for_it(db, pi
     assert after.id == idea["id"] and after.content_hash == idea["content_hash"]
 
 
+def test_start_flow_from_a_branch_with_marks_seeds_the_plain_words(db, pid):
+    """Acceptance (GRPH-3332): a flow started from a branch with bold/italic marks has
+    the plain words in its box labels — the marks are styling, not text."""
+    body = (
+        "A map.\n\n```mermaid\n"
+        "mindmap\n"
+        "  root((Product))\n"
+        '    id1["`**Sign** in`"]\n'
+        "      <b>Email</b> address\n"
+        "      *SSO*\n"
+        "```"
+    )
+    idea = _idea(db, pid, body, slug="marked-map", title="Marked map")
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Sign in",
+                                      kind="user-flow", created_by=PERSON)
+    text = _text_of(db, created["id"])
+    assert 'n1["Sign in"]' in text
+    assert 'n2["Email address"]' in text and 'n3["SSO"]' in text
+    assert "**" not in text and "<b>" not in text and "*SSO*" not in text
+    assert created["slug"] == "sign-in-user-flow"
+    db.expire_all()
+    after = _history(db, pid, "marked-map")[-1]
+    assert after.id == idea["id"] and after.content_hash == idea["content_hash"]
+
+
 def test_rest_start_flow_round_trip(client, auth, db, pid):
     idea = _map_idea(db, pid)
     res = client.post("/api/specs/ideas/start-flow", headers=auth, json={

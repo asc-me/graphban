@@ -67,7 +67,12 @@ export function MindMapReader({
             onClick={() => setSelected(isSelected ? null : id)}
             className={`rounded px-1 text-left hover:bg-surface-4 ${isSelected ? "bg-surface-4 font-semibold text-fg" : ""}`}
           >
-            {node.label}
+            {node.marks.map((mark, i) => {
+              let styled: React.ReactNode = mark.text;
+              if (mark.italic) styled = <em>{styled}</em>;
+              if (mark.bold) styled = <strong>{styled}</strong>;
+              return <React.Fragment key={i}>{styled}</React.Fragment>;
+            })}
           </button>
           {isSelected && flowSource ? (
             <StartFlowControl projectId={flowSource.projectId} docId={flowSource.docId} branch={node.label} />

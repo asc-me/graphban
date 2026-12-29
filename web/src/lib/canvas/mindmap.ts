@@ -3,10 +3,20 @@
  *  mirrors `diagram_edit.read_mindmap` on the server, so a branch the reader names is
  *  the branch `start_flow` seeds from. */
 
+/** A run of a label's words drawn in one style (GRPH-3332). The reader draws these as
+ *  React elements, never by inserting the source as HTML. */
+export interface MindMapMark {
+  text: string;
+  bold: boolean;
+  italic: boolean;
+}
+
 export interface MindMapNode {
   /** `n<line>` — the line the node is written on, 1-based in the fence. */
   id: string;
+  /** The plain words, marks read as styling — the same label `read_mindmap` gives. */
   label: string;
+  marks: MindMapMark[];
   depth: number;
   line: number;
   parent: string | null;
@@ -25,7 +35,8 @@ export interface MindMap {
 // words are the label (`Research (on effectiveness)` labels "on effectiveness").
 // `::icon(…)` and `:::class` lines decorate the node above them and are not branches.
 // A shape's text, quoted or markdown, may span lines. Entities decode as the browser
-// draws them. A line this reader cannot read faithfully makes the whole map null:
+// draws them; bold/italic marks read as styling, not text (GRPH-3332). A line this
+// reader cannot read faithfully makes the whole map null:
 // Mermaid draws it instead, never wrong branches.
 const ID_STOP = new Set(["(", "[", ")", "]", "{", "}"]);
 const OPENERS: ReadonlyArray<readonly [string, string]> = [
@@ -81,6 +92,57 @@ function cook(text: string): string | null {
 
 function normalizeLabel(text: string): string {
   return text.replace(/<br\s*\/?>/gi, " ").replace(/\s+/g, " ").trim();
+}
+
+// The marks mermaid 13 draws styled in a mind map label (GRPH-3332), bold before
+// italic so `**` is not read as two `*`. Mirrored by `_mindmap_plain_marks` on the
+// server, which keeps only the plain words.
+const MARKS: ReadonlyArray<readonly [string, string, "bold" | "italic"]> = [
+  ["**", "**", "bold"], ["*", "*", "italic"],
+  ["<b>", "</b>", "bold"], ["<i>", "</i>", "italic"],
+];
+
+/** The label's words as styled spans: `**…**`/`<b>` bold, `*…*`/`<i>` italic. A mark
+ *  opens on a non-space and closes after a non-space, as markdown reads it, so
+ *  `2 * 3 * 4` is not a mark. Any other tag stays literal text — the reader draws the
+ *  spans as React elements, so no source ever reaches the page as HTML. */
+export function markSpans(text: string, bold = false, italic = false): MindMapMark[] {
+  const out: MindMapMark[] = [];
+  const lower = text.toLowerCase();
+  const push = (t: string, b: boolean, i: boolean) => {
+    const last = out[out.length - 1];
+    if (last && last.bold === b && last.italic === i) last.text += t;
+    else out.push({ text: t, bold: b, italic: i });
+  };
+  let plain = "";
+  let i = 0;
+  while (i < text.length) {
+    const mark = MARKS.find(([open]) => lower.startsWith(open, i));
+    let end = -1;
+    if (mark) {
+      const [open, close, style] = mark;
+      const s = i + open.length;
+      if (text[s] !== undefined && !/\s/.test(text[s])) {
+        let e = lower.indexOf(close, s + 1);
+        while (e >= 0 && /\s/.test(text[e - 1])) e = lower.indexOf(close, e + close.length);
+        if (e >= 0) {
+          if (plain !== "") { push(plain, bold, italic); plain = ""; }
+          for (const span of markSpans(text.slice(s, e), bold || style === "bold", italic || style === "italic")) {
+            push(span.text, span.bold, span.italic);
+          }
+          end = e + close.length;
+        }
+      }
+    }
+    if (end < 0) {
+      plain += text[i];
+      i += 1;
+    } else {
+      i = end;
+    }
+  }
+  if (plain !== "") push(plain, bold, italic);
+  return out;
 }
 
 /** One node statement at `start`: its label and the lines it spans, or null when the
@@ -187,9 +249,11 @@ export function readMindMap(source: string): MindMap | null {
     if (stmt === null) return null;
     while (stack.length > 0 && stack[stack.length - 1].indent >= indent) stack.pop();
     const parent = stack.length > 0 ? stack[stack.length - 1].node : null;
+    const marks = markSpans(stmt.label);
     const node: MindMapNode = {
       id: `n${i + 1}`,
-      label: stmt.label,
+      label: marks.map((m) => m.text).join(""),
+      marks,
       depth: stack.length,
       line: i + 1,
       parent: parent ? parent.id : null,

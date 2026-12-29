@@ -93,6 +93,51 @@ describe("GRPH-3255: a mind map folds by branch", () => {
   });
 });
 
+describe("GRPH-3332: marks in a label are drawn styled, never as typed or as HTML", () => {
+  const MARKED = [
+    "mindmap",
+    "  root((Product))",
+    '    id1["`**Root** with a second line`"]',
+    "    *it* plain",
+    "    <b>Bold</b> and <i>italic</i> word",
+    "    <u>Under</u> word",
+    "    <script>Boo</script>",
+  ].join("\n");
+  const marked = readMindMap(MARKED)!;
+
+  it("bold and italic marks are drawn styled, with no asterisks shown", () => {
+    render(<MindMapReader map={marked} />);
+    const root = screen.getByRole("button", { name: "Root with a second line" });
+    expect(root.querySelector("strong")!.textContent).toBe("Root");
+    expect(root.textContent).toBe("Root with a second line");
+    const italic = screen.getByRole("button", { name: "it plain" });
+    expect(italic.querySelector("em")!.textContent).toBe("it");
+    expect(italic.textContent).toBe("it plain");
+  });
+
+  it("<b> and <i> are drawn styled; any other tag never reaches the page as HTML", () => {
+    const { container } = render(<MindMapReader map={marked} />);
+    const html = screen.getByRole("button", { name: "Bold and italic word" });
+    expect(html.querySelector("strong")!.textContent).toBe("Bold");
+    expect(html.querySelector("em")!.textContent).toBe("italic");
+    expect(html.textContent).toBe("Bold and italic word");
+    // Unsupported tags stay the typed text, escaped by React — never elements.
+    expect(screen.getByRole("button", { name: "<u>Under</u> word" }).textContent)
+      .toBe("<u>Under</u> word");
+    expect(screen.getByRole("button", { name: "<script>Boo</script>" }).textContent)
+      .toBe("<script>Boo</script>");
+    expect(container.querySelector("u")).toBeNull();
+    expect(container.querySelector("script")).toBeNull();
+  });
+
+  it("a flow started from a marked branch names the plain words, not the marks", () => {
+    render(<MindMapReader map={marked} flowSource={{ projectId: "P1", docId: "DOC-1" }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Root with a second line" }));
+    expect(screen.getByTestId("start-flow-kind").getAttribute("aria-label"))
+      .toBe("Diagram kind from Root with a second line");
+  });
+});
+
 describe("GRPH-3255: the fence reaches the reader", () => {
   it("Markdown draws a mind map fence with the fold/dim reader, not the mermaid renderer", () => {
     render(<Markdown source={FENCE} />);
