@@ -589,7 +589,8 @@ def test_attached_process_does_not_read_an_unknown_token_as_exit(case, monkeypat
     keep list and let the sweep signal it and its helper.
 
     Sabotage: restore `now != self._token` in `AttachedProcess.poll` (legacy case), or drop
-    the TZ normalization in `hostos._proc_tool` (tz_change case), and poll reads exit.
+    the TZ=UTC/LC_ALL=C env on the lstart call in `hostos.process_start_token`
+    (tz_change case), and poll reads exit.
     """
     from gbfleet import hostos
     from gbfleet.spawn import AttachedProcess

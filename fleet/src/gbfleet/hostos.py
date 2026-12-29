@@ -566,20 +566,29 @@ def pid_is_alive(pid: int) -> bool:
     return True
 
 
-def _proc_tool(argv: list[str]) -> subprocess.CompletedProcess | None:
+def _proc_tool(
+    argv: list[str], *, env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess | None:
     """One bounded `ps`/`lsof` ask. None means the question was not answered.
 
     The tool missing, hanging past `PROC_TOOL_TIMEOUT`, or exiting non-zero are all
     the same answer: we could not look. The tool's output is never propagated into
     an exception or an event — command lines and environments can hold secrets
     (GRPH-3294).
+
+    `env` is for the `ps lstart` call only. That rendering follows the reader's
+    timezone and locale, so the start token is read under TZ=UTC and LC_ALL=C
+    (GRPH-3298). The same override on every call is wrong: macOS `lsof` in the C
+    locale writes non-ASCII path bytes as ``\\xNN``, and `process_cwds` then misses
+    a worktree under such a path. Other calls inherit the process environment.
     """
+    kwargs: dict = {}
+    if env is not None:
+        kwargs["env"] = env
     try:
         listed = subprocess.run(
             argv, capture_output=True, check=False, timeout=PROC_TOOL_TIMEOUT,
-            # `ps lstart` renders in the reader's timezone and locale; a token read
-            # under one TZ must compare equal under another (GRPH-3298).
-            env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
+            **kwargs,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -789,10 +798,12 @@ def process_start_token(pid: int) -> str | None:
 
     The token is tagged with the format it was read in (`utc:` for the normalized
     `ps lstart`), because the comparison must not change with the reader's timezone
-    or locale (GRPH-3298): `ps` runs under TZ=UTC and LC_ALL=C, and a token in a
-    format the reader cannot compare counts as unknown, not as a reused pid. Roster
-    files written by older supervisors carry untagged `lstart` text;
-    `start_tokens_match` reads them and answers unknown rather than guessing.
+    or locale (GRPH-3298): this one `ps` runs under TZ=UTC and LC_ALL=C. Other
+    `ps` and `lsof` calls do not — macOS `lsof` in the C locale escapes non-ASCII
+    paths, and a cwd would then miss its worktree. A token in a format the reader
+    cannot compare counts as unknown, not as a reused pid. Roster files written by
+    older supervisors carry untagged `lstart` text; `start_tokens_match` reads them
+    and answers unknown rather than guessing.
     """
     if WINDOWS:
         try:
@@ -807,7 +818,10 @@ def process_start_token(pid: int) -> str | None:
             if line.startswith("CreationDate=") and line.strip() != "CreationDate=":
                 return line.strip()
         return None
-    listed = _proc_tool(["ps", "-o", "lstart=", "-p", str(pid)])
+    listed = _proc_tool(
+        ["ps", "-o", "lstart=", "-p", str(pid)],
+        env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
+    )
     if listed is None:
         return None
     token = listed.stdout.strip()

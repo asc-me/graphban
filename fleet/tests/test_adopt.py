@@ -1118,8 +1118,9 @@ def test_recover_attaches_a_live_child_across_a_timezone_change(
     """GRPH-3298 defect 2: the start token must not move with the reader's TZ/locale.
     No marker is recorded, so only a TZ-independent token comparison can attach the child.
 
-    Sabotage: drop the TZ=UTC/LC_ALL=C normalization in `hostos._proc_tool` and the token
-    reads differently under the new TZ, so the child is not attached.
+    Sabotage: drop the TZ=UTC/LC_ALL=C env on the lstart call in
+    `hostos.process_start_token` and the token reads differently under the new TZ,
+    so the child is not attached.
     """
     workspace = tmp_path / "ws"
     workspace.mkdir()

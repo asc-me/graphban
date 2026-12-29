@@ -801,6 +801,70 @@ def test_process_cwds_reads_this_processs_working_directory():
 
 
 @posix_only
+def test_process_cwds_reads_a_non_ascii_working_directory(tmp_path):
+    """macOS `lsof` under LC_ALL=C writes non-ASCII path bytes as ``\\xNN``. A
+    worktree on such a path would not match, and its leftovers would not be swept
+    (GRPH-3298). The C locale belongs on `ps lstart` only.
+
+    Sabotage: pass TZ=UTC/LC_ALL=C from every `_proc_tool` call and, on macOS,
+    this path no longer matches.
+    """
+    folder = tmp_path / "work-日本語"
+    folder.mkdir()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        cwd=str(folder),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        got = hostos.process_cwds([proc.pid])
+        assert proc.pid in got, "the cwd was unreadable"
+        assert Path(got[proc.pid]).resolve() == folder.resolve()
+        assert "\\x" not in got[proc.pid]
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@posix_only
+def test_the_utc_c_locale_is_only_on_the_lstart_call(monkeypatch):
+    """`process_cwds` and the other listings inherit the process locale.
+    `process_start_token` is the one call that forces TZ=UTC and LC_ALL=C.
+
+    Sabotage: set that env on every `_proc_tool` call and a non-lstart ask
+    carries it too.
+    """
+    seen: list[tuple[list[str], dict | None]] = []
+    real = hostos.subprocess.run
+
+    def run(argv, *args, **kwargs):
+        seen.append((list(argv), kwargs.get("env")))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(hostos.subprocess, "run", run)
+    token = hostos.process_start_token(os.getpid())
+    assert token and token.startswith("utc:")
+    assert hostos.process_command(os.getpid())
+    hostos.process_cwds([os.getpid()])
+
+    def _is_lstart(argv: list[str]) -> bool:
+        return len(argv) >= 3 and argv[0] == "ps" and argv[2] == "lstart="
+
+    lstart = [env for argv, env in seen if _is_lstart(argv)]
+    others = [(argv, env) for argv, env in seen if not _is_lstart(argv)]
+    assert lstart and all(
+        env is not None and env.get("TZ") == "UTC" and env.get("LC_ALL") == "C"
+        for env in lstart
+    )
+    assert others, "no non-lstart tool call was observed"
+    leaked = [
+        (argv, None if env is None else {"TZ": env.get("TZ"), "LC_ALL": env.get("LC_ALL")})
+        for argv, env in others
+    ]
+    assert all(env is None for _argv, env in others), leaked
+
+
+@posix_only
 def test_own_live_pids_includes_self_and_excludes_other_users():
     pids = hostos.own_live_pids()
     assert os.getpid() in pids
@@ -1030,28 +1094,57 @@ def _pty_child(cwd: Path, marker: str | None = None):
 
     With `marker`, it carries the child's environment marker — the case where a
     person's shell inherited the marker through a tmux server the child started.
+
+    Returns only after the child has called TIOCSCTTY and written one byte on a
+    pipe. Returning at Popen races the caller: `/proc/<pid>/stat` tty_nr (and a
+    fast `ps`) still says there is no terminal, and a sweep then signals the
+    shell (GRPH-3298).
     """
     import pty
-    import termios
+    import select
 
     master, slave = pty.openpty()
+    ready_r, ready_w = os.pipe()
     code = (
         "import fcntl, os, sys, termios, time\n"
         "os.setsid()\n"
         "fcntl.ioctl(int(sys.argv[1]), termios.TIOCSCTTY, 0)\n"
+        "os.write(int(sys.argv[2]), b'1')\n"
         "time.sleep(300)\n"
     )
     env = None if marker is None else {**os.environ, hostos.CHILD_MARKER_ENV: marker}
-    proc = subprocess.Popen(
-        [sys.executable, "-c", code, str(slave)], cwd=str(cwd), env=env,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(slave,),
-    )
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code, str(slave), str(ready_w)],
+            cwd=str(cwd), env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=(slave, ready_w),
+        )
+    except Exception:
+        os.close(master)
+        os.close(slave)
+        os.close(ready_r)
+        os.close(ready_w)
+        raise
     os.close(slave)
+    os.close(ready_w)
+    try:
+        ready, _, _ = select.select([ready_r], [], [], 5)
+        got = os.read(ready_r, 1) if ready else b""
+    finally:
+        os.close(ready_r)
+    if got != b"1":
+        proc.kill()
+        proc.wait(timeout=5)
+        os.close(master)
+        raise RuntimeError("pty child exited before taking a controlling terminal")
     return proc, master
 
 
 @posix_only
 def test_a_process_with_a_controlling_terminal_is_detected(tmp_path):
+    """Sabotage: return from `_pty_child` before reading the readiness byte and
+    this is False — the child has not called TIOCSCTTY yet."""
     proc, master = _pty_child(tmp_path)
     try:
         assert hostos.process_has_controlling_tty(proc.pid) is True
