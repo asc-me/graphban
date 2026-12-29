@@ -828,3 +828,17 @@ def idea_only_blocks(body: str | None) -> list[dict]:
             out.append({"block": position, "lang": fence.lang, "drawing": drawing,
                         "tag": tag, "reason": reason})
     return out
+
+
+def has_spec_diagram(body: str | None) -> bool:
+    """Whether the body holds at least one diagram that can be a spec (GRPH-3334, P156
+    "What a spec contains"): a block whose type tag fits its drawing. One function for
+    accept-as-built and the grill hold (GRPH-3267). A body with no diagram block at all
+    is False — an absence the acceptance refusal names, never a clean pass."""
+    for fence in _fences(body or ""):
+        if fence.lang not in DIAGRAM_LANGS:
+            continue
+        _, _, idea_only, _ = _classify_block(fence.lang, fence.inner)
+        if not idea_only:
+            return True
+    return False
