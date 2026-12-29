@@ -978,37 +978,67 @@ def test_renaming_a_box_rewrites_the_lane_line_that_names_it():
 
 
 # ---- GRPH-3292: one long line of unclosed link openers must not be quadratic ----
+import contextlib  # noqa: E402
 import time  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from app.services import diagrams as _diagrams  # noqa: E402
+
+
+def _opener_line(opener: str, kb: int) -> str:
+    unit = opener + " "
+    return "a " + unit * (kb * 1024 // len(unit))
 
 
 def _opener_body(opener: str, kb: int) -> str:
-    unit = opener + " "
-    line = "a " + unit * (kb * 1024 // len(unit))
-    return "```mermaid\nflowchart LR\n  " + line + "\n```\n"
+    return "```mermaid\nflowchart LR\n  " + _opener_line(opener, kb) + "\n```\n"
+
+
+@contextlib.contextmanager
+def _closer_searches():
+    """Count the closer searches `_flow_tokens` runs (`_LINK_CLOSE[family].search`).
+    GRPH-3292 memoized them per opener family, so a line of unclosed openers of one
+    family searches the tail once, not once per opener. The count is parser work that
+    CPU load cannot change — unlike an elapsed-time reading (GRPH-3301)."""
+    count = {"searches": 0}
+
+    class _Counting:
+        def __init__(self, rx):
+            self._rx = rx
+
+        def search(self, *args, **kwargs):
+            count["searches"] += 1
+            return self._rx.search(*args, **kwargs)
+
+    wrapped = {fam: _Counting(rx) for fam, rx in _diagrams._LINK_CLOSE.items()}
+    with mock.patch.object(_diagrams, "_LINK_CLOSE", wrapped):
+        yield count
 
 
 @pytest.mark.parametrize("opener", ["--", "==", "-."])
-def test_a_120kb_line_of_unclosed_openers_is_checked_in_under_half_a_second(opener):
-    body = _opener_body(opener, 120)
-    start = time.perf_counter()
-    diagram_problems(body)
-    assert time.perf_counter() - start < 0.5
+def test_a_120kb_line_of_unclosed_openers_searches_for_a_closer_once(opener):
+    # GRPH-3301: a busy CI runner shares its CPU, so one elapsed-time reading against a
+    # fixed 0.5s limit failed with no code change (1.07s on ms-s1-ubt-ci-11 vs ~25ms on
+    # an idle Mac). Assert the work instead: the memoized closer search runs once per
+    # opener family, a count load cannot change. Removing GRPH-3292's memoization
+    # searches the tail per opener (~40k here) and fails this.
+    with _closer_searches() as count:
+        diagram_problems(_opener_body(opener, 120))
+    assert count["searches"] == 1
+    # The line must reach the closer search and be refused, or the count is vacuous.
+    assert read_diagram("flowchart LR\n  " + _opener_line(opener, 120)).unread == [2]
 
 
 def test_doubling_the_unclosed_opener_line_does_not_quadruple_the_check():
-    def best(kb: int) -> float:
-        body = _opener_body("--", kb)
-        times = []
-        for _ in range(3):
-            start = time.perf_counter()
-            diagram_problems(body)
-            times.append(time.perf_counter() - start)
-        return min(times)
+    # GRPH-3301: assert the closer-search count, not elapsed time. With the memoization
+    # the count is one per family at any size; without it the count grows with the line
+    # (one search per opener), so doubling the line doubles the count.
+    def searches(kb: int) -> int:
+        with _closer_searches() as count:
+            diagram_problems(_opener_body("--", kb))
+        return count["searches"]
 
-    t60, t120 = best(60), best(120)
-    # Linear growth doubles the time, quadratic quadruples it. The floor absorbs
-    # scheduler noise at millisecond scale without hiding a multi-second regression.
-    assert t120 < 3.0 * t60 + 0.05, (t60, t120)
+    assert searches(60) == searches(120) == 1
 
 
 def test_a_failed_closer_search_does_not_change_what_the_next_lines_read():
@@ -1038,19 +1068,24 @@ def test_doubling_a_space_run_with_no_colon_or_closer_does_not_quadruple_the_che
     else:
         assert [p["line"] for p in d.problems] == [2]
 
-    def best(n: int) -> float:
-        body = _spaces_body(kind, n)
-        times = []
-        for _ in range(3):
+    # GRPH-3301: a pause during one sample must not fail this. Each size is the best of
+    # three readings, so a single preemption is absorbed by the min; the two sizes are
+    # read interleaved in this process so CPU contention scales them together rather than
+    # hitting one window alone. Linear growth doubles the time, quadratic quadruples it
+    # (the subgraph pattern was worse than quadratic); the sizes are chosen so each old
+    # pattern misses the bound by a wide margin. The floor sits far above the clean work
+    # (microseconds), so scheduler noise cannot cross it — unlike the 120KB opener test,
+    # whose single reading against a fixed limit a busy runner broke.
+    small_n, big_n = sizes
+    small_times: list[float] = []
+    big_times: list[float] = []
+    for _ in range(3):
+        for n, acc in ((small_n, small_times), (big_n, big_times)):
+            body = _spaces_body(kind, n)
             start = time.perf_counter()
             diagram_problems(body)
-            times.append(time.perf_counter() - start)
-        return min(times)
-
-    small, big = (best(n) for n in sizes)
-    # Linear growth doubles the time, quadratic quadruples it (the subgraph pattern
-    # was worse than quadratic). The sizes are chosen so each old pattern misses this
-    # bound by a wide margin; the floor absorbs scheduler noise at millisecond scale.
+            acc.append(time.perf_counter() - start)
+    small, big = min(small_times), min(big_times)
     assert big < 3.0 * small + 0.02, (kind, small, big)
 
 
