@@ -203,7 +203,8 @@ def test_a_block_before_the_handout_does_not_move_it(client, key, db):
     """Ready -> blocked -> ready -> claimed: the handout is the claim, not the block."""
     agent = _agent(client, key, "after-block")
     item = _item(client, key, "blocked first")
-    _ok(_mcp(client, key, "update_item", {"id": item, "status": "blocked"}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "status": "blocked",
+                                          "blocker": "needs a person to rotate the token"}))
     _ok(_mcp(client, key, "update_item", {"id": item, "status": "next"}))
     db.expire_all()
     assert items_svc.claim_item(db, item, agent) is not None

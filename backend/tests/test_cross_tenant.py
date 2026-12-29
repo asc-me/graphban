@@ -847,20 +847,20 @@ def test_an_item_still_cannot_reference_a_prd_in_another_project_on_one_deployme
 @pytest.fixture()
 def far_wait(client):
     """Self-host, no orgs: a blocked dependent in P1 waits on a typed human wait filed in P2."""
-    from app.db import SessionLocal
-    from app.services import items as items_svc
-
     alex = _login(client, "alex@ascme-labs.com")
     p1 = _make_project(client, alex, "Box side")
     p2 = _make_project(client, alex, "Control plane")
-    dependent = _item(client, alex, p1, "needs the far merge", status="blocked")
-    wait = _item(client, alex, p2, "merge the far change", status="blocked")
-    db = SessionLocal()
-    try:
-        items_svc.update_item(db, wait, tags=["wait:merge"])
-    finally:
-        db.close()
+    dependent = _item(client, alex, p1, "needs the far merge")
+    # GRPH-3352: born blocked needs a reason — the wait carries its typed tag, and the
+    # dependent is blocked once the dependency link exists.
+    r = client.post("/api/items", headers=alex,
+                    json={"title": "merge the far change", "project_id": p2,
+                          "status": "blocked", "tags": ["wait:merge"]})
+    assert r.status_code == 201, r.text
+    wait = r.json()["id"]
     _ok(_mcp(client, _key(client, alex), "link_items", {"a": dependent, "b": wait}))
+    _ok(_mcp(client, _key(client, alex), "update_item",
+             {"id": dependent, "status": "blocked"}))
     return {"dependent": dependent, "wait": wait}
 
 

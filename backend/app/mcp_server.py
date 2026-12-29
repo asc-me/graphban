@@ -4421,6 +4421,11 @@ def tool_create_item(call: ToolCall) -> Any:
             hint=f"send project_id, one of: {', '.join(sorted(set(call.readable)))}")
     caller = _agent_for_call(db, key, args, session_id) if is_wait else None
     projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
+    if args.get("status") == "blocked":
+        # GRPH-3352. A ticket born blocked needs a reason; a question carries its own
+        # (its next step is answering it). Refused before any write.
+        items_svc.refuse_blocked_without_reason(
+            db, None, status="blocked", tags=args.get("tags"), question=args.get("question"))
     held: list = []
     if args.get("kind") == "fix" or any(
             str(t).strip().lower() == "bug" for t in (args.get("tags") or [])):
@@ -4593,12 +4598,17 @@ def tool_update_item(call: ToolCall) -> Any:
                 "ack_reach needs a reason: an acknowledgement without one is a "
                 "judgement nobody can read back",
                 hint="say why the work is confined to the worktree")
-    if args.get("blocker") is not None:
-        # GRPH-1960. A blocker names what it waits on, or it is refused before any write.
-        items_svc.refuse_unnamed_blocker(
-            db, _scoped_item(db, args["id"], allowed, key=key, tool="update_item"),
-            args.get("blocker"),
-            tags=args.get("tags"))
+    if args.get("blocker") is not None or args.get("status") == "blocked":
+        # GRPH-1960/3352. A blocker names what it waits on, and marking a ticket blocked
+        # needs a reason at all — both refused before any write.
+        _block_item = _scoped_item(db, args["id"], allowed, key=key, tool="update_item")
+        if args.get("blocker") is not None:
+            items_svc.refuse_unnamed_blocker(
+                db, _block_item, args.get("blocker"), tags=args.get("tags"))
+        if args.get("status") == "blocked":
+            items_svc.refuse_blocked_without_reason(
+                db, _block_item, status="blocked", blocker=args.get("blocker"),
+                tags=args.get("tags"))
     # GRPH-2497. Both before any write, so a refusal leaves the row and its claim as they
     # were. An agent starting an item nobody holds takes the lease or is refused; a
     # touchpoint add on the caller's own claim may not take an area another agent holds.

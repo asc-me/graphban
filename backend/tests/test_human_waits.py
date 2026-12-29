@@ -177,10 +177,9 @@ def test_mcp_search_finds_typed_waits_not_free_text(client, auth):
                       headers=auth).json()["plaintext"]
     wait = _ok(client, key, "create_item",
                {"title": "needs a secret", "status": "blocked", "tags": ["wait:secret"]})
-    stuck = _ok(client, key, "create_item",
-                {"title": "please look", "status": "blocked"})
+    stuck = _ok(client, key, "create_item", {"title": "please look"})
     _ok(client, key, "update_item",
-        {"id": stuck["id"], "blocker": "please look, a person"})
+        {"id": stuck["id"], "status": "blocked", "blocker": "please look, a person"})
 
     found = _ok(client, key, "search_items",
                 {"status": "blocked", "tags": ["wait:secret"]})
