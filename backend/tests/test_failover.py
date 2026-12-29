@@ -443,6 +443,23 @@ def test_resolution_answers_a_project_failure_from_the_default(db, project, monk
     assert fakes["m_fb"].calls == 0, "the fallback was called while the default was healthy"
 
 
+def test_terminal_default_error_survives_a_retryable_project_failure(db, project, monkeypatch):
+    _chain_fixture(db, project)
+    original = _http_error(401)
+    fakes = {"m_own": _Spy(exc=_http_error(429)),
+             "m_default": _Spy(exc=original),
+             "m_fb": _Spy(answer="fallback")}
+    _fake_build(monkeypatch, fakes)
+
+    chat = platform_svc.resolve_chat(db, "p1").chat
+    with pytest.raises(Unavailable) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    assert caught.value is original
+    assert (fakes["m_own"].calls, fakes["m_default"].calls, fakes["m_fb"].calls) == (1, 1, 0)
+    assert chat.answered_by == "" and chat.failed_over is False
+
+
 def test_resolution_when_every_credential_fails_names_each_one(db, project, monkeypatch):
     _chain_fixture(db, project)
     first, second, third = _http_error(429), _http_error(503), _http_error(500)
@@ -461,20 +478,24 @@ def test_resolution_when_every_credential_fails_names_each_one(db, project, monk
     ]
 
 
-def test_an_unreachable_default_is_skipped_when_the_project_has_no_credential(
-        db, project, monkeypatch):
-    """No project pointer: the deployment default is what would have been returned. An
-    unreachable one must not be promoted to primary while a usable fallback exists."""
+@pytest.mark.parametrize("default_id", [None, "cred_default"], ids=["missing", "unreachable"])
+def test_a_usable_fallback_answers_without_a_project_or_usable_default(
+        db, project, monkeypatch, default_id):
     _chain_fixture(db, project, default_state="unreachable")
     project.credential_id = None
+    db.get(DeploymentConfig, "").default_credential_id = default_id
     db.commit()
-    fakes = {"m_default": _Spy(answer="default"), "m_fb": _Spy(answer="fallback")}
+    fakes = {"m_default": _Spy(answer="default"), "m_fb": _Spy(answer="fallback"),
+             "": _Spy(answer="stub")}
     _fake_build(monkeypatch, fakes)
 
-    answer = platform_svc.resolve_chat(db, "p1").chat.chat(
-        system="s", context="c", question="q")
+    resolved = platform_svc.resolve_chat(db, "p1")
+    answer = resolved.chat.chat(system="s", context="c", question="q")
 
-    assert (answer, fakes["m_default"].calls, fakes["m_fb"].calls) == ("fallback", 0, 1)
+    assert (answer, fakes["m_default"].calls, fakes["m_fb"].calls, fakes[""].calls) == (
+        "fallback", 0, 1, 0)
+    assert resolved.credential_id == "cred_fb"
+    assert resolved.fell_back_from == (default_id or "")
 
 
 def test_an_unreachable_project_pointer_skips_an_unreachable_default(

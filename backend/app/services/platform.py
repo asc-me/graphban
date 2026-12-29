@@ -487,25 +487,9 @@ DECIDER_ROLE_NONE = "none"
 
 
 def resolve_chat(db: Session, project_id: str) -> Resolved:
-    """Which chat provider a project gets, in the transitional order of PRD-25 S1.
+    """Choose the first usable project, default or fallback credential in scope (GRPH-3326).
 
-    ```
-    0. the project's legacy `providers` blob     ← S1-S5 ONLY, removed by S6
-    1. the project's `credential_id`             ← nothing sets this yet
-    2. the scope's default credential            ← nothing sets this yet
-    3. the stub
-    ```
-
-    **Step 0 is what makes "S1 changes no behaviour" true rather than hoped.** Every project
-    that has configured its own provider today is holding it in that blob, and if the new
-    pointers were consulted first they would all be unset — so every one of those projects
-    would silently drop to a deployment default nobody has configured, which is the stub. A
-    slice advertised as additive would have turned off everyone's LLM.
-
-    Steps 1 and 2 read storage that no product code writes yet. They are implemented here, and
-    tested, because a branch that ships unexercised is a branch nobody has checked: S2 adds the
-    surface that sets these pointers, and finds the ordering already proven rather than
-    discovering it against live data.
+    With no usable credential, keep an unreachable default visible or use the stub.
     """
     # STEP 0 IS GONE (PRD-25 S6). The project's legacy `providers` blob used to be consulted
     # first, so that S1-S5 could ship without moving anyone's configuration. GRPH-512 migrated
@@ -550,13 +534,14 @@ def resolve_chat(db: Session, project_id: str) -> Resolved:
     if usable(default):
         return _from_credential(default, "deployment", fell_back_from=wanted,
                                 db=db, scope=scope, project_id=project_id)
+    default_id = default.id if default is not None else ""
+    fallback = _fallback_for(db, scope, default_id)
+    if fallback is not None:
+        return _from_credential(
+            fallback, "deployment", fell_back_from=wanted or default_id,
+            db=db, scope=scope, project_id=project_id,
+        )
     if default is not None:
-        fallback = _fallback_for(db, scope, default.id)
-        if fallback is not None:
-            return _from_credential(
-                fallback, "deployment", fell_back_from=wanted or default.id,
-                db=db, scope=scope, project_id=project_id,
-            )
         return _from_credential(default, "deployment", fell_back_from=wanted,
                                 db=db, scope=scope, project_id=project_id)
 

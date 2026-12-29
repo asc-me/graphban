@@ -127,12 +127,12 @@ class FailoverChat:
             except Exception as exc:  # noqa: BLE001 — classified immediately below
                 self.failures.append((cid, exc))
                 failed.append((cid, exc))
-                if not is_retryable(exc) or position == len(chain) - 1:
-                    # Terminal, or nothing left to try. A lone failure survives INTACT —
-                    # not wrapped, not reworded — because a caller that already handles it
-                    # must keep handling it the same way. Once a second credential has
-                    # failed too, the first failure leads and each later one keeps its own
-                    # key.
+                if not is_retryable(exc):
+                    # A terminal error takes precedence even after earlier retries.
+                    self.answered_by = ""
+                    raise
+                if position == len(chain) - 1:
+                    # Only an exhausted chain of retryable failures needs an aggregate.
                     self.answered_by = ""
                     if len(failed) == 1:
                         raise
