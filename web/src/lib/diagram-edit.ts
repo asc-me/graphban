@@ -5,6 +5,8 @@ through unchanged. Re-serialising the whole diagram would move node ids and
 reformat lines the person did not touch.
 */
 
+import { readCanvasDiagram } from "@/lib/canvas/read";
+
 export type DiagramFamily = "flowchart" | "state" | "er" | "other";
 
 export type FlowShape =
@@ -577,4 +579,283 @@ export function canvasUnreadableReason(source: string): string | null {
   }
   if (depth > 0) return "a group is not closed with end";
   return null;
+}
+
+// ---- editing on the canvas (GRPH-3250, PRD-157 "Editing on the canvas") ----
+// A person adds, renames, connects, removes, groups and moves boxes on an idea or a
+// draft. Each edit rewrites only the lines it means to change, so the text reads back
+// to the picture it drew. A box that cannot be found leaves the text as it was.
+
+function escapeRe(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function canvasLabel(label: string): string {
+  return (label || "New").replace(/"/g, "#quot;").replace(/[\r\n]+/g, " ");
+}
+
+function subgraphOpenLine(lines: readonly string[], gid: string): number {
+  const pat = new RegExp(`^subgraph\\s+(?:${escapeRe(gid)}\\b|"${escapeRe(gid)}")`);
+  for (let i = 0; i < lines.length; i++) if (pat.test(lines[i].trim())) return i;
+  return -1;
+}
+
+function subgraphEndLine(lines: readonly string[], openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < lines.length; i++) {
+    const text = lines[i].trim();
+    if (/^subgraph\b/.test(text)) depth++;
+    else if (text === "end") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function definitionLine(lines: readonly string[], id: string): number {
+  const solo = new RegExp(`^${escapeRe(id)}\\s*(?:\\[.*\\]|\\(.*\\)|\\{.*\\}|>.*\\])?\\s*$`);
+  const lead = new RegExp(`^${escapeRe(id)}\\b`);
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i].trim();
+    if (text.startsWith("%%")) continue;
+    if (solo.test(text) && lead.test(text)) return i;
+  }
+  return -1;
+}
+
+function extractDefinition(lines: string[], id: string): string {
+  const idx = definitionLine(lines, id);
+  if (idx >= 0) return lines.splice(idx, 1)[0].trim();
+  return id;
+}
+
+/** Remove `id` from a `%% group` member list or a `class` node list; null drops the line. */
+function stripMember(line: string, id: string): string | null {
+  const indent = line.slice(0, line.length - line.trimStart().length);
+  const text = line.trim();
+  let m = /^class\s+(.+?)\s+(\S+)\s*$/.exec(text);
+  if (m) {
+    const kept = m[1].split(",").map((s) => s.trim()).filter((s) => s && s !== id);
+    if (kept.length === 0) return null;
+    return `${indent}class ${kept.join(",")} ${m[2]}`;
+  }
+  m = /^(%%\s*group\s+\S+(?:\s+"[^"]*")?\s*:\s*)(.*)$/.exec(text);
+  if (m) {
+    const kept = m[2].split(",").map((s) => s.trim()).filter((s) => s && s !== id);
+    if (kept.length === 0) return null;
+    return indent + m[1] + kept.join(", ");
+  }
+  return line;
+}
+
+function appendToCommentGroup(lines: string[], gid: string, member: string): boolean {
+  const pat = new RegExp(`^(\\s*%%\\s*group\\s+${escapeRe(gid)}(?:\\s+"[^"]*")?\\s*:\\s*)(.*)$`);
+  for (let i = 0; i < lines.length; i++) {
+    const m = pat.exec(lines[i]);
+    if (m) {
+      lines[i] = m[1] + m[2].trimEnd() + `, ${member}`;
+      return true;
+    }
+  }
+  return false;
+}
+
+export function canvasAddBox(body: string, label = "New", group: string | null = null): string {
+  const diagram = readCanvasDiagram(body);
+  if (!diagram) return body;
+  const used = new Set([...Object.keys(diagram.boxes), ...Object.keys(diagram.groups)]);
+  const id = freshId(used, "N");
+  const lines = body.split("\n");
+  const indent = contentIndent(lines);
+  const node = `${id}["${canvasLabel(label)}"]`;
+  if (group === null) {
+    lines.push(`${indent}${node}`);
+    return lines.join("\n");
+  }
+  if (!diagram.groups[group]) return body;
+  const openIdx = subgraphOpenLine(lines, group);
+  if (openIdx >= 0) {
+    const endIdx = subgraphEndLine(lines, openIdx);
+    if (endIdx < 0) return body;
+    lines.splice(endIdx, 0, `${indent}  ${node}`);
+  } else {
+    lines.push(`${indent}${node}`);
+    appendToCommentGroup(lines, group, id);
+  }
+  return lines.join("\n");
+}
+
+export function canvasRenameBox(body: string, id: string, label: string): string {
+  const diagram = readCanvasDiagram(body);
+  if (!diagram || !diagram.boxes[id]) return body;
+  return renameFlowNode(body, id, label);
+}
+
+export function canvasConnect(body: string, from: string, to: string): string {
+  const diagram = readCanvasDiagram(body);
+  if (!diagram || !from || !to) return body;
+  const ends = [from, to];
+  if (ends.some((end) => !diagram.boxes[end] && !diagram.groups[end])) return body;
+  return connectFlow(body, from, to);
+}
+
+/** The line without the box and the connections that touch it, or null to drop it. */
+function removeBoxFromLine(line: string, box: string): string | null {
+  const trimmed = line.trim();
+  if (trimmed === "" || trimmed.startsWith("%%") || OPAQUE.test(trimmed)) return line;
+  const pieces: { kind: "node" | "link"; id?: string; text: string; shape?: boolean }[] = [];
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === " " || line[i] === "\t") {
+      i++;
+      continue;
+    }
+    const op = EDGE_OPS.find((candidate) => line.startsWith(candidate, i));
+    if (op) {
+      let j = i + op.length;
+      while (line[j] === " ") j++;
+      let text = op;
+      if (line[j] === "|") {
+        const end = line.indexOf("|", j + 1);
+        if (end < 0) return line;
+        text = op + line.slice(j, end + 1);
+        j = end + 1;
+        while (line[j] === " ") j++;
+      }
+      pieces.push({ kind: "link", text });
+      i = j;
+      continue;
+    }
+    const idMatch = /^[A-Za-z_][\w-]*/.exec(line.slice(i));
+    if (!idMatch) return line;
+    const id = idMatch[0];
+    let j = i + id.length;
+    const shape = parseShapeAt(line, j);
+    let nodeText = id;
+    let hasShape = false;
+    if (shape) {
+      nodeText = line.slice(i, shape.end);
+      hasShape = true;
+      j = shape.end;
+    }
+    if (line.startsWith(":::", j)) {
+      const cls = /^[A-Za-z_][\w-]*/.exec(line.slice(j + 3));
+      if (cls) {
+        nodeText = line.slice(i, j + 3 + cls[0].length);
+        j += 3 + cls[0].length;
+      }
+    }
+    pieces.push({ kind: "node", id, text: nodeText, shape: hasShape });
+    i = j;
+  }
+  if (!pieces.some((p) => p.kind === "node" && p.id === box)) return line;
+  const hadShape = pieces.some((p) => p.kind === "node" && p.shape);
+  const out: string[] = [];
+  let prevKept = false;
+  let pendingLink: string | null = null;
+  let emittedLink = false;
+  for (const piece of pieces) {
+    if (piece.kind === "node") {
+      if (piece.id === box) {
+        pendingLink = null;
+        prevKept = false;
+        continue;
+      }
+      if (pendingLink !== null && prevKept) {
+        out.push(pendingLink);
+        emittedLink = true;
+      }
+      out.push(piece.text);
+      prevKept = true;
+      pendingLink = null;
+    } else {
+      pendingLink = piece.text;
+    }
+  }
+  if (out.length === 0) return null;
+  if (!hadShape && !emittedLink) return null;
+  const indent = line.slice(0, line.length - line.trimStart().length);
+  return indent + out.join(" ");
+}
+
+export function canvasRemoveBox(body: string, id: string): string {
+  const diagram = readCanvasDiagram(body);
+  if (!diagram || !diagram.boxes[id]) return body;
+  const out: string[] = [];
+  const styleOrClick = new RegExp(`^(?:style|click)\\s+${escapeRe(id)}\\b`);
+  for (const line of body.split("\n")) {
+    const text = line.trim();
+    if (text.startsWith("%%")) {
+      if (/^%%\s*group\b/.test(text)) {
+        const stripped = stripMember(line, id);
+        if (stripped !== null) out.push(stripped);
+      } else {
+        out.push(line);
+      }
+      continue;
+    }
+    if (styleOrClick.test(text)) continue;
+    if (/^class\s+/.test(text)) {
+      const stripped = stripMember(line, id);
+      if (stripped !== null) out.push(stripped);
+      continue;
+    }
+    if (text === "" || /^(?:classDef|subgraph|end|direction|accTitle|accDescr|linkStyle)\b/.test(text)) {
+      out.push(line);
+      continue;
+    }
+    const kept = removeBoxFromLine(line, id);
+    if (kept !== null) out.push(kept);
+  }
+  return out.join("\n");
+}
+
+export function canvasAddGroup(body: string, label: string, members: readonly string[] = []): string {
+  const diagram = readCanvasDiagram(body);
+  if (!diagram) return body;
+  const used = new Set([...Object.keys(diagram.boxes), ...Object.keys(diagram.groups)]);
+  const gid = freshId(used, "G");
+  if (members.some((m) => !diagram.boxes[m] && !diagram.groups[m])) return body;
+  const lines = body.split("\n");
+  const indent = contentIndent(lines);
+  const taken = members.map((m) => extractDefinition(lines, m));
+  lines.push(`${indent}subgraph ${gid}["${canvasLabel(label)}"]`);
+  for (const nodeText of taken) lines.push(`${indent}  ${nodeText}`);
+  lines.push(`${indent}end`);
+  return lines.join("\n");
+}
+
+export function canvasMoveToGroup(body: string, id: string, group: string): string {
+  const diagram = readCanvasDiagram(body);
+  if (!diagram) return body;
+  if (!diagram.boxes[id] && !diagram.groups[id]) return body;
+  if (!diagram.groups[group] || id === group) return body;
+  if (diagram.groups[id]) {
+    const seen = new Set<string>();
+    let parent: string | null = diagram.groups[group].parent;
+    while (parent !== null && !seen.has(parent)) {
+      if (parent === id) return body;
+      seen.add(parent);
+      parent = diagram.groups[parent]?.parent ?? null;
+    }
+  }
+  const lines = body.split("\n");
+  const indent = contentIndent(lines);
+  const nodeText = extractDefinition(lines, id);
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*%%\s*group\b/.test(lines[i])) {
+      const stripped = stripMember(lines[i], id);
+      if (stripped !== null) lines[i] = stripped;
+    }
+  }
+  const openIdx = subgraphOpenLine(lines, group);
+  if (openIdx >= 0) {
+    const endIdx = subgraphEndLine(lines, openIdx);
+    if (endIdx < 0) return body;
+    lines.splice(endIdx, 0, `${indent}  ${nodeText}`);
+  } else if (!appendToCommentGroup(lines, group, nodeText.split("[")[0].trim())) {
+    return body;
+  }
+  return lines.join("\n");
 }

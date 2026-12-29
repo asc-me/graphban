@@ -27,6 +27,14 @@ import {
   type CitationToken,
   type CitationVerdict,
 } from "@/lib/markdown";
+import {
+  canvasAddBox,
+  canvasAddGroup,
+  canvasConnect,
+  canvasMoveToGroup,
+  canvasRemoveBox,
+  canvasRenameBox,
+} from "@/lib/diagram-edit";
 
 const ZOOM_STEP = 1.25;
 /** The keys that move focus from box to box. With Shift the arrows slide the view instead. */
@@ -270,12 +278,24 @@ export function DiagramCanvas({
   compareWith,
   citationVerdicts,
   header,
+  onSource,
+  locked,
 }: {
   source: string;
   compareWith?: string;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
   header?: React.ReactNode;
+  /** When set (and not locked) the canvas is editable: each control writes the new text. */
+  onSource?: (next: string) => void;
+  /** A locked version or the Stack map: no editing controls, and a write is refused. */
+  locked?: boolean;
 }) {
+  const editable = Boolean(onSource) && !locked;
+  // The one place a canvas edit becomes a write. A locked surface refuses it outright.
+  const commit = (next: string) => {
+    if (!onSource || locked || next === source) return;
+    onSource(next);
+  };
   const diagram = React.useMemo(() => readCanvasDiagram(source), [source]);
   const other = React.useMemo(
     () => (compareWith === undefined ? null : readCanvasDiagram(compareWith)),
@@ -292,6 +312,8 @@ export function DiagramCanvas({
   const [stepIndex, setStepIndex] = React.useState(0);
   const [selected, setSelected] = React.useState<string | null>(null);
   const [showBy, setShowBy] = React.useState<string>("");
+  const [connectTo, setConnectTo] = React.useState("");
+  const [moveTo, setMoveTo] = React.useState("");
   const [revealId, setRevealId] = React.useState<string | null>(null);
   const [full, setFull] = React.useState(false);
   const rootRef = React.useRef<HTMLDivElement | null>(null);
@@ -434,6 +456,13 @@ export function DiagramCanvas({
       ])
     : null;
 
+  const connectTargets = selected
+    ? [...Object.keys(diagram.boxes), ...Object.keys(diagram.groups)].filter((id) => id !== selected)
+    : [];
+  const connectId = connectTargets.includes(connectTo) ? connectTo : (connectTargets[0] ?? "");
+  const groupIds = Object.keys(diagram.groups).filter((id) => id !== selected);
+  const moveId = groupIds.includes(moveTo) ? moveTo : "";
+
   const hits = ids.filter((id) => find.matches.has(id));
   const reveal = (id: string) => {
     setClosed((prev) => {
@@ -533,6 +562,30 @@ export function DiagramCanvas({
           </select>
         </label>
       </div>
+      {editable ? (
+        <div
+          data-testid="canvas-edit-bar"
+          className="flex flex-wrap items-center gap-2 border-b border-line-2 px-3 py-2 text-sm"
+        >
+          <button
+            type="button"
+            data-testid="canvas-add-box"
+            className="rounded border border-control px-2 py-1"
+            onClick={() => commit(canvasAddBox(source))}
+          >
+            Add box
+          </button>
+          <button
+            type="button"
+            data-testid="canvas-add-group"
+            className="rounded border border-control px-2 py-1"
+            onClick={() => commit(canvasAddGroup(source, "New group"))}
+          >
+            Add group
+          </button>
+          <span className="text-muted">Select a box to rename, connect, move or remove it.</span>
+        </div>
+      ) : null}
       {selected ? (
         <section
           data-testid="canvas-inspector"
@@ -558,6 +611,66 @@ export function DiagramCanvas({
               ),
             )}
           </ul>
+          {editable && diagram.boxes[selected] ? (
+            <div data-testid="canvas-box-edit" className="mt-2 flex flex-wrap items-center gap-2">
+              <input
+                aria-label={`Rename ${selected}`}
+                data-testid="canvas-rename"
+                value={diagram.boxes[selected].label}
+                onChange={(event) => commit(canvasRenameBox(source, selected, event.target.value))}
+                className="rounded border border-control bg-surface px-2 py-1 text-fg"
+              />
+              <select
+                aria-label="Connect to"
+                data-testid="canvas-connect-to"
+                value={connectId}
+                onChange={(event) => setConnectTo(event.target.value)}
+                className="rounded border border-control bg-surface px-2 py-1 text-fg"
+              >
+                {connectTargets.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                data-testid="canvas-connect"
+                className="rounded border border-control px-2 py-1"
+                onClick={() => commit(canvasConnect(source, selected, connectId))}
+              >
+                Connect
+              </button>
+              <select
+                aria-label="Move to group"
+                data-testid="canvas-move-to"
+                value={moveId}
+                onChange={(event) => {
+                  setMoveTo(event.target.value);
+                  if (event.target.value) commit(canvasMoveToGroup(source, selected, event.target.value));
+                }}
+                className="rounded border border-control bg-surface px-2 py-1 text-fg"
+              >
+                <option value="">Move to group…</option>
+                {groupIds.map((id) => (
+                  <option key={id} value={id}>
+                    {diagram.groups[id].label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                data-testid="canvas-remove"
+                className="rounded border border-control px-2 py-1"
+                onClick={() => {
+                  commit(canvasRemoveBox(source, selected));
+                  setSelected(null);
+                }}
+              >
+                Remove
+              </button>
+            </div>
+          ) : null}
         </section>
       ) : null}
       {find.active ? (

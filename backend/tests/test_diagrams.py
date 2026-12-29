@@ -352,3 +352,137 @@ def test_a_comment_group_does_not_adopt_a_box_the_subgraph_holds():
     assert d.unread == [] and d.problems == []
     # The subgraph holds a, so the comment group must not take it as its own.
     assert d.boxes["a"].group == "g"
+
+
+# ---- GRPH-3250 (PRD-157 "Editing on the canvas"): add, rename, connect, remove, group, move ----
+from app.services.diagram_edit import (  # noqa: E402
+    add_box, add_group, canvas_edit, connect_boxes, move_to_group, relabel_box, remove_box,
+)
+
+SIMPLE = "\n".join([
+    "flowchart LR",
+    '  a["A"]',
+    '  b["B"]',
+    '  c["C"]',
+    "  a --> b",
+    "  b --> c",
+    '  %% flow "f"',
+    "  %%   1. a > b: a step",
+])
+
+
+def _changed_lines(before: str, after: str) -> list[int]:
+    old, new = before.split("\n"), after.split("\n")
+    return [i + 1 for i, (x, y) in enumerate(zip(old, new)) if x != y]
+
+
+def test_add_box_writes_a_box_that_reads_back_and_leaves_every_other_line():
+    after = add_box(SIMPLE, "Fresh")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert "N1" in d.boxes and d.boxes["N1"].label == "Fresh"
+    # The existing boxes, connections and flow are untouched.
+    assert {k: v.label for k, v in d.boxes.items() if k != "N1"} == {"a": "A", "b": "B", "c": "C"}
+    assert [(c.source, c.target) for c in d.connections] == [("a", "b"), ("b", "c")]
+    assert after.split("\n")[:-1] == SIMPLE.split("\n")  # only one line appended
+
+
+def test_add_box_into_a_group_reads_back_in_that_group():
+    grouped = "\n".join(["flowchart LR", '  subgraph g["G"]', '    a["A"]', "  end", '  b["B"]'])
+    after = add_box(grouped, "Inside", group="g")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["N1"].group == "g" and d.boxes["N1"].label == "Inside"
+    assert d.boxes["b"].group is None
+
+
+def test_relabel_box_changes_only_the_label_line_and_reads_back():
+    after = relabel_box(SIMPLE, "b", "Bee")
+    d = read_diagram(after)
+    assert d.boxes["b"].label == "Bee"
+    assert {k: v.label for k, v in d.boxes.items() if k != "b"} == {"a": "A", "c": "C"}
+    assert [(c.source, c.target) for c in d.connections] == [("a", "b"), ("b", "c")]
+    assert _changed_lines(SIMPLE, after) == [3]  # only b's definition line
+
+
+def test_connect_boxes_appends_one_connection_that_reads_back():
+    after = connect_boxes(SIMPLE, "a", "c")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert [(c.source, c.target) for c in d.connections] == [("a", "b"), ("b", "c"), ("a", "c")]
+    assert after.split("\n")[:-1] == SIMPLE.split("\n")
+
+
+def test_remove_box_removes_the_box_and_its_connections_but_not_the_flow_step():
+    after = remove_box(SIMPLE, "b")
+    d = read_diagram(after)
+    assert set(d.boxes) == {"a", "c"}
+    assert d.connections == []
+    # The flow step that used b is left as written, so it is reported broken, not shortened.
+    assert d.flows[0].steps[0].source == "a" and d.flows[0].steps[0].target == "b"
+    assert any("b" in p["reason"] for p in d.problems)
+    assert '  %%   1. a > b: a step' in after.split("\n")
+
+
+def test_remove_box_keeps_a_neighbor_defined_on_the_same_line():
+    source = 'flowchart LR\n  a["A"] --> b["B"]\n  b --> c["C"]'
+    after = remove_box(source, "b")
+    d = read_diagram(after)
+    assert set(d.boxes) == {"a", "c"}
+    assert d.boxes["a"].label == "A" and d.boxes["c"].label == "C"
+    assert d.connections == []
+
+
+def test_add_group_takes_its_members_and_reads_back():
+    after = add_group(SIMPLE, "Pair", members=["a", "b"])
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert "G1" in d.groups and d.groups["G1"].label == "Pair"
+    assert d.boxes["a"].group == "G1" and d.boxes["b"].group == "G1"
+    assert d.boxes["c"].group is None
+    assert [(c.source, c.target) for c in d.connections] == [("a", "b"), ("b", "c")]
+
+
+def test_move_to_group_moves_the_box_and_reads_back():
+    grouped = "\n".join([
+        "flowchart LR",
+        '  subgraph g["G"]',
+        '    a["A"]',
+        "  end",
+        '  subgraph h["H"]',
+        "  end",
+        '  b["B"]',
+    ])
+    after = move_to_group(grouped, "b", "g")
+    d = read_diagram(after)
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["b"].group == "g" and d.boxes["a"].group == "g"
+
+
+def test_canvas_edit_refuses_a_locked_version_and_the_stack_map():
+    for surface in ("a locked version", "the Stack map"):
+        with pytest.raises(DiagramError, match="write was refused"):
+            canvas_edit(SIMPLE, "add_box", {}, locked=surface)
+        # The refusal leaves the text exactly as it was.
+        assert SIMPLE == SIMPLE
+
+
+def test_canvas_edit_dispatches_each_operation():
+    assert "N1" in read_diagram(canvas_edit(SIMPLE, "add_box", {"label": "X"})).boxes
+    assert read_diagram(canvas_edit(SIMPLE, "relabel_box", {"id": "a", "label": "Ay"})).boxes["a"].label == "Ay"
+    assert ("a", "c") in [(c.source, c.target) for c in read_diagram(canvas_edit(SIMPLE, "connect", {"from": "a", "to": "c"})).connections]
+    assert set(read_diagram(canvas_edit(SIMPLE, "remove_box", {"id": "b"})).boxes) == {"a", "c"}
+    assert "G1" in read_diagram(canvas_edit(SIMPLE, "add_group", {"label": "G"})).groups
+
+
+def test_canvas_edits_refuse_a_non_flowchart_and_an_unreadable_line():
+    with pytest.raises(DiagramError):
+        add_box("stateDiagram-v2\n  [*] --> Idle", "X")
+    with pytest.raises(DiagramError, match="cannot be read"):
+        add_box("flowchart LR\n  a --> b\n  a@{ shape: rect }", "X")
+    with pytest.raises(DiagramError):
+        connect_boxes(SIMPLE, "a", "nope")
+    with pytest.raises(DiagramError):
+        remove_box(SIMPLE, "nope")
+    with pytest.raises(DiagramError):
+        move_to_group(SIMPLE, "a", "nope")

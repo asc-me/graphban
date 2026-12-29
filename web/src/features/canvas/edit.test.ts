@@ -1,0 +1,125 @@
+import { describe, expect, it } from "vitest";
+
+import { readCanvasDiagram } from "@/lib/canvas/read";
+import {
+  canvasAddBox,
+  canvasAddGroup,
+  canvasConnect,
+  canvasMoveToGroup,
+  canvasRemoveBox,
+  canvasRenameBox,
+} from "@/lib/diagram-edit";
+
+const SIMPLE = [
+  "flowchart LR",
+  '  a["A"]',
+  '  b["B"]',
+  '  c["C"]',
+  "  a --> b",
+  "  b --> c",
+  '  %% flow "f"',
+  "  %%   1. a > b: a step",
+].join("\n");
+
+function boxes(source: string) {
+  const diagram = readCanvasDiagram(source);
+  if (!diagram) throw new Error("diagram did not read");
+  return diagram;
+}
+
+function changedLines(before: string, after: string): number[] {
+  const old = before.split("\n");
+  const next = after.split("\n");
+  const out: number[] = [];
+  for (let i = 0; i < Math.max(old.length, next.length); i++) {
+    if (old[i] !== next[i]) out.push(i + 1);
+  }
+  return out;
+}
+
+describe("GRPH-3250 editing on the canvas — each edit writes text that reads back", () => {
+  it("add writes a box that reads back and leaves every other line", () => {
+    const after = canvasAddBox(SIMPLE, "Fresh");
+    const diagram = boxes(after);
+    expect(diagram.boxes.N1).toMatchObject({ label: "Fresh" });
+    expect(Object.keys(diagram.boxes).filter((id) => id !== "N1")).toEqual(["a", "b", "c"]);
+    expect(diagram.connections.map((c) => [c.from, c.to])).toEqual([["a", "b"], ["b", "c"]]);
+    expect(after.split("\n").slice(0, -1)).toEqual(SIMPLE.split("\n"));
+  });
+
+  it("add into a group reads back in that group", () => {
+    const grouped = ["flowchart LR", '  subgraph g["G"]', '    a["A"]', "  end", '  b["B"]'].join("\n");
+    const diagram = boxes(canvasAddBox(grouped, "Inside", "g"));
+    expect(diagram.boxes.N1.group).toBe("g");
+    expect(diagram.boxes.b.group).toBeNull();
+  });
+
+  it("rename changes only the label line and reads back", () => {
+    const after = canvasRenameBox(SIMPLE, "b", "Bee");
+    const diagram = boxes(after);
+    expect(diagram.boxes.b.label).toBe("Bee");
+    expect(diagram.boxes.a.label).toBe("A");
+    expect(diagram.boxes.c.label).toBe("C");
+    expect(diagram.connections.map((c) => [c.from, c.to])).toEqual([["a", "b"], ["b", "c"]]);
+    expect(changedLines(SIMPLE, after)).toEqual([3]);
+  });
+
+  it("connect appends one connection that reads back", () => {
+    const after = canvasConnect(SIMPLE, "a", "c");
+    const diagram = boxes(after);
+    expect(diagram.connections.map((c) => [c.from, c.to])).toEqual([["a", "b"], ["b", "c"], ["a", "c"]]);
+    expect(after.split("\n").slice(0, -1)).toEqual(SIMPLE.split("\n"));
+  });
+
+  it("remove removes the box and its connections but leaves the flow step", () => {
+    const after = canvasRemoveBox(SIMPLE, "b");
+    const diagram = boxes(after);
+    expect(Object.keys(diagram.boxes).sort()).toEqual(["a", "c"]);
+    expect(diagram.connections).toEqual([]);
+    // The flow step that used b is left as written, not shortened.
+    expect(diagram.flows[0].steps[0]).toMatchObject({ from: "a", to: "b" });
+    expect(after).toContain("%%   1. a > b: a step");
+  });
+
+  it("remove keeps a neighbor defined on the same line", () => {
+    const source = 'flowchart LR\n  a["A"] --> b["B"]\n  b --> c["C"]';
+    const diagram = boxes(canvasRemoveBox(source, "b"));
+    expect(Object.keys(diagram.boxes).sort()).toEqual(["a", "c"]);
+    expect(diagram.boxes.a.label).toBe("A");
+    expect(diagram.boxes.c.label).toBe("C");
+    expect(diagram.connections).toEqual([]);
+  });
+
+  it("add group takes its members and reads back", () => {
+    const diagram = boxes(canvasAddGroup(SIMPLE, "Pair", ["a", "b"]));
+    expect(diagram.groups.G1).toMatchObject({ label: "Pair" });
+    expect(diagram.boxes.a.group).toBe("G1");
+    expect(diagram.boxes.b.group).toBe("G1");
+    expect(diagram.boxes.c.group).toBeNull();
+    expect(diagram.connections.map((c) => [c.from, c.to])).toEqual([["a", "b"], ["b", "c"]]);
+  });
+
+  it("move to a group moves the box and reads back", () => {
+    const grouped = [
+      "flowchart LR",
+      '  subgraph g["G"]',
+      '    a["A"]',
+      "  end",
+      '  subgraph h["H"]',
+      "  end",
+      '  b["B"]',
+    ].join("\n");
+    const diagram = boxes(canvasMoveToGroup(grouped, "b", "g"));
+    expect(diagram.boxes.b.group).toBe("g");
+    expect(diagram.boxes.a.group).toBe("g");
+  });
+
+  it("an edit that cannot find its target leaves the text as it was", () => {
+    expect(canvasRenameBox(SIMPLE, "nope", "X")).toBe(SIMPLE);
+    expect(canvasConnect(SIMPLE, "a", "nope")).toBe(SIMPLE);
+    expect(canvasRemoveBox(SIMPLE, "nope")).toBe(SIMPLE);
+    expect(canvasMoveToGroup(SIMPLE, "a", "nope")).toBe(SIMPLE);
+    expect(canvasAddBox(SIMPLE, "X", "nope")).toBe(SIMPLE);
+    expect(canvasAddBox("not a diagram", "X")).toBe("not a diagram");
+  });
+});
