@@ -427,13 +427,12 @@ export function DiagramCanvas({
       return diagram.groups[parent]?.label ?? parent;
     }
     if (showBy === "kind") {
-      // The first step that lands on this box names its kind; a followed flow reads alone.
+      // A step's kind names the box it arrives at; a source reads a kind only when some
+      // step arrives there too. A followed flow reads alone.
       for (const item of flow ? [flow] : diagram.flows) {
         for (const s of item.steps) {
           if (!s.kind) continue;
-          if (representative(diagram, s.from, closed) === id || representative(diagram, s.to, closed) === id) {
-            return s.kind;
-          }
+          if (representative(diagram, s.to, closed) === id) return s.kind;
         }
       }
     }

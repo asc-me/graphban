@@ -777,8 +777,28 @@ describe("GRPH-3252 user flows and logic flows", () => {
     render(<DiagramCanvas source={KINDS} />);
     await user.selectOptions(screen.getByLabelText("Show"), "kind");
     const canvas = screen.getByTestId("diagram-canvas");
-    expect(canvas.querySelector('[data-canvas-box="a"] [data-show-word="screen"]')).not.toBeNull();
+    // A step's kind names the box it arrives at: the form the person starts from reads
+    // no kind, the server the form submits to reads "screen", the inbox "email".
+    expect(canvas.querySelector('[data-canvas-box="a"] [data-show-word]')).toBeNull();
     expect(canvas.querySelector('[data-canvas-box="b"] [data-show-word="screen"]')).not.toBeNull();
     expect(canvas.querySelector('[data-canvas-box="c"] [data-show-word="email"]')).not.toBeNull();
+  });
+
+  it("a box only a step leaves reads no kind", async () => {
+    const user = userEvent.setup();
+    render(
+      <DiagramCanvas
+        source={[
+          "flowchart LR",
+          "  server[Server] --> inbox[Inbox]",
+          '  %% flow "Notify"',
+          "  %%   1. (email) server > inbox: Send the message",
+        ].join("\n")}
+      />,
+    );
+    await user.selectOptions(screen.getByLabelText("Show"), "kind");
+    const canvas = screen.getByTestId("diagram-canvas");
+    expect(canvas.querySelector('[data-canvas-box="server"] [data-show-word]')).toBeNull();
+    expect(canvas.querySelector('[data-canvas-box="inbox"] [data-show-word="email"]')).not.toBeNull();
   });
 });

@@ -339,7 +339,10 @@ function lanePack(
   const turns = columns.map(() => 0);
   const bandOf = new Map<string, number>();
   bands.forEach((band, i) => band.cells.forEach((cell) => bandOf.set(cell.id, i)));
-  let crossTurns = 0;
+  // Lines that turn in the gap after band `i`: one track each, as gapAfter sizes a
+  // column gap. A gap sized by every lane-changing line pushes the lanes apart by
+  // lanes times lines.
+  const laneTurns = bands.map(() => 0);
   for (const edge of lifted) {
     const a = columnOf.get(ranks.get(edge.from) ?? 0) ?? 0;
     const b = columnOf.get(ranks.get(edge.to) ?? 0) ?? 0;
@@ -349,7 +352,14 @@ function lanePack(
       turns[lo]++;
       if (hi - 1 > lo) turns[hi - 1]++;
     }
-    if (bandOf.get(edge.from) !== bandOf.get(edge.to)) crossTurns++;
+    const fa = bandOf.get(edge.from)!;
+    const fb = bandOf.get(edge.to)!;
+    if (fa !== fb) {
+      const first = Math.min(fa, fb);
+      const last = Math.max(fa, fb);
+      laneTurns[first]++;
+      if (last - 1 > first) laneTurns[last - 1]++;
+    }
   }
   const colAlong = columns.map((r) =>
     Math.max(...cells.filter((cell) => (ranks.get(cell.id) ?? 0) === r).map((cell) => alongOf(size.get(cell.id)!))),
@@ -367,15 +377,24 @@ function lanePack(
   const totalAlong = cursor;
 
   const gapCross = horizontal ? GAP_Y : GAP_X;
-  const laneGap = gapCross + crossTurns * TRACK;
+  const laneGapAfter = (i: number): number => gapCross + laneTurns[i] * TRACK;
   const place = (along: number, cross: number, alongSize: number, crossSize: number) =>
     horizontal
       ? { x: along, y: cross, w: alongSize, h: crossSize }
       : { x: cross, y: along, w: crossSize, h: alongSize };
 
+  // The canvas draws a group's title at the top left of its frame in every direction,
+  // so the title's room sits above the boxes, never along the flow: at the top of each
+  // band in TD, across the flow in LR/RL, and in BT the flip moves it to the top. The
+  // frame's along size is the extent along, so a flip leaves it at the margin.
+  const titled = bands.some((band) => band.lane !== null);
+  const titleAlong = titled && !horizontal && direction !== "BT" ? TITLE : 0;
+  const titleCross = titled && horizontal ? TITLE : 0;
+  const extentAlong = totalAlong + PAD * 2 + (titled && !horizontal ? TITLE : 0);
+
   const own: LaidBox[] = [];
   let laneCross = 0;
-  for (const band of bands) {
+  bands.forEach((band, bi) => {
     const stacks = columns.map((r) => band.cells.filter((cell) => (ranks.get(cell.id) ?? 0) === r));
     const stackCross = stacks.map(
       (stack) =>
@@ -383,25 +402,26 @@ function lanePack(
         Math.max(0, stack.length - 1) * gapCross,
     );
     const thickness = Math.max(0, ...stackCross) + PAD * 2;
+    const frameCross = thickness + (band.lane ? titleCross : 0);
     if (band.lane) {
-      own.push({ id: band.lane.id, ...place(0, laneCross, totalAlong + PAD * 2 + TITLE, thickness) });
+      own.push({ id: band.lane.id, ...place(0, laneCross, extentAlong, frameCross) });
     }
     stacks.forEach((stack, i) => {
-      let cross = laneCross + PAD;
+      let cross = laneCross + PAD + (band.lane ? titleCross : 0);
       for (const cell of stack) {
         const s = size.get(cell.id)!;
         const centering = (colAlong[i] - alongOf(s)) / 2;
         own.push({
           id: cell.id,
-          ...place(PAD + (band.lane ? TITLE : 0) + colStart[i] + centering, cross, alongOf(s), crossOf(s)),
+          ...place(PAD + titleAlong + colStart[i] + centering, cross, alongOf(s), crossOf(s)),
         });
         cross += crossOf(s) + gapCross;
       }
     });
-    laneCross += thickness + laneGap;
-  }
-  const width = horizontal ? totalAlong + PAD * 2 : laneCross - laneGap;
-  const height = horizontal ? laneCross - laneGap : totalAlong + PAD * 2;
+    laneCross += frameCross + (bi + 1 < bands.length ? laneGapAfter(bi) : 0);
+  });
+  const width = horizontal ? extentAlong : laneCross;
+  const height = horizontal ? laneCross : extentAlong;
 
   if (direction === "RL") for (const box of own) box.x = width - box.x - box.w;
   if (direction === "BT") for (const box of own) box.y = height - box.y - box.h;
