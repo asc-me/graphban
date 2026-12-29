@@ -945,3 +945,125 @@ describe("GRPH-3252 user flows and logic flows", () => {
     expect(canvas.querySelector('[data-canvas-box="inbox"] [data-show-word="email"]')).not.toBeNull();
   });
 });
+
+describe("GRPH-3307 box shapes", () => {
+  const SHAPED = [
+    "flowchart LR",
+    "  s([Start]) --> q{What should change?}",
+    "  q -->|yes| db[(Specs)]",
+    "  q -->|no| p[Plain step]",
+  ].join("\n");
+
+  const boxOf = (id: string) =>
+    screen.getByTestId("diagram-canvas").querySelector(`[data-canvas-box="${id}"]`)!;
+
+  function boundsOf(id: string) {
+    const rect = boxOf(id).querySelector("rect")!;
+    const at = (name: string) => Number(rect.getAttribute(name));
+    return { x: at("x"), y: at("y"), w: at("width"), h: at("height") };
+  }
+
+  function endsOf(from: string, to: string) {
+    const el = connections().find((c) => c.dataset.from === from && c.dataset.to === to)!;
+    const d = el.querySelector("path")!.getAttribute("d")!;
+    const nums = d.match(/-?[\d.]+/g)!.map(Number);
+    const pts: { x: number; y: number }[] = [];
+    for (let i = 0; i + 1 < nums.length; i += 2) pts.push({ x: nums[i], y: nums[i + 1] });
+    return { d, first: pts[0], last: pts[pts.length - 1] };
+  }
+
+  const near = (a: number, b: number) => Math.abs(a - b) < 0.011;
+
+  function onDiamond(p: { x: number; y: number }, b: { x: number; y: number; w: number; h: number }) {
+    return near(Math.abs(p.x - (b.x + b.w / 2)) / (b.w / 2) + Math.abs(p.y - (b.y + b.h / 2)) / (b.h / 2), 1);
+  }
+
+  function onCylinder(p: { x: number; y: number }, b: { x: number; y: number; w: number; h: number }) {
+    const e = Math.min(10, b.h / 4);
+    const cx = b.x + b.w / 2;
+    if (p.y >= b.y + e - 0.011 && p.y <= b.y + b.h - e + 0.011) return near(p.x, b.x) || near(p.x, b.x + b.w);
+    const yc = p.y < b.y + b.h / 2 ? b.y + e : b.y + b.h - e;
+    return near(((p.x - cx) / (b.w / 2)) ** 2 + ((p.y - yc) / e) ** 2, 1);
+  }
+
+  it("a decision, a database and a start or end are each drawn unlike a plain step, without color", () => {
+    render(<DiagramCanvas source={SHAPED} />);
+    const plain = boxOf("p").querySelector("rect")!;
+    expect(boxOf("p")).toHaveAttribute("data-shape", "rectangle");
+    expect(plain.getAttribute("rx")).toBe("6");
+
+    // The decision is a diamond whose corners sit on the midpoints of its box's sides.
+    expect(boxOf("q")).toHaveAttribute("data-shape", "diamond");
+    const diamond = boxOf("q").querySelector("polygon")!;
+    const q = boundsOf("q");
+    expect(diamond.getAttribute("points")).toBe(
+      `${q.x + q.w / 2},${q.y} ${q.x + q.w},${q.y + q.h / 2} ${q.x + q.w / 2},${q.y + q.h} ${q.x},${q.y + q.h / 2}`,
+    );
+    // Same paint as the plain step: the difference is the geometry, not a color.
+    expect(diamond.getAttribute("class")).toBe(plain.getAttribute("class"));
+    expect(diamond.getAttribute("fill")).toBeNull();
+
+    // The database is a cylinder: a path with elliptical caps, not a rectangle.
+    expect(boxOf("db")).toHaveAttribute("data-shape", "cylinder");
+    const cylinder = boxOf("db").querySelector("path")!;
+    expect(cylinder.getAttribute("d")).toContain("A ");
+    expect(boxOf("db").querySelector("rect")!.getAttribute("stroke")).toBe("none");
+
+    // The start or end is a stadium: a rect rounded to half its height, past the step's 6.
+    expect(boxOf("s")).toHaveAttribute("data-shape", "stadium");
+    const s = boundsOf("s");
+    expect(Number(boxOf("s").querySelector("rect")!.getAttribute("rx"))).toBe(s.h / 2);
+  });
+
+  it("the shape is part of each box's accessible name", () => {
+    render(<DiagramCanvas source={SHAPED} />);
+    expect(boxOf("q")).toHaveAttribute("aria-label", "What should change?, decision");
+    expect(boxOf("db")).toHaveAttribute("aria-label", "Specs, database");
+    expect(boxOf("s")).toHaveAttribute("aria-label", "Start, start or end");
+    expect(boxOf("p")).toHaveAttribute("aria-label", "Plain step");
+  });
+
+  it("lines meet the edge of each shape, not the corner of its box", () => {
+    render(<DiagramCanvas source={SHAPED} />);
+    const q = boundsOf("q");
+    const db = boundsOf("db");
+    const p = boundsOf("p");
+    const intoQ = endsOf("s", "q");
+    expect(onDiamond(intoQ.last, q)).toBe(true);
+    const intoDb = endsOf("q", "db");
+    expect(onDiamond(intoDb.first, q)).toBe(true);
+    expect(onCylinder(intoDb.last, db)).toBe(true);
+    const intoP = endsOf("q", "p");
+    expect(onDiamond(intoP.first, q)).toBe(true);
+    // The plain step keeps its rectangle edge.
+    expect(near(intoP.last.x, p.x)).toBe(true);
+  });
+
+  it("a self-loop on a decision stays a curve and meets the diamond at both ends", () => {
+    render(<DiagramCanvas source={["flowchart LR", "  q{Again?} -->|no| q"].join("\n")} />);
+    const q = boundsOf("q");
+    const loop = endsOf("q", "q");
+    expect(loop.d).toContain("C");
+    expect(onDiamond(loop.first, q)).toBe(true);
+    expect(onDiamond(loop.last, q)).toBe(true);
+  });
+
+  it("renaming a box on the canvas keeps its shape in the text", () => {
+    const writes: string[] = [];
+    render(<DiagramCanvas source={SHAPED} onSource={(next) => writes.push(next)} />);
+    fireEvent.click(boxOf("q"));
+    const input = screen.getByTestId("canvas-rename");
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "What to change" } });
+    fireEvent.blur(input);
+    expect(writes.at(-1)).toContain("q{What to change}");
+    expect(readCanvasDiagram(writes.at(-1)!)!.boxes.q).toMatchObject({ label: "What to change", shape: "diamond" });
+    fireEvent.click(boxOf("db"));
+    const dbInput = screen.getByTestId("canvas-rename");
+    fireEvent.focus(dbInput);
+    fireEvent.change(dbInput, { target: { value: "Specs store" } });
+    fireEvent.blur(dbInput);
+    expect(writes.at(-1)).toContain("db[(Specs store)]");
+    expect(readCanvasDiagram(writes.at(-1)!)!.boxes.db.shape).toBe("cylinder");
+  });
+});

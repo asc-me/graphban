@@ -140,7 +140,7 @@ describe("GRPH-3238 groups", () => {
 
   it("a box named by a connection inside a group joins that group", () => {
     const diagram = read("flowchart LR", "  a[A]", '  subgraph g["G"]', "    a --> b", "  end");
-    expect(diagram.boxes.a).toEqual({ id: "a", label: "A", group: "g" });
+    expect(diagram.boxes.a).toEqual({ id: "a", label: "A", group: "g", shape: "rectangle" });
     expect(diagram.groups.g.members).toEqual(["a", "b"]);
   });
 
