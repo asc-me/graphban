@@ -40,6 +40,25 @@ export function closedGroupOfStep(
   return from;
 }
 
+/**
+ * True when a step of the flow travels this drawn connection, in its direction.
+ * Both ends sitting in the flow is not enough: two boxes in the flow can hold a
+ * connection no step uses, and a step uses only the direction it writes.
+ */
+export function connectionInFlow(
+  diagram: CanvasDiagram,
+  flow: CanvasFlow,
+  from: string,
+  to: string,
+  closed: ReadonlySet<string>,
+): boolean {
+  return flow.steps.some(
+    (step) =>
+      representative(diagram, step.from, closed) === from &&
+      representative(diagram, step.to, closed) === to,
+  );
+}
+
 /** Step numbers that land on this drawn box, in the order the flow writes them. */
 export function numbersOnDrawn(
   diagram: CanvasDiagram,
