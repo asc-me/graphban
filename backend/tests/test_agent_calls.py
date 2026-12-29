@@ -277,6 +277,24 @@ def test_a_sweep_failure_is_counted_on_health(client, key, db, monkeypatch):
     assert client.get("/health").json()["agent_calls_sweep_failed"] == before + 1
 
 
+# ---- GRPH-3335: the sweep counter is per-test, not per-process --------------------------------
+
+
+def test_a_previous_test_leaves_the_counter_one_short_of_a_sweep(client, key):
+    """GRPH-3335, part 1 of 2: stand in for the earlier test in the same worker that recorded
+    SWEEP_EVERY - 1 calls. Defined immediately before the check below, so a serial run hands
+    it the dirty counter."""
+    _ok(_mcp(client, key, "search_items", {"query": "one real call"}))
+    calls_svc._inserts = calls_svc.SWEEP_EVERY - 1
+
+
+def test_the_sweep_counter_starts_at_zero_in_every_test():
+    """GRPH-3335, part 2 of 2: the autouse conftest reset zeroes the process-wide counter
+    before each test. Sabotage: remove `_reset_agent_call_counter` — a serial run reads
+    SWEEP_EVERY - 1 here, left by the test above."""
+    assert calls_svc._inserts == 0
+
+
 # ---- A14: retention -----------------------------------------------------------------------------
 
 def test_retention_sweeps_by_age(client, key, db, auth):

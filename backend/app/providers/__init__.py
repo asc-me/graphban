@@ -123,10 +123,13 @@ def build_extractor(provider: str = "stub", *, base_url: str = "", api_key: str 
 
         meta = registry.get(provider) or {}
         resolved = model or meta.get("chat_model", "")
+        # The extractor hides base_url on its inner chat, so getattr in metered finds
+        # nothing and the span records an empty endpoint. Pass it here, the same way
+        # model is passed: the span has to name where the extraction ran (GRPH-3309).
+        resolved_url = base_url or meta.get("base_url", "")
         return llm_meter.metered(
-            openai_compat.extractor(base_url or meta.get("base_url", ""), api_key, resolved,
-                                    meta.get("extra_body")),
-            provider=provider, model=resolved, project_id=project_id)
+            openai_compat.extractor(resolved_url, api_key, resolved, meta.get("extra_body")),
+            provider=provider, model=resolved, base_url=resolved_url, project_id=project_id)
     from app.providers import llm_meter
 
     return llm_meter.metered(StubExtractor(), provider="stub", project_id=project_id)
