@@ -702,9 +702,10 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
     decides an exit asks the ledger whether that was read or assumed.
 
     `open_waits` is the project's open wait ids `_finish` already holds (GRPH-3325). A
-    blocker that names one is parked even when that wait has no `prd_id` and is absent
-    from this listing. None means the caller did not bring them; an empty list means it
-    looked and found none.
+    blocker that names one and is absent from this listing (the wait has no `prd_id`) is
+    read, and parks its dependent when the read says it is an open person wait. The list
+    names `wait:merge` waits too, so being in it parks nothing. None means the caller did
+    not bring them; an empty list means it looked and found none.
     """
     try:
         got = planner.call("search_items", prd_id=prd, fields="full", limit=10_000)
@@ -718,9 +719,8 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
     # attach_to_claim parks the work on a separate decision item. Index the open
     # person waits first so the dependent can precede its blocker in the listing.
     # GRPH-3325. The wait's prd_id is whatever its filer passed, so it is often
-    # missing from this listing and the dependent stayed unfinished. Union the
-    # open wait ids the caller already holds. A listed row that is not a person
-    # wait (a wait:merge, a build item) is not promoted by that union.
+    # missing from this listing and the dependent stayed unfinished. A blocker the
+    # caller's open waits name is read; a listed row is judged by its own row.
     listed_ids: set[str] = set()
     person_wait_ids: set[str] = set()
     for row in rows:
@@ -728,13 +728,12 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
             continue
         item_id = str(row["id"])
         listed_ids.add(item_id)
-        if (row.get("status") == "blocked"
-                and watcher_mod.person_wait(row) in PERSON_WAIT_TAGS):
+        if _open_person_wait(row):
             person_wait_ids.add(item_id)
-    outside = _person_ids_in_open_waits(open_waits or [])
-    person_wait_ids |= outside - listed_ids
     items = []
     unread: list[dict] = []
+    person_wait_ids |= _person_waits_outside(
+        planner, rows, _ids_in_open_waits(open_waits or []) - listed_ids, unread)
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -782,12 +781,21 @@ PERSON_WAIT_TAGS = frozenset(
 _ITEM_ID = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
 
 
-def _person_ids_in_open_waits(lines: list[str]) -> set[str]:
-    """Item ids in the open-wait lines `_finish` already holds (GRPH-3325).
+def _open_person_wait(row: dict) -> bool:
+    """Whether this row is a blocked item waiting on a person. A `wait:merge` is not."""
+    return (row.get("status") == "blocked"
+            and watcher_mod.person_wait(row) in PERSON_WAIT_TAGS)
 
-    `wait_mod.ids` contributes a bare id. A refusal that found the wait after the
-    listing contributes `GRPH-1: wait:decision …`. A review-wait line names no
-    person-wait tag, and a `wait:merge` line is a merge, so neither parks a dependent.
+
+def _ids_in_open_waits(lines: list[str]) -> set[str]:
+    """Item ids the open-wait lines `_finish` holds may name as a person wait (GRPH-3325).
+
+    These are candidates, not person waits. `wait_mod.ids` contributes a bare id for
+    EVERY wait tag, `wait:merge` included, so a bare id says only "an open wait". A
+    refusal that found the wait after the listing contributes `GRPH-1: wait:decision …`.
+    A review-wait line names no person-wait tag and a `wait:merge` line is a merge, so
+    neither is a candidate. `_person_waits_outside` reads each candidate before it parks
+    anything.
     """
     found: set[str] = set()
     for line in lines:
@@ -801,6 +809,41 @@ def _person_ids_in_open_waits(lines: list[str]) -> set[str]:
         head = head.strip()
         if _ITEM_ID.fullmatch(head) and any(tag in rest for tag in PERSON_WAIT_TAGS):
             found.add(head)
+    return found
+
+
+def _person_waits_outside(planner: Graphban, rows: list, candidates: set[str],
+                          unread: list[dict]) -> set[str]:
+    """The `candidates` a read says are open person waits (GRPH-3325).
+
+    `candidates` are open-wait ids outside the PRD listing, so no listed row says what
+    kind of wait each is. An unlisted `wait:merge` parked its dependent when the id alone
+    was trusted. Each one that a blocked row of this PRD names as its blocker is read
+    once, and counts only when the read shows a blocked item carrying a person-wait tag.
+
+    A read that fails parks nothing: the dependent stays unfinished, as it was before
+    this read existed. One the server never answered is appended to `unread`, naming the
+    dependents, so the exit says the read is missing and not that the work is stuck.
+    """
+    dependents: dict[str, list[str]] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") != "blocked":
+            continue
+        blocker = str(row.get("blocker") or "")
+        if blocker in candidates:
+            dependents.setdefault(blocker, []).append(str(row.get("id") or ""))
+    found: set[str] = set()
+    for blocker, items in dependents.items():
+        try:
+            got = planner.call("get_item_details", id=blocker)
+        except ServerUnreachable as exc:
+            unread.append({"read": f"get_item_details({blocker})",
+                           "items": [i for i in items if i], "error": str(exc)})
+            continue
+        except (ToolFailed, NotPermitted):
+            continue
+        if isinstance(got, dict) and _open_person_wait(got):
+            found.add(blocker)
     return found
 
 

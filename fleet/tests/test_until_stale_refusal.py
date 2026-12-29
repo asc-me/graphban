@@ -232,15 +232,116 @@ def test_a_review_wait_line_does_not_park_the_item_it_names():
 
 
 def test_a_listed_merge_wait_id_does_not_park_its_dependent():
+    """The listing's own row says it is a merge wait: no read, and no parking."""
     rows = {
-        "GRPH-3309": _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-W1"),
-        "GRPH-W1": _item("GRPH-W1", "blocked", prd_id=PRD, tags=["wait:merge"]),
+        "GRPH-3309": _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3399"),
+        "GRPH-3399": _item("GRPH-3399", "blocked", prd_id=PRD, tags=["wait:merge"]),
     }
     server = FakeServer(list(rows.values()), rows)
-    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-W1"])
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3399"])
 
     assert report.reason == "stuck" and report.exit == 1
     assert "GRPH-3309" in {row["item"] for row in report.stuck}
+    assert "GRPH-3399" not in server.detail_calls, "a listed wait is judged by its row"
+
+
+def test_a_merge_wait_outside_the_prd_does_not_park_its_dependent():
+    """`wait_mod.ids` returns a bare id for every wait tag, `wait:merge` included, so the
+    id being among the open waits says nothing about a person. The blocker is read."""
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3399")
+    server = FakeServer([row], {
+        "GRPH-3309": row,
+        "GRPH-3399": _item("GRPH-3399", "blocked", tags=["wait:merge"]),
+    })
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3399"])
+
+    assert report.reason == "stuck" and report.exit == 1
+    assert report.stuck == [{"item": "GRPH-3309", "reason": "not ready: blocked: GRPH-3399"}]
+    assert server.detail_calls.count("GRPH-3399") == 1
+
+
+def test_an_answered_decision_outside_the_prd_does_not_park_its_dependent():
+    """An answered decision is no longer waiting on a person: the dependent is stuck."""
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3320")
+    server = FakeServer([row], {
+        "GRPH-3309": row,
+        "GRPH-3320": _item("GRPH-3320", "blocked", tags=["wait:decision"],
+                           decision={"answer": "use the v2 schema"}),
+    })
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3320"])
+
+    assert report.reason == "stuck" and report.exit == 1
+    assert report.stuck[0]["item"] == "GRPH-3309"
+
+
+def test_a_closed_wait_outside_the_prd_does_not_park_its_dependent():
+    """The caller's wait ids were listed earlier in the pass. The read is the current state."""
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3320")
+    server = FakeServer([row], {
+        "GRPH-3309": row,
+        "GRPH-3320": _item("GRPH-3320", "done", tags=["wait:decision"]),
+    })
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3320"])
+
+    assert report.reason == "stuck" and report.exit == 1
+    assert report.stuck[0]["item"] == "GRPH-3309"
+
+
+def test_two_dependents_of_one_outside_decision_cost_one_read():
+    rows = [_item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3320"),
+            _item("GRPH-3310", "blocked", prd_id=PRD, blocker="GRPH-3320")]
+    server = FakeServer(rows, {
+        "GRPH-3320": _item("GRPH-3320", "blocked", tags=["wait:decision"])})
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3320"])
+
+    assert report.reason == "idle-with-waits" and report.exit == 0
+    assert report.stuck is None
+    assert server.detail_calls.count("GRPH-3320") == 1
+
+
+def test_an_open_wait_no_prd_item_is_blocked_on_is_not_read():
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="waiting on CI")
+    server = FakeServer([row], {"GRPH-3309": row})
+    _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3320", "GRPH-3399"])
+
+    assert server.detail_calls == []
+
+
+class _WaitReadFails(FakeServer):
+    """The listing answers; the read of one wait does not."""
+
+    def __init__(self, items, details, wait: str, error: Exception):
+        super().__init__(items, details)
+        self.wait, self.error = wait, error
+
+    def call(self, tool, /, **kw):
+        if tool == "get_item_details" and kw.get("id") == self.wait:
+            self.detail_calls.append(self.wait)
+            raise self.error
+        return super().call(tool, **kw)
+
+
+def test_an_outside_wait_the_server_refused_to_show_does_not_park_its_dependent():
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3320")
+    server = _WaitReadFails([row], {"GRPH-3309": row}, "GRPH-3320",
+                            ToolFailed("get_item_details", "not_found", "no such item"))
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3320"])
+
+    assert report.reason == "stuck" and report.exit == 1
+    assert report.stuck == [{"item": "GRPH-3309", "reason": "not ready: blocked: GRPH-3320"}]
+
+
+def test_an_outside_wait_the_server_never_answered_for_is_unread_not_stuck():
+    """No answer is not "a merge wait". The exit names the read it is missing."""
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3320")
+    server = _WaitReadFails([row], {"GRPH-3309": row}, "GRPH-3320",
+                            ServerUnreachable("timed out"))
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3320"])
+
+    assert report.reason == "server_unreachable" and report.exit == 1
+    assert report.stuck is None
+    body = json.dumps(report.as_json())
+    assert "get_item_details(GRPH-3320)" in body and "GRPH-3309" in body
 
 
 def test_a_listed_decision_needs_no_second_lookup_or_duplicate_entry():
