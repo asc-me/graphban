@@ -30,7 +30,7 @@ from typing import Any, Callable
 from . import seat as seat_mod
 from . import observe
 from .hostos import (CHILD_MARKER_ENV, WINDOWS, ProcessTree, is_owner_only, pid_is_alive,
-                     pid_is_zombie, process_start_token, spawn_kwargs)
+                     pid_is_zombie, process_identity_match, process_start_token, spawn_kwargs)
 from .progress import Output
 from . import shim as shim_mod
 from .seat import Seat
@@ -95,14 +95,15 @@ ZOMBIE_RECHECK_SECONDS = 5.0
 class AttachedProcess:
     """A pid another supervisor spawned, duck-typed as `Popen` for `stop` / `running`.
 
-    P30 D7. The original `Popen` died with the previous supervisor. `poll` is false
-    while the pid is alive AND the start token still matches — a reused pid is dead
-    to us, not ours to signal.
+    P30 D7. The original `Popen` died with the previous supervisor. A live pid stays
+    running while its token or marker matches, or identity is unknown. A reused pid
+    is dead to us, not ours to signal (GRPH-3298).
     """
 
-    def __init__(self, pid: int, start_token: str | None) -> None:
+    def __init__(self, pid: int, start_token: str | None, *, marker: str = "") -> None:
         self.pid = pid
         self._token = start_token
+        self._marker = marker
         self.returncode: int | None = None
         #: `waitpid` said this pid is not our child, so only `ps` can see it as a zombie.
         self._not_ours = False
@@ -124,9 +125,13 @@ class AttachedProcess:
             self.returncode = 0
             return 0
         now = process_start_token(self.pid)
-        if self._token and now is not None and now != self._token:
+        # A false exit drops the child from the keep list and sweeps its helpers.
+        match = process_identity_match(self.pid, self._token, now, self._marker)
+        if match is False:
             self.returncode = 0
             return 0
+        if match is True and now:
+            self._token = now
         return None
 
     def _reap(self) -> int | None:

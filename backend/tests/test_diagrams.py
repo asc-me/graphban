@@ -854,6 +854,69 @@ def test_remove_box_keeps_label_arrow_and_linkstyle_of_the_connections_that_stay
     assert [(c.source, c.target, c.label) for c in d.connections] == [("a", "c", "no")]
 
 
+# ---- GRPH-3262 (PRD-156 "Specs and PRDs"): the type tag must fit the drawing ----
+from app.services.diagrams import idea_only_blocks  # noqa: E402
+
+
+def _mm(inner):
+    return "```mermaid\n" + inner + "```\n"
+
+
+FLOW = "flowchart LR\n  A-->B\n"
+MINDMAP = "mindmap\n  root((x))\n"
+
+
+def test_a_flowchart_tagged_user_flow_can_be_a_spec():
+    assert idea_only_blocks(_mm("%% type: user-flow\n" + FLOW)) == []
+
+
+def test_no_tag_freeform_and_unknown_tag_are_ideas():
+    # A missing tag is Freeform, never a spec type: each of these must be an idea.
+    assert idea_only_blocks(_mm(FLOW))
+    assert idea_only_blocks(_mm("%% type: freeform\n" + FLOW))
+    assert idea_only_blocks(_mm("%% type: bogus\n" + FLOW))
+
+
+def test_a_mind_map_is_always_an_idea_even_tagged_auth_flow():
+    assert idea_only_blocks(_mm(MINDMAP))
+    bad = idea_only_blocks(_mm("%% type: auth-flow\n" + MINDMAP))
+    assert bad and "auth-flow" in bad[0]["reason"] and "mind map" in bad[0]["reason"]
+
+
+def test_a_sketch_is_always_an_idea():
+    assert idea_only_blocks("```sketch\n" + SKETCH_OK + "\n```\n")
+
+
+def test_a_mixed_document_names_the_idea_only_block():
+    body = _mm("%% type: user-flow\n" + FLOW) + _mm(MINDMAP)
+    bad = idea_only_blocks(body)
+    assert len(bad) == 1 and bad[0]["block"] == 2 and bad[0]["drawing"] == "mindmap"
+
+
+def test_retagging_a_flowchart_needs_no_redraw():
+    # The same drawing is an idea as Freeform and a possible spec as User flow.
+    assert idea_only_blocks(_mm("%% type: freeform\n" + FLOW))
+    assert idea_only_blocks(_mm("%% type: user-flow\n" + FLOW)) == []
+
+
+def test_a_spec_type_tag_must_fit_the_drawing():
+    bad = idea_only_blocks(_mm("%% type: user-flow\nsequenceDiagram\n  A->>B: hi\n"))
+    assert bad and "does not fit" in bad[0]["reason"]
+    assert idea_only_blocks(_mm("%% type: auth-flow\nsequenceDiagram\n  A->>B: hi\n")) == []
+
+
+def test_prose_and_other_fences_are_not_gated():
+    assert idea_only_blocks("## Heading\nprose\n```python\nprint(1)\n```\n") == []
+    assert idea_only_blocks("") == [] and idea_only_blocks(None) == []
+
+
+def test_the_type_tag_is_read_and_a_second_type_is_a_problem():
+    assert read_diagram("%% type: user-flow\n" + FLOW).type_tag == "user-flow"
+    assert read_diagram(FLOW).type_tag is None
+    d = read_diagram("%% type: user-flow\n%% type: auth-flow\n" + FLOW)
+    assert any("second type" in p["reason"] for p in d.problems)
+
+
 # ---- GRPH-3252: `%% lane` is read with the same checks as `%% group`, marked a lane ----
 def test_a_lane_line_reads_as_a_group_marked_a_lane():
     d = read_diagram("\n".join([
