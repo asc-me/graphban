@@ -7,6 +7,7 @@ import {
   drawnInFlow,
   flowIds,
   groupsAround,
+  labelRect,
   layoutScene,
   numbersOnDrawn,
   readCanvasDiagram,
@@ -897,6 +898,7 @@ export function DiagramCanvas({
               );
             })}
           {layout.connections.map((edge, i) => {
+            const labelBox = edge.label ? labelRect(edge, edge.labelW) : null;
             const faded = Boolean(inFlow && (dimmed(edge.from) || dimmed(edge.to)));
             const onStep = Boolean(
               step &&
@@ -924,16 +926,27 @@ export function DiagramCanvas({
                 strokeWidth={1.5}
                 markerEnd={`url(#${markerId})`}
               />
-              {edge.label ? (
-                <text
-                  x={edge.labelX}
-                  y={edge.labelY}
-                  textAnchor={edge.labelAnchor}
-                  fontSize={10}
-                  className="fill-muted font-sans"
-                >
-                  {edge.label}
-                </text>
+              {edge.label && labelBox ? (
+                <>
+                  <rect
+                    x={labelBox.x}
+                    y={labelBox.y}
+                    width={labelBox.w}
+                    height={labelBox.h}
+                    rx={2}
+                    className="fill-bg"
+                    data-label-background=""
+                  />
+                  <text
+                    x={edge.labelX}
+                    y={edge.labelY}
+                    textAnchor={edge.labelAnchor}
+                    fontSize={10}
+                    className="fill-muted font-sans"
+                  >
+                    {edge.label}
+                  </text>
+                </>
               ) : null}
               {onStep ? (
                 <text

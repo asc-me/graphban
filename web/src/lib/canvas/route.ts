@@ -34,6 +34,34 @@ export interface RoutedLine {
 
 /** Distance between two tracks. */
 export const TRACK = 8;
+/** Height of the background drawn behind a connection label (fontSize 10 plus padding). */
+export const LABEL_H = 14;
+const LABEL_PAD_X = 3;
+const LABEL_TOP = 10;
+
+export interface LabelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * The background a label is drawn on: its text extent plus padding. The renderer
+ * fills it opaquely so a line passing behind the label cannot cross out the text.
+ */
+export function labelRect(
+  label: { labelX: number; labelY: number; labelAnchor: "start" | "middle" | "end" },
+  width: number,
+): LabelRect {
+  const left =
+    label.labelAnchor === "start"
+      ? label.labelX
+      : label.labelAnchor === "end"
+        ? label.labelX - width
+        : label.labelX - width / 2;
+  return { x: left - LABEL_PAD_X, y: label.labelY - LABEL_TOP, w: width + LABEL_PAD_X * 2, h: LABEL_H };
+}
 /**
  * Cost of laying a line on a track another line already uses. Removing this cost
  * lets two connections share a track, which a reader sees as a connection that
@@ -372,6 +400,83 @@ function placeParallelLabels(
       });
     });
   }
+}
+
+function rectsOverlap(a: LabelRect, b: LabelRect): boolean {
+  return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+function shifted(rect: LabelRect, dx: number, dy: number): LabelRect {
+  return { ...rect, x: rect.x + dx, y: rect.y + dy };
+}
+
+/**
+ * Keep label backgrounds off each other and off the boxes they would run up
+ * against. Labels are placed in text order; one that collides slides along its
+ * own line first, then steps across it, nearest place first. Open group frames
+ * are not obstacles — a label inside a frame is where it belongs.
+ */
+function separateLabels(
+  routes: (RoutedLine | null)[],
+  labelWidth: (index: number) => number,
+  boxes: Record<string, LaidBox>,
+): void {
+  const all = Object.values(boxes);
+  const blockers = all
+    .filter((box) => !all.some((other) => other.id !== box.id && contains(box, other)))
+    .map((box) => ({ x: box.x - 2, y: box.y - 2, w: box.w + 4, h: box.h + 4 }));
+  const placed: LabelRect[] = [];
+  const free = (rect: LabelRect, against: LabelRect[]): boolean =>
+    !against.some((other) => rectsOverlap(rect, other));
+  routes.forEach((route, index) => {
+    if (!route) return;
+    const width = labelWidth(index);
+    if (width <= 0) return;
+    const base = labelRect(route, width);
+    if (free(base, placed) && free(base, blockers)) {
+      placed.push(base);
+      return;
+    }
+    const seg = labelSegment(route.points);
+    const steep = seg ? isSteep(seg) : false;
+    const along = Math.max(TRACK, width / 2 + LABEL_PAD_X + 1);
+    const candidates: { rect: LabelRect; dist: number; slide: boolean }[] = [];
+    for (let k = 1; k <= 6; k++) {
+      for (const sign of [-1, 1]) {
+        candidates.push({
+          rect: shifted(base, steep ? 0 : sign * k * along, steep ? sign * k * along : 0),
+          dist: k * along,
+          slide: true,
+        });
+        candidates.push({
+          rect: shifted(base, steep ? sign * k * TRACK : 0, steep ? 0 : sign * k * TRACK),
+          dist: k * TRACK,
+          slide: false,
+        });
+      }
+    }
+    // Nearest place first, so a label stays beside its line; a slide along the
+    // line wins a tie with a step across it.
+    candidates.sort((p, q) => p.dist - q.dist || Number(q.slide) - Number(p.slide));
+    let chosen =
+      candidates.find(({ rect }) => free(rect, placed) && free(rect, blockers))?.rect ??
+      candidates.find(({ rect }) => free(rect, placed))?.rect;
+    // Crowded diagram: step up the page until a place is free of every label
+    // already placed. A box there is the lesser evil — the background still
+    // hides the line, and two labels over each other cannot be read at all.
+    for (let k = 7; k <= 500 && !chosen; k++) {
+      const rect = shifted(base, 0, -k * TRACK);
+      if (free(rect, placed) && free(rect, blockers)) chosen = rect;
+    }
+    for (let k = 7; k <= 500 && !chosen; k++) {
+      const rect = shifted(base, 0, -k * TRACK);
+      if (free(rect, placed)) chosen = rect;
+    }
+    chosen ??= base;
+    route.labelX += chosen.x - base.x;
+    route.labelY += chosen.y - base.y;
+    placed.push(chosen);
+  });
 }
 
 export function routeLoop(box: LaidBox, index: number): RoutedLine {
@@ -883,6 +988,7 @@ export function routeConnections(
   });
 
   placeParallelLabels(connections, routes);
+  separateLabels(routes, labelWidth, boxes);
 
   let liftX = 0;
   let liftY = 0;
@@ -892,7 +998,12 @@ export function routeConnections(
       liftX = Math.min(liftX, p.x);
       liftY = Math.min(liftY, p.y);
     }
-    if (route.labelAnchor === "end") liftX = Math.min(liftX, route.labelX - labelWidth(index));
+    const width = labelWidth(index);
+    if (width > 0) {
+      const rect = labelRect(route, width);
+      liftX = Math.min(liftX, rect.x);
+      liftY = Math.min(liftY, rect.y);
+    }
   });
   const dx = liftX < 8 ? 8 - liftX : 0;
   const dy = liftY < 8 ? 8 - liftY : 0;
