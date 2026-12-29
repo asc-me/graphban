@@ -620,9 +620,9 @@ def test_attached_process_does_not_read_an_unknown_token_as_exit(case, monkeypat
         proc.wait(timeout=5)
 
 
-def test_attached_process_still_exits_on_a_reused_pid(monkeypatch):
-    """The reuse check is not weakened: two comparable tokens that differ still mean the
-    pid was reused, and the adopted process is exited (not ours to signal)."""
+@pytest.mark.parametrize("marker", ["", "recorded-marker"])
+def test_attached_process_still_exits_on_a_reused_pid(monkeypatch, marker):
+    """A different token and no matching marker mean the pid was reused."""
     from gbfleet.spawn import AttachedProcess
 
     proc = subprocess.Popen(
@@ -631,7 +631,8 @@ def test_attached_process_still_exits_on_a_reused_pid(monkeypatch):
     )
     try:
         monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: "utc:different")
-        adopted = AttachedProcess(proc.pid, "utc:recorded")
+        monkeypatch.setattr("gbfleet.hostos.process_env_marker", lambda pid: "another-child")
+        adopted = AttachedProcess(proc.pid, "utc:recorded", marker=marker)
         assert adopted.poll() == 0
     finally:
         proc.kill()

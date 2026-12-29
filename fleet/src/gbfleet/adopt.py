@@ -19,8 +19,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .hostos import (pid_is_alive, pid_is_zombie, process_env_marker, process_start_token,
-                     restrict_to_owner, start_tokens_match)
+from .hostos import (pid_is_alive, pid_is_zombie, process_identity_match, process_start_token,
+                     restrict_to_owner)
 from .lock import LockState, sweep_hold
 from .observe import emit
 from .progress import Output
@@ -200,10 +200,8 @@ def classify(snap: Snapshot) -> Verdict:
     if not pid_is_alive(snap.pid):
         return Verdict(snap, "gone", "pid is not running")
     now = process_start_token(snap.pid)
-    match = start_tokens_match(snap.start_token, now)
+    match = process_identity_match(snap.pid, snap.start_token, now, snap.marker)
     if match is True:
-        return Verdict(snap, "attached")
-    if snap.marker and process_env_marker(snap.pid) == snap.marker:
         snap.start_token = now
         return Verdict(snap, "attached")
     if match is False:
@@ -321,7 +319,7 @@ def attach(snap: Snapshot) -> Child:
     """Rebuild a Child around a still-running pid. The original Popen is gone."""
     from .spawn import AttachedProcess
 
-    process = AttachedProcess(snap.pid, snap.start_token)
+    process = AttachedProcess(snap.pid, snap.start_token, marker=snap.marker)
     started_at = time.monotonic() - max(0.0, time.time() - (snap.started_wall or time.time()))
     log_dir = Path(snap.log_dir) if snap.log_dir else Path(snap.worktree)
     logs = [p for p in (log_dir / "stdout.log", log_dir / "stderr.log") if p.exists()]

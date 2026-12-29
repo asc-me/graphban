@@ -17,12 +17,13 @@ from gbfleet.adopt import Snapshot, UnadoptableFile, classify, load, save
 from gbfleet.hostos import spawn_kwargs
 from gbfleet.lock import RepoLocked, hold
 from gbfleet.spawn import Child
-from gbfleet.supervisor import Limits, up, watch_tick
+from gbfleet.supervisor import Limits, Wave, _reap_exited, up, watch_tick
 from gbfleet.worktree import create, registered_worktrees
 
 from tests.test_supervisor import _factory, _seats, _server
 from tests.test_worktree import (
-    _detached_server, _running, _sibling_waiting, _stop_leftovers, posix_only,
+    _child_with_server, _detached_server, _running, _sibling_waiting, _stop_leftovers,
+    posix_only,
 )
 
 
@@ -1141,6 +1142,63 @@ def test_recover_attaches_a_live_child_across_a_timezone_change(
         assert _running(child.pid)
     finally:
         _stop_leftovers(child)
+
+
+@posix_only
+@pytest.mark.parametrize("case", ["timezone", "failed_lookup", "different", "unreadable_marker"])
+def test_supervisor_keeps_the_adopted_child_and_its_detached_helper(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch, case: str
+):
+    """GRPH-3298: a false exit in poll lets the supervisor sweep both sessions."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    monkeypatch.setenv("TZ", "UTC")
+    marker = "adopted-child-marker"
+    proc, helper = _child_with_server(tree.path, tmp_path / "helper.pid", "sleep", marker)
+    try:
+        snap = _snap(tree, proc.pid)
+        snap.marker = marker
+        snap.start_token = hostos.process_start_token(proc.pid)
+        assert snap.start_token and snap.start_token.startswith("utc:")
+        save(adopt.children_path(git_repo, state), [snap])
+        monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+        monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+        assert hostos.process_start_token(proc.pid) == snap.start_token
+        recovered = adopt.recover(git_repo, workspace, state)
+        (child,) = recovered.children
+        assert child.running
+        # The helper may have published its pid before macOS exposes its environment.
+        deadline = time.monotonic() + 10
+        while hostos.process_env_marker(helper) is None:
+            if time.monotonic() > deadline:
+                pytest.fail("the helper environment never became readable")
+            time.sleep(0.02)
+        assert hostos.process_env_marker(proc.pid) == marker
+        assert hostos.process_env_marker(helper) == marker
+
+        signalled = []
+        monkeypatch.setattr(hostos, "end_pid", lambda pid, *args: signalled.append(pid))
+        monkeypatch.setattr("gbfleet.supervisor._publish", lambda *args, **kwargs: "")
+        wave = Wave(spawned=[child])
+        with monkeypatch.context() as reading:
+            if case == "failed_lookup":
+                reading.setattr("gbfleet.spawn.process_start_token", lambda pid: None)
+            elif case in ("different", "unreadable_marker"):
+                reading.setattr(
+                    "gbfleet.spawn.process_start_token", lambda pid: "utc:Mon Dec 28 10:00:00 2026"
+                )
+                if case == "unreadable_marker":
+                    reading.setattr(hostos, "process_env_marker", lambda pid: None)
+            _reap_exited(wave, wave.spawned)
+
+        assert not signalled
+        assert tree.path.exists()
+        assert not child.reaped
+        assert child.running
+        assert _running(proc.pid) and _running(helper)
+    finally:
+        _stop_leftovers(proc, helper)
 
 
 @posix_only

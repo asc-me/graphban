@@ -850,6 +850,27 @@ def start_tokens_match(recorded: str | None, current: str | None) -> bool | None
     return recorded == current
 
 
+def process_identity_match(
+    pid: int, recorded: str | None, current: str | None, marker: str
+) -> bool | None:
+    """Check a live pid at takeover and on later polls (GRPH-3298).
+
+    A matching token needs no environment read. Otherwise the child's unique marker
+    can still prove identity. If the environment is temporarily unreadable, leave
+    identity unknown rather than treating a changed reading as proof of reuse.
+    Windows has no environment reader and uses the creation token alone.
+    """
+    match = start_tokens_match(recorded, current)
+    if match is True or not marker or WINDOWS:
+        return match
+    carries = process_env_marker(pid)
+    if carries is None:
+        return None
+    if carries == marker:
+        return True
+    return match
+
+
 def process_has_controlling_tty(pid: int) -> bool | None:
     """Whether `pid` has a controlling terminal. None when the question cannot be asked.
 
