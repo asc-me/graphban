@@ -764,10 +764,21 @@ export function canvasConnect(body: string, from: string, to: string): string {
   return connectFlow(body, from, to);
 }
 
-/** The line without the box and the connections that touch it, or null to drop it. */
-function removeBoxFromLine(line: string, box: string): string | null {
+interface LeftOver {
+  text: string;
+  /** Set when the line is one box with no shape of its own: kept only if nothing else names it. */
+  bare: string | null;
+}
+
+/**
+ * What is left of a line without the box and the connections that touch it, as the lines
+ * to write in its place. A box taken from the middle of a chain leaves each side on a line
+ * of its own: two boxes with no connection between them are not a line Mermaid reads.
+ */
+function removeBoxFromLine(line: string, box: string): LeftOver[] {
   const trimmed = line.trim();
-  if (trimmed === "" || trimmed.startsWith("%%") || OPAQUE.test(trimmed)) return line;
+  const asWritten = [{ text: line, bare: null }];
+  if (trimmed === "" || trimmed.startsWith("%%") || OPAQUE.test(trimmed)) return asWritten;
   const pieces: { kind: "node" | "link"; id?: string; text: string; shape?: boolean }[] = [];
   let i = 0;
   while (i < line.length) {
@@ -782,7 +793,7 @@ function removeBoxFromLine(line: string, box: string): string | null {
       let text = op;
       if (line[j] === "|") {
         const end = line.indexOf("|", j + 1);
-        if (end < 0) return line;
+        if (end < 0) return asWritten;
         text = op + line.slice(j, end + 1);
         j = end + 1;
         while (line[j] === " ") j++;
@@ -792,7 +803,7 @@ function removeBoxFromLine(line: string, box: string): string | null {
       continue;
     }
     const idMatch = /^[A-Za-z_][\w-]*/.exec(line.slice(i));
-    if (!idMatch) return line;
+    if (!idMatch) return asWritten;
     const id = idMatch[0];
     let j = i + id.length;
     const shape = parseShapeAt(line, j);
@@ -813,64 +824,97 @@ function removeBoxFromLine(line: string, box: string): string | null {
     pieces.push({ kind: "node", id, text: nodeText, shape: hasShape });
     i = j;
   }
-  if (!pieces.some((p) => p.kind === "node" && p.id === box)) return line;
-  const hadShape = pieces.some((p) => p.kind === "node" && p.shape);
-  const out: string[] = [];
-  let prevKept = false;
+  if (!pieces.some((p) => p.kind === "node" && p.id === box)) return asWritten;
+  const indent = indentOf(line);
+  const out: LeftOver[] = [];
+  let run: string[] = [];
+  let nodes = 0;
+  let last = "";
   let pendingLink: string | null = null;
-  let emittedLink = false;
+  const flush = () => {
+    if (nodes === 1 && run[0] === last) out.push({ text: indent + run[0], bare: last });
+    else if (nodes > 0) out.push({ text: indent + run.join(" "), bare: null });
+    run = [];
+    nodes = 0;
+  };
   for (const piece of pieces) {
-    if (piece.kind === "node") {
-      if (piece.id === box) {
-        pendingLink = null;
-        prevKept = false;
-        continue;
-      }
-      if (pendingLink !== null && prevKept) {
-        out.push(pendingLink);
-        emittedLink = true;
-      }
-      out.push(piece.text);
-      prevKept = true;
-      pendingLink = null;
-    } else {
+    if (piece.kind === "link") {
       pendingLink = piece.text;
+      continue;
     }
+    if (piece.id === box) {
+      flush();
+      pendingLink = null;
+      continue;
+    }
+    if (nodes > 0 && pendingLink === null) flush();
+    if (nodes > 0 && pendingLink !== null) run.push(pendingLink);
+    run.push(piece.text);
+    nodes++;
+    last = piece.id ?? "";
+    pendingLink = null;
   }
-  if (out.length === 0) return null;
-  if (!hadShape && !emittedLink) return null;
-  const indent = line.slice(0, line.length - line.trimStart().length);
-  return indent + out.join(" ");
+  flush();
+  return out;
 }
 
+/**
+ * Remove a box and the connections that touch it. Every other box stays, with its label
+ * and shape, and every other connection stays as written. linkStyle numbers follow the
+ * connections that are left; a style for a removed connection goes with it.
+ */
 export function canvasRemoveBox(body: string, id: string): string {
   const diagram = readCanvasDiagram(body);
   if (!diagram || !diagram.boxes[id]) return body;
-  const out: string[] = [];
+  const lines = body.split("\n");
+  const scanned = blankFrontMatter(body).split("\n");
+  const flow = new Set(flowLineIndexes(scanned));
   const styleOrClick = new RegExp(`^(?:style|click)\\s+${escapeRe(id)}\\b`);
-  for (const line of body.split("\n")) {
-    const text = line.trim();
-    if (text.startsWith("%%")) {
-      if (/^%%\s*(?:group|lane)\b/.test(text)) {
-        const stripped = stripMember(line, id);
-        if (stripped !== null) out.push(stripped);
-      } else {
-        out.push(line);
-      }
-      continue;
+  // The connections in the order Mermaid numbers them, and whether each one stays.
+  const stays: boolean[] = [];
+  const kept: (LeftOver & { flow: boolean })[] = [];
+  lines.forEach((line, i) => {
+    const text = scanned[i].trim();
+    if (flow.has(i)) {
+      for (const edge of scanFlowLine(scanned[i])?.edges ?? []) stays.push(edge.from !== id && edge.to !== id);
+      for (const left of removeBoxFromLine(line, id)) kept.push({ ...left, flow: true });
+      return;
     }
-    if (styleOrClick.test(text)) continue;
-    if (/^class\s+/.test(text)) {
+    if (/^%%\s*(?:group|lane)\b/.test(text) || /^class\s+/.test(text)) {
       const stripped = stripMember(line, id);
-      if (stripped !== null) out.push(stripped);
+      if (stripped !== null) kept.push({ text: stripped, bare: null, flow: false });
+      return;
+    }
+    if (styleOrClick.test(text)) return;
+    kept.push({ text: line, bare: null, flow: false });
+  });
+
+  // A box that only this line named stays as a line of its own; one named elsewhere does not.
+  const named = new Set<string>();
+  for (const line of kept) {
+    if (!line.flow || line.bare !== null) continue;
+    for (const node of scanFlowLine(line.text)?.nodes ?? []) named.add(node.id);
+  }
+  const numbers: number[] = [];
+  let next = 0;
+  for (const alive of stays) numbers.push(alive ? next++ : -1);
+  const out: string[] = [];
+  for (const line of kept) {
+    if (line.bare !== null) {
+      if (named.has(line.bare)) continue;
+      named.add(line.bare);
+    }
+    const match = line.flow ? null : LINK_STYLE.exec(line.text);
+    if (!match) {
+      out.push(line.text);
       continue;
     }
-    if (text === "" || /^(?:classDef|subgraph|end|direction|accTitle|accDescr|linkStyle)\b/.test(text)) {
-      out.push(line);
-      continue;
-    }
-    const kept = removeBoxFromLine(line, id);
-    if (kept !== null) out.push(kept);
+    const left = match[2]
+      .split(",")
+      .map((n) => Number(n.trim()))
+      .map((n) => (n < numbers.length ? numbers[n] : n))
+      .filter((n) => n >= 0);
+    if (left.length > 0) out.push(match[1] + left.join(",") + match[3]);
   }
   return out.join("\n");
 }

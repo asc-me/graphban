@@ -292,8 +292,11 @@ export function DiagramCanvas({
 }) {
   const editable = Boolean(onSource) && !locked;
   // The one place a canvas edit becomes a write. A locked surface refuses it outright.
+  // The text this canvas wrote last: a source that is not it came from outside.
+  const ownWrite = React.useRef<string | null>(null);
   const commit = (next: string) => {
     if (!onSource || locked || next === source) return;
+    ownWrite.current = next;
     onSource(next);
   };
   const diagram = React.useMemo(() => readCanvasDiagram(source), [source]);
@@ -355,7 +358,15 @@ export function DiagramCanvas({
       setStepIndex(0);
       return null;
     });
-  }, [source, diagram]);
+    setRevealId((cur) => (cur && (boxIds.has(cur) || groupIdsNow.has(cur)) ? cur : null));
+    // An edit made here keeps the reader's search and overlay. Any other text is another
+    // picture, so they are cleared, as they were before the canvas could edit.
+    if (source !== ownWrite.current) {
+      setShowBy("");
+      setRevealId(null);
+      find.clear();
+    }
+  }, [source, diagram, find.clear]);
 
   React.useEffect(() => {
     if (!selected || !diagram?.boxes[selected]) {

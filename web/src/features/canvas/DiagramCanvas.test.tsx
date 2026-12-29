@@ -752,6 +752,25 @@ describe("GRPH-3250 editing on the canvas", () => {
     expect(writes).toEqual(['flowchart TD\n  a["Beta"]']);
   });
 
+  it("a source from outside clears the search and the overlay, and an edit made here keeps them", () => {
+    function Host({ other }: { other?: string }) {
+      const [source, setSource] = React.useState(GROUPED);
+      return <DiagramCanvas source={other ?? source} onSource={setSource} />;
+    }
+    const { rerender } = render(<Host />);
+    const show = screen.getByLabelText("Show") as HTMLSelectElement;
+    const findBox = screen.getByPlaceholderText("Find a box") as HTMLInputElement;
+    fireEvent.change(show, { target: { value: "group" } });
+    fireEvent.change(findBox, { target: { value: "A" } });
+    fireEvent.click(screen.getByTestId("canvas-add-box"));
+    expect(screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="N1"]')).toBeTruthy();
+    expect((screen.getByLabelText("Show") as HTMLSelectElement).value).toBe("group");
+    expect((screen.getByPlaceholderText("Find a box") as HTMLInputElement).value).toBe("A");
+    rerender(<Host other={EDIT} />);
+    expect((screen.getByLabelText("Show") as HTMLSelectElement).value).toBe("");
+    expect((screen.getByPlaceholderText("Find a box") as HTMLInputElement).value).toBe("");
+  });
+
   it("a stateful host keeps the rename input while a name with a space is typed", () => {
     function Host() {
       const [source, setSource] = React.useState(EDIT);

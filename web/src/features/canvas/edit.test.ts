@@ -455,3 +455,47 @@ describe("GRPH-3250 bounce: a rename writes only what the person changed", () =>
     expect(now.links).toEqual(["a b arrow_point normal yes "]);
   });
 });
+
+describe("GRPH-3250 bounce: a remove leaves text Mermaid still draws", () => {
+  it("a box taken from the middle of a chain leaves each side on its own line", async () => {
+    const after = canvasRemoveBox("flowchart TD\n  x[X] --> b[B] -.->|no| y{Y}\n  y ==> z", "b");
+    expect(after.split("\n")).toEqual(["flowchart TD", "  x[X]", "  y{Y}", "  y ==> z"]);
+    const now = await mermaidReads(after);
+    expect(now.boxes).toEqual(["x square X", "y diamond Y", "z undefined z"]);
+    expect(now.links).toEqual(["y z arrow_point thick  "]);
+  });
+
+  it("a box that only the removed connection named stays in the picture", async () => {
+    const after = canvasRemoveBox("flowchart TD\n  x --> b\n  b --> x\n  b --> y", "b");
+    expect(Object.keys(boxes(after).boxes).sort()).toEqual(["x", "y"]);
+    expect(after.split("\n")).toEqual(["flowchart TD", "  x", "  y"]);
+    expect((await mermaidReads(after)).boxes).toHaveLength(2);
+  });
+
+  it("the connections that stay keep their label, arrow and linkStyle", async () => {
+    const source = [
+      "flowchart TD",
+      "  a{Valid?} -->|yes| b[B]",
+      "  b -.-> c[C]",
+      "  a ==>|no| c",
+      "  linkStyle 0 stroke:red",
+      "  linkStyle 1,2 stroke:blue",
+    ].join("\n");
+    const after = canvasRemoveBox(source, "b");
+    expect(after.split("\n")).toEqual([
+      "flowchart TD",
+      "  a{Valid?}",
+      "  c[C]",
+      "  a ==>|no| c",
+      "  linkStyle 0 stroke:blue",
+    ]);
+    const now = await mermaidReads(after);
+    expect(now.boxes).toEqual(["a diamond Valid?", "c square C"]);
+    expect(now.links).toEqual(["a c arrow_point thick no stroke:blue;fill:none"]);
+  });
+
+  it("a box named like the diagram's direction does not touch the first line", () => {
+    const after = canvasRemoveBox("flowchart LR\n  LR[Left] --> b[B]", "LR");
+    expect(after).toBe("flowchart LR\n  b[B]");
+  });
+});
