@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DiagramCanvas, leave, specHrefWithBack } from "@/features/canvas/DiagramCanvas";
+import { pointsFromPath } from "@/lib/canvas";
 import { readCanvasDiagram } from "@/lib/canvas/read";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
 
@@ -24,6 +25,72 @@ afterEach(() => cleanup());
 
 function connections(): HTMLElement[] {
   return [...screen.getByTestId("diagram-canvas").querySelectorAll("[data-canvas-connection]")] as HTMLElement[];
+}
+
+/** The line for one connection. Paths live in the wire layer, ahead of every label. */
+function connectionPath(el: HTMLElement): Element {
+  const canvas = el.closest("[data-testid='diagram-canvas']") as HTMLElement;
+  const index = [...canvas.querySelectorAll("[data-canvas-connection]")].indexOf(el);
+  const path = canvas.querySelectorAll("[data-canvas-wires] > path")[index];
+  if (!path || path.tagName.toLowerCase() !== "path") throw new Error(`connection ${index} has no wire`);
+  return path;
+}
+
+/**
+ * Every connection's path, in list order. Falls back to a path nested in the connection
+ * so a renderer that paints path, rect and text per connection still has paths to order.
+ */
+function connectionPaths(root: ParentNode): Element[] {
+  const wires = [...root.querySelectorAll("[data-canvas-wires] > path")];
+  if (wires.length > 0) return wires;
+  return [...root.querySelectorAll("[data-canvas-connection] > path")];
+}
+
+/** A later connection's path paints before an earlier connection's label, not only before its own. */
+function expectPathsPaintBeforeLabels(root: ParentNode): void {
+  const paths = connectionPaths(root);
+  const groups = [...root.querySelectorAll("[data-canvas-connection]")];
+  expect(paths, "one path per connection").toHaveLength(groups.length);
+  expect(paths.length).toBeGreaterThan(1);
+  for (let j = 0; j < paths.length; j++) {
+    for (let i = 0; i < groups.length; i++) {
+      const label = groups[i].querySelector("[data-label-background], text");
+      if (!label) continue;
+      const follows = paths[j].compareDocumentPosition(label) & Node.DOCUMENT_POSITION_FOLLOWING;
+      expect(follows, `path ${j} paints before the label of connection ${i}`).not.toBe(0);
+    }
+  }
+}
+
+function labelBackgroundRect(el: Element): { x: number; y: number; w: number; h: number } {
+  return {
+    x: Number(el.getAttribute("x")),
+    y: Number(el.getAttribute("y")),
+    w: Number(el.getAttribute("width")),
+    h: Number(el.getAttribute("height")),
+  };
+}
+
+/** An orthogonal segment of a connection path runs through a label's background. */
+function pathHitsRect(d: string, rect: { x: number; y: number; w: number; h: number }): boolean {
+  const points = pointsFromPath(d);
+  const left = rect.x;
+  const right = rect.x + rect.w;
+  const top = rect.y;
+  const bottom = rect.y + rect.h;
+  for (let i = 0; i + 1 < points.length; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const horizontal = Math.abs(a.y - b.y) < 0.05;
+    const vertical = Math.abs(a.x - b.x) < 0.05;
+    if (horizontal && a.y >= top && a.y <= bottom && Math.max(a.x, b.x) > left && Math.min(a.x, b.x) < right) {
+      return true;
+    }
+    if (vertical && a.x >= left && a.x <= right && Math.max(a.y, b.y) > top && Math.min(a.y, b.y) < bottom) {
+      return true;
+    }
+  }
+  return false;
 }
 
 describe("GRPH-3238 canvas groups", () => {
@@ -114,7 +181,7 @@ describe("GRPH-3238 canvas groups", () => {
       "a>b:fails",
       "b>a:",
     ]);
-    const lines = connections().map((el) => el.querySelector("path")!.getAttribute("d"));
+    const lines = connections().map((el) => connectionPath(el).getAttribute("d"));
     expect(new Set(lines).size).toBe(3);
     // React reports two children with one key through console.error.
     expect(errors).not.toHaveBeenCalled();
@@ -132,8 +199,10 @@ describe("GRPH-3238 canvas groups", () => {
         continue;
       }
       expect(bg, `label "${text.textContent}" has a background`).not.toBeNull();
-      // The line is drawn first, then the background over it, then the text on top.
-      expect([...el.children].map((child) => child.tagName)).toEqual(["path", "rect", "text"]);
+      // The background covers the text. The line is not a child of this group: every
+      // path is painted in an earlier layer, including paths of later connections.
+      expect([...el.children].map((child) => child.tagName)).toEqual(["rect", "text"]);
+      expect(bg!.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
       expect(bg!.getAttribute("class")).toContain("fill-bg");
       const x = Number(bg!.getAttribute("x"));
       const y = Number(bg!.getAttribute("y"));
@@ -153,6 +222,76 @@ describe("GRPH-3238 canvas groups", () => {
     const [a, b] = backgrounds;
     const apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
     expect(apart, "the two label backgrounds do not overlap").toBe(true);
+    expectPathsPaintBeforeLabels(screen.getByTestId("diagram-canvas"));
+  });
+
+  // The first diagram of DOC-647c7c2dfe, the one a later connection's line runs through.
+  const REPORTED = [
+    "flowchart LR",
+    "  %% type: architecture",
+    '  %% flow "An hourly check"',
+    "  %%   1. checker > run: Asks for the live spec's expectations",
+    "  %%   2. run > specs: Reads the live version only",
+    "  %%   3. checker > product: Reads the facts, changes nothing",
+    "  %%   4. checker > run: Posts what it found",
+    '  %% flow "A difference that needs code"',
+    "  %%   1. run > line: A person releases one fix",
+    "  %%   2. build > line: Agents pick up the fix, build it and review it",
+    "  %%   3. build > product: A release is installed",
+    "  %%   4. checker > product: The next check sees it is fixed",
+    '  %% flow "The spec was wrong"',
+    "  %%   1. run > specs: A person accepts a corrected version",
+    "  subgraph server [One Graphban server]",
+    "    build[Build]",
+    "    run[Run]",
+    "    subgraph shared [Shared by both]",
+    "      specs[(Specs)]",
+    "      line[Maintenance line]",
+    "      rules[Rules]",
+    "      stack[Stack map]",
+    "      audit[People and history]",
+    "    end",
+    "  end",
+    "  subgraph site [Where the product runs]",
+    "    checker[Run checker]",
+    "    product[Live product]",
+    "  end",
+    "  build -->|writes and locks| specs",
+    "  build -->|takes fixes from| line",
+    "  build --> rules",
+    "  build --> audit",
+    "  run -->|reads the live version| specs",
+    "  run -->|adds released fixes| line",
+    "  run --> rules",
+    "  run --> stack",
+    "  run --> audit",
+    "  checker -->|expectations and results| run",
+    "  checker -->|reads only| product",
+    "  build -->|release| product",
+  ].join("\n");
+
+  it("paints later connections under earlier labels on the reported diagram", () => {
+    render(<DiagramCanvas source={REPORTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    expect(connections()).toHaveLength(12);
+    expectPathsPaintBeforeLabels(canvas);
+    // These two labels sit on lines that a later connection also uses. The background
+    // hides that line only when the later path is painted first.
+    for (const name of ["writes and locks", "takes fixes from"]) {
+      const group = connections().find((el) => el.textContent === name);
+      expect(group, name).toBeTruthy();
+      const bg = group!.querySelector("[data-label-background]")!;
+      const rect = labelBackgroundRect(bg);
+      const foreign = connectionPaths(canvas).filter(
+        (path) => path !== connectionPath(group!) && pathHitsRect(path.getAttribute("d") ?? "", rect),
+      );
+      expect(foreign.length, `${name} is crossed by another connection`).toBeGreaterThan(0);
+      for (const path of foreign) {
+        expect(path.compareDocumentPosition(bg) & Node.DOCUMENT_POSITION_FOLLOWING, name).not.toBe(0);
+        const text = group!.querySelector("text")!;
+        expect(path.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING, name).not.toBe(0);
+      }
+    }
   });
 });
 
@@ -917,7 +1056,7 @@ describe("GRPH-3252 user flows and logic flows", () => {
     const canvas = screen.getByTestId("diagram-canvas");
     const fromGroup = () => connections().filter((el) => el.dataset.from === "hold");
     const firstPoint = () => {
-      const d = fromGroup()[0].querySelector("path")!.getAttribute("d")!;
+      const d = connectionPath(fromGroup()[0]).getAttribute("d")!;
       const [x, y] = d.match(/-?[\d.]+/g)!.map(Number);
       return { x, y };
     };

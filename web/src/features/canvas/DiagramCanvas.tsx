@@ -536,6 +536,20 @@ export function DiagramCanvas({
     void root.requestFullscreen?.();
   };
   const showOverview = onlyPartVisible(view.viewport, width, height);
+  // SVG paints in document order. A path drawn after a label paints over it, so a later
+  // connection strikes through an earlier label when each connection draws its own line,
+  // background and text together. Every line is painted first; labels come after, as one layer.
+  const drawnConnections = layout.connections.map((edge, i) => {
+    const faded = Boolean(inFlow && (dimmed(edge.from) || dimmed(edge.to)));
+    const onStep = Boolean(
+      step &&
+        ((representative(diagram, step.from, closed) === edge.from &&
+          representative(diagram, step.to, closed) === edge.to) ||
+          (representative(diagram, step.from, closed) === edge.to &&
+            representative(diagram, step.to, closed) === edge.from)),
+    );
+    return { edge, i, faded, onStep, labelBox: edge.label ? labelRect(edge, edge.labelW) : null };
+  });
 
   return (
     <div
@@ -897,72 +911,69 @@ export function DiagramCanvas({
                 </g>
               );
             })}
-          {layout.connections.map((edge, i) => {
-            const labelBox = edge.label ? labelRect(edge, edge.labelW) : null;
-            const faded = Boolean(inFlow && (dimmed(edge.from) || dimmed(edge.to)));
-            const onStep = Boolean(
-              step &&
-                ((representative(diagram, step.from, closed) === edge.from &&
-                  representative(diagram, step.to, closed) === edge.to) ||
-                  (representative(diagram, step.from, closed) === edge.to &&
-                    representative(diagram, step.to, closed) === edge.from)),
-            );
-            return (
-            <g
-              // Two connections can join the same two boxes, so the place in the list is the key.
-              key={`${i}:${edge.from}->${edge.to}`}
-              data-canvas-connection=""
-              data-from={edge.from}
-              data-to={edge.to}
-              data-joined={edge.joined}
-              data-dimmed={faded ? "true" : undefined}
-              data-flow-step={onStep ? String(step!.number) : undefined}
-              opacity={faded ? 0.28 : 1}
-            >
+          <g data-canvas-wires="">
+            {drawnConnections.map(({ edge, i, faded }) => (
               <path
+                // Two connections can join the same two boxes, so the place in the list is the key.
+                key={`wire-${i}:${edge.from}->${edge.to}`}
                 d={edge.d}
                 fill="none"
                 className="stroke-fg-2"
                 strokeWidth={1.5}
                 markerEnd={`url(#${markerId})`}
+                opacity={faded ? 0.28 : undefined}
               />
-              {edge.label && labelBox ? (
-                <>
-                  <rect
-                    x={labelBox.x}
-                    y={labelBox.y}
-                    width={labelBox.w}
-                    height={labelBox.h}
-                    rx={2}
-                    className="fill-bg"
-                    data-label-background=""
-                  />
+            ))}
+          </g>
+          <g data-canvas-labels="">
+            {drawnConnections.map(({ edge, i, faded, onStep, labelBox }) => (
+              <g
+                key={`${i}:${edge.from}->${edge.to}`}
+                data-canvas-connection=""
+                data-from={edge.from}
+                data-to={edge.to}
+                data-joined={edge.joined}
+                data-dimmed={faded ? "true" : undefined}
+                data-flow-step={onStep ? String(step!.number) : undefined}
+                opacity={faded ? 0.28 : 1}
+              >
+                {edge.label && labelBox ? (
+                  <>
+                    <rect
+                      x={labelBox.x}
+                      y={labelBox.y}
+                      width={labelBox.w}
+                      height={labelBox.h}
+                      rx={2}
+                      className="fill-bg"
+                      data-label-background=""
+                    />
+                    <text
+                      x={edge.labelX}
+                      y={edge.labelY}
+                      textAnchor={edge.labelAnchor}
+                      fontSize={10}
+                      className="fill-muted font-sans"
+                    >
+                      {edge.label}
+                    </text>
+                  </>
+                ) : null}
+                {onStep ? (
                   <text
                     x={edge.labelX}
-                    y={edge.labelY}
-                    textAnchor={edge.labelAnchor}
-                    fontSize={10}
-                    className="fill-muted font-sans"
+                    y={edge.labelY - 12}
+                    textAnchor="middle"
+                    fontSize={11}
+                    className="fill-accent font-sans"
+                    data-flow-number={step!.number}
                   >
-                    {edge.label}
+                    {step!.number}
                   </text>
-                </>
-              ) : null}
-              {onStep ? (
-                <text
-                  x={edge.labelX}
-                  y={edge.labelY - 12}
-                  textAnchor="middle"
-                  fontSize={11}
-                  className="fill-accent font-sans"
-                  data-flow-number={step!.number}
-                >
-                  {step!.number}
-                </text>
-              ) : null}
-            </g>
-            );
-          })}
+                ) : null}
+              </g>
+            ))}
+          </g>
           {scene.boxes
             .filter((box) => box.kind === "box" || box.closed)
             .map((box) => {
