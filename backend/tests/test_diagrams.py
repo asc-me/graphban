@@ -518,6 +518,79 @@ def test_a_failed_closer_search_does_not_change_what_the_next_lines_read():
     assert sorted(d.boxes) == ["c", "e", "h", "j"]
 
 
+# ---- GRPH-3300: a long run of spaces with no colon or closing part must not be quadratic ----
+
+def _spaces_line(kind: str, n: int) -> str:
+    return ("subgraph x[" if kind == "subgraph" else f"%% {kind} x") + " " * n + "y"
+
+
+def _spaces_body(kind: str, n: int) -> str:
+    return "```mermaid\nflowchart LR\n  " + _spaces_line(kind, n) + "\n```\n"
+
+
+@pytest.mark.parametrize("kind,sizes", [("lane", (16000, 32000)), ("group", (16000, 32000)),
+                                        ("subgraph", (400, 800))])
+def test_doubling_a_space_run_with_no_colon_or_closer_does_not_quadruple_the_check(kind, sizes):
+    # The line must reach the pattern and be refused by it, or the timing is vacuous.
+    d = read_diagram("flowchart LR\n  " + _spaces_line(kind, 50))
+    if kind == "subgraph":
+        assert 2 in d.unread
+    else:
+        assert [p["line"] for p in d.problems] == [2]
+
+    def best(n: int) -> float:
+        body = _spaces_body(kind, n)
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            diagram_problems(body)
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    small, big = (best(n) for n in sizes)
+    # Linear growth doubles the time, quadratic quadruples it (the subgraph pattern
+    # was worse than quadratic). The sizes are chosen so each old pattern misses this
+    # bound by a wide margin; the floor absorbs scheduler noise at millisecond scale.
+    assert big < 3.0 * small + 0.02, (kind, small, big)
+
+
+@pytest.mark.parametrize("title,label", [
+    ('["Graphban server"]', "Graphban server"),
+    ('[  "Graphban server"  ]', "Graphban server"),
+    ("[Graphban server]", "Graphban server"),
+    ("[  Graphban server  ]", "Graphban server"),
+    ('["Graphban server]', "Graphban server"),
+    ('[Graphban server"]', "Graphban server"),
+    ('["Graphban" server]', 'Graphban" server'),
+    ('[" a "]', " a "),
+    ('[a" ]', "a"),
+    ('[a " ]', "a "),
+    ('[""]', "g"),
+    ('["]', "g"),
+    ("[]", "g"),
+    ("[a]b]", "a]b"),
+])
+def test_a_subgraph_title_keeps_its_spaces_and_quotes_as_before(title, label):
+    d = read_diagram(f"flowchart LR\n  subgraph g{title}\n    x[X]\n  end\n")
+    assert d.unread == [] and d.problems == []
+    assert d.groups["g"].label == label
+    assert d.boxes["x"].group == "g"
+
+
+def test_a_lane_or_group_line_with_extra_spaces_reads_the_same():
+    d = read_diagram("\n".join([
+        "flowchart LR",
+        "  a[A] --> b[B]",
+        '  %% lane  one  "One"  :  a , b',
+        '  %% group two "Two" : b',
+    ]))
+    assert d.unread == [] and d.problems == []
+    assert d.groups["one"].lane is True and d.groups["one"].label == "One"
+    assert d.groups["one"].members == ["a", "b"]
+    assert d.groups["two"].lane is False and d.groups["two"].members == ["b"]
+    assert d.boxes["a"].group == "one" and d.boxes["b"].group == "one"
+
+
 def test_diagram_problems_reports_a_malformed_section_line_with_its_line_number():
     body = "\n".join([
         "Intro",
