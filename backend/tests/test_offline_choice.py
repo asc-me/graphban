@@ -324,6 +324,60 @@ def test_confirm_model_clears_offline_so_the_scope_default_answers(client, auth,
     assert again.status_code == 200 and again.json()["offline"] is False
 
 
+# ---- beside the failover order (GRPH-3326) -------------------------------------------------
+
+
+def test_offline_stays_out_of_the_chain_an_unreachable_pointer_would_walk(db, project):
+    """GRPH-3326 walks an unreachable project or per-task pointer down to the default, then
+    the fallback. Offline is read before either pointer, so neither walk starts."""
+    default, fallback = _scope_default_and_fallback(db)
+    dead = _credential(db, "cred_dead", model="claude-dead")
+    platform_svc.set_project_roles(db, "p1", {"memory.judge": {"credential_id": dead.id}})
+    project.credential_id = dead.id
+    dead.state = "unreachable"
+    db.commit()
+
+    # Control: without Offline both walks land on the default, wrapped for failover.
+    for resolved in (platform_svc.resolve_chat(db, "p1"),
+                     platform_svc.resolve_role(db, "p1", "memory.judge")):
+        assert resolved.credential_id == default.id
+        assert resolved.fell_back_from == dead.id
+        assert isinstance(resolved.chat, failover.FailoverChat)
+
+    # `confirm`, not a credential write, so the dead pointers stay stored.
+    _choose_offline(db)
+
+    for resolved in (platform_svc.resolve_chat(db, "p1"),
+                     platform_svc.resolve_role(db, "p1", "memory.judge")):
+        assert resolved.source == "offline"
+        assert resolved.credential_id == "" and resolved.fell_back_from == ""
+        assert isinstance(resolved.chat, StubChat)
+    assert platform_svc.chat_reading(db, "p1") is None
+
+
+def test_the_reading_names_the_fallback_when_the_default_is_unusable(db, project):
+    """Settings and Quick start show the model that answers. With the default unreachable
+    and a usable fallback marked, that is the fallback (GRPH-3326) — the reading and the
+    resolver must agree, on a bare-flag project too."""
+    default, fallback = _scope_default_and_fallback(db)
+    default.state = "unreachable"
+    _bare_flag(db, project)
+
+    resolved = platform_svc.resolve_chat(db, "p1")
+    reading = platform_svc.chat_reading(db, "p1")
+
+    assert resolved.credential_id == fallback.id
+    assert resolved.fell_back_from == default.id
+    assert reading["id"] == fallback.id and reading["model"] == "claude-fallback"
+    assert reading["source"] == resolved.source == "deployment"
+
+    # No usable fallback: the unreachable default stays visible in both.
+    fallback.state = "unreachable"
+    db.commit()
+    assert platform_svc.resolve_chat(db, "p1").credential_id == default.id
+    assert platform_svc.chat_reading(db, "p1")["id"] == default.id
+
+
 # ---- what Offline does NOT cover -----------------------------------------------------------
 
 
