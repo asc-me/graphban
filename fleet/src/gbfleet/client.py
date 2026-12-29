@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import socket
 import ssl
 import threading
 import time
@@ -961,13 +962,23 @@ class Graphban:
             self.reads.forget_briefs()
 
     def post_seat_launch(self, code: str, launched: dict) -> dict | None:
-        """Record the vendor, model and tier about to run on this seat (GRPH-3117).
+        """Record the vendor, model, tier and host about to run on this seat (GRPH-3117).
 
         Never raises, as `post_attempt` does not: a server without the route, or a seat this
         key did not mint, leaves the child's own declaration as it was before.
+
+        GRPH-3348: this process is the program starting the child, so it knows the machine
+        and records it here — every launch post carries this host, whatever the caller knew
+        about the child. A hostname that cannot be read is left out, not guessed.
         """
-        return self._post(SEAT_LAUNCHES_PATH, {"enrolment_code": code, **launched},
-                          timeout=ATTEMPT_TIMEOUT)
+        try:
+            host = socket.gethostname().strip().replace("\n", "").replace("\r", "")[:128]
+        except OSError:
+            host = ""
+        payload = {"enrolment_code": code, **launched}
+        if host and "host" not in payload:
+            payload["host"] = host
+        return self._post(SEAT_LAUNCHES_PATH, payload, timeout=ATTEMPT_TIMEOUT)
 
     def post_surface(self, **payload: Any) -> dict | None:
         """The skill and MCP names a child on this machine would load.
@@ -1544,15 +1555,17 @@ class Graphban:
         return parsed
 
     def post_arbiter_try(self, *, wait: str, model: str, ended: str, detail: str = "",
-                         question_version: str = "", project_id: str = "", timeout: float = 20.0,
-                         strict: bool = False) -> dict | None:
+                         question_version: str = "", seat: str = "", project_id: str = "",
+                         timeout: float = 20.0, strict: bool = False) -> dict | None:
         """Record one arbiter child on its question (GRPH-3110), with the watcher's own key.
         None when it did not land, or with `strict` an ObservationRefused naming the status:
-        the watcher keeps the record and posts it next cycle unless the server refused it."""
+        the watcher keeps the record and posts it next cycle unless the server refused it.
+        `seat` is the id of the seat minted for that child (GRPH-3351), never its code: it is
+        how the server tells this child's "writing" from another attempt's."""
         project = project_id or self.project_id
         return self._post(ARBITER_TRIES_PATH.format(project=project),
                           {"wait": wait, "model": model, "ended": ended, "detail": detail,
-                           "question_version": question_version},
+                           "question_version": question_version, "seat": seat},
                           timeout=timeout, strict=strict)
 
     def post_gitlab_token(self, *, agent_id: str, drain: str = "", scope: str = "",

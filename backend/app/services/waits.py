@@ -349,6 +349,16 @@ def decision_dict(item: Item) -> dict | None:
         out["subject"] = d["subject"]
     if d.get("answer"):
         out["answer"] = d["answer"]
+    # GRPH-3351. The arbiter's live status on this question, derived on the read (version-current,
+    # unexpired, no saved recommendation): present only while an arbiter is working on it. The
+    # stored start lives in `decision`, which this shape otherwise keeps server-side.
+    from sqlalchemy.orm import object_session
+
+    from app.services import rulings as rulings_svc
+
+    working = rulings_svc.working_state(object_session(item), item)
+    if working:
+        out["arbiter_working"] = working
     return out
 
 
