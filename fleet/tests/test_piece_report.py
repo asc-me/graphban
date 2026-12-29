@@ -184,7 +184,7 @@ def test_the_watch_loop_and_both_reaps_look_at_the_pieces(monkeypatch):
 
     def child():
         return types.SimpleNamespace(worktree="w", branch="b", base="", adapter="claude",
-                                     running=False, reaped=False)
+                                     running=False, reaped=False, marker="")
 
     wave = types.SimpleNamespace(failures=[], partition=None)
     with pytest.raises(Stop):
