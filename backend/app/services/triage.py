@@ -494,7 +494,9 @@ def _blocker_facts(db, ctx, item: Item, b: dict, qs: str | None, holder: Item,
     if needs_you:
         view = "needs_you"
         if is_decision or human_step:
-            impact = alerts_svc.impact_of(drain_of(holder.prd_id), bool(holds_up))
+            # Only a question can hold up a drain. A person's step ranks by the tickets it blocks.
+            drain = drain_of(holder.prd_id) if own_question else "unknown"
+            impact = alerts_svc.impact_of(drain, bool(holds_up))
             group = {"drain_waiting": "drain", "blocks": "blocks"}.get(impact) \
                 or ("questions" if is_decision else "other")
         else:

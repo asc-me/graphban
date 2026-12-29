@@ -858,6 +858,10 @@ def test_needs_you_groups_order_and_rank_words(client, auth, db, triage_project)
     q_drain = question_blocking(asker_on(drained, "drained work"), "drain question?")
     q_two = _handed_question(db, project=pid, title="two tickets?")
     q_one = _handed_question(db, project=pid, title="one ticket?")
+    gate = _blocked_bare(db, "merge the PR", project=pid, tags=["wait:merge"])
+    merge_waiter = asker_on(drained, "work waiting for the merge")
+    links_svc.create_link(db, a=merge_waiter.id, b=gate.id, type_="dependency", project_id=pid)
+    items_svc.update_item(db, merge_waiter.id, status="blocked")
     for q, n in ((q_two, 2), (q_one, 1)):
         for i in range(n):
             t = asker_on(other, f"t {q.title} {i}")
@@ -875,9 +879,11 @@ def test_needs_you_groups_order_and_rank_words(client, auth, db, triage_project)
     assert ny[0]["id"] == q_drain.key and ny[0]["group"] == "drain"
     assert ny[0]["rank_reason"] == "holds up a drain"
     blocks = [r for r in ny if r.get("group") == "blocks"]
-    assert [r["id"] for r in blocks] == [q_two.key, q_one.key]  # most tickets first
+    assert [r["id"] for r in blocks] == [q_two.key, q_one.key, gate.key]  # most tickets first
     assert blocks[0]["rank_reason"] == "blocks 2 tickets"
     assert blocks[1]["rank_reason"] == "blocks 1 ticket"
+    assert blocks[2]["rank_reason"] == "blocks 1 ticket"
+    assert blocks[2]["next_step"] == "You do the merge"
     qs = [r for r in ny if r.get("group") == "questions"]
     assert [r["id"] for r in qs] == [q_old.key, q_new.key]  # oldest first
     assert qs[0]["rank_reason"] == "a question for you"

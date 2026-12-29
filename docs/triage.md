@@ -15,10 +15,11 @@ in no view). Each view shows its count.
 
 Needs you is grouped, highest priority first: **Holding up a drain**, **Holding up other
 work** (most tickets first), **Other questions**, **Everything else for you**. Oldest first
-within a group. The priority rule is the bell's own: a live or scheduled drain waiting on the
-PRD, else a ticket blocked on the wait, else a plain question — one function both surfaces
-call. Each row says its next step in words ("You choose an answer", "Waiting on GRPH-219,
-which is also blocked") and why it is ranked there ("blocks 1 ticket").
+within a group. The bell and Triage use the same priority rule. A question holding up a live
+or scheduled drain comes first. A person's step such as a merge ranks by how many tickets
+it blocks, even on a PRD with a drain. Each row says its next step in words ("You choose
+an answer", "Waiting on GRPH-219, which is also blocked") and why it is ranked there
+("blocks 1 ticket").
 
 Each row carries its type of work (Feature, Maintenance, Not filed), its PRD, what it affects
 (only recorded links to another PRD's tickets), the issue, the tickets it holds up with their
