@@ -194,12 +194,13 @@ _persist_failed: dict[str, int | None] = {}
 
 
 def _kept_live(path: Path, children: list[Child]) -> list[Snapshot]:
-    """Records of live children this persist is not writing (GRPH-3302).
+    """Records this persist is not writing that a later pass still has to finish.
 
-    Only a live, non-zombie pid whose worktree still stands is kept. A salvaged or reaped
-    tree is gone, and a dead pid is salvage's business — neither is a record to preserve.
-    A pid this persist already writes is left to that write, so a reaped child whose pid
-    was since reused is not kept alive by the stranger now holding it.
+    A live child that was not adopted keeps its record. So does one that has exited
+    while its tree still stands: the supervisor writes the roster between that exit
+    and the next recover, and dropping the row there is how the work is never
+    salvaged (GRPH-3302). A tree that is already gone has been processed. A pid this
+    persist already writes is left to that write.
     """
     # A server-error stop persists after the child is already stopped. That stand-in
     # has no pid (it never became a process). It is not a roster row.
@@ -211,7 +212,7 @@ def _kept_live(path: Path, children: list[Child]) -> list[Snapshot]:
     for snap in existing:
         if snap.pid in represented:
             continue
-        if pid_is_alive(snap.pid) and not pid_is_zombie(snap.pid) and Path(snap.worktree).exists():
+        if Path(snap.worktree).exists():
             kept.append(snap)
     return kept
 

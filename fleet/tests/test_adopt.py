@@ -2030,9 +2030,11 @@ def test_a_live_unadoptable_child_keeps_its_record_and_is_salvaged_after_exit(
 ):
     """GRPH-3302: the roster keeps the record of a live child that is not adopted, so a
     later pass can finish it; once it exits, a later pass salvages the work and removes
-    the folder.
+    the folder. An intervening `persist([])` — the supervisor writing the children it
+    still holds, between the exit and that recover — must not drop the row first.
 
-    Sabotage: drop `_kept_live` from `persist` and the record is lost on the first write.
+    Sabotage: drop `_kept_live` from `persist`, or keep a row only while its pid is
+    alive. The record is lost and the work is not salvaged.
     """
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -2054,6 +2056,15 @@ def test_a_live_unadoptable_child_keeps_its_record_and_is_salvaged_after_exit(
 
         child.kill()
         child.wait(timeout=10)
+        # The normal loop writes the roster of children it still holds between the
+        # exit and the next recover. This child was never adopted, so that write is
+        # empty. The outstanding record has to survive it or the work is never salvaged.
+        adopt.persist(path, [])
+        kept_dead = load(path)
+        assert not isinstance(kept_dead, UnadoptableFile)
+        assert [s.pid for s in kept_dead] == [child.pid], (
+            "an intervening persist dropped the dead child before recover"
+        )
         again = adopt.recover(git_repo, workspace, state)
         assert not tree.path.exists(), f"the exited child's folder stayed: {again.notes}"
         assert any("salvaged" in note for note in again.notes), again.notes

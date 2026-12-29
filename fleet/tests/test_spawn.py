@@ -692,6 +692,12 @@ def test_stop_refuses_an_adopted_child_whose_identity_is_unknown(tmp_path, monke
 def test_stop_signals_an_adopted_child_on_a_positive_identity_match(tmp_path, monkeypatch):
     """The control: a matching start token is a positive identity, so stop() signals.
 
+    The spy is `ProcessTree.terminate` / `kill`, which is what `stop` calls on every
+    platform. POSIX implements those with `_signal_group_posix`. Windows never calls
+    that: an adopted child has no job, `terminate` is a no-op, and `kill` is
+    `taskkill`. Spying only the POSIX helper fails on Windows while the stop still
+    happened.
+
     Sabotage: make the gate refuse on `is not False` (instead of `is not True`) and a
     matched child is no longer signalled.
     """
@@ -706,11 +712,17 @@ def test_stop_signals_an_adopted_child_on_a_positive_identity_match(tmp_path, mo
         assert token
         child = _adopted_child(proc.pid, token, tmp_path)
         signalled = []
-        monkeypatch.setattr(hostos, "_signal_group_posix",
-                            lambda pid, sig: signalled.append((pid, sig)))
+        monkeypatch.setattr(
+            hostos.ProcessTree, "terminate",
+            lambda self: signalled.append(("terminate", self.pid)),
+        )
+        monkeypatch.setattr(
+            hostos.ProcessTree, "kill",
+            lambda self: signalled.append(("kill", self.pid)),
+        )
         stop(child, Reason.WALL_CLOCK, grace=0.1)
         assert signalled, "a positively-identified adopted child was not signalled"
-        assert all(pid == proc.pid for pid, _ in signalled)
+        assert all(pid == proc.pid for _, pid in signalled)
     finally:
         proc.kill()
         proc.wait(timeout=5)
