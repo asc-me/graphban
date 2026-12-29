@@ -2330,3 +2330,197 @@ def test_persist_tolerates_a_stopped_child_with_no_pid(tmp_path: Path):
     path = tmp_path / "children.json"
     adopt.persist(path, [Stopped()])
     assert load(path) == []
+
+
+# --- GRPH-3316: a locked folder is a person's to keep ---------------------------------
+#
+# Since GRPH-3302 a dead child's record is kept while its folder exists. `reap` commits
+# whatever is in the folder BEFORE git refuses to remove a locked one, so every later
+# pass committed the person's new edits again, and the first pass after `git worktree
+# unlock` removed the folder. Recovery now asks `worktree_is_locked` before it salvages.
+
+
+def _head(repo: Path, branch: str) -> str:
+    return subprocess.run(["git", "rev-parse", branch], cwd=repo,
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_recover_skips_a_locked_dead_childs_folder_and_names_the_work(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """Acceptance: no commit, nothing removed, the record stays, and the note names the
+    branch, the folder, the lock and the work still uncommitted there.
+
+    Sabotage: remove the `worktree_is_locked` gate from `_salvage_snapshot`; reap
+    commits the edit and this fails.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    path = adopt.children_path(git_repo, state)
+    save(path, [_snap(tree, _dead_pid())])
+    _lock_worktree(git_repo, tree)
+    head = _head(git_repo, tree.branch)
+    try:
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert _head(git_repo, tree.branch) == head, recovered.notes
+        assert tree.path.exists(), f"the locked folder was removed: {recovered.notes}"
+        assert (tree.path / "wip.py").read_text(encoding="utf-8") == "x = 1\n"
+        assert _committed(git_repo, tree.branch, "wip.py") == ""
+        assert not recovered.salvaged
+        kept = load(path)
+        assert not isinstance(kept, UnadoptableFile)
+        assert len(kept) == 1, "the locked folder's record was dropped"
+        note = next((n for n in recovered.notes if tree.branch in n), "")
+        assert str(tree.path) in note and "lock" in note and "uncommitted" in note, \
+            recovered.notes
+    finally:
+        _unlock_worktree(git_repo, tree)
+
+
+def test_three_recover_passes_over_a_locked_folder_commit_nothing(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """THE acceptance case. A new edit between each of three passes: the branch head
+    never moves and every edit stays uncommitted. After the unlock the next pass
+    salvages once — exactly one commit — and removes the folder, as for a folder that
+    was never locked.
+
+    Sabotage: remove the `worktree_is_locked` gate from `_salvage_snapshot`; the first
+    pass commits the edit and this fails.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    path = adopt.children_path(git_repo, state)
+    save(path, [_snap(tree, _dead_pid())])
+    _lock_worktree(git_repo, tree)
+    head = _head(git_repo, tree.branch)
+    try:
+        for i in range(3):
+            (tree.path / "wip.py").write_text(f"x = {i}\n", encoding="utf-8")
+            recovered = adopt.recover(git_repo, workspace, state)
+            assert _head(git_repo, tree.branch) == head, recovered.notes
+            assert _committed(git_repo, tree.branch, "wip.py") == ""
+            assert (tree.path / "wip.py").read_text(encoding="utf-8") == f"x = {i}\n"
+            assert tree.path.exists()
+            kept = load(path)
+            assert not isinstance(kept, UnadoptableFile)
+            assert len(kept) == 1, "the locked folder's record was dropped"
+        _unlock_worktree(git_repo, tree)
+        again = adopt.recover(git_repo, workspace, state)
+        assert not tree.path.exists(), f"the unlocked folder stayed: {again.notes}"
+        assert any("salvaged" in note for note in again.notes), again.notes
+        assert _committed(git_repo, tree.branch, "wip.py") == "x = 2\n"
+        commits = subprocess.run(
+            ["git", "rev-list", "--count", f"{head}..{tree.branch}"], cwd=git_repo,
+            capture_output=True, text=True, check=True).stdout.strip()
+        assert commits == "1", f"the unlocked folder was salvaged {commits} times"
+        assert not load(path), "the salvaged child's record was kept"
+    finally:
+        _unlock_worktree(git_repo, tree)
+
+
+def test_recover_treats_a_lock_it_cannot_ask_about_as_locked(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch,
+):
+    """`worktree_is_locked` returning None (git could not be asked) behaves as locked
+    for this pass.
+
+    Sabotage: test the gate with `if locked:` instead of `if locked is not False:`;
+    None then falls through to reap and this fails.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    path = adopt.children_path(git_repo, state)
+    save(path, [_snap(tree, _dead_pid())])
+    monkeypatch.setattr(adopt, "worktree_is_locked", lambda p: None)
+    head = _head(git_repo, tree.branch)
+
+    recovered = adopt.recover(git_repo, workspace, state)
+
+    assert _head(git_repo, tree.branch) == head, recovered.notes
+    assert tree.path.exists()
+    assert _committed(git_repo, tree.branch, "wip.py") == ""
+    kept = load(path)
+    assert not isinstance(kept, UnadoptableFile)
+    assert len(kept) == 1, "the unanswerable-lock folder's record was dropped"
+    note = next((n for n in recovered.notes if tree.branch in n), "")
+    assert "could not ask" in note and "uncommitted" in note, recovered.notes
+
+
+def test_three_sweep_passes_over_a_locked_folder_commit_nothing(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """The sweep half: `gc` and the startup passes keep the record too, so they
+    re-committed the person's edits on every pass just like recover did. Three passes
+    with a new edit between each leave the head unchanged; after the unlock the next
+    pass salvages once and removes the folder.
+
+    Sabotage: remove the `worktree_is_locked` gate from `_reap_one`; the first pass
+    commits the edit and this fails.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    roster = adopt.children_path(git_repo, state)
+    save(roster, [_snap(tree, _dead_pid())])
+    _lock_worktree(git_repo, tree)
+    head = _head(git_repo, tree.branch)
+    try:
+        for i in range(3):
+            (tree.path / "wip.py").write_text(f"x = {i}\n", encoding="utf-8")
+            swept = adopt.sweep(state)
+            assert _head(git_repo, tree.branch) == head, swept.lines
+            assert _committed(git_repo, tree.branch, "wip.py") == ""
+            assert (tree.path / "wip.py").read_text(encoding="utf-8") == f"x = {i}\n"
+            assert tree.path.exists()
+            assert (swept.removed, swept.left_dirty) == (0, 1), swept.lines
+            assert len(load(roster)) == 1, "the locked folder's record was dropped"
+            line = next((ln for ln in swept.lines if tree.branch in ln), "")
+            assert str(tree.path) in line and "lock" in line and "uncommitted" in line, \
+                swept.lines
+        _unlock_worktree(git_repo, tree)
+        swept = adopt.sweep(state)
+        assert not tree.path.exists(), f"the unlocked folder stayed: {swept.lines}"
+        assert (swept.removed, swept.left_dirty) == (1, 0), swept.lines
+        assert _committed(git_repo, tree.branch, "wip.py") == "x = 2\n"
+        commits = subprocess.run(
+            ["git", "rev-list", "--count", f"{head}..{tree.branch}"], cwd=git_repo,
+            capture_output=True, text=True, check=True).stdout.strip()
+        assert commits == "1", f"the unlocked folder was salvaged {commits} times"
+        assert not load(roster), "the salvaged child's record was kept"
+    finally:
+        _unlock_worktree(git_repo, tree)
+
+
+def test_sweep_treats_a_lock_it_cannot_ask_about_as_locked(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch,
+):
+    """None behaves as locked for this pass on the sweep path as well.
+
+    Sabotage: test the gate with `if locked:` instead of `if locked is not False:`;
+    None then falls through to reap and this fails.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    roster = adopt.children_path(git_repo, state)
+    save(roster, [_snap(tree, _dead_pid())])
+    monkeypatch.setattr(adopt, "worktree_is_locked", lambda p: None)
+    head = _head(git_repo, tree.branch)
+
+    swept = adopt.sweep(state)
+
+    assert _head(git_repo, tree.branch) == head, swept.lines
+    assert tree.path.exists()
+    assert _committed(git_repo, tree.branch, "wip.py") == ""
+    assert (swept.removed, swept.left_dirty) == (0, 1), swept.lines
+    assert len(load(roster)) == 1, "the unanswerable-lock folder's record was dropped"
+    line = next((ln for ln in swept.lines if tree.branch in ln), "")
+    assert "could not ask" in line and "uncommitted" in line, swept.lines

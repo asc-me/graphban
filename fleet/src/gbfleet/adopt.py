@@ -26,10 +26,8 @@ from .observe import emit
 from .progress import Output
 from .spawn import AttachedProcess, Child
 from .state import NotARepository, lock_path, repo_key, repo_root, state_root
-from .worktree import (
-    Disposition, Worktree, reap as reap_tree, reap_held, registered_worktrees,
-    worktree_is_locked,
-)
+from .worktree import (Disposition, Worktree, reap as reap_tree, reap_held,
+                       registered_worktrees, worktree_is_locked)
 
 GENERATION = 1
 
@@ -519,6 +517,19 @@ def _existing_gb_branches(repo: Path) -> set[str]:
     return {line.strip() for line in out.splitlines() if line.strip()}
 
 
+def _lock_skip_reason(locked: bool | None) -> str:
+    """Why this pass left a folder alone, for the note that names it (GRPH-3316).
+
+    The work stays UNCOMMITTED in the folder — that is the decision, not an oversight:
+    a locked folder is a person's to keep, and committing their edits on every pass is
+    the defect. The note says so, so the work is not silently stranded.
+    """
+    why = ("the worktree is locked (git worktree lock)" if locked else
+           "could not ask git whether the worktree is locked; treated as locked for this pass")
+    return (f"{why}; nothing committed, nothing signalled, the record stays — "
+            "uncommitted work is still there")
+
+
 def _salvage_snapshot(repo: Path, snap: Snapshot, notes: list[str],
                       salvaged: list[Salvaged] | None = None, *, keep_pids: set[int]) -> None:
     """Commit what a dead child left, and REMEMBER that it was real work (GRPH-830).
@@ -535,6 +546,14 @@ def _salvage_snapshot(repo: Path, snap: Snapshot, notes: list[str],
     """
     tree_path = Path(snap.worktree)
     if not tree_path.exists():
+        return
+    # GRPH-3316: a locked folder is a person's to keep. `reap` commits whatever is in it
+    # BEFORE git refuses the removal, and the kept record (GRPH-3302) makes every later
+    # pass commit the person's new edits again. Skip before any of that; an unanswerable
+    # lock is treated as locked for this pass.
+    locked = worktree_is_locked(tree_path)
+    if locked is not False:
+        notes.append(f"{snap.branch}: {tree_path} — {_lock_skip_reason(locked)}")
         return
     items = [i for i in (snap.held_items or []) if i]
     try:
@@ -619,8 +638,9 @@ class Sweep:
     #: nothing here and `locked` is what says it was walked past.
     records: int = 0
     removed: int = 0
-    #: `reap` refused to remove it. Distinct from `removed` and from `absent`: the tree is
-    #: still on disk, still in the record, and needs a person.
+    #: `reap` refused to remove it, or a worktree lock kept this pass from trying
+    #: (GRPH-3316). Distinct from `removed` and from `absent`: the tree is still on disk,
+    #: still in the record, and needs a person.
     left_dirty: int = 0
     #: A recorded child that is still running. Children outlive their supervisor, so this
     #: is a normal answer and not a failure of the sweep.
@@ -837,6 +857,13 @@ def _reap_one(repo: Path, snap: Snapshot, out: Sweep, *, keep_pids: set[int]) ->
         # this is a tidy-up pass, not a place to decide about somebody else's process.
         out.live += 1
         out.lines.append(f"{snap.branch}: pid {snap.pid} is still running; left")
+        return False
+    # GRPH-3316: same gate as `_salvage_snapshot` — `reap_tree` would commit the person's
+    # edits before git refuses the removal, and the kept record re-commits them next pass.
+    locked = worktree_is_locked(snap.worktree)
+    if locked is not False:
+        out.left_dirty += 1
+        out.lines.append(f"{snap.branch}: LEFT at {snap.worktree} — {_lock_skip_reason(locked)}")
         return False
     try:
         tree = Worktree(path=Path(snap.worktree), branch=snap.branch, repo=repo, base=snap.base)
