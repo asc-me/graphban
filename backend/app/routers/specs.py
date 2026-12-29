@@ -3,7 +3,8 @@
 `GET /library` is the Specs list (GRPH-1318). The other routes are the Spec reader
 (GRPH-1319), with `GET /documents/{doc_id}` its read of a reference document (GRPH-2998). Reads come from `services/specs.py`. Writes go to the services that own each
 record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
-`design_sets.compile_prompts`, `documents.put_idea` and `documents.unlink_spec`.
+`design_sets.compile_prompts`, `documents.put_idea`, `documents.unlink_spec` and
+`documents.accept_spec`.
 """
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -139,6 +140,26 @@ def unlink_spec(body: UnlinkIn, db: Session = Depends(get_db),
     authz.require_writable(db, user.id, body.project_id)
     return _call(docs_svc.unlink_spec, db, project_id=body.project_id, slug=body.slug,
                  prd_id=body.prd_id)
+
+
+class AcceptIn(BaseModel):
+    project_id: str
+    slug: str
+    commit: str
+
+
+@router.post("/accept")
+def accept_spec(body: AcceptIn, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """Accept a system-spec idea as built as the signed-in person (GRPH-3269): the next
+    major version, locked and live at once, with the person and the commit the spec was
+    written against recorded. An agent cannot accept: the MCP form (`put_document` with
+    `accept=true`) refuses a call with no person named, and the person named must be a
+    real member with write on the project. Same write permission as saving an idea."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(docs_svc.accept_spec, db, project_id=body.project_id, slug=body.slug,
+                 accepted_by=f"user:{user.id}", at_commit=body.commit,
+                 actor=f"user:{user.id}")
 
 
 class PreambleIn(BaseModel):
