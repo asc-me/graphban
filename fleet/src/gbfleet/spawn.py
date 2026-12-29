@@ -102,7 +102,7 @@ class AttachedProcess:
 
     def __init__(self, pid: int, start_token: str | None, *, marker: str = "") -> None:
         self.pid = pid
-        self._token = start_token
+        self.start_token = start_token
         self._marker = marker
         self.returncode: int | None = None
         #: `waitpid` said this pid is not our child, so only `ps` can see it as a zombie.
@@ -126,12 +126,12 @@ class AttachedProcess:
             return 0
         now = process_start_token(self.pid)
         # A false exit drops the child from the keep list and sweeps its helpers.
-        match = process_identity_match(self.pid, self._token, now, self._marker)
+        match = process_identity_match(self.pid, self.start_token, now, self._marker)
         if match is False:
             self.returncode = 0
             return 0
         if match is True and now:
-            self._token = now
+            self.start_token = now
         return None
 
     def _reap(self) -> int | None:
@@ -182,7 +182,7 @@ class AttachedProcess:
         marker. Unknown (None) or a proven mismatch (False) both mean "do not signal". The
         legacy re-read is on so an rc23 token still proves identity after an upgrade."""
         now = process_start_token(self.pid)
-        return process_identity_match(self.pid, self._token, now, self._marker, read_legacy=True)
+        return process_identity_match(self.pid, self.start_token, now, self._marker, read_legacy=True)
 
 
 class LaunchFailed(RuntimeError):
@@ -1017,6 +1017,20 @@ class Stopped:
     exit_code: int | None
 
 
+def _may_signal(child: Child, reason: Reason) -> bool:
+    """An adopted PID needs positive identification before each signal."""
+    if not child.attached or not isinstance(child.process, AttachedProcess):
+        return True
+    if child.process.identity_match() is True:
+        return True
+    observe.emit(
+        "stop_refused_unknown_identity", pid=child.pid, branch=child.branch,
+        reason=reason.value,
+        detail="no matching start token or marker; signal withheld",
+    )
+    return False
+
+
 def stop(child: Child, reason: Reason, grace: float = TERM_GRACE) -> Stopped:
     """Ask the child's whole tree to stop, then make it.
 
@@ -1043,18 +1057,8 @@ def stop(child: Child, reason: Reason, grace: float = TERM_GRACE) -> Stopped:
     if not child.running:
         return Stopped(reason=reason, escalated=False, exit_code=child.process.returncode)
 
-    # GRPH-3302: an adopted pid is only ours to signal on a POSITIVE identity match (start
-    # token or marker). The pid may have been reused by a stranger whose environment we
-    # cannot read; signalling its group would kill somebody else's process. Unknown sends
-    # nothing and is reported. A child this supervisor spawned is ours by its handle.
-    if child.attached and isinstance(child.process, AttachedProcess):
-        if child.process.identity_match() is not True:
-            observe.emit(
-                "stop_refused_unknown_identity", pid=child.pid, branch=child.branch,
-                reason=reason.value,
-                detail="no matching start token or marker; nothing signalled",
-            )
-            return Stopped(reason=reason, escalated=False, exit_code=None)
+    if not _may_signal(child, reason):
+        return Stopped(reason=reason, escalated=False, exit_code=None)
 
     tree = child.tree or ProcessTree(child.process, attached=child.attached)
     tree.terminate()
@@ -1064,6 +1068,9 @@ def stop(child: Child, reason: Reason, grace: float = TERM_GRACE) -> Stopped:
     except subprocess.TimeoutExpired:
         pass
 
+    # The PID can change hands during the grace period (GRPH-3302).
+    if not _may_signal(child, reason):
+        return Stopped(reason=reason, escalated=False, exit_code=None)
     tree.kill()
     try:
         code = child.process.wait(timeout=grace)

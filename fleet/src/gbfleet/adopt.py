@@ -24,7 +24,7 @@ from .hostos import (WINDOWS, pid_is_alive, pid_is_zombie, process_identity_matc
 from .lock import LockState, sweep_hold
 from .observe import emit
 from .progress import Output
-from .spawn import Child
+from .spawn import AttachedProcess, Child
 from .state import NotARepository, lock_path, repo_key, repo_root, state_root
 from .worktree import Disposition, Worktree, reap as reap_tree, reap_held, registered_worktrees
 
@@ -143,7 +143,14 @@ def load(path: Path) -> list[Snapshot] | UnadoptableFile:
 
 
 def snapshot_of(child: Child, slot: str = "") -> Snapshot:
-    token = process_start_token(child.pid) if child.running else None
+    token = None
+    if child.running:
+        if isinstance(child.process, AttachedProcess):
+            # poll() only refreshes this token on a positive match. A fresh,
+            # unchecked read could make a stranger look like ours at takeover.
+            token = child.process.start_token
+        else:
+            token = process_start_token(child.pid)
     return Snapshot(
         pid=child.pid,
         start_token=token,
@@ -166,7 +173,7 @@ def snapshot_of(child: Child, slot: str = "") -> Snapshot:
 
 
 def persist(path: Path, children: list[Child]) -> None:
-    """Running children, plus the record of every live child not being written.
+    """Running children and outstanding worktrees awaiting recovery.
 
     A reaped child is gone from the file so the next takeover does not salvage a tree
     that is already gone. But a live child that could not be adopted keeps its record
@@ -178,7 +185,8 @@ def persist(path: Path, children: list[Child]) -> None:
     logged once per errno and retried on the next tick, never raised into the loop."""
     key = str(path)
     try:
-        save(path, [snapshot_of(c) for c in children if c.running] + _kept_live(path, children))
+        running = [snapshot_of(child) for child in children if child.running]
+        save(path, running + _outstanding(path, running))
     except OSError as exc:
         errno_ = exc.errno
         if _persist_failed.get(key, "unset") != errno_:
@@ -193,26 +201,24 @@ def persist(path: Path, children: list[Child]) -> None:
 _persist_failed: dict[str, int | None] = {}
 
 
-def _kept_live(path: Path, children: list[Child]) -> list[Snapshot]:
+def _outstanding(path: Path, running: list[Snapshot]) -> list[Snapshot]:
     """Records this persist is not writing that a later pass still has to finish.
 
     A live child that was not adopted keeps its record. So does one that has exited
     while its tree still stands: the supervisor writes the roster between that exit
     and the next recover, and dropping the row there is how the work is never
-    salvaged (GRPH-3302). A tree that is already gone has been processed. A pid this
-    persist already writes is left to that write.
+    salvaged (GRPH-3302). A tree that is already gone has been processed. A new
+    child can reuse the pid while the old tree still needs salvage, so only a
+    snapshot for the same worktree supersedes the old record.
     """
-    # A server-error stop persists after the child is already stopped. That stand-in
-    # has no pid (it never became a process). It is not a roster row.
-    represented = {c.pid for c in children if getattr(c, "pid", None)}
+    represented = {Path(snap.worktree) for snap in running}
     existing = load(path)
     if isinstance(existing, UnadoptableFile):
         return []
     kept: list[Snapshot] = []
     for snap in existing:
-        if snap.pid in represented:
-            continue
-        if Path(snap.worktree).exists():
+        tree = Path(snap.worktree)
+        if tree not in represented and tree.exists():
             kept.append(snap)
     return kept
 
@@ -258,7 +264,7 @@ def classify(snap: Snapshot) -> Verdict:
     now = process_start_token(snap.pid)
     match = process_identity_match(snap.pid, snap.start_token, now, snap.marker, read_legacy=True)
     if match is True:
-        snap.start_token = now
+        snap.start_token = now or snap.start_token
         return Verdict(snap, "attached")
     if match is False and _live_pid_reuse_proven(snap):
         return Verdict(snap, "unadoptable", "pid was reused")
@@ -380,8 +386,6 @@ def recover(
 
 def attach(snap: Snapshot) -> Child:
     """Rebuild a Child around a still-running pid. The original Popen is gone."""
-    from .spawn import AttachedProcess
-
     process = AttachedProcess(snap.pid, snap.start_token, marker=snap.marker)
     started_at = time.monotonic() - max(0.0, time.time() - (snap.started_wall or time.time()))
     log_dir = Path(snap.log_dir) if snap.log_dir else Path(snap.worktree)

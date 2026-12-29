@@ -588,7 +588,7 @@ def test_attached_process_does_not_read_an_unknown_token_as_exit(case, monkeypat
     start token is unknown, not exit. Reading it as exit dropped the live child from the
     keep list and let the sweep signal it and its helper.
 
-    Sabotage: restore `now != self._token` in `AttachedProcess.poll` (legacy case), or drop
+    Sabotage: restore `now != self.start_token` in `AttachedProcess.poll` (legacy case), or drop
     the TZ=UTC/LC_ALL=C env on the lstart call in `hostos.process_start_token`
     (tz_change case), and poll reads exit.
     """
@@ -670,13 +670,14 @@ def test_stop_refuses_an_adopted_child_whose_identity_is_unknown(tmp_path, monke
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **spawn_kwargs(),
     )
     try:
-        # An untagged token that does not match, and no marker: poll reads unknown (still
-        # running), but there is no positive identity to signal on.
-        child = _adopted_child(proc.pid, "Mon Jan  1 00:00:00 2024", tmp_path)
+        # Force a genuinely unknown identity on both platforms. A different
+        # legacy token can give a definite mismatch on a POSIX host.
+        monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: None)
+        child = _adopted_child(proc.pid, "utc:recorded", tmp_path)
         assert child.running
         signalled = []
-        monkeypatch.setattr(hostos, "_signal_group_posix",
-                            lambda pid, sig: signalled.append((pid, sig)))
+        monkeypatch.setattr(hostos.ProcessTree, "terminate", lambda self: signalled.append(self.pid))
+        monkeypatch.setattr(hostos.ProcessTree, "kill", lambda self: signalled.append(self.pid))
         heard = []
         with observe.listening(lambda e, f: heard.append((e, f))):
             result = stop(child, Reason.WALL_CLOCK, grace=0.1)
@@ -708,8 +709,14 @@ def test_stop_signals_an_adopted_child_on_a_positive_identity_match(tmp_path, mo
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **spawn_kwargs(),
     )
     try:
-        token = hostos.process_start_token(proc.pid)
-        assert token
+        # Windows runners can lack WMIC. Supply the creation time at the same
+        # boundary used by poll() and stop(), keeping the real process and tree.
+        if hostos.WINDOWS:
+            token = "CreationDate=20261229044506.000000+000"
+            monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: token)
+        else:
+            token = hostos.process_start_token(proc.pid)
+            assert token
         child = _adopted_child(proc.pid, token, tmp_path)
         signalled = []
         monkeypatch.setattr(
@@ -720,9 +727,43 @@ def test_stop_signals_an_adopted_child_on_a_positive_identity_match(tmp_path, mo
             hostos.ProcessTree, "kill",
             lambda self: signalled.append(("kill", self.pid)),
         )
-        stop(child, Reason.WALL_CLOCK, grace=0.1)
-        assert signalled, "a positively-identified adopted child was not signalled"
-        assert all(pid == proc.pid for _, pid in signalled)
+        result = stop(child, Reason.WALL_CLOCK, grace=0.1)
+        # The spies leave the process alive. Windows needs the second step
+        # because an adopted child has no console group of its own.
+        assert result.escalated
+        assert signalled == [("terminate", proc.pid), ("kill", proc.pid)]
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_stop_rechecks_adopted_identity_before_escalating(tmp_path, monkeypatch):
+    """A match before TERM cannot authorize KILL after the grace period."""
+    from gbfleet import hostos, observe
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **spawn_kwargs(),
+    )
+    try:
+        token = "utc:recorded"
+        monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: token)
+        child = _adopted_child(proc.pid, token, tmp_path)
+        signalled = []
+
+        def terminate(tree):
+            nonlocal token
+            signalled.append("terminate")
+            token = None
+
+        monkeypatch.setattr(hostos.ProcessTree, "terminate", terminate)
+        monkeypatch.setattr(hostos.ProcessTree, "kill", lambda self: signalled.append("kill"))
+        heard = []
+        with observe.listening(lambda event, fields: heard.append(event)):
+            result = stop(child, Reason.WALL_CLOCK, grace=0.1)
+        assert signalled == ["terminate"]
+        assert not result.escalated and result.exit_code is None
+        assert "stop_refused_unknown_identity" in heard
     finally:
         proc.kill()
         proc.wait(timeout=5)

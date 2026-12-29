@@ -1185,12 +1185,20 @@ def test_supervisor_keeps_the_adopted_child_and_its_detached_helper(
             if case == "failed_lookup":
                 reading.setattr("gbfleet.spawn.process_start_token", lambda pid: None)
             elif case in ("different", "unreadable_marker"):
-                reading.setattr(
-                    "gbfleet.spawn.process_start_token", lambda pid: "utc:Mon Dec 28 10:00:00 2026"
-                )
+                changed = "utc:Mon Dec 28 10:00:00 2026"
+                reading.setattr("gbfleet.spawn.process_start_token", lambda pid: changed)
                 if case == "unreadable_marker":
                     reading.setattr(hostos, "process_env_marker", lambda pid: None)
+                    reading.setattr(adopt, "process_start_token", lambda pid: changed)
             _reap_exited(wave, wave.spawned)
+            if case == "unreadable_marker":
+                # An unverified reading must never become proof at the next takeover.
+                path = adopt.children_path(git_repo, state)
+                adopt.persist(path, wave.spawned)
+                rows = load(path)
+                assert not isinstance(rows, UnadoptableFile)
+                assert rows[0].start_token == snap.start_token
+                assert not adopt.recover(git_repo, workspace, state).children
 
         assert not signalled
         assert tree.path.exists()
@@ -2033,7 +2041,7 @@ def test_a_live_unadoptable_child_keeps_its_record_and_is_salvaged_after_exit(
     the folder. An intervening `persist([])` — the supervisor writing the children it
     still holds, between the exit and that recover — must not drop the row first.
 
-    Sabotage: drop `_kept_live` from `persist`, or keep a row only while its pid is
+    Sabotage: drop `_outstanding` from `persist`, or keep a row only while its pid is
     alive. The record is lost and the work is not salvaged.
     """
     workspace = tmp_path / "ws"
@@ -2072,6 +2080,31 @@ def test_a_live_unadoptable_child_keeps_its_record_and_is_salvaged_after_exit(
         assert not load(path), "the record of the salvaged child was kept"
     finally:
         _stop_leftovers(child)
+
+
+def test_persist_keeps_both_worktrees_when_a_new_child_reuses_a_pid(tmp_path: Path):
+    """The new child owns a different tree. Its snapshot cannot replace the dead
+    child's pending salvage, even when the OS has handed it the same PID."""
+    path = tmp_path / "children.json"
+    old_tree = tmp_path / "old"
+    old_tree.mkdir()
+    new_tree = tmp_path / "new"
+    new_tree.mkdir()
+    proc = _detached_server(new_tree)
+    try:
+        old = Snapshot(pid=proc.pid, worktree=str(old_tree), branch="gb/wave-1", adapter="fake")
+        save(path, [old])
+        new = adopt.attach(Snapshot(
+            pid=proc.pid, start_token=hostos.process_start_token(proc.pid),
+            worktree=str(new_tree), branch="gb/wave-2", adapter="fake",
+        ))
+        adopt.persist(path, [new])
+        rows = load(path)
+        assert not isinstance(rows, UnadoptableFile)
+        assert [row.branch for row in rows] == ["gb/wave-2", "gb/wave-1"]
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
 
 
 @posix_only
@@ -2215,7 +2248,7 @@ def test_persist_tolerates_a_stopped_child_with_no_pid(tmp_path: Path):
     has `running` and no pid (see test_until_stops_and_reaps_the_children_it_started).
     Keeping live roster rows must not read `.pid` on it.
 
-    Sabotage: `represented = {c.pid for c in children}` with no guard. This raises.
+    Sabotage: read `c.pid` on every child before checking whether it is running.
     """
     class Stopped:
         running = False
