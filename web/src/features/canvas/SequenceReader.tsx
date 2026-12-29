@@ -4,14 +4,17 @@
  * Reading only: the text stays the source, edited as text or in chat.
  *
  * The drawing is the reading view: participants across the top, lifelines, arrows, and
- * alt/opt/loop as labelled boxes. The same steps are also listed as text for a screen
- * reader. Driven by visibleSequence and the fold state.
+ * alt/opt/loop as labelled boxes. A section and a block fold from their own header in
+ * the drawing. An arrow's label is its step number and message — the arrow already says
+ * who sends to whom — and a citation in it is a link. The same steps are also listed as
+ * text, with the names, for a screen reader. sequenceLayout.ts places everything.
  */
 
 import * as React from "react";
 
 import {
   sequenceFailures,
+  sequenceNumbers,
   visibleSequence,
   type SequenceBlock,
   type SequenceDiagram,
@@ -20,15 +23,22 @@ import {
   type SequenceParticipant,
   type SequenceShow,
 } from "@/lib/canvas";
-import { citationHref, splitLabel, type CitationVerdict } from "@/lib/markdown";
+import { citationHref, type CitationVerdict } from "@/lib/markdown";
 
 import { openSpec } from "./DiagramCanvas";
-
-const COL = 96;
-const ROW = 40;
-const HEAD = 52;
-const PAD = 12;
-const BOX_PAD = 8;
+import {
+  layoutSequence,
+  wrapSequenceText,
+  SEQUENCE_CHAR_W,
+  SEQUENCE_LINE_H,
+  type LaidBlock,
+  type LaidMessage,
+  type LaidNote,
+  type LaidSection,
+  type SequenceLayout,
+  type SequenceLine,
+  type SequenceRun,
+} from "./sequenceLayout";
 
 type ArrowKind = "request" | "reply" | "lost" | "two-way" | "async";
 
@@ -49,9 +59,77 @@ function arrowGlyph(kind: ArrowKind): string {
 }
 
 function participantName(participants: SequenceParticipant[], id: string): string {
-  return participants.find((p) => p.id === id)?.label ?? id;
+  return (participants.find((p) => p.id === id)?.label ?? id).replace(/\n/g, " ");
 }
 
+/** One citation, as a link that carries its resolved or unresolved state. */
+function runProps(run: SequenceRun) {
+  const citation = run.citation!;
+  return {
+    href: citationHref(citation.token),
+    onClick: (event: React.MouseEvent) => openSpec(event, citation.token),
+    "data-citation": citation.token.raw,
+    "data-citation-state": citation.state,
+    "data-reason": citation.reason ?? undefined,
+  };
+}
+
+/** A wrapped label in the drawing: one <text> a line, citations as links. */
+function PictureLines({
+  lines,
+  x,
+  top,
+  anchor,
+  className,
+}: {
+  lines: SequenceLine[];
+  x: number;
+  top: number;
+  anchor: "start" | "middle";
+  className: string;
+}) {
+  return (
+    <>
+      {lines.map((line, li) => (
+        <text
+          key={li}
+          x={x}
+          y={top + li * SEQUENCE_LINE_H + 10.5}
+          textAnchor={anchor}
+          className={className}
+          data-testid="sequence-label-line"
+        >
+          {line.runs.map((run, i) => {
+            if (run.kind === "citation") {
+              return (
+                <a key={i} {...runProps(run)} className="fill-accent underline">
+                  <tspan>{run.text}</tspan>
+                </a>
+              );
+            }
+            if (run.kind === "mark") {
+              return (
+                <tspan key={i} data-citation-mark="unresolved" className="fill-danger">
+                  {run.text}
+                </tspan>
+              );
+            }
+            if (run.kind === "number") {
+              return (
+                <tspan key={i} data-testid="sequence-number" className="fill-muted">
+                  {run.text}
+                </tspan>
+              );
+            }
+            return <tspan key={i}>{run.text}</tspan>;
+          })}
+        </text>
+      ))}
+    </>
+  );
+}
+
+/** The same label in "Steps as text": a <br/> between Mermaid's lines, citations as links. */
 function SequenceText({
   text,
   citationVerdicts,
@@ -59,31 +137,21 @@ function SequenceText({
   text: string;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
 }) {
-  const lines = text.split("\n");
+  const lines = wrapSequenceText(text, Number.POSITIVE_INFINITY, citationVerdicts);
   return (
     <>
       {lines.map((line, li) => (
         <React.Fragment key={li}>
           {li > 0 ? <br /> : null}
-          {splitLabel(line).map((part, i) => {
-            const token = part.token;
-            if (!token) return <React.Fragment key={i}>{part.text}</React.Fragment>;
-            const verdict = citationVerdicts?.[token.raw];
-            const state = !verdict ? "unchecked" : verdict.resolved ? "resolved" : "unresolved";
-            const reason = verdict?.reason?.trim() || "unresolved";
-            return (
-              <a
-                key={i}
-                href={citationHref(token)}
-                onClick={(event) => openSpec(event, token)}
-                data-citation={token.raw}
-                data-citation-state={state}
-                data-reason={state === "unresolved" ? reason : undefined}
-              >
-                {token.raw}
-                {state === "unresolved" ? ` — unresolved: ${reason}` : null}
-              </a>
-            );
+          {line.runs.map((run, i) => {
+            if (run.kind === "citation") {
+              return (
+                <a key={i} {...runProps(run)}>
+                  {run.text}
+                </a>
+              );
+            }
+            return <React.Fragment key={i}>{run.text}</React.Fragment>;
           })}
         </React.Fragment>
       ))}
@@ -91,322 +159,177 @@ function SequenceText({
   );
 }
 
-function FoldButton({
+function stepsHidden(steps: number): string {
+  return steps === 1 ? "1 step hidden" : `${steps} steps hidden`;
+}
+
+/**
+ * The fold control of one section or block, drawn on its own header. A button in the
+ * drawing: it takes focus, Enter and Space toggle it, and it says whether it is open.
+ */
+function FoldControl({
   id,
+  name,
   label,
   closed,
+  steps,
   toggle,
+  x,
+  y,
+  w,
+  h,
+  labelClass,
 }: {
   id: string;
+  name: string;
   label: string;
   closed: boolean;
+  steps: number;
   toggle: (id: string) => void;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  labelClass: string;
 }) {
   return (
-    <button
-      type="button"
+    <g
+      role="button"
+      tabIndex={0}
       data-testid={`sequence-fold-${id}`}
       aria-expanded={!closed}
+      aria-label={name}
       onClick={() => toggle(id)}
-      className="flex items-center gap-1 text-left font-semibold text-fg"
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        toggle(id);
+      }}
+      className="group cursor-pointer"
     >
-      <span aria-hidden="true">{closed ? "▸" : "▾"}</span>
-      {label}
-    </button>
+      {/* Inset, so the app's own focus outline around this control stays inside the drawing. */}
+      <rect
+        x={x + 4}
+        y={y + 4}
+        width={Math.max(w - 8, 0)}
+        height={h - 8}
+        rx={3}
+        className="fill-transparent group-hover:fill-fg/5"
+      />
+      <text x={x + 10} y={y + h / 2 + 4} className="fill-muted text-small" aria-hidden="true">
+        {closed ? "▸" : "▾"}
+      </text>
+      <text x={x + 24} y={y + h / 2 + 4} className={labelClass}>
+        {label}
+        {closed ? (
+          <tspan data-testid={`sequence-hidden-${id}`} className="fill-muted font-normal">
+            {` · ${stepsHidden(steps)}`}
+          </tspan>
+        ) : null}
+      </text>
+    </g>
   );
 }
 
-function walkBlocks(items: SequenceItem[], visit: (block: SequenceBlock) => void): void {
-  for (const item of items) {
-    if (item.kind !== "block") continue;
-    visit(item);
-    for (const branch of item.branches) walkBlocks(branch.items, visit);
-  }
-}
-
-interface DrawRow {
-  key: string;
-  kind: "message" | "note" | "block-start" | "block-end" | "branch" | "section";
-  y: number;
-  height: number;
-  message?: SequenceMessage;
-  note?: { place: string; text: string };
-  block?: SequenceBlock;
-  branchLabel?: string;
-  sectionId?: string;
-  sectionName?: string;
-  number?: number;
-}
-
-function collectRows(
-  sections: { id: string; name: string | null; items: SequenceItem[] }[],
-  closed: ReadonlySet<string>,
-  autonumber: { start: number; step: number } | null,
-): DrawRow[] {
-  const rows: DrawRow[] = [];
-  let y = HEAD;
-  let n = autonumber?.start ?? 0;
-  const step = autonumber?.step ?? 1;
-
-  const push = (row: Omit<DrawRow, "y" | "height">, height = ROW): void => {
-    rows.push({ ...row, y, height });
-    y += height;
-  };
-
-  const walk = (items: SequenceItem[]): void => {
-    for (const item of items) {
-      if (item.kind === "message") {
-        const number = autonumber ? n : undefined;
-        if (autonumber) n += step;
-        push({ key: `m${rows.length}`, kind: "message", message: item, number });
-        continue;
-      }
-      if (item.kind === "note") {
-        push({ key: `n${rows.length}`, kind: "note", note: { place: item.place, text: item.text } });
-        continue;
-      }
-      const isClosed = closed.has(item.id);
-      push({ key: `bs${item.id}`, kind: "block-start", block: item }, 28);
-      if (!isClosed) {
-        item.branches.forEach((branch, i) => {
-          if (item.blockKind === "alt" && (branch.label !== item.label || item.branches.length > 1)) {
-            push(
-              {
-                key: `br${item.id}-${i}`,
-                kind: "branch",
-                branchLabel: branch.label || `branch ${i + 1}`,
-              },
-              22,
-            );
-          }
-          walk(branch.items);
-        });
-      }
-      push({ key: `be${item.id}`, kind: "block-end", block: item }, 10);
-    }
-  };
-
-  for (const section of sections) {
-    push(
-      {
-        key: `s${section.id}`,
-        kind: "section",
-        sectionId: section.id,
-        sectionName: section.name ?? "Steps",
-      },
-      28,
-    );
-    if (!closed.has(section.id)) walk(section.items);
-  }
-  return rows;
-}
-
-function colX(index: number, count: number, width: number): number {
-  const inner = Math.max(width - PAD * 2, count * 24);
-  return PAD + ((index + 0.5) * inner) / Math.max(count, 1);
-}
-
-function SequencePicture({
-  participants,
-  rows,
-  markerId,
-}: {
-  participants: SequenceParticipant[];
-  rows: DrawRow[];
-  markerId: string;
-}) {
-  const count = Math.max(participants.length, 1);
-  const width = Math.max(count * COL + PAD * 2, 240);
-  const last = rows[rows.length - 1];
-  const height = (last ? last.y + last.height : HEAD) + PAD;
-  const indexOf = (id: string): number => {
-    const i = participants.findIndex((p) => p.id === id);
-    return i < 0 ? 0 : i;
-  };
-  const endMark = `url(#${markerId}-end)`;
-  const startMark = `url(#${markerId}-start)`;
-
-  const blockBoxes: { id: string; y: number; h: number; label: string; kind: string }[] = [];
-  const open: { id: string; y: number; label: string; kind: string }[] = [];
-  for (const row of rows) {
-    if (row.kind === "block-start" && row.block) {
-      open.push({
-        id: row.block.id,
-        y: row.y,
-        label: `${row.block.blockKind}${row.block.label ? ` ${row.block.label}` : ""}`,
-        kind: row.block.blockKind,
-      });
-    }
-    if (row.kind === "block-end" && row.block) {
-      const started = open.pop();
-      if (started) {
-        blockBoxes.push({
-          id: started.id,
-          y: started.y,
-          h: row.y + row.height - started.y,
-          label: started.label,
-          kind: started.kind,
-        });
-      }
-    }
-  }
-
-  const sectionBands: { id: string; y: number; h: number; name: string }[] = [];
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
-    if (row.kind !== "section" || !row.sectionId) continue;
-    let end = row.y + row.height;
-    for (let j = i + 1; j < rows.length; j++) {
-      if (rows[j].kind === "section") break;
-      end = rows[j].y + rows[j].height;
-    }
-    sectionBands.push({ id: row.sectionId, y: row.y, h: end - row.y, name: row.sectionName ?? "Steps" });
-  }
-
-  const messages = rows.filter((row) => row.kind === "message" && row.message);
-  const notes = rows.filter((row) => row.kind === "note" && row.note);
-  const branches = rows.filter((row) => row.kind === "branch");
-
+function BlockBox({ block, toggle }: { block: LaidBlock; toggle: (id: string) => void }) {
   return (
-    <svg
-      data-testid="sequence-picture"
-      role="img"
-      aria-label="Sequence diagram"
-      viewBox={`0 0 ${width} ${height}`}
-      width="100%"
-      height={height}
-      className="block max-w-full"
-      preserveAspectRatio="xMidYMin meet"
-    >
-      <defs>
-        <marker id={`${markerId}-end`} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-          <path d="M0,0 L8,4 L0,8 z" fill="currentColor" />
-        </marker>
-        <marker id={`${markerId}-start`} markerWidth="8" markerHeight="8" refX="1" refY="4" orient="auto">
-          <path d="M8,0 L0,4 L8,8 z" fill="currentColor" />
-        </marker>
-      </defs>
-      {participants.map((p, i) => {
-        const x = colX(i, count, width);
-        return (
-          <g key={p.id} data-testid="sequence-participant" data-id={p.id} data-label={p.label}>
-            <rect
-              x={x - 40}
-              y={8}
-              width={80}
-              height={32}
-              rx={4}
-              className="fill-surface stroke-line-2"
-              strokeWidth={1}
-            />
-            <text x={x} y={28} textAnchor="middle" className="fill-fg text-small">
-              {p.label}
-            </text>
-            <line
-              data-testid="sequence-lifeline"
-              data-id={p.id}
-              x1={x}
-              y1={40}
-              x2={x}
-              y2={height - 4}
-              className="stroke-line-2"
-              strokeDasharray="4 3"
-              strokeWidth={1}
-            />
-          </g>
-        );
-      })}
-      {sectionBands.map((band) => (
-        <g key={band.id} data-testid={`sequence-section-${band.id}`}>
-          <rect x={0} y={band.y} width={width} height={band.h} className="fill-surface-2/40" />
-          <text x={PAD} y={band.y + 18} className="fill-fg text-[12px] font-semibold">
-            {band.name}
-          </text>
-          {messages
-            .filter((row) => row.y >= band.y && row.y < band.y + band.h)
-            .map((row) => (
-              <MessageArrow
-                key={row.key}
-                row={row}
-                participants={participants}
-                count={count}
-                width={width}
-                indexOf={indexOf}
-                endMark={endMark}
-                startMark={startMark}
-              />
-            ))}
-          {notes
-            .filter((row) => row.y >= band.y && row.y < band.y + band.h)
-            .map((row) => (
-              <g key={row.key} data-testid="sequence-note">
-                <rect
-                  x={PAD}
-                  y={row.y + 6}
-                  width={width - PAD * 2}
-                  height={28}
-                  className="fill-surface stroke-line-2"
-                  strokeWidth={1}
-                />
-                <text x={PAD + 8} y={row.y + 24} className="fill-muted text-small italic">
-                  Note {row.note!.place}: {row.note!.text}
-                </text>
-              </g>
-            ))}
-        </g>
-      ))}
-      {blockBoxes.map((box) => (
-        <g key={box.id} data-testid={`sequence-block-${box.id}`} data-block-kind={box.kind}>
-          <rect
-            x={BOX_PAD}
-            y={box.y}
-            width={width - BOX_PAD * 2}
-            height={box.h}
-            rx={4}
-            className="fill-none stroke-line-2"
+    <g data-testid={`sequence-block-${block.id}`} data-block-kind={block.blockKind} data-depth={block.depth}>
+      <rect
+        data-testid="sequence-block-box"
+        x={block.x}
+        y={block.y}
+        width={block.w}
+        height={block.h}
+        rx={4}
+        className="fill-none stroke-line-3"
+        strokeWidth={1}
+      />
+      <g data-testid={`sequence-block-header-${block.id}`}>
+        <rect
+          x={block.x}
+          y={block.y}
+          width={block.w}
+          height={block.headerH}
+          rx={4}
+          className="fill-surface-3 stroke-line-3"
+          strokeWidth={1}
+        />
+        <FoldControl
+          id={block.id}
+          name={`${block.label}, ${block.blockKind} block`}
+          label={block.label}
+          closed={block.closed}
+          steps={block.steps}
+          toggle={toggle}
+          x={block.x}
+          y={block.y}
+          w={block.w}
+          h={block.headerH}
+          labelClass="fill-fg-2 text-small"
+        />
+      </g>
+      {block.branches.map((branch) => (
+        <g key={branch.key} data-testid={`sequence-branch-line-${branch.key}`}>
+          <line
+            x1={block.x}
+            y1={branch.y}
+            x2={block.x + block.w}
+            y2={branch.y}
+            className="stroke-line-3"
+            strokeDasharray="4 3"
             strokeWidth={1}
           />
-          <text x={BOX_PAD + 8} y={box.y + 16} className="fill-muted text-small">
-            {box.label}
+          <rect
+            x={block.x + 6}
+            y={branch.y + 3}
+            width={Math.ceil(branch.label.length * SEQUENCE_CHAR_W) + 12}
+            height={16}
+            rx={3}
+            className="fill-surface-2"
+          />
+          <text x={block.x + 12} y={branch.y + 15} className="fill-muted text-small">
+            {branch.label}
           </text>
         </g>
       ))}
-      {branches.map((row) => (
-        <text key={row.key} x={PAD + 8} y={row.y + 14} className="fill-muted text-small">
-          {row.branchLabel}
-        </text>
-      ))}
-    </svg>
+    </g>
+  );
+}
+
+function NoteBox({ note }: { note: LaidNote }) {
+  return (
+    <g data-testid="sequence-note" data-place={note.note.place}>
+      <rect
+        x={note.x}
+        y={note.y}
+        width={note.w}
+        height={note.h}
+        rx={2}
+        className="fill-surface-3 stroke-line-3"
+        strokeWidth={1}
+      />
+      <PictureLines lines={note.lines} x={note.x + 8} top={note.y + 5} anchor="start" className="fill-fg-2 text-small italic" />
+    </g>
   );
 }
 
 function MessageArrow({
-  row,
+  laid,
   participants,
-  count,
-  width,
-  indexOf,
-  endMark,
-  startMark,
+  markers,
 }: {
-  row: DrawRow;
+  laid: LaidMessage;
   participants: SequenceParticipant[];
-  count: number;
-  width: number;
-  indexOf: (id: string) => number;
-  endMark: string;
-  startMark: string;
+  markers: { end: string; start: string; open: string };
 }) {
-  const message = row.message!;
-  const from = indexOf(message.from);
-  const to = indexOf(message.to);
-  const x1 = colX(from, count, width);
-  const x2 = colX(to, count, width);
+  const { message, label, x1, x2, arrowY: y } = laid;
   const kind = arrowKind(message.arrow);
-  const y = row.y + 24;
-  const dashed = kind === "reply" || message.arrow.startsWith("--");
-  const self = message.from === message.to;
-  void participants;
+  const dashed = message.arrow.includes("--");
+  // Mermaid's own heads: `>>` is an arrowhead, `)` an open one, `x` a cross, and a bare
+  // `->` is a line with none.
+  const head = message.arrow.endsWith(">>") ? markers.end : message.arrow.endsWith(")") ? markers.open : undefined;
+  const labelLeft = label.anchor === "middle" ? label.x - label.w / 2 : label.x;
+  const said = message.text.replace(/\n/g, " ");
   return (
     <g
       data-testid="sequence-message"
@@ -414,15 +337,17 @@ function MessageArrow({
       data-to={message.to}
       data-arrow={message.arrow}
       data-arrow-kind={kind}
+      data-number={laid.number ?? undefined}
+      aria-label={`${laid.number != null ? `${laid.number}. ` : ""}${participantName(participants, message.from)} ${arrowGlyph(kind)} ${participantName(participants, message.to)}: ${said}`}
     >
-      {self ? (
+      {laid.self ? (
         <path
           data-testid="sequence-arrow"
-          d={`M ${x1} ${y - 8} h 28 v 16 h -28`}
+          d={`M ${x1} ${y} h 28 v ${laid.loopH} h -28`}
           className="fill-none stroke-fg"
           strokeWidth={1.5}
           strokeDasharray={dashed ? "5 3" : undefined}
-          markerEnd={kind === "lost" ? undefined : endMark}
+          markerEnd={head}
         />
       ) : (
         <line
@@ -434,51 +359,196 @@ function MessageArrow({
           className="stroke-fg"
           strokeWidth={1.5}
           strokeDasharray={dashed ? "5 3" : undefined}
-          markerEnd={kind === "lost" ? undefined : endMark}
-          markerStart={kind === "two-way" ? startMark : undefined}
+          markerEnd={head}
+          markerStart={kind === "two-way" ? markers.start : undefined}
         />
       )}
       {kind === "lost" ? (
-        <g data-testid="sequence-lost" transform={`translate(${x2}, ${y})`}>
+        <g data-testid="sequence-lost" transform={`translate(${laid.self ? x1 : x2}, ${laid.self ? y + laid.loopH : y})`}>
           <line x1={-5} y1={-5} x2={5} y2={5} className="stroke-fg" strokeWidth={1.5} />
           <line x1={-5} y1={5} x2={5} y2={-5} className="stroke-fg" strokeWidth={1.5} />
         </g>
       ) : null}
-      <text x={(x1 + x2) / 2} y={row.y + 14} textAnchor="middle" className="fill-fg text-small">
-        {row.number != null ? `${row.number}. ` : ""}
-        {participantName(participants, message.from)} {arrowGlyph(kind)} {participantName(participants, message.to)}{" "}
-        {message.text.replace(/\n/g, " ")}
-      </text>
+      {label.lines.length ? (
+        <g data-testid="sequence-label">
+          <rect
+            x={labelLeft - 3}
+            y={label.y - 1}
+            width={label.w + 6}
+            height={label.h + 2}
+            rx={2}
+            className="fill-surface-2"
+          />
+          <PictureLines lines={label.lines} x={label.x} top={label.y} anchor={label.anchor} className="fill-fg text-small" />
+        </g>
+      ) : null}
     </g>
+  );
+}
+
+function SectionBand({
+  section,
+  width,
+  participants,
+  markers,
+  toggle,
+}: {
+  section: LaidSection;
+  width: number;
+  participants: SequenceParticipant[];
+  markers: { end: string; start: string; open: string };
+  toggle: (id: string) => void;
+}) {
+  // Top to bottom, so Tab meets a fold control and a link in the order they are read.
+  const rows = [
+    ...section.blocks.map((block) => ({ y: block.y, node: <BlockBox key={block.id} block={block} toggle={toggle} /> })),
+    ...section.notes.map((note) => ({ y: note.y, node: <NoteBox key={note.key} note={note} /> })),
+    ...section.messages.map((laid) => ({
+      y: laid.y,
+      node: <MessageArrow key={laid.key} laid={laid} participants={participants} markers={markers} />,
+    })),
+  ].sort((a, b) => a.y - b.y);
+  return (
+    <g data-testid={`sequence-section-${section.id}`} data-closed={section.closed ? "true" : undefined}>
+      {section.header ? (
+        <g data-testid={`sequence-section-header-${section.id}`}>
+          <rect
+            x={0}
+            y={section.header.y}
+            width={width}
+            height={section.header.h}
+            className="fill-surface stroke-line-2"
+            strokeWidth={1}
+          />
+          <FoldControl
+            id={section.id}
+            name={`${section.name}, section`}
+            label={section.name}
+            closed={section.closed}
+            steps={section.steps}
+            toggle={toggle}
+            x={0}
+            y={section.header.y}
+            w={width}
+            h={section.header.h}
+            labelClass="fill-fg text-small font-semibold"
+          />
+        </g>
+      ) : null}
+      {rows.map((row) => row.node)}
+    </g>
+  );
+}
+
+function SequencePicture({
+  layout,
+  participants,
+  markerId,
+  toggle,
+}: {
+  layout: SequenceLayout;
+  participants: SequenceParticipant[];
+  markerId: string;
+  toggle: (id: string) => void;
+}) {
+  const markers = {
+    end: `url(#${markerId}-end)`,
+    start: `url(#${markerId}-start)`,
+    open: `url(#${markerId}-open)`,
+  };
+  return (
+    <svg
+      data-testid="sequence-picture"
+      role="group"
+      aria-label="Drawing"
+      viewBox={`0 0 ${layout.width} ${layout.height}`}
+      width={layout.width}
+      height={layout.height}
+      className="mx-auto block max-w-none shrink-0 text-fg"
+    >
+      <defs>
+        <marker id={`${markerId}-end`} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+          <path d="M0,0 L8,4 L0,8 z" fill="currentColor" />
+        </marker>
+        <marker id={`${markerId}-start`} markerWidth="8" markerHeight="8" refX="1" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+          <path d="M8,0 L0,4 L8,8 z" fill="currentColor" />
+        </marker>
+        <marker id={`${markerId}-open`} markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+          <path d="M1,0.5 L8,4 L1,7.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
+        </marker>
+      </defs>
+      {layout.participants.map((p) => (
+        <line
+          key={p.id}
+          data-testid="sequence-lifeline"
+          data-id={p.id}
+          x1={p.x}
+          y1={layout.lifelineTop}
+          x2={p.x}
+          y2={layout.lifelineBottom}
+          className="stroke-line-3"
+          strokeDasharray="4 3"
+          strokeWidth={1}
+        />
+      ))}
+      {layout.sections.map((section) => (
+        <SectionBand
+          key={section.id}
+          section={section}
+          width={layout.width}
+          participants={participants}
+          markers={markers}
+          toggle={toggle}
+        />
+      ))}
+      {layout.participants.map((p) => (
+        <g key={p.id} data-testid="sequence-participant" data-id={p.id} data-label={p.label}>
+          <rect
+            data-testid="sequence-participant-box"
+            x={p.x - p.w / 2}
+            y={p.y}
+            width={p.w}
+            height={p.h}
+            rx={p.actor ? 12 : 4}
+            className="fill-surface stroke-line-3"
+            strokeWidth={1}
+          />
+          {p.lines.map((line, i) => (
+            <text
+              key={i}
+              x={p.x}
+              y={p.y + (p.h - p.lines.length * SEQUENCE_LINE_H) / 2 + i * SEQUENCE_LINE_H + 10.5}
+              textAnchor="middle"
+              className="fill-fg text-small font-medium"
+            >
+              {line}
+            </text>
+          ))}
+        </g>
+      ))}
+    </svg>
   );
 }
 
 function AccessibleItems({
   items,
   closed,
-  toggle,
   participants,
   citationVerdicts,
-  autonumber,
-  counter,
+  numbers,
 }: {
   items: SequenceItem[];
   closed: ReadonlySet<string>;
-  toggle: (id: string) => void;
   participants: SequenceParticipant[];
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
-  autonumber: { start: number; step: number } | null;
-  counter: { n: number };
+  numbers: ReadonlyMap<SequenceMessage, number>;
 }) {
   return (
     <div className="mt-1 space-y-0.5">
       {items.map((item, i) => {
         if (item.kind === "message") {
           const kind = arrowKind(item.arrow);
-          const from = participantName(participants, item.from);
-          const to = participantName(participants, item.to);
-          const number = autonumber ? counter.n : null;
-          if (autonumber) counter.n += autonumber.step;
+          const number = numbers.get(item);
           return (
             <p
               key={`m${i}`}
@@ -489,9 +559,9 @@ function AccessibleItems({
               data-arrow-kind={kind}
               className="text-sm text-fg"
             >
-              {number != null ? <span className="text-muted">{number}. </span> : null}
+              {number !== undefined ? <span className="text-muted">{number}. </span> : null}
               <span className="font-mono text-fg-2">
-                {from} {arrowGlyph(kind)} {to}
+                {participantName(participants, item.from)} {arrowGlyph(kind)} {participantName(participants, item.to)}
               </span>{" "}
               <SequenceText text={item.text} citationVerdicts={citationVerdicts} />
             </p>
@@ -500,8 +570,7 @@ function AccessibleItems({
         if (item.kind === "note") {
           return (
             <p key={`n${i}`} className="text-sm italic text-muted">
-              Note {item.place}:{" "}
-              <SequenceText text={item.text} citationVerdicts={citationVerdicts} />
+              Note {item.place}: <SequenceText text={item.text} citationVerdicts={citationVerdicts} />
             </p>
           );
         }
@@ -510,11 +579,9 @@ function AccessibleItems({
             key={item.id}
             block={item}
             closed={closed}
-            toggle={toggle}
             participants={participants}
             citationVerdicts={citationVerdicts}
-            autonumber={autonumber}
-            counter={counter}
+            numbers={numbers}
           />
         );
       })}
@@ -525,19 +592,15 @@ function AccessibleItems({
 function AccessibleBlock({
   block,
   closed,
-  toggle,
   participants,
   citationVerdicts,
-  autonumber,
-  counter,
+  numbers,
 }: {
   block: SequenceBlock;
   closed: ReadonlySet<string>;
-  toggle: (id: string) => void;
   participants: SequenceParticipant[];
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
-  autonumber: { start: number; step: number } | null;
-  counter: { n: number };
+  numbers: ReadonlyMap<SequenceMessage, number>;
 }) {
   const isClosed = closed.has(block.id);
   return (
@@ -552,11 +615,9 @@ function AccessibleBlock({
               <AccessibleItems
                 items={branch.items}
                 closed={closed}
-                toggle={toggle}
                 participants={participants}
                 citationVerdicts={citationVerdicts}
-                autonumber={autonumber}
-                counter={counter}
+                numbers={numbers}
               />
             </div>
           ))}
@@ -594,16 +655,13 @@ export function SequenceReader({
       return next;
     });
   }, []);
-  const rows = React.useMemo(
-    () => collectRows(visible.sections, closed, visible.autonumber),
-    [visible, closed],
+  // Numbered once over the whole diagram: a fold or a "Show" choice never renumbers a step.
+  const numbers = React.useMemo(() => sequenceNumbers(diagram), [diagram]);
+  const layout = React.useMemo(
+    () => layoutSequence(diagram, visible, closed, citationVerdicts),
+    [diagram, visible, closed, citationVerdicts],
   );
-  const blocks: SequenceBlock[] = [];
-  for (const section of visible.sections) {
-    if (closed.has(section.id)) continue;
-    walkBlocks(section.items, (block) => blocks.push(block));
-  }
-  const counter = { n: visible.autonumber?.start ?? 1 };
+  const headers = layout.sections.some((section) => section.header !== null);
 
   return (
     <div
@@ -634,7 +692,7 @@ export function SequenceReader({
         </label>
         <p data-testid="sequence-participants" className="text-muted">
           {visible.participants
-            .map((p) => (p.label === p.id ? p.id : `${p.label} (${p.id})`))
+            .map((p) => (p.label === p.id ? p.id : `${p.label.replace(/\n/g, " ")} (${p.id})`))
             .join(", ")}
         </p>
       </div>
@@ -643,44 +701,40 @@ export function SequenceReader({
           {visible.title}
         </p>
       ) : null}
-      <div className="px-2 py-2">
-        {visible.sections.map((section) => (
-          <div key={section.id} className="mb-1">
-            <FoldButton
-              id={section.id}
-              label={section.name ?? "Steps"}
-              closed={closed.has(section.id)}
-              toggle={toggle}
-            />
-          </div>
-        ))}
-        {blocks.map((block) => (
-          <div key={block.id} className="mb-1 ml-2">
-            <FoldButton
-              id={block.id}
-              label={`${block.blockKind}${block.label ? ` — ${block.label}` : ""}`}
-              closed={closed.has(block.id)}
-              toggle={toggle}
-            />
-          </div>
-        ))}
-        <SequencePicture participants={visible.participants} rows={rows} markerId={`seq-${reactId}`} />
+      {/* A wide drawing scrolls sideways in its own box, at a size that stays readable;
+          the page never does. The box takes focus so the keyboard can scroll it. */}
+      <div
+        data-testid="sequence-scroll"
+        role="region"
+        aria-label={visible.title ? `Sequence diagram: ${visible.title}` : "Sequence diagram"}
+        tabIndex={0}
+        className="max-w-full overflow-x-auto px-2 py-2"
+      >
+        <SequencePicture
+          layout={layout}
+          participants={visible.participants}
+          markerId={`seq-${reactId}`}
+          toggle={toggle}
+        />
       </div>
       <details className="border-t border-line-2 px-3 py-2 text-sm">
         <summary className="cursor-pointer text-muted">Steps as text</summary>
         {visible.sections.map((section) => {
-          const isClosed = closed.has(section.id);
+          const isClosed = headers && closed.has(section.id);
           return (
-            <section key={section.id} aria-label={section.name ?? "Steps"}>
+            <section key={section.id} aria-label={section.name ?? "Steps"} className="mt-1">
+              {headers ? (
+                <p data-testid={`sequence-section-text-${section.id}`} className="font-semibold text-fg">
+                  {section.name ?? "Steps"}
+                </p>
+              ) : null}
               {isClosed ? null : (
                 <AccessibleItems
                   items={section.items}
                   closed={closed}
-                  toggle={toggle}
                   participants={visible.participants}
                   citationVerdicts={citationVerdicts}
-                  autonumber={visible.autonumber}
-                  counter={counter}
+                  numbers={numbers}
                 />
               )}
             </section>

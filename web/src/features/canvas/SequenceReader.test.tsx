@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { SequenceReader } from "@/features/canvas/SequenceReader";
@@ -189,8 +189,7 @@ describe("GRPH-3254 bounce: the drawing keeps the picture and the meaning", () =
       "API",
     ]);
     const message = screen.getByTestId("sequence-message");
-    expect(message.textContent).toContain("Browser");
-    expect(message.textContent).toContain("API");
+    expect(message.getAttribute("aria-label")).toBe("1. Browser → API: POST /login #1");
     expect(message.textContent).toContain("POST /login");
     expect(message.textContent).toContain("#1");
     expect(message.textContent).not.toContain("#35;");
@@ -230,5 +229,235 @@ describe("GRPH-3254 bounce: the drawing keeps the picture and the meaning", () =
     const root = screen.getByTestId("sequence-reader");
     expect(root.className).toContain("min-w-0");
     expect(root.className).toContain("overflow-x-hidden");
+  });
+});
+
+const OIDC = [
+  "sequenceDiagram",
+  "  autonumber",
+  "  participant B as Browser",
+  "  participant API as Graphban API",
+  "  participant IDP as Identity provider (OIDC)",
+  "  participant DB as Database",
+  '  %% section "Start sign in"',
+  "  B->>API: GET /auth/login",
+  "  API-->>B: 302 to the identity provider with state and nonce",
+  "  B->>IDP: GET /authorize<br/>client_id, state, nonce",
+  '  %% section "Callback"',
+  "  IDP-->>B: 302 /auth/callback",
+  "  alt code valid",
+  "    API->>IDP: POST /token, see @item:GRPH-12",
+  "    IDP-->>API: id_token",
+  "  else code expired",
+  "    API-->>B: 401 sign in again @item:GRPH-999",
+  "  end",
+  '  %% section "Signed-in pages"',
+  "  loop every 10 minutes",
+  "    B->>API: POST /auth/refresh",
+  "    opt token near expiry",
+  "      API->>IDP: POST /token (refresh)",
+  "    end",
+  "    API-->>B: 200 new session",
+  "  end",
+].join("\n");
+
+function picture(): HTMLElement {
+  return screen.getByTestId("sequence-picture");
+}
+
+/** Each drawn step as `number: label`, top to bottom. */
+function drawnSteps(): string[] {
+  return [...picture().querySelectorAll("[data-testid='sequence-message']")].map((el) => {
+    const label = [...el.querySelectorAll("[data-testid='sequence-label-line']")].map((line) => line.textContent).join(" / ");
+    return `${el.getAttribute("data-number")}: ${label}`;
+  });
+}
+
+function box(el: Element): { left: number; right: number } {
+  const x = Number(el.getAttribute("x"));
+  return { left: x, right: x + Number(el.getAttribute("width")) };
+}
+
+describe("GRPH-3254 second bounce: the drawing is sized, labelled and folded on the picture", () => {
+  it("gives a long participant name a box it fits, and neighbouring boxes do not overlap", () => {
+    render(<SequenceReader diagram={readSequenceDiagram(OIDC)!} />);
+    const heads = screen.getAllByTestId("sequence-participant");
+    expect(heads.map((el) => el.getAttribute("data-label"))).toEqual([
+      "Browser",
+      "Graphban API",
+      "Identity provider (OIDC)",
+      "Database",
+    ]);
+    const boxes = heads.map((el) => box(el.querySelector("[data-testid='sequence-participant-box']")!));
+    for (let i = 0; i + 1 < boxes.length; i++) {
+      expect(boxes[i].right).toBeLessThan(boxes[i + 1].left);
+    }
+    heads.forEach((el, i) => {
+      const lines = [...el.querySelectorAll("text")].map((line) => line.textContent ?? "");
+      expect(lines.join(" ")).toBe(el.getAttribute("data-label"));
+      // The longest line of the name, at the width budget of one character, is inside the box.
+      const longest = Math.max(...lines.map((line) => line.length));
+      expect(longest * 6).toBeLessThanOrEqual(boxes[i].right - boxes[i].left - 16);
+    });
+    // The long name wraps instead of running into its neighbour.
+    expect(heads[2].querySelectorAll("text").length).toBeGreaterThan(1);
+  });
+
+  it("labels an arrow with its number and message only; the names stay in Steps as text", () => {
+    render(<SequenceReader diagram={readSequenceDiagram(OIDC)!} />);
+    const steps = drawnSteps();
+    expect(steps[1]).toBe("2: 2. 302 to the identity provider / with state and nonce");
+    // Mermaid's <br/> is a line break in the picture.
+    expect(steps[2]).toBe("3: 3. GET /authorize / client_id, state, nonce");
+    const labels = [...picture().querySelectorAll("[data-testid='sequence-label']")].map((el) => el.textContent ?? "");
+    expect(labels).toHaveLength(10);
+    for (const label of labels) {
+      expect(label).not.toContain("Graphban API");
+      expect(label).not.toContain("Browser");
+      expect(label).not.toContain("Identity provider");
+      expect(label).not.toContain("→");
+      expect(label).not.toContain("⇢");
+    }
+    const text = screen.getAllByTestId("sequence-message-text").map((el) => el.textContent);
+    expect(text[1]).toBe("2. Graphban API ⇢ Browser 302 to the identity provider with state and nonce");
+  });
+
+  it("keeps a label between the two lifelines its arrow joins", () => {
+    render(<SequenceReader diagram={readSequenceDiagram(OIDC)!} />);
+    const lifeline = new Map(
+      screen.getAllByTestId("sequence-lifeline").map((el) => [el.getAttribute("data-id"), Number(el.getAttribute("x1"))]),
+    );
+    for (const message of picture().querySelectorAll("[data-testid='sequence-message']")) {
+      const from = lifeline.get(message.getAttribute("data-from"))!;
+      const to = lifeline.get(message.getAttribute("data-to"))!;
+      const back = box(message.querySelector("[data-testid='sequence-label'] rect")!);
+      expect(back.left).toBeGreaterThan(Math.min(from, to));
+      expect(back.right).toBeLessThan(Math.max(from, to));
+    }
+  });
+
+  it("puts a section's fold control on that section's header; closing hides its arrows and keeps the header", () => {
+    render(<SequenceReader diagram={readSequenceDiagram(OIDC)!} />);
+    // No fold controls outside the drawing.
+    const folds = [...screen.getByTestId("sequence-reader").querySelectorAll("[data-testid^='sequence-fold-']")];
+    expect(folds.map((el) => el.getAttribute("data-testid"))).toEqual([
+      "sequence-fold-s0",
+      "sequence-fold-s1",
+      "sequence-fold-b0",
+      "sequence-fold-s2",
+      "sequence-fold-b1",
+      "sequence-fold-b2",
+    ]);
+    for (const fold of folds) expect(picture().contains(fold)).toBe(true);
+
+    const header = screen.getByTestId("sequence-section-header-s0");
+    const control = within(header).getByRole("button", { name: "Start sign in, section" });
+    expect(control).toBe(screen.getByTestId("sequence-fold-s0"));
+    expect(control).toHaveAttribute("aria-expanded", "true");
+    expect(control).toHaveAttribute("tabindex", "0");
+    const section = screen.getByTestId("sequence-section-s0");
+    expect(section.querySelectorAll("[data-testid='sequence-message']")).toHaveLength(3);
+
+    fireEvent.keyDown(control, { key: "Enter" });
+    expect(screen.getByTestId("sequence-fold-s0")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("sequence-section-s0").querySelectorAll("[data-testid='sequence-message']")).toHaveLength(0);
+    expect(screen.getByTestId("sequence-section-header-s0").textContent).toContain("Start sign in");
+    expect(screen.getByTestId("sequence-hidden-s0").textContent).toContain("3 steps hidden");
+    // The other sections keep their arrows.
+    expect(screen.getByTestId("sequence-section-s1").querySelectorAll("[data-testid='sequence-message']")).toHaveLength(4);
+
+    fireEvent.keyDown(screen.getByTestId("sequence-fold-s0"), { key: " " });
+    expect(screen.getByTestId("sequence-fold-s0")).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("sequence-section-s0").querySelectorAll("[data-testid='sequence-message']")).toHaveLength(3);
+  });
+
+  it("puts a block's fold control on that block's header, inside its section", () => {
+    render(<SequenceReader diagram={readSequenceDiagram(OIDC)!} />);
+    const blockHeader = screen.getByTestId("sequence-block-header-b1");
+    const control = within(blockHeader).getByRole("button", { name: "loop every 10 minutes, loop block" });
+    expect(screen.getByTestId("sequence-section-s2").contains(control)).toBe(true);
+    expect(screen.getByTestId("sequence-section-s1").contains(control)).toBe(false);
+    fireEvent.click(control);
+    expect(screen.getByTestId("sequence-fold-b1")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("sequence-block-header-b1").textContent).toContain("loop every 10 minutes");
+    expect(screen.getByTestId("sequence-section-s2").querySelectorAll("[data-testid='sequence-message']")).toHaveLength(0);
+    expect(screen.queryByTestId("sequence-fold-b2")).toBeNull();
+  });
+
+  it("keeps every step's number when a section is closed and when Everything working is chosen", () => {
+    render(<SequenceReader diagram={readSequenceDiagram(OIDC)!} />);
+    const all = drawnSteps();
+    expect(all.map((step) => step.split(":")[0])).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"].slice(0, all.length));
+    expect(all).toHaveLength(10);
+    const numberOf = new Map(all.map((step) => [step.slice(step.indexOf(". ") + 2), step.split(":")[0]]));
+    const textNumbers = (): string[] => screen.getAllByTestId("sequence-message-text").map((el) => el.textContent!.split(". ")[0]);
+
+    fireEvent.click(screen.getByTestId("sequence-fold-s0"));
+    const folded = drawnSteps();
+    expect(folded.map((step) => step.split(":")[0])).toEqual(["4", "5", "6", "7", "8", "9", "10"]);
+    for (const step of folded) expect(numberOf.get(step.slice(step.indexOf(". ") + 2))).toBe(step.split(":")[0]);
+    expect(textNumbers()).toEqual(["4", "5", "6", "7", "8", "9", "10"]);
+    fireEvent.click(screen.getByTestId("sequence-fold-s0"));
+
+    choose("working");
+    const working = drawnSteps();
+    // Step 7 is the failure; the steps after it keep 8, 9 and 10.
+    expect(working.map((step) => step.split(":")[0])).toEqual(["1", "2", "3", "4", "5", "6", "8", "9", "10"]);
+    for (const step of working) expect(numberOf.get(step.slice(step.indexOf(". ") + 2))).toBe(step.split(":")[0]);
+    expect(textNumbers()).toEqual(["1", "2", "3", "4", "5", "6", "8", "9", "10"]);
+
+    const select = screen.getByLabelText("Show") as HTMLSelectElement;
+    choose([...select.options].find((o) => o.textContent === "code expired")!.value);
+    expect(drawnSteps().map((step) => step.split(":")[0])).toEqual(["1", "2", "3", "4", "7"]);
+  });
+
+  it("draws a citation in a message as a link in the picture, with its resolved or unresolved state", () => {
+    render(
+      <SequenceReader
+        diagram={readSequenceDiagram(OIDC)!}
+        citationVerdicts={{
+          "@item:GRPH-12": { resolved: true },
+          "@item:GRPH-999": { resolved: false, reason: "missing item" },
+        }}
+      />,
+    );
+    const resolved = picture().querySelector('a[data-citation="@item:GRPH-12"]')!;
+    expect(resolved).not.toBeNull();
+    expect(resolved.getAttribute("data-citation-state")).toBe("resolved");
+    expect(resolved.getAttribute("href")).toContain("GRPH-12");
+    expect(resolved.textContent).toBe("@item:GRPH-12");
+    const missing = picture().querySelector('a[data-citation="@item:GRPH-999"]')!;
+    expect(missing.getAttribute("data-citation-state")).toBe("unresolved");
+    expect(missing.getAttribute("data-reason")).toBe("missing item");
+    const step = missing.closest("[data-testid='sequence-message']")!;
+    const mark = [...step.querySelectorAll("[data-citation-mark='unresolved']")].map((el) => el.textContent!.trim());
+    expect(mark.join(" ")).toBe("— unresolved: missing item");
+  });
+
+  it("draws an unchecked citation as a link too", () => {
+    render(<SequenceReader diagram={readSequenceDiagram(OIDC)!} />);
+    const link = picture().querySelector('a[data-citation="@item:GRPH-12"]')!;
+    expect(link.getAttribute("data-citation-state")).toBe("unchecked");
+  });
+
+  it("insets a nested block inside its parent's borders", () => {
+    render(<SequenceReader diagram={readSequenceDiagram(OIDC)!} />);
+    const outer = box(screen.getByTestId("sequence-block-b1").querySelector("[data-testid='sequence-block-box']")!);
+    const inner = box(screen.getByTestId("sequence-block-b2").querySelector("[data-testid='sequence-block-box']")!);
+    expect(inner.left).toBeGreaterThan(outer.left);
+    expect(inner.right).toBeLessThan(outer.right);
+    expect(screen.getByTestId("sequence-block-b2").getAttribute("data-depth")).toBe("1");
+  });
+
+  it("draws one unnamed section with no header, and scrolls a wide drawing in its own box", () => {
+    const diagram = readSequenceDiagram(["sequenceDiagram", "  A->>B: hi", "  B-->>A: hello"].join("\n"))!;
+    render(<SequenceReader diagram={diagram} />);
+    expect(screen.queryByTestId("sequence-section-header-s0")).toBeNull();
+    expect(screen.getByTestId("sequence-reader").querySelector("[data-testid^='sequence-fold-']")).toBeNull();
+    expect(screen.getAllByTestId("sequence-message")).toHaveLength(2);
+    const scroll = screen.getByTestId("sequence-scroll");
+    expect(scroll.className).toContain("overflow-x-auto");
+    expect(scroll).toHaveAttribute("tabindex", "0");
+    expect(scroll.contains(picture())).toBe(true);
   });
 });

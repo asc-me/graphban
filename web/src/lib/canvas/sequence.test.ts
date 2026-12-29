@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   readSequenceDiagram,
   sequenceFailures,
+  sequenceNumbers,
   sequenceUnreadableReason,
   visibleSequence,
   type SequenceItem,
@@ -331,5 +332,52 @@ describe("GRPH-3254 acceptance: Show picks one path", () => {
     const first = sequenceFailures(readSequenceDiagram(AUTH)!);
     const second = sequenceFailures(readSequenceDiagram(AUTH)!);
     expect(first).toEqual(second);
+  });
+});
+
+describe("GRPH-3254 sequenceNumbers: the whole diagram is numbered once", () => {
+  const TEXT = [
+    "sequenceDiagram",
+    "  autonumber 10 5",
+    "  A->>B: one",
+    "  alt ok",
+    "    B-->>A: two",
+    "  else no",
+    "    B-->>A: three",
+    "  end",
+    "  Note over A: not a step",
+    "  A->>B: four",
+  ].join("\n");
+
+  it("numbers every message in the order the text writes it, from the start and by the step", () => {
+    const diagram = readSequenceDiagram(TEXT)!;
+    const numbers = sequenceNumbers(diagram);
+    expect([...numbers.entries()].map(([message, n]) => `${n} ${message.text}`)).toEqual([
+      "10 one",
+      "15 two",
+      "20 three",
+      "25 four",
+    ]);
+  });
+
+  it("keeps a message's number after visibleSequence filters the diagram", () => {
+    const diagram = readSequenceDiagram(TEXT)!;
+    const numbers = sequenceNumbers(diagram);
+    const shown: string[] = [];
+    const walk = (items: SequenceItem[]): void => {
+      for (const item of items) {
+        if (item.kind === "message") shown.push(`${numbers.get(item)} ${item.text}`);
+        else if (item.kind === "block") item.branches.forEach((branch) => walk(branch.items));
+      }
+    };
+    visibleSequence(diagram, { kind: "working" }).sections.forEach((section) => walk(section.items));
+    expect(shown).toEqual(["10 one", "15 two", "25 four"]);
+    shown.length = 0;
+    visibleSequence(diagram, { kind: "failure", id: "b0:1" }).sections.forEach((section) => walk(section.items));
+    expect(shown).toEqual(["10 one", "20 three"]);
+  });
+
+  it("is empty without autonumber", () => {
+    expect(sequenceNumbers(readSequenceDiagram("sequenceDiagram\n  A->>B: hi")!).size).toBe(0);
   });
 });

@@ -427,3 +427,27 @@ export function visibleSequence(diagram: SequenceDiagram, show: SequenceShow): V
   }
   return { ...shown, sections, stops: state.stopped };
 }
+
+/**
+ * The autonumber of every message, counted once over the whole diagram in the order the
+ * text writes them. Keyed by the message itself, which visibleSequence passes through
+ * unchanged — so a fold or a "Show" choice never renumbers a step. Empty without
+ * `autonumber`.
+ */
+export function sequenceNumbers(diagram: SequenceDiagram): Map<SequenceMessage, number> {
+  const numbers = new Map<SequenceMessage, number>();
+  if (!diagram.autonumber) return numbers;
+  let next = diagram.autonumber.start;
+  const walk = (items: SequenceItem[]): void => {
+    for (const item of items) {
+      if (item.kind === "message") {
+        numbers.set(item, next);
+        next += diagram.autonumber!.step;
+      } else if (item.kind === "block") {
+        for (const branch of item.branches) walk(branch.items);
+      }
+    }
+  };
+  for (const section of diagram.sections) walk(section.items);
+  return numbers;
+}

@@ -46,6 +46,7 @@ export {
   decodeSequenceText,
   readSequenceDiagram,
   sequenceFailures,
+  sequenceNumbers,
   sequenceUnreadableReason,
   visibleSequence,
   type SequenceAutonumber,
