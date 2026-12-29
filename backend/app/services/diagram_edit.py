@@ -1221,38 +1221,108 @@ def _mindmap_label(text: str) -> str:
     return re.sub(r"\s+", " ", _BR.sub(" ", text)).strip()
 
 
-# The marks mermaid 13 draws styled in a mind map label (GRPH-3332), bold before italic
-# so `**` is not read as two `*`. Mirrors `markSpans` in web/src/lib/canvas/mindmap.ts,
-# which keeps the styled spans; the server keeps only the plain words.
-_MARKS = (("**", "**"), ("*", "*"), ("<b>", "</b>"), ("<i>", "</i>"))
+# Mermaid 13's label reader, walked on the original string. Mirrors `markSpans` in
+# web/src/lib/canvas/mindmap.ts, which keeps the styled spans; the server keeps only
+# the plain words. `**` and `*` toggle, so overlapping delimiters (`***Both***`,
+# `**Bold *inner***`) close together. `<b>`/`<i>` are counters and may hold whitespace.
+# Never lowercase the whole label: İ (U+0130) lowercases to two code points, and those
+# indexes slice the original into `İ *old*`.
+_BOLD = 1
+_ITALIC = 2
+_HTML_MARK = re.compile(r"<(/?)(b|i)(?:\s[^<>]*)?/?>", re.IGNORECASE)
+
+
+def _emphasis_len(text: str, i: int, marked: int) -> int:
+    if text[i] != "*":
+        return 0
+    double = i + 1 < len(text) and text[i + 1] == "*"
+    length = 2 if double else 1
+    prev = text[i - 1] if i else " "
+    nxt = text[i + length] if i + length < len(text) else " "
+    bit = _BOLD if double else _ITALIC
+    opening = (marked & bit) == 0
+    if opening:
+        can = nxt.strip() != "" and text.find("**" if double else "*", i + length + 1) >= 0
+    else:
+        can = prev.strip() != ""
+    return length if can else 0
+
+
+def _tidy_mark_text(pieces: list[tuple[str, int]]) -> str:
+    """Mermaid's `tidy` then `trimEnds` for one already-collapsed line."""
+    out: list[list] = []
+    space = True
+    for text, style in pieces:
+        t = re.sub(r"[ \t]+", " ", text)
+        if space and t.startswith(" "):
+            t = t[1:]
+        if t == "":
+            continue
+        space = t.endswith(" ")
+        if out and out[-1][1] == style:
+            out[-1][0] += t
+        else:
+            out.append([t, style])
+    if out:
+        if out[-1][0].endswith(" "):
+            out[-1][0] = out[-1][0][:-1]
+        out[0][0] = out[0][0].lstrip()
+        out[-1][0] = out[-1][0].rstrip()
+    return "".join(t for t, _style in out if t)
 
 
 def _mindmap_plain_marks(text: str) -> str:
-    """The label's plain words: `**…**`/`<b>` and `*…*`/`<i>` read as styling, not text.
-    A mark opens on a non-space and closes after a non-space, as markdown reads it, so
-    `2 * 3 * 4` is not a mark. Any other tag stays literal text."""
-    lower = text.lower()
-    out: list[str] = []
+    """The label's plain words: `**`/`<b>` and `*`/`<i>` read as styling, not text,
+    including where the delimiters overlap and where an HTML mark holds whitespace.
+    A `*` opens on a non-space only when a closer exists, and closes after a non-space,
+    so `2 * 3 * 4` is not a mark. Any other tag stays literal text."""
+    pieces: list[tuple[str, int]] = []
+    buf: list[str] = []
+    marked = 0
+    tags = [0, 0]
+    style = 0
+
+    def flush() -> None:
+        nonlocal buf
+        if not buf:
+            return
+        chunk = "".join(buf)
+        buf = []
+        if pieces and pieces[-1][1] == style:
+            pieces[-1] = (pieces[-1][0] + chunk, style)
+        else:
+            pieces.append((chunk, style))
+
+    def restyle(nxt: int) -> None:
+        nonlocal style
+        if nxt == style:
+            return
+        flush()
+        style = nxt
+
+    def style_now() -> int:
+        return marked | (_BOLD if tags[0] > 0 else 0) | (_ITALIC if tags[1] > 0 else 0)
+
     i = 0
     while i < len(text):
-        mark = next((m for m in _MARKS if lower.startswith(m[0], i)), None)
-        end = -1
-        if mark is not None:
-            open_, close = mark
-            s = i + len(open_)
-            if s < len(text) and not text[s].isspace():
-                e = lower.find(close, s + 1)
-                while e >= 0 and text[e - 1].isspace():
-                    e = lower.find(close, e + len(close))
-                if e >= 0:
-                    out.append(_mindmap_plain_marks(text[s:e]))
-                    end = e + len(close)
-        if end < 0:
-            out.append(text[i])
-            i += 1
-        else:
-            i = end
-    return "".join(out)
+        if text[i] == "<":
+            m = _HTML_MARK.match(text, i)
+            if m:
+                bit = 0 if m.group(2).lower() == "b" else 1
+                tags[bit] = max(0, tags[bit] + (-1 if m.group(1) == "/" else 1))
+                restyle(style_now())
+                i = m.end()
+                continue
+        length = _emphasis_len(text, i, marked)
+        if length:
+            marked ^= _BOLD if length == 2 else _ITALIC
+            restyle(style_now())
+            i += length
+            continue
+        buf.append(text[i])
+        i += 1
+    flush()
+    return _tidy_mark_text(pieces)
 
 
 def _mindmap_statement(lines: list[str], start: int) -> tuple[str, int] | None:

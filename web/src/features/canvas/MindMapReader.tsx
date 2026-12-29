@@ -4,9 +4,25 @@
 
 import * as React from "react";
 
-import { dimmedBySelection, hiddenByFolds, type MindMap } from "@/lib/canvas";
+import { dimmedBySelection, hiddenByFolds, type MindMap, type MindMapMark } from "@/lib/canvas";
 
 import { StartFlowControl, type FlowSource } from "./StartFlowControl";
+
+/** Edge spaces of a styled run stay text nodes. A button's accessible name trims each
+ *  child element, so the space in `<strong>Bold </strong><strong><em>inner</em></strong>`
+ *  would be announced as Boldinner. */
+function drawnMark(mark: MindMapMark): React.ReactNode {
+  if (!mark.bold && !mark.italic) return mark.text;
+  const lead = /^\s*/.exec(mark.text)?.[0] ?? "";
+  const rest = mark.text.slice(lead.length);
+  const trail = /\s*$/.exec(rest)?.[0] ?? "";
+  const core = rest.slice(0, rest.length - trail.length);
+  if (core === "") return mark.text;
+  let styled: React.ReactNode = core;
+  if (mark.italic) styled = <em>{styled}</em>;
+  if (mark.bold) styled = <strong>{styled}</strong>;
+  return <>{lead}{styled}{trail}</>;
+}
 
 export function MindMapReader({
   map,
@@ -67,12 +83,9 @@ export function MindMapReader({
             onClick={() => setSelected(isSelected ? null : id)}
             className={`rounded px-1 text-left hover:bg-surface-4 ${isSelected ? "bg-surface-4 font-semibold text-fg" : ""}`}
           >
-            {node.marks.map((mark, i) => {
-              let styled: React.ReactNode = mark.text;
-              if (mark.italic) styled = <em>{styled}</em>;
-              if (mark.bold) styled = <strong>{styled}</strong>;
-              return <React.Fragment key={i}>{styled}</React.Fragment>;
-            })}
+            {node.marks.map((mark, i) => (
+              <React.Fragment key={i}>{drawnMark(mark)}</React.Fragment>
+            ))}
           </button>
           {isSelected && flowSource ? (
             <StartFlowControl projectId={flowSource.projectId} docId={flowSource.docId} branch={node.label} />

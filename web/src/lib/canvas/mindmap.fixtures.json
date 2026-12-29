@@ -1,5 +1,5 @@
 {
-  "scope": "GRPH-3255: one set of mind map sources both parsers must read alike — web/src/lib/canvas/mindmap.ts and backend/app/services/diagram_edit.py:read_mindmap. Expected labels were probed from mermaid 13.0.0's own mindmap parser (web/node_modules/mermaid, diagram-mindmap chunk): labels in text order, <br/> and line joins read as spaces, entities decoded as the browser draws them. GRPH-3332: labels are the plain words — bold/italic marks (**…**, *…*, <b>, <i>) read as styling, not text; any other tag stays literal. labels: null means the reader must fall back — the web reader lets Mermaid draw the map, the server reads no mind map in the fence.",
+  "scope": "GRPH-3255: one set of mind map sources both parsers must read alike — web/src/lib/canvas/mindmap.ts and backend/app/services/diagram_edit.py:read_mindmap. Expected labels were probed from mermaid 13.0.0's own mindmap parser (web/node_modules/mermaid, diagram-mindmap chunk): labels in text order, <br/> and line joins read as spaces, entities decoded as the browser draws them. GRPH-3332: labels are the plain words — bold/italic marks read as styling, not text, including overlapping delimiters (***Both***, **Bold *inner***), whitespace inside <b>/<i>, and a dotted capital I that must not shift later indexes; any other tag stays literal. labels: null means the reader must fall back — the web reader lets Mermaid draw the map, the server reads no mind map in the fence.",
   "cases": [
     {
       "name": "mermaid's own example: an ::icon line decorates the node above, it is not a branch",
@@ -55,6 +55,26 @@
       "name": "any other tag stays literal text, never HTML",
       "source": "mindmap\n  root\n    <u>Under</u> word",
       "labels": ["root", "<u>Under</u> word"]
+    },
+    {
+      "name": "overlapping *** is bold and italic; the words are Both",
+      "source": "mindmap\n  root\n    ***Both***",
+      "labels": ["root", "Both"]
+    },
+    {
+      "name": "a bold run whose closer also closes an inner italic",
+      "source": "mindmap\n  root\n    **Bold *inner***",
+      "labels": ["root", "Bold inner"]
+    },
+    {
+      "name": "whitespace inside an HTML mark is not part of the words",
+      "source": "mindmap\n  root\n    <b> Bold </b>",
+      "labels": ["root", "Bold"]
+    },
+    {
+      "name": "a dotted capital I does not shift the marks after it",
+      "source": "mindmap\n  root\n    \u0130 **bold**",
+      "labels": ["root", "\u0130 bold"]
     },
     {
       "name": "a quoted label over two lines is one node",
