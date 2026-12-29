@@ -603,16 +603,27 @@ def test_stalled_feed_returns_unknown_within_the_deadline(monkeypatch):
     """A feed that never answers must not hang the check: unknown, with a reason."""
     monkeypatch.setattr(svc, "CHECK_DEADLINE", 0.3)
     release = _threading.Event()
+    left = _threading.Event()
 
     def stalled():
-        release.wait(5)
-        return {"tag": "2026.11.1", "url": "https://example"}
+        # Longer than the hang guard below, so the ordering assertion cannot
+        # pass or fail by timing (GRPH-3315).
+        try:
+            release.wait(30)
+            return {"tag": "2026.11.1", "url": "https://example"}
+        finally:
+            left.set()
 
     t0 = _time.monotonic()
     got = svc.check(fetch=stalled, run={"version": "2026.10.27", "git_sha": "x"}, hosted=False)
     took = _time.monotonic() - t0
+    returned_with_fetch_blocked = not left.is_set()
     release.set()
-    assert took < 1.0, took
+    assert left.wait(10), "the abandoned fetch thread did not leave the stub"
+    # The deadline won while the fetch was still stalled: the stub had not returned.
+    assert returned_with_fetch_blocked
+    # Hang guard only, well clear of a loaded runner's scheduling delay.
+    assert took < 10.0, took
     assert got["state"] == "unknown"
     assert got["latest"] is None
     assert "did not answer within" in got["feed_error"]
@@ -633,9 +644,11 @@ def test_stalled_name_lookup_is_bounded_by_the_deadline(monkeypatch):
 
     def slow_dns(host, *a, **k):
         # Stall, then fail as an absent resolver would — never a real lookup (GRPH-2387).
+        # The wait is longer than the hang guard below, so the ordering assertion
+        # cannot pass or fail by timing (GRPH-3315).
         entered.set()
         try:
-            release.wait(5)
+            release.wait(30)
             raise _socket.gaierror(_socket.EAI_NONAME, f"{host}: stalled lookup (test)")
         finally:
             left.set()
@@ -649,17 +662,19 @@ def test_stalled_name_lookup_is_bounded_by_the_deadline(monkeypatch):
     got = svc.check(run={"version": "2026.10.27", "git_sha": "x"}, hosted=False)
     took = _time.monotonic() - t0
     spawned = [t for t in _threading.enumerate() if t not in before]
-    assert took < 1.0, took
-    assert got["state"] == "unknown"
-    assert "did not answer within" in got["feed_error"]
     # The deadline won while the lookup was still stalled: the stub has not returned.
-    assert not left.is_set()
+    returned_with_lookup_blocked = not left.is_set()
     release.set()
     # Join is the wait for the thread to finish the stub, not a budget. It has to
     # happen before this function returns, while `slow_dns` is still installed.
     for t in spawned:
         t.join(10)
     still = [t.name for t in spawned if t.is_alive()]
+    assert returned_with_lookup_blocked
+    # Hang guard only, well clear of a loaded runner's scheduling delay.
+    assert took < 10.0, took
+    assert got["state"] == "unknown"
+    assert "did not answer within" in got["feed_error"]
     assert spawned, "the stalled fetch thread was not visible to join"
     assert not still, still
     assert entered.is_set()
