@@ -3523,33 +3523,47 @@ def _stamp_service_exit(planner: Graphban, wave: Wave) -> None:
         pass
 
 
-def _stale_refusal_item(planner: Graphban, item: str) -> dict | None:
-    """Return the fresh details of a refused item that is no longer ready (GRPH-3323).
-
-    A refusal is recorded against the ready set as it stood mid-pass; the item can leave
-    that set another way before the pass ends — merged (`done`), moved to `review`, claimed
-    by a live child, or parked (`blocked`) on a person. None of those is a stall any more.
-    An item still `next`/`backlog` and unclaimed is still ready, so its refusal stands.
-
-    The read is `item_now`. This pass may already hold `get_item_details` for the item from
-    when it was still ready, and `planner.call` would return that answer. A pass-local
-    answer is not the item's state at the end of the pass.
-
-    None when the item is still ready OR its state cannot be read: an unreadable item keeps
-    its refusal, the conservative reading that never turns a real stall into a clean idle.
-    A reply with no `structuredContent` is that failure (`ProtocolError`), not an escape
-    from the pass.
-    """
+def _fresh_item(planner: Graphban, item: str) -> dict | None:
+    """Read past the pass cache. A missing status or unreadable reply leaves the state unknown."""
     try:
         row = item_now(planner, item)
     except (NotPermitted, ToolFailed, ServerUnreachable, ProtocolError):
         return None
     if not isinstance(row, dict) or not row.get("status"):
         return None
+    return row
+
+
+def _stale_refusal_item(planner: Graphban, item: str) -> dict | None:
+    """Return the item if it left the ready set. Unknown state keeps the refusal (GRPH-3323)."""
+    row = _fresh_item(planner, item)
+    if row is None:
+        return None
     claimed = row.get("claimed_by") or row.get("review_claimed_by")
     if row["status"] in ("next", "backlog") and not claimed:
         return None
     return row
+
+
+def _refusal_wait(planner: Graphban, item: str, details: dict, waits: list[str]) -> str:
+    """Name a person wait that opened after the last listing, on the item or its blocker."""
+    if details["status"] != "blocked" or item in waits:
+        return ""
+    tag = watcher_mod.person_wait(details)
+    if not tag:
+        # attach_to_claim stores the wait tag on a separate item and its id as the blocker.
+        blocker = str(details.get("blocker") or "")
+        if not _ITEM_KEY.fullmatch(blocker) or blocker == item or blocker in waits:
+            return ""
+        linked = _fresh_item(planner, blocker)
+        if linked is None or linked["status"] != "blocked":
+            return ""
+        details = linked
+        item = str(linked.get("id") or blocker)
+        tag = watcher_mod.person_wait(linked)
+    if not tag or item in waits:
+        return ""
+    return f"{item}: {tag} {details.get('blocker') or ''}".rstrip()
 
 
 def _finish(
@@ -3585,13 +3599,8 @@ def _finish(
                 kept.append(row)
                 continue
             past_refused.append(row)
-            # A person wait can open after the last wait listing. Use the same fresh
-            # details that cleared the refusal, keeping any wait already listed by id.
-            if details["status"] != "blocked" or item in waits:
-                continue
-            tag = watcher_mod.person_wait(details)
-            if tag:
-                wait = f"{item}: {tag} {details.get('blocker') or ''}".rstrip()
+            wait = _refusal_wait(planner, item, details, waits)
+            if wait:
                 if wait not in waits:
                     waits.append(wait)
                 reason = "idle-with-waits"

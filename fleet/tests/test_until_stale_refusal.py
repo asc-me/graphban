@@ -116,6 +116,48 @@ def test_a_refused_item_blocked_on_a_person_ends_idle_with_waits_naming_the_wait
     assert body["past_refused"][0]["item"] == "GRPH-B"
 
 
+def test_a_linked_decision_after_the_last_listing_names_the_wait_item():
+    server = FakeServer([], details={
+        "GRPH-3309": _item("GRPH-3309", "blocked", blocker="GRPH-3320"),
+        "GRPH-3320": _item("GRPH-3320", "blocked", tags=["wait:decision"]),
+    })
+    wave = _wave_refused("GRPH-3309", "delegate_refused: moved")
+    report = _exit(server, wave, prd=None, line="GRPH-L1", waits=[])
+
+    assert report.reason == "idle-with-waits" and report.exit == 0 and report.ok is True
+    assert server.detail_calls == ["GRPH-3309", "GRPH-3320"]
+    body = report.as_json()
+    assert body["waits"] == ["GRPH-3320: wait:decision"]
+    assert body["refused"] == []
+    assert body["past_refused"] == [{"item": "GRPH-3309", "reason": "delegate_refused: moved"}]
+
+
+def test_a_listed_decision_needs_no_second_lookup_or_duplicate_entry():
+    server = FakeServer([], details={
+        "GRPH-3309": _item("GRPH-3309", "blocked", blocker="GRPH-3320"),
+    })
+    wave = _wave_refused("GRPH-3309", "delegate_refused: moved")
+    report = _exit(server, wave, reason="idle-with-waits", waits=["GRPH-3320"],
+                   prd=None, line="GRPH-L1")
+
+    assert server.detail_calls == ["GRPH-3309"]
+    assert report.waits == ["GRPH-3320"]
+    assert report.reason == "idle-with-waits" and report.exit == 0
+
+
+def test_a_blocked_dependency_without_a_person_wait_stays_idle():
+    server = FakeServer([], details={
+        "GRPH-3309": _item("GRPH-3309", "blocked", blocker="GRPH-3320"),
+        "GRPH-3320": _item("GRPH-3320", "blocked", blocker="waiting on CI"),
+    })
+    wave = _wave_refused("GRPH-3309", "delegate_refused: moved")
+    report = _exit(server, wave, prd=None, line="GRPH-L1", waits=[])
+
+    assert report.reason == "idle" and report.exit == 0
+    assert report.waits == []
+    assert report.as_json()["refused"] == []
+
+
 # ---- acceptance 3: a still-ready, still-refused item is a stall, as today --------------------
 
 def test_a_refused_item_still_next_and_unclaimed_ends_stalled():
