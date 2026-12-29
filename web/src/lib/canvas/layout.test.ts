@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  TRACK,
+  anySharedTrack,
+  boxesOfConnection,
   layoutScene,
+  lineCrossesBox,
+  lineEntersBox,
+  pointsFromPath,
   readCanvasDiagram,
   visibleScene,
   type CanvasLayout,
@@ -435,5 +441,183 @@ describe("GRPH-3244 small edits stay small", () => {
     ]);
     expect(along(after.layout, ["b", "a", "c"])).toEqual(along(before.layout, ["b", "a", "c"]));
     expect(along(after.layout, ["d", "e"])).toEqual(along(before.layout, ["d", "e"]));
+  });
+});
+
+describe("GRPH-3252 lanes", () => {
+  const LANES = [
+    "flowchart TD",
+    "  person[Person] --> form[Sign-up form]",
+    "  form --> check{Valid?}",
+    "  check -->|yes| account[Account]",
+    "  check -->|no| form",
+    "  account --> welcome[Welcome email]",
+    '  %% lane user "Person": person, form',
+    '  %% lane app "App": check, account',
+    '  %% lane email "Email": welcome',
+  ];
+
+  it("places each box in its role's lane, the lanes beside each other", () => {
+    const { scene, layout } = lay(LANES);
+    expectPlaced(scene, layout);
+    const laneOf: Record<string, string> = {
+      person: "user",
+      form: "user",
+      check: "app",
+      account: "app",
+      welcome: "email",
+    };
+    for (const [id, lane] of Object.entries(laneOf)) {
+      const b = layout.boxes[id];
+      const f = layout.boxes[lane];
+      expect(b.x, `${id} sits in lane ${lane}`).toBeGreaterThanOrEqual(f.x);
+      expect(b.y).toBeGreaterThanOrEqual(f.y);
+      expect(b.x + b.w).toBeLessThanOrEqual(f.x + f.w);
+      expect(b.y + b.h).toBeLessThanOrEqual(f.y + f.h);
+    }
+    // TD: lanes are columns side by side, and the flow reads down each one.
+    expect(layout.boxes.user.x + layout.boxes.user.w).toBeLessThanOrEqual(layout.boxes.app.x);
+    expect(layout.boxes.app.x + layout.boxes.app.w).toBeLessThanOrEqual(layout.boxes.email.x);
+    expect(layout.boxes.person.y).toBeLessThan(layout.boxes.form.y);
+    expect(layout.boxes.check.y).toBeLessThan(layout.boxes.account.y);
+  });
+
+  it("a closed lane is one box, and the same text and closed lanes give the same picture", () => {
+    const first = lay(LANES, ["app"]);
+    const second = lay(LANES, ["app"]);
+    expect(first.layout).toEqual(second.layout);
+    expect(first.scene.boxes.find((box) => box.id === "app")?.closed).toBe(true);
+    expect(first.layout.boxes.check).toBeUndefined();
+    expect(first.layout.boxes.app).toBeDefined();
+  });
+
+  it("LR lanes are rows, and a box no lane names still has a place", () => {
+    const { scene, layout } = lay([
+      "flowchart LR",
+      "  a[A] --> b[B]",
+      "  b --> loose[Loose]",
+      '  %% lane one "One": a',
+      '  %% lane two "Two": b',
+    ]);
+    expectPlaced(scene, layout);
+    expect(layout.boxes.one.y + layout.boxes.one.h).toBeLessThanOrEqual(layout.boxes.two.y);
+    expect(layout.boxes.a.x).toBeLessThan(layout.boxes.b.x);
+    expect(layout.boxes.loose).toBeDefined();
+  });
+
+  it("no box in a lane overlaps the lane title's rectangle, in every direction", () => {
+    for (const direction of ["TD", "LR", "BT", "RL"] as const) {
+      const lines = LANES.map((line) =>
+        line
+          .replace("flowchart TD", `flowchart ${direction}`)
+          .replace('%% lane user "Person"', '%% lane user "Person signing up"'),
+      );
+      const { scene, layout } = lay(lines);
+      expectPlaced(scene, layout);
+      for (const lane of ["user", "app", "email"]) {
+        const f = layout.boxes[lane];
+        // The canvas draws the title at the top left of the frame, in a band 22px high.
+        const title = { x: f.x, y: f.y, w: f.w, h: 22 };
+        for (const box of scene.boxes) {
+          if (box.parent !== lane) continue;
+          const b = layout.boxes[box.id];
+          const overlaps =
+            b.x < title.x + title.w && title.x < b.x + b.w && b.y < title.y + title.h && title.y < b.y + b.h;
+          expect(overlaps, `${direction}: ${box.id} clears the title of lane ${lane}`).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("lanes start at the margin in RL and BT, and a box no lane names keeps its rank's column", () => {
+    for (const direction of ["TD", "LR", "BT", "RL"] as const) {
+      const { scene, layout } = lay([
+        `flowchart ${direction}`,
+        "  start[Start] --> a[A]",
+        "  start --> loose[Loose]",
+        '  %% lane one "One": a',
+      ]);
+      expectPlaced(scene, layout);
+      const f = layout.boxes.one;
+      expect(f.x, `${direction}: lane frame at the left margin`).toBeGreaterThanOrEqual(24);
+      expect(f.y, `${direction}: lane frame at the top margin`).toBeGreaterThanOrEqual(24);
+      // a and loose share a rank and a width, so they sit at the same place along the flow.
+      if (direction === "TD" || direction === "BT") {
+        expect(layout.boxes.a.y, `${direction}: a and loose align`).toBe(layout.boxes.loose.y);
+      } else {
+        expect(layout.boxes.a.x, `${direction}: a and loose align`).toBe(layout.boxes.loose.x);
+      }
+    }
+  });
+
+  /** 6 lanes of 10 steps, 80 connections spread over all of them. */
+  function laneDiagram(direction: string): string[] {
+    const lines = [`flowchart ${direction}`];
+    for (let n = 0; n < 60; n++) lines.push(`  n${n}[Step ${n}]`);
+    for (let e = 0; e < 80; e++) lines.push(`  n${(e * 7) % 60} --> n${(e * 13 + 5) % 60}`);
+    for (let l = 0; l < 6; l++) {
+      const members = Array.from({ length: 10 }, (_, s) => `n${l * 10 + s}`).join(", ");
+      lines.push(`  %% lane role${l} "Role ${l}": ${members}`);
+    }
+    return lines;
+  }
+
+  it("60 steps and 80 connections in six lanes keep GRPH-3244's rules and small gaps, in every direction", () => {
+    for (const direction of ["TD", "LR", "BT", "RL"] as const) {
+      const { scene, layout } = lay(laneDiagram(direction));
+      expectPlaced(scene, layout);
+      const drawn = layout.connections.filter((edge) => edge.from !== edge.to);
+      const paths = drawn.map((edge) => pointsFromPath(edge.d));
+      const crosses: string[] = [];
+      const entersOwn: string[] = [];
+      const around = (outer: CanvasLayout["boxes"][string], inner: CanvasLayout["boxes"][string]) =>
+        inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.w <= outer.x + outer.w && inner.y + inner.h <= outer.y + outer.h;
+      drawn.forEach((edge, i) => {
+        const own = boxesOfConnection(layout.boxes, edge.from, edge.to);
+        for (const box of Object.values(layout.boxes)) {
+          if (!own.has(box.id) && lineCrossesBox(paths[i], box)) crosses.push(`${edge.from}->${edge.to} x ${box.id}`);
+        }
+        const from = layout.boxes[edge.from];
+        const to = layout.boxes[edge.to];
+        if (!around(from, to) && lineEntersBox(paths[i], from)) entersOwn.push(`${edge.from}->${edge.to} in ${edge.from}`);
+        if (!around(to, from) && lineEntersBox(paths[i], to)) entersOwn.push(`${edge.from}->${edge.to} in ${edge.to}`);
+      });
+      expect(crosses, `${direction}: no line through a box`).toEqual([]);
+      expect(entersOwn, `${direction}: no line through its own box`).toEqual([]);
+      expect(anySharedTrack(paths), `${direction}: no shared track`).toBe(false);
+      expect(anySharedTrack(paths, TRACK / 2 - 0.01), `${direction}: no two lines on one track`).toBe(false);
+      // Each gap is sized by the lines that turn in it. A lane-changing line turns in at
+      // most two gaps, one track each, so the whole gap space grows with the lines — not
+      // with every gap times every lane-changing line, which pushed the lanes apart.
+      const horizontal = direction === "LR" || direction === "RL";
+      const frames = Object.values(layout.boxes)
+        .filter((box) => box.id.startsWith("role"))
+        .sort((a, b) => (horizontal ? a.y - b.y : a.x - b.x));
+      const gapSpace = frames
+        .slice(1)
+        .reduce((sum, f, i) => sum + (horizontal ? f.y - (frames[i].y + frames[i].h) : f.x - (frames[i].x + frames[i].w)), 0);
+      expect(gapSpace, `${direction}: lane gaps stay small`).toBeLessThanOrEqual(5 * 56 + 2 * 80 * TRACK);
+    }
+  });
+
+  it("a gap grows with the lines that turn in it, not with every lane-changing line", () => {
+    for (const direction of ["TD", "LR", "BT", "RL"] as const) {
+      const lines = [`flowchart ${direction}`];
+      // Twelve lines cross from lane A to lane B; none touch lane C.
+      for (let i = 0; i < 12; i++) lines.push(`  a${i}[A${i}] --> b${i}[B${i}]`);
+      lines.push("  c0[C0]", "  c1[C1]");
+      lines.push('  %% lane ra "A": ' + Array.from({ length: 12 }, (_, i) => `a${i}`).join(", "));
+      lines.push('  %% lane rb "B": ' + Array.from({ length: 12 }, (_, i) => `b${i}`).join(", "));
+      lines.push('  %% lane rc "C": c0, c1');
+      const { layout } = lay(lines);
+      const horizontal = direction === "LR" || direction === "RL";
+      const frames = ["ra", "rb", "rc"].map((id) => layout.boxes[id]).sort((a, b) => (horizontal ? a.y - b.y : a.x - b.x));
+      const gap = (i: number) =>
+        horizontal ? frames[i + 1].y - (frames[i].y + frames[i].h) : frames[i + 1].x - (frames[i].x + frames[i].w);
+      const base = horizontal ? 36 : 56;
+      // The A–B gap holds the twelve turning lines; the B–C gap, which none use, stays base.
+      expect(gap(0), `${direction}: A–B gap sized by its twelve lines`).toBe(base + 12 * TRACK);
+      expect(gap(1), `${direction}: B–C gap untouched by the A–B lines`).toBe(base);
+    }
   });
 });
