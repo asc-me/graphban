@@ -44,7 +44,7 @@ wheels = [
 
 [[package]]
 name = "graphban-fleet"
-version = "0.18.78rc24"
+version = "0.18.78rc25"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
