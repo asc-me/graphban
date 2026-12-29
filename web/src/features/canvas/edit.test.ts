@@ -548,6 +548,78 @@ describe("GRPH-3250 bounce: a remove leaves text Mermaid still draws", () => {
   });
 });
 
+describe("GRPH-3251: a remove keeps every other box's group; a move into a group that names it", () => {
+  it("remove leaves both flow steps that named the box as written", () => {
+    const source = [
+      "flowchart TD",
+      "a[A] --> b[B]",
+      "b --> c[C]",
+      '%% flow "f"',
+      "%%   1. a > b: first",
+      "%%   2. b > c: second",
+    ].join("\n");
+    const after = canvasRemoveBox(source, "b");
+    // The steps are not shortened: the server reports each one broken at its own line.
+    expect(after.split("\n").slice(3)).toEqual(source.split("\n").slice(3));
+    expect(boxes(after).flows[0].steps.map((step) => [step.from, step.to])).toEqual([["a", "b"], ["b", "c"]]);
+  });
+
+  it("remove keeps a neighbour in the group the removed connection put it in", async () => {
+    const source = "flowchart TD\ne(e) --> d\nsubgraph t\ne -.-> a\nend";
+    expect(boxes(source).boxes.e.group).toBe("t");
+    const after = canvasRemoveBox(source, "a");
+    // The bare `e` is what holds e in t: the connection that named it there is gone.
+    expect(after.split("\n")).toEqual(["flowchart TD", "e(e) --> d", "subgraph t", "e", "end"]);
+    const read = boxes(after);
+    expect(read.boxes.e.group).toBe("t");
+    expect(read.boxes.d.group).toBeNull();
+    expect(canvasUnreadableReason(after)).toBeNull();
+    const was = await mermaidReads(source);
+    const now = await mermaidReads(after);
+    expect(now.groups.t).toEqual(was.groups.t.filter((node) => node !== "a"));
+    expect(now.boxes).toEqual(was.boxes.filter((box) => !box.startsWith("a ")));
+    expect(now.links).toEqual(was.links.filter((link) => !link.split(" ").slice(0, 2).includes("a")));
+  });
+
+  it("remove drops a bare line the same group already names", () => {
+    const source = "flowchart TD\ne(e) --> d\nsubgraph t\ne -.-> a\ne --> f\nend";
+    const after = canvasRemoveBox(source, "a");
+    expect(after.split("\n")).toEqual(["flowchart TD", "e(e) --> d", "subgraph t", "e --> f", "end"]);
+    expect(boxes(after).boxes.e.group).toBe("t");
+  });
+
+  for (const indent of ["", "  "]) {
+    for (const [first, second] of [["s", "t"], ["t", "s"]] as const) {
+      it(`move into ${second} when it names the box with another shape keeps its label`, async () => {
+        const source = [
+          "flowchart TD",
+          `${indent}subgraph ${first}`,
+          `${indent}  d[D]`,
+          `${indent}end`,
+          `${indent}subgraph ${second}`,
+          `${indent}  d{D2} --> b`,
+          `${indent}end`,
+        ].join("\n");
+        expect(boxes(source).boxes.d).toMatchObject({ group: first, label: "D" });
+        const after = canvasMoveToGroup(source, "d", second);
+        expect(after).not.toBe(source);
+        const read = boxes(after);
+        // The definition goes in first, so the label the reader reports stays the one it was.
+        expect(read.boxes.d).toMatchObject({ group: second, label: "D" });
+        expect(read.boxes.b.group).toBe(second);
+        expect(read.connections.map((c) => [c.from, c.to])).toEqual([["d", "b"]]);
+        expect(canvasUnreadableReason(after)).toBeNull();
+        const was = await mermaidReads(source);
+        const now = await mermaidReads(after);
+        expect(now.boxes).toEqual(was.boxes);
+        expect(now.links).toEqual(was.links);
+        expect(now.groups[second]).toEqual([...was.groups[second], "d"].sort());
+        expect(now.groups[first]).toEqual(was.groups[first].filter((node) => node !== "d"));
+      });
+    }
+  }
+});
+
 describe("GRPH-3250 bounce: every move and remove over made-up diagrams, as Mermaid reads them", () => {
   function seeded(seed: number) {
     let state = seed >>> 0;
@@ -628,6 +700,10 @@ describe("GRPH-3250 bounce: every move and remove over made-up diagrams, as Merm
         expect(plain(now.links), where).toEqual(
           plain(was.links.filter((link) => link.split(" ")[0] !== id && link.split(" ")[1] !== id)),
         );
+        // Every other box keeps its group: the removed connection may have been what put it there.
+        const homeWas = { ...wasHome };
+        delete homeWas[id];
+        expect(homes(now.groups), where).toEqual(homeWas);
         removes++;
       }
     }
