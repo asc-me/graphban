@@ -2013,3 +2013,119 @@ def test_every_unlink_advice_names_a_call_that_exists(db, pid):
             assert tool in TOOL_HANDLERS, f"{tool} has no handler"
             assert "unlink" in entry["inputSchema"]["properties"], \
                 f"{tool} does not take unlink"
+
+
+# ---- GRPH-3299: a draft save needs a body; unlink takes none ----
+
+
+def _write_key(client, auth, name):
+    return {"X-API-Key": client.post("/api/api-keys", json={"name": name},
+                                     headers=auth).json()["plaintext"]}
+
+
+def _refused(res):
+    out = res.json()
+    return "error" in out or out.get("result", {}).get("isError")
+
+
+def test_mcp_put_document_refuses_a_missing_body_on_a_held_draft(client, auth, db, pid):
+    """Acceptance: no body — absent, empty or whitespace-only — on a PRD that already
+    holds a draft is a validation error naming the body, not a success returning the old
+    draft. Nothing is stored."""
+    first, locked, a, b, da, dbb = _two_prds_on_a_locked_spec(db, pid)
+    before = _snap(db, pid)
+    h = _write_key(client, auth, "body-held")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow", "prd_id": a.id}
+    for i, extra in enumerate(({}, {"body": ""}, {"body": " \n\t"})):
+        res = _mcp(client, h, "put_document", {**args, **extra}, i + 1)
+        assert _refused(res), res.text
+        assert "body" in res.text
+        db.expire_all()
+        assert _snap(db, pid) == before
+
+
+def test_mcp_put_document_refuses_a_missing_body_on_a_locked_spec(client, auth, db, pid):
+    """Acceptance: no body on a locked spec opens no draft copied from the locked text —
+    the call that used to return a fresh 1.1 is refused and the rows are unchanged."""
+    first, locked = _locked_at_1_0(db, pid)
+    b = prd_svc.create_prd(db, title="Change B", project_id=pid, body=BODY)
+    before = _snap(db, pid)
+    h = _write_key(client, auth, "body-locked")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow", "prd_id": b.id}
+    for i, extra in enumerate(({}, {"body": ""}, {"body": "  \n"})):
+        res = _mcp(client, h, "put_document", {**args, **extra}, i + 1)
+        assert _refused(res), res.text
+        assert "body" in res.text
+        db.expire_all()
+        assert _snap(db, pid) == before
+
+
+def test_mcp_put_document_refuses_a_missing_body_that_would_link_an_idea(client, auth, db, pid):
+    """Acceptance: no body does not silently link an idea either. Linking without new
+    text stays possible through the path the tool description names: send the current
+    text, which keeps the row's id, number and text."""
+    idea = _idea(db, pid, "## Flow\nkeep me")
+    prd = prd_svc.create_prd(db, title="Link no text", project_id=pid, body=BODY)
+    before = _snap(db, pid)
+    h = _write_key(client, auth, "body-link")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow", "prd_id": prd.id}
+    res = _mcp(client, h, "put_document", args)
+    assert _refused(res), res.text
+    assert "body" in res.text
+    db.expire_all()
+    assert _snap(db, pid) == before  # the idea is still an idea
+
+    entry = next(t for t in TOOLS if t["name"] == "put_document")
+    assert "current text" in entry["description"]  # the description names the link path
+    ok = _mcp(client, h, "put_document", {**args, "body": "## Flow\nkeep me"}, 2)
+    assert not _refused(ok), ok.text
+    linked = ok.json()["result"]["structuredContent"]
+    assert linked["id"] == idea["id"] and linked["status"] == docs.DRAFT
+    assert linked["prd_id"] == prd.id and linked["version"] == idea["version"]
+    assert linked["content_hash"] == idea["content_hash"]
+
+
+def test_mcp_put_document_refuses_unlink_with_a_body(client, auth, db, pid):
+    """Acceptance: unlink=true with a non-empty body is refused saying the two cannot be
+    combined, and nothing changes. A whitespace-only body is no body: unlink still works
+    as it did in 2026.12.89."""
+    first, locked, a, b, da, dbb = _two_prds_on_a_locked_spec(db, pid)
+    before = _snap(db, pid)
+    h = _write_key(client, auth, "body-unlink")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow",
+            "prd_id": a.id, "unlink": True}
+    res = _mcp(client, h, "put_document", {**args, "body": "## Flow\nnew text"})
+    assert _refused(res), res.text
+    assert "cannot be combined" in res.text
+    db.expire_all()
+    assert _snap(db, pid) == before  # the draft is still a draft
+
+    ok = _mcp(client, h, "put_document", {**args, "body": "  "}, 2)
+    assert not _refused(ok), ok.text
+    back = ok.json()["result"]["structuredContent"]
+    assert back["id"] == da["id"] and back["status"] == docs.IDEA and back["prd_id"] is None
+
+
+def test_rest_idea_save_refuses_a_missing_or_empty_body(client, auth, db, pid):
+    """Acceptance: PUT /api/specs/ideas already refuses a missing body (a required field)
+    and an empty or whitespace-only one (put_idea's refusal). Nothing is stored."""
+    base = {"project_id": pid, "slug": "auth-flow", "title": "Auth flow"}
+    missing = client.put("/api/specs/ideas", headers=auth, json=base)
+    assert missing.status_code == 422
+    for body in ("", " \n\t"):
+        res = client.put("/api/specs/ideas", headers=auth, json={**base, "body": body})
+        assert res.status_code == 422 and "body" in res.text
+    assert _snap(db, pid) == []
+
+
+def test_rest_unlink_refuses_a_body_sent_with_unlink(client, auth, db, pid):
+    """Acceptance: POST /api/specs/unlink refuses a body sent with unlink (extra fields
+    are forbidden), the same combination the MCP tool refuses. Nothing changes."""
+    first, locked, a, b, da, dbb = _two_prds_on_a_locked_spec(db, pid)
+    before = _snap(db, pid)
+    res = client.post("/api/specs/unlink", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "prd_id": a.id,
+        "body": "## Flow\nnew text"})
+    assert res.status_code == 422, res.text
+    db.expire_all()
+    assert _snap(db, pid) == before
