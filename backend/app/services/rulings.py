@@ -646,10 +646,13 @@ def _parse_iso(value):
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
-def _arbiter_writing(db: Session, item: Item) -> bool:
+def _arbiter_writing(db: Session, item: Item, *, since=None) -> bool:
     """Is a live arbiter on this question reporting that it is writing (GRPH-3351)? The child
     heartbeats the status the skill names; only a status renewed within the presence TTL counts,
-    so a child that died after saying "writing" does not keep the question reading as writing."""
+    so a child that died after saying "writing" does not keep the question reading as writing.
+    Only a writing status renewed at or after `since` (this attempt's start) counts, so an
+    earlier attempt on the same question — including one whose question was edited — cannot
+    turn a new start into writing."""
     from app.models import ApiKey
     from app.services import fleet as fleet_svc
 
@@ -659,6 +662,10 @@ def _arbiter_writing(db: Session, item: Item) -> bool:
         if fleet_svc.status_state(agent) != "reported":
             continue
         if (agent.status_text or "").strip().lower().startswith(WRITING_STATUS_PREFIX):
+            if since is not None:
+                at = _aware(agent.status_at)
+                if at is None or at < since:
+                    continue
             return True
     return False
 
@@ -672,7 +679,9 @@ def working_state(db: Session | None, item: Item, *, now=None) -> dict | None:
     question drops the old version's status, a saved recommendation ends it, and a child that
     dies or never reports back stops reading as working once its limit passes — nobody clears it.
 
-    `phase` is "looking" until a live arbiter reports it is writing, then "writing". The status
+    `phase` is "looking" until a live arbiter reports it is writing, then "writing". Writing
+    counts only a heartbeat renewed on this attempt (at or after the stored start), so a new
+    start after an edit or a restart does not inherit the earlier attempt's writing. The status
     carries only the start time, model, harness and phase: never the recommendation, nor whether
     one exists while it is held back until the person answers. `db` may be None on a detached
     read; the version and expiry checks still apply, the ruling and writing checks need a session.
@@ -696,7 +705,7 @@ def working_state(db: Session | None, item: Item, *, now=None) -> dict | None:
         return None
     if db is not None and _has_ruling(db, item, version):
         return None
-    phase = "writing" if db is not None and _arbiter_writing(db, item) else "looking"
+    phase = "writing" if db is not None and _arbiter_writing(db, item, since=started) else "looking"
     return {"question_version": version, "phase": phase, "started_at": w.get("started_at"),
             "model": w.get("model") or "", "harness": w.get("harness") or "",
             "limit_seconds": int(limit)}

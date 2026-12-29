@@ -1224,7 +1224,22 @@ def test_a_live_arbiter_reporting_writing_turns_the_status_to_writing(client, au
     assert rulings.working_state(db, wait)["phase"] == "writing"
     assert _working_row(client, auth, wait)["phase"] == "writing"
     assert _item_decision(client, wkey, wait)["arbiter_working"]["phase"] == "writing"
+    # An edited question drops the old version's status. A new start on the new version
+    # must read as looking: the earlier attempt's still-fresh writing heartbeat is not
+    # this attempt's writing.
+    wait.decision = {**wait.decision, "question": "Which store, now?"}
+    db.commit()
+    db.refresh(wait)
+    assert _working_row(client, auth, wait) is None
+    _start(client, key, wait, version=rulings.question_version(wait))
+    db.refresh(wait)
+    assert rulings.working_state(db, wait)["phase"] == "looking"
+    assert _working_row(client, auth, wait)["phase"] == "looking"
+    assert _item_decision(client, wkey, wait)["arbiter_working"]["phase"] == "looking"
     agent = db.get(Agent, "GRPH-ARB")
+    agent.status_at = utcnow()  # this attempt starts writing
+    db.commit()
+    assert rulings.working_state(db, wait)["phase"] == "writing"
     agent.status_at = utcnow() - timedelta(seconds=10000)  # the child stopped reporting
     db.commit()
     assert rulings.working_state(db, wait)["phase"] == "looking"
