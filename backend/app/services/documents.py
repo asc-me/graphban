@@ -66,13 +66,14 @@ import re
 import uuid
 from itertools import zip_longest
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
 from app.hashing import content_hash
-from app.models import Document, DocumentChunk, Prd, PrdSpec, Project, User
+from app.models import Document, DocumentChunk, Prd, PrdSpec, Project
 from app.services import citations as citations_svc
+from app.services import handles
 from app.services import prds as prd_svc
 from app.services import spec_alignment
 from app.spec_store import Unreadable
@@ -700,9 +701,10 @@ def accept_spec(
     A person's act. `accepted_by` names the person whose acceptance this is; an agent may
     relay it but cannot accept with no person named, and the named person cannot be an
     agent or a credential (the design-acceptance rule, `design_sets._person`). The name
-    must then resolve to a real user — by id, handle or email — with write on this project:
-    an invented person is refused, and the row stores the same `user:<id>` form the REST
-    route stores, so a relayed acceptance cannot wear a signed-in person's identity.
+    must then resolve to a real user — by id, email or the handle they go by in this
+    project (`handles.resolve_project_person`) — with write on this project: an invented
+    person is refused, and the row stores the same `user:<id>` form the REST route stores,
+    so a relayed acceptance cannot wear a signed-in person's identity.
     `at_commit` is the commit the spec was written against; both are recorded on the locked
     row, with `relayed_by` naming the credential that passed the act on — empty when the
     person accepted signed in.
@@ -711,15 +713,12 @@ def accept_spec(
     be a type that can be a spec (`_refuse_idea_only`). The idea rows stay as history below
     the lock; nothing of another PRD's is touched.
     """
-    from app.security import authz
     from app.services import design_sets
 
     slug = _spec_slug(slug)
     person, relayed = design_sets._person(db, actor, accepted_by)
-    uid = person.removeprefix("user:")
-    member = db.scalar(select(User).where(or_(
-        User.id == uid, User.handle == person, User.email == person)))
-    if member is None or not authz.can_write(db, member.id, project_id):
+    member = handles.resolve_project_person(db, project_id, person)
+    if member is None:
         raise errors.Validation(
             f"accepted_by {accepted_by!r} is not a person with write on this project",
             hint="name a real member by id, handle or email; an agent cannot invent one")

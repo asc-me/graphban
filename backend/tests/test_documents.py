@@ -2322,6 +2322,78 @@ def test_accept_records_the_relay_and_omits_it_when_signed_in(db, pid):
     assert "relayed_by" not in specs_svc.reference_view(db, pid, mine["id"])
 
 
+def _spec_org_project(db):
+    """A project in an org with two writers whose seat handles differ from their account
+    handles: u_a goes by 'seat-a' there (account 'shared-name'), u_b goes by 'shared-name'
+    there (account 'other-b'). Returns the project id."""
+    from app.models import Membership, OrgMembership, Organization, Project, User
+    db.add_all([
+        Organization(id="org_spec", name="Spec Org"),
+        Project(id="p_spec", name="Spec", tag="SPC", org_id="org_spec"),
+        User(id="u_a", name="", handle="shared-name", email="a@spec.test", password_hash="x"),
+        User(id="u_b", name="", handle="other-b", email="b@spec.test", password_hash="x"),
+    ])
+    db.flush()
+    db.add_all([
+        OrgMembership(org_id="org_spec", user_id="u_a", role="member", handle="seat-a"),
+        OrgMembership(org_id="org_spec", user_id="u_b", role="member", handle="shared-name"),
+        Membership(user_id="u_a", project_id="p_spec", role="member", access="write"),
+        Membership(user_id="u_b", project_id="p_spec", role="member", access="write"),
+    ])
+    db.commit()
+    return "p_spec"
+
+
+def test_accept_resolves_the_org_seat_handle_and_not_the_account_handle(db):
+    """In an org project the accepting person is found by the handle they go by THERE:
+    'seat-a' locks as user:u_a; the name 'shared-name' is u_b's seat handle here, so it
+    picks u_b and never u_a (whose account handle that is); an account handle that is no
+    seat handle here resolves to nobody (GRPH-3269 handle-read regression)."""
+    pid = _spec_org_project(db)
+    _idea(db, pid, "## Flow\nbuilt", by="user:u_a")
+    out = docs.accept_spec(db, project_id=pid, slug="auth-flow", accepted_by="seat-a",
+                           at_commit=ACCEPT_COMMIT, actor="key:relay")
+    assert out["accepted_by"] == "user:u_a" and out["status"] == docs.LOCKED
+    # 'shared-name' is u_a's account handle but u_b's seat handle in this org: it picks u_b.
+    _idea(db, pid, "## Flow\nbuilt again", slug="second", by="user:u_a")
+    out2 = docs.accept_spec(db, project_id=pid, slug="second", accepted_by="shared-name",
+                            at_commit=ACCEPT_COMMIT, actor="key:relay")
+    assert out2["accepted_by"] == "user:u_b"
+    # 'other-b' is u_b's account handle, not a seat handle here: it locks nothing.
+    _idea(db, pid, "## Flow\nthird", slug="third", by="user:u_a")
+    with pytest.raises(errors.Validation, match="not a person with write"):
+        docs.accept_spec(db, project_id=pid, slug="third", accepted_by="other-b",
+                         at_commit=ACCEPT_COMMIT, actor="key:relay")
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "third")] == [docs.IDEA]
+
+
+def test_accept_refuses_an_ambiguous_name_and_locks_nothing(db):
+    """A name that identifies two writers (one by handle, one by email) is refused asking
+    for the id; nothing locks until the id disambiguates."""
+    from app.models import Membership, Project, User
+    db.add_all([
+        Project(id="p_amb", name="Amb", tag="AMB"),
+        User(id="u_p", name="", handle="dup-name", email="p@amb.test", password_hash="x"),
+        User(id="u_q", name="", handle="q-handle", email="dup-name", password_hash="x"),
+    ])
+    db.flush()
+    db.add_all([
+        Membership(user_id="u_p", project_id="p_amb", role="member", access="write"),
+        Membership(user_id="u_q", project_id="p_amb", role="member", access="write"),
+    ])
+    db.commit()
+    _idea(db, "p_amb", "## Flow\nbuilt", by="user:u_p")
+    with pytest.raises(errors.Validation, match="more than one person"):
+        docs.accept_spec(db, project_id="p_amb", slug="auth-flow", accepted_by="dup-name",
+                         at_commit=ACCEPT_COMMIT, actor="key:relay")
+    db.expire_all()
+    assert [r.status for r in _history(db, "p_amb", "auth-flow")] == [docs.IDEA]
+    out = docs.accept_spec(db, project_id="p_amb", slug="auth-flow", accepted_by="user:u_p",
+                           at_commit=ACCEPT_COMMIT, actor="key:relay")
+    assert out["accepted_by"] == "user:u_p" and out["status"] == docs.LOCKED
+
+
 # ---- GRPH-3299: a draft save needs a body; unlink takes none ----
 
 
