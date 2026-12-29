@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings as app_settings
 from app import providers
-from app.services import failover, single_row
+from app.services import failover, setup as setup_svc, single_row
 from app.services.credential_retry import DECIDE_FAIL_PREFIX as _DECIDE_FAIL_PREFIX
 from app.providers import probe
 from app.providers import registry as provider_registry
@@ -115,8 +115,9 @@ class Resolved:
     chat: ChatModel
     model: str = ""
     credential_id: str = ""
-    #: `project` the project's credential pointer · `deployment` the scope default · `stub`
-    #: nothing is configured · `dangling` a pointer was set and did not resolve, and nothing
+    #: `offline` the project chose Offline and it is in effect (GRPH-3320) · `project` the
+    #: project's credential pointer · `deployment` the scope default · `stub` nothing is
+    #: configured · `dangling` a pointer was set and did not resolve, and nothing
     #: downstream caught it.
     #:
     #: `legacy` is GONE (S6). It marked a resolution from the per-project blob, and existed so
@@ -464,6 +465,7 @@ def resolve_chat(db: Session, project_id: str) -> Resolved:
     """Which chat provider a project gets, in the transitional order of PRD-25 S1.
 
     ```
+    ✗. Offline in effect (GRPH-3320)             ← the stub, before any pointer is read
     0. the project's legacy `providers` blob     ← S1-S5 ONLY, removed by S6
     1. the project's `credential_id`             ← nothing sets this yet
     2. the scope's default credential            ← nothing sets this yet
@@ -491,8 +493,15 @@ def resolve_chat(db: Session, project_id: str) -> Resolved:
     # old configuration in the same breath as writing the new one is what makes a bad migration
     # unrecoverable. Resolution never reads it; the boot migration still does — guarded by
     # `credential_migrated` so a pointer an operator cleared is not re-pointed from here.
-    scope = scope_for(db, project_id)
     project = db.get(Project, project_id)
+    if setup_svc.offline_in_effect(project.setup_decisions if project is not None else None):
+        # Offline outranks every pointer — the project's own, the scope default and the
+        # failover fallback. Returning before `_from_credential` means no FailoverChat is
+        # built, so a failing model can never route an Offline project onto another one.
+        return Resolved(provider_id="stub", source="offline",
+                        chat=providers.build_chat("stub", project_id=project_id))
+
+    scope = scope_for(db, project_id)
     pointer = getattr(project, "credential_id", None) if project is not None else None
 
     cred = credential_in_scope(db, pointer, scope)
@@ -542,6 +551,10 @@ def resolve_role(db: Session, project_id: str, role: str) -> Resolved:
     if role not in CHAT_ROLES:
         raise ValueError(f"unknown chat role {role!r}; known: {', '.join(CHAT_ROLES)}")
     project = db.get(Project, project_id)
+    if setup_svc.offline_in_effect(project.setup_decisions if project is not None else None):
+        # Before the role's own pointer is read: a per-task model set before Offline was
+        # chosen is not called either (GRPH-3320).
+        return resolve_chat(db, project_id)
     spec = ((project.chat_roles or {}).get(role) if project is not None else None) or {}
     if not isinstance(spec, dict):
         spec = {}
@@ -1055,6 +1068,10 @@ def chat_model_for(db: Session, project_id: str) -> ChatModel:
 
 
 def extractor_for(db: Session, project_id: str) -> Extractor:
+    project = db.get(Project, project_id)
+    if setup_svc.offline_in_effect(project.setup_decisions if project is not None else None):
+        # Lesson extraction is a model call too (GRPH-3320): Offline covers it.
+        return providers.build_extractor("stub", project_id=project_id)
     provider, base_url, api_key, model = _chat_params(get_config(db, project_id))
     return providers.build_extractor(provider, base_url=base_url, api_key=api_key,
                                      model=model, project_id=project_id)
@@ -1072,7 +1089,12 @@ def _provider_params_for(cfg: PlatformConfig, provider_id: str) -> tuple[str, st
 
 def resolve_chat_for(db: Session, project_id: str, provider_id: str) -> tuple[str, ChatModel]:
     """(provider_id, chat model) for a SPECIFIC provider a thread chose — not the project's
-    active one. An unconfigured / stub pick resolves to the offline stub."""
+    active one. An unconfigured / stub pick resolves to the offline stub. Offline in effect
+    on the project outranks even a thread's stored pick (GRPH-3320): a thread created before
+    the choice must not keep calling its model after it."""
+    project = db.get(Project, project_id)
+    if setup_svc.offline_in_effect(project.setup_decisions if project is not None else None):
+        return "stub", providers.build_chat("stub", project_id=project_id)
     if provider_registry.is_local_harness(provider_id):
         # D7: the assistant is never offered the harness. A thread defaulted from a project
         # whose chat pointer is a harness runs on the offline stub, which its picker shows.
@@ -1668,6 +1690,10 @@ def set_project_credential(db: Session, project_id: str, *,
             if cred is None:
                 raise LookupError(credential_id)
             project.credential_id = credential_id
+            # Choosing a credential turns Offline off (GRPH-3320): the owner's choice of a
+            # model supersedes the recorded Offline, stamp and all. Clearing the pointer
+            # back to inheritance is NOT choosing a model, so it leaves Offline alone.
+            project.setup_decisions = setup_svc.without_offline(project.setup_decisions)
         # Any explicit operator decision on this pointer makes the legacy blob vestigial for
         # this project. Without the flag, a pointer set and removed through the console with
         # no boot in between is invisible to the migration's own marking — and the next boot

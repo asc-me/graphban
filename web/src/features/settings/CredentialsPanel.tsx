@@ -33,7 +33,7 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { LocalHarnessesPanel } from "@/features/settings/LocalHarnessesPanel";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { keys, useCredentials, useDeciderRoles, useModelLoads, useProjects, useReindexStatus, useSetTierScorer } from "@/lib/queries";
+import { keys, useCredentials, useDeciderRoles, useModelLoads, useProjectSetup, useProjects, useReindexStatus, useSetTierScorer } from "@/lib/queries";
 import { settingsPath } from "@/lib/routes";
 import type { AiProvider, Credential, Project } from "@/lib/types";
 import { Link } from "react-router-dom";
@@ -624,7 +624,8 @@ function OverrideRules({
         <div>
           <h3 className="text-[13px] font-medium text-fg">Override rules</h3>
           <p className="text-small text-faint">
-            Projects listed here use their own credential. Everything else uses the deployment default.
+            Projects listed here use their own credential. Everything else uses the deployment
+            default, unless Offline is in effect for it.
           </p>
         </div>
         <Button onClick={() => setAdding(true)}>Add rule</Button>
@@ -635,7 +636,7 @@ function OverrideRules({
 
       {rules.length === 0 ? (
         <p className="text-[12px] text-muted">
-          No overrides — every project uses the deployment default.
+          No overrides — projects use the deployment default unless Offline is in effect.
         </p>
       ) : (
         <ul className="flex flex-col gap-2">
@@ -783,6 +784,8 @@ export function CredentialsPanel() {
           </div>
         </header>
 
+        <ProjectModelReading projectId={projectId} credentials={credentials}
+          projects={(projects ?? []) as Project[]} />
         <ReindexBanner projectId={projectId} />
         {embedError && (
           <div className="rounded border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-[12px]" role="alert" data-testid="embed-error">
@@ -896,6 +899,43 @@ export function CredentialsPanel() {
   );
 }
 
+
+/** What answers this project's chat (GRPH-3320).
+ *
+ *  Offline is shown only when IN EFFECT: the checklist's `offline` is the server's
+ *  resolution-side answer, not the bare recorded flag — a project that carries a
+ *  pre-GRPH-3320 flag and runs on the default must not read as Offline here. Otherwise
+ *  the row names the credential that answers: the project's own pointer, else the
+ *  deployment default, else the stub. */
+function ProjectModelReading({ projectId, credentials, projects }: {
+  projectId: string; credentials: Credential[]; projects: Project[];
+}) {
+  const { data: setup } = useProjectSetup(projectId);
+  if (!setup) return null;
+  if (setup.offline) {
+    return (
+      <p className="text-[12px] text-muted" data-testid="project-model-reading">
+        Offline is in effect for this project — chat, grill, the PRD judge and lesson
+        extraction use the offline stub; no model is called. Choosing a credential turns it off.
+      </p>
+    );
+  }
+  const own = projects.find((p) => p.id === projectId)?.credential_id;
+  const answering = credentials.find((c) => c.id === own) ?? credentials.find((c) => c.is_default);
+  return (
+    <p className="text-[12px] text-muted" data-testid="project-model-reading">
+      {answering ? (
+        <>
+          Answers for this project: <span className="text-fg">{answering.label || answering.id}</span>{" "}
+          <span className="font-mono text-[10.5px]">{answering.model}</span>
+          {!own && " (deployment default)"}.
+        </>
+      ) : (
+        "No credential is configured — the offline stub answers this project."
+      )}
+    </p>
+  );
+}
 
 /** Is this box paying to reload models between calls?
  *

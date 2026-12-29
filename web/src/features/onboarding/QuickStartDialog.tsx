@@ -1340,8 +1340,9 @@ function ModelStep({
   const servingChoice: ModelChoice | null =
     serving?.kind === "ollama" ? "ollama" : serving?.kind === "anthropic" ? "claude" : servingHarness;
   const ownPointer = !!serving?.used_by.includes(projectId);
-  // A harness is never preselected unless it is already what serves this project. A recorded
-  // "offline" and the project's own credential both outrank the default it would inherit.
+  // A harness is never preselected unless it is already what serves this project. Offline
+  // IN EFFECT (GRPH-3320 — the server only reports a choice made under the new semantics)
+  // and the project's own credential both outrank the default it would inherit.
   const initial: ModelChoice = offline
     ? "offline"
     : defaultChoice && !ownPointer

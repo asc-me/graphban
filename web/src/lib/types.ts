@@ -381,7 +381,8 @@ export interface InstancePosture {
 
 export interface ProjectSetup {
   project_id: string;
-  /** "Stay offline" was chosen and recorded — a decision, not an unset default. */
+  /** Offline is IN EFFECT for this project (GRPH-3320): chosen under the new semantics,
+   *  so no model is called. A bare flag recorded before that change reads false here. */
   offline: boolean;
   steps: SetupStep[];
   onboarding: Onboarding | null;

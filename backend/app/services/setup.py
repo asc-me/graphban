@@ -78,6 +78,9 @@ def confirm(db: Session, project_id: str, decision: str, *, where: str | None = 
         d["workspace_confirmed_at"] = datetime.now(timezone.utc).isoformat()
     elif decision == "offline":
         d["offline"] = True
+        # The stamp is what makes this a choice under GRPH-3320 semantics; bare flags
+        # recorded before it are ignored by `offline_in_effect`.
+        d["offline_chosen_at"] = datetime.now(timezone.utc).isoformat()
     elif decision == "server":
         if where not in _WHERE:
             raise ValueError(f"where must be one of {', '.join(_WHERE)}")
@@ -88,6 +91,28 @@ def confirm(db: Session, project_id: str, decision: str, *, where: str | None = 
         raise ValueError("decision must be one of: workspace, offline, server")
     project.setup_decisions = d  # reassign: a mutated JSON dict is not change-tracked
     db.commit()
+    return d
+
+
+def offline_in_effect(decisions: dict | None) -> bool:
+    """Whether Offline governs this project's model resolution (GRPH-3320).
+
+    Only a choice recorded with `offline_chosen_at` counts. `confirm` used to set `offline`
+    alone and nothing cleared it, so projects that clicked through the old preselected
+    Offline and later took a credential or inherited a default still carry the bare flag.
+    The owner decided those keep the model they use today until someone chooses Offline
+    again — reading the bare flag would move them all to the stub.
+    """
+    d = decisions or {}
+    return bool(d.get("offline") and d.get("offline_chosen_at"))
+
+
+def without_offline(decisions: dict | None) -> dict:
+    """The decisions with the Offline choice removed — choosing a credential turns it off
+    (GRPH-3320). Returns a new dict; the caller reassigns it so the JSON column is tracked."""
+    d = dict(decisions or {})
+    d.pop("offline", None)
+    d.pop("offline_chosen_at", None)
     return d
 
 
@@ -192,7 +217,7 @@ def checklist(db: Session, project_id: str, user_id: str | None = None) -> dict:
     steps.append(_connect_step(db, project_id, user_id))
     steps.append(_rules_step(db, project_id))
     at = established_at(db, project_id)
-    return {"project_id": project_id, "offline": bool(d.get("offline")), "steps": steps,
+    return {"project_id": project_id, "offline": offline_in_effect(d), "steps": steps,
             "established_at": at.isoformat() if at else None}
 
 

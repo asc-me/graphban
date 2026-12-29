@@ -63,6 +63,32 @@ Two independent selectors:
 - **`EMBED_PROVIDER`** — `stub | ollama | openai`. Drives memory embedding + search and
   duplicate detection. This is a **deploy-time** setting.
 
+### Offline as a project choice (GRPH-3320)
+
+Choosing **Offline** for a project (New project wizard or Quick start) means **no AI model
+is used for that project**: chat — including assistant threads created earlier — the grill,
+the PRD judge and spec critique, the memory judge, and lesson extraction all resolve to the
+offline stub. The scope's default credential and the failover fallback are never consulted,
+and a per-task model pointer set before Offline was chosen is not called either.
+
+Choosing a credential later — through Quick start, Settings, or `set_project_credential`
+(`PUT /api/platform/credentials/project`) — turns Offline off, and the project uses that
+credential. Clearing the pointer back to inheritance is not choosing a model, so it leaves
+Offline in effect.
+
+**Projects marked Offline before this release need to choose it again.** The old
+`setup_decisions.offline` flag was set once and never cleared, so projects that clicked
+through the preselected Offline and later took a credential or inherited a default still
+carry it. A bare flag is ignored: those projects keep the model they use today (their own
+credential, else the scope default) until someone chooses Offline again. A choice made under
+the new semantics records `offline_chosen_at` beside the flag, and only a stamped choice is
+in effect. Quick start and Settings show Offline only when it is in effect, and otherwise
+show the model that answers.
+
+Offline does **not** cover embeddings or the decider: embedding stays the deploy-time
+`EMBED_PROVIDER` setting (its dimension is fixed in the schema), and decider resolution is
+unchanged by the choice.
+
 ### Why embeddings are deploy-time
 
 The pgvector column dimension is fixed when the schema is created. Different embedders have
