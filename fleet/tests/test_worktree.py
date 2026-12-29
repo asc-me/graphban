@@ -8,7 +8,9 @@ succeeds by forcing away the work salvage exists to keep.
 
 from __future__ import annotations
 
+import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -16,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+import gbfleet
 from gbfleet import hostos, observe
 from gbfleet.worktree import (
     BranchExists,
@@ -357,13 +360,26 @@ def _stop_leftovers(*procs) -> None:
                 pass
 
 
-def _detached_server(cwd: Path) -> subprocess.Popen:
+#: The ended child's marker in these tests (GRPH-3294). A process carrying it in its
+#: environment is proven to be that child's; anything else in the tree is left running.
+MARK = "test-marker-0123456789abcdef"
+
+
+def _marked_env(marker: str | None) -> dict | None:
+    if marker is None:
+        return None
+    return {**os.environ, hostos.CHILD_MARKER_ENV: marker}
+
+
+def _detached_server(cwd: Path, marker: str | None = None) -> subprocess.Popen:
     """A background process in a session of its own, working at `cwd` — the leaked dev
     server, modelled. `spawn_kwargs` puts it in its own session, so a group signal aimed
-    at the child that started it cannot reach it."""
+    at the child that started it cannot reach it. With `marker`, it carries the ended
+    child's environment marker — the proof the sweep stops it on (GRPH-3294)."""
     return subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(300)"],
         cwd=str(cwd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=_marked_env(marker),
         **hostos.spawn_kwargs(),
     )
 
@@ -385,10 +401,10 @@ _CHILD_STARTS_A_SERVER = (
 )
 
 
-def _child_with_server(wt: Path, marker: Path, mode: str):
+def _child_with_server(wt: Path, marker: Path, mode: str, env_marker: str | None = None):
     child = subprocess.Popen(
         [sys.executable, "-c", _CHILD_STARTS_A_SERVER, str(wt), str(marker), mode],
-        cwd=str(wt), **hostos.spawn_kwargs(),
+        cwd=str(wt), env=_marked_env(env_marker), **hostos.spawn_kwargs(),
     )
     deadline = time.monotonic() + 20
     while not marker.exists():
@@ -430,14 +446,15 @@ def test_reap_stops_a_server_the_ended_child_left_and_removes_the_folder(
     git_repo: Path, tmp_path: Path
 ):
     wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
-    child, server_pid = _child_with_server(wt.path, tmp_path / "server.pid", "exit")
+    child, server_pid = _child_with_server(wt.path, tmp_path / "server.pid", "exit",
+                                           env_marker=MARK)
     try:
         child.wait(timeout=20)  # the child exits on its own
         assert _running(server_pid)
         # The server is in a session of its own, so the group signal that could stop the
         # child cannot reach it — the leak this item is about.
         assert os.getpgid(server_pid) != os.getpgid(0)
-        reaped = reap(wt, keep_pids=())
+        reaped = reap(wt, keep_pids=(), marker=MARK)
         assert not _running(server_pid), "the leaked server outlived the reap"
         assert reaped.removed and not wt.path.exists()
     finally:
@@ -450,14 +467,15 @@ def test_reap_stops_the_server_after_a_wall_clock_stop_too(git_repo: Path, tmp_p
     signal kills the child but not the server in its own session, and the reap that
     follows stops the server exactly as it does for a child that exited on its own."""
     wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
-    child, server_pid = _child_with_server(wt.path, tmp_path / "server.pid", "sleep")
+    child, server_pid = _child_with_server(wt.path, tmp_path / "server.pid", "sleep",
+                                           env_marker=MARK)
     try:
         assert _running(server_pid)
         assert os.getpgid(child.pid) != os.getpgid(0)
         os.killpg(os.getpgid(child.pid), 9)  # the wall-clock stop signals the child's group
         child.wait(timeout=20)
         assert _running(server_pid), "the group signal should not have reached the server"
-        reaped = reap(wt, keep_pids=())
+        reaped = reap(wt, keep_pids=(), marker=MARK)
         assert not _running(server_pid), "the reap after a wall-clock stop left the server"
         assert reaped.removed and not wt.path.exists()
     finally:
@@ -470,12 +488,12 @@ def test_reap_leaves_processes_in_other_worktrees_and_outside_alone(
 ):
     wt_a = create(git_repo, tmp_path / "a", "wave-1", "GRPH-A1")
     wt_b = create(git_repo, tmp_path / "b", "wave-1", "GRPH-A2")
-    in_a = _detached_server(wt_a.path)
+    in_a = _detached_server(wt_a.path, marker=MARK)
     in_b = _detached_server(wt_b.path)
     outside = _detached_server(tmp_path)
     try:
         assert _running(in_a.pid) and _running(in_b.pid) and _running(outside.pid)
-        reaped = reap(wt_a, keep_pids=[in_b.pid])
+        reaped = reap(wt_a, keep_pids=[in_b.pid], marker=MARK)
         assert reaped.removed and not wt_a.path.exists()
         assert not _running(in_a.pid), "the server in the reaped tree should be stopped"
         assert _running(in_b.pid), "another child's worktree was signalled"
@@ -546,13 +564,13 @@ def test_a_live_siblings_helper_working_inside_the_tree_is_not_signalled(tmp_pat
     tree_b.mkdir()
     report = tmp_path / "helper-exit"
     child, helper = _sibling_waiting(tree_a, tree_b, tmp_path / "helper.pid", report)
-    leak = _detached_server(tree_a)
+    leak = _detached_server(tree_a, marker=MARK)
     try:
         cwds = hostos.process_cwds([child.pid, helper, leak.pid])
         assert Path(cwds[child.pid]).resolve() == tree_b.resolve(), cwds
         assert Path(cwds[helper]).resolve() == tree_a.resolve(), cwds
         assert Path(cwds[leak.pid]).resolve() == tree_a.resolve(), cwds
-        sweep = sweep_worktree_processes(tree_a, keep_pids=[child.pid])
+        sweep = sweep_worktree_processes(tree_a, keep_pids=[child.pid], marker=MARK)
         reported = report.read_text() if report.exists() else "still waiting"
         assert helper not in sweep.stopped, f"a live sibling's helper was signalled ({reported})"
         assert _running(helper), f"a live sibling's helper was killed ({reported})"
@@ -581,7 +599,7 @@ def test_an_unreadable_parent_is_left_running_when_a_live_child_is_kept(
         monkeypatch.setattr(hostos, "process_parents", lambda: {})
         heard: list = []
         with observe.listening(lambda e, f: heard.append((e, f))):
-            sweep = sweep_worktree_processes(wt.path, keep_pids=[sibling.pid])
+            sweep = sweep_worktree_processes(wt.path, keep_pids=[sibling.pid], marker=MARK)
         assert _running(leak.pid), "a process whose parent could not be read was killed"
         assert leak.pid in sweep.uncertain
         events = [f for e, f in heard if e == "worktree_sweep"]
@@ -616,7 +634,7 @@ def test_an_unreadable_cwd_is_left_running_and_named(git_repo: Path, tmp_path: P
         monkeypatch.setattr(hostos, "process_cwds", unreadable)
         heard: list = []
         with observe.listening(lambda e, f: heard.append((e, f))):
-            sweep = sweep_worktree_processes(wt.path, keep_pids=())
+            sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
         assert _running(proc.pid), "a process whose cwd could not be read was killed"
         assert proc.pid in sweep.uncertain
         events = [f for e, f in heard if e == "worktree_sweep"]
@@ -638,6 +656,561 @@ def test_reap_on_a_platform_that_cannot_read_cwds_skips_the_sweep_and_says_so(
     events = [f for e, f in heard if e == "worktree_sweep_skipped"]
     assert events, "the skip was not reported — an absence would read as a clean sweep"
     assert events[0]["reason"]
+
+
+# --- only what is PROVEN to come from the ended child is stopped (GRPH-3294) ---------
+#
+# A working directory does not show who started a process. The sweep stops a process
+# only when its cwd is inside the tree AND its environment carries the ended child's
+# marker. Everything else — a person's shell, the sweeper's own parent, another child's
+# process, a live sibling's detached helper — is left running. Real processes throughout:
+# the ownership question is a kernel fact, not a mock.
+
+
+@posix_only
+def test_an_unmarked_shell_in_the_tree_is_left_running(git_repo: Path, tmp_path: Path):
+    """A person's shell that cd'd into the tree died with -9 before the marker gate."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    unmarked = {k: v for k, v in os.environ.items() if k != hostos.CHILD_MARKER_ENV}
+    shell = subprocess.Popen(
+        ["/bin/sh", "-c", "sleep 300"], cwd=str(wt.path), env=unmarked,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert shell.poll() is None, "an unmarked shell in the tree was signalled"
+        assert shell.pid not in sweep.stopped
+        # macOS can withhold the environment of a protected system binary.
+        # A readable, unmarked shell stays out of the uncertain list.
+        if sys.platform == "darwin" and shell.pid in sweep.uncertain:
+            assert sweep.skipped and "environment" in sweep.reason
+        else:
+            assert shell.pid not in sweep.uncertain
+    finally:
+        _stop_leftovers(shell)
+
+
+#: The parent works in the tree AND carries the marker — the worst case for the
+#: ancestor guard. It starts a marked leak, then its own child runs the sweep. Only
+#: keeping the sweeper's ancestors (not just os.getpid()) leaves this parent alive.
+_SWEEPER_PARENT = (
+    "import json, os, subprocess, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from gbfleet import hostos\n"
+    "leak = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'],\n"
+    "    cwd=sys.argv[2], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+    "    **hostos.spawn_kwargs())\n"
+    "with open(sys.argv[3] + '.tmp', 'w') as f:\n"
+    "    f.write(str(leak.pid))\n"
+    "os.replace(sys.argv[3] + '.tmp', sys.argv[3])\n"
+    "swept = subprocess.run([sys.executable, '-c',\n"
+    "    'import sys; sys.path.insert(0, sys.argv[1]);'\n"
+    "    'from gbfleet.worktree import sweep_worktree_processes;'\n"
+    "    's = sweep_worktree_processes(sys.argv[2], keep_pids=(), marker=sys.argv[3]);'\n"
+    "    'print(\",\".join(str(p) for p in s.stopped))',\n"
+    "    sys.argv[1], sys.argv[2], sys.argv[4]], capture_output=True, text=True)\n"
+    "with open(sys.argv[5], 'w') as f:\n"
+    "    f.write(json.dumps({'stopped': swept.stdout.strip(), 'rc': swept.returncode,\n"
+    "                        'stderr': swept.stderr[-400:]}))\n"
+)
+
+
+@posix_only
+def test_the_sweepers_own_parent_in_the_tree_is_left_running(git_repo: Path, tmp_path: Path):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    src = str(Path(gbfleet.__file__).resolve().parent.parent)
+    report = tmp_path / "report.json"
+    parent = subprocess.Popen(
+        [sys.executable, "-c", _SWEEPER_PARENT, src, str(wt.path),
+         str(tmp_path / "leak.pid"), MARK, str(report)],
+        cwd=str(wt.path), env=_marked_env(MARK),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        rc = parent.wait(timeout=60)
+        assert rc == 0, f"the sweeper's own parent died with {rc}"
+        payload = json.loads(report.read_text())
+        assert payload["rc"] == 0, payload["stderr"]
+        leak_pid = int((tmp_path / "leak.pid").read_text().strip())
+        assert str(leak_pid) in payload["stopped"].split(",")
+        assert str(parent.pid) not in payload["stopped"].split(",")
+        assert not _running(leak_pid), "the marked leak outlived the sweep"
+    finally:
+        _stop_leftovers(parent)
+        if (tmp_path / "leak.pid").exists():
+            _stop_leftovers(int((tmp_path / "leak.pid").read_text().strip()))
+
+
+@posix_only
+def test_a_process_carrying_another_childs_marker_is_left_running(
+    git_repo: Path, tmp_path: Path
+):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    other = _detached_server(wt.path, marker="another-childs-marker")
+    try:
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert _running(other.pid), "a process carrying another child's marker was signalled"
+        assert other.pid not in sweep.stopped
+    finally:
+        _stop_leftovers(other)
+
+
+#: A live sibling starts a helper in a NEW session with its own marker, publishes the
+#: pid, then exits. The helper's parent chain now ends at pid 1 — the old sweep read
+#: that as "belongs to nobody live" and killed it by cwd.
+_DETACHER = (
+    "import os, subprocess, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from gbfleet import hostos\n"
+    "helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'],\n"
+    "    cwd=sys.argv[2], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+    "    **hostos.spawn_kwargs())\n"
+    "with open(sys.argv[3] + '.tmp', 'w') as f:\n"
+    "    f.write(str(helper.pid))\n"
+    "os.replace(sys.argv[3] + '.tmp', sys.argv[3])\n"
+)
+
+
+@posix_only
+def test_a_live_siblings_detached_helper_whose_parent_exited_is_left_running(
+    git_repo: Path, tmp_path: Path
+):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    src = str(Path(gbfleet.__file__).resolve().parent.parent)
+    sibling_marker = "live-siblings-marker"
+    detacher = subprocess.Popen(
+        [sys.executable, "-c", _DETACHER, src, str(wt.path), str(tmp_path / "helper.pid")],
+        cwd=str(tmp_path), env=_marked_env(sibling_marker),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert detacher.wait(timeout=30) == 0
+        helper = int((tmp_path / "helper.pid").read_text().strip())
+        assert _running(helper)
+        assert hostos.process_parents().get(helper) != detacher.pid, (
+            "the helper's parent had not exited"
+        )
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert _running(helper), "a live sibling's detached helper was signalled"
+        assert helper not in sweep.stopped
+    finally:
+        _stop_leftovers(detacher)
+        if (tmp_path / "helper.pid").exists():
+            _stop_leftovers(int((tmp_path / "helper.pid").read_text().strip()))
+
+
+@posix_only
+@pytest.mark.parametrize("marker", [None, ""], ids=["no-marker", "empty-marker"])
+def test_no_recorded_marker_leaves_every_process_running(
+    git_repo: Path, tmp_path: Path, marker
+):
+    """A child started before this change has no recorded marker: its tree is not swept."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    leak = _detached_server(wt.path, marker=MARK)
+    try:
+        heard: list = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=marker)
+        assert _running(leak.pid), "a process was signalled with no recorded marker"
+        assert not sweep.stopped
+        assert sweep.skipped and "marker" in sweep.reason
+        events = [f for e, f in heard if e == "worktree_sweep_skipped"]
+        assert events and "marker" in events[0]["reason"]
+    finally:
+        _stop_leftovers(leak)
+
+
+@posix_only
+def test_a_locked_worktree_is_not_swept_on_repeated_passes(git_repo: Path, tmp_path: Path):
+    """`git worktree lock` means do not touch. The record stays after a refused removal,
+    so every later pass would kill again — the sweep must signal nothing, every pass."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    leak = _detached_server(wt.path, marker=MARK)
+    subprocess.run(["git", "worktree", "lock", str(wt.path)], cwd=str(git_repo),
+                   check=True, capture_output=True)
+    try:
+        for _ in range(2):
+            heard: list = []
+            with observe.listening(lambda e, f: heard.append((e, f))):
+                sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+            assert sweep.skipped and "locked" in sweep.reason
+            assert not sweep.stopped
+            assert _running(leak.pid), "a process inside a locked worktree was signalled"
+            assert any(e == "worktree_sweep_skipped" for e, _ in heard)
+    finally:
+        subprocess.run(["git", "worktree", "unlock", str(wt.path)], cwd=str(git_repo),
+                       check=False, capture_output=True)
+        _stop_leftovers(leak)
+
+
+@posix_only
+def test_a_start_time_mismatch_between_proof_and_signal_is_not_signalled(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    """A pid reused between the proof and the kill is a different process."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    leak = _detached_server(wt.path, marker=MARK)
+    reads: dict[int, int] = {}
+
+    def reused(pid: int):
+        reads[pid] = reads.get(pid, 0) + 1
+        return "first-start" if reads[pid] == 1 else "second-start"
+
+    try:
+        monkeypatch.setattr(hostos, "process_start_token", reused)
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert _running(leak.pid), "a pid whose start time changed was signalled"
+        assert leak.pid not in sweep.stopped
+        assert leak.pid in sweep.uncertain
+        assert reads[leak.pid] >= 2, "the start time was not read again before the signal"
+    finally:
+        _stop_leftovers(leak)
+
+
+@posix_only
+def test_sigterm_goes_first_and_sigkill_only_to_what_outlives_it(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    polite = _detached_server(wt.path, marker=MARK)
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c",
+         "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"],
+        cwd=str(wt.path), env=_marked_env(MARK),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **hostos.spawn_kwargs(),
+    )
+    real_end = hostos.end_pid
+    signalled: list[tuple[int, int]] = []
+
+    def recording(pid: int, sig: int = signal.SIGKILL):
+        signalled.append((pid, sig))
+        real_end(pid, sig)
+
+    try:
+        monkeypatch.setattr(hostos, "end_pid", recording)
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", 0.5)
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert not sweep.skipped, sweep.reason
+        assert {polite.pid, stubborn.pid} <= set(sweep.stopped)
+        assert not _running(polite.pid) and not _running(stubborn.pid)
+        first = {}
+        for pid, sig in signalled:
+            first.setdefault(pid, sig)
+        assert first[polite.pid] == signal.SIGTERM, "SIGTERM did not go first"
+        assert first[stubborn.pid] == signal.SIGTERM, "SIGTERM did not go first"
+        assert (polite.pid, signal.SIGKILL) not in signalled, (
+            "SIGKILL went to a process that had already exited on SIGTERM"
+        )
+        assert (stubborn.pid, signal.SIGKILL) in signalled, (
+            "what outlived SIGTERM was not SIGKILLed"
+        )
+    finally:
+        _stop_leftovers(polite, stubborn)
+
+
+@posix_only
+@pytest.mark.parametrize("term_wait", [0, 0.5], ids=["escalation", "term_wait"])
+def test_reaped_during_state_lookup_is_a_successful_sweep(
+    tmp_path: Path, monkeypatch, term_wait: float
+):
+    proc = _detached_server(tmp_path, marker=MARK)
+    read_state = hostos.pid_zombie_status
+
+    def reap_before_ps(pid: int):
+        # The sweep has already seen a live PID. Reap it before the real ps
+        # sees the vanished process, as an init process can do on Linux.
+        assert proc.wait(timeout=5) == -signal.SIGTERM
+        return read_state(pid)
+
+    try:
+        monkeypatch.setattr(hostos, "own_live_pids", lambda: [proc.pid])
+        monkeypatch.setattr(hostos, "pid_zombie_status", reap_before_ps)
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", term_wait)
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(tmp_path, keep_pids=(), marker=MARK)
+        assert not sweep.skipped, sweep.reason
+        assert sweep.stopped == (proc.pid,)
+        assert any(e == "worktree_sweep" and f["stopped"] == [proc.pid] for e, f in heard)
+        assert not any(e == "worktree_sweep_skipped" for e, _ in heard)
+    finally:
+        if proc.poll() is None:
+            _stop_leftovers(proc)
+
+
+@posix_only
+@pytest.mark.parametrize("term_wait", [0, 0.5], ids=["escalation", "term_wait"])
+def test_failed_state_lookup_after_sigterm_skips_escalation(
+    tmp_path: Path, monkeypatch, term_wait: float
+):
+    proc = _detached_server(tmp_path, marker=MARK)
+    signals = []
+    real_run = hostos.subprocess.run
+
+    def end_pid(pid, sig=signal.SIGKILL):
+        signals.append((pid, sig))
+        if sig == signal.SIGTERM:
+            proc.terminate()
+            # Leave the exited child unreaped so kill(pid, 0) still succeeds.
+            deadline = time.monotonic() + 5
+            while not hostos.pid_is_zombie(pid):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            monkeypatch.setattr(hostos.subprocess, "run", fail_state)
+
+    def fail_state(argv, *args, **kwargs):
+        if argv == ["ps", "-o", "state=", "-p", str(proc.pid)]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        return real_run(argv, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(hostos, "own_live_pids", lambda: [proc.pid])
+        monkeypatch.setattr(hostos, "end_pid", end_pid)
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", term_wait)
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_EXIT_WAIT", 0)
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(tmp_path, keep_pids=(), marker=MARK)
+        assert signals == [(proc.pid, signal.SIGTERM)]
+        assert sweep.skipped and "state" in sweep.reason
+        assert sweep.stopped == (proc.pid,)
+        event = next(f for e, f in heard if e == "worktree_sweep_skipped")
+        assert event["reason"] == sweep.reason
+        assert event["stopped"] == [proc.pid] and event["stopped_count"] == 1
+    finally:
+        _stop_leftovers(proc)
+
+
+@posix_only
+def test_events_name_pid_and_program_only_never_arguments_or_environment(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    """A fake secret in an argument and in the environment appears in no event."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    fake_secret = "FAKE-SECRET-do-not-log-8f3a"
+    stopped_leak = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)", fake_secret],
+        cwd=str(wt.path), env={**_marked_env(MARK), "FAKE_SECRET": fake_secret},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **hostos.spawn_kwargs(),
+    )
+    uncertain_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)", fake_secret],
+        cwd=str(tmp_path), env={"FAKE_SECRET": fake_secret},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **hostos.spawn_kwargs(),
+    )
+    try:
+        original = hostos.process_cwds
+
+        def unreadable(pids):
+            d = original(pids)
+            d.pop(uncertain_proc.pid, None)
+            return d
+
+        monkeypatch.setattr(hostos, "process_cwds", unreadable)
+        heard: list = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert stopped_leak.pid in sweep.stopped
+        assert uncertain_proc.pid in sweep.uncertain
+        assert heard, "the sweep emitted no event at all"
+        blob = json.dumps(heard)
+        assert fake_secret not in blob, "an event carried an argument or environment secret"
+        for _, fields in heard:
+            for entry in fields.get("uncertain", []):
+                assert set(entry) == {"pid", "name"}
+                assert entry["name"] and fake_secret not in str(entry["name"])
+    finally:
+        _stop_leftovers(stopped_leak, uncertain_proc)
+
+
+@posix_only
+def test_events_list_at_most_twenty_processes_with_the_full_count(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    pids = list(range(900001, 900026))
+    monkeypatch.setattr(hostos, "own_live_pids", lambda: pids)
+    monkeypatch.setattr(hostos, "pid_is_alive", lambda p: True)
+    monkeypatch.setattr(hostos, "pid_zombie_status", lambda p: False)
+    monkeypatch.setattr(hostos, "process_name", lambda p: "python")
+    monkeypatch.setattr(hostos, "process_cwds", lambda ps: {})
+    heard: list = []
+    with observe.listening(lambda e, f: heard.append((e, f))):
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+    assert len(sweep.uncertain) == 25
+    event = [f for e, f in heard if e == "worktree_sweep"][0]
+    assert len(event["uncertain"]) == 20
+    assert event["uncertain_count"] == 25
+
+    monkeypatch.setattr(hostos, "process_cwds", lambda ps: {p: str(wt.path) for p in ps})
+    monkeypatch.setattr(hostos, "process_env_marker", lambda p: MARK)
+    monkeypatch.setattr(hostos, "process_start_token", lambda p: "t")
+    monkeypatch.setattr(hostos, "end_pid", lambda p, sig=signal.SIGKILL: None)
+    monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", 0.05)
+    monkeypatch.setattr("gbfleet.worktree.SWEEP_EXIT_WAIT", 0.05)
+    heard = []
+    with observe.listening(lambda e, f: heard.append((e, f))):
+        sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+    assert len(sweep.stopped) == 25
+    event = [f for e, f in heard if e == "worktree_sweep"][0]
+    assert len(event["stopped"]) == 20
+    assert event["stopped_count"] == 25
+
+
+class _NoProcPath(type(Path())):
+    """A Path with /proc hidden, so the ps/lsof branch runs on Linux as well as macOS."""
+
+    def is_dir(self):
+        if str(self) == "/proc":
+            return False
+        return super().is_dir()
+
+
+@posix_only
+@pytest.mark.parametrize("tool", ["ps", "lsof"])
+@pytest.mark.parametrize("behaviour", ["hang", "fail"])
+def test_a_hung_or_failed_process_tool_signals_nothing_and_reports_skipped(
+    git_repo: Path, tmp_path: Path, monkeypatch, tool: str, behaviour: str
+):
+    """A fake tool that hangs and one that fails: nothing is signalled, and the skip
+    is reported with a reason — a failed `ps` used to read as a clean sweep."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    leak = _detached_server(wt.path, marker=MARK)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / tool
+    fake.write_text(
+        "#!/bin/sh\nsleep 30\n" if behaviour == "hang"
+        else "#!/bin/sh\necho 'noisy secret output'\nexit 1\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setattr(hostos, "Path", _NoProcPath)
+    monkeypatch.setattr(hostos, "PROC_TOOL_TIMEOUT", 0.5)
+    signalled: list[int] = []
+    monkeypatch.setattr(hostos, "end_pid",
+                        lambda p, sig=signal.SIGKILL: signalled.append(p))
+    try:
+        heard: list = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert sweep.skipped and sweep.reason
+        assert not sweep.stopped and signalled == []
+        assert _running(leak.pid), "a tool failure still signalled a process"
+        events = [f for e, f in heard if e == "worktree_sweep_skipped"]
+        assert events and events[0]["reason"]
+        assert "noisy secret" not in json.dumps(heard)
+    finally:
+        _stop_leftovers(leak)
+
+
+@posix_only
+@pytest.mark.parametrize("location", ["argument", "unrelated_environment_value"])
+def test_marker_text_outside_the_marker_entry_does_not_prove_ownership(
+    tmp_path: Path, monkeypatch, location: str
+):
+    """Neither argv nor a space inside another variable's value starts an entry."""
+    marker = "a" * 32
+    token = f"{hostos.CHILD_MARKER_ENV}={marker}"
+    argv = [sys.executable, "-c", "import time; time.sleep(60)"]
+    env = {}
+    if location == "argument":
+        argv.append(token)
+    else:
+        env["EXAMPLE"] = f"text {token}"
+    proc = subprocess.Popen(
+        argv, cwd=str(tmp_path), env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    signalled: list[int] = []
+    monkeypatch.setattr(
+        hostos, "end_pid", lambda p, sig=signal.SIGKILL: signalled.append(p))
+    try:
+        assert hostos.process_env_marker(proc.pid) == ""
+        sweep = sweep_worktree_processes(tmp_path, keep_pids=(), marker=marker)
+        assert not sweep.skipped, sweep.reason
+        assert proc.pid not in sweep.stopped
+        assert proc.pid not in sweep.uncertain
+        assert signalled == []
+        assert proc.poll() is None
+    finally:
+        _stop_leftovers(proc)
+
+
+@posix_only
+@pytest.mark.parametrize("failed_read", [1, 2], ids=["initial", "before_sigterm"])
+def test_a_failed_start_lookup_skips_the_sweep_before_signalling_either_process(
+    tmp_path: Path, monkeypatch, failed_read: int
+):
+    first = _detached_server(tmp_path, marker=MARK)
+    second = _detached_server(tmp_path, marker=MARK)
+    try:
+        monkeypatch.setattr(hostos, "own_live_pids", lambda: [first.pid, second.pid])
+        real_run = hostos.subprocess.run
+        # Fail the last initial lookup or the first check immediately before SIGTERM.
+        victim = second if failed_read == 1 else first
+        reads = 0
+
+        def run(argv, *args, **kwargs):
+            nonlocal reads
+            if argv == ["ps", "-o", "lstart=", "-p", str(victim.pid)]:
+                reads += 1
+                if reads == failed_read:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+            return real_run(argv, *args, **kwargs)
+
+        monkeypatch.setattr(hostos.subprocess, "run", run)
+        signalled = []
+        monkeypatch.setattr(hostos, "end_pid", lambda pid, sig=None: signalled.append(pid))
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_TERM_WAIT", 0)
+        monkeypatch.setattr("gbfleet.worktree.SWEEP_EXIT_WAIT", 0)
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(tmp_path, keep_pids=(), marker=MARK)
+        assert sweep.skipped and "start" in sweep.reason
+        assert victim.pid in sweep.uncertain
+        assert not sweep.stopped and signalled == []
+        assert first.poll() is None and second.poll() is None
+        assert any(e == "worktree_sweep_skipped" and f["reason"] == sweep.reason
+                   for e, f in heard)
+    finally:
+        _stop_leftovers(first, second)
+
+
+@posix_only
+def test_a_failed_per_pid_environment_read_signals_nothing_and_reports_skipped(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    """One unreadable live process skips the sweep even beside a proven candidate."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    marked = _detached_server(wt.path, marker=MARK)
+    victim = _detached_server(wt.path)
+    try:
+        real_marker = hostos.process_env_marker
+
+        def marker(pid: int):
+            return None if pid == victim.pid else real_marker(pid)
+
+        monkeypatch.setattr(hostos, "process_env_marker", marker)
+        signalled: list[int] = []
+        monkeypatch.setattr(
+            hostos, "end_pid", lambda p, sig=signal.SIGKILL: signalled.append(p))
+        heard: list = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(wt.path, keep_pids=(), marker=MARK)
+        assert sweep.skipped and "environment" in sweep.reason
+        assert not sweep.stopped and signalled == []
+        assert marked.pid not in sweep.stopped
+        assert victim.pid in sweep.uncertain
+        assert _running(marked.pid) and _running(victim.pid)
+        events = [f for e, f in heard if e == "worktree_sweep_skipped"]
+        assert events and "environment" in events[0]["reason"]
+    finally:
+        _stop_leftovers(marked, victim)
 
 
 # --- orphans ----------------------------------------------------------------------

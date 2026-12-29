@@ -17,6 +17,7 @@ and the four cases below all happen when something has already gone sideways.
 from __future__ import annotations
 
 import os
+import secrets
 import signal
 import subprocess
 import time
@@ -28,8 +29,8 @@ from typing import Any, Callable
 
 from . import seat as seat_mod
 from . import observe
-from .hostos import (WINDOWS, ProcessTree, is_owner_only, pid_is_alive, pid_is_zombie,
-                     process_start_token, spawn_kwargs)
+from .hostos import (CHILD_MARKER_ENV, WINDOWS, ProcessTree, is_owner_only, pid_is_alive,
+                     pid_is_zombie, process_start_token, spawn_kwargs)
 from .progress import Output
 from . import shim as shim_mod
 from .seat import Seat
@@ -399,6 +400,12 @@ class Child:
     #: True when this Child was rebuilt around a pid another supervisor spawned
     #: (P30 D7). `stop` must not try to put it in a new Windows job.
     attached: bool = False
+    #: The unique random marker put in this child's environment at spawn (GRPH-3294).
+    #: Every process the child starts inherits it, even into a new session, so the
+    #: worktree sweep can prove which processes are this child's leaks. Recorded in the
+    #: roster so a takeover keeps the proof. "" for a child that predates the marker or
+    #: was assembled by hand — its tree is then not swept. Not a credential.
+    marker: str = ""
     #: Last non-empty holdings the roster reported for this agent (P30 D9 bounce).
     #: `_roster` is overwritten after `release_item`, so reap must not read live
     #: holdings — those are empty and the salvage subject would have no item keys.
@@ -545,6 +552,11 @@ def spawn(
     # GRPH-2981: where a child's declared test runs append their duration. Beside its logs,
     # never inside the worktree, which is salvaged into the child's own branch.
     env["GBFLEET_TEST_SECONDS_FILE"] = str(log_dir / TEST_SECONDS_FILE)
+    # GRPH-3294: the proof of ownership the worktree sweep stops processes on. Unique per
+    # child, inherited by everything it starts. Set here, after the shim, so nothing
+    # downstream can drop it; recorded on the Child and persisted with the roster.
+    marker = secrets.token_hex(16)
+    env[CHILD_MARKER_ENV] = marker
     started = time.monotonic()
     stdin = subprocess.DEVNULL
     if launch.stdin_file is not None:
@@ -585,6 +597,7 @@ def spawn(
         ),
         debug_path=launch.debug_path,
         binary_version=launch.binary_version,
+        marker=marker,
     )
 
 

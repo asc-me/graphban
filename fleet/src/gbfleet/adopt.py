@@ -69,6 +69,10 @@ class Snapshot:
     #: rewrites the roster as it attaches, so losing the distinction here would turn
     #: "the file did not say" into "it held nothing" before reap ever asked.
     ever_held_known: bool = True
+    #: The child's environment marker (GRPH-3294), persisted so a takeover can still
+    #: prove which processes are this child's leaks. "" when the record predates the
+    #: marker — that child's tree is then not swept. Not a credential.
+    marker: str = ""
 
 
 @dataclass
@@ -156,6 +160,7 @@ def snapshot_of(child: Child, slot: str = "") -> Snapshot:
         wall_clock_cap=child.wall_clock_cap,
         ever_held=list(child.ever_held or []),
         ever_held_known=bool(getattr(child, "ever_held_known", True)),
+        marker=child.marker,
     )
 
 
@@ -313,6 +318,7 @@ def attach(snap: Snapshot) -> Child:
         seat_id=snap.seat_id,
         attached=True,
         wall_clock_cap=snap.wall_clock_cap,
+        marker=snap.marker,
     )
     # GRPH-1085. The live roster can only refill what the child holds NOW. The items it
     # already handed off live in `ever_held`, and a Child that starts without them is
@@ -342,6 +348,7 @@ def _as_dict(s: Snapshot) -> dict:
         "wall_clock_cap": s.wall_clock_cap,
         "ever_held": list(s.ever_held or []),
         "ever_held_known": bool(s.ever_held_known),
+        "marker": s.marker,
     }
 
 
@@ -393,6 +400,7 @@ def _parse_row(row: object) -> Snapshot | None:
         wall_clock_cap=float(row["wall_clock_cap"]) if row.get("wall_clock_cap") is not None else None,
         ever_held=ever_held,
         ever_held_known=ever_held_known,
+        marker=str(row.get("marker") or ""),
     )
 
 
@@ -445,9 +453,10 @@ def _salvage_snapshot(repo: Path, snap: Snapshot, notes: list[str],
         # other item's. An empty list stays one nameless salvage: inventing an item
         # the record never carried is the other way to attach work to the wrong row.
         if items:
-            reaped = reap_held(tree, snap.adapter or "gbfleet", items, keep_pids=keep_pids)
+            reaped = reap_held(tree, snap.adapter or "gbfleet", items, keep_pids=keep_pids,
+                               marker=snap.marker)
         else:
-            reaped = reap_tree(tree, keep_pids=keep_pids)
+            reaped = reap_tree(tree, keep_pids=keep_pids, marker=snap.marker)
         notes.append(f"{snap.branch}: salvaged ({reaped.disposition.value})")
         if salvaged is None or reaped.disposition is not Disposition.SALVAGED:
             return
@@ -728,7 +737,7 @@ def _reap_one(repo: Path, snap: Snapshot, out: Sweep, *, keep_pids: set[int]) ->
         return False
     try:
         tree = Worktree(path=Path(snap.worktree), branch=snap.branch, repo=repo, base=snap.base)
-        reaped = reap_tree(tree, keep_pids=keep_pids)
+        reaped = reap_tree(tree, keep_pids=keep_pids, marker=snap.marker)
     except Exception as exc:  # noqa: BLE001 — one tree must not end the pass
         out.unreadable += 1
         out.lines.append(f"{snap.branch}: reap raised ({exc}); left in the record")

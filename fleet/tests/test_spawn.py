@@ -154,6 +154,45 @@ def test_spawn_starts_the_child_in_its_own_worktree_with_its_own_environment(
         stop(child, Reason.SHUTDOWN)
 
 
+def test_spawn_gives_each_child_a_unique_marker_it_and_its_helpers_inherit(
+    git_repo: Path, tmp_path: Path, scripts, log_dir: Path
+):
+    """GRPH-3294: the proof the worktree sweep stops processes on. Unique per child,
+    recorded on the Child for the roster, and inherited by what the child starts —
+    the sweep reads it back out of a leaked process's environment."""
+    probe = tmp_path / "probe_marker.py"
+    probe.write_text(
+        "import os, subprocess, sys\n"
+        "print(os.environ.get('GBFLEET_CHILD_MARKER', ''), flush=True)\n"
+        "helper = subprocess.Popen([sys.executable, '-c',\n"
+        "    'import os; print(os.environ.get(\"GBFLEET_CHILD_MARKER\", \"\"))'],\n"
+        "    stdout=subprocess.PIPE, text=True)\n"
+        "print(helper.communicate()[0].strip(), flush=True)\n",
+        encoding="utf-8",
+    )
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    launch = Launch(
+        adapter="fake", argv=[str(scripts["python"]), str(probe)],
+        seat_path=wt.path / ".cursor" / "mcp.json",
+        config=SEAT.mcp_config(),
+        instruction=instruction_for(SEAT, wt.path, "gb/w-1"),
+    )
+    first = spawn(launch, wt.path, "gb/w-1", log_dir / "a")
+    second = spawn(launch, wt.path, "gb/w-2", log_dir / "b")
+    try:
+        assert first.marker and second.marker
+        assert first.marker != second.marker, "two children shared one marker"
+        a_lines = _await_lines(log_dir / "a", 2)
+        b_lines = _await_lines(log_dir / "b", 2)
+        assert a_lines[0] == first.marker, "the child did not receive its marker"
+        assert a_lines[1] == first.marker, "the child's helper did not inherit the marker"
+        assert b_lines[0] == second.marker
+        assert b_lines[1] == second.marker
+    finally:
+        stop(first, Reason.SHUTDOWN)
+        stop(second, Reason.SHUTDOWN)
+
+
 def test_a_binary_that_does_not_exist_names_the_adapter(tmp_path: Path, log_dir: Path):
     launch = Launch(
         adapter="cursor-agent",
