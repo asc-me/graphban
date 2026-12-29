@@ -326,6 +326,21 @@ def _primed_line_finish(first: dict, second):
     return report, sent
 
 
+def test_a_decision_wait_after_the_last_listing_is_named_at_exit():
+    client, sent = _real_client([
+        _item("GRPH-B", "blocked", tags=["wait:decision"], blocker="which schema")])
+    client.reads.begin()
+    wave = _wave_refused("GRPH-B", "delegate_refused: moved")
+    report = _exit(client, wave, prd=None, line="GRPH-L1", waits=[])
+
+    assert sent == ["GRPH-B"]
+    assert report.reason == "idle-with-waits" and report.exit == 0 and report.ok is True
+    body = report.as_json()
+    assert body["waits"] == ["GRPH-B: wait:decision which schema"]
+    assert body["refused"] == []
+    assert body["past_refused"] == [{"item": "GRPH-B", "reason": "delegate_refused: moved"}]
+
+
 def test_a_cached_next_then_a_fresh_done_ends_idle():
     # The pass read GRPH-X while it was still next. It has since merged. Reusing the
     # pass-local answer reports stalled/1 and sends no second detail request.

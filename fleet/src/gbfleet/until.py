@@ -3523,9 +3523,8 @@ def _stamp_service_exit(planner: Graphban, wave: Wave) -> None:
         pass
 
 
-def _refusal_outlived_item(planner: Graphban, item: str) -> bool:
-    """True when a refused item is no longer ready to delegate, so its refusal is stale
-    (GRPH-3323).
+def _stale_refusal_item(planner: Graphban, item: str) -> dict | None:
+    """Return the fresh details of a refused item that is no longer ready (GRPH-3323).
 
     A refusal is recorded against the ready set as it stood mid-pass; the item can leave
     that set another way before the pass ends — merged (`done`), moved to `review`, claimed
@@ -3536,7 +3535,7 @@ def _refusal_outlived_item(planner: Graphban, item: str) -> bool:
     when it was still ready, and `planner.call` would return that answer. A pass-local
     answer is not the item's state at the end of the pass.
 
-    False when the item is still ready OR its state cannot be read: an unreadable item keeps
+    None when the item is still ready OR its state cannot be read: an unreadable item keeps
     its refusal, the conservative reading that never turns a real stall into a clean idle.
     A reply with no `structuredContent` is that failure (`ProtocolError`), not an escape
     from the pass.
@@ -3544,17 +3543,13 @@ def _refusal_outlived_item(planner: Graphban, item: str) -> bool:
     try:
         row = item_now(planner, item)
     except (NotPermitted, ToolFailed, ServerUnreachable, ProtocolError):
-        return False
-    if not isinstance(row, dict):
-        return False
-    status = str(row.get("status") or "")
-    if not status:
-        return False
-    if status not in ("next", "backlog"):
-        return True
-    if row.get("claimed_by") or row.get("review_claimed_by"):
-        return True
-    return False
+        return None
+    if not isinstance(row, dict) or not row.get("status"):
+        return None
+    claimed = row.get("claimed_by") or row.get("review_claimed_by")
+    if row["status"] in ("next", "backlog") and not claimed:
+        return None
+    return row
 
 
 def _finish(
@@ -3585,10 +3580,21 @@ def _finish(
         kept: list[dict] = []
         for row in wave.delegate_refused:
             item = str(row.get("item") or "")
-            if item and _refusal_outlived_item(planner, item):
-                past_refused.append(row)
-            else:
+            details = _stale_refusal_item(planner, item) if item else None
+            if details is None:
                 kept.append(row)
+                continue
+            past_refused.append(row)
+            # A person wait can open after the last wait listing. Use the same fresh
+            # details that cleared the refusal, keeping any wait already listed by id.
+            if details["status"] != "blocked" or item in waits:
+                continue
+            tag = watcher_mod.person_wait(details)
+            if tag:
+                wait = f"{item}: {tag} {details.get('blocker') or ''}".rstrip()
+                if wait not in waits:
+                    waits.append(wait)
+                reason = "idle-with-waits"
         wave.delegate_refused = kept
         if wave.delegate_refused:
             reason = "stalled"
