@@ -96,16 +96,22 @@ def citation_tokens(body: str | None, *, prose: re.Pattern = _PROSE_RE,
     return list(dict.fromkeys(found))
 
 
-# `@spec:<slug>` and `@spec:<slug>@<major.minor>` (GRPH-3263, P156). The slug grammar is
-# `documents._SLUG`'s; the version is the locked `major.minor` a spec approval writes.
-_SPEC_RE = re.compile(r"@spec:[a-z0-9]+(?:-[a-z0-9]+)*(?:@[0-9]+\.[0-9]+)?")
+# Whole `@spec:` token first, then keep it only when ALL of it is a local slug with an
+# optional `@major.minor` (GRPH-3263, P156). A partial match used to pin a prefix the
+# author did not write (`@spec:auth-flow@2`, `@spec:auth_flow`, `@spec:auth/auth-flow`).
+# The cross-project form is GRPH-3264; until then it is not a token this reader records.
+_SPEC_RAW = re.compile(r"@spec:[^\s\"'`\[\](){}|]+")
+_SPEC_VALID = re.compile(r"^@spec:[a-z0-9]+(?:-[a-z0-9]+)*(?:@[0-9]+\.[0-9]+)?$")
 
 
 def spec_tokens(body: str | None) -> list[str]:
-    """Every `@spec:` citation in the body, once each, in first-seen order, read the way
-    `citation_tokens` reads the others. Approval pins these to exact versions; a token
-    with no `@<version>` means the live version at the moment of approval."""
-    return citation_tokens(body, prose=_SPEC_RE, label=_SPEC_RE)
+    """Every well-formed local `@spec:` citation in the body, once each, in first-seen
+    order, read the way `citation_tokens` reads the others. The whole token is read
+    before it is accepted: a malformed or cross-project form is not returned, so
+    approval records nothing for it. A token with no `@<version>` means the live
+    version at the moment of approval."""
+    return [t for t in citation_tokens(body, prose=_SPEC_RAW, label=_SPEC_RAW)
+            if _SPEC_VALID.match(t)]
 
 
 def unresolved_citations(db: Session, project_id: str | None, body: str | None) -> list[dict]:

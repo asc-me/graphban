@@ -596,3 +596,121 @@ def test_an_idea_or_unknown_version_pins_nothing_and_a_changed_spec_keeps_its_ro
         "auth-flow": {"project": "core", "slug": "auth-flow", "relation": "changes",
                       "base": "1.0", "version": "2.0", "live_version": "2.0", "behind": 0},
     }
+
+
+def _specs_list(client, key, prd_id):
+    return _call(client, key, "get_prd", prd_id=prd_id)["specs"]
+
+
+def test_two_versions_of_one_spec_are_both_returned(client, mcp_key, db):
+    """A body citing two locked versions of one spec records every version relied on."""
+    from tests.prd_approve import approve
+
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    _lock_spec(db, "auth-flow", "## Flow\nv2", base="1.0")
+    reader = prds_svc.create_prd(
+        db, title="Reader", project_id="core",
+        body="## Flow\nRely on @spec:auth-flow@1.0 and @spec:auth-flow@2.0.\n\n"
+             "### Acceptance\n- both versions are named\n")
+    approve(db, reader)
+    got = {(s["slug"], s["relation"], s["version"]) for s in _specs_list(client, mcp_key, reader.id)}
+    assert got == {("auth-flow", "relies", "1.0"), ("auth-flow", "relies", "2.0")}
+
+
+def test_a_reapproval_drops_a_removed_citation_and_keeps_a_produced_version(
+        client, mcp_key, db):
+    """A rebaseline that removes citations drops those ties. A PRD that produced 2.0
+    and is re-approved citing 3.0 returns both the change and the new reliance.
+    Lock-row settled_version history stays so a later draft can still settle."""
+    from app.models import PrdSpec
+    from tests.prd_approve import approve
+
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    _lock_spec(db, "auth", "## Auth\nv1")
+    reader = prds_svc.create_prd(
+        db, title="Reader", project_id="core",
+        body="## Flow\nRely on @spec:auth-flow@1.0 and @spec:auth@1.0.\n\n"
+             "### Acceptance\n- both specs are named\n")
+    approve(db, reader)
+    assert {s["slug"] for s in _specs_list(client, mcp_key, reader.id)} == {"auth-flow", "auth"}
+
+    prds_svc.request_rebaseline(db, reader, reason_type="learning",
+                                reason="drop the citations", requested_by=PERSON)
+    prds_svc.update_prd(db, reader.id, body=(
+        "## Flow\nNo spec citation remains.\n\n"
+        "### Acceptance\n- both specs are named\n"))
+    approve(db, reader)
+    assert _specs_list(client, mcp_key, reader.id) == []
+
+    changer = prds_svc.create_prd(
+        db, title="Changer", project_id="core",
+        body="## Flow\nChange the flow.\n\n### Acceptance\n- the flow changes\n")
+    documents_svc.put_document(db, project_id="core", kind="system_spec", slug="auth-flow",
+                               title="auth-flow", body="## Flow\nv2", prd_id=changer.id,
+                               created_by=PERSON, base="1.0")
+    approve(db, changer)
+    settled_before = list(db.scalars(select(PrdSpec.settled_version).where(
+        PrdSpec.prd_id == changer.id, PrdSpec.slug == "auth-flow")))
+    assert any(n > 0 for n in settled_before)
+
+    _lock_spec(db, "auth-flow", "## Flow\nv3", base="2.0")
+    prds_svc.request_rebaseline(db, changer, reason_type="learning",
+                                reason="cite the newer lock", requested_by=PERSON)
+    prds_svc.update_prd(db, changer.id, body=(
+        "## Flow\nNow rely on @spec:auth-flow@3.0.\n\n"
+        "### Acceptance\n- the flow changes\n"))
+    approve(db, changer)
+    got = {(s["relation"], s["base"], s["version"])
+           for s in _specs_list(client, mcp_key, changer.id)}
+    assert got == {("changes", "1.0", "2.0"), ("relies", None, "3.0")}
+    settled_after = list(db.scalars(select(PrdSpec.settled_version).where(
+        PrdSpec.prd_id == changer.id, PrdSpec.slug == "auth-flow")))
+    assert set(settled_before) <= set(settled_after)
+
+
+@pytest.mark.parametrize("token", [
+    "@spec:auth-flow@2",
+    "@spec:auth-flow@1.0.3",
+    "@spec:auth-flow@1.0x",
+    "@spec:auth_flow",
+    "@spec:auth/auth-flow@1.0",
+])
+def test_a_malformed_or_cross_project_citation_records_nothing(client, mcp_key, db, token):
+    """The whole token is read; a partial match must not pin a prefix the author
+    did not write. The other-project form records nothing until GRPH-3264."""
+    from app.services.citations import spec_tokens
+    from tests.prd_approve import approve
+
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    _lock_spec(db, "auth-flow", "## Flow\nv2", base="1.0")
+    _lock_spec(db, "auth-flow", "## Flow\nv3", base="2.0")
+    _lock_spec(db, "auth", "## Auth\nv1")
+    body = (f"## Flow\nSee {token}.\n\n### Acceptance\n- nothing is pinned\n")
+    assert spec_tokens(body) == []
+    reader = prds_svc.create_prd(db, title="Reader", project_id="core", body=body)
+    approve(db, reader)
+    assert _specs_list(client, mcp_key, reader.id) == []
+
+
+def test_an_items_brief_carries_the_base_and_produced_version(client, mcp_key, db):
+    """A builder handed an item from the PRD is given the base and the produced
+    version of each spec the PRD changes."""
+    from tests.prd_approve import approve
+
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    changer = prds_svc.create_prd(
+        db, title="Changer", project_id="core",
+        body="## Flow\nChange the flow.\n\n### Acceptance\n- the flow changes\n")
+    documents_svc.put_document(db, project_id="core", kind="system_spec", slug="auth-flow",
+                               title="auth-flow", body="## Flow\nv2", prd_id=changer.id,
+                               created_by=PERSON, base="1.0")
+    approve(db, changer)
+    item = items_svc.create_item(db, project_id="core", title="Build the flow",
+                                 prd_id=changer.id)
+    details = _call(client, mcp_key, "get_item_details", id=item.id)
+    want = [{"slug": "auth-flow", "base": "1.0", "version": "2.0"}]
+    assert details["brief"]["specs"] == want
+    assert details["specs"] == [{
+        "project": "core", "slug": "auth-flow", "relation": "changes",
+        "base": "1.0", "version": "2.0", "live_version": "2.0", "behind": 0}]
+    assert "auth-flow 1.0 -> 2.0" in details["brief"]["text"]

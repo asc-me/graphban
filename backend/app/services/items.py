@@ -5280,6 +5280,12 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
     from app.services import citations as citations_svc
     # GRPH-3008: what cites this item, from the stored table; null while it is not built.
     out.update(citations_svc.cited_by_item(db, item))
+    # GRPH-3263: a builder handed an item from the PRD is given the base and the
+    # produced version of each spec the PRD changes. Empty: this item has no PRD,
+    # or that PRD's approvals changed no spec.
+    out["specs"] = (
+        [s for s in documents_svc.specs_for_prd(db, item.prd_id) if s["relation"] == "changes"]
+        if item.prd_id else [])
     return out
 
 
