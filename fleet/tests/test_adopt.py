@@ -1060,6 +1060,89 @@ def test_recover_does_not_signal_a_live_child_with_no_start_token(
 
 
 @posix_only
+@pytest.mark.parametrize("case", ["missing", "unreadable", "legacy", "different", "no_marker"])
+def test_recover_leaves_a_live_childs_tree_when_the_token_cannot_vouch_for_it(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch, case: str
+):
+    """GRPH-3298 defect 2 (restarted supervisor): a live child the token check cannot
+    vouch for keeps its tree, and its detached helper — whose parent is init, so the
+    keep-list walk does not protect it — is not signalled. A recorded marker proves the
+    live pid is that child; without one the tree is simply left in place.
+
+    Sabotage: salvage an unadoptable live pid (drop the alive guard in `recover`) and the
+    helper is signalled and the tree removed.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    marker = "live-childs-marker"
+    child = _detached_server(tree.path, marker=marker)
+    helper = _detached_server(tree.path, marker=marker)
+    try:
+        snap = _snap(tree, child.pid)
+        snap.marker = marker
+        if case == "missing":
+            snap.start_token = None
+        elif case == "unreadable":
+            snap.start_token = hostos.process_start_token(child.pid)
+            monkeypatch.setattr(adopt, "process_start_token", lambda pid: None)
+        elif case == "legacy":
+            snap.start_token = "Mon Dec 28 10:00:00 2026"  # untagged rc23 lstart text
+        elif case == "different":
+            snap.start_token = "utc:not-the-recorded-start"
+            snap.marker = ""  # nothing to rescue identity: the alive guard must hold
+        elif case == "no_marker":
+            snap.start_token = None
+            snap.marker = ""
+        save(adopt.children_path(git_repo, state), [snap])
+
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert tree.path.exists(), "a live child's tree was removed"
+        assert _running(child.pid), "the live child was signalled"
+        assert _running(helper.pid), "the live child's detached helper was signalled"
+        if case in ("missing", "unreadable", "legacy"):
+            # The recorded marker proves the live pid is that child, so it attaches.
+            assert [c.pid for c in recovered.children] == [child.pid], recovered.notes
+        else:
+            assert not recovered.children
+            assert any("alive" in note for note in recovered.notes), recovered.notes
+    finally:
+        _stop_leftovers(child, helper)
+
+
+@posix_only
+def test_recover_attaches_a_live_child_across_a_timezone_change(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch
+):
+    """GRPH-3298 defect 2: the start token must not move with the reader's TZ/locale.
+    No marker is recorded, so only a TZ-independent token comparison can attach the child.
+
+    Sabotage: drop the TZ=UTC/LC_ALL=C normalization in `hostos._proc_tool` and the token
+    reads differently under the new TZ, so the child is not attached.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    child = _detached_server(tree.path)
+    try:
+        snap = _snap(tree, child.pid)
+        snap.start_token = hostos.process_start_token(child.pid)
+        assert snap.start_token and snap.start_token.startswith("utc:")
+        save(adopt.children_path(git_repo, state), [snap])
+
+        monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+        monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert [c.pid for c in recovered.children] == [child.pid], recovered.notes
+        assert tree.path.exists()
+        assert _running(child.pid)
+    finally:
+        _stop_leftovers(child)
+
+
+@posix_only
 @pytest.mark.parametrize("takeover", [True, False], ids=["recover", "gc"])
 def test_reaping_a_dead_record_protects_a_later_live_siblings_helper(
     git_repo: Path, tmp_path: Path, state: Path, takeover: bool,

@@ -30,7 +30,7 @@ from typing import Any, Callable
 from . import seat as seat_mod
 from . import observe
 from .hostos import (CHILD_MARKER_ENV, WINDOWS, ProcessTree, is_owner_only, pid_is_alive,
-                     pid_is_zombie, process_start_token, spawn_kwargs)
+                     pid_is_zombie, process_start_token, spawn_kwargs, start_tokens_match)
 from .progress import Output
 from . import shim as shim_mod
 from .seat import Seat
@@ -97,7 +97,8 @@ class AttachedProcess:
 
     P30 D7. The original `Popen` died with the previous supervisor. `poll` is false
     while the pid is alive AND the start token still matches — a reused pid is dead
-    to us, not ours to signal.
+    to us, not ours to signal. A token that cannot be compared (missing, unreadable,
+    or an older format) is unknown and keeps the pid running, not exited (GRPH-3298).
     """
 
     def __init__(self, pid: int, start_token: str | None) -> None:
@@ -124,7 +125,11 @@ class AttachedProcess:
             self.returncode = 0
             return 0
         now = process_start_token(self.pid)
-        if self._token and now is not None and now != self._token:
+        # Only a token that can be compared AND differs means the pid was reused.
+        # A missing, unreadable or differently-formatted token is unknown, and an
+        # unknown token must not read as exit: that dropped a live adopted child
+        # from the keep list and let the sweep signal it (GRPH-3298).
+        if start_tokens_match(self._token, now) is False:
             self.returncode = 0
             return 0
         return None
