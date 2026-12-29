@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   TRACK,
@@ -10,9 +10,11 @@ import {
   pointsFromPath,
   readCanvasDiagram,
   visibleScene,
+  type CanvasDiagram,
   type CanvasLayout,
   type VisibleScene,
 } from "@/lib/canvas";
+import * as canvasRoute from "@/lib/canvas/route";
 
 function lay(lines: string[], closed: string[] = []): { scene: VisibleScene; layout: CanvasLayout } {
   const diagram = readCanvasDiagram(lines.join("\n"));
@@ -175,7 +177,7 @@ describe("GRPH-3238 layout ends on a diagram with a cycle", () => {
     }
   });
 
-  it("lays out 150 boxes and 300 connections, cycles included, in under a second", () => {
+  it("lays out 150 boxes and 300 connections, cycles included, within a load-independent size budget", () => {
     const lines = ["flowchart LR"];
     for (let g = 0; g < 10; g++) {
       lines.push(`  subgraph g${g}["Group ${g}"]`);
@@ -187,11 +189,7 @@ describe("GRPH-3238 layout ends on a diagram with a cycle", () => {
     expect(Object.keys(diagram.boxes)).toHaveLength(150);
     expect(diagram.connections).toHaveLength(300);
     for (const closed of [[], ["g1", "g4", "g7"]]) {
-      const started = performance.now();
-      const scene = visibleScene(diagram, new Set(closed));
-      const layout = layoutScene(diagram, scene);
-      expect(performance.now() - started).toBeLessThan(1000);
-      expectPlaced(scene, layout);
+      expectSizeHolds(diagram, "LR", closed, `LR cycles closed=${closed.length}`);
     }
   });
 });
@@ -209,8 +207,68 @@ function generated(direction = "LR", groups = 10, edges = 300): string {
   return lines.join("\n");
 }
 
+/**
+ * GRPH-3297: a busy CI runner shares its CPU, so a single wall-clock reading against a
+ * fixed 1000ms limit failed with no code change (BT took 1044ms on ubuntu-srv-ci-1 while
+ * an idle Mac took ~185ms). Size is asserted as work that load cannot change instead:
+ *  - routing runs exactly once per layout — a count, read by spying routeConnections,
+ *    so repeating the routing step is caught however the CPU is loaded;
+ *  - the full diagram costs no more than a same-boxes, tenth-the-connections diagram
+ *    times a fixed factor. Both times are read in this process, so CPU contention scales
+ *    them together and the ratio holds under load. A track or routing step quadratic in
+ *    connections blows the factor (calibrated on an idle host: clean <= ~40x, quadratic
+ *    >= ~170x; the bound sits between at 120x). The big time is the best of two runs and
+ *    the baseline the median of three, so one scheduler preemption cannot move the ratio.
+ */
+const SIZE_RATIO_LIMIT = 120;
+
+function median(xs: number[]): number {
+  return [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+}
+
+function expectSizeHolds(
+  diagram: CanvasDiagram,
+  direction: string,
+  closed: string[],
+  label: string,
+): { scene: VisibleScene; layout: CanvasLayout } {
+  const baseDiagram = readCanvasDiagram(generated(direction, 10, 30))!;
+  const baseTimes: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const started = performance.now();
+    layoutScene(baseDiagram, visibleScene(baseDiagram, new Set(closed)));
+    baseTimes.push(performance.now() - started);
+  }
+  const baseline = median(baseTimes);
+
+  const routeSpy = vi.spyOn(canvasRoute, "routeConnections");
+  let scene!: VisibleScene;
+  let layout!: CanvasLayout;
+  const bigTimes: number[] = [];
+  try {
+    for (let i = 0; i < 2; i++) {
+      const before = routeSpy.mock.calls.length;
+      const started = performance.now();
+      scene = visibleScene(diagram, new Set(closed));
+      layout = layoutScene(diagram, scene);
+      bigTimes.push(performance.now() - started);
+      expect(routeSpy.mock.calls.length - before, `${label}: routing runs once per layout`).toBe(1);
+    }
+  } finally {
+    routeSpy.mockRestore();
+  }
+  const elapsed = Math.min(...bigTimes);
+  const ratio = elapsed / baseline;
+  expect(
+    ratio,
+    `${label}: ${elapsed.toFixed(1)}ms vs baseline ${baseline.toFixed(2)}ms = ${ratio.toFixed(1)}x`,
+  ).toBeLessThan(SIZE_RATIO_LIMIT);
+  expectPlaced(scene, layout);
+  return { scene, layout };
+}
+
 describe("GRPH-3243 size", () => {
-  it("lays out the generated diagram of 150 boxes and 300 connections in under a second", () => {
+  it("lays out the generated diagram of 150 boxes and 300 connections within a load-independent size budget", () => {
     const closedAll = Array.from({ length: 10 }, (_, g) => `g${g}`);
     for (const direction of ["LR", "RL", "TD", "BT"]) {
       const diagram = readCanvasDiagram(generated(direction));
@@ -218,12 +276,7 @@ describe("GRPH-3243 size", () => {
       expect(Object.keys(diagram!.boxes)).toHaveLength(150);
       expect(diagram!.connections).toHaveLength(300);
       for (const closed of [[], closedAll]) {
-        const started = performance.now();
-        const scene = visibleScene(diagram!, new Set(closed));
-        const layout = layoutScene(diagram!, scene);
-        const elapsed = performance.now() - started;
-        expect(elapsed, `${direction} closed=${closed.length} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1000);
-        expectPlaced(scene, layout);
+        const { scene, layout } = expectSizeHolds(diagram!, direction, closed, `${direction} closed=${closed.length}`);
         if (closed.length === 0) {
           expect(scene.boxes.filter((box) => box.kind === "box")).toHaveLength(150);
           expect(layout.connections).toHaveLength(300);
