@@ -1657,7 +1657,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "put_document",
         "description": (
-            "PREAMBLE (person), REFERENCE, SYSTEM_SPEC (slug). prd_id=draft, base=stale check."
+            "PREAMBLE (person), REFERENCE, SYSTEM_SPEC (slug). prd_id=draft, base=stale check. "
+            "unlink=true frees that PRD's drafts of slug."
         ),
         "inputSchema": {
             "type": "object",
@@ -1669,8 +1670,9 @@ TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string"},
                 "slug": {"type": "string"},
                 "base": {"type": "string"},
+                "unlink": {"type": "boolean"},
             },
-            "required": ["kind", "body"],
+            "required": ["kind"],
         },
     },
     {
@@ -6460,8 +6462,16 @@ def tool_put_document(call: ToolCall) -> Any:
         raise errors.Validation(
             "preamble rows are written by a person, not an agent seat",
             hint="call put_document with a human credential, outside a registered session")
+    if args.get("unlink"):
+        if kind != documents_svc.SYSTEM_SPEC:
+            raise errors.Validation(
+                "unlink is for a system_spec draft",
+                hint="pass kind=system_spec with the slug and the prd_id whose drafts to unlink")
+        return documents_svc.unlink_spec(
+            db, project_id=pid, slug=str(args.get("slug") or ""),
+            prd_id=str(args.get("prd_id") or ""))
     return documents_svc.put_document(
-        db, project_id=pid, kind=kind, body=str(args["body"]),
+        db, project_id=pid, kind=kind, body=str(args.get("body") or ""),
         prd_id=str(args.get("prd_id") or "") or None, title=str(args.get("title") or ""),
         item_id=str(args.get("item_id") or "") or None,
         slug=str(args.get("slug") or ""),

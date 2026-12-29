@@ -3,7 +3,7 @@
 `GET /library` is the Specs list (GRPH-1318). The other routes are the Spec reader
 (GRPH-1319), with `GET /documents/{doc_id}` its read of a reference document (GRPH-2998). Reads come from `services/specs.py`. Writes go to the services that own each
 record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
-`design_sets.compile_prompts`.
+`design_sets.compile_prompts`, `documents.put_idea` and `documents.unlink_spec`.
 """
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -117,6 +117,23 @@ def put_idea(body: IdeaIn, db: Session = Depends(get_db),
     return _call(docs_svc.put_document, db, project_id=body.project_id, kind="system_spec",
                  body=body.body, prd_id=None, title=body.title, slug=body.slug,
                  base=body.base, created_by=f"user:{user.id}")
+
+
+class UnlinkIn(BaseModel):
+    project_id: str
+    slug: str
+    prd_id: str
+
+
+@router.post("/unlink")
+def unlink_spec(body: UnlinkIn, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """Unlink one PRD's live drafts of one system spec (GRPH-3293): they are ideas again,
+    with text, number and history unchanged. Another PRD's drafts and every locked version
+    stay as they are. Same write permission as saving an idea."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(docs_svc.unlink_spec, db, project_id=body.project_id, slug=body.slug,
+                 prd_id=body.prd_id)
 
 
 class PreambleIn(BaseModel):
