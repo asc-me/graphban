@@ -40,7 +40,11 @@ edit of the lock — whether that lock came from a PRD approval or from acceptin
 built. While a PRD holds a draft of the same spec, an idea save naming the live version as
 its base still starts a correction and leaves the PRD's draft alone (GRPH-3334). Accepting the correction supersedes the wrong version, which stays in the history
 unchanged while a PRD draft based on it is left stale. An idea whose text matches the live
-lock is refused: a new major version always means something changed.
+lock is refused: a new major version always means something changed. An idea numbered on an
+older line than the live lock is refused naming both versions (GRPH-3338): it was edited
+from an older version, so accepting it would replace what is live with a text nobody
+rebased. The next major is the one above the newest locked version, on both the accept and
+the approval path, so two locked versions of one spec never carry the same number.
 
 Whether a save changed the text is one comparison, `spec_text_hash` (GRPH-3259): trailing
 spaces on a line and the line-ending style are ignored, and nothing else is. An idea or a
@@ -54,6 +58,14 @@ can draft from the same approved base at once — minors are allocated across th
 and never reused. A draft whose base is older than the newest approved version holds its
 PRD's approval, naming both versions. A draft identical to its base locks no new version:
 the approval records the PRD as relying on the base (`prd_specs`, read by `specs_for_prd`).
+Approval also pins every `@spec:` citation in the PRD's body to an exact version — a
+versionless citation pins the live version at that moment (GRPH-3263). A rebaseline
+rewrites those citation pins from the new body and keeps the lock rows, so a removed
+citation drops and `_settled_through` still sees how far each approval settled.
+`specs_for_prd` reports every version the latest approval relied on, plus the version
+the PRD produced, with the live version and how many majors behind it the pinned one
+is; those move when a later version locks, while the pinned versions move only through
+a rebaseline.
 A cited idea is never linked, so citing neither locks it nor records reliance.
 
 Above an approved version each PRD has its own line of drafts, and a withdrawn PRD leaves
@@ -75,7 +87,7 @@ import re
 import uuid
 from itertools import zip_longest
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -396,6 +408,12 @@ def put_idea(
                 hint=f"{spec_label(current)} is a draft of {current.prd_id}, not an idea; "
                      "save it as that PRD's draft, or unlink it first "
                      "(put_document with unlink=true, slug and prd_id)")
+    elif current is not None and base and lock is not None and base == spec_label(lock) \
+            and _stale_line(current, lock):
+        # The way out of the stale-idea refusal (GRPH-3338): naming the live version as
+        # the base starts the correction from the lock, not from the older line the idea
+        # sits on — otherwise every later save continues that line and none can accept.
+        current = lock
     _check_base(slug, spec_label(current) if current is not None else "", base)
     if current is not None and _same_spec_text(current, identity):
         # Text is the only thing compared (P156). A rename is not a new version: an
@@ -557,6 +575,16 @@ def _stale(draft: Document, lock: Document | None) -> bool:
     return lock is not None and _version_key(draft.spec_base) < _version_key(spec_label(lock))
 
 
+def _stale_line(doc: Document, lock: Document | None) -> bool:
+    """A row numbered on an older line than the live lock (GRPH-3338).
+
+    Unlinking a draft and withdrawing a PRD clear `spec_base`, so an idea records no base
+    to compare: the major it carries is what survives to say which version it was edited
+    from. Below the live lock's major, it is a stale idea whatever its text says.
+    """
+    return lock is not None and doc.spec_major < lock.spec_major
+
+
 def _is_prd(db: Session, project_id: str, ref: str | None, prd: Prd) -> bool:
     """Whether `ref` names `prd` under any reference `get_prd` takes."""
     if not ref:
@@ -596,9 +624,11 @@ def _adopt_ideas(rows: list[Document], prd: Prd, *, text: str = "") -> Document:
     text, number and history unchanged. Returns the newest. Does not commit.
 
     Only `_idea_rows` (GRPH-3261): rows that are ideas now and are newer than the newest
-    locked version, which is the base the draft has from here on. A row another PRD owns
-    is that PRD's draft or its history, and a row at or before a lock is the locked
-    spec's past: neither is touched, whoever links.
+    locked version. An idea on the live line records that lock as its base; an idea on an
+    older line records the version it was edited from (its own major), so linking cannot
+    hide a stale draft (GRPH-3338). A row another PRD owns is that PRD's draft or its
+    history, and a row at or before a lock is the locked spec's past: neither is touched,
+    whoever links.
 
     `text` is the body the caller is saving, when there is one: the gate checks the text
     that will become the draft, so a save that removes the idea-only block links the
@@ -611,7 +641,15 @@ def _adopt_ideas(rows: list[Document], prd: Prd, *, text: str = "") -> Document:
     for row in ideas:
         row.prd_id = prd.id
         row.status = DRAFT
-        row.spec_base = spec_label(lock) if lock is not None else ""
+        if lock is None:
+            row.spec_base = ""
+        elif _stale_line(row, lock):
+            # Unlink cleared spec_base. The surviving major is the version this idea
+            # was edited from; writing the live lock here would make `_stale` false
+            # and approval would lock the old text over the correction (GRPH-3338).
+            row.spec_base = f"{row.spec_major}.0"
+        else:
+            row.spec_base = spec_label(lock)
         if row.spec_minor == 0 and row.version:
             row.spec_major, row.spec_minor = 0, row.version
     return ideas[-1]
@@ -764,11 +802,14 @@ def accept_spec(
     a type that can be a spec (`_refuse_idea_only`), it must carry a Rules section
     (`_refuse_no_rules`, GRPH-3270) and at least one diagram that can be a spec
     (`_refuse_no_diagram`, GRPH-3334). An idea whose text matches the live lock is refused
-    (P156: no change, no version). The idea rows stay as history below the lock; nothing
-    of another PRD's is touched. This is also how a live spec that turned out to be wrong
-    is corrected (GRPH-3270, P156): a correction idea saved from the live version is
-    accepted at the next major, the wrong lock stops governing and stays in the history
-    unchanged, and a PRD draft based on the old version is left stale, never edited.
+    (P156: no change, no version). An idea numbered on an older line than the live lock is
+    refused naming both versions and the correction to save instead (GRPH-3338): a stale
+    draft saved again and unlinked is not a correction of what is live. The idea rows stay
+    as history below the lock; nothing of another PRD's is touched. This is also how a live
+    spec that turned out to be wrong is corrected (GRPH-3270, P156): a correction idea saved
+    from the live version is accepted at the next major, the wrong lock stops governing and
+    stays in the history unchanged, and a PRD draft based on the old version is left stale,
+    never edited.
     """
     from app.services import design_sets
 
@@ -800,6 +841,15 @@ def accept_spec(
     _refuse_no_rules(slug, body_text(current))
     _refuse_no_diagram(slug, body_text(current))
     lock = _newest_lock(rows)
+    if _stale_line(current, lock):
+        # GRPH-3338: an idea edited from an older version is not a correction of the live
+        # one. Accepting it would supersede the live lock with a text nobody rebased, and
+        # number it from the idea's own older line — a second version of the same number.
+        raise errors.Validation(
+            f"{slug} idea {spec_label(current)} is based on an older version than "
+            f"{spec_label(lock)}, which is live",
+            hint=f"read {spec_label(lock)} and save a correction based on it "
+                 f"(put_document with base={spec_label(lock)}), then accept that")
     body = body_text(current)
     identity = current.spec_text_hash or spec_text_hash(body)
     if lock is not None and _same_spec_text(lock, identity):
@@ -807,7 +857,9 @@ def accept_spec(
             f"{slug} is unchanged from {spec_label(lock)}",
             hint="a new major version always means something changed; "
                  "edit the correction idea before accepting it")
-    nxt_major = current.spec_major + 1
+    # The next major above the newest LOCK, never above the idea's own line: two locked
+    # versions of one spec can then never carry the same number (GRPH-3338).
+    nxt_major = (lock.spec_major if lock is not None else current.spec_major) + 1
     for row in rows:
         row.governing = False
         for c in row.chunks:
@@ -1036,6 +1088,29 @@ def unlockable_drafts_hold(db: Session, prd: Prd | None) -> str:
     return "A system spec this PRD owns cannot be locked: " + "; ".join(bad)
 
 
+def _lock_hold_hint(db: Session, prd: Prd) -> str:
+    """The way out of a lock refusal. Unlink-and-link-again is right for a passed-over
+    draft and wrong for a stale one: linking again would adopt the same older line
+    (GRPH-3338)."""
+    stale = False
+    passed = False
+    for slug in _owned_draft_slugs(db, prd):
+        rows = _spec_rows(db, prd.project_id, slug)
+        live = _own_live_drafts(db, rows, prd)
+        if not live:
+            continue
+        mine = live[-1]
+        lock = _newest_lock(rows)
+        if _stale(mine, lock):
+            stale = True
+        elif _passed_over(db, prd, rows, mine, lock) is not None:
+            passed = True
+    if passed and not stale:
+        return ("unlink the spec from this PRD (put_document with unlink=true) "
+                "and link it again")
+    return "save a new draft based on the newest approved version"
+
+
 def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]:
     """Lock each draft this PRD owns at the next major version (GRPH-3258).
 
@@ -1047,15 +1122,15 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     approved base locks nothing new — the PRD is recorded as relying on the base. Every
     approval act writes a `prd_specs` reliance row: what it relied on, what it produced,
     and how far it settled this PRD's drafts, which are history from then on.
-    A cited idea is not a draft and is never locked or recorded here.
+    A cited idea is not a draft and is never locked here; a citation of a LOCKED version
+    is pinned as a reliance by `_record_cited_specs` (GRPH-3263).
     """
     bad = unlockable_drafts(db, prd)
     if bad:
-        raise errors.Validation(
-            "; ".join(bad),
-            hint="save a new draft based on the newest approved version, or unlink "
-                 "the spec from this PRD (put_document with unlink=true) and link it again")
+        raise errors.Validation("; ".join(bad), hint=_lock_hold_hint(db, prd))
     locked = []
+    # slug -> the versions this approval's own row already names (base and produced).
+    acted: dict[str, set[str]] = {}
     for slug in _owned_draft_slugs(db, prd):
         rows = _spec_rows(db, prd.project_id, slug)
         live = _own_live_drafts(db, rows, prd)
@@ -1071,8 +1146,13 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
             # comparable", never "unchanged", so a legacy row still takes a version.
             _record_reliance(db, prd, slug, relies_on=base_label, produces="",
                              settled_version=current.version)
+            acted[slug] = {base_label}
             continue
-        nxt_major = current.spec_major + 1
+        # Above the newest LOCK, not the draft's own line: a linked stale idea keeps
+        # the older number it was edited on, so numbering from the draft would lock a
+        # second version of the number already live (GRPH-3338).
+        lock = _newest_lock(rows)
+        nxt_major = (lock.spec_major if lock is not None else current.spec_major) + 1
         for row in rows:
             row.governing = False
             for c in row.chunks:
@@ -1091,9 +1171,51 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
         citations_svc.record_document(db, doc)
         _record_reliance(db, prd, slug, relies_on=base_label, produces=f"{nxt_major}.0",
                          settled_version=doc.version)
+        acted[slug] = {base_label, f"{nxt_major}.0"}
         locked.append(doc)
+    _record_cited_specs(db, prd, acted)
     _settle(db, commit)
     return [to_dict(d) for d in locked]
+
+
+def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> None:
+    """Pin every `@spec:` citation in the PRD's body to an exact version (GRPH-3263).
+
+    A versioned token pins the locked version it names; a versionless one pins the live
+    version at this approval — the version it meant at that moment. A citation that
+    names no locked version pins nothing: an idea is not a reliance. Every distinct
+    locked version the body cites is recorded, including two versions of one slug.
+    Citation pins (`settled_version` 0) are rewritten on each approval so a rebaseline
+    drops a removed citation; lock rows stay, and `_settled_through` still reads them.
+    A slug this approval already recorded as a draft lock keeps that change row: a
+    citation of its base or of the version it produced, and a versionless one, add
+    nothing to it. A citation of ANY OTHER locked version of that slug is still a
+    reliance and is recorded, as is a citation of a spec this PRD produced on an
+    earlier approval. A PRD is (project_id, id) (GRPH-2537): only this project's rows
+    of the stored id are rewritten, never another project's PRD that shares it.
+    Does not commit."""
+    db.execute(delete(PrdSpec).where(
+        PrdSpec.project_id == prd.project_id, PrdSpec.prd_id == prd.id,
+        PrdSpec.settled_version == 0, PrdSpec.produces == ""))
+    seen: set[tuple[str, str]] = set()
+    for token in citations_svc.spec_tokens(prd.body):
+        slug, _, version = token[len("@spec:"):].partition("@")
+        if slug in acted and (not version or version in acted[slug]):
+            continue
+        rows = _spec_rows(db, prd.project_id, slug)
+        if version:
+            if not any(r.status == LOCKED and spec_label(r) == version for r in rows):
+                continue
+            label = version
+        else:
+            lock = _newest_lock(rows)
+            if lock is None:
+                continue
+            label = spec_label(lock)
+        if (slug, label) in seen:
+            continue
+        seen.add((slug, label))
+        _record_reliance(db, prd, slug, relies_on=label, produces="", settled_version=0)
 
 
 def _record_reliance(
@@ -1109,19 +1231,74 @@ def _record_reliance(
         relies_on=relies_on, produces=produces, settled_version=settled_version))
 
 
-def specs_for_prd(db: Session, prd_id: str) -> list[dict]:
-    """The specs this PRD's approvals relied on and produced (GRPH-3261), newest act per
-    slug. `relies_on` null: no approved base existed. `produces` null: no change, no
-    version — the PRD relied on the base and locked nothing new. A cited idea was never
-    linked, so it is not listed: citing is not relying. Empty: the PRD locked no spec.
+def _spec_entry(db: Session, r: PrdSpec) -> dict:
+    lock = _newest_lock(_spec_rows(db, r.project_id, r.slug))
+    live = spec_label(lock) if lock is not None else None
+    version = r.produces or r.relies_on or None
+    behind = (max(0, _version_key(live)[0] - _version_key(version)[0])
+              if live is not None and version is not None else 0)
+    return {"project": r.project_id, "slug": r.slug,
+            "relation": "changes" if r.produces else "relies",
+            "base": (r.relies_on or None) if r.produces else None,
+            "version": version, "live_version": live, "behind": behind}
+
+
+def specs_for_prd(db: Session, prd_id: str, project_id: str) -> list[dict]:
+    """The exact spec versions this PRD's latest approval recorded (GRPH-3261, GRPH-3263):
+    `{project, slug, relation, base, version, live_version, behind}`.
+
+    `relation` is `changes` when the approval produced a version — `base` the version it
+    started from (null when no approved base existed), `version` the one produced — and
+    `relies` otherwise: `base` null, `version` the exact version relied on. Two cited
+    versions of one slug are two rows. The latest lock row per slug is kept so a
+    rebaseline still reports the version the PRD produced; citation pins are those of
+    the latest approval only. `live_version` is the spec's newest locked version NOW
+    (null when none is locked), and `behind` how many major versions the recorded one
+    is behind it: a flag that never blocks a build, a review or a merge. A later lock
+    moves only those two; the recorded `base`/`version` move only through a rebaseline.
+    A cited idea was never linked, so it is not listed: citing is not relying. Empty:
+    no approval of this PRD recorded a spec.
+
+    `project_id` is the PRD's own project and is required: a PRD is (project_id, id)
+    (GRPH-2537), so the stored id alone can name another project's PRD and its specs.
     """
-    rows = list(db.scalars(select(PrdSpec).where(PrdSpec.prd_id == prd_id)
-                           .order_by(PrdSpec.created_at, PrdSpec.id)))
-    latest: dict[str, PrdSpec] = {}
+    rows = list(db.scalars(select(PrdSpec).where(
+        PrdSpec.project_id == project_id, PrdSpec.prd_id == prd_id)
+        .order_by(PrdSpec.created_at, PrdSpec.id)))
+    settled: dict[str, PrdSpec] = {}
+    cited: list[PrdSpec] = []
     for r in rows:
-        latest[r.slug] = r
-    return [{"slug": r.slug, "relies_on": r.relies_on or None, "produces": r.produces or None}
-            for r in latest.values()]
+        if r.settled_version:
+            settled[r.slug] = r
+        else:
+            cited.append(r)
+    covered: set[tuple[str, str]] = set()
+    out = []
+    for r in settled.values():
+        out.append(_spec_entry(db, r))
+        if r.produces:
+            covered.add((r.slug, r.produces))
+        if r.relies_on:
+            covered.add((r.slug, r.relies_on))
+    for r in cited:
+        label = r.relies_on or ""
+        if (r.slug, label) in covered:
+            continue
+        covered.add((r.slug, label))
+        out.append(_spec_entry(db, r))
+    return out
+
+
+def changed_specs_for_item(db: Session, item) -> list[dict]:
+    """The `specs_for_prd` entries of each spec this item's PRD CHANGES (GRPH-3263):
+    what a builder handed the item is given. The PRD is the item's own project's when
+    two projects share the stored id. Empty: no PRD, or its approvals changed no spec."""
+    if not item.prd_id:
+        return []
+    prd = prd_svc._item_prd(db, item)
+    if prd is None:
+        return []
+    return [s for s in specs_for_prd(db, prd.id, prd.project_id) if s["relation"] == "changes"]
 
 
 def release_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> int:

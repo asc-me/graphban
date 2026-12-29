@@ -72,7 +72,8 @@ export function sectionScene(scene: SketchScene, section: BoardSection): SketchS
   return { shapes: kept, arrows: scene.arrows.filter((a) => ids.has(a.from) && ids.has(a.to)) };
 }
 
-/** A note moved by a drag. Positions live in the reader's state, not in the text. */
+/** A note moved by a drag. Where the position lives is the caller's: written into the
+ *  sketch text through `onMove` (GRPH-3256), or kept in the reader's state alone. */
 export function moveNote(scene: SketchScene, id: string, x: number, y: number): SketchScene {
   return {
     ...scene,

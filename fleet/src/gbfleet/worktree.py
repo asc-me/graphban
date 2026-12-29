@@ -675,6 +675,18 @@ def branch_exists(repo: Path, branch: str) -> bool:
     return proc.returncode == 0
 
 
+def branch_rev(repo: Path | str, branch: str) -> str:
+    """`refs/heads/<branch>` when that head exists here, else `branch` unchanged (GRPH-3350).
+
+    Git resolves a short name to a TAG before a branch of the same name, so a tag named
+    like the branch answers every read of the bare name (`diff`, `merge-base`, `rev-list`,
+    `merge-tree`) with the tag's commit, not the branch's. Qualifying the head pins the
+    branch. A sha, `HEAD` or a tracking ref is not a local head and passes through as it
+    was, so callers that hand this a commit or `origin/<branch>` are unaffected.
+    """
+    return f"refs/heads/{branch}" if branch_exists(repo, branch) else branch
+
+
 @dataclass(frozen=True)
 class TakenNames:
     """The `gb/<wave>-*` names a cut should not walk into (GRPH-2496, GRPH-2498).
@@ -1786,13 +1798,18 @@ def handed_compare_ref(repo: Path | str, branch: str) -> tuple[str, str]:
     not produce the remote ref and the local head is already here — this host's
     own checkout, not a substitute for a fetch that failed to find the other
     host's branch.
+
+    The ref is returned fully qualified (`refs/remotes/<remote>/<branch>`, or
+    `refs/heads/<branch>` for the local fallback): a tag named `<remote>/<branch>`
+    or `<branch>` would otherwise answer the caller's `rev-list`/`rev-parse` with
+    the tag's commit, reading the other host's work as zero (GRPH-3350).
     """
     try:
         remote = remote_for(repo)
     except (OSError, GitError) as exc:
         return "", f"could not read {branch}: {exc}"
     if remote:
-        ref = f"{remote}/{branch}"
+        ref = f"refs/remotes/{remote}/{branch}"
         proc = _bounded_git(
             ["git", "fetch", "--quiet", remote,
              f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"],
@@ -1801,8 +1818,9 @@ def handed_compare_ref(repo: Path | str, branch: str) -> tuple[str, str]:
         try:
             if proc.returncode == 0 and _commit_sha(repo, ref):
                 return ref, ""
-            if _commit_sha(repo, branch):
-                return branch, ""
+            local = branch_rev(repo, branch)
+            if _commit_sha(repo, local):
+                return local, ""
         except OSError as exc:
             return "", f"could not read {ref}: {exc}"
         detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
@@ -1810,8 +1828,9 @@ def handed_compare_ref(repo: Path | str, branch: str) -> tuple[str, str]:
             detail = detail[:200]
         return "", detail or f"could not read {ref}"
     try:
-        if _commit_sha(repo, branch):
-            return branch, ""
+        local = branch_rev(repo, branch)
+        if _commit_sha(repo, local):
+            return local, ""
     except OSError as exc:
         return "", f"could not read {branch}: {exc}"
     return "", f"{branch} is not in this clone and it has no remote"
@@ -3187,7 +3206,7 @@ def resume(repo: Path, path: Path, orphan: Orphan) -> Worktree:
     path = Path(path)
     if not branch_exists(repo, orphan.branch):
         raise ResumeFailed(f"{orphan.branch} is gone; not resuming")
-    if orphan.commit and not is_ancestor(repo, orphan.commit, orphan.branch):
+    if orphan.commit and not is_ancestor(repo, orphan.commit, branch_rev(repo, orphan.branch)):
         raise ResumeFailed(
             f"{orphan.branch} is not a descendant of salvage {orphan.commit[:12]}; "
             "not resuming"
@@ -3954,7 +3973,7 @@ def shared_with_missed(repo: Path | str, base: str, ref: str, branch: str) -> li
     (GRPH-1087).
     """
     missed = changed_paths(repo, base, ref)
-    own = changed_paths(repo, base, branch)
+    own = changed_paths(repo, base, branch_rev(repo, branch))
     if missed is None or own is None:
         return None
     return sorted(set(missed) & set(own))
@@ -3985,6 +4004,7 @@ def merge_tree_conflicts(repo: Path | str, ref: str, branch: str) -> bool | None
     of the old path on the other need not share a name in `git diff --name-only`, and
     they still conflict.
     """
+    branch = branch_rev(repo, branch)
     if not _both_commits(repo, ref, branch):
         return None
     proc = subprocess.run(
@@ -4004,6 +4024,7 @@ def conflicted_paths(repo: Path | str, ref: str, branch: str) -> list[str] | Non
     Empty on a clean merge. None when merge-tree could not be asked, for the same reason
     `merge_tree_conflicts` returns None: "could not ask" is not "clean".
     """
+    branch = branch_rev(repo, branch)
     if not _both_commits(repo, ref, branch):
         return None
     proc = subprocess.run(

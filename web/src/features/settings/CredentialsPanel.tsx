@@ -901,8 +901,10 @@ function ProjectModelReading({ projectId }: { projectId: string }) {
   if (setup.offline) {
     return (
       <p className="text-[12px] text-muted" data-testid="project-model-reading">
-        Offline is in effect for this project — chat, grill, the PRD judge and lesson
-        extraction use the offline stub; no model is called. Choosing a credential turns it off.
+        Offline is in effect for this project — chat, grill, the PRD judge, lesson
+        extraction and the decider models (memory.decide, grill.classify, delegation.tier)
+        call nothing. Embeddings and the in-server tier scorer still run. Choosing a
+        credential turns it off.
       </p>
     );
   }
