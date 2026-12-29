@@ -859,8 +859,8 @@ class ItemOut(ORMModel):
     #: When it last reached `done` (GRPH-1134); null while it is not done. The board's
     #: done-window and auto-hide read this, not `updated_at`, which any edit bumps.
     done_at: datetime | None = None
-    #: A decision wait's `{question, options, answer?}` (GRPH-1137); null on every other item.
-    decision: dict | None = None
+    #: The public decision from `waits.decision_dict`, including live arbiter status (GRPH-3351).
+    decision: dict | None = Field(default=None, validation_alias="decision_public")
     #: Hidden from triage until this time (GRPH-1137).
     snoozed_until: datetime | None = None
     #: `checking` | `response_needed` | null (GRPH-P75 D1), from `waits.question_state` via the
@@ -898,17 +898,6 @@ class ItemOut(ORMModel):
     @model_serializer(mode="wrap")
     def _omit_absent_filing(self, handler):
         return self._omit_null(handler(self))
-
-    @field_validator("decision", mode="before")
-    @classmethod
-    def _decision_public(cls, v):
-        # Strips the server-side `notify` bookkeeping from what the web reads. The kind and
-        # subject read as `waits.decision_dict` gives them: no kind is `other` (GRPH-3108).
-        if not v:
-            return None
-        out = {k: v[k] for k in ("question", "options", "subject", "answer") if v.get(k) is not None}
-        out["question_kind"] = v.get("question_kind") or "other"
-        return out
 
     @field_validator("touchpoints", "evidence", mode="before")
     @classmethod
