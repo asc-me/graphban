@@ -15,6 +15,7 @@ from sqlalchemy import event
 
 from app.models import AttemptTelemetry, Delegation, Item, Link, Prd, PrdLink, Request
 from app.providers.decide import Answer, Decision
+from app.security import apikey
 from app.services import delegation as dsvc
 from app.services import fleet_matrix
 from app.services import items as items_svc
@@ -88,6 +89,25 @@ def _shape(seen: list[str]) -> Counter:
     return Counter(re.sub(r"SELECT .*? FROM", "SELECT .. FROM", s)[:160] for s in seen)
 
 
+#: GRPH-3322: authentication stamps `last_used` at most once a minute per key. It is not work
+#: the item read does, so the count comparisons exclude it by name; `_age_key_stamp` moves the
+#: throttle past its window before the second measured call so every run exercises the boundary.
+_KEY_STAMP = "UPDATE api_keys SET last_used"
+
+
+def _is_key_stamp(statement: str) -> bool:
+    return " ".join(statement.split()).startswith(_KEY_STAMP)
+
+
+def _without_key_stamp(seen: list[str]) -> list[str]:
+    return [s for s in seen if not _is_key_stamp(s)]
+
+
+def _age_key_stamp() -> None:
+    for kid in apikey._last_stamped:
+        apikey._last_stamped[kid] -= apikey.LAST_USED_THROTTLE_SECONDS + 1
+
+
 def _item(client, auth, proj, title) -> str:
     return client.post("/api/items", json={"title": title, "project_id": proj},
                        headers=auth).json()["id"]
@@ -132,11 +152,15 @@ def test_the_statement_count_does_not_depend_on_the_item(client, auth, key, db, 
 
     with sql() as few:
         _mcp(client, key, "get_item_details", {"id": small})
+    _age_key_stamp()
     with sql() as many:
         out = _mcp(client, key, "get_item_details", {"id": big})
     # The reply really carries what the count is about.
     assert len(out["links"]) == 50 and len(out["evidence"]) == 30
     assert len(out["brief"]["attempts"]) == 10 and len(out["brief"]["blocked_by"]) == 25
+    # The boundary ran: the second call re-stamped `last_used` exactly once (GRPH-3322).
+    assert sum(_is_key_stamp(s) for s in many) == 1, _shape(many)
+    few, many = _without_key_stamp(few), _without_key_stamp(many)
     assert len(many) == len(few), _shape(many) - _shape(few)
     assert len(many) <= REQUEST_BOUND, _shape(many)
     assert out["brief_ms"]["other"] < 200, out["brief_ms"]
