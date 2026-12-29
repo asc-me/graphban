@@ -49,6 +49,24 @@ export {
   type ChangedConnection,
 } from "./compare";
 export {
+  dimmedBySelection,
+  hiddenByFolds,
+  mindMapUnreadableReason,
+  readMindMap,
+  subtreeIds,
+  type MindMap,
+  type MindMapNode,
+} from "./mindmap";
+export {
+  moveNote,
+  readBoard,
+  sectionHolds,
+  sectionScene,
+  type Board,
+  type BoardNote,
+  type BoardSection,
+} from "./board";
+export {
   decodeSequenceText,
   readSequenceDiagram,
   sequenceFailures,
