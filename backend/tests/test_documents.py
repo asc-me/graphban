@@ -2916,6 +2916,63 @@ def test_mindmap_parsers_read_the_shared_mermaid_sources():
         assert got == case["labels"], case["name"]
 
 
+def test_mindmap_marks_are_the_styled_runs_the_web_reader_reads(monkeypatch):
+    """GRPH-3332: `_mindmap_marks` mirrors the web reader's `markSpans`, styles included.
+    The server keeps only the words, but a run's style decides where a line's edge
+    spaces come off, so the two stay one algorithm: the shared fixtures' `marks` are
+    mermaid's own styled runs, and both readers must produce them."""
+    from pathlib import Path
+
+    fixtures = json.loads(
+        (Path(__file__).resolve().parents[2] / "web/src/lib/canvas/mindmap.fixtures.json").read_text()
+    )
+    names = (("bold", diagram_edit._BOLD), ("italic", diagram_edit._ITALIC),
+             ("mono", diagram_edit._MONO), ("underline", diagram_edit._UNDERLINE),
+             ("strike", diagram_edit._STRIKE), ("sub", diagram_edit._SUB),
+             ("sup", diagram_edit._SUP))
+    read: list[list[dict]] = []
+    real = diagram_edit._mindmap_marks
+
+    def recorded(label, markdown_string=False):
+        marks = real(label, markdown_string)
+        if marks is not None:
+            runs = []
+            for text, style in marks:
+                run = {"text": text}
+                for name, bit in names:
+                    if style & bit:
+                        run[name] = True
+                runs.append(run)
+            read.append(runs)
+        return marks
+
+    monkeypatch.setattr(diagram_edit, "_mindmap_marks", recorded)
+    checked = 0
+    for case in fixtures["cases"]:
+        if "marks" not in case:
+            continue
+        read.clear()
+        assert diagram_edit.read_mindmap(case["source"]) is not None, case["name"]
+        assert read == case["marks"], case["name"]
+        checked += 1
+    assert checked >= 25
+
+
+def test_mindmap_label_holding_a_link_or_an_image_is_not_read():
+    """Mermaid draws a link in a label as a link and shortens an image's source; nothing
+    here can follow one, so the map is not read rather than read with the wrong words
+    (GRPH-3332). Brackets that are not a link are words."""
+    def labels(line):
+        nodes = diagram_edit.read_mindmap("mindmap\n  root\n    " + line)
+        return None if nodes is None else [n["label"] for n in nodes]
+
+    assert labels('id1["[docs](https://example.com)"]') is None
+    assert labels("id1[\"<a href='https://example.com'>docs</a>\"]") is None
+    assert labels("id1[\"<img src='https://example.com/a.png'>\"]") is None
+    assert labels('id1["[x] done"]') == ["root", "[x] done"]
+    assert labels('id1["<abbr>HTML</abbr>"]') == ["root", "<abbr>HTML</abbr>"]
+
+
 def test_start_flow_from_a_branch_holding_an_icon_line_adds_no_box_for_it(db, pid):
     body = (
         "A map.\n\n```mermaid\n"
@@ -2937,6 +2994,92 @@ def test_start_flow_from_a_branch_holding_an_icon_line_adds_no_box_for_it(db, pi
     db.expire_all()
     after = _history(db, pid, "origins-map")[-1]
     assert after.id == idea["id"] and after.content_hash == idea["content_hash"]
+
+
+def test_start_flow_from_a_branch_with_marks_seeds_the_plain_words(db, pid):
+    """Acceptance (GRPH-3332): a flow started from a branch with bold/italic marks has
+    the plain words in its box labels — the marks are styling, not text."""
+    body = (
+        "A map.\n\n```mermaid\n"
+        "mindmap\n"
+        "  root((Product))\n"
+        '    id1["`**Sign** in`"]\n'
+        "      <b>Email</b> address\n"
+        "      *SSO*\n"
+        "```"
+    )
+    idea = _idea(db, pid, body, slug="marked-map", title="Marked map")
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Sign in",
+                                      kind="user-flow", created_by=PERSON)
+    text = _text_of(db, created["id"])
+    assert 'n1["Sign in"]' in text
+    assert 'n2["Email address"]' in text and 'n3["SSO"]' in text
+    assert "**" not in text and "<b>" not in text and "*SSO*" not in text
+    assert created["slug"] == "sign-in-user-flow"
+    db.expire_all()
+    after = _history(db, pid, "marked-map")[-1]
+    assert after.id == idea["id"] and after.content_hash == idea["content_hash"]
+
+
+def test_start_flow_seeds_the_words_mermaid_draws_for_every_mark_it_reads(db, pid):
+    """The second bounce's cases (GRPH-3332): `_` marks, strong/em, a backslash-escaped
+    mark and a backtick span. The branch is named by the words mermaid draws, and those
+    words are the seeded boxes — no underscores, tags or backslashes left in them."""
+    body = (
+        "A map.\n\n```mermaid\n"
+        "mindmap\n"
+        "  root((Product))\n"
+        "    __Bold__ word\n"
+        "      _it_ plain\n"
+        "      <strong>Strong</strong> and <em>Em</em>\n"
+        "      \\*not\\* it\n"
+        "      snake_case_name\n"
+        '      id1["a `code *x*` b"]\n'
+        "```"
+    )
+    idea = _idea(db, pid, body, slug="underscore-map", title="Underscore map")
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Bold word",
+                                      kind="user-flow", created_by=PERSON)
+    text = _text_of(db, created["id"])
+    assert 'n1["Bold word"]' in text
+    assert 'n2["it plain"]' in text
+    assert 'n3["Strong and Em"]' in text
+    # The escaped mark is the mark itself, with no backslash: `\not\ it` was the bug.
+    assert 'n4["*not* it"]' in text
+    assert 'n5["snake_case_name"]' in text
+    assert 'n6["a code *x* b"]' in text
+    assert "__" not in text and "_it_" not in text and "<strong>" not in text and "<em>" not in text
+    assert "\\" not in text and "`" not in text.replace("```", "")
+    assert created["slug"] == "bold-word-user-flow"
+    db.expire_all()
+    after = _history(db, pid, "underscore-map")[-1]
+    assert after.id == idea["id"] and after.content_hash == idea["content_hash"]
+
+
+def test_start_flow_from_overlapping_marks_seeds_the_plain_words(db, pid):
+    """The words mermaid draws from overlapping delimiters, spaced HTML and a dotted
+    capital I are the branch name and the seeded boxes (GRPH-3332)."""
+    dotted = "\u0130"
+    body = (
+        "A map.\n\n```mermaid\n"
+        "mindmap\n"
+        "  root((Product))\n"
+        "    ***Both***\n"
+        "      **Bold *inner***\n"
+        "      <b> Bold </b>\n"
+        f"      {dotted} **bold**\n"
+        "```"
+    )
+    idea = _idea(db, pid, body, slug="overlap-map", title="Overlap map")
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Both",
+                                      kind="user-flow", created_by=PERSON)
+    text = _text_of(db, created["id"])
+    assert 'n1["Both"]' in text
+    assert 'n2["Bold inner"]' in text
+    assert 'n3["Bold"]' in text
+    assert f'n4["{dotted} bold"]' in text
+    assert "***" not in text and "<b>" not in text and "*inner*" not in text and "*old*" not in text
+    assert created["slug"] == "both-user-flow"
 
 
 def test_rest_start_flow_round_trip(client, auth, db, pid):
