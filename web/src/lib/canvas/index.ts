@@ -7,10 +7,13 @@ export {
   type CanvasDiagram,
   type CanvasFlow,
   type CanvasGroup,
+  type CanvasShape,
   type CanvasStep,
 } from "./read";
+export { SHAPE_WORDS, meetEdge, outlineOf, pathMeetingShapes, type ShapeOutline } from "./shape";
 export {
   closedGroupOfStep,
+  connectionInFlow,
   drawnInFlow,
   flowIds,
   numbersOnDrawn,
@@ -26,14 +29,17 @@ export {
 } from "./collapse";
 export { layoutScene, type CanvasLayout, type LaidBox, type LaidConnection } from "./layout";
 export {
+  LABEL_H,
   SHARED_TRACK_COST,
   TRACK,
   anySharedTrack,
+  labelRect,
   lineEntersBox,
   boxesOfConnection,
   lineCrossesBox,
   pointsFromPath,
   routeConnections,
+  type LabelRect,
 } from "./route";
 export {
   canvasUnchanged,

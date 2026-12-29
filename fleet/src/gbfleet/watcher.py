@@ -1598,8 +1598,16 @@ def _start_token(pid: int) -> str | None:
 
 def _ours(pid: int, token: str | None) -> bool:
     """Is `pid` still the arbiter child we started? Only when it is alive AND its start token
-    equals the one recorded at spawn: a missing or different token is somebody else's process."""
-    return bool(token) and _alive(pid) and _start_token(pid) == token
+    matches the one recorded at spawn: a missing or different token is somebody else's process.
+
+    Uses the same comparison helper as adoption (`hostos.process_identity_match`) with the
+    legacy re-read, so an arbiter child started by rc23 — whose untagged token the upgraded
+    watcher could not otherwise compare — is still recognised (GRPH-3302)."""
+    from . import hostos
+
+    if not token or not _alive(pid):
+        return False
+    return hostos.process_identity_match(pid, token, _start_token(pid), "", read_legacy=True) is True
 
 
 def stop_arbiter(pid: int, token: str | None) -> None:
