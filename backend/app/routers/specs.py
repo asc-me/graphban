@@ -3,8 +3,8 @@
 `GET /library` is the Specs list (GRPH-1318). The other routes are the Spec reader
 (GRPH-1319), with `GET /documents/{doc_id}` its read of a reference document (GRPH-2998). Reads come from `services/specs.py`. Writes go to the services that own each
 record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
-`design_sets.compile_prompts`, `documents.put_idea`, `documents.unlink_spec` and
-`documents.accept_spec`.
+`design_sets.compile_prompts`, `documents.put_idea`, `documents.unlink_spec`,
+`documents.accept_spec` and `diagram_edit.start_flow`.
 """
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -16,6 +16,7 @@ from app.models import DesignSet, User
 from app.security import authz
 from app.security.deps import get_current_user
 from app.services import design_sets as design_svc
+from app.services import diagram_edit as diagram_svc
 from app.services import documents as docs_svc
 from app.services import specs as specs_svc
 
@@ -118,6 +119,27 @@ def put_idea(body: IdeaIn, db: Session = Depends(get_db),
     return _call(docs_svc.put_document, db, project_id=body.project_id, kind="system_spec",
                  body=body.body, prd_id=None, title=body.title, slug=body.slug,
                  base=body.base, created_by=f"user:{user.id}")
+
+
+class StartFlowIn(BaseModel):
+    project_id: str
+    doc_id: str
+    branch: str
+    kind: str
+    slug: str = ""
+    title: str = ""
+
+
+@router.post("/ideas/start-flow")
+def start_flow(body: StartFlowIn, db: Session = Depends(get_db),
+               user: User = Depends(get_current_user)):
+    """Start a user flow, logic flow or architecture diagram from a mind map branch or a
+    board section (GRPH-3255): a new idea that cites the source document with `@doc:`.
+    The source is read, never written. Same write permission as saving an idea."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(diagram_svc.start_flow, db, project_id=body.project_id, doc_id=body.doc_id,
+                 branch=body.branch, kind=body.kind, created_by=f"user:{user.id}",
+                 slug=body.slug, title=body.title)
 
 
 class UnlinkIn(BaseModel):

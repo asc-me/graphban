@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   specDocument: vi.fn(),
   linkContract: vi.fn(),
   putLinkContract: vi.fn(),
+  startFlow: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -98,6 +99,24 @@ describe("reference document", () => {
     // Read-only: nothing on the view writes.
     expect(within(reader).queryByRole("button", { name: /edit|save/i })).not.toBeInTheDocument();
   }, 20000);
+
+  it("a mind map branch starts a flow from the version shown, not the newest (GRPH-3255)", async () => {
+    const mindmap = ["```mermaid", "mindmap", "  root((Product))", "    Sign in", "      Email", "```"].join("\n");
+    mocks.specDocument.mockResolvedValue(reference({
+      id: "DOC-1", version: 1, content_hash: H("a"), body: mindmap, sections: [],
+    }));
+    // The start never settles: the control's navigation is not this test's subject.
+    mocks.startFlow.mockReturnValue(new Promise(() => {}));
+    show("/prds/documents/DOC-1");
+    const reader = await screen.findByTestId("reference-reader");
+    await within(reader).findByTestId("mindmap-reader");
+    expect(within(reader).queryByTestId("start-flow")).not.toBeInTheDocument();
+    await userEvent.click(within(reader).getByRole("button", { name: "Sign in" }));
+    const control = within(reader).getByTestId("start-flow");
+    expect(within(control).getByTestId("start-flow-kind")).toHaveAttribute("aria-label", "Diagram kind from Sign in");
+    await userEvent.click(within(control).getByTestId("start-flow-go"));
+    expect(mocks.startFlow).toHaveBeenCalledWith("core", { doc_id: "DOC-1", branch: "Sign in", kind: "user-flow" });
+  });
 
   it("lists every version, newest first, and opens an older one at its own id", async () => {
     mocks.specDocument.mockImplementation(async (_pid: string, id: string) =>

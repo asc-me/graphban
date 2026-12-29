@@ -2357,8 +2357,15 @@ def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: 
     lab = on_gitlab(repo)
     try:
         if Path(repo).is_dir():
-            subprocess.run(["git", "fetch", "origin", base_ref] if base_ref else ["git", "fetch"],
-                           cwd=str(repo), capture_output=True, text=True, timeout=120)
+            # GRPH-3331: an explicit destination refspec, not the bare branch name. In a
+            # single-branch clone a bare-name fetch lands in FETCH_HEAD only, so the
+            # `origin/<base_ref>` the conflict prediction reads below would stay stale or
+            # absent for a non-default base (a backport PR's `stable`).
+            subprocess.run(
+                ["git", "fetch", "origin",
+                 f"+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}"] if base_ref
+                else ["git", "fetch"],
+                cwd=str(repo), capture_output=True, text=True, timeout=120)
         # `--rebase` under squash/rebase (today's behaviour); a merge update under merge.
         # GitLab has one call, a rebase (GRPH-2862).
         if lab:

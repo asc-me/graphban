@@ -4,6 +4,7 @@ import * as React from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
+import type { FlowSource } from "@/features/canvas/StartFlowControl";
 import { useProjectCtx } from "@/features/ProjectContext";
 import {
   api,
@@ -141,7 +142,7 @@ export function useOpenAtHeading(ready: boolean) {
 }
 
 /** A body that is not `stored` is said, never drawn as a blank document. */
-export function BodyView({ state, body, absent }: { state: SpecBodyState; body: string | null; absent: string }) {
+export function BodyView({ state, body, absent, flowSource }: { state: SpecBodyState; body: string | null; absent: string; flowSource?: FlowSource }) {
   if (state === "pending") {
     return <p className="text-body text-muted" data-testid="body-pending">The body is pending: the row exists and its text has not landed yet. This is not an empty spec.</p>;
   }
@@ -154,7 +155,7 @@ export function BodyView({ state, body, absent }: { state: SpecBodyState; body: 
   if (body.trim() === "") {
     return <p className="text-body text-muted" data-testid="body-empty">The stored body is empty, and its hash matches.</p>;
   }
-  return <Markdown source={body} />;
+  return <Markdown source={body} flowSource={flowSource} />;
 }
 
 function NotFound({ kind, what }: { kind: SpecKind; what: string }) {
@@ -409,7 +410,7 @@ const hasText = (sections: SpecReferenceDocument["sections"]) => sections.some((
 /** A reference body. `stored` is the text as written. A row whose sections do not rebuild its
  *  hash still holds those sections, so they are drawn under a line that says what they are;
  *  a pending body, or a row with nothing in it, is said and never drawn as a blank page. */
-export function ReferenceBody({ doc }: { doc: SpecReferenceDocument }) {
+export function ReferenceBody({ doc, flowSource }: { doc: SpecReferenceDocument; flowSource?: FlowSource }) {
   if (doc.body_state === "unreadable" && hasText(doc.sections)) {
     const rebuilt = doc.sections.map((s) => (s.heading ? `## ${s.heading}\n\n${s.text}` : s.text)).join("\n\n");
     return (
@@ -418,11 +419,11 @@ export function ReferenceBody({ doc }: { doc: SpecReferenceDocument }) {
           These are the sections this row holds. They do not rebuild the row's hash, so the spacing or a heading may
           differ from the text as written.
         </p>
-        <Markdown source={rebuilt} />
+        <Markdown source={rebuilt} flowSource={flowSource} />
       </div>
     );
   }
-  return <BodyView state={doc.body_state} body={doc.body} absent="No text has been written for this reference document." />;
+  return <BodyView state={doc.body_state} body={doc.body} absent="No text has been written for this reference document." flowSource={flowSource} />;
 }
 
 /** One reference document, read-only (GRPH-2998). The History tab lists every version of the
@@ -476,7 +477,7 @@ export function ReferenceReaderView() {
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {tab === "preview" ? (
           <div className="space-y-6">
-            <ReferenceBody doc={doc} />
+            <ReferenceBody doc={doc} flowSource={{ projectId: activeId, docId: doc.id }} />
             <CitedByList citedBy={doc.cited_by} state={doc.cited_by_state} />
           </div>
         ) : (
