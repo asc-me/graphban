@@ -165,6 +165,59 @@ describe("GRPH-3239 follow a flow", () => {
   });
 });
 
+describe("GRPH-3314 the step number goes on the connection in the step's direction", () => {
+  const MUTUAL = [
+    "flowchart LR",
+    "  a[A] --> b[B]",
+    "  b --> a",
+    '  %% flow "Walk"',
+    "  %%   1. a > b: Forward",
+  ].join("\n");
+
+  it("numbers only the connection in the step's direction, not the reverse one", () => {
+    render(<DiagramCanvas source={MUTUAL} />);
+    fireEvent.change(screen.getByLabelText("Follow a flow"), { target: { value: "Walk" } });
+    const forward = connections().find((el) => el.dataset.from === "a" && el.dataset.to === "b")!;
+    const reverse = connections().find((el) => el.dataset.from === "b" && el.dataset.to === "a")!;
+    expect(forward).toHaveAttribute("data-flow-step", "1");
+    expect(forward.querySelector("[data-flow-number]")?.textContent).toBe("1");
+    expect(reverse).not.toHaveAttribute("data-flow-step");
+    expect(reverse.querySelector("[data-flow-number]")).toBeNull();
+  });
+
+  it("still numbers the joined connection that stands for a step between closed groups", () => {
+    render(
+      <DiagramCanvas
+        source={[
+          "flowchart LR",
+          '  subgraph g["From"]',
+          "    a[A]",
+          "    a2[A2]",
+          "  end",
+          '  subgraph h["To"]',
+          "    b[B]",
+          "  end",
+          "  a --> b",
+          "  a2 --> b",
+          "  b --> a",
+          '  %% flow "Walk"',
+          "  %%   1. a > b: Across",
+        ].join("\n")}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Follow a flow"), { target: { value: "Walk" } });
+    fireEvent.click(screen.getByText("From"));
+    fireEvent.click(screen.getByText("To"));
+    const joined = connections().find((el) => el.dataset.from === "g" && el.dataset.to === "h")!;
+    const reverse = connections().find((el) => el.dataset.from === "h" && el.dataset.to === "g")!;
+    expect(joined).toHaveAttribute("data-joined", "2");
+    expect(joined).toHaveAttribute("data-flow-step", "1");
+    expect(joined.querySelector("[data-flow-number]")?.textContent).toBe("1");
+    expect(reverse).not.toHaveAttribute("data-flow-step");
+    expect(reverse.querySelector("[data-flow-number]")).toBeNull();
+  });
+});
+
 const NESTED = [
   "flowchart TD",
   '  subgraph outer["Outer"]',

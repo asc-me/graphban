@@ -960,12 +960,12 @@ export function DiagramCanvas({
               toBox ? { shape: toBox.shape, box: layout.boxes[edge.to] } : null,
             );
             const faded = Boolean(inFlow && (dimmed(edge.from) || dimmed(edge.to)));
+            // The number belongs to the connection in the step's direction only:
+            // with a --> b and b --> a, the reverse line is not this step.
             const onStep = Boolean(
               step &&
-                ((representative(diagram, step.from, closed) === edge.from &&
-                  representative(diagram, step.to, closed) === edge.to) ||
-                  (representative(diagram, step.from, closed) === edge.to &&
-                    representative(diagram, step.to, closed) === edge.from)),
+                representative(diagram, step.from, closed) === edge.from &&
+                representative(diagram, step.to, closed) === edge.to,
             );
             return (
             <g
