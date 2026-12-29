@@ -1,5 +1,5 @@
 {
-  "scope": "GRPH-3255: one set of mind map sources both parsers must read alike — web/src/lib/canvas/mindmap.ts and backend/app/services/diagram_edit.py:read_mindmap. Expected labels were probed from mermaid 13.0.0's own mindmap parser (web/node_modules/mermaid, diagram-mindmap chunk): labels in text order, <br/> and line joins read as spaces, entities decoded as the browser draws them. GRPH-3332: labels are the plain words — bold/italic marks read as styling, not text, including overlapping delimiters (***Both***, **Bold *inner***), whitespace inside <b>/<i>, and a dotted capital I that must not shift later indexes; any other tag stays literal. labels: null means the reader must fall back — the web reader lets Mermaid draw the map, the server reads no mind map in the fence.",
+  "scope": "GRPH-3255: one set of mind map sources both parsers must read alike — web/src/lib/canvas/mindmap.ts and backend/app/services/diagram_edit.py:read_mindmap. Node order and ids were probed from mermaid 13.0.0's own mindmap parser (web/node_modules/mermaid, diagram-mindmap chunk). GRPH-3332: labels are the plain words mermaid draws and marks are its styled runs, one list per node — both taken from mermaid's own render, which web/src/lib/canvas/mindmap.mermaid.test.ts repeats for every case here. A run lists only the styles it has: bold, italic, mono, underline, strike, sub, sup. Lines (<br/>, a written \\n, a new line in a quoted label) are joined by a space. labels: null means the reader must fall back — the web reader lets Mermaid draw the map, the server reads no mind map in the fence.",
   "cases": [
     {
       "name": "mermaid's own example: an ::icon line decorates the node above, it is not a branch",
@@ -24,57 +24,271 @@
     {
       "name": "a markdown label over two lines is one node",
       "source": "mindmap\n  root\n    id1[\"`**Root** with\na second line`\"]\n    Next",
-      "labels": ["root", "Root with a second line", "Next"]
+      "labels": ["root", "Root with a second line", "Next"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "Root", "bold": true}, {"text": " with a second line"}],
+        [{"text": "Next"}]
+      ]
     },
     {
       "name": "italic marks read as styling, not text",
       "source": "mindmap\n  root\n    *it* plain",
-      "labels": ["root", "it plain"]
+      "labels": ["root", "it plain"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "it", "italic": true}, {"text": " plain"}]
+      ]
     },
     {
       "name": "bold marks in a quoted label read as styling, not text",
       "source": "mindmap\n  root\n    id2[\"**raw** quoted\"]",
-      "labels": ["root", "raw quoted"]
+      "labels": ["root", "raw quoted"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "raw", "bold": true}, {"text": " quoted"}]
+      ]
     },
     {
       "name": "b and i tags read as styling, not text",
       "source": "mindmap\n  root\n    <b>Bold</b> and <i>italic</i> word",
-      "labels": ["root", "Bold and italic word"]
+      "labels": ["root", "Bold and italic word"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "Bold", "bold": true}, {"text": " and "}, {"text": "italic", "italic": true}, {"text": " word"}]
+      ]
     },
     {
       "name": "nested marks read as styling, not text",
       "source": "mindmap\n  root\n    <b>bold <i>both</i></b>",
-      "labels": ["root", "bold both"]
+      "labels": ["root", "bold both"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "bold ", "bold": true}, {"text": "both", "bold": true, "italic": true}]
+      ]
     },
     {
       "name": "a mark flanked by spaces is not a mark",
       "source": "mindmap\n  root\n    2 * 3 * 4",
-      "labels": ["root", "2 * 3 * 4"]
-    },
-    {
-      "name": "any other tag stays literal text, never HTML",
-      "source": "mindmap\n  root\n    <u>Under</u> word",
-      "labels": ["root", "<u>Under</u> word"]
+      "labels": ["root", "2 * 3 * 4"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "2 * 3 * 4"}]
+      ]
     },
     {
       "name": "overlapping *** is bold and italic; the words are Both",
       "source": "mindmap\n  root\n    ***Both***",
-      "labels": ["root", "Both"]
+      "labels": ["root", "Both"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "Both", "bold": true, "italic": true}]
+      ]
     },
     {
       "name": "a bold run whose closer also closes an inner italic",
       "source": "mindmap\n  root\n    **Bold *inner***",
-      "labels": ["root", "Bold inner"]
+      "labels": ["root", "Bold inner"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "Bold ", "bold": true}, {"text": "inner", "bold": true, "italic": true}]
+      ]
     },
     {
       "name": "whitespace inside an HTML mark is not part of the words",
       "source": "mindmap\n  root\n    <b> Bold </b>",
-      "labels": ["root", "Bold"]
+      "labels": ["root", "Bold"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "Bold", "bold": true}]
+      ]
     },
     {
       "name": "a dotted capital I does not shift the marks after it",
       "source": "mindmap\n  root\n    \u0130 **bold**",
-      "labels": ["root", "\u0130 bold"]
+      "labels": ["root", "\u0130 bold"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "\u0130 "}, {"text": "bold", "bold": true}]
+      ]
+    },
+    {
+      "name": "underscore marks read as styling: _ italic, __ bold",
+      "source": "mindmap\n  root\n    _it_ and __Bold__ word",
+      "labels": ["root", "it and Bold word"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "it", "italic": true}, {"text": " and "}, {"text": "Bold", "bold": true}, {"text": " word"}]
+      ]
+    },
+    {
+      "name": "an underscore inside a word is part of the word",
+      "source": "mindmap\n  root\n    snake_case_name and 2_000",
+      "labels": ["root", "snake_case_name and 2_000"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "snake_case_name and 2_000"}]
+      ]
+    },
+    {
+      "name": "strong and em tags read as styling, not text",
+      "source": "mindmap\n  root\n    <strong>Bold</strong> and <em>It</em> word",
+      "labels": ["root", "Bold and It word"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "Bold", "bold": true}, {"text": " and "}, {"text": "It", "italic": true}, {"text": " word"}]
+      ]
+    },
+    {
+      "name": "a backslash before a mark makes it text: the backslash goes, the mark stays",
+      "source": "mindmap\n  root\n    \\*not\\* it and \\_this\\_",
+      "labels": ["root", "*not* it and _this_"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "*not* it and _this_"}]
+      ]
+    },
+    {
+      "name": "a backtick span is text as written: the marks inside it stay",
+      "source": "mindmap\n  root\n    id1[\"a `code *x*` b\"]",
+      "labels": ["root", "a code *x* b"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "a "}, {"text": "code *x*", "mono": true}, {"text": " b"}]
+      ]
+    },
+    {
+      "name": "u, s, sub and sup tags read as styling, not text",
+      "source": "mindmap\n  root\n    <u>Under</u> <s>gone</s> H<sub>2</sub>O x<sup>2</sup>",
+      "labels": ["root", "Under gone H2O x2"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "Under", "underline": true}, {"text": " "}, {"text": "gone", "strike": true}, {"text": " H"}, {"text": "2", "sub": true}, {"text": "O x"}, {"text": "2", "sup": true}]
+      ]
+    },
+    {
+      "name": "any other tag stays literal text, never HTML",
+      "source": "mindmap\n  root\n    <span>Span</span> <script>x</script> word",
+      "labels": ["root", "<span>Span</span> <script>x</script> word"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "<span>Span</span> <script>x</script> word"}]
+      ]
+    },
+    {
+      "name": "an entity is text, never a mark",
+      "source": "mindmap\n  root\n    #42;x#42; &ast;y&ast; #lowbar;z#lowbar;",
+      "labels": ["root", "*x* *y* _z_"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "*x* *y* _z_"}]
+      ]
+    },
+    {
+      "name": "an entity mermaid does not know is drawn as written",
+      "source": "mindmap\n  root\n    A #nosuch; caf&eacute; B",
+      "labels": ["root", "A #nosuch; caf&eacute; B"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "A #nosuch; caf&eacute; B"}]
+      ]
+    },
+    {
+      "name": "a legacy entity is read without its semicolon, as HTML reads it",
+      "source": "mindmap\n  root\n    Fish &amp chips &copy 2026",
+      "labels": ["root", "Fish & chips © 2026"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "Fish & chips © 2026"}]
+      ]
+    },
+    {
+      "name": "a hex entity decodes to its character",
+      "source": "mindmap\n  root\n    A &#x41; #65; B",
+      "labels": ["root", "A A A B"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "A A A B"}]
+      ]
+    },
+    {
+      "name": "a soft hyphen is not drawn",
+      "source": "mindmap\n  root\n    co#shy;operate",
+      "labels": ["root", "cooperate"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "cooperate"}]
+      ]
+    },
+    {
+      "name": "a mark does not run past its line",
+      "source": "mindmap\n  root\n    id1[\"**bold<br>across**\"]",
+      "labels": ["root", "**bold across**"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "**bold across**"}]
+      ]
+    },
+    {
+      "name": "a tag stays open past a line break",
+      "source": "mindmap\n  root\n    id1[\"<b>bold<br/>across</b> after\"]",
+      "labels": ["root", "bold across after"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "bold", "bold": true}, {"text": " "}, {"text": "across", "bold": true}, {"text": " after"}]
+      ]
+    },
+    {
+      "name": "a written \\n is a line break",
+      "source": "mindmap\n  root\n    id1[\"one\\ntwo\"]",
+      "labels": ["root", "one two"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "one two"}]
+      ]
+    },
+    {
+      "name": "breaks and blanks at the end of a label are not words",
+      "source": "mindmap\n  root\n    id1[\"Tail<br> <br/>\"]",
+      "labels": ["root", "Tail"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "Tail"}]
+      ]
+    },
+    {
+      "name": "a line that starts with a dash or a star is drawn as a bullet",
+      "source": "mindmap\n  root\n    id1[\"- one\n- two\n  - deeper\"]\n    * item",
+      "labels": ["root", "• one • two ◦ deeper", "• item"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "• one • two ◦ deeper"}],
+        [{"text": "• item"}]
+      ]
+    },
+    {
+      "name": "a bare markdown string is its inside",
+      "source": "mindmap\n  root\n    \"`**md** bare`\"",
+      "labels": ["root", "md bare"],
+      "marks": [
+        [{"text": "root"}],
+        [{"text": "md", "bold": true}, {"text": " bare"}]
+      ]
+    },
+    {
+      "name": "a link is drawn by mermaid only: fall back",
+      "source": "mindmap\n  root\n    id1[\"[docs](https://example.com) here\"]",
+      "labels": null
+    },
+    {
+      "name": "an anchor tag is drawn by mermaid only: fall back",
+      "source": "mindmap\n  root\n    id1[\"<a href='https://example.com'>docs</a>\"]",
+      "labels": null
+    },
+    {
+      "name": "an image tag is drawn by mermaid only: fall back",
+      "source": "mindmap\n  root\n    id1[\"<img src='https://example.com/a.png'> x\"]",
+      "labels": null
     },
     {
       "name": "a quoted label over two lines is one node",
@@ -95,11 +309,6 @@
       "name": "an HTML entity in the source decodes as the browser draws it",
       "source": "mindmap\n  root\n    A &amp; B",
       "labels": ["root", "A & B"]
-    },
-    {
-      "name": "an entity the reader cannot decode falls back to mermaid",
-      "source": "mindmap\n  root\n    A #nosuch; B",
-      "labels": null
     },
     {
       "name": "a decoration before any node is an error mermaid reports: fall back",

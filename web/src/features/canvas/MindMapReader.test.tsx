@@ -100,7 +100,7 @@ describe("GRPH-3332: marks in a label are drawn styled, never as typed or as HTM
     '    id1["`**Root** with a second line`"]',
     "    *it* plain",
     "    <b>Bold</b> and <i>italic</i> word",
-    "    <u>Under</u> word",
+    "    <span>Span</span> word",
     "    <script>Boo</script>",
   ].join("\n");
   const marked = readMindMap(MARKED)!;
@@ -159,13 +159,81 @@ describe("GRPH-3332: marks in a label are drawn styled, never as typed or as HTM
     expect(html.querySelector("strong")!.textContent).toBe("Bold");
     expect(html.querySelector("em")!.textContent).toBe("italic");
     expect(html.textContent).toBe("Bold and italic word");
-    // Unsupported tags stay the typed text, escaped by React — never elements.
-    expect(screen.getByRole("button", { name: "<u>Under</u> word" }).textContent)
-      .toBe("<u>Under</u> word");
+    // A tag mermaid does not read stays the typed text, escaped by React — never an element.
+    expect(screen.getByRole("button", { name: "<span>Span</span> word" }).textContent)
+      .toBe("<span>Span</span> word");
     expect(screen.getByRole("button", { name: "<script>Boo</script>" }).textContent)
       .toBe("<script>Boo</script>");
-    expect(container.querySelector("u")).toBeNull();
+    expect(container.querySelector("button span")).toBeNull();
     expect(container.querySelector("script")).toBeNull();
+  });
+
+  it("underscore marks and <strong>/<em> are drawn styled, as mermaid draws them", () => {
+    const map = readMindMap([
+      "mindmap",
+      "  root",
+      "    _it_ plain",
+      "    __Bold__ word",
+      "    <strong>Strong</strong> and <em>Em</em>",
+      "    snake_case_name",
+    ].join("\n"))!;
+    render(<MindMapReader map={map} />);
+
+    const italic = screen.getByRole("button", { name: "it plain" });
+    expect(italic.querySelector("em")!.textContent).toBe("it");
+    expect(italic.querySelector("strong")).toBeNull();
+    expect(italic.textContent).toBe("it plain");
+
+    const bold = screen.getByRole("button", { name: "Bold word" });
+    expect(bold.querySelector("strong")!.textContent).toBe("Bold");
+    expect(bold.querySelector("em")).toBeNull();
+    expect(bold.textContent).toBe("Bold word");
+
+    const tags = screen.getByRole("button", { name: "Strong and Em" });
+    expect(tags.querySelector("strong")!.textContent).toBe("Strong");
+    expect(tags.querySelector("em")!.textContent).toBe("Em");
+    expect(tags.textContent).toBe("Strong and Em");
+    expect(tags.textContent).not.toContain("<");
+
+    // An underscore inside a word is part of the word, not a mark.
+    const snake = screen.getByRole("button", { name: "snake_case_name" });
+    expect(snake.querySelector("em")).toBeNull();
+    expect(snake.textContent).toBe("snake_case_name");
+  });
+
+  it("a backslash-escaped mark is drawn as the mark itself, plain, with no backslash", () => {
+    const map = readMindMap("mindmap\n  root\n    \\*not\\* it\n    #42;x#42; star")!;
+    render(<MindMapReader map={map} />);
+    const escaped = screen.getByRole("button", { name: "*not* it" });
+    expect(escaped.textContent).toBe("*not* it");
+    expect(escaped.querySelector("em")).toBeNull();
+    // An entity is text too: `#42;` draws a star, it does not open a mark.
+    const entity = screen.getByRole("button", { name: "*x* star" });
+    expect(entity.textContent).toBe("*x* star");
+    expect(entity.querySelector("em")).toBeNull();
+  });
+
+  it("a backtick span, underline, strike, sub and sup are drawn as elements", () => {
+    const map = readMindMap([
+      "mindmap",
+      "  root",
+      '    id1["a `code *x*` b"]',
+      "    <u>Under</u> <s>gone</s> H<sub>2</sub>O x<sup>2</sup>",
+    ].join("\n"))!;
+    render(<MindMapReader map={map} />);
+
+    const mono = screen.getByRole("button", { name: "a code *x* b" });
+    expect(mono.querySelector("code")!.textContent).toBe("code *x*");
+    expect(mono.querySelector("em")).toBeNull();
+    expect(mono.textContent).toBe("a code *x* b");
+
+    const styled = screen.getByRole("button", { name: "Under gone H2O x2" });
+    expect(styled.querySelector("u")!.textContent).toBe("Under");
+    expect(styled.querySelector("s")!.textContent).toBe("gone");
+    expect(styled.querySelector("sub")!.textContent).toBe("2");
+    expect(styled.querySelector("sup")!.textContent).toBe("2");
+    expect(styled.textContent).toBe("Under gone H2O x2");
+    expect(styled.textContent).not.toContain("<");
   });
 
   it("a flow started from a marked branch names the plain words, not the marks", () => {
@@ -215,8 +283,10 @@ describe("GRPH-3255: the fence reaches the reader", () => {
   });
 
   it("a map the reader cannot draw falls back to Mermaid, not wrong branches", () => {
-    render(<Markdown source={"```mermaid\nmindmap\n  root\n    A #nosuch; B\n```"} />);
+    // A link is something only Mermaid draws: the reader has no way to follow one.
+    const source = '```mermaid\nmindmap\n  root\n    id1["[docs](https://example.com)"]\n```';
+    render(<Markdown source={source} />);
     expect(screen.queryByTestId("mindmap-reader")).toBeNull();
-    expect(screen.queryByRole("button", { name: "A #nosuch; B" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "docs" })).toBeNull();
   });
 });

@@ -1164,178 +1164,365 @@ FLOW_KINDS = frozenset({"user-flow", "logic-flow", "architecture"})
 # spaces, dots and a leading digit included — and the shape's words are the label
 # (`Research (on effectiveness)` labels "on effectiveness"). `::icon(…)` and `:::class`
 # lines decorate the node above them and are not branches. A shape's text, quoted or
-# markdown, may span lines. Entities decode as the browser draws them; bold/italic
-# marks read as styling, not text (GRPH-3332). A line this reader cannot faithfully
-# read makes the whole map None: start_flow never seeds from a map it cannot read.
+# markdown, may span lines. The label's words are read the way mermaid draws them
+# (`_mindmap_marks`, GRPH-3332). A line this reader cannot faithfully read makes the
+# whole map None: start_flow never seeds from a map it cannot read.
 _ID_STOP = frozenset("([)]{}")
 _OPENERS = (("{{", "}}"), ("((", "))"), ("))", "(("), ("(-", ")"),
             ("(", ")"), (")", "("), ("[", "]"))
 _TEXT_STOP = frozenset(")]}(")
-_BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
-_ENTITY = re.compile(r"[#&]([0-9]+|[A-Za-z][A-Za-z0-9]*);")
 
-# The named entities this reader decodes. Any other `#…;` or `&…;` makes the map
-# unreadable, so it never shows a code mermaid renders.
+# Mermaid 13 draws every mind map label as markdown (`markdownAlwaysOn`), so the label
+# reader below is a port of its own — `cook`, `labelSource`, `markdownLines`, `inline`,
+# `emphasisAt`, `tidy` and `finish` — and mirrors `markSpans` in
+# web/src/lib/canvas/mindmap.ts line for line: change both together. The web test
+# `mindmap.mermaid.test.ts` renders every shared fixture with the real library.
+#
+# JavaScript's whitespace (`\s`, `trim`), spelled out: Python's own set differs (it has
+# \x1c-\x1f and lacks \ufeff), and the two readers must agree on every character.
+_JS_WS = "\t\n\x0b\x0c\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_JS_WS_RE = re.compile(f"[{_JS_WS}]")
+_JS_LEAD = re.compile(f"^[{_JS_WS}]+")
+_JS_TRAIL = re.compile(f"[{_JS_WS}]+\\Z")
+
+
+def _js_trim(text: str) -> str:
+    return _JS_TRAIL.sub("", _JS_LEAD.sub("", text))
+
+
+# Mermaid's entity names (core/src/text/entities.ts). It knows no others: `&eacute;` is
+# drawn as written. The legacy ones are also read without their `;`, as HTML does.
 _NAMED_ENTITIES = {
-    "quot": '"', "amp": "&", "lt": "<", "gt": ">", "apos": "'", "nbsp": "\u00a0",
-    "copy": "©", "reg": "®", "trade": "™", "hellip": "…", "mdash": "—", "ndash": "–",
+    "amp": "&", "lt": "<", "gt": ">", "quot": '"', "nbsp": "\u00a0", "shy": "\u00ad",
+    "copy": "©", "reg": "®", "deg": "°", "plusmn": "±", "times": "×", "divide": "÷",
+    "middot": "·", "sect": "§", "para": "¶", "pound": "£", "yen": "¥", "cent": "¢",
+    "laquo": "«", "raquo": "»",
+    "apos": "'", "trade": "™", "bull": "•", "hellip": "…", "ndash": "–", "mdash": "—",
     "lsquo": "\u2018", "rsquo": "\u2019", "ldquo": "\u201c", "rdquo": "\u201d",
-    "laquo": "«", "raquo": "»", "deg": "°", "plusmn": "±", "frac12": "½", "frac14": "¼",
-    "frac34": "¾", "sup1": "¹", "sup2": "²", "sup3": "³", "micro": "µ", "para": "¶",
-    "middot": "·", "times": "×", "divide": "÷", "ne": "≠", "le": "≤", "ge": "≥",
-    "infin": "∞", "larr": "←", "rarr": "→", "bull": "•", "dagger": "†", "permil": "‰",
-    "prime": "′", "euro": "€", "pound": "£", "yen": "¥", "cent": "¢", "sect": "§",
-    "not": "¬", "uml": "¨", "macr": "¯", "acute": "´", "cedil": "¸", "ordm": "º",
-    "ordf": "ª", "aring": "å", "eacute": "é", "egrave": "è", "ecirc": "ê", "auml": "ä",
-    "ouml": "ö", "uuml": "ü", "szlig": "ß",
+    "euro": "€", "larr": "←", "rarr": "→", "uarr": "↑", "darr": "↓", "harr": "↔",
+    "rArr": "⇒", "lArr": "⇐", "hArr": "⇔", "ne": "≠", "le": "≤", "ge": "≥",
+    "infin": "∞", "check": "✓", "hearts": "♥",
+    "colon": ":", "semi": ";", "vert": "|", "verbar": "|", "lpar": "(", "rpar": ")",
+    "lsqb": "[", "rsqb": "]", "lcub": "{", "rcub": "}", "num": "#", "excl": "!",
+    "quest": "?", "commat": "@", "equals": "=", "plus": "+", "comma": ",",
+    "period": ".", "sol": "/", "bsol": "\\", "grave": "`", "lowbar": "_",
+    "percnt": "%", "dollar": "$", "ast": "*",
 }
+_LEGACY_ENTITIES = frozenset({
+    "amp", "lt", "gt", "quot", "nbsp", "shy", "copy", "reg", "deg", "plusmn", "times",
+    "divide", "middot", "sect", "para", "pound", "yen", "cent", "laquo", "raquo",
+})
+_ENTITY = re.compile(r"&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*))(;?)")
+_HASH_ENTITY = re.compile(r"#([A-Za-z0-9_]+);")
 
 
-def _mindmap_cook(text: str) -> str | None:
-    """Entity-decoded text, or None when an entity cannot be decoded."""
-    out: list[str] = []
-    i = 0
-    while i < len(text):
-        c = text[i]
-        if c in "#&":
-            m = _ENTITY.match(text, i)
-            if m:
-                name = m.group(1)
-                if name.isdigit():
-                    code = int(name)
-                    ch = (chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF
-                          else "\ufffd")
-                else:
-                    ch = _NAMED_ENTITIES.get(name)
-                if ch is None:
-                    return None
-                out.append(ch)
-                i = m.end()
-                continue
-        out.append(c)
-        i += 1
-    return "".join(out)
+def _entity_at(source: str, at: int) -> tuple[str, int] | None:
+    """The entity written at `at` as (its character, the source length it takes), or
+    None. Mermaid's `entityAt`."""
+    m = _ENTITY.match(source, at)
+    if not m:
+        return None
+    dec, hexa, name, semi = m.groups()
+    if name is not None:
+        if semi and name in _NAMED_ENTITIES:
+            return _NAMED_ENTITIES[name], len(m.group(0))
+        for n in range(len(name), 1, -1):
+            if name[:n] in _LEGACY_ENTITIES:
+                return _NAMED_ENTITIES[name[:n]], n + 1
+        return None
+    code = int(dec) if dec is not None else int(hexa, 16)
+    ok = 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF
+    return chr(code if ok else 0xFFFD), len(m.group(0))
 
 
-def _mindmap_label(text: str) -> str:
-    return re.sub(r"\s+", " ", _BR.sub(" ", text)).strip()
+def _entity_refs(text: str) -> str:
+    """Mermaid's `cook`: `#name;` becomes `&name;` where mermaid knows the name, and
+    `#35;` becomes `&#35;`. The entity is decoded later, as text: `#42;x#42;` draws
+    `*x*`, not an italic x."""
+    def ref(m: re.Match) -> str:
+        name = m.group(1)
+        if name.isascii() and name.isdigit():
+            return f"&#{name};"
+        return f"&{name};" if _entity_at(f"&{name};", 0) else m.group(0)
+    return _HASH_ENTITY.sub(ref, text)
 
 
-# Mermaid 13's label reader, walked on the original string. Mirrors `markSpans` in
-# web/src/lib/canvas/mindmap.ts, which keeps the styled spans; the server keeps only
-# the plain words. `**` and `*` toggle, so overlapping delimiters (`***Both***`,
-# `**Bold *inner***`) close together. `<b>`/`<i>` are counters and may hold whitespace.
-# Never lowercase the whole label: İ (U+0130) lowercases to two code points, and those
-# indexes slice the original into `İ *old*`.
+_QUOTED_MARKDOWN = re.compile(r'^"`([^`]*)`"\Z')
+_WRITTEN_BREAK = re.compile(r"\$\$[\s\S]*?\$\$|\\n", re.IGNORECASE)
+_BLANK_LINES = re.compile(f"\n[{_JS_WS}]*\n")
+_END_BR = re.compile(f"<br[{_JS_WS}]*/?>\\Z", re.IGNORECASE)
+_MD_BREAK = re.compile(f"<br[{_JS_WS}]*/?>|\r\n?", re.IGNORECASE)
+_BULLET = re.compile(f"^([ \t]*)[-*] +(?=[^{_JS_WS}])")
+_BULLETS = ("\u2022 ", "\u25e6 ")
+
+
+def _label_source(label: str, markdown_string: bool) -> str:
+    """Mermaid's `labelSource`: a written `\\n` is a line break (not inside `$$…$$`),
+    blank lines go, and so do the breaks and blanks at the end. A bare "`…`" is its
+    inside."""
+    quoted = None if markdown_string else _QUOTED_MARKDOWN.match(_js_trim(label))
+    text = quoted.group(1) if quoted else label
+    text = _WRITTEN_BREAK.sub(lambda m: m.group(0) if len(m.group(0)) > 2 else "<br>", text)
+    text = _BLANK_LINES.sub("\n", text)
+    while True:
+        end = len(text)
+        while end > 0 and text[end - 1] <= " ":
+            end -= 1
+        text = text[:end]
+        br = _END_BR.search(text)
+        if not br:
+            return text
+        text = text[:br.start()]
+
+
+def _markdown_lines(text: str) -> list[tuple[str, str | None]]:
+    """Mermaid's `markdownLines`: the written lines as (source, bullet), without their
+    common indent and without blank ones; a `- ` or `* ` line is a bullet, a deeper
+    one a nested bullet."""
+    source = _MD_BREAK.sub("\n", text).split("\n")
+    common: int | None = None
+    for line in source:
+        if _js_trim(line) != "":
+            lead = len(line) - len(_JS_LEAD.sub("", line))
+            common = lead if common is None else min(common, lead)
+    out: list[tuple[str, str | None]] = []
+    top: int | None = None
+    for raw in source:
+        if _js_trim(raw) == "":
+            continue
+        line = raw[common or 0:]
+        m = _BULLET.match(line)
+        if not m:
+            out.append((line, None))
+            continue
+        indent = len(m.group(1))
+        nested = top is not None and indent > top
+        if not nested:
+            top = indent
+        out.append((line[m.end():], _BULLETS[1 if nested else 0]))
+    return out
+
+
 _BOLD = 1
 _ITALIC = 2
-_HTML_MARK = re.compile(r"<(/?)(b|i)(?:\s[^<>]*)?/?>", re.IGNORECASE)
+_MONO = 4
+_SUB = 8
+_SUP = 16
+_UNDERLINE = 32
+_STRIKE = 64
+# The tags mermaid reads as styling (core/src/text/formatting-tag.ts). A `<br>` it did
+# not take as a line break (`</br>`, `<br class="x">`) is read and draws nothing.
+_TAG_STYLE = {"b": _BOLD, "strong": _BOLD, "i": _ITALIC, "em": _ITALIC, "sub": _SUB,
+              "sup": _SUP, "u": _UNDERLINE, "ins": _UNDERLINE, "s": _STRIKE,
+              "strike": _STRIKE, "del": _STRIKE}
+_TAG = re.compile(
+    f"<(/?)(br|b|strong|i|em|sub|sup|u|ins|s|strike|del)(?:[{_JS_WS}][^<>]*)?/?>",
+    re.IGNORECASE)
+# A link or an image. Mermaid draws a link nothing here can follow and shortens an
+# image's source, so a label holding one is not read.
+_NOT_READ = re.compile(f"<(?:a(?=[{_JS_WS}>])|img(?=[{_JS_WS}/>]))", re.IGNORECASE)
+_ESCAPABLE = re.compile(r"[!-/:-@\[-`{-~]")
+_WORD = re.compile(r"[A-Za-z0-9_]")
+_SPACES = re.compile(r"[ \t]+")
+# What mermaid's SVG writer leaves out of a text: soft hyphens (dropped before it) and
+# the characters XML cannot hold.
+_NOT_DRAWN = re.compile("[\u00ad\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
 
 
-def _emphasis_len(text: str, i: int, marked: int) -> int:
-    if text[i] != "*":
-        return 0
-    double = i + 1 < len(text) and text[i + 1] == "*"
+def _tag_closes(source: str, at: int, body_start: int) -> bool:
+    """Mermaid's `tagEnd`: whether the `<a` or `<img` at `at` is a tag — a `>` closes it
+    before another `<` opens, quotes skipped. `x <a b` is words, not a tag."""
+    if at >= source.rfind(">"):
+        return False
+    quote = ""
+    for ch in source[body_start:]:
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == ">":
+            return True
+        elif ch == "<":
+            return False
+    return False
+
+
+def _emphasis_len(source: str, i: int, ch: str, marked: int) -> int:
+    """Mermaid's `emphasisAt`: how many characters at `i` are a mark, or 0. A mark
+    opens before a non-space when a closer follows, and closes after a non-space, so
+    `2 * 3 * 4` is not one. A `_` between word characters is part of the word."""
+    double = source[i + 1:i + 2] == ch
     length = 2 if double else 1
-    prev = text[i - 1] if i else " "
-    nxt = text[i + length] if i + length < len(text) else " "
-    bit = _BOLD if double else _ITALIC
-    opening = (marked & bit) == 0
+    prev = source[i - 1] if i else " "
+    nxt = source[i + length:i + length + 1] or " "
+    opening = (marked & (_BOLD if double else _ITALIC)) == 0
     if opening:
-        can = nxt.strip() != "" and text.find("**" if double else "*", i + length + 1) >= 0
+        can = (not _JS_WS_RE.match(nxt)
+               and source.find(ch + ch if double else ch, i + length + 1) >= 0)
     else:
-        can = prev.strip() != ""
-    return length if can else 0
+        can = not _JS_WS_RE.match(prev)
+    intra_word = ch == "_" and bool(_WORD.match(prev)) and bool(_WORD.match(nxt))
+    return length if can and not intra_word else 0
 
 
-def _tidy_mark_text(pieces: list[tuple[str, int]]) -> str:
-    """Mermaid's `tidy` then `trimEnds` for one already-collapsed line."""
-    out: list[list] = []
+def _inline_pieces(source: str, tags: dict[int, int]) -> list[tuple[str, int]] | None:
+    """Mermaid's `inline` for one written line: the words as (text, style) pieces, or
+    None where the line holds a link or an image. `**` and `__` toggle bold and `*`
+    and `_` italic for the rest of the line; a tag counts up and down in `tags`, which
+    carries on to the next line; a backslash before punctuation, an entity and a
+    backtick span are text, never marks. The walk is on the string as written:
+    lowercasing it first would shift every index after an İ."""
+    out: list[tuple[str, int]] = []
+    buf: list[str] = []
+    style = 0
+    marked = 0
+
+    def flush() -> None:
+        if buf:
+            out.append(("".join(buf), style))
+            buf.clear()
+
+    def restyle() -> None:
+        nonlocal style
+        nxt = marked
+        for bit, count in tags.items():
+            if count > 0:
+                nxt |= bit
+        if nxt != style:
+            flush()
+            style = nxt
+
+    restyle()
+    i = 0
+    while i < len(source):
+        ch = source[i]
+        if ch == "<":
+            m = _TAG.match(source, i)
+            if m:
+                bit = _TAG_STYLE.get(m.group(2).lower())
+                if bit is not None:
+                    tags[bit] = max(0, tags.get(bit, 0) + (-1 if m.group(1) == "/" else 1))
+                restyle()
+                i = m.end()
+                continue
+            tag = _NOT_READ.match(source, i)
+            if tag and _tag_closes(source, i, tag.end()):
+                return None
+        elif ch == "&":
+            entity = _entity_at(source, i)
+            if entity:
+                buf.append(entity[0])
+                i += entity[1]
+                continue
+        elif ch == "\\" and _ESCAPABLE.match(source[i + 1:i + 2]):
+            buf.append(source[i + 1])
+            i += 2
+            continue
+        elif ch == "`":
+            end = source.find("`", i + 1)
+            if end > i + 1:
+                flush()
+                out.append((source[i + 1:end], style | _MONO))
+                i = end + 1
+                continue
+        elif ch in "*_":
+            length = _emphasis_len(source, i, ch, marked)
+            if length:
+                marked ^= _BOLD if length == 2 else _ITALIC
+                restyle()
+                i += length
+                continue
+        buf.append(ch)
+        i += 1
+    flush()
+    return out
+
+
+def _merge_pieces(pieces: list[tuple[str, int]]) -> list[list]:
+    merged: list[list] = []
+    for text, style in pieces:
+        if merged and merged[-1][1] == style:
+            merged[-1][0] += text
+        else:
+            merged.append([text, style])
+    return merged
+
+
+def _drawn_line(pieces: list[tuple[str, int]], bullet: str | None) -> list[tuple[str, int]]:
+    """Mermaid's `tidy` then `finish` for one line that did not wrap: runs of spaces
+    are one space, none at a piece's start after a space, none at the line's ends;
+    soft hyphens and the characters XML cannot hold are not drawn."""
+    tidy: list[list] = []
     space = True
     for text, style in pieces:
-        t = re.sub(r"[ \t]+", " ", text)
+        t = _SPACES.sub(" ", text)
         if space and t.startswith(" "):
             t = t[1:]
         if t == "":
             continue
         space = t.endswith(" ")
-        if out and out[-1][1] == style:
-            out[-1][0] += t
-        else:
-            out.append([t, style])
-    if out:
-        if out[-1][0].endswith(" "):
-            out[-1][0] = out[-1][0][:-1]
-        out[0][0] = out[0][0].lstrip()
-        out[-1][0] = out[-1][0].rstrip()
-    return "".join(t for t, _style in out if t)
+        tidy.append([t, style])
+    if tidy and tidy[-1][0].endswith(" "):
+        tidy[-1][0] = tidy[-1][0][:-1]
+    kept = [(t, style) for t, style in tidy if t != ""]
+    if bullet is not None:
+        kept.insert(0, (bullet, 0))
+    merged = _merge_pieces(kept)
+    if merged:
+        merged[0][0] = _JS_LEAD.sub("", merged[0][0])
+        merged[-1][0] = _JS_TRAIL.sub("", merged[-1][0])
+    drawn = [(_NOT_DRAWN.sub("", t), style) for t, style in merged]
+    return [(t, style) for t, style in drawn if t != ""]
 
 
-def _mindmap_plain_marks(text: str) -> str:
-    """The label's plain words: `**`/`<b>` and `*`/`<i>` read as styling, not text,
-    including where the delimiters overlap and where an HTML mark holds whitespace.
-    A `*` opens on a non-space only when a closer exists, and closes after a non-space,
-    so `2 * 3 * 4` is not a mark. Any other tag stays literal text."""
-    pieces: list[tuple[str, int]] = []
-    buf: list[str] = []
-    marked = 0
-    tags = [0, 0]
-    style = 0
-
-    def flush() -> None:
-        nonlocal buf
-        if not buf:
-            return
-        chunk = "".join(buf)
-        buf = []
-        if pieces and pieces[-1][1] == style:
-            pieces[-1] = (pieces[-1][0] + chunk, style)
-        else:
-            pieces.append((chunk, style))
-
-    def restyle(nxt: int) -> None:
-        nonlocal style
-        if nxt == style:
-            return
-        flush()
-        style = nxt
-
-    def style_now() -> int:
-        return marked | (_BOLD if tags[0] > 0 else 0) | (_ITALIC if tags[1] > 0 else 0)
-
-    i = 0
-    while i < len(text):
-        if text[i] == "<":
-            m = _HTML_MARK.match(text, i)
-            if m:
-                bit = 0 if m.group(2).lower() == "b" else 1
-                tags[bit] = max(0, tags[bit] + (-1 if m.group(1) == "/" else 1))
-                restyle(style_now())
-                i = m.end()
-                continue
-        length = _emphasis_len(text, i, marked)
-        if length:
-            marked ^= _BOLD if length == 2 else _ITALIC
-            restyle(style_now())
-            i += length
+def _mindmap_marks(label: str, markdown_string: bool = False) -> list[tuple[str, int]] | None:
+    """A label as mermaid draws it: the words as (text, style) spans, the marks
+    themselves gone. `**`/`__`/`<b>`/`<strong>` are bold and `*`/`_`/`<i>`/`<em>`
+    italic, alone or overlapping; `<u>`, `<s>`, `<sub>`, `<sup>` and a backtick span
+    are read too. An entity, a backslash-escaped mark and any other tag are text. The
+    label's lines (`<br>`, a written `\\n`, a new line in a quoted label) are joined
+    by a space; a mark never runs past its line. None when the label holds a link or
+    an image, which only Mermaid draws. `markdown_string` says the label was written
+    as "`…`". Mirrors `markSpans` in web/src/lib/canvas/mindmap.ts."""
+    text = _label_source(_entity_refs(label), markdown_string)
+    if "](" in text:
+        return None
+    tags: dict[int, int] = {}
+    words: list[tuple[str, int]] = []
+    for source, bullet in _markdown_lines(text):
+        pieces = _inline_pieces(source, tags)
+        if pieces is None:
+            return None
+        drawn = _drawn_line(pieces, bullet)
+        if not drawn:
             continue
-        buf.append(text[i])
-        i += 1
-    flush()
-    return _tidy_mark_text(pieces)
+        if words:
+            words.append((" ", 0))
+        # Inside both <sub> and <sup>, mermaid draws raised.
+        words.extend((t, style & ~_SUB if style & _SUP else style) for t, style in drawn)
+    return [(t, style) for t, style in _merge_pieces(words)]
 
 
-def _mindmap_statement(lines: list[str], start: int) -> tuple[str, int] | None:
-    """One node statement at `start`: its label and the lines it spans, or None when
-    the lines are not a node this reader can faithfully read."""
+def _mindmap_plain_marks(label: str, markdown_string: bool = False) -> str | None:
+    """The label's plain words as mermaid draws them, or None when the label holds a
+    link or an image."""
+    marks = _mindmap_marks(label, markdown_string)
+    return None if marks is None else "".join(text for text, _style in marks)
+
+
+def _mindmap_statement(lines: list[str], start: int) -> tuple[str, bool, int] | None:
+    """One node statement at `start`: its label as written, whether that was a markdown
+    string, and the lines it spans; None when the lines are not a node this reader can
+    faithfully read."""
     first = lines[start].strip()
     j = 0
     while j < len(first) and first[j] not in _ID_STOP:
         j += 1
     rest = first[j:]
     if rest == "":
-        label = _mindmap_cook(first)
-        return None if label is None else (_mindmap_label(label), 1)
+        # Mermaid's lexer takes spaces and tabs off a bare line, nothing else.
+        return lines[start].strip(" \t"), False, 1
     opener = next(((o, c) for o, c in _OPENERS if rest.startswith(o)), None)
     if opener is None:
         return None
@@ -1344,6 +1531,7 @@ def _mindmap_statement(lines: list[str], start: int) -> tuple[str, int] | None:
     indent = len(lines[start]) - len(lines[start].lstrip())
     buf = "\n".join(lines[start:])
     p = indent + j + len(open_)
+    md = False
     if buf[p:p + 1] == '"':
         md = buf[p + 1:p + 2] == "`"
         end_token = '`"' if md else '"'
@@ -1367,10 +1555,7 @@ def _mindmap_statement(lines: list[str], start: int) -> tuple[str, int] | None:
     tail = (buf[p:] if nl < 0 else buf[p:nl]).strip()
     if tail != "" and not tail.startswith("%%"):
         return None
-    label = _mindmap_cook(inner)
-    if label is None:
-        return None
-    return _mindmap_label(label), buf[:p].count("\n") + 1
+    return inner, md, buf[:p].count("\n") + 1
 
 
 def read_mindmap(source: str) -> list[dict] | None:
@@ -1380,8 +1565,9 @@ def read_mindmap(source: str) -> list[dict] | None:
 
     Each node is `{id, label, depth, line, parent, children}`; `id` is `n<line>`, the
     line it is written on (1-based in the fence), so the reader and this service name
-    the same branch. `label` is the plain words, bold/italic marks read as styling
-    (GRPH-3332). Depth comes from indentation, as mermaid reads it. An empty mind
+    the same branch. `label` is the plain words as mermaid draws them, its marks read
+    as styling (GRPH-3332); a label holding a link or an image is one this reader
+    cannot read. Depth comes from indentation, as mermaid reads it. An empty mind
     map returns `[]` — no branches, which is not the same as not a mind map.
     """
     lines = (source or "").split("\n")
@@ -1430,8 +1616,10 @@ def read_mindmap(source: str) -> list[dict] | None:
         stmt = _mindmap_statement(lines, i)
         if stmt is None:
             return None
-        label, consumed = stmt
-        label = _mindmap_plain_marks(label)
+        written, markdown_string, consumed = stmt
+        label = _mindmap_plain_marks(written, markdown_string)
+        if label is None:
+            return None
         while stack and stack[-1][0] >= indent:
             stack.pop()
         parent = stack[-1][1] if stack else None
