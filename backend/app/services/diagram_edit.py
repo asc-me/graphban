@@ -789,8 +789,8 @@ def _remove_box_from_line(line: str, box: str) -> list[tuple[str, str | None]]:
 
 def remove_box(source: str, box: str) -> str:
     """Remove a box and the connections that touch it. Every other box stays, with its
-    label and shape, and every other connection stays as written. linkStyle numbers follow
-    the connections that are left; a style for a removed connection goes with it. The
+    label, shape and group, and every other connection stays as written. linkStyle numbers
+    follow the connections that are left; a style for a removed connection goes with it. The
     `%%` flow steps are left as written, so a flow that used the box is reported broken
     at that step, not shortened."""
     from app.services.diagrams import _scan_flow_line
@@ -799,39 +799,47 @@ def remove_box(source: str, box: str) -> str:
     if box not in known.boxes:
         raise DiagramError(f'"{box}" is not a box in this diagram')
     lines = source.split("\n")
-    flow = set(_read_blocks(lines)[2])
+    _blocks, inner, flow_lines = _read_blocks(lines)
+    flow = set(flow_lines)
     # The connections in the order Mermaid numbers them, and whether each one stays.
     stays: list[bool] = []
-    kept: list[tuple[str, str | None, bool]] = []
+    kept: list[tuple[str, str | None, bool, int]] = []
     for i, line in enumerate(lines):
         text = line.strip()
         if i in flow:
             scan = _scan_flow_line(line)
             stays.extend(src != box and dst != box for src, dst, _label in (scan[1] if scan else []))
-            kept.extend((left, bare, True) for left, bare in _remove_box_from_line(line, box))
+            kept.extend((left, bare, True, inner[i]) for left, bare in _remove_box_from_line(line, box))
             continue
         if re.match(r"^%%\s*(?:group|lane)\b", text) or re.match(r"^class\s+", text):
             stripped = _strip_from_member_list(line, box)
             if stripped is not None:
-                kept.append((stripped, None, False))
+                kept.append((stripped, None, False, -1))
             continue
         if re.match(rf"^(?:style|click)\s+{re.escape(box)}(?![\w-])", text):
             continue
-        kept.append((line, None, False))
+        kept.append((line, None, False, -1))
 
     # A box that only this line named stays as a line of its own; one named elsewhere does not.
-    named = {nid for text, bare, is_flow in kept if is_flow and bare is None for nid, _t in _line_nodes(text)}
+    named = {nid for text, bare, is_flow, _b in kept if is_flow and bare is None for nid, _t in _line_nodes(text)}
+    # A bare line inside a subgraph is what holds its box there: it stays when no other line
+    # in that subgraph names the box, even one the diagram names elsewhere.
+    in_block: dict[int, set[str]] = {}
+    for text, bare, is_flow, block in kept:
+        if is_flow and bare is None:
+            in_block.setdefault(block, set()).update(nid for nid, _t in _line_nodes(text))
     numbers: list[int] = []
     left_links = 0
     for alive in stays:
         numbers.append(left_links if alive else -1)
         left_links += alive
     out: list[str] = []
-    for text, bare, is_flow in kept:
+    for text, bare, is_flow, block in kept:
         if bare is not None:
-            if bare in named:
+            if bare in named and (block < 0 or bare in in_block.get(block, ())):
                 continue
             named.add(bare)
+            in_block.setdefault(block, set()).add(bare)
         m = None if is_flow else _LINK_STYLE.match(text)
         if m is None:
             out.append(text)
@@ -970,6 +978,12 @@ def _move_box_to_group(source: str, known, box: str, group: str) -> str:
             written = [text for i in mentions for nid, text in nodes[i] if nid == box]
             def_text = next((text for text in written if text != box), box)
 
+    # The target already names the box on another line: the definition goes in first, so the
+    # shape written first — the label the reader reports — stays the one it was.
+    insert_at = target_end
+    if moved >= 0 and any(inner[i] == target for i in mentions if i != moved):
+        insert_at = blocks[target].open + 1
+
     # The lines that would hold the box where it was: a group closed before the target's
     # definition is read takes the box first, as Mermaid does.
     hoisted = [i for i in mentions if i != moved and inner[i] not in allowed and i < target_end]
@@ -1004,7 +1018,7 @@ def _move_box_to_group(source: str, known, box: str, group: str) -> str:
 
     out: list[tuple[str, int | None]] = []
     for i, line in enumerate(lines):
-        if i == target_end and def_text is not None:
+        if i == insert_at and def_text is not None:
             out.append((_block_indent(lines, blocks[target]) + def_text, None))
         if i in replaced:
             out.extend((stub, None) for stub in replaced[i])
