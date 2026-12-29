@@ -1657,8 +1657,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "put_document",
         "description": (
-            "PREAMBLE (person), REFERENCE, or SYSTEM_SPEC idea (slug). "
-            "Other kinds: design-set ops."
+            "PREAMBLE (person), REFERENCE, SYSTEM_SPEC (slug). prd_id=draft, base=stale check."
         ),
         "inputSchema": {
             "type": "object",
@@ -1669,6 +1668,7 @@ TOOLS: list[dict[str, Any]] = [
                 "body": {"type": "string"},
                 "title": {"type": "string"},
                 "slug": {"type": "string"},
+                "base": {"type": "string"},
             },
             "required": ["kind", "body"],
         },
@@ -6465,6 +6465,7 @@ def tool_put_document(call: ToolCall) -> Any:
         prd_id=str(args.get("prd_id") or "") or None, title=str(args.get("title") or ""),
         item_id=str(args.get("item_id") or "") or None,
         slug=str(args.get("slug") or ""),
+        base=str(args.get("base") or ""),
         created_by=fleet_svc.caller_identity(seat if agent_writable else "", key),
     )
 

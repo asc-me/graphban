@@ -45,7 +45,7 @@ import { DiagramTextSlot } from "./DiagramTextEditor";
  * `baseline` on a hash, nowhere else. Every other state word is readable as a word.
  */
 
-export type SpecKind = "PRD" | "Preamble" | "Set constraints" | "Reference" | "Contract" | "Idea";
+export type SpecKind = "PRD" | "Preamble" | "Set constraints" | "Reference" | "Contract" | "Idea" | "Spec";
 
 /**
  * A canvas citation may name the page to return to. Only a page of this site is
@@ -426,7 +426,9 @@ export function ReferenceBody({ doc }: { doc: SpecReferenceDocument }) {
 }
 
 /** One reference document, read-only (GRPH-2998). The History tab lists every version of the
- *  title; opening one shows that version at its own id. */
+ *  title; opening one shows that version at its own id. A system spec also says its lifecycle
+ *  (GRPH-3261): idea, draft or locked, with its `major.minor` number instead of the row
+ *  counter. A server that sends no lifecycle is read as an idea, as before. */
 export function ReferenceReaderView() {
   const { docId = "" } = useParams();
   const { activeId } = useProjectCtx();
@@ -436,25 +438,38 @@ export function ReferenceReaderView() {
   useOpenAtHeading(!!doc && tab === "preview");
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
-  const idea = doc?.kind === "system_spec";
+  const spec = doc?.kind === "system_spec";
+  const state = spec ? (doc?.status ?? "idea") : "";
+  const locked = state === "approved";
   if (!doc) {
     return <NotFound kind="Reference" what={error && !isNotFound(error) ? `Reference document ${docId} could not be read (${errText(error)}); it` : `Reference document ${docId}`} />;
   }
   const newest = doc.history.find((h) => h.current);
+  const specNumber = spec && doc.spec_version ? doc.spec_version : "";
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="reference-reader">
-      <ReaderHeader kind={idea ? "Idea" : "Reference"}>
-        <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">{doc.title || (idea ? "Idea" : "Reference document")}</span>
+      <ReaderHeader kind={spec ? (state === "idea" ? "Idea" : "Spec") : "Reference"}>
+        <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">{doc.title || (spec ? (state === "idea" ? "Idea" : "Spec") : "Reference document")}</span>
         <span className="rounded-md bg-surface-4 px-2 py-1 font-mono text-[10px] text-muted-2" data-testid="reference-version">
-          v{doc.version}
+          {specNumber || `v${doc.version}`}
         </span>
         <HashChip label="hash" hash={doc.content_hash} />
+        {spec && doc.status && (
+          <span className="rounded border border-control px-1.5 py-px font-mono text-meta uppercase tracking-wide text-muted" data-testid="spec-lifecycle">
+            {locked ? "locked" : state}
+          </span>
+        )}
       </ReaderHeader>
       <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-2 text-small text-muted">
-        <span data-testid="reference-note">{idea ? "Idea. Agents never build from an idea." : "Read-only. A reference document is context for a spec and is never the spec."}</span>
+        <span data-testid="reference-note">
+          {!spec ? "Read-only. A reference document is context for a spec and is never the spec."
+            : state === "draft" ? `Draft${doc.prd_id ? ` of ${doc.prd_id}` : ""}. Locks when its PRD is approved.`
+            : locked ? "Locked. Approved text that does not change; a later PRD opens a new draft from it."
+            : "Idea. Agents never build from an idea."}
+        </span>
         {newest && newest.id !== doc.id && (
-          <span data-testid="reference-older">This is v{doc.version}. The newest version is v{newest.version}.</span>
+          <span data-testid="reference-older">This is {specNumber || `v${doc.version}`}. The newest version is {spec && newest.spec_version ? newest.spec_version : `v${newest.version}`}.</span>
         )}
         <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
       </div>
@@ -468,7 +483,10 @@ export function ReferenceReaderView() {
           <div className="space-y-1.5" data-testid="reference-history">
             {[...doc.history].reverse().map((h) => (
               <div key={h.id} className="flex items-center gap-2 rounded-[10px] border border-control bg-surface-2 p-2.5" data-testid="reference-history-row">
-                <span className="rounded bg-surface-4 px-1.5 py-0.5 font-mono text-[10px] text-muted-2">v{h.version}</span>
+                <span className="rounded bg-surface-4 px-1.5 py-0.5 font-mono text-[10px] text-muted-2">{spec && h.spec_version ? h.spec_version : `v${h.version}`}</span>
+                {spec && h.status && (
+                  <span className="font-mono text-[9px] uppercase text-faint" data-testid="spec-history-state">{h.status === "approved" ? "locked" : h.status}</span>
+                )}
                 <HashChip label="hash" hash={h.content_hash} />
                 <span className="font-mono text-[10px] text-faint">{h.created_by}</span>
                 <span className="ml-auto flex items-center gap-2 font-mono text-[9px] uppercase">

@@ -66,6 +66,9 @@ def prd_facts(db: Session, project_id: str, prd_id: str) -> dict:
         "baseline_hash": content_hash(base.body) if base is not None else None,
         "baseline_version": base.version if base is not None else None,
         "design_set": design_set_view(db, project_id, ds.id) if ds is not None else None,
+        # The specs this PRD's approvals relied on and produced (GRPH-3261). A cited
+        # idea was never linked, so it is not here: citing is not relying.
+        "specs": documents_svc.specs_for_prd(db, prd.id),
     }
 
 
@@ -147,14 +150,24 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
         Document.set_id == doc.set_id, ident,
     ).order_by(Document.version)))
     newest = rows[-1].id if rows else doc.id
+    spec = doc.kind == documents_svc.SYSTEM_SPEC
     return {
         "id": doc.id, "kind": doc.kind, "title": doc.title, "version": doc.version,
+        # A system spec's lifecycle state and `major.minor` (GRPH-3261): the reader tells
+        # an idea from a draft from a locked version, and shows the spec number, not the
+        # row counter. Other kinds carry their row status and an empty spec number.
+        "status": doc.status,
+        "spec_version": documents_svc.spec_label(doc) if spec else "",
+        "prd_id": doc.prd_id,
         "content_hash": doc.content_hash, "created_by": doc.created_by,
         "sections": [{"heading": c.heading, "text": c.text}
                      for c in sorted(doc.chunks, key=lambda c: c.ordinal)],
         **_body(_reference_text(doc), doc.content_hash, doc.blob_status),
         "history": [{"id": r.id, "version": r.version, "content_hash": r.content_hash,
-                     "created_by": r.created_by, "current": r.id == newest} for r in rows],
+                     "created_by": r.created_by, "current": r.id == newest,
+                     "status": r.status,
+                     "spec_version": documents_svc.spec_label(r) if spec else ""}
+                    for r in rows],
         # GRPH-3008: the same `cited_by` list `get_document` returns; null while not built.
         **citations_svc.cited_by_document(db, doc),
     }
