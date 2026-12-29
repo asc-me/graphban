@@ -56,7 +56,8 @@ NO_AGENT = "No agent has worked on this"
 NO_HOST = "Host not recorded"
 
 #: The person's step a gate wait names (every `wait:` kind except decision, which is a question).
-WAIT_STEP_WORDS = {"merge": "You do the merge", "secret": "You provide the secret",
+WAIT_STEP_WORDS = {"merge": "You do the merge",
+                   "secret": "You provide the secret",  # nosec B105 — UI copy, not a credential
                    "access": "You grant the access", "deploy": "You do the deploy"}
 
 #: Link types that record one ticket touching another. `code` and `tag` links name a code
