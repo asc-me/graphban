@@ -231,6 +231,69 @@ def test_an_idle_gbagent_is_unknown_not_unreachable(db, monkeypatch):
     assert gbagent["liveness"] == "unknown"
 
 
+# ── Outpost hosts use the badge's rule, not a second parsing (GRPH-3355) ─────
+
+def _fleet_key(db):
+    from sqlalchemy import select
+
+    from app.models import ApiKey, User
+
+    owner = db.scalars(select(User)).first()
+    row = ApiKey(id="k_stack_outposts", user_id=owner.id, project_id=None,
+                 name="stack-outposts", prefix="gb_sk_stk1", hashed_key="x",
+                 scopes=["read", "write"], roles=[])
+    db.add(row)
+    db.commit()
+    return row
+
+
+def _fleet_agent(db, key, *, label, worktree="", host=None):
+    from app.services import fleet as fleet_svc
+
+    caps = {"vendor": "anthropic"}
+    if host is not None:
+        caps["host"] = host
+    a = fleet_svc.register_agent(db, project_id="core", api_key=key, label=label,
+                                 capabilities=caps, worktree=worktree)
+    db.commit()
+    return a
+
+
+def _outpost_fact(body):
+    fleet = next(n for n in body["nodes"] if n["id"] == "fleet")
+    return next(f for f in fleet["facts"] if f["key"] == "outpost_hosts")["value"]
+
+
+def test_worktree_labels_count_one_unspecified_outpost_like_the_badge(db):
+    from app.services import projects as proj_svc
+
+    key = _fleet_key(db)
+    _fleet_agent(db, key, label="qwen4-max @ line-86 GRPH-3344", worktree="/tmp/line-86")
+    _fleet_agent(db, key, label="opus @ wave-1", worktree="/tmp/wave-1")
+    body = stack_svc.topology(db, "core")
+    badge = proj_svc.badge_counts(db, "core")["outposts"]
+    assert _outpost_fact(body) == "1"
+    assert badge == 1
+    assert int(_outpost_fact(body)) == badge
+    fleet = next(n for n in body["nodes"] if n["id"] == "fleet")
+    assert fleet["outposts"] == [{"host": "(unspecified)", "online": 2, "agents": 2}]
+
+
+def test_outpost_hosts_equals_the_outposts_badge_for_the_same_agents(db):
+    from app.services import projects as proj_svc
+
+    key = _fleet_key(db)
+    _fleet_agent(db, key, label="qwen4-max @ line-86 GRPH-3344", worktree="/tmp/line-86")
+    _fleet_agent(db, key, label="opus @ wave-1", worktree="/tmp/wave-1")
+    # A recorded host wins, and the documented `host:worktree` label keeps its host:
+    # the equality must not hold by folding every agent into one bucket.
+    _fleet_agent(db, key, label="opus @ mac:wt-2", worktree="/tmp/wt-2", host="box-9")
+    _fleet_agent(db, key, label="opus-5 @ macbook", worktree="/tmp/elsewhere")
+    body = stack_svc.topology(db, "core")
+    badge = proj_svc.badge_counts(db, "core")["outposts"]
+    assert int(_outpost_fact(body)) == badge == 3
+
+
 def test_every_source_marker_exists_in_this_repo():
     # A rename that strands a marker would quietly turn Graphban's own project into
     # "a tool it runs". Each marker must still name a real path in the checkout.
