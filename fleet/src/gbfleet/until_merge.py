@@ -2192,7 +2192,8 @@ RERUN_WAITS = "waits"
 #: `GBFLEET_KILLED_RERUN_APPEAR_AFTER` (seconds); a non-positive, non-finite (`inf`, `nan`,
 #: `1e999`) or unreadable value keeps the default. `inf > 0` is true, and `int(inf // 60)`
 #: raises ValueError on the wait notice (`inf // 60` is NaN), which crashes the restarted
-#: drain instead of recovering. A bad setting must not wait for ever or bounce on the first pass.
+#: drain instead of recovering. A confirmed rerun gets one more window for the rollup to
+#: catch up. Both deadlines are measured from the saved ask, even after a restart.
 KILLED_RERUN_APPEAR_AFTER = 15 * 60
 KILLED_RERUN_APPEAR_AFTER_ENV = "GBFLEET_KILLED_RERUN_APPEAR_AFTER"
 
@@ -2347,13 +2348,39 @@ def _recorded_rerun_still_open(checks: list[dict], rerun_ids: dict[str, str]) ->
     return _actions_running(checks) or bool(_listed_old_attempt(checks, rerun_ids))
 
 
-def _rerun_attempt_newer(repo: Path, job_id: str) -> bool | None:
-    """Whether GitHub lists a run attempt newer than `job_id`'s own (GRPH-3340).
+def _attempt_has_job(repo: Path, run_id: int, number: int, name: str, old_id: str) -> bool | None:
+    """Check all pages before treating an absent job as a refusal."""
+    from . import propose
+    path = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/attempts/{number}/jobs"
+    page = 1
+    seen: set[str] = set()
+    while True:
+        got = propose._gh(repo, "api", f"{path}?per_page=100&page={page}")
+        if got.returncode != 0:
+            return None
+        data = json.loads(got.stdout or "{}")
+        jobs = data.get("jobs")
+        if not isinstance(jobs, list) or not jobs:
+            return None
+        for job in jobs:
+            jid = str(job.get("id") or "")
+            if not job.get("name") or not jid or jid in seen:
+                return None
+            if job["name"] == name and jid != old_id:
+                return True
+            seen.add(jid)
+        if len(seen) == data.get("total_count"):
+            return False
+        if len(jobs) < 100:
+            return None
+        page += 1
 
-    True: a rerun of the job was taken — by the recorded ask or by a person — so its attempt
-    exists even while the check list still shows the old id. False: the job's attempt is still
-    the run's latest, so no rerun of it ever reached GitHub. None: GitHub could not be read
-    either way, and the caller must not guess.
+
+def _rerun_attempt_newer(repo: Path, job_id: str) -> bool | None:
+    """Whether a newer attempt contains this job under a new id (GRPH-3340).
+
+    A sibling alone can advance the run. Look back through intervening attempts too, since
+    another rerun may have followed this job's. An incomplete listing cannot rule one out.
     """
     from . import propose
     try:
@@ -2370,8 +2397,17 @@ def _rerun_attempt_newer(repo: Path, job_id: str) -> bool | None:
         latest = json.loads(got.stdout or "{}").get("run_attempt")
         if latest is None:
             return None
-        return int(latest) > int(attempt)
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        name = job.get("name")
+        if int(latest) < int(attempt):
+            return None
+        for number in range(int(latest), int(attempt), -1):
+            if not name:
+                return None
+            found = _attempt_has_job(repo, run_id, number, name, job_id)
+            if found is not False:
+                return found
+        return False
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
         return None
 
 
@@ -2495,8 +2531,8 @@ def _killed_rerun_wait(planner: Graphban, repo: Path, item: str, head: str, logg
     second red. The old attempt's ids still listed with nothing running is the wedge GRPH-3340
     names — the note is written before GitHub is asked, so a drain that died between the two
     left them listed for ever. Past `killed_rerun_appear_after`, the drain reads whether GitHub
-    ever took the ask: a newer attempt exists, so wait for it to be listed; none exists, so ask
-    again (the head's one rerun, never a second); GitHub unreadable, so bounce with a reason.
+    took the ask for each job. Give a confirmed rerun one more window to appear, then bounce
+    if the rollup is still stale. No rerun found, ask again. GitHub unreadable, bounce.
     `RERUN_WAITS` while the head waits, else the bounce's sentence.
     """
     if _actions_running(checks):
@@ -2524,17 +2560,22 @@ def _killed_rerun_wait(planner: Graphban, repo: Path, item: str, head: str, logg
                   f"shows the old job id. Waited {mins} min of {limit}; then GitHub is asked "
                   "again or the item bounces")
         return RERUN_WAITS
-    newer = [_rerun_attempt_newer(repo, j) for j in listed]
-    if any(v is True for v in newer):
-        # The rerun was taken; its attempt exists but the rollup has not listed it yet. Waiting
-        # for GitHub to list it is not the never-asked wedge, and asking again would spend a
-        # second rerun this head is not owed.
+    newer = {name: _rerun_attempt_newer(repo, job) for job, name in listed.items()}
+    confirmed = [name for name, found in newer.items() if found]
+    if confirmed:
+        # Never re-ask a confirmed job while its old id is still in the rollup.
+        names = ", ".join(confirmed)
+        deadline = window * 2
+        if waited >= deadline:
+            return (f"GitHub reran {names} at {head[:12]}, but the check list still shows the "
+                    f"old job after {mins} min. The rollup never showed the new job id. "
+                    "Check the workflow run or push a new head.")
         _say_once(logged, "review_ci_killed_waits", item, head,
-                  f"{item}: the rerun asked at {head[:12]} was taken — its attempt exists — but "
-                  f"the check list still shows the old job id after {mins} min; waiting for "
-                  "GitHub to list the rerun's own attempt")
+                  f"{item}: GitHub lists a newer job for {names} at {head[:12]}, but the check "
+                  f"list still shows the old job id. Waited {mins} min of {int(deadline // 60)}; "
+                  "the item bounces if the new id is still missing")
         return RERUN_WAITS
-    if any(v is None for v in newer):
+    if any(v is None for v in newer.values()):
         return (f"The rerun recorded at {head[:12]} waited {mins} min and its own attempt never "
                 "appeared, and GitHub could not be read to say whether the rerun was taken. "
                 "Rerun the failed job or push a new head.")

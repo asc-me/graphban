@@ -238,6 +238,8 @@ class _Box:
         # A rerun GitHub took bumps the run's attempt; the rollup lists the new ids only once
         # GitHub publishes them, so the two can differ while the old attempt is still listed.
         self.run_attempt = 1
+        # Jobs visible in the attempt API before the PR rollup catches up.
+        self.pending_jobs: dict[int, dict[str, str]] = {}
         self.id_attempt = {jid: 1 for jid in self.job_ids.values()}
         monkeypatch.setattr(propose, "_gh", self.gh)
         monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "job"))
@@ -266,6 +268,15 @@ class _Box:
             if "/actions/runs/" in path:
                 if self.attempt_unreadable:
                     return _cp(rc=1, err="HTTP 500")
+                if "/attempts/" in path:
+                    attempt = int(path.split("/attempts/")[1].split("/")[0])
+                    jobs = [{"name": name, "id": jid} for name, jid in self.job_ids.items()
+                            if self.id_attempt[jid] == attempt]
+                    jobs.extend({"name": name, "id": jid}
+                                for name, jid in self.pending_jobs.get(attempt, {}).items())
+                    start = (int(path.split("&page=")[1]) - 1) * 100
+                    return _cp(json.dumps({"jobs": jobs[start:start + 100],
+                                           "total_count": len(jobs)}))
                 return _cp(json.dumps({"run_attempt": self.run_attempt}))
             if path.endswith("/logs"):
                 name = by_id[path.split("/")[-2]]
@@ -274,7 +285,8 @@ class _Box:
             jid = path.split("/")[-1]
             if self.attempt_unreadable or jid not in by_id:
                 return _cp(rc=1, err="HTTP 404")
-            return _cp(json.dumps({"run_id": 9, "run_attempt": self.id_attempt[jid]}))
+            return _cp(json.dumps({"run_id": 9, "run_attempt": self.id_attempt[jid],
+                                   "name": by_id[jid]}))
         name = by_id[args[-1]]
         if name in self.refuse:
             return _cp(rc=1, err="This workflow is already running")
@@ -757,17 +769,28 @@ def test_a_drain_dying_before_the_ask_is_recovered_after_the_window(monkeypatch)
     assert "already rerun once" in box.bounces[0]
 
 
-def test_partial_recovery_retries_only_the_refused_job_after_restart(monkeypatch):
+@pytest.mark.parametrize("lose_refusal", [False, True], ids=["saved", "lost"])
+def test_partial_recovery_retries_only_the_refused_job_after_restart(monkeypatch, lose_refusal):
     box = _Box(monkeypatch, one=STEP_STOPPED, two=CANCELED, CI=GATE)
     clock = _clock(monkeypatch)
     _crash_before_ask(monkeypatch)
     with pytest.raises(RuntimeError):
         box.drain()()
 
+    save = box.call
+
+    def lose_refusal_note(tool, /, **args):
+        if tool == "update_item" and " refused at " in args["evidence"][0]["detail"]:
+            raise ToolFailed("update_item", "error", "refusal note lost")
+        return save(tool, **args)
+
+    if lose_refusal:
+        box.call = lose_refusal_note
     box.refuse = {"two"}
     clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
     assert box.drain()() == WAITS
     assert box.reruns == ["one"]
+    box.call = save
     box.refuse.clear()
     box.jobs["one"][0] = ""
     box.job_ids["one"] = "99"
@@ -781,8 +804,9 @@ def test_partial_recovery_retries_only_the_refused_job_after_restart(monkeypatch
     clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
     assert box.drain()() == WAITS
     assert box.reruns == ["one", "two"]
-    assert any("rerun 1 refused" in e["detail"] and '["CI/two"]' in e["detail"]
-               for e in box.evidence)
+    saved = any("rerun 1 refused" in e["detail"] and '["CI/two"]' in e["detail"]
+                for e in box.evidence)
+    assert saved == (not lose_refusal)
     assert not box.bounces
 
     box.new_attempt()
@@ -800,9 +824,31 @@ def test_an_accepted_rerun_slow_to_appear_is_waited_not_asked_again(monkeypatch)
     assert box.drain()() == WAITS
     assert box.reruns == ["tests"]
     box.run_attempt += 1  # the rerun opened a newer attempt; the rollup has not listed it yet
+    box.pending_jobs = {2: {"tests": "99"}}
     clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
     assert box.drain()() == WAITS
     assert box.reruns == ["tests"]  # no second rerun
+    assert not box.bounces
+    assert any("Waited 15 min of 30" in detail and "bounces" in detail
+               for _, detail in box.notices)
+    # A permanently stale rollup must eventually bounce, even across fresh drains.
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER
+    assert box.drain()() == BOUNCED
+    assert box.reruns == ["tests"]
+    assert "still shows the old job" in box.bounces[0]
+
+
+def test_a_later_sibling_attempt_cannot_hide_a_rerun_on_page_two(monkeypatch):
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    clock = _clock(monkeypatch)
+    assert box.drain()() == WAITS
+    box.run_attempt = 3
+    box.pending_jobs = {2: {f"job-{i}": str(i + 10) for i in range(100)},
+                        3: {"sibling": "200"}}
+    box.pending_jobs[2]["tests"] = "201"
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["tests"]
     assert not box.bounces
 
 
@@ -817,6 +863,7 @@ def test_the_recovery_rerun_is_not_spent_again_when_its_attempt_is_slow(monkeypa
     assert box.reruns == ["tests"]
     # The recovery's attempt exists but is slow to be listed; a second expiry waits, not asks.
     box.run_attempt += 1
+    box.pending_jobs = {2: {"tests": "99"}}
     clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
     assert box.drain()() == WAITS
     assert box.reruns == ["tests"]
