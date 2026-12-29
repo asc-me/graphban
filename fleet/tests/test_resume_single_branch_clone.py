@@ -728,3 +728,209 @@ def test_mcp_spawn_refuses_a_fetch_failure_instead_of_cutting_from_the_base(
     assert "could not be fetched" in msg
     assert fleet.children == []
     assert _git(repo, "branch", "--list", "gb/wave-*") == ""
+
+
+@pytest.mark.parametrize("bounce_reason", ["", "tests failed"])
+@pytest.mark.parametrize("tags", [(BRANCH,), (f"origin/{BRANCH}",),
+                                  (BRANCH, f"origin/{BRANCH}")],
+                         ids=["branch", "remote_ref", "both"])
+@pytest.mark.parametrize("local_present", [True, False])
+def test_a_tag_named_like_the_branch_does_not_send_the_child_to_another_branch(
+        tmp_path: Path, scripts, state: Path, monkeypatch, tags, local_present,
+        bounce_reason):
+    """The remote branch is one commit beyond main, and a tag at main is named exactly
+    as the branch, or as `origin/<branch>`. Git resolves a short name to the tag first.
+
+    A released item (`bounce_reason` empty) is selected by `prior_resume`: with the tag
+    it read the recorded tip and the commits beyond the base at main, found nothing,
+    and cut `gb/wave-*` from the base, leaving the remote's work behind even though the
+    local branch had just been fast-forwarded. With no local branch, the tag named
+    `origin/<branch>` made `git branch <branch> origin/<branch>` an ambiguous object
+    name and the spawn failed. The bounced row takes the other entry to the same resume.
+
+    The assertions are on the branch the child actually built on. The worktree is gone
+    once the run ends, so what it leaves is read: the file the child wrote in its
+    checkout is on `refs/heads/<branch>`, above the remote's commit, no `gb/wave-*`
+    branch was cut, and the remote's branch holds that file too. Each ref is read by
+    its full name; the short one names the tag here. Sabotage: count the commits beyond
+    the base by the short name, create the branch from the short `origin/<branch>`, or
+    push `<branch>:<branch>`, and the rows carrying that tag go red."""
+    repo = _single_branch_clone(tmp_path)
+    bare = tmp_path / "remote.git"
+    tip = _git(bare, "rev-parse", f"refs/heads/{BRANCH}")
+    if local_present:
+        _git(repo, "branch", BRANCH, "origin/main")  # one commit behind the remote
+    for tag in tags:
+        _git(repo, "tag", tag, "main")
+    events = _capture_emit(monkeypatch)
+    result = _run(repo, tmp_path, scripts, state, row=_row(bounce_reason=bounce_reason))
+    assert result.spawned == 1, result.as_json()
+    child = result.wave.spawned[0]
+    assert child.branch == BRANCH, [c.branch for c in result.wave.spawned]
+    assert result.wave.resumed == [BRANCH]
+    head = f"refs/heads/{BRANCH}"
+    _git(repo, "merge-base", "--is-ancestor", tip, head)
+    assert _git(repo, "show", f"{head}:kept.py") == "round-1"
+    # What the child wrote in its checkout landed on that branch, above the remote tip.
+    assert _git(repo, "show", f"{head}:feature.py") == "print(1)"
+    assert _git(repo, "branch", "--list", "gb/wave-*") == ""
+    # And it was published: `git push <remote> <branch>:<branch>` is refused when a tag
+    # has the branch's name ("matches more than one"), and the work stayed in this clone.
+    assert _git(bare, "show", f"{head}:feature.py") == "print(1)"
+    assert _git(bare, "tag", "--list") == ""
+    assert not any(name in ("resume_blocked", "resume_miss", "spawn_failed")
+                   for name, _ in events), events
+
+
+def _commit_on(repo: Path, branch: str, name: str, subject: str, *, start: str = "") -> str:
+    """Commit one file on `branch` (created from `start` when given); back on main after."""
+    if start:
+        _git(repo, "checkout", "-q", "-b", branch, start)
+    else:
+        _git(repo, "checkout", "-q", f"refs/heads/{branch}")
+        _git(repo, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+    (repo / name).write_text(f"{subject}\n")
+    _git(repo, "add", "-A")
+    _git(repo, *_CFG, "commit", "-qm", subject)
+    sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    return sha
+
+
+@pytest.mark.parametrize("where", ["local", "tracking_ref_only"])
+def test_a_tag_named_like_a_late_divert_does_not_hide_the_divert(tmp_path: Path, where):
+    """`prior_resume` takes a `--late` divert whose tip descends from the recorded tip.
+    A tag at main named exactly as the divert resolves before the branch does, so the
+    divert's tip read as main, which does not descend, and the recorded branch was
+    resumed without the salvage. `tracking_ref_only` is the divert another host
+    published: it is here as `refs/remotes/origin/<divert>` and the tag is named
+    `origin/<divert>`. Sabotage: read either short name in `_ref_tip` and the recorded
+    branch is returned with the divert refused."""
+    repo = _single_branch_clone(tmp_path)
+    late = wt.late_branch_prefix(BRANCH, ITEM)
+    wt._ensure_local_branch(repo, BRANCH)
+    salvage = _commit_on(repo, late, "salvaged.py", "WIP: salvaged by gbfleet",
+                         start=f"refs/heads/{BRANCH}")
+    if where == "tracking_ref_only":
+        _git(repo, "update-ref", f"refs/remotes/origin/{late}", salvage)
+        _git(repo, "update-ref", "-d", f"refs/heads/{late}")
+    _git(repo, "tag", late, "main")
+    _git(repo, "tag", f"origin/{late}", "main")
+    choice = wt.prior_resume(repo, _row(bounce_reason=""), "origin/main", ITEM)
+    assert choice.branch == late, choice
+    assert not choice.refused, choice
+    if where == "local":
+        assert _git(repo, "rev-parse", f"refs/heads/{choice.branch}") == salvage
+
+
+def test_a_divert_is_measured_against_the_branch_not_a_tag_of_its_name(tmp_path: Path):
+    """The other direction. A `--late` divert is taken only when it descends from the
+    recorded branch's tip. This one was cut from main and does not hold the branch's
+    round-1 commit, so it is refused and the recorded branch continues. With a tag at
+    main named as the branch, the recorded tip read as main, the divert "descended"
+    from it, and resuming the divert dropped round 1. Sabotage: read the recorded tip
+    by the short name in `prior_resume` and the divert is returned."""
+    repo = _single_branch_clone(tmp_path)
+    late = wt.late_branch_prefix(BRANCH, ITEM)
+    wt._ensure_local_branch(repo, BRANCH)
+    recorded = _git(repo, "rev-parse", f"refs/heads/{BRANCH}")
+    unrelated = _commit_on(repo, late, "elsewhere.py", "cut from main", start="main")
+    _git(repo, "tag", BRANCH, "main")
+    choice = wt.prior_resume(repo, _row(bounce_reason=""), "origin/main", ITEM)
+    assert choice.branch == BRANCH, choice
+    assert [(name, tip, tip_of) for name, tip, tip_of, _ in choice.refused] == [
+        (late, unrelated, recorded)]
+
+
+def test_a_tag_named_like_the_branch_does_not_hide_another_items_commits(tmp_path: Path):
+    """`carried_for_others` reads the commits the branch holds beyond the base. With a
+    tag at main of the same name, `base..<branch>` was the tag's empty range, so a
+    branch holding only another item's work read as carrying nothing foreign and was
+    resumed for this item. Sabotage: pass the short name to `git log` in
+    `attributed_commits` and this returns an empty list."""
+    repo = _single_branch_clone(tmp_path, branches=())
+    other = _commit_on(repo, BRANCH, "other.py", "GRPH-9999: another item's work",
+                       start="main")
+    _git(repo, "tag", BRANCH, "main")
+    assert wt.carried_for_others(repo, BRANCH, "origin/main", ITEM) == [
+        (other, ["GRPH-9999"])]
+    assert wt.commits_beyond_base(repo, BRANCH, "origin/main") == 1
+    assert wt.branch_rev(repo, BRANCH) == f"refs/heads/{BRANCH}"
+    # Not a local branch here: returned as given, not rewritten into a ref that is absent.
+    for name in ("HEAD", "origin/main", other, "refs/heads/main", ""):
+        assert wt.branch_rev(repo, name) == name
+
+
+def test_the_conflict_check_reads_the_branch_not_a_tag_of_its_name(tmp_path: Path):
+    """`resume_bounced` asks whether the base merges into the branch before merging it.
+    The branch merges cleanly; a tag of the same name points at a commit that does not.
+    Read by the short name, the check ran against the tag: the child was told of a
+    conflict its branch does not have and the base was never merged in. Sabotage: pass
+    the short name to `conflicted_paths` and `behind_conflicts` names README.md."""
+    repo = _single_branch_clone(tmp_path)
+    wt._ensure_local_branch(repo, BRANCH)
+    clash = _commit_on(repo, "gb/clash", "README.md", "clashes with the trunk",
+                       start="main")
+    seed = tmp_path / "seed"
+    (seed / "README.md").write_text("the trunk moved\n")
+    _git(seed, "add", "-A")
+    _git(seed, *_CFG, "commit", "-qm", "trunk moves")
+    _git(seed, "push", "-q", "origin", "main")
+    _git(repo, "fetch", "-q", "origin")
+    base = _git(repo, "rev-parse", "refs/remotes/origin/main")
+    _git(repo, "tag", BRANCH, clash)
+    tree = wt.resume_bounced(repo, tmp_path / "resumed", BRANCH, "origin/main")
+    assert tree.behind_conflicts == []
+    assert tree.merged_ref_sha == base
+    assert _git(tree.path, "symbolic-ref", "HEAD") == f"refs/heads/{BRANCH}"
+    _git(repo, "merge-base", "--is-ancestor", base, f"refs/heads/{BRANCH}")
+    assert _git(tree.path, "show", "HEAD:kept.py") == "round-1"
+
+
+def test_the_push_target_is_decided_on_the_branch_not_a_tag_of_its_name(tmp_path: Path):
+    """`salvage_push_target` diverts a salvage commit that sits on earlier real work.
+    With a tag at main named as the branch, the tip and its subject were read from the
+    tag: no salvage was seen and the WIP commit would be pushed as the branch's tip.
+    With a tag at main named `origin/<branch>`, the remote ref read as a trunk commit
+    and a branch that is not in the trunk was diverted. `divert_branch` read the same
+    short names, so the divert was cut at the tag's commit. Sabotage: read the short
+    name in `salvage_push_target` or `divert_branch`, or the short remote ref in
+    `_remote_tip_in_trunk`."""
+    repo = _single_branch_clone(tmp_path)
+    wt._ensure_local_branch(repo, BRANCH)
+    tip = _commit_on(repo, BRANCH, "wip.py", "WIP: salvaged by gbfleet")
+    _git(repo, "tag", BRANCH, "main")
+    target, reason = wt.salvage_push_target(repo, BRANCH, "origin/main", [], item=ITEM)
+    assert reason == "salvage commit sits on top of earlier work"
+    late = wt.late_branch_prefix(BRANCH, ITEM)
+    assert target == late
+    # The divert holds the salvage, not the tag's commit.
+    assert _git(repo, "rev-parse", f"refs/heads/{late}") == tip
+    # Asked again with a tag at main named as the divert: the divert is still read as
+    # holding this tip, so it is reused and no `-<sha>` sibling is cut beside it.
+    _git(repo, "tag", late, "main")
+    assert wt.divert_branch(repo, BRANCH, ITEM) == late
+    assert _git(repo, "branch", "--list", f"{late}-*") == ""
+    # The tracking ref is the round-1 commit, which the trunk does not hold. The clone
+    # records no remote HEAD (the bare one names a branch that is absent), and without
+    # it `default_ref` has no trunk to compare against and the answer is always False.
+    _git(repo, "remote", "set-head", "origin", "main")
+    assert wt.default_ref(repo, "origin") == "origin/main"
+    assert wt._remote_tip_in_trunk(repo, BRANCH, tip) is False
+    _git(repo, "tag", f"origin/{BRANCH}", "main")
+    assert wt._remote_tip_in_trunk(repo, BRANCH, tip) is False
+    # The control: once the remote ref really is a trunk commit, it says so.
+    _git(repo, "update-ref", f"refs/remotes/origin/{BRANCH}", "refs/remotes/origin/main")
+    assert wt._remote_tip_in_trunk(repo, BRANCH, tip) is True
+
+
+def test_an_earlier_head_is_found_on_its_branch_not_on_a_tag_of_its_name(tmp_path: Path):
+    """`warm._readable_head` takes an earlier attempt's branch when it still holds the
+    recorded commit. The branch is local only, and a tag at main has its name: by the
+    short name the commit was looked for on the tag, not found, and the rework started
+    without the earlier work. Sabotage: pass the short names to `is_ancestor`."""
+    repo = _single_branch_clone(tmp_path)
+    sha = _commit_on(repo, "gb/earlier", "earlier.py", "earlier work", start="main")
+    _git(repo, "tag", "gb/earlier", "main")
+    assert warm._readable_head(repo, "origin/main", BRANCH, (("gb/earlier", sha),)) == (
+        "gb/earlier", sha)
