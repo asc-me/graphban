@@ -3522,6 +3522,34 @@ def _stamp_service_exit(planner: Graphban, wave: Wave) -> None:
         pass
 
 
+def _refusal_outlived_item(planner: Graphban, item: str) -> bool:
+    """True when a refused item is no longer ready to delegate, so its refusal is stale
+    (GRPH-3323).
+
+    A refusal is recorded against the ready set as it stood mid-pass; the item can leave
+    that set another way before the pass ends — merged (`done`), moved to `review`, claimed
+    by a live child, or parked (`blocked`) on a person. None of those is a stall any more.
+    An item still `next`/`backlog` and unclaimed is still ready, so its refusal stands.
+
+    False when the item is still ready OR its state cannot be read: an unreadable item keeps
+    its refusal, the conservative reading that never turns a real stall into a clean idle.
+    """
+    try:
+        row = planner.call("get_item_details", id=item)
+    except (NotPermitted, ToolFailed, ServerUnreachable):
+        return False
+    if not isinstance(row, dict):
+        return False
+    status = str(row.get("status") or "")
+    if not status:
+        return False
+    if status not in ("next", "backlog"):
+        return True
+    if row.get("claimed_by") or row.get("review_claimed_by"):
+        return True
+    return False
+
+
 def _finish(
     wave: Wave, reason: str, exit_code: int, minted: int, planner: Graphban,
     *, review: list[str] | None = None, waits: list[str] | None = None,
@@ -3540,9 +3568,24 @@ def _finish(
     # GRPH-1643. A ready item whose delegation stayed refused is a stall. `idle`
     # (and `idle-with-waits`, which is still exit 0) is how that item sat unseen
     # for hours. Any other reason was already not idle, so it is kept.
+    # GRPH-3323. A refusal can outlive its item's ready state: the item merged, went to
+    # review, was claimed, or parked on a person after the refusal was recorded. Re-read
+    # each refused item and drop the refusals of those no longer ready to delegate, so a
+    # pass with nothing left ready ends idle, not stalled. An unreadable item keeps its
+    # refusal. The dropped refusals stay on the report as `past_refused`.
+    past_refused: list[dict] = []
     if reason in ("idle", "idle-with-waits") and wave.delegate_refused:
-        reason = "stalled"
-        exit_code = 1
+        kept: list[dict] = []
+        for row in wave.delegate_refused:
+            item = str(row.get("item") or "")
+            if item and _refusal_outlived_item(planner, item):
+                past_refused.append(row)
+            else:
+                kept.append(row)
+        wave.delegate_refused = kept
+        if wave.delegate_refused:
+            reason = "stalled"
+            exit_code = 1
     # GRPH-1962. With `--prd`, `idle` means every build item is done or parked on a
     # person. Two backlog items with stale blocker text exited `idle` every cycle for
     # hours; that exit is `stuck`, and it names each item and why.
@@ -3636,6 +3679,7 @@ def _finish(
         review_outside_prd=list(outside or []),
         unready=_unready(planner, line) if line is not None else None,
         stuck=stuck,
+        past_refused=past_refused,
         wave=wave,
     )
     if waiting_detail:

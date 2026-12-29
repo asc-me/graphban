@@ -104,6 +104,10 @@ class Report:
     wave: Wave | None = None
     #: GRPH-1962. `[{item, reason}]` on a `stuck` exit; None on every other.
     stuck: list[dict] | None = None
+    #: GRPH-3323. `[{item, reason}]` refusals this pass dropped because the item left the
+    #: ready set (merged, in review, claimed, blocked). They no longer make the exit a stall,
+    #: but the report still says they happened. Empty when none were dropped.
+    past_refused: list[dict] = field(default_factory=list)
     #: GRPH-2395. A `--drain` run only: the drain record's name, and the scopes its LAST
     #: good read named (`{scope, kind, priority, max_seats}`, the record's order). None on a
     #: one-scope run. `drain_reads` is how many times the record was read: once per cycle.
@@ -203,6 +207,11 @@ class Report:
             # `idle` for hours with the refusal only in the observe log.
             "refused": [dict(row) for row in (
                 self.wave.delegate_refused if self.wave else [])],
+            # GRPH-3323. Only when non-empty: refusals dropped because the item is no longer
+            # ready to delegate. They are history, not a stall — but the log still says they
+            # happened, so a clean exit cannot be read as "nothing was ever refused".
+            **({"past_refused": [dict(row) for row in self.past_refused]}
+               if self.past_refused else {}),
             # GRPH-2701. Always present. Empty means this pass found no touchpoint that
             # names a directory of this repo and no file in it. A missing key reads as
             # "another repo", which is how a wrong path sat for hours with no notice.

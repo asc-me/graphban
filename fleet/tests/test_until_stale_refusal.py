@@ -1,0 +1,258 @@
+"""A refusal must not outlive its item's ready state (GRPH-3323).
+
+Found on the ms-s1-ubt line drain: a pass ended `reason: stalled, exit: 1` although it had
+merged its refused items and had nothing ready. `_finish` turns `idle` into `stalled` whenever
+`wave.delegate_refused` is non-empty (GRPH-1643), and an entry was only removed when a later
+delegation of the same item succeeded in the same pass. An item that left the ready set another
+way — merged, moved to review, claimed, or parked on a person — kept its old refusal to the end
+of the pass. Now `_finish` re-reads each refused item and drops the refusals of those no longer
+ready to delegate; an unreadable item keeps its refusal, and the dropped ones stay on the report
+as `past_refused`.
+"""
+from __future__ import annotations
+
+from gbfleet import until as until_mod
+from gbfleet.client import NotPermitted, ServerUnreachable, ToolFailed
+from gbfleet.until import Wave
+
+ACCEPT = "Fix it.\n\n## Acceptance\n- [ ] works"
+PRD = "GRPH-P92"
+
+
+class FakeServer:
+    """search_items + get_item_details, and the server's notice rule (identical -> unchanged)."""
+
+    def __init__(self, items: list[dict], details: dict | None = None):
+        self.items = items
+        self.details = details or {}
+        self.last = None
+        self.notices: list[tuple] = []
+        self.detail_calls: list[str] = []
+
+    def call(self, tool, /, **kw):
+        if tool == "search_items":
+            return {"results": list(self.items)}
+        if tool == "get_item_details":
+            self.detail_calls.append(str(kw.get("id")))
+            return self.details.get(kw.get("id"), {})
+        return {}
+
+    def post_drain_notice(self, **p):
+        key = (p["outcome"], tuple((o["item"], o["reason"]) for o in p["open_items"]))
+        if p["outcome"] == "working":
+            changed, self.last = self.last is not None, None
+        else:
+            changed, self.last = key != self.last, key
+        if changed and p["outcome"] != "working":
+            self.notices.append(key)
+        return {"changed": changed}
+
+
+def _item(i, status="done", **kw):
+    return {"id": i, "status": status, "tags": [], "description": ACCEPT,
+            "touchpoints": ["a.py"], **kw}
+
+
+def _wave_refused(item: str, reason: str) -> Wave:
+    wave = Wave()
+    wave.delegate_refused = [{"item": item, "reason": reason}]
+    return wave
+
+
+def _exit(server, wave, reason="idle", waits=None, prd=PRD, line=None):
+    return until_mod._finish(wave, reason, 0, 0, server, review=[],
+                             waits=list(waits or []), outside=[], prd=prd, line=line)
+
+
+# ---- acceptance 1: a refused item that merged is not a stall ---------------------------------
+
+def test_a_refused_item_that_merged_ends_idle_with_nothing_else_ready():
+    server = FakeServer([_item("GRPH-M"), _item("GRPH-DONE")],
+                        details={"GRPH-M": {"id": "GRPH-M", "status": "done"}})
+    wave = _wave_refused("GRPH-M", "bound_seat_refused: already has an open delegation, 1s old")
+    report = _exit(server, wave)
+    assert report.reason == "idle" and report.exit == 0 and report.ok is True
+    assert "GRPH-M" in server.detail_calls, "the refused item's current state was re-read"
+    body = report.as_json()
+    assert body["refused"] == [], "the stale refusal no longer makes the exit a stall"
+    assert body["past_refused"] == [
+        {"item": "GRPH-M", "reason": "bound_seat_refused: already has an open delegation, 1s old"}
+    ], "the dropped refusal is still visible as a past refusal"
+
+
+def test_a_refused_item_that_merged_ends_idle_on_a_line_drain_too():
+    server = FakeServer([_item("GRPH-M")],
+                        details={"GRPH-M": {"id": "GRPH-M", "status": "done"}})
+    wave = _wave_refused("GRPH-M", "bound_seat_refused: already has an open delegation, 1s old")
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason == "idle" and report.exit == 0 and report.ok is True
+    assert report.as_json()["refused"] == []
+    assert report.as_json()["past_refused"][0]["item"] == "GRPH-M"
+
+
+# ---- acceptance 2: a refused item parked on a person is a wait, not a stall ------------------
+
+def test_a_refused_item_blocked_on_a_person_ends_idle_with_waits_naming_the_wait():
+    server = FakeServer(
+        [_item("GRPH-B", "blocked", tags=["wait:decision"], blocker="which schema")],
+        details={"GRPH-B": {"id": "GRPH-B", "status": "blocked"}})
+    wave = _wave_refused("GRPH-B", "delegate_refused: moved: changed on the server after this pass listed it")
+    wait = "GRPH-B: wait:decision which schema"
+    report = _exit(server, wave, reason="idle-with-waits", waits=[wait])
+    assert report.reason == "idle-with-waits" and report.exit == 0 and report.ok is True
+    assert wait in report.waits, "the wait is named"
+    body = report.as_json()
+    assert body["refused"] == []
+    assert body["past_refused"][0]["item"] == "GRPH-B"
+
+
+# ---- acceptance 3: a still-ready, still-refused item is a stall, as today --------------------
+
+def test_a_refused_item_still_next_and_unclaimed_ends_stalled():
+    server = FakeServer([_item("GRPH-R", "next")],
+                        details={"GRPH-R": {"id": "GRPH-R", "status": "next"}})
+    wave = _wave_refused("GRPH-R", "bound_seat_refused: areas are reserved by GRPH-A9")
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason == "stalled" and report.exit == 1 and report.ok is False
+    body = report.as_json()
+    assert body["refused"] == [
+        {"item": "GRPH-R", "reason": "bound_seat_refused: areas are reserved by GRPH-A9"}]
+    assert "past_refused" not in body, "a standing refusal is not a past one"
+
+
+def test_a_refused_item_still_next_and_unclaimed_ends_stalled_on_a_prd_drain():
+    server = FakeServer([_item("GRPH-R", "next")],
+                        details={"GRPH-R": {"id": "GRPH-R", "status": "next"}})
+    wave = _wave_refused("GRPH-R", "bound_seat_refused: areas are reserved by GRPH-A9")
+    report = _exit(server, wave)
+    assert report.reason == "stalled" and report.exit == 1 and report.ok is False
+    assert report.as_json()["refused"][0]["item"] == "GRPH-R"
+
+
+# ---- acceptance 4: an unreadable item keeps its refusal --------------------------------------
+
+def test_an_unreadable_refused_item_keeps_its_refusal_and_ends_stalled():
+    class Down(FakeServer):
+        def call(self, tool, /, **kw):
+            if tool == "get_item_details":
+                raise ToolFailed("get_item_details", "error", "down")
+            return super().call(tool, **kw)
+
+    server = Down([_item("GRPH-U", "next")])
+    wave = _wave_refused("GRPH-U", "bound_seat_refused: areas are reserved by GRPH-A9")
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason == "stalled" and report.exit == 1 and report.ok is False
+    assert report.as_json()["refused"][0]["item"] == "GRPH-U"
+    assert "past_refused" not in report.as_json()
+
+
+def test_a_refused_item_whose_row_carries_no_status_keeps_its_refusal():
+    # An empty answer is not "done": absence must not read as a clean result.
+    server = FakeServer([_item("GRPH-U", "next")], details={"GRPH-U": {}})
+    wave = _wave_refused("GRPH-U", "bound_seat_refused: areas are reserved by GRPH-A9")
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason == "stalled" and report.exit == 1
+    assert report.as_json()["refused"][0]["item"] == "GRPH-U"
+
+
+# ---- acceptance 5: a reach-refused item keeps its current outcome (GRPH-2727) ----------------
+
+def test_a_reach_refused_item_still_ready_keeps_the_reach_refused_exit():
+    server = FakeServer([_item("GRPH-RE", "next")],
+                        details={"GRPH-RE": {"id": "GRPH-RE", "status": "next"}})
+    wave = _wave_refused("GRPH-RE", "bound_seat_refused (reach)")
+    report = _exit(server, wave)
+    assert report.reason == "reach-refused" and report.exit == 0 and report.ok is True
+    body = report.as_json()
+    assert body["refused"] == [{"item": "GRPH-RE", "reason": "bound_seat_refused (reach)"}]
+    assert "past_refused" not in body
+
+
+# ---- the other ways an item leaves the ready set ---------------------------------------------
+
+def test_a_refused_item_now_in_review_is_not_a_stall():
+    server = FakeServer([_item("GRPH-V", "review")],
+                        details={"GRPH-V": {"id": "GRPH-V", "status": "review"}})
+    wave = _wave_refused("GRPH-V", "bound_seat_refused: already has an open delegation, 1s old")
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason in ("idle", "idle-with-waits") and report.exit == 0
+    assert report.as_json()["refused"] == []
+    assert report.as_json()["past_refused"][0]["item"] == "GRPH-V"
+
+
+def test_a_refused_item_now_claimed_by_a_live_child_is_not_a_stall():
+    server = FakeServer(
+        [_item("GRPH-C", "in_progress", claimed_by="GRPH-A1")],
+        details={"GRPH-C": {"id": "GRPH-C", "status": "in_progress", "claimed_by": "GRPH-A1"}})
+    wave = _wave_refused("GRPH-C", "bound_seat_refused: already has an open delegation, 1s old")
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason in ("idle", "idle-with-waits") and report.exit == 0
+    assert report.as_json()["refused"] == []
+    assert report.as_json()["past_refused"][0]["item"] == "GRPH-C"
+
+
+def test_a_next_item_held_by_a_live_claim_is_not_ready_to_delegate():
+    # Status still `next`, but a live child holds it: the refusal is stale.
+    server = FakeServer(
+        [_item("GRPH-H", "next", claimed_by="GRPH-A1")],
+        details={"GRPH-H": {"id": "GRPH-H", "status": "next", "claimed_by": "GRPH-A1"}})
+    wave = _wave_refused("GRPH-H", "bound_seat_refused: already has an open delegation, 1s old")
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason == "idle" and report.exit == 0
+    assert report.as_json()["refused"] == []
+    assert report.as_json()["past_refused"][0]["item"] == "GRPH-H"
+
+
+def test_one_merged_and_one_still_ready_refusal_is_still_a_stall():
+    server = FakeServer(
+        [_item("GRPH-M"), _item("GRPH-R", "next")],
+        details={"GRPH-M": {"id": "GRPH-M", "status": "done"},
+                 "GRPH-R": {"id": "GRPH-R", "status": "next"}})
+    wave = Wave()
+    wave.delegate_refused = [
+        {"item": "GRPH-M", "reason": "bound_seat_refused: already has an open delegation, 1s old"},
+        {"item": "GRPH-R", "reason": "bound_seat_refused: areas are reserved by GRPH-A9"},
+    ]
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason == "stalled" and report.exit == 1
+    body = report.as_json()
+    assert body["refused"] == [
+        {"item": "GRPH-R", "reason": "bound_seat_refused: areas are reserved by GRPH-A9"}]
+    assert body["past_refused"] == [
+        {"item": "GRPH-M", "reason": "bound_seat_refused: already has an open delegation, 1s old"}]
+
+
+def test_no_refusal_means_no_re_read_and_no_past_refused():
+    server = FakeServer([_item("GRPH-DONE")])
+    report = _exit(server, Wave())
+    assert report.reason == "idle" and report.exit == 0
+    assert server.detail_calls == [], "nothing refused, nothing re-read"
+    assert "past_refused" not in report.as_json()
+
+
+def test_an_unreachable_server_keeps_the_refusal():
+    class Unreachable(FakeServer):
+        def call(self, tool, /, **kw):
+            if tool == "get_item_details":
+                raise ServerUnreachable("down")
+            return super().call(tool, **kw)
+
+    server = Unreachable([_item("GRPH-U", "next")])
+    wave = _wave_refused("GRPH-U", "bound_seat_refused: areas are reserved by GRPH-A9")
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason == "stalled" and report.exit == 1
+    assert report.as_json()["refused"][0]["item"] == "GRPH-U"
+
+
+def test_a_refusal_the_key_may_not_read_keeps_the_refusal():
+    class Forbidden(FakeServer):
+        def call(self, tool, /, **kw):
+            if tool == "get_item_details":
+                raise NotPermitted("get_item_details")
+            return super().call(tool, **kw)
+
+    server = Forbidden([_item("GRPH-U", "next")])
+    wave = _wave_refused("GRPH-U", "bound_seat_refused: areas are reserved by GRPH-A9")
+    report = _exit(server, wave, prd=None, line="GRPH-L1")
+    assert report.reason == "stalled" and report.exit == 1
+    assert report.as_json()["refused"][0]["item"] == "GRPH-U"
