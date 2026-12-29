@@ -15,6 +15,9 @@ downstream merges two failures into one string and loses which was which.
 
 **`source`/`answered_by` must name the credential that answered.** A response that quietly came
 from the fallback is a cost and quality change nobody consented to.
+
+**The chain is the chosen model, then the default, then the fallback (GRPH-3326).** A model
+that stops answering must not skip the deployment default the operator designated.
 """
 from __future__ import annotations
 
@@ -70,6 +73,21 @@ def _answering(text="ok"):
             return text
 
     return Fine()
+
+
+class _Spy:
+    """Answers or raises, and counts every call — so 'was not called' is a measurement."""
+
+    def __init__(self, answer=None, exc=None):
+        self.answer = answer
+        self.exc = exc
+        self.calls = 0
+
+    def chat(self, **kw):
+        self.calls += 1
+        if self.exc is not None:
+            raise self.exc
+        return self.answer
 
 
 def _http_error(status: int):
@@ -206,7 +224,7 @@ def test_both_failing_leads_with_the_primary_and_does_not_flatten():
     assert err["code"] == "provider_failed"
     assert err["credential_id"] == "cred_a"
     assert err["message"] == str(primary), "the primary must occupy the ordinary message field"
-    assert err["also_failed"] == {"credential_id": "cred_b", "message": str(fallback)}
+    assert err["also_failed"] == [{"credential_id": "cred_b", "message": str(fallback)}]
     assert str(fallback) not in err["message"], (
         "the two failures were concatenated — a downstream logger can no longer tell them apart"
     )
@@ -293,3 +311,249 @@ def test_an_empty_answer_from_the_primary_fails_over(db, project):
     assert chat.chat(system="s", context="c", question="q") == "from the fallback"
     assert chat.answered_by == "cred_fallback"
     assert chat.failed_over is True
+
+
+# ---- the chain: chosen model, default, fallback (GRPH-3326) --------------------------------
+
+
+def test_a_retryable_primary_failure_is_answered_by_the_default_not_the_fallback():
+    default, fallback = _Spy(answer="from the default"), _Spy(answer="from the fallback")
+    chat = FailoverChat(primary=_raising(_http_error(429)), primary_id="cred_a",
+                        default=default, default_id="cred_d",
+                        fallback=fallback, fallback_id="cred_b")
+
+    assert chat.chat(system="s", context="c", question="q") == "from the default"
+    assert chat.answered_by == "cred_d" and chat.failed_over is True
+    assert fallback.calls == 0, "the fallback was called while the default was healthy"
+
+
+def test_the_fallback_answers_when_the_default_also_fails_retryably():
+    fallback = _Spy(answer="from the fallback")
+    chat = FailoverChat(primary=_raising(_http_error(429)), primary_id="cred_a",
+                        default=_raising(_http_error(503)), default_id="cred_d",
+                        fallback=fallback, fallback_id="cred_b")
+
+    assert chat.chat(system="s", context="c", question="q") == "from the fallback"
+    assert chat.answered_by == "cred_b" and chat.failed_over is True
+    assert fallback.calls == 1
+
+
+def test_every_credential_failing_leads_with_the_first_and_names_each_later_one():
+    first, second, third = _http_error(429), _http_error(503), _http_error(500)
+    chat = FailoverChat(primary=_raising(first), primary_id="cred_a",
+                        default=_raising(second), default_id="cred_d",
+                        fallback=_raising(third), fallback_id="cred_b")
+
+    with pytest.raises(BothFailed) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    err = caught.value.as_error()
+    assert err["credential_id"] == "cred_a"
+    assert err["message"] == str(first), "the first credential's failure must lead"
+    assert err["also_failed"] == [
+        {"credential_id": "cred_d", "message": str(second)},
+        {"credential_id": "cred_b", "message": str(third)},
+    ], "each later credential keeps its own key, in the order tried"
+
+
+def test_a_default_with_no_fallback_answers_a_retryable_failure():
+    chat = FailoverChat(primary=_raising(_http_error(429)), primary_id="cred_a",
+                        default=_answering("from the default"), default_id="cred_d")
+
+    assert chat.chat(system="s", context="c", question="q") == "from the default"
+    assert chat.answered_by == "cred_d" and chat.failed_over is True
+
+
+def test_a_credential_appearing_twice_in_the_chain_is_called_once():
+    primary = _Spy(exc=_http_error(429))
+    dup, fallback = _Spy(answer="dup"), _Spy(answer="fb")
+    chat = FailoverChat(primary=primary, primary_id="cred_a",
+                        default=dup, default_id="cred_a",
+                        fallback=fallback, fallback_id="cred_b")
+
+    assert chat.chat(system="s", context="c", question="q") == "fb"
+    assert (primary.calls, dup.calls, fallback.calls) == (1, 0, 1)
+
+
+def test_the_fallback_is_not_called_again_when_it_is_the_default():
+    primary, default = _Spy(exc=_http_error(429)), _Spy(exc=_http_error(503))
+    chat = FailoverChat(primary=primary, primary_id="cred_a",
+                        default=default, default_id="cred_d",
+                        fallback=_Spy(answer="should not be reached"), fallback_id="cred_d")
+
+    with pytest.raises(BothFailed):
+        chat.chat(system="s", context="c", question="q")
+    assert (primary.calls, default.calls) == (1, 1)
+
+
+def test_a_terminal_primary_failure_tries_neither_default_nor_fallback():
+    original = _http_error(401)
+    default, fallback = _Spy(answer="d"), _Spy(answer="f")
+    chat = FailoverChat(primary=_raising(original), primary_id="cred_a",
+                        default=default, default_id="cred_d",
+                        fallback=fallback, fallback_id="cred_b")
+
+    with pytest.raises(Unavailable) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    assert caught.value is original, "the error was wrapped or replaced"
+    assert (default.calls, fallback.calls) == (0, 0)
+    assert chat.answered_by == "" and chat.failed_over is False
+
+
+# ---- resolution wires the whole chain ------------------------------------------------------
+
+
+def _fake_build(monkeypatch, by_model):
+    """Route `providers.build_chat` to per-model fakes, so the wiring under test is the
+    wiring that ships and only the adapters are substituted."""
+    from app import providers
+
+    def build(provider="stub", *, base_url="", api_key="", model="", project_id=""):
+        return by_model[model]
+
+    monkeypatch.setattr(providers, "build_chat", build)
+
+
+def _chain_fixture(db, project, *, default_state="valid"):
+    own = _cred(db, "cred_own", model="m_own")
+    default = _cred(db, "cred_default", model="m_default", state=default_state)
+    fb = _cred(db, "cred_fb", model="m_fb")
+    db.add(DeploymentConfig(scope="", default_credential_id=default.id,
+                            fallback_credential_id=fb.id))
+    project.credential_id = own.id
+    db.commit()
+
+
+def test_resolution_answers_a_project_failure_from_the_default(db, project, monkeypatch):
+    _chain_fixture(db, project)
+    fakes = {"m_own": _Spy(exc=_http_error(429)),
+             "m_default": _Spy(answer="from the default"),
+             "m_fb": _Spy(answer="from the fallback")}
+    _fake_build(monkeypatch, fakes)
+
+    resolved = platform_svc.resolve_chat(db, "p1")
+    assert isinstance(resolved.chat, FailoverChat)
+    assert (resolved.chat.primary_id, resolved.chat.default_id,
+            resolved.chat.fallback_id) == ("cred_own", "cred_default", "cred_fb")
+
+    assert resolved.chat.chat(system="s", context="c", question="q") == "from the default"
+    assert resolved.chat.answered_by == "cred_default"
+    assert resolved.chat.failed_over is True
+    assert fakes["m_fb"].calls == 0, "the fallback was called while the default was healthy"
+
+
+def test_terminal_default_error_survives_a_retryable_project_failure(db, project, monkeypatch):
+    _chain_fixture(db, project)
+    original = _http_error(401)
+    fakes = {"m_own": _Spy(exc=_http_error(429)),
+             "m_default": _Spy(exc=original),
+             "m_fb": _Spy(answer="fallback")}
+    _fake_build(monkeypatch, fakes)
+
+    chat = platform_svc.resolve_chat(db, "p1").chat
+    with pytest.raises(Unavailable) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    assert caught.value is original
+    assert (fakes["m_own"].calls, fakes["m_default"].calls, fakes["m_fb"].calls) == (1, 1, 0)
+    assert chat.answered_by == "" and chat.failed_over is False
+
+
+def test_resolution_when_every_credential_fails_names_each_one(db, project, monkeypatch):
+    _chain_fixture(db, project)
+    first, second, third = _http_error(429), _http_error(503), _http_error(500)
+    _fake_build(monkeypatch, {"m_own": _Spy(exc=first), "m_default": _Spy(exc=second),
+                              "m_fb": _Spy(exc=third)})
+
+    resolved = platform_svc.resolve_chat(db, "p1")
+    with pytest.raises(BothFailed) as caught:
+        resolved.chat.chat(system="s", context="c", question="q")
+
+    err = caught.value.as_error()
+    assert err["credential_id"] == "cred_own" and err["message"] == str(first)
+    assert err["also_failed"] == [
+        {"credential_id": "cred_default", "message": str(second)},
+        {"credential_id": "cred_fb", "message": str(third)},
+    ]
+
+
+@pytest.mark.parametrize("default_id", [None, "cred_default"], ids=["missing", "unreachable"])
+def test_a_usable_fallback_answers_without_a_project_or_usable_default(
+        db, project, monkeypatch, default_id):
+    _chain_fixture(db, project, default_state="unreachable")
+    project.credential_id = None
+    db.get(DeploymentConfig, "").default_credential_id = default_id
+    db.commit()
+    fakes = {"m_default": _Spy(answer="default"), "m_fb": _Spy(answer="fallback"),
+             "": _Spy(answer="stub")}
+    _fake_build(monkeypatch, fakes)
+
+    resolved = platform_svc.resolve_chat(db, "p1")
+    answer = resolved.chat.chat(system="s", context="c", question="q")
+
+    assert (answer, fakes["m_default"].calls, fakes["m_fb"].calls, fakes[""].calls) == (
+        "fallback", 0, 1, 0)
+    assert resolved.credential_id == "cred_fb"
+    assert resolved.fell_back_from == (default_id or "")
+
+
+def test_an_unreachable_project_pointer_skips_an_unreachable_default(
+        db, project, monkeypatch):
+    """The same branch serves an unreachable project pointer. With a usable fallback,
+    neither unusable credential is called."""
+    _chain_fixture(db, project, default_state="unreachable")
+    dead = _cred(db, "cred_dead", model="m_dead", state="unreachable")
+    project.credential_id = dead.id
+    db.commit()
+    fakes = {"m_dead": _Spy(answer="project"),
+             "m_default": _Spy(answer="default"),
+             "m_fb": _Spy(answer="fallback")}
+    _fake_build(monkeypatch, fakes)
+
+    resolved = platform_svc.resolve_chat(db, "p1")
+    answer = resolved.chat.chat(system="s", context="c", question="q")
+
+    assert (answer, fakes["m_dead"].calls, fakes["m_default"].calls,
+            fakes["m_fb"].calls) == ("fallback", 0, 0, 1)
+    assert resolved.credential_id == "cred_fb"
+    assert resolved.fell_back_from == "cred_dead"
+
+
+def test_resolution_skips_an_unusable_default_without_a_call(db, project, monkeypatch):
+    _chain_fixture(db, project, default_state="unreachable")
+    fakes = {"m_own": _Spy(exc=_http_error(429)),
+             "m_default": _Spy(answer="should not be reached"),
+             "m_fb": _Spy(answer="from the fallback")}
+    _fake_build(monkeypatch, fakes)
+
+    resolved = platform_svc.resolve_chat(db, "p1")
+    assert resolved.chat.default_id == "", "an unusable default was wired into the chain"
+    assert resolved.chat.chat(system="s", context="c", question="q") == "from the fallback"
+    assert resolved.chat.answered_by == "cred_fb"
+    assert fakes["m_default"].calls == 0
+
+
+def test_resolution_wraps_with_a_default_even_without_a_fallback(db, project):
+    own, default = _cred(db, "cred_own"), _cred(db, "cred_default")
+    db.add(DeploymentConfig(scope="", default_credential_id=default.id))
+    project.credential_id = own.id
+    db.commit()
+
+    resolved = platform_svc.resolve_chat(db, "p1")
+    assert isinstance(resolved.chat, FailoverChat)
+    assert resolved.chat.default_id == "cred_default"
+    assert resolved.chat.fallback_id == ""
+
+
+def test_the_default_is_not_a_second_rung_when_it_is_the_project_credential(db, project):
+    a, b = _cred(db, "cred_a"), _cred(db, "cred_b")
+    db.add(DeploymentConfig(scope="", default_credential_id=a.id, fallback_credential_id=b.id))
+    project.credential_id = a.id
+    db.commit()
+
+    resolved = platform_svc.resolve_chat(db, "p1")
+    assert isinstance(resolved.chat, FailoverChat)
+    assert resolved.chat.primary_id == "cred_a"
+    assert resolved.chat.default_id == "", "the primary was repeated as the default rung"
+    assert resolved.chat.fallback_id == "cred_b"

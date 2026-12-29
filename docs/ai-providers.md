@@ -55,7 +55,9 @@ Two independent selectors:
   provider that cannot be asked saves as `pending_validation` and is retried in the
   background).
 - **Set default** on a credential makes it the scope's default: a project with no credential
-  of its own resolves to it (an unreachable default is still returned, never skipped). The New
+  of its own resolves to it. If the default is missing or unreachable, resolution uses a
+  usable marked fallback (GRPH-3326). With no usable fallback, an unreachable default
+  stays visible. The New
   project wizard and Quick start Model steps read it through
   `GET /api/platform/credentials/scope-default` and offer it FIRST, preselected, as
   "Deployment default · <label>" for a new project. Quick start shows the project's current
@@ -68,8 +70,9 @@ Two independent selectors:
 Choosing **Offline** for a project (New project wizard or Quick start) means **no AI model
 is used for that project**: chat — including assistant threads created earlier — the grill,
 the PRD judge and spec critique, the memory judge, and lesson extraction all resolve to the
-offline stub. The scope's default credential and the failover fallback are never consulted,
-and a per-task model pointer set before Offline was chosen is not called either.
+offline stub. The scope's default credential and the failover fallback are never consulted —
+an Offline project does not enter the failover order below — and a per-task model pointer
+set before Offline was chosen is not called either.
 
 Choosing a credential later — through Quick start, Settings, or `set_project_credential`
 (`PUT /api/platform/credentials/project`) — turns Offline off, and the project uses that
@@ -87,12 +90,31 @@ credential, else the scope default) until someone chooses Offline again. A choic
 the new semantics records `offline_chosen_at` beside the flag, and only a stamped choice is
 in effect. Quick start and Settings show Offline only when it is in effect, and otherwise
 show the primary chat model from `GET /api/projects/{id}/setup`. This includes the project's
-model override when its credential is usable, or the scope default when the project
-credential is unreachable.
+model override when its credential is usable. When the project credential is unreachable
+it is the scope default, or the marked fallback when the default is unusable too
+(GRPH-3326).
 
 Offline does **not** cover embeddings or the decider: embedding stays the deploy-time
 `EMBED_PROVIDER` setting (its dimension is fixed in the schema), and decider resolution is
 unchanged by the choice.
+
+### Failover order (GRPH-3326)
+
+When a chat call fails **retryably** (throttling, upstream faults, timeouts, blank answers),
+the next credential in the chain answers, in this order:
+
+1. the chosen model — the project's credential, or a role's pointer,
+2. the scope's **default** credential,
+3. the scope's marked **fallback**.
+
+A credential that appears twice in the chain is called once; an unusable default or fallback
+is skipped without a call. A terminal failure (a bad key, an unknown status) surfaces
+unchanged and tries nothing else. `answered_by` and `failed_over` name the credential that
+really answered. A role pointing at an unreachable credential walks the same chain and
+reports `fell_back_from`; a role pointing at a credential that does not exist in scope is a
+configuration mistake and stays `role_unusable`.
+
+A project with Offline in effect (above) is outside this chain: nothing in it is called.
 
 ### Why embeddings are deploy-time
 
