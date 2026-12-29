@@ -180,6 +180,19 @@ def test_outpost_host_matches_the_page_rule():
     assert proj_svc.outpost_host(7, "plain") == ""
 
 
+def test_outpost_host_does_not_read_a_worktree_or_line_name_as_a_host():
+    """GRPH-3348: `qwen4-max @ line-86 GRPH-3344` names a checkout, not a machine. The label
+    fallback reads it as unspecified; the documented `model @ host[:worktree]` form still works."""
+    assert proj_svc.outpost_host(None, "qwen4-max @ line-86 GRPH-3344") == ""
+    assert proj_svc.outpost_host(None, "opus @ wt-2") == ""
+    assert proj_svc.outpost_host(None, "opus @ line-86:wt") == ""
+    # A recorded host still wins, even over a worktree-shaped label.
+    assert proj_svc.outpost_host("box-9", "qwen4-max @ line-86 GRPH-3344") == "box-9"
+    # The documented form is unchanged: host before the colon, bare host after @.
+    assert proj_svc.outpost_host(None, "opus @ mac:wt-2") == "mac"
+    assert proj_svc.outpost_host(None, "opus-5 @ macbook") == "macbook"
+
+
 def test_live_agents_is_the_roster_not_offline(db, pids, key):
     """The Live badge: seen inside the presence TTL, not dismissed, key not revoked."""
     from app.services import fleet as fleet_svc

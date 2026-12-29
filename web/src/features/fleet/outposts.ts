@@ -112,12 +112,16 @@ function capString(caps: Record<string, unknown> | undefined, key: string): stri
   return typeof value === "string" ? value.trim() : "";
 }
 
-/** Host this agent registered from. Empty is unspecified — never localhost-by-default. */
+/** Host this agent registered from. Empty is unspecified — never localhost-by-default.
+ *  GRPH-3348: a worktree or line name after `@` (`qwen4-max @ line-86 GRPH-3344`) is not a
+ *  machine; it reads as unspecified. Kept in step with `outpost_host` in
+ *  backend/app/services/projects.py. */
 export function outpostHost(agent: FleetAgent): string {
   const fromCaps = capString(agent.capabilities, "host");
   if (fromCaps) return fromCaps;
   const match = /@\s*([^:\s]+)/.exec(agent.label || "");
-  return match ? match[1].trim() : "";
+  const token = match ? match[1].trim() : "";
+  return /^(?:line|wt)-\d+$/.test(token) ? "" : token;
 }
 
 export function outpostAgent(agent: FleetAgent): OutpostAgent {

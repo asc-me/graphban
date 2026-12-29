@@ -1421,9 +1421,11 @@ def _watch(args, api_key: str) -> int:
             client, minter=watcher_mod.Minter(
                 client, label=f"gbfleet until --on {args.on} ({args.adapter})",
                 worktree=str(args.repo)))
-        start = lambda drain, reason, code, prd: watcher_mod.spawn_unstick(  # noqa: E731
-            template, directory, drain, reason, code, prd, ucommand,
-            seat_id=view.seat_ids.get(code, ""), adapter=uvendor)
+        def start(drain, reason, code, prd):
+            client.post_seat_launch(code, {})  # GRPH-3348: this machine is the child's host
+            return watcher_mod.spawn_unstick(
+                template, directory, drain, reason, code, prd, ucommand,
+                seat_id=view.seat_ids.get(code, ""), adapter=uvendor)
     elif args.on == watcher_mod.WAIT_DECISION:
         command: list[str] | None = None
         if not template:
@@ -1440,6 +1442,7 @@ def _watch(args, api_key: str) -> int:
             # One seat per answer child, on this watcher's tag (GRPH-2309): its attempt, and
             # so its tokens, reach the spend cap's window.
             code, seat_id = minter.answer_seat(wait)
+            client.post_seat_launch(code, {})  # GRPH-3348: this machine is the child's host
             return watcher_mod.spawn_answer(template, directory, wait, command, code=code,
                                             seat_id=seat_id, adapter=args.adapter)
     elif args.on == watcher_mod.RULING_WANTED:
@@ -1480,6 +1483,7 @@ def _watch(args, api_key: str) -> int:
             # `gbfleet up` and its start-up reads off that key, so the child is a bare run).
             # A refused key retires the seat minted for it (GRPH-3214).
             code, seat_id, key = aminter.arbiter_credentials(wait, project=args.project)
+            client.post_seat_launch(code, {})  # GRPH-3348: this machine is the child's host
             return watcher_mod.spawn_arbiter(
                 template, directory, wait, acommand, code=code, seat_id=seat_id, key=key,
                 server=args.server, watcher_key=api_key, adapter=lane, model=model, n=n,
@@ -1605,10 +1609,10 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
 
         def start_outside(row: dict, code: str):
             wave = seat_key.wave(row)
-            if model:
-                # GRPH-3117. Said here: the container's key is not the seat's minter, so
-                # the server refuses a launch the container records about itself.
-                client.post_seat_launch(code, matrix_mod.declaration(vendor, model))
+            # GRPH-3117. Said here: the container's key is not the seat's minter, so
+            # the server refuses a launch the container records about itself. GRPH-3348:
+            # posted even with no named model, so the host this container runs on is stored.
+            client.post_seat_launch(code, matrix_mod.declaration(vendor, model) if model else {})
             # Retiring the seat's wave revokes the seat, and the key bound to it dies with
             # the seat: the server refuses its next call.
             return watcher_mod.spawn_outside_reviewer(
@@ -1620,12 +1624,16 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
         outside = {"allow_outside": True, "outside_gate": seat_key.gate,
                    "start_outside": start_outside, "note": note}
 
+    def start_reviewer(item: str, code: str):
+        client.post_seat_launch(code, {})  # GRPH-3348: this machine is the reviewer's host
+        return watcher_mod.spawn_reviewer(up_args, directory, item, code)
+
     try:
         watcher_mod.watch_reviews(
             watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
-            start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code),
+            start=start_reviewer,
             paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks,
             **outside)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:

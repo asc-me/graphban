@@ -22,7 +22,13 @@ from tests.test_until import _clients
 
 @pytest.fixture()
 def launches(monkeypatch):
-    """Every seat-launch post, through the real `_post` and its path allowlist."""
+    """Every seat-launch post, through the real `_post` and its path allowlist.
+
+    GRPH-3348: the client adds this machine's host to every launch post; the hostname is
+    pinned so the exact-payload assertions below are deterministic.
+    """
+    import socket
+    monkeypatch.setattr(socket, "gethostname", lambda: "test-host")
     seen: list[dict] = []
     real = Graphban._post
 
@@ -49,14 +55,15 @@ def test_a_drains_review_seat_is_recorded_on_the_runs_model_and_its_tier(
         git_repo: Path, tmp_path: Path, scripts, state: Path, launches):
     _review_drain(git_repo, tmp_path, scripts, state, adapter="claude", model="opus")
     assert launches and all(p == {"enrolment_code": "WORKER-UNTIL", "vendor": "anthropic",
-                                  "model": "opus", "tier": "frontier"} for p in launches), launches
+                                  "model": "opus", "tier": "frontier", "host": "test-host"}
+                            for p in launches), launches
 
 
 def test_a_drain_with_no_named_model_records_no_model(
         git_repo: Path, tmp_path: Path, scripts, state: Path, launches):
     _review_drain(git_repo, tmp_path, scripts, state, adapter="claude")
-    assert launches and all(p == {"enrolment_code": "WORKER-UNTIL", "vendor": "anthropic"}
-                            for p in launches), launches
+    assert launches and all(p == {"enrolment_code": "WORKER-UNTIL", "vendor": "anthropic",
+                                  "host": "test-host"} for p in launches), launches
 
 
 def _launch(model=""):
@@ -69,7 +76,8 @@ def _launch(model=""):
     # The caller's choice carries the tier it asked for, and is sent whole.
     ({"vendor": "anthropic", "model": "opus", "tier": "s", "effort": "high"}, "opus",
      {"vendor": "anthropic", "model": "opus", "tier": "s", "effort": "high"}),
-    # Nothing known: nothing recorded, so the server keeps `undeclared`.
+    # Nothing known: nothing recorded, so the server keeps `undeclared`. A seat merely
+    # redeemed here (no declaration) is not a launch this supervisor records (GRPH-3348).
     (None, "", None),
 ])
 def test_what_is_recorded(declare, model, want):
@@ -78,6 +86,37 @@ def test_what_is_recorded(declare, model, want):
     seat = replace(Seat(code="W-1", server_url="", api_key="k", review_only=True), declare=declare)
     supervisor._record_seat_launch(client, seat, _launch(model))
     assert seen == ([] if want is None else [("W-1", want)])
+
+
+def test_the_client_records_this_machine_even_with_nothing_else_known(monkeypatch):
+    """GRPH-3348: the launching process knows its machine. An empty declaration still posts a
+    host, so a child that registers without one is stored on the host it ran on."""
+    import socket
+
+    from gbfleet.client import Graphban
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "  box-7 \n")
+    seen: list[dict] = []
+    client = Graphban(base_url="http://gb.invalid", api_key="k")
+    monkeypatch.setattr(client, "_post",
+                        lambda path, payload, **kw: seen.append((path, dict(payload))) or {})
+    client.post_seat_launch("W-1", {})
+    assert seen == [(SEAT_LAUNCHES_PATH, {"enrolment_code": "W-1", "host": "box-7"})]
+
+
+def test_an_unreadable_hostname_is_left_out_not_guessed(monkeypatch):
+    """GRPH-3348: a host that cannot be read is not recorded — never a placeholder."""
+    import socket
+
+    from gbfleet.client import Graphban
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "   ")
+    seen: list[dict] = []
+    client = Graphban(base_url="http://gb.invalid", api_key="k")
+    monkeypatch.setattr(client, "_post",
+                        lambda path, payload, **kw: seen.append((path, dict(payload))) or {})
+    client.post_seat_launch("W-1", {"vendor": "anthropic"})
+    assert seen == [(SEAT_LAUNCHES_PATH, {"enrolment_code": "W-1", "vendor": "anthropic"})]
 
 
 def test_up_declares_the_model_it_was_given(git_repo: Path, tmp_path: Path, monkeypatch):

@@ -453,6 +453,11 @@ BADGE_FIELDS = ("items_open", "requests_untriaged", "code_nodes", "mcp_tools",
 
 # `groupOutposts` (web/src/features/fleet/outposts.ts): a label like `opus @ mac:wt-2`.
 _LABEL_HOST = re.compile(r"@\s*([^:\s]+)")
+# GRPH-3348: a worktree or line name after `@` (`qwen4-max @ line-86 GRPH-3344`) is not a
+# machine. The label fallback keeps the documented `model @ host[:worktree]` form and reads
+# these as unspecified instead of inventing an outpost per checkout. Kept in step with
+# `outpostHost` in web/src/features/fleet/outposts.ts.
+_WORKTREE_TOKEN = re.compile(r"^(?:line|wt)-\d+$")
 
 
 def outpost_host(capabilities_host: object, label: str | None) -> str:
@@ -460,7 +465,8 @@ def outpost_host(capabilities_host: object, label: str | None) -> str:
     if isinstance(capabilities_host, str) and capabilities_host.strip():
         return capabilities_host.strip()
     match = _LABEL_HOST.search(label or "")
-    return match.group(1).strip() if match else ""
+    token = match.group(1).strip() if match else ""
+    return "" if _WORKTREE_TOKEN.match(token) else token
 
 
 def badge_counts(db: Session, project_id: str) -> dict[str, int]:

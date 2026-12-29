@@ -1493,7 +1493,10 @@ def _record_seat_launch(client: Graphban, seat: Seat, launch: Launch) -> None:
     The instruction asks the child to repeat it, and a child that does not left its sign-offs
     reading `model undeclared`. `seat.declare` is what the caller chose, tier included; a
     seat without one is read off the launch when that names a model. With neither, nothing is
-    known here and nothing is recorded.
+    known here and nothing is recorded. The host rides along on every post (GRPH-3348): the
+    client adds this machine, so a launched child carries it even when it declares none. A
+    seat merely REDEEMED here (an outside reviewer's `gbfleet up`, no declaration) posts
+    nothing — its launch was recorded by the minter, and its seat key cannot reach this route.
     """
     launched = dict(seat.declare or {})
     if launch.model and launched.get("model") != launch.model:

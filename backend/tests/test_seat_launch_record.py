@@ -107,6 +107,39 @@ def test_a_failover_replaces_the_record_and_registration_closes_it(client, wave)
     assert _caps(client, wave["setup"], kid["agent_id"]) == second
 
 
+def test_the_host_the_child_never_said_is_stored_and_outlives_its_run(client, wave):
+    """GRPH-3348: the launching program records its machine, so a child that registers without
+    a host still has one — and it stays readable after the child stops, not only while live."""
+    from app.services import projects as proj_svc
+
+    code = wave["mint"]()
+    assert _launch(client, wave["setup"], code, host="box-9").status_code == 200
+    # The child says nothing about its host, and labels itself with a worktree, not a machine.
+    kid = _ok(client, wave["setup"], "register_agent", {
+        "enrolment_code": code, "label": "qwen4-max @ line-86 GRPH-3344"})
+    caps = _caps(client, wave["setup"], kid["agent_id"])
+    assert caps["host"] == "box-9"
+    # The recorded host wins over the worktree-shaped label, on the server's grouping rule.
+    assert proj_svc.outpost_host(caps.get("host"), "qwen4-max @ line-86 GRPH-3344") == "box-9"
+    # A later roster read (the child may since have gone offline) still names the host: it is
+    # stored on the agent row, not derived from a live claim.
+    assert _caps(client, wave["setup"], kid["agent_id"])["host"] == "box-9"
+
+
+def test_a_launch_with_no_host_leaves_the_child_unspecified_not_guessed(client, wave):
+    """GRPH-3348: a worktree name in the label is not a host. With no recorded host the agent
+    reads as unspecified, never as the checkout it ran in."""
+    from app.services import projects as proj_svc
+
+    code = wave["mint"]()
+    assert _launch(client, wave["setup"], code, vendor="anthropic").status_code == 200
+    kid = _ok(client, wave["setup"], "register_agent", {
+        "enrolment_code": code, "label": "qwen4-max @ line-86 GRPH-3344"})
+    caps = _caps(client, wave["setup"], kid["agent_id"])
+    assert "host" not in caps
+    assert proj_svc.outpost_host(caps.get("host"), "qwen4-max @ line-86 GRPH-3344") == ""
+
+
 def test_a_seat_a_person_issued_takes_the_record_from_their_planner_key_only(client, auth, wave):
     made = client.post("/api/fleet/seats", headers=auth, json={
         "project_id": wave["proj"], "roles": ["worker"], "wave": "wave-1"})

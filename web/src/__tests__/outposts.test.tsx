@@ -44,6 +44,26 @@ describe("groupOutposts", () => {
     expect(outpostHost(agent({ label: "opus" }))).toBe("");
   });
 
+  // GRPH-3348: a worktree or line name after @ is a checkout, not a machine.
+  it("does not read a worktree or line name in the label as a host", () => {
+    expect(outpostHost(agent({ label: "qwen4-max @ line-86 GRPH-3344" }))).toBe("");
+    expect(outpostHost(agent({ label: "opus @ wt-2" }))).toBe("");
+    // A recorded host still wins over a worktree-shaped label.
+    expect(outpostHost(agent({ label: "qwen4-max @ line-86", capabilities: { host: "box-9" } })))
+      .toBe("box-9");
+    // The documented form still reads the host before the colon, or the bare host.
+    expect(outpostHost(agent({ label: "opus @ mac:wt-2" }))).toBe("mac");
+    expect(outpostHost(agent({ label: "opus-5 @ macbook" }))).toBe("macbook");
+  });
+
+  it("groups a worktree-labelled agent with no host under unspecified, not its checkout", () => {
+    const posts = groupOutposts([
+      agent({ id: "1", key: "A1", label: "qwen4-max @ line-86 GRPH-3344" }),
+    ]);
+    expect(posts.map((p) => p.host)).toEqual(["unspecified"]);
+    expect(posts[0].specified).toBe(false);
+  });
+
   // GRPH-2411: each host shows the drains it serves and the seats it holds now.
   it("puts each drain a host serves on that host, with its seats, even with no roster agent", () => {
     const posts = groupOutposts(

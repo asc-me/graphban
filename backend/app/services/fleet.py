@@ -8043,7 +8043,9 @@ def consume_enrolment(db: Session, *, code: str, project_id: str, api_key) -> En
 
 
 #: The capability fields a supervisor may record for the child it launches (GRPH-3117).
-LAUNCH_FIELDS = ("vendor", "model", "tier", "effort")
+#: `host` is GRPH-3348: the launching program knows its machine, so the child's registration
+#: carries it even when the child never declares one.
+LAUNCH_FIELDS = ("vendor", "model", "tier", "effort", "host")
 
 
 def _key_minted_seat(db: Session, api_key, seat: Enrolment) -> bool:
