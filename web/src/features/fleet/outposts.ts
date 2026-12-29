@@ -112,12 +112,27 @@ function capString(caps: Record<string, unknown> | undefined, key: string): stri
   return typeof value === "string" ? value.trim() : "";
 }
 
-/** Host this agent registered from. Empty is unspecified — never localhost-by-default. */
+/** The folder an agent registered from: the last part of its worktree path. */
+function worktreeName(worktree: string | null | undefined): string {
+  const match = /([^/\\]+)[/\\]*$/.exec(worktree || "");
+  return match ? match[1] : "";
+}
+
+/** Host this agent registered from. Empty is unspecified — never localhost-by-default.
+ *  GRPH-3348: a worktree or line name after `@` (`qwen4-max @ line-86 GRPH-3344`) is not a
+ *  machine; it reads as unspecified. So does the folder the agent registered from, whatever
+ *  it is called (`wave-1`, `watch-review-ready-GRPH-3336-1`, `line-89-bounce`). The
+ *  documented `opus @ mac:wt-2` keeps `mac`: the colon says it was written as a host.
+ *  Kept in step with `outpost_host` in backend/app/services/projects.py. */
 export function outpostHost(agent: FleetAgent): string {
   const fromCaps = capString(agent.capabilities, "host");
   if (fromCaps) return fromCaps;
-  const match = /@\s*([^:\s]+)/.exec(agent.label || "");
-  return match ? match[1].trim() : "";
+  const match = /@\s*([^:\s]+)(:?)/.exec(agent.label || "");
+  const token = match ? match[1] : "";
+  // gbfleet also names reviewer worktrees review-<item key>-<slot>, e.g. review-GRPH-3336-1.
+  if (/^(?:line|wt|review-[A-Za-z][A-Za-z0-9]{1,3}-\d+)-\d+$/.test(token)) return "";
+  if (token && match && !match[2] && token === worktreeName(agent.worktree)) return "";
+  return token;
 }
 
 export function outpostAgent(agent: FleetAgent): OutpostAgent {

@@ -97,6 +97,24 @@ def test_only_the_minters_key_may_record_a_launch(client, wave):
     assert _caps(client, wave["setup"], kid["agent_id"]) == {}
 
 
+def test_a_host_only_post_keeps_a_model_already_recorded(client, wave):
+    """GRPH-3348: a literal-command launch posts only the host. That fills the machine
+    in and leaves the vendor, model, tier and effort the minter already stored."""
+    code = wave["mint"]()
+    assert _launch(client, wave["setup"], code, **LAUNCHED, effort="high").status_code == 200
+    got = _launch(client, wave["setup"], code, host="box-9")
+    assert got.status_code == 200
+    assert got.json()["launched"] == {**LAUNCHED, "effort": "high", "host": "box-9"}
+    again = _launch(client, wave["setup"], code, host="box-10")
+    assert again.json()["launched"] == {**LAUNCHED, "effort": "high", "host": "box-10"}
+    # An empty body is not a way to clear the record.
+    empty = _launch(client, wave["setup"], code)
+    assert empty.json()["launched"] == {**LAUNCHED, "effort": "high", "host": "box-10"}
+    kid = _ok(client, wave["setup"], "register_agent", {"enrolment_code": code})
+    assert _caps(client, wave["setup"], kid["agent_id"]) == {
+        **LAUNCHED, "effort": "high", "host": "box-10"}
+
+
 def test_a_failover_replaces_the_record_and_registration_closes_it(client, wave):
     code = wave["mint"]()
     _launch(client, wave["setup"], code, **LAUNCHED, effort="high")
@@ -105,6 +123,39 @@ def test_a_failover_replaces_the_record_and_registration_closes_it(client, wave)
     kid = _ok(client, wave["setup"], "register_agent", {"enrolment_code": code})
     assert _launch(client, wave["setup"], code, **LAUNCHED).status_code == 409
     assert _caps(client, wave["setup"], kid["agent_id"]) == second
+
+
+def test_the_host_the_child_never_said_is_stored_and_outlives_its_run(client, wave):
+    """GRPH-3348: the launching program records its machine, so a child that registers without
+    a host still has one — and it stays readable after the child stops, not only while live."""
+    from app.services import projects as proj_svc
+
+    code = wave["mint"]()
+    assert _launch(client, wave["setup"], code, host="box-9").status_code == 200
+    # The child says nothing about its host, and labels itself with a worktree, not a machine.
+    kid = _ok(client, wave["setup"], "register_agent", {
+        "enrolment_code": code, "label": "qwen4-max @ line-86 GRPH-3344"})
+    caps = _caps(client, wave["setup"], kid["agent_id"])
+    assert caps["host"] == "box-9"
+    # The recorded host wins over the worktree-shaped label, on the server's grouping rule.
+    assert proj_svc.outpost_host(caps.get("host"), "qwen4-max @ line-86 GRPH-3344") == "box-9"
+    # A later roster read (the child may since have gone offline) still names the host: it is
+    # stored on the agent row, not derived from a live claim.
+    assert _caps(client, wave["setup"], kid["agent_id"])["host"] == "box-9"
+
+
+def test_a_launch_with_no_host_leaves_the_child_unspecified_not_guessed(client, wave):
+    """GRPH-3348: a worktree name in the label is not a host. With no recorded host the agent
+    reads as unspecified, never as the checkout it ran in."""
+    from app.services import projects as proj_svc
+
+    code = wave["mint"]()
+    assert _launch(client, wave["setup"], code, vendor="anthropic").status_code == 200
+    kid = _ok(client, wave["setup"], "register_agent", {
+        "enrolment_code": code, "label": "qwen4-max @ line-86 GRPH-3344"})
+    caps = _caps(client, wave["setup"], kid["agent_id"])
+    assert "host" not in caps
+    assert proj_svc.outpost_host(caps.get("host"), "qwen4-max @ line-86 GRPH-3344") == ""
 
 
 def test_a_seat_a_person_issued_takes_the_record_from_their_planner_key_only(client, auth, wave):

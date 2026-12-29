@@ -1411,7 +1411,10 @@ so its tests are code nobody here has read. A git worktree is not enough isolati
   (`gbfleet-outside-reviewer:latest`) carries Python and `gbfleet`; build it yourself. The
   container's root is read-only, so the two places `gbfleet up` writes are mounts: the checkout
   (`/work`) and a workspace beside it (`/ws`, named with `--workspace`), where the reviewer's
-  worktree is cut. Both are deleted when the review ends.
+  worktree is cut. Both are deleted when the review ends. The watcher records the reviewer's
+  model and its own machine against the seat before it makes the container, and passes
+  `GBFLEET_LAUNCH_RECORDED=1`: the container's `gbfleet up` then does not post the launch,
+  which its key cannot reach and its hostname would get wrong.
 - **Linux hosts only.** A watcher on Windows refuses an outside review before a seat is minted
   and says so on the item: the reviewer runs as the watcher's uid, the seat file is 0600, and
   the mount checks read POSIX paths.

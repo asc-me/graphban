@@ -1193,12 +1193,13 @@ class SeatLaunchIn(BaseModel):
     model: str | None = Field(default=None, max_length=128)
     tier: str | None = Field(default=None, max_length=32)
     effort: str | None = Field(default=None, max_length=32)
+    host: str | None = Field(default=None, max_length=128)
 
 
 @router.post("/seat-launches")
 def post_seat_launch(body: SeatLaunchIn, db: Session = Depends(get_db),
                      key: ApiKey = Depends(get_agent_key)):
-    """The vendor, model and tier `gbfleet` launches on a seat, before its child registers.
+    """The vendor, model, tier and host `gbfleet` launches on a seat, before its child registers.
 
     Authenticated by the key, like `/attempts`, and only the key of the seat's minter: any
     other caller gets the 404 an unknown code gets. A seat already registered on is 409.
