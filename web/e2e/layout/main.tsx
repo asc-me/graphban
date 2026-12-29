@@ -128,11 +128,22 @@ function harnessReport(): HarnessReport {
 const view = new URLSearchParams(location.search).get("view");
 
 /**
+ * `?view=markdown-table` (GRPH-3303): a table wider than a 375px phone, with a citation
+ * in a cell. markdown-table.play.ts measures that the table's own box scrolls and the
+ * page does not. Verdicts are supplied, so no request is made.
+ *
  * `?view=mermaid-contrast` (GRPH-3306): a state and an ER diagram — the two kinds the
  * canvas does not draw — on the app's dark page, so a Playwright test can measure the
  * ink Mermaid actually paints. The ER fence carries all three cardinality marks
  * (||, o{, |{), attribute rows and three entities, so every mark kind is measured.
  */
+const WIDE_TABLE = [
+  "| Stage | Owner | Input | Output | Tooling | Notes |",
+  "| --- | --- | --- | --- | --- | --- |",
+  "| Specification drafts | @item:GRPH-1 | a long input description | a long output description | graphban canvas editor | keeps every citation resolvable |",
+  "| Acceptance walk | reviewer | the built slices | a signed verdict | the tracker and the PRD reader | runs last, on real data |",
+].join("\n");
+
 const MERMAID_CONTRAST_SOURCE = [
   "```mermaid",
   "stateDiagram-v2",
@@ -157,7 +168,11 @@ const MERMAID_CONTRAST_SOURCE = [
 ].join("\n");
 
 createRoot(document.getElementById("root")!).render(
-  view === "mermaid-contrast" ? (
+  view === "markdown-table" ? (
+    <main className="p-4">
+      <Markdown source={WIDE_TABLE} citationVerdicts={{ "@item:GRPH-1": { resolved: true } }} />
+    </main>
+  ) : view === "mermaid-contrast" ? (
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <MemoryRouter initialEntries={["/p/CP/prds/documents/DOC-1"]}>
         <main className="p-6">
