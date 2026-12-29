@@ -927,9 +927,11 @@ def set_project_decider_roles(db: Session, project_id: str, roles: dict) -> Proj
     """Replace the project's per-job decider pointers. `{}` clears them (inherit).
 
     While Offline is in effect a NEW model pointer is refused with a message naming
-    Offline (GRPH-3336) — it would be stored and silently never called. A `tier_scorer`
-    pointer is arithmetic inside the server and stays allowed, and a pointer already
-    stored is carried, not re-chosen (so pointing a scorer keeps the other roles)."""
+    Offline (GRPH-3336) — it would be stored and silently never called. The model is
+    `head or cred.model` (`_from_decider_credential`), so a changed head on the same
+    credential is a new choice too. A `tier_scorer` pointer is arithmetic inside the
+    server and stays allowed, and a pointer already stored is carried, not re-chosen
+    (so pointing a scorer keeps the other roles)."""
     project = db.get(Project, project_id)
     if project is None:
         raise LookupError(project_id)
@@ -941,14 +943,20 @@ def set_project_decider_roles(db: Session, project_id: str, roles: dict) -> Proj
             cred_id = entry.get("credential_id") or ""
             if not cred_id or cred_id == DECIDER_ROLE_NONE:
                 continue
-            if (stored.get(role) or {}).get("credential_id") == cred_id:
-                continue
             cred = credential_in_scope(db, cred_id, scope)
-            if cred is not None and cred.kind != "tier_scorer":
-                raise ValueError(
-                    f"Offline is in effect for this project; the {role} decider model would "
-                    "not be called. Choose a model in Setup to turn Offline off first."
-                )
+            if cred is not None and cred.kind == "tier_scorer":
+                continue
+            prior = stored.get(role) or {}
+            cred_model = cred.model if cred is not None else ""
+            # Same credential and same effective model is the stored pointer, not a new choice.
+            if ((prior.get("credential_id") or "") == cred_id
+                    and ((prior.get("head") or "") or cred_model)
+                    == ((entry.get("head") or "") or cred_model)):
+                continue
+            raise ValueError(
+                f"Offline is in effect for this project; the {role} decider model would "
+                "not be called. Choose a model in Setup to turn Offline off first."
+            )
     project.decider_roles = cleaned
     db.commit()
     db.refresh(project)

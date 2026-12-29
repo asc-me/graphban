@@ -645,6 +645,66 @@ def test_setting_a_decider_model_while_offline_is_refused(db, project):
     assert db.get(Project, "p1").decider_credential_id is None
 
 
+def test_changing_a_decider_head_while_offline_is_refused(db, project):
+    """Same credential, new head is a new model: `_from_decider_credential` uses
+    `head or cred.model`. Skipping on credential_id alone saved the change silently."""
+    decider = _credential(db, "cred_dec", kind="systemone", model="head-1")
+    decider.state = "valid"
+    db.commit()
+    platform_svc.set_project_decider_roles(
+        db, "p1", {"memory.decide": {"credential_id": decider.id, "head": "head-1"}})
+    _choose_offline(db)
+
+    with pytest.raises(ValueError, match="Offline"):
+        platform_svc.set_project_decider_roles(
+            db, "p1", {"memory.decide": {"credential_id": decider.id, "head": "head-2"}})
+
+    stored = db.get(Project, "p1").decider_roles["memory.decide"]
+    assert stored["credential_id"] == decider.id
+    assert stored["head"] == "head-1"
+
+
+def test_changing_a_decider_head_while_offline_is_refused_over_rest(client, auth, db):
+    """PUT /credentials/decider-roles uses the same setter; a changed head is a 422."""
+    pid = client.post("/api/projects", json={"name": "OfflineHead"}, headers=auth).json()["id"]
+    project = db.get(Project, pid)
+    cred = Credential(id="cred_rest_head", kind="systemone", model="head-1",
+                      api_key=secrets.encrypt("sk-live"), label="dec", org_id=project.org_id)
+    cred.state = "valid"
+    db.add(cred)
+    db.commit()
+    r = client.put(f"/api/platform/credentials/decider-roles?project_id={pid}",
+                   json={"roles": {"memory.decide": {"credential_id": cred.id, "head": "head-1"}}},
+                   headers=auth)
+    assert r.status_code == 200
+    assert client.post(f"/api/projects/{pid}/setup/confirm",
+                       json={"decision": "offline"}, headers=auth).status_code == 200
+
+    r = client.put(f"/api/platform/credentials/decider-roles?project_id={pid}",
+                   json={"roles": {"memory.decide": {"credential_id": cred.id, "head": "head-2"}}},
+                   headers=auth)
+
+    assert r.status_code == 422
+    assert "Offline" in r.json()["detail"]
+    assert db.get(Project, pid).decider_roles["memory.decide"]["head"] == "head-1"
+
+
+def test_an_unchanged_decider_pointer_with_head_while_offline_is_allowed(db, project):
+    decider = _credential(db, "cred_dec", kind="systemone", model="head-1")
+    decider.state = "valid"
+    db.commit()
+    platform_svc.set_project_decider_roles(
+        db, "p1", {"memory.decide": {"credential_id": decider.id, "head": "head-1"}})
+    _choose_offline(db)
+
+    platform_svc.set_project_decider_roles(
+        db, "p1", {"memory.decide": {"credential_id": decider.id, "head": "head-1"}})
+
+    stored = db.get(Project, "p1").decider_roles["memory.decide"]
+    assert stored["credential_id"] == decider.id
+    assert stored["head"] == "head-1"
+
+
 def test_an_unchanged_pointer_carried_while_offline_is_allowed(db, project):
     cred = _credential(db, "cred_role")
     platform_svc.set_project_roles(db, "p1", {"memory.judge": {"credential_id": cred.id}})
