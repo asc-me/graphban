@@ -18,6 +18,7 @@ from . import drain_outcome as outcome_mod
 from . import github_rate
 from . import observe
 from . import waits as wait_mod
+from . import watcher as watcher_mod
 from .client import (Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed,
                      is_restarting)
 from .tiers import TierTable
@@ -707,6 +708,13 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
     rows = got.get("results") if isinstance(got, dict) else None
     if not isinstance(rows, list):
         raise ToolFailed("search_items", "error", "PRD listing carried no results list")
+    # attach_to_claim parks the work on a separate decision item. Index the open
+    # person waits first so the dependent can precede its blocker in the listing.
+    person_wait_ids = {
+        str(row["id"]) for row in rows
+        if isinstance(row, dict) and row.get("id") and row.get("status") == "blocked"
+        and watcher_mod.person_wait(row) in PERSON_WAIT_TAGS
+    }
     items = []
     unread: list[dict] = []
     for row in rows:
@@ -715,6 +723,8 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
         status = str(row.get("status") or "")
         tags = set(row.get("tags") or [])
         item_id = str(row.get("id") or "")
+        blocker = str(row.get("blocker") or "")
+        blocked_on_person = status == "blocked" and blocker in person_wait_ids
         ready = status == "next" and not row.get("blocker")
         if ready and item_id:
             # GRPH-1942. `blocker` is free text; a dependency link never sets it. An item
@@ -731,8 +741,8 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
             walk=bool(tags & {"walk", "planner-only"}),
             ready=ready,
             live=bool(holder),
-            blocker=str(row.get("blocker") or ""),
-            parked=bool(tags & PERSON_WAIT_TAGS),
+            blocker=blocker,
+            parked=bool(tags & PERSON_WAIT_TAGS) or blocked_on_person,
             missing=_missing_for_build(row) if status != "done" else (),
             held_by=holder,
             ci_red=outcome_mod.ci_red_on_head(row) if status == "review" else ""))
