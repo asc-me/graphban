@@ -913,7 +913,8 @@ function ProjectModelReading({ projectId }: { projectId: string }) {
         <>
           Answers for this project: <span className="text-fg">{answering.label || answering.id}</span>{" "}
           <span className="font-mono text-[10.5px]">{answering.model}</span>
-          {answering.source === "deployment" && " (deployment default)"}.
+          {answering.source === "deployment" && " (deployment default)"}
+          {answering.source === "fallback" && " (fallback)"}.
         </>
       ) : (
         "No chat model is selected. The offline stub answers this project."

@@ -386,7 +386,7 @@ export interface ProjectSetup {
   offline: boolean;
   /** Primary chat model selected by the server, including any project override. */
   chat?: Pick<ScopeDefaultCredential, "id" | "label" | "kind" | "model"> & {
-    source: "project" | "deployment";
+    source: "project" | "deployment" | "fallback";
   } | null;
   steps: SetupStep[];
   onboarding: Onboarding | null;

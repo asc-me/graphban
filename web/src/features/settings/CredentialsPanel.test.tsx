@@ -144,10 +144,12 @@ vi.mock("@/lib/api", () => ({
     projectSetup: vi.fn(async (projectId: string) => {
       const project = projectList.find((p) => p.id === projectId);
       const own = state.credentials.find((c) => c.id === project?.credential_id && c.state !== "unreachable");
-      const selected = own ?? state.credentials.find((c) => c.is_default);
+      const dflt = state.credentials.find((c) => c.is_default);
+      const fallback = state.credentials.find((c) => c.is_fallback && c.state !== "unreachable");
+      const selected = own ?? (dflt?.state === "unreachable" ? undefined : dflt) ?? fallback ?? dflt;
       const chat = !setupOffline && selected ? {
         id: selected.id, label: selected.label, kind: selected.kind,
-        source: own ? "project" : "deployment",
+        source: own ? "project" : selected === dflt ? "deployment" : "fallback",
         model: (own && project?.model_override) || selected.model,
       } : null;
       return { project_id: projectId, offline: setupOffline, steps: [], onboarding: null, chat };
@@ -1061,6 +1063,17 @@ describe("what answers this project (GRPH-3320)", () => {
     const reading = await screen.findByTestId("project-model-reading");
     expect(reading).toHaveTextContent("Primary claude-x (deployment default)");
     expect(reading).not.toHaveTextContent("Own");
+  });
+
+  it("labels the answering fallback when the default is unreachable", async () => {
+    state.credentials = [
+      cred({ is_default: true, state: "unreachable" }),
+      cred({ id: "fb", is_fallback: true, label: "Backup", model: "claude-fallback" }),
+    ];
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent("Backup claude-fallback (fallback)");
+    expect(reading).not.toHaveTextContent("deployment default");
   });
 
   it("says the stub answers when nothing is configured", async () => {

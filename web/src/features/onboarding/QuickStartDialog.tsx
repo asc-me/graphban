@@ -75,7 +75,7 @@ import {
 type Where = "this_computer" | "dedicated_server";
 /** The three base choices, plus one per harness this server detects (GRPH-2096), plus the
  *  scope's default credential first when one is set (GRPH-2119). */
-type ModelChoice = "offline" | "ollama" | "claude" | HarnessId | DefaultId;
+type ModelChoice = "current" | "offline" | "ollama" | "claude" | HarnessId | DefaultId;
 type Screen = QsStep | "finish" | "welcome" | "sections" | "concepts" | "prompts";
 
 /** Guides Help can open the dialog on directly (GRPH-1512). */
@@ -1344,14 +1344,16 @@ function ModelStep({
   const servingChoice: ModelChoice | null =
     serving?.kind === "ollama" ? "ollama" : serving?.kind === "anthropic" ? "claude" : servingHarness;
   const ownPointer = chat ? chat.source === "project" : credentials.some((c) => c.used_by.includes(projectId));
-  // A harness is never preselected unless it is already what serves this project. Offline
-  // IN EFFECT (GRPH-3320 — the server only reports a choice made under the new semantics)
-  // and the project's own credential both outrank the default it would inherit.
-  const initial: ModelChoice = offline
-    ? "offline"
-    : defaultChoice && !ownPointer
-      ? DEFAULT_CHOICE
-      : (servingChoice ?? "offline");
+  // A fallback is already answering, and some saved providers have no setup form here.
+  // In either case Next can keep the current model without changing the project's choices.
+  const inheritDefault = defaultChoice && !ownPointer && chat?.source !== "fallback";
+  const missingHarness = servingHarness && !harnesses.some((h) => h.id === servingHarness);
+  const keepCurrent = chat && !offline && !inheritDefault &&
+    (chat.source === "fallback" || !servingChoice || missingHarness);
+  let initial: ModelChoice = servingChoice ?? "offline";
+  if (offline) initial = "offline";
+  else if (inheritDefault) initial = DEFAULT_CHOICE;
+  else if (keepCurrent) initial = "current";
   // `null` until the person picks: the scope default loads after the step mounts.
   const [picked, setChoice] = React.useState<ModelChoice | null>(null);
   const choice: ModelChoice = picked ?? initial;
@@ -1365,10 +1367,11 @@ function ModelStep({
 
   React.useEffect(() => {
     const first: ModelChoice[] = defaultChoice ? [DEFAULT_CHOICE] : [];
+    if (keepCurrent) first.push("current");
     const ids: ModelChoice[] = [...first, "offline", "ollama", "claude", ...harnesses.map((h) => h.id)];
-    const labels = [...(defaultChoice ? ["DEFAULT"] : []), ...MODEL_BRANCHES, ...harnesses.map((h) => h.sub.toUpperCase())];
+    const labels = [...first.map((id) => id.toUpperCase()), ...MODEL_BRANCHES, ...harnesses.map((h) => h.sub.toUpperCase())];
     onPick?.({ labels, sel: Math.max(0, ids.indexOf(choice)) });
-  }, [choice, defaultChoice, harnesses, onPick]);
+  }, [choice, defaultChoice, keepCurrent, harnesses, onPick]);
 
   function pick(v: string) {
     setChoice(v as ModelChoice);
@@ -1475,6 +1478,7 @@ function ModelStep({
         <p className="mt-1 text-[12px] text-muted" data-testid="qs-current-model">
           Current model: {chat.model || chat.label || chat.kind}
           {chat.source === "deployment" && " (deployment default)"}
+          {chat.source === "fallback" && " (fallback)"}
         </p>
       )}
       <fieldset className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -1497,6 +1501,16 @@ function ModelStep({
               </span>
             )}
           </Choice>
+        )}
+        {keepCurrent && (
+          <Choice
+            name="qs-model"
+            value="current"
+            checked={choice === "current"}
+            onChange={pick}
+            title="Keep current model"
+            sub={chat.model || chat.label || chat.kind}
+          />
         )}
         <Choice name="qs-model" value="offline" checked={choice === "offline"} onChange={pick} title="Offline" sub="Stub">
           <span className="mt-1 block text-[11.5px] text-faint">Runs as is. Chat is canned and nothing gets graded.</span>

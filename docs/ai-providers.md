@@ -90,9 +90,10 @@ credential, else the scope default) until someone chooses Offline again. A choic
 the new semantics records `offline_chosen_at` beside the flag, and only a stamped choice is
 in effect. Quick start and Settings show Offline only when it is in effect, and otherwise
 show the primary chat model from `GET /api/projects/{id}/setup`. This includes the project's
-model override when its credential is usable. When the project credential is unreachable
-it is the scope default, or the marked fallback when the default is unusable too
-(GRPH-3326).
+model override when its credential is usable. When the default is missing or unreachable
+and the marked fallback answers, both panels label it **fallback** (GRPH-3326). In Quick
+start, Next keeps a saved provider such as OpenAI or an active fallback unless you choose
+another option.
 
 Offline does **not** cover embeddings or the decider: embedding stays the deploy-time
 `EMBED_PROVIDER` setting (its dimension is fixed in the schema), and decider resolution is

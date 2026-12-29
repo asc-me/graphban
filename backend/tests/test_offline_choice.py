@@ -355,27 +355,33 @@ def test_offline_stays_out_of_the_chain_an_unreachable_pointer_would_walk(db, pr
     assert platform_svc.chat_reading(db, "p1") is None
 
 
-def test_the_reading_names_the_fallback_when_the_default_is_unusable(db, project):
+def test_the_reading_names_the_fallback_when_the_default_is_unusable(client, auth, db):
     """Settings and Quick start show the model that answers. With the default unreachable
     and a usable fallback marked, that is the fallback (GRPH-3326) — the reading and the
     resolver must agree, on a bare-flag project too."""
+    pid = client.post("/api/projects", json={"name": "FallbackReading"}, headers=auth).json()["id"]
+    project = db.get(Project, pid)
     default, fallback = _scope_default_and_fallback(db)
     default.state = "unreachable"
     _bare_flag(db, project)
 
-    resolved = platform_svc.resolve_chat(db, "p1")
-    reading = platform_svc.chat_reading(db, "p1")
+    resolved = platform_svc.resolve_chat(db, pid)
+    setup = client.get(f"/api/projects/{pid}/setup", headers=auth).json()
+    assert setup["offline"] is False
+    reading = setup["chat"]
 
     assert resolved.credential_id == fallback.id
     assert resolved.fell_back_from == default.id
     assert reading["id"] == fallback.id and reading["model"] == "claude-fallback"
-    assert reading["source"] == resolved.source == "deployment"
+    assert reading["source"] == resolved.source == "fallback"
 
     # No usable fallback: the unreachable default stays visible in both.
     fallback.state = "unreachable"
     db.commit()
-    assert platform_svc.resolve_chat(db, "p1").credential_id == default.id
-    assert platform_svc.chat_reading(db, "p1")["id"] == default.id
+    assert platform_svc.resolve_chat(db, pid).credential_id == default.id
+    reading = client.get(f"/api/projects/{pid}/setup", headers=auth).json()["chat"]
+    assert reading["id"] == default.id
+    assert reading["source"] == "deployment"
 
 
 # ---- what Offline does NOT cover -----------------------------------------------------------

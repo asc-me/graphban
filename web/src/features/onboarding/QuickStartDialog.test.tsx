@@ -1486,6 +1486,43 @@ describe("② Model offers the scope's default credential first (GRPH-2119)", ()
     expect(screen.getByRole("radio", { name: /Offline/ })).not.toBeChecked();
   });
 
+  it("keeps the saved OpenAI model on Next even with a team default", async () => {
+    srv.chat = { id: "own", kind: "openai", label: "OpenAI", model: "gpt-4o-mini", source: "project" };
+    srv.scopeDefault = { id: "cred_team", kind: "anthropic", label: "Team Claude", model: "claude-x", state: "valid" };
+    const user = userEvent.setup();
+    await openModel(user);
+    expect(await screen.findByTestId("qs-current-model")).toHaveTextContent("gpt-4o-mini");
+    expect(screen.getByRole("radio", { name: /gpt-4o-mini/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /Offline/ })).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Next →" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Pick a model" })).not.toBeInTheDocument());
+    expect(srv.confirms).toEqual([]);
+    expect(srv.offline).toBe(false);
+  });
+
+  it("records an explicit Offline choice over a saved OpenAI model", async () => {
+    srv.chat = { id: "own", kind: "openai", label: "OpenAI", model: "gpt-4o-mini", source: "project" };
+    const user = userEvent.setup();
+    await openModel(user);
+    await user.click(screen.getByRole("radio", { name: /Offline/ }));
+    await user.click(screen.getByRole("button", { name: "Next →" }));
+    await waitFor(() => expect(srv.confirms).toEqual([{ decision: "offline" }]));
+    expect(srv.offline).toBe(true);
+  });
+
+  it("selects the answering fallback when the deployment default is unreachable", async () => {
+    srv.chat = { id: "fb", kind: "anthropic", label: "Backup", model: "claude-fallback", source: "fallback" };
+    srv.scopeDefault = { id: "down", kind: "anthropic", label: "Team Claude", model: "claude-x", state: "unreachable" };
+    const user = userEvent.setup();
+    await openModel(user);
+    expect(await screen.findByTestId("qs-current-model")).toHaveTextContent("claude-fallback (fallback)");
+    expect(screen.getByRole("radio", { name: /claude-fallback/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /Deployment default/ })).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Next →" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Pick a model" })).not.toBeInTheDocument());
+    expect(srv.confirms).toEqual([]);
+  });
+
   it("with no default, Offline is checked and the base three are all there is", async () => {
     const user = userEvent.setup();
     await openModel(user);

@@ -116,7 +116,8 @@ class Resolved:
     model: str = ""
     credential_id: str = ""
     #: `offline` the project chose Offline and it is in effect (GRPH-3320) · `project` the
-    #: project's credential pointer · `deployment` the scope default · `stub` nothing is
+    #: project's credential pointer · `deployment` the scope default · `fallback` the marked
+    #: fallback selected as primary · `stub` nothing is
     #: configured · `dangling` a pointer was set and did not resolve, and nothing
     #: downstream caught it.
     #:
@@ -550,7 +551,7 @@ def _chat_target(db: Session, project_id: str) -> _ChatTarget:
     default_id = default.id if default is not None else ""
     fallback = _fallback_for(db, scope, default_id)
     if fallback is not None:
-        return _ChatTarget("deployment", fallback, fallback.model,
+        return _ChatTarget("fallback", fallback, fallback.model,
                            wanted or default_id, problem)
     if default is not None:
         return _ChatTarget("deployment", default, default.model, wanted, problem)
