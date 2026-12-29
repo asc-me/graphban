@@ -353,6 +353,9 @@ class ArbiterTryIn(BaseModel):
     #: The version of the question the child ran on, from `wanted` (bounce of GRPH-3110).
     #: Absent (an older watcher): the version the question has when the try is recorded.
     question_version: str = ""
+    #: GRPH-3347 bounce: the launched child's agent id, when the watcher knows it. Absent:
+    #: the server infers the child as an agent registered on this question's arbiter key.
+    agent_id: str = ""
 
 
 def _bearer(authorization: str | None) -> str:
@@ -466,7 +469,8 @@ def record_arbiter_try(project_id: str, body: ArbiterTryIn, db: Session = Depend
     try:
         return rulings_svc.record_try(db, project_id, body.wait, model=body.model,
                                       harness=body.harness, ended=body.ended, detail=body.detail,
-                                      question_version=body.question_version)
+                                      question_version=body.question_version,
+                                      agent_id=body.agent_id)
     except rulings_svc.ArbiterTryRefused as e:
         raise HTTPException(422, str(e)) from e
 

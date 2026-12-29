@@ -4916,8 +4916,8 @@ def item_dict(item: Item) -> dict:
     if item.decision:
         # The agent's question and options, and the answer once given (GRPH-1137). Present
         # only on a decision wait; `notify` bookkeeping stays server-side. Reply-only.
-        from app.services.waits import decision_dict
-        out["decision"] = decision_dict(item)
+        from app.services.waits import decision_read
+        out["decision"] = decision_read(item)
     if item.resolution:
         # Closed as a duplicate or superseded (GRPH-1671): `{kind, of, reason, by, at}`.
         # Present only when set, like `decision`, so a done item that delivered work and one

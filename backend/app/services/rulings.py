@@ -31,7 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Agent, Item, Project, Ruling
+from app.models import Agent, ApiKey, Item, Project, Ruling
 from app.services import waits as waits_svc
 
 KINDS = ("recommend", "decline")
@@ -566,17 +566,44 @@ def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
             "max_tries": MAX_TRIES, "wanted": wanted(db, project.id) if on else []}
 
 
+def _arbiter_agents_for(db: Session, wait: Item) -> set[str]:
+    """Agents that registered on an arbiter key bound to this question: the children the
+    watcher launched for it. A version match alone is not authorship."""
+    key_ids = list(db.scalars(select(ApiKey.id).where(
+        ApiKey.arbiter_question_id == wait.id)).all())
+    if not key_ids:
+        return set()
+    return set(db.scalars(select(Agent.id).where(Agent.api_key_id.in_(key_ids))).all())
+
+
+def _try_owns_ruling(db: Session, wait: Item, row: Ruling, agent_id: str) -> bool:
+    """Whether this try may fill `row`'s empty model/harness (GRPH-3347 bounce).
+
+    The launched child is named by `agent_id` when the caller knows it, else inferred as an
+    agent registered on an arbiter key for this question. An unrelated recommendation keeps
+    its unknowns: the question version identifies the question, not the author."""
+    author = (row.agent_id or "").strip()
+    if not author:
+        return False
+    named = (agent_id or "").strip()
+    if named:
+        return author == named
+    return author in _arbiter_agents_for(db, wait)
+
+
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
-               detail: str = "", question_version: str = "", harness: str = "") -> dict:
+               detail: str = "", question_version: str = "", harness: str = "",
+               agent_id: str = "") -> dict:
     """Record one arbiter child on the question it ran for: its model and harness, the asker's
     model and harness beside them, and how it ended. The last try on a version that left no
     recommendation, and one that never started, also record `decision.arbiter_left_to_person`
     with why.
 
     GRPH-3347: the watcher started the child, so it knows the model and harness it ran on even
-    when the child registered without capabilities. What it names here backfills the
-    recommendation row's empty `model`/`harness` on this version (a value the child declared is
-    kept, never overwritten). `same_model` is True only when both models are known and equal,
+    when the child registered without capabilities. What it names here backfills that child's
+    recommendation row when `model`/`harness` are empty (a value the child declared is kept,
+    never overwritten). A ruling by any other agent on the same version is left as it was.
+    `same_model` is True only when both models are known and equal,
     False when both are known and differ, and None when either is unknown — an unknown is never
     reported as "different".
 
@@ -613,10 +640,11 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
         recommended = _has_ruling(db, wait, version)
         if ended == "exited":
             ended = "recommended" if recommended else "no_recommendation"
-        # GRPH-3347. The watcher's launch facts fill the recommendation's empty model/harness.
+        # GRPH-3347. The watcher's launch facts fill the launched child's empty model/harness.
+        # A ruling by another agent on this version is not this try's to rewrite.
         row = db.scalars(select(Ruling).where(Ruling.item_id == wait.id,
                                               Ruling.question_version == version)).first()
-        if row is not None:
+        if row is not None and _try_owns_ruling(db, wait, row, agent_id):
             if model and not row.model:
                 row.model = model
             if harness and not row.harness:

@@ -404,6 +404,23 @@ def decision_dict(item: Item) -> dict | None:
     return out
 
 
+def decision_read(item: Item) -> dict | None:
+    """The public item-read of a decision wait (GRPH-3347): `decision_dict` plus this version's
+    recommendation and the arbiter's tries, the same facts the Triage row already returns.
+    A detached item (no session) keeps the asker slice; serialization must not raise."""
+    out = decision_dict(item)
+    if out is None:
+        return None
+    from sqlalchemy.orm import object_session
+
+    db = object_session(item)
+    if db is not None:
+        from app.services import rulings as rulings_svc
+
+        out.update(rulings_svc.current_for_person(db, item))
+    return out
+
+
 # ---- Question kinds and subjects (GRPH-3108, P153 "Question kinds and subjects") ---------------
 #
 # A question may name what kind of decision it asks for, and a short `subject` for what it is

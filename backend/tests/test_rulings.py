@@ -1175,8 +1175,9 @@ def test_the_watchers_launch_fills_a_recommendation_the_child_left_blank(db):
                           nothing_recorded=True)["ruling"]
     assert (r["model"], r["harness"]) == (None, None)
     assert r["identity_note"] == "the model and harness were not recorded"
-    # The watcher knows what it launched; the try it records fills the blank row.
-    out = rulings.record_try(db, "core", wait.key, model="opus", harness="claude", ended="exited")
+    # The watcher knows what it launched; the try it records fills the blank row of THAT child.
+    out = rulings.record_try(db, "core", wait.key, model="opus", harness="claude", ended="exited",
+                             agent_id="GRPH-A9")
     assert (out["try"]["model"], out["try"]["harness"]) == ("opus", "claude")
     [filled] = rulings.for_item(db, db.get(Item, wait.id))
     assert (filled["model"], filled["harness"], filled["identity_note"]) == ("opus", "claude", "")
@@ -1191,7 +1192,8 @@ def test_the_watcher_does_not_overwrite_what_the_child_declared(db):
     db.commit()
     rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
                       nothing_recorded=True)
-    rulings.record_try(db, "core", wait.key, model="opus", harness="claude", ended="exited")
+    rulings.record_try(db, "core", wait.key, model="opus", harness="claude", ended="exited",
+                       agent_id="GRPH-A9")
     row = db.query(Ruling).filter(Ruling.item_id == wait.id).one()
     assert (row.model, row.harness) == ("sonnet", "qwen-code")
 
@@ -1213,6 +1215,7 @@ def test_a_question_filed_by_a_registered_agent_snapshots_its_model_and_harness(
     # The REST read carries the same facts, not a second answer.
     rest = client.get(f"/api/items/{wait.key}", headers=auth).json()["decision"]
     assert (rest["asked_by"], rest["asker_model"], rest["asker_harness"]) == (asker, "opus", "claude")
+    assert rest["rulings"] == [] and rest["arbiter_tries"] == []
 
 
 def test_an_asker_that_declared_no_harness_reads_not_recorded(client, auth, db):
@@ -1298,3 +1301,77 @@ def test_a_try_stored_before_this_change_reads_an_unknown_asker_as_not_recorded(
     assert (t["model"], t["asker_model"], t["harness"], t["asker_harness"]) == (
         "opus", None, None, None)
     assert "asker's model" in t["identity_note"] and "harness" in t["identity_note"]
+
+
+def test_the_item_read_returns_a_visible_recommendation_identity(client, auth, db, monkeypatch):
+    """Bounce: GET /api/items/{key} must return the ruling and arbiter identity, not only the
+    asker. A visible recommendation (answer_first=False) carries model and harness."""
+    _, wait = _pair(db)
+    db.add(Agent(id="GRPH-A9", project_id="core", number=9,
+                 capabilities={"vendor": "anthropic", "model": "opus", "harness": "claude"}))
+    db.commit()
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: False)
+    rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                      nothing_recorded=True)
+    rest = client.get(f"/api/items/{wait.key}", headers=auth).json()["decision"]
+    [ruling] = rest["rulings"]
+    assert ruling["hidden"] is False and ruling["answer_first"] is False
+    assert (ruling["model"], ruling["harness"], ruling["agent_id"]) == ("opus", "claude", "GRPH-A9")
+    mcp = items_svc.item_dict(db.get(Item, wait.id))["decision"]
+    [again] = mcp["rulings"]
+    assert (again["model"], again["harness"]) == ("opus", "claude")
+
+
+def test_a_timeout_does_not_fill_an_unrelated_recommendation(client, auth, db, monkeypatch):
+    """Bounce: a watcher timeout must not stamp its launch model onto a recommendation some
+    other agent made. The question version identifies the question, not the author."""
+    _, wait = _pair(db)
+    db.add(Agent(id="GRPH-A9", project_id="core", number=9, capabilities={}))
+    db.commit()
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: False)
+    rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                      nothing_recorded=True)
+    rulings.record_try(db, "core", wait.key, model="opus", harness="claude", ended="timed_out")
+    row = db.query(Ruling).filter(Ruling.item_id == wait.id).one()
+    assert (row.model, row.harness) == ("", "")
+    rest = client.get(f"/api/items/{wait.key}", headers=auth).json()["decision"]
+    [ruling] = rest["rulings"]
+    assert (ruling["model"], ruling["harness"]) == (None, None)
+    assert ruling["identity_note"] == "the model and harness were not recorded"
+    [tried] = rest["arbiter_tries"]
+    assert (tried["model"], tried["harness"], tried["ended"]) == ("opus", "claude", "timed_out")
+
+
+def test_a_try_without_an_agent_id_fills_only_the_launched_arbiter(client, auth, db, monkeypatch):
+    """The watcher may omit agent_id. The server then fills only a recommendation written by
+    an agent registered on this question's arbiter key."""
+    watcher_key = client.post("/api/api-keys", json={
+        "name": "watcher", "project_id": "core", "scopes": ["read", "write", "gate"]},
+        headers=auth).json()["plaintext"]
+    planner = _rpc(client, watcher_key, "register_agent", {
+        "label": "planner", "role_hint": "planner"})["structuredContent"]["agent_id"]
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _arbiter_on(client, auth)
+    seat = _rpc(client, watcher_key, "mint_enrolment", {
+        "agent_id": planner, "role": "worker", "review_only": True})["structuredContent"]
+    minted = client.post("/api/fleet/keys", json={
+        "project_id": "core", "role": "worker", "wave": "arbiter-1",
+        "arbiter_seat": seat["seat_id"], "question": wait.key},
+        headers={"X-API-Key": watcher_key})
+    assert minted.status_code == 201, minted.text
+    child_key = minted.json()["plaintext"]
+    child = _rpc(client, child_key, "register_agent", {
+        "label": "arbiter", "enrolment_code": seat["enrolment_code"],
+        "capabilities": {}})["structuredContent"]["agent_id"]
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: False)
+    rec = _rpc(client, child_key, "recommend_ruling", {
+        "wait": wait.key, "agent_id": child, "option": "postgres",
+        "reason": "r", "nothing_recorded": True})
+    assert not rec.get("isError"), rec
+    rulings.record_try(db, "core", wait.key, model="opus", harness="claude", ended="exited")
+    row = db.query(Ruling).filter(Ruling.item_id == wait.id).one()
+    assert (row.agent_id, row.model, row.harness) == (child, "opus", "claude")
+    rest = client.get(f"/api/items/{wait.key}", headers=auth).json()["decision"]
+    [ruling] = rest["rulings"]
+    assert (ruling["model"], ruling["harness"], ruling["agent_id"]) == ("opus", "claude", child)

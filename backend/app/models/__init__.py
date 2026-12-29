@@ -1117,6 +1117,16 @@ class Item(Base):
         return waits.question_state(session, self)
 
     @property
+    def decision_public(self) -> dict | None:
+        """What GET /api/items returns for a decision wait (GRPH-3347): asker identity plus
+        this version's ruling and arbiter tries. `waits.decision_read` decides."""
+        if not self.decision:
+            return None
+        from app.services import waits
+
+        return waits.decision_read(self)
+
+    @property
     def key(self) -> str:
         """The user-visible key, rendered from the project's CURRENT tag (PRD-13)."""
         return tagging.render(self.project.tag, "item", self.number)

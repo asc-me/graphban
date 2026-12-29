@@ -41,10 +41,13 @@ def _events(db, action):
 def test_question_and_options_ride_the_item_read(db):
     _, wait = _pair(db)
     d = items_svc.item_dict(wait)["decision"]
+    from app.services import rulings as rulings_svc
     assert d == {"question": "Which store?", "options": ["redis", "postgres"],
                  "question_kind": "other",
                  "asked_by": None, "asker_model": None, "asker_harness": None,
-                 "asker_note": "the asking agent was not recorded"}
+                 "asker_note": "the asking agent was not recorded",
+                 "question_version": rulings_svc.question_version(wait),
+                 "rulings": [], "arbiter_tries": [], "arbiter_left_to_person": None}
     assert "wait:decision" in wait.tags
     assert wait in waits.waiting(db, "core")
     feed = {r["id"]: r for r in waits.triage_blockers(db, "core")}
@@ -172,17 +175,22 @@ def test_escalate_writes_one_event_and_emails_the_owner_when_smtp_is_set(db, mon
     assert waits.escalate(db, wait.id)["emailed"] == 0
 
 
-def test_rest_files_answers_and_undoes(client, auth):
+def test_rest_files_answers_and_undoes(client, auth, db):
     made = client.post("/api/items", headers=auth, json={
         "title": "pick", "project_id": "core", "status": "blocked",
         "question": "Which?", "options": ["a", "b"]})
     assert made.status_code == 201, made.text
     body = made.json()
+    wid = body["id"]
+    from app.services import rulings as rulings_svc
+    wait = items_svc.get_item(db, wid)
     assert body["decision"] == {"question": "Which?", "options": ["a", "b"],
                                 "question_kind": "other",
                                 "asked_by": None, "asker_model": None, "asker_harness": None,
-                                "asker_note": "the asking agent was not recorded"}
-    wid = body["id"]
+                                "asker_note": "the asking agent was not recorded",
+                                "question_version": rulings_svc.question_version(wait),
+                                "rulings": [], "arbiter_tries": [],
+                                "arbiter_left_to_person": None}
     assert any(r["id"] == wid and r["decision"] for r in
                client.get("/api/items/blockers?project_id=core", headers=auth).json()["blockers"])
     assert client.post(f"/api/items/{wid}/answer", headers=auth, json={"option": "z"}).status_code == 422
