@@ -15,6 +15,10 @@ the right answer.
 A shard id, an artifact id and the source item of a link decide the same way. The first
 fix covered rendered item and PRD keys only, so `reject_memory(shard_id=…)` still audited
 the sort-order project while the shard it rejected lived in the last one.
+
+A PRD is found the way its handler finds it: inside the caller's projects, where a bare
+number and a stored id another project shares each name one PRD (GRPH-2718). The second
+fix asked `keys.find`, which answers to neither.
 """
 from __future__ import annotations
 
@@ -324,3 +328,85 @@ def test_decide_prd_link_names_the_receiving_side(
     _rpc(client, spanning_key, "decide_prd_link",
          {"link": requested["id"], "decision": "decline", "reason": "not yet"})
     _last_audit(db, "decide_prd_link", last_project)
+
+
+# ── a PRD is found the way its handler finds it (GRPH-2718) ───────────────────
+#
+# The second fix asked `keys.find` which project a `prd_id` names. The handlers ask
+# `prd_svc.get_prd(…, project_ids=<scope>)`, which also answers to a bare number and to a
+# stored id another project holds too. For those two refs the handler read the right PRD
+# and the reply, the audit row and the metering still named the sort-order project.
+
+def _plant_prd(db, project_id, number):
+    """A PRD with a fixed number and a `PRD-<n>` stored id, as the console allocates them."""
+    from app.models import Prd
+    db.add(Prd(id=f"PRD-{number}", number=number, project_id=project_id, title="planted"))
+    db.commit()
+    return f"PRD-{number}"
+
+
+@pytest.fixture()
+def guess(client, spanning_key, last_project):
+    """The project sort order picks for this key. Never the last one."""
+    picked = _call(client, spanning_key, "get_backlog")["resolved_project"]
+    assert picked != last_project
+    return picked
+
+
+def test_get_prd_by_bare_number_names_the_prds_project(
+        client, spanning_key, last_project, db):
+    """`789` is nobody's key, and inside the caller's projects it is one PRD's number."""
+    _plant_prd(db, last_project, 789)
+    out = _call(client, spanning_key, "get_prd", {"prd_id": "789"})
+    assert out["project_id"] == last_project
+    assert out.get("resolved_project", last_project) == last_project
+    assert "resolved_project_note" not in out
+    _last_audit(db, "get_prd", last_project)
+
+
+def test_update_prd_by_a_stored_id_another_project_shares(
+        client, spanning_key, last_project, db):
+    """Two projects hold `PRD-790`, one of them outside this key. Box-wide the id names
+    nothing; inside the key's write scope it names one PRD, and the write lands there."""
+    from app.models import Project
+    from app.services import keys
+
+    db.add(Project(id="aaa-not-ours", name="aaa-not-ours", tag="NOTOURS"))
+    db.commit()
+    stored = _plant_prd(db, last_project, 790)
+    _plant_prd(db, "aaa-not-ours", 790)
+    assert keys.find(db, stored, "prd") is None, "the id has to be ambiguous box-wide"
+
+    out = _call(client, spanning_key, "update_prd", {"prd_id": stored, "title": "renamed"})
+    assert out["project_id"] == last_project
+    assert out.get("resolved_project", last_project) == last_project
+    assert "resolved_project_note" not in out
+    _last_audit(db, "update_prd", last_project)
+
+
+@pytest.mark.parametrize("tool,extra", [
+    ("prd_coverage", {}),
+    ("prd_acceptance", {"view": "completeness"}),
+    ("request_rebaseline", {"reason_type": "learning", "reason": "found on the walk"}),
+    ("submit_verdict", {"outcome": "accepted",
+                        "citations": [{"kind": "intent", "ref": "Goals"}]}),
+    ("close_prd", {"dispositions": []}),
+])
+def test_every_prd_tool_resolves_a_bare_number_like_get_prd(
+        client, spanning_key, last_project, db, tool, extra):
+    """Refused or not, the call was about the PRD in the last project and is audited
+    there. `_rpc`, not `_call`: a draft PRD refuses a verdict, and that is not the point."""
+    _plant_prd(db, last_project, 789)
+    _rpc(client, spanning_key, tool, {"prd_id": "789", **extra})
+    _last_audit(db, tool, last_project)
+
+
+def test_a_number_two_of_the_keys_projects_hold_decides_nothing(
+        client, spanning_key, last_project, guess, db):
+    """Two hits is not a pick (GRPH-2674). The handler refuses the ref, and the refused
+    call stays on the project the key resolved to rather than on either PRD's."""
+    _plant_prd(db, last_project, 791)
+    _plant_prd(db, guess, 791)
+    refused = _rpc(client, spanning_key, "get_prd", {"prd_id": "791"})
+    assert refused.get("isError"), refused
+    _last_audit(db, "get_prd", guess)

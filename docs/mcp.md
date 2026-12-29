@@ -278,6 +278,12 @@ metering name the row's project. Tools that merely reference a row while creatin
 their own (`create_item`, `add_memory`, `put_document`, `open_design`) still resolve as
 above: the new row lands in the resolved project, so for them the guess is real.
 
+The id is read the way the tool itself reads it. A `prd_id` is looked up inside the
+projects the key may act on, so a bare number (`789`) or a stored id another project also
+holds (`PRD-2`) decides the project when exactly one of those projects answers to it. A ref
+two of them answer to decides nothing: the tool refuses it, and the call stays on the
+project the key resolved to.
+
 **The call is not refused**, and that is deliberate. Refusing would break every existing
 multi-project caller, including agent prompts already in the wild that cannot be edited from
 the server. The frontend hit this same class of bug and fixed it by making the project

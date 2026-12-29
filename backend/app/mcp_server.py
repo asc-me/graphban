@@ -3644,8 +3644,14 @@ class ToolCall:
 #: Tools whose named row IS the call's target (GRPH-3305): the handler resolves that row
 #: and acts in ITS project, so the id decides the project and nothing is guessed.
 #:
-#: kind is how the id is stored:
-#:   prd / item / agent — `keys.find` (a rendered key or a stored id)
+#: kind is how the handler finds the row, and `_project_named_by` finds it the same way:
+#:   prd — `prd_svc.get_prd(…, project_ids=<the call's scope>)`, the lookup every `prd_id`
+#:     handler makes. Inside the scope a bare number (`789`) and a stored id another
+#:     project also holds (`PRD-2`) each name one PRD (GRPH-2718). `keys.find` refuses
+#:     both, which left those calls on the sort-order guess.
+#:   prd_any — `request_prd_link` looks its PRD up box-wide (`links._get_prd`), so a
+#:     number or a shared stored id names nothing there. `keys.find`.
+#:   item / agent — `keys.find` (a rendered key or a stored id)
 #:   shard — `MemoryShard` primary key. `reject_memory` and `publish_memory` load it in
 #:     `_adjudicable_shard` and never read `call.pid`.
 #:   artifact — `ArtifactRecommendation` integer id. `review_recommendation` always;
@@ -3688,7 +3694,7 @@ _TARGET_ROW_ARG: dict[str, tuple[str, str]] = {
     "mint_enrolment": ("item", "item"),
     "link_items": ("a", "item"),
     "unlink_items": ("a", "item"),
-    "request_prd_link": ("prd", "prd"),
+    "request_prd_link": ("prd", "prd_any"),
     "decide_prd_link": ("link", "prd_link_b"),
     "assign_role": ("target_agent_id", "agent"),
     "reject_memory": ("shard_id", "shard"),
@@ -3698,12 +3704,21 @@ _TARGET_ROW_ARG: dict[str, tuple[str, str]] = {
 }
 
 
-def _project_named_by(db: Session, ref: Any, kind: str) -> str | None:
-    """The project of the row `ref` names, or None when it names nothing."""
-    if kind in ("prd", "item", "agent"):
+def _project_named_by(db: Session, ref: Any, kind: str, allowed: list[str]) -> str | None:
+    """The project of the row `ref` names, or None when it names nothing.
+
+    `allowed` is the scope the handler resolves a PRD in: the projects this call may act
+    on. A ref two of them answer to names nothing, here as in the handler (GRPH-2674).
+    """
+    if kind == "prd":
         if not isinstance(ref, str) or not ref.strip():
             return None
-        row = keys.find(db, ref, kind)
+        row = prd_svc.get_prd(db, ref, project_ids=allowed)
+        return row.project_id if row is not None else None
+    if kind in ("prd_any", "item", "agent"):
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        row = keys.find(db, ref, "prd" if kind == "prd_any" else kind)
         return row.project_id if row is not None else None
     if kind == "shard":
         if not isinstance(ref, str) or not ref.strip():
@@ -3745,15 +3760,16 @@ def _resolve_call_project(db: Session, name: str, args: dict[str, Any], key: Api
         # the audit row and the metering — a caller trusting it would think it had written
         # to a benchmark project. The row's project outranks even the agent's registration:
         # it is what THIS call acts on. Only within the key's scope; a row reached through
-        # a link keeps the handler's own boundary. An ambiguous ref resolves to no row
-        # (`keys.find`), which is not a decision either.
+        # a link keeps the handler's own boundary. An ambiguous ref resolves to no row,
+        # which is not a decision either. The row is found the way the handler finds it:
+        # a second lookup that disagrees with the handler's is the same fault again.
         target = _TARGET_ROW_ARG.get(name)
         # `learning_loop` carries an artifact id only for `view=artifact`. The other
         # views read the resolved project; an id riding along must not move them.
         if name == "learning_loop" and args.get("view") != "artifact":
             target = None
         if target is not None:
-            project_id = _project_named_by(db, args.get(target[0]), target[1])
+            project_id = _project_named_by(db, args.get(target[0]), target[1], allowed)
             if project_id is not None and project_id in allowed:
                 pid = project_id
                 decided = True
