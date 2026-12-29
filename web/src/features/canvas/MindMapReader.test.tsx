@@ -1,0 +1,139 @@
+/** GRPH-3255 — a mind map folds by branch; selecting a branch dims the others and can
+ *  start a flow. The dispatch tests render `Markdown` itself: the reader is only useful
+ *  if the fence actually reaches it. */
+
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { MindMapReader } from "@/features/canvas/MindMapReader";
+import { readMindMap } from "@/lib/canvas";
+import { Markdown } from "@/lib/markdown";
+
+vi.mock("@/lib/queries", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/queries")>();
+  return {
+    ...actual,
+    useStartFlow: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  };
+});
+
+afterEach(() => cleanup());
+
+const MAP = [
+  "mindmap",
+  "  root((Product))",
+  "    Sign in",
+  "      Email",
+  "      SSO",
+  "    Billing",
+].join("\n");
+const FENCE = "```mermaid\n" + MAP + "\n```";
+const map = readMindMap(MAP)!;
+const idOf = (label: string) => map.nodes.find((n) => n.label === label)!.id;
+
+function branch(label: string): HTMLElement {
+  return screen.getByRole("button", { name: label });
+}
+
+function nodeRow(label: string): HTMLElement {
+  return screen.getByTestId("mindmap-reader").querySelector(`[data-node-id="${idOf(label)}"]`)!;
+}
+
+describe("GRPH-3255: a mind map folds by branch", () => {
+  it("folding a branch hides its descendants and keeps the branch; unfolding restores them", () => {
+    render(<MindMapReader map={map} />);
+    expect(branch("Email")).toBeTruthy();
+    expect(branch("SSO")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Fold Sign in" }));
+    expect(screen.queryByRole("button", { name: "Email" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "SSO" })).toBeNull();
+    expect(branch("Sign in")).toBeTruthy();
+    expect(branch("Billing")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Unfold Sign in" }));
+    expect(branch("Email")).toBeTruthy();
+    expect(branch("SSO")).toBeTruthy();
+  });
+
+  it("selecting a branch dims every node outside it; selecting again dims nothing", () => {
+    render(<MindMapReader map={map} />);
+    expect(nodeRow("Product").hasAttribute("data-dimmed")).toBe(false);
+
+    fireEvent.click(branch("Sign in"));
+    expect(nodeRow("Sign in").hasAttribute("data-dimmed")).toBe(false);
+    expect(nodeRow("Email").hasAttribute("data-dimmed")).toBe(false);
+    expect(nodeRow("SSO").hasAttribute("data-dimmed")).toBe(false);
+    expect(nodeRow("Product").hasAttribute("data-dimmed")).toBe(true);
+    expect(nodeRow("Billing").hasAttribute("data-dimmed")).toBe(true);
+
+    fireEvent.click(branch("Sign in"));
+    expect(nodeRow("Product").hasAttribute("data-dimmed")).toBe(false);
+    expect(nodeRow("Billing").hasAttribute("data-dimmed")).toBe(false);
+  });
+
+  it("a selected branch offers to start a flow when the reader knows its document", () => {
+    const { unmount } = render(<MindMapReader map={map} flowSource={{ projectId: "P1", docId: "DOC-1" }} />);
+    expect(screen.queryByTestId("start-flow")).toBeNull();
+    fireEvent.click(branch("Sign in"));
+    expect(screen.getByTestId("start-flow")).toBeTruthy();
+    expect(screen.getByTestId("start-flow-kind").getAttribute("aria-label")).toBe("Diagram kind from Sign in");
+    unmount();
+
+    // Without a source document the branch still selects and dims, but offers no start.
+    render(<MindMapReader map={map} />);
+    fireEvent.click(branch("Sign in"));
+    expect(screen.queryByTestId("start-flow")).toBeNull();
+    expect(nodeRow("Billing").hasAttribute("data-dimmed")).toBe(true);
+  });
+
+  it("an empty mind map says it has no branches", () => {
+    render(<MindMapReader map={readMindMap("mindmap")!} />);
+    expect(screen.getByTestId("mindmap-empty").textContent).toBe("The mind map has no branches.");
+  });
+});
+
+describe("GRPH-3255: the fence reaches the reader", () => {
+  it("Markdown draws a mind map fence with the fold/dim reader, not the mermaid renderer", () => {
+    render(<Markdown source={FENCE} />);
+    expect(screen.getByTestId("mindmap-reader")).toBeTruthy();
+    expect(branch("Sign in")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Fold Sign in" }));
+    expect(screen.queryByRole("button", { name: "Email" })).toBeNull();
+  });
+
+  it("Markdown passes its flow source down to the reader's start control", () => {
+    render(<Markdown source={FENCE} flowSource={{ projectId: "P1", docId: "DOC-1" }} />);
+    fireEvent.click(branch("Sign in"));
+    expect(screen.getByTestId("start-flow")).toBeTruthy();
+    expect(screen.getByTestId("start-flow-kind").getAttribute("aria-label")).toBe("Diagram kind from Sign in");
+  });
+
+  it("an empty mind map fence says so instead of drawing nothing", () => {
+    render(<Markdown source={"```mermaid\nmindmap\n```"} />);
+    expect(screen.getByTestId("mindmap-empty")).toBeTruthy();
+  });
+
+  it("mermaid's own example does not draw ::icon as a branch", () => {
+    const src = [
+      "```mermaid",
+      "mindmap",
+      "  root((mindmap))",
+      "    Origins",
+      "      Long history",
+      "      ::icon(fa fa-book)",
+      "      Popularisation",
+      "```",
+    ].join("\n");
+    render(<Markdown source={src} />);
+    expect(screen.getByTestId("mindmap-reader")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Long history" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "::icon(fa fa-book)" })).toBeNull();
+  });
+
+  it("a map the reader cannot draw falls back to Mermaid, not wrong branches", () => {
+    render(<Markdown source={"```mermaid\nmindmap\n  root\n    A #nosuch; B\n```"} />);
+    expect(screen.queryByTestId("mindmap-reader")).toBeNull();
+    expect(screen.queryByRole("button", { name: "A #nosuch; B" })).toBeNull();
+  });
+});

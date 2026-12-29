@@ -1620,6 +1620,14 @@ export const api = {
   specDocument: (projectId: string, docId: string) =>
     request<SpecReferenceDocument>(
       `/specs/documents/${encodeURIComponent(docId)}?project_id=${encodeURIComponent(projectId)}`),
+  /** Start a user flow, logic flow or architecture diagram from a mind map branch or a board
+   *  section (GRPH-3255). The reply is the new idea, which cites the source document; the
+   *  source is read, never written. Same write permission as saving an idea. */
+  startFlow: (projectId: string, body: { doc_id: string; branch: string; kind: string }) =>
+    request<SpecIdeaWrite>("/specs/ideas/start-flow", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId, ...body }),
+    }),
   /** The contract on one project link, as `get_contract` returns it. Either end may read it. */
   linkContract: (linkId: string) =>
     request<SpecContract>(`/project-links/${encodeURIComponent(linkId)}/contract`),
@@ -2401,6 +2409,20 @@ export interface SpecLibraryPreamble {
   version: number;
   content_hash: string;
 }
+/** What `POST /specs/ideas/start-flow` replies (GRPH-3255): the new idea as `put_idea`
+ *  stores it — no PRD, never governing. `chunks` carry the seeded diagram's text. */
+export interface SpecIdeaWrite {
+  id: string;
+  slug: string;
+  title: string;
+  status: string;
+  prd_id: string | null;
+  governing: boolean;
+  version: number;
+  content_hash: string;
+  chunks: { heading: string; text: string }[];
+}
+
 /** One reference document as the reader shows it (GRPH-2998). `body` is the text only when it
  *  hashes to the row; `sections` is what the row holds either way. `history` is every version
  *  of this title, oldest first; `current` marks the newest and `id` opens that version. */
