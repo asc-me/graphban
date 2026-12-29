@@ -2390,6 +2390,28 @@ def _note_killed_rerun(planner: Graphban, item: str, head: str, n: int, what: st
     planner.call("update_item", **args)
 
 
+def _ask_killed_reruns(planner: Graphban, repo: Path, item: str, head: str, n: int,
+                       jobs: dict[str, str], logged: set, agent_id: str
+                       ) -> tuple[list[str], list[str], str]:
+    """Record refusals for both the first ask and recovery, even when a sibling was taken.
+
+    A newer run attempt can belong to that sibling. Leaving a refused job in the asked
+    record would make a restarted drain wait for a rerun GitHub never took.
+    """
+    took, refusal = _rerun_jobs(repo, list(jobs))
+    left = [j for j in jobs if j not in took]
+    if left:
+        for job in left:
+            logged.add(("ci_killed_refused", item, head, n, jobs[job]))
+        try:
+            _note_killed_rerun(planner, item, head, n, "refused", [jobs[j] for j in left],
+                               f"GitHub did not take this rerun: {refusal}. Not counted as one.",
+                               agent_id, ids={jobs[j]: j for j in left})
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            observe.emit("review_ci_killed_unrecorded", item=item, detail=str(exc))
+    return took, left, refusal
+
+
 def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, head: str,
                        logged: set, logs: dict, agent_id: str) -> str:
     """Rerun a red head's jobs ONCE when each was killed and none names a failed test (GRPH-3209).
@@ -2451,17 +2473,7 @@ def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, he
     except (ToolFailed, NotPermitted) as exc:
         observe.emit("review_ci_killed_unrecorded", item=item, detail=str(exc))
         return spent
-    took, refusal = _rerun_jobs(repo, list(jobs))
-    left = [j for j in jobs if j not in took]
-    if left:
-        for job in left:
-            logged.add(("ci_killed_refused", item, head, n, jobs[job]))
-        try:
-            _note_killed_rerun(planner, item, head, n, "refused", [jobs[j] for j in left],
-                               f"GitHub did not take this rerun: {refusal}. Not counted as one.",
-                               agent_id, ids={jobs[j]: j for j in left})
-        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
-            observe.emit("review_ci_killed_unrecorded", item=item, detail=str(exc))
+    took, left, refusal = _ask_killed_reruns(planner, repo, item, head, n, jobs, logged, agent_id)
     if not took:
         again = _rerun_refused(repo, branch, item, head, logged, left, refusal,
                                "review_ci_killed_rerun_refused")
@@ -2528,7 +2540,8 @@ def _killed_rerun_wait(planner: Graphban, repo: Path, item: str, head: str, logg
                 "Rerun the failed job or push a new head.")
     # No newer attempt: the recorded ask never reached GitHub (the drain died between the note
     # and the request, or the refusal note was lost). Ask again — this is the head's one rerun.
-    took, refusal = _rerun_jobs(repo, list(listed))
+    took, left, refusal = _ask_killed_reruns(
+        planner, repo, item, head, asks, listed, logged, agent_id)
     if took:
         try:
             _note_killed_rerun(planner, item, head, asks, "asked", [listed[j] for j in took],
@@ -2540,7 +2553,9 @@ def _killed_rerun_wait(planner: Graphban, repo: Path, item: str, head: str, logg
         observe.emit("review_ci_killed_rerun_reasked", item=item, commit=head,
                      detail=f"{item}: the rerun recorded at {head[:12]} never reached GitHub; "
                             f"waited {mins} min, asked again for "
-                            f"{', '.join(listed[j] for j in took)}")
+                            f"{', '.join(listed[j] for j in took)}"
+                            + (f"; {', '.join(listed[j] for j in left)} refused ({refusal}), "
+                               "asked again once the run has finished" if left else ""))
         return RERUN_WAITS
     return (f"The rerun recorded at {head[:12]} waited {mins} min and its own attempt never "
             f"appeared; GitHub was asked again and refused: {refusal}. Rerun the failed job or "

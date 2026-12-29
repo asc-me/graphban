@@ -757,6 +757,40 @@ def test_a_drain_dying_before_the_ask_is_recovered_after_the_window(monkeypatch)
     assert "already rerun once" in box.bounces[0]
 
 
+def test_partial_recovery_retries_only_the_refused_job_after_restart(monkeypatch):
+    box = _Box(monkeypatch, one=STEP_STOPPED, two=CANCELED, CI=GATE)
+    clock = _clock(monkeypatch)
+    _crash_before_ask(monkeypatch)
+    with pytest.raises(RuntimeError):
+        box.drain()()
+
+    box.refuse = {"two"}
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["one"]
+    box.refuse.clear()
+    box.jobs["one"][0] = ""
+    box.job_ids["one"] = "99"
+    box.run_attempt = 2
+    box.id_attempt["99"] = box.run_attempt
+    assert box.drain()() == WAITS
+    assert box.reruns == ["one"]
+
+    # Only one's rerun appears. The newer run attempt says nothing about two's old id.
+    box.jobs["one"][0] = "SUCCESS"
+    clock["now"] += until_merge.KILLED_RERUN_APPEAR_AFTER + 1
+    assert box.drain()() == WAITS
+    assert box.reruns == ["one", "two"]
+    assert any("rerun 1 refused" in e["detail"] and '["CI/two"]' in e["detail"]
+               for e in box.evidence)
+    assert not box.bounces
+
+    box.new_attempt()
+    assert box.drain()() == BOUNCED
+    assert box.reruns == ["one", "two"]
+    assert "already rerun once" in box.bounces[0]
+
+
 def test_an_accepted_rerun_slow_to_appear_is_waited_not_asked_again(monkeypatch):
     """GRPH-3333's case with a limit: GitHub took the rerun (a newer attempt exists) but the
     rollup still lists the old id. Past the window it is waited for, not called red, and no
