@@ -816,7 +816,8 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
           test_engines: list[str] | None = None,
           checklist_matched: list[str] | None = None, found_bug: str | None = None,
           answered: list[dict] | None = None, guidance: list[dict] | None = None,
-          contract: dict | None = None, recheck: dict | None = None) -> str:
+          contract: dict | None = None, recheck: dict | None = None,
+          specs: list[dict] | None = None) -> str:
     """Prose for a spawn prompt, derived from the fields and nothing else (D16). Deliberately
     excludes the lane and tier suggestions so a pasted brief cannot become the default."""
     lines = [f"Item {item.key}: {item.title}"]
@@ -881,6 +882,10 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
         lines.append(recheck["text"])
         if recheck.get("detail"):
             lines.append(recheck["detail"])
+    if specs:
+        # GRPH-3263: the spawn text is what a builder is handed.
+        bits = [f"{s['slug']} {s['base'] or 'none'} -> {s['version']}" for s in specs]
+        lines.append("Specs this PRD changes: " + "; ".join(bits))
     lines.append(FIX_EXITS_LINE)
     if len(attempts) > 1:
         lines.append(f"Attempts so far: {len(attempts)}")
@@ -1028,6 +1033,10 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     # hunks a conflicted rebase changed. None is "no open recheck", looked for and absent.
     recheck = _fleet().recheck_brief(item)
     lane = lane_for(touchpoints, path_classes)
+    # GRPH-3263: base and produced version of each spec this item's PRD changes.
+    from app.services import documents as documents_svc
+    specs = [{"slug": s["slug"], "base": s["base"], "version": s["version"]}
+             for s in documents_svc.changed_specs_for_item(db, item)]
     out = {
         "item": item.key,
         "title": item.title,
@@ -1062,9 +1071,10 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
                       attempts=attempts, test_scope=test_scope_text,
                       test_engines=test_engines, checklist_matched=checklist_matched, found_bug=found_bug,
                       answered=answered, guidance=guidance, contract=contract,
-                      recheck=recheck),
+                      recheck=recheck, specs=specs),
         "test_scope": test_scope,
         "found_bug": found_bug,
+        "specs": specs,
         # PRD-41 D5 / D15: the set the resolver will score, inside the measured_for_lane cap.
         "capabilities": caps,
         "measured_for_lane": measured_lane,
