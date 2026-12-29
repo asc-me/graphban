@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import HandleHold, OrgMembership, Project, User, utcnow
+from app.models import HandleHold, Membership, OrgMembership, Project, User, utcnow
 from app.services.projects import normalize_hex, normalize_pattern, normalize_second_colour
 
 HOLD_DAYS = 30
@@ -85,6 +85,38 @@ def project_handle(db: Session, user: User, project_id: str | None) -> str:
         Project, Project.org_id == OrgMembership.org_id).where(
         Project.id == project_id, OrgMembership.user_id == user.id))
     return found or user.handle
+
+
+def resolve_project_person(db: Session, project_id: str, name: str) -> User | None:
+    """The one user with write on `project_id` whom `name` identifies (GRPH-3269).
+
+    A name matches by id (`user:<id>` or the bare id), by email, or by the handle the
+    person goes by IN THIS PROJECT — `project_handle`, so an org seat handle resolves
+    and a different account handle does not pick the wrong member. Only writers are
+    candidates (`authz.can_write`, which carries the hosted org gate). None when no
+    writer matches; a name that matches more than one writer is refused rather than
+    silently picking a person, so the caller asks for the id.
+
+    Handles are read only through `project_handle`: the direct-read ratchet
+    (`test_handle_reads_ratchet`) keeps this file's `.handle` count fixed.
+    """
+    from app import errors
+    from app.security import authz
+
+    name = (name or "").strip()
+    uid = name.removeprefix("user:")
+    writers = list(db.scalars(select(User).join(
+        Membership, Membership.user_id == User.id).where(
+        Membership.project_id == project_id, Membership.access == "write")))
+    matches = [u for u in writers
+               if (u.id == uid or u.email == name
+                   or project_handle(db, u, project_id) == name)
+               and authz.can_write(db, u.id, project_id)]
+    if len(matches) > 1:
+        raise errors.Validation(
+            f"{name!r} matches more than one person with write on this project",
+            hint="name the person by id (user:<id>) so the acceptance is unambiguous")
+    return matches[0] if matches else None
 
 
 def write_holds(

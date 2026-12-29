@@ -7,6 +7,7 @@ from sqlalchemy import event
 from app import mcp_server
 from app.db import SessionLocal, engine
 from app.models import Item, Line, Link, Prd
+from app.security import apikey
 from tests.test_lean_projection import _call, key  # noqa: F401 — `key` is a fixture
 
 _BLOB = [{"kind": "note", "detail": "x" * 2_000, "url": ""}]
@@ -41,6 +42,25 @@ def statements():
     event.remove(engine, "before_cursor_execute", note)
 
 
+#: GRPH-3322: authentication stamps `last_used` at most once a minute per key. It is not work
+#: the page render does, so the count excludes it by name; `_age_key_stamp` moves the throttle
+#: past its window before the second measured call so every run exercises the boundary.
+_KEY_STAMP = "UPDATE api_keys SET last_used"
+
+
+def _is_key_stamp(statement: str) -> bool:
+    return " ".join(statement.split()).startswith(_KEY_STAMP)
+
+
+def _without_key_stamp(seen: list[str]) -> list[str]:
+    return [s for s in seen if not _is_key_stamp(s)]
+
+
+def _age_key_stamp() -> None:
+    for kid in apikey._last_stamped:
+        apikey._last_stamped[kid] -= apikey.LAST_USED_THROTTLE_SECONDS + 1
+
+
 def test_one_row_costs_one_row(client, key, monkeypatch):  # noqa: F811
     _seed(300)
     rendered, with_evidence = [], set()
@@ -73,11 +93,16 @@ def test_statements_do_not_grow_with_the_page(client, key, statements, args, sta
     counts = []
     for first, n in ((0, 5), (5, 60)):
         _seed(n, status=status, prds=5, first=first)
+        if counts:  # second measured call: move the throttle past its window (GRPH-3322)
+            _age_key_stamp()
         statements.clear()
         page = _call(client, key, "search_items",
                      {"query": "seek", "status": status, "limit": 1000, **args})
         assert len(page["results"]) == first + n
-        counts.append(len(statements))
+        if counts:
+            # The boundary ran: the second call re-stamped `last_used` exactly once.
+            assert sum(_is_key_stamp(s) for s in statements) == 1, counts
+        counts.append(len(_without_key_stamp(statements)))
     assert counts[1] <= counts[0], counts
 
 

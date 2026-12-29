@@ -609,15 +609,29 @@ jobs:
       NPM_CONFIG_MINIMUM_RELEASE_AGE: "0"
     steps:
       - uses: actions/checkout@v4
+      # GRPH-3313: one store per runner, in this runner's tool cache, which persists between
+      # runs and is outside the folder pnpm/action-setup deletes. The default store lives
+      # under PNPM_HOME (= dest), so every setup wiped it: the failing run downloaded all
+      # 189 packages ("reused 0"). Exported from a step, not job-level env: the runner
+      # context is not available in jobs.<job_id>.env, and GitHub rejects the whole
+      # workflow for it — run 52472422284 failed with no job started. RUNNER_TOOL_CACHE is
+      # the runner's own default env var; every later step inherits the export.
+      - name: Per-runner pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@v4 # version comes from web/package.json packageManager
         with:
           package_json_file: web/package.json
+          # GRPH-3313: the default dest is ~/setup-pnpm, shared by every runner on the host,
+          # and the action deletes it before installing — a concurrent setup wiped pnpm out
+          # from under a running job (Cannot find module .../pnpm/dist/worker.js, and pnpm
+          # vanishing mid-test). runner.temp belongs to this job alone.
+          dest: ${{ runner.temp }}/setup-pnpm
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          # No `cache: pnpm`: on a self-hosted machine the pnpm store already persists between
-          # runs, and setup-node's post step fails the job when the path it resolves for the
-          # store doesn't exist.
+          # No `cache: pnpm`: the store persists between runs in this runner's tool cache
+          # (the store export step above), and setup-node's post step fails the job when the
+          # path it resolves for the store doesn't exist.
       - run: pnpm install --frozen-lockfile
       # Vitest starts one worker per core: 15 on these 16-core hosts, against 3 on the 4-core
       # hosted runners the timing-sensitive tests (p28-rail, the 16ms frame budget) were tuned
@@ -1142,9 +1156,18 @@ jobs:
           uv venv --python 3.12 "$RUNNER_TEMP/scanners"
           VIRTUAL_ENV="$RUNNER_TEMP/scanners" uv pip install pip-audit bandit
           echo "$RUNNER_TEMP/scanners/bin" >> "$GITHUB_PATH"
+      # GRPH-3313: same per-runner store as the frontend job — outside the folder the
+      # setup action deletes, persisted between runs in this runner's tool cache. A step
+      # export, not job-level env: the runner context is unavailable there and GitHub
+      # rejects the whole workflow for it (run 52472422284, no job started).
+      - name: Per-runner pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@v4
         with:
           package_json_file: web/package.json
+          # GRPH-3313: per-job dest, as in the frontend job — the shared default ~/setup-pnpm
+          # is deleted by whichever runner sets up next, mid-job for the others.
+          dest: ${{ runner.temp }}/setup-pnpm
       - uses: actions/setup-node@v4
         with:
           node-version: 22

@@ -46,7 +46,8 @@ from . import waits as wait_mod
 from . import watchdog as watchdog_mod
 from .client import (
     ALLOWED_TOOLS, Graphban, KeyDead, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
-    ServerUnreachable, ToolFailed, current_key, is_restarting, share_reads,
+    ProtocolError, ServerUnreachable, ToolFailed, current_key, is_restarting, item_now,
+    share_reads,
 )
 
 if TYPE_CHECKING:
@@ -3522,6 +3523,49 @@ def _stamp_service_exit(planner: Graphban, wave: Wave) -> None:
         pass
 
 
+def _fresh_item(planner: Graphban, item: str) -> dict | None:
+    """Read past the pass cache. A missing status or unreadable reply leaves the state unknown."""
+    try:
+        row = item_now(planner, item)
+    except (NotPermitted, ToolFailed, ServerUnreachable, ProtocolError):
+        return None
+    if not isinstance(row, dict) or not row.get("status"):
+        return None
+    return row
+
+
+def _stale_refusal_item(planner: Graphban, item: str) -> dict | None:
+    """Return the item if it left the ready set. Unknown state keeps the refusal (GRPH-3323)."""
+    row = _fresh_item(planner, item)
+    if row is None:
+        return None
+    claimed = row.get("claimed_by") or row.get("review_claimed_by")
+    if row["status"] in ("next", "backlog") and not claimed:
+        return None
+    return row
+
+
+def _refusal_wait(planner: Graphban, item: str, details: dict, waits: list[str]) -> str:
+    """Name a person wait that opened after the last listing, on the item or its blocker."""
+    if details["status"] != "blocked" or item in waits:
+        return ""
+    tag = watcher_mod.person_wait(details)
+    if not tag:
+        # attach_to_claim stores the wait tag on a separate item and its id as the blocker.
+        blocker = str(details.get("blocker") or "")
+        if not _ITEM_KEY.fullmatch(blocker) or blocker == item or blocker in waits:
+            return ""
+        linked = _fresh_item(planner, blocker)
+        if linked is None or linked["status"] != "blocked":
+            return ""
+        details = linked
+        item = str(linked.get("id") or blocker)
+        tag = watcher_mod.person_wait(linked)
+    if not tag or item in waits:
+        return ""
+    return f"{item}: {tag} {details.get('blocker') or ''}".rstrip()
+
+
 def _finish(
     wave: Wave, reason: str, exit_code: int, minted: int, planner: Graphban,
     *, review: list[str] | None = None, waits: list[str] | None = None,
@@ -3540,9 +3584,30 @@ def _finish(
     # GRPH-1643. A ready item whose delegation stayed refused is a stall. `idle`
     # (and `idle-with-waits`, which is still exit 0) is how that item sat unseen
     # for hours. Any other reason was already not idle, so it is kept.
+    # GRPH-3323. A refusal can outlive its item's ready state: the item merged, went to
+    # review, was claimed, or parked on a person after the refusal was recorded. Re-read
+    # each refused item and drop the refusals of those no longer ready to delegate, so a
+    # pass with nothing left ready ends idle, not stalled. An unreadable item keeps its
+    # refusal. The dropped refusals stay on the report as `past_refused`.
+    past_refused: list[dict] = []
     if reason in ("idle", "idle-with-waits") and wave.delegate_refused:
-        reason = "stalled"
-        exit_code = 1
+        kept: list[dict] = []
+        for row in wave.delegate_refused:
+            item = str(row.get("item") or "")
+            details = _stale_refusal_item(planner, item) if item else None
+            if details is None:
+                kept.append(row)
+                continue
+            past_refused.append(row)
+            wait = _refusal_wait(planner, item, details, waits)
+            if wait:
+                if wait not in waits:
+                    waits.append(wait)
+                reason = "idle-with-waits"
+        wave.delegate_refused = kept
+        if wave.delegate_refused:
+            reason = "stalled"
+            exit_code = 1
     # GRPH-1962. With `--prd`, `idle` means every build item is done or parked on a
     # person. Two backlog items with stale blocker text exited `idle` every cycle for
     # hours; that exit is `stuck`, and it names each item and why.
@@ -3636,6 +3701,7 @@ def _finish(
         review_outside_prd=list(outside or []),
         unready=_unready(planner, line) if line is not None else None,
         stuck=stuck,
+        past_refused=past_refused,
         wave=wave,
     )
     if waiting_detail:
