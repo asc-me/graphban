@@ -1114,11 +1114,13 @@ def create_item(
         item.backport = marked_backport_column()
     if question or options or question_kind or subject:
         from app.services.fleet import is_credential
-        from app.services.waits import set_decision
+        from app.services.waits import asker_facts, set_decision
         # GRPH-3109. Who asked, when an agent did: a bare credential (`key:<name>`) is no agent.
         asker = submitted_by if submitted_by and not is_credential(submitted_by) else None
+        # GRPH-3347. Snapshot what the asker ran on, as known at filing; "" when not declared.
+        facts = asker_facts(db, asker)
         set_decision(item, question, options, question_kind=question_kind, subject=subject,
-                     asked_by=asker)
+                     asked_by=asker, asker_model=facts["model"], asker_harness=facts["harness"])
     db.add(item)
     if blocked is not None or waiter is not None:
         from app.models import Link

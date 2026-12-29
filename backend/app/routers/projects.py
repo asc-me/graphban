@@ -345,6 +345,9 @@ class ArbiterWrite(BaseModel):
 class ArbiterTryIn(BaseModel):
     wait: str
     model: str = ""
+    #: GRPH-3347: the harness (adapter/CLI) the watcher launched the child on. Absent (an older
+    #: watcher): not recorded, never guessed.
+    harness: str = ""
     ended: str
     detail: str = ""
     #: The version of the question the child ran on, from `wanted` (bounce of GRPH-3110).
@@ -462,7 +465,7 @@ def record_arbiter_try(project_id: str, body: ArbiterTryIn, db: Session = Depend
         raise HTTPException(404, "project not found")
     try:
         return rulings_svc.record_try(db, project_id, body.wait, model=body.model,
-                                      ended=body.ended, detail=body.detail,
+                                      harness=body.harness, ended=body.ended, detail=body.detail,
                                       question_version=body.question_version)
     except rulings_svc.ArbiterTryRefused as e:
         raise HTTPException(422, str(e)) from e

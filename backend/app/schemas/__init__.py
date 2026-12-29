@@ -906,8 +906,13 @@ class ItemOut(ORMModel):
         # subject read as `waits.decision_dict` gives them: no kind is `other` (GRPH-3108).
         if not v:
             return None
+        from app.services import waits as waits_svc
+
         out = {k: v[k] for k in ("question", "options", "subject", "answer") if v.get(k) is not None}
         out["question_kind"] = v.get("question_kind") or "other"
+        # GRPH-3347: the asker's identity and what it ran on, the same read the agent surface
+        # gives, so a person and an agent never see two different answers about who asked.
+        out.update(waits_svc.asker_read(v))
         return out
 
     @field_validator("touchpoints", "evidence", mode="before")

@@ -222,6 +222,15 @@ def _model_of(db: Session, agent_id: str) -> str:
     return str(caps.get("model") or "")
 
 
+def _harness_of(db: Session, agent_id: str) -> str:
+    """The harness the agent declared (GRPH-3347), "" when it declared none. The watcher fills
+    an empty one from what it launched (`record_try`); a vendor is not a harness and never stands
+    in for one."""
+    agent = db.get(Agent, agent_id) if agent_id else None
+    caps = (agent.capabilities or {}) if agent is not None else {}
+    return str(caps.get("harness") or "")
+
+
 def to_dict(row: Ruling, current_version: str | None = None, *, answered: bool = False) -> dict:
     """One recommendation as a read returns it. A row chosen to be answered first is a bare
     stub until the question is answered (`answered`): no read returns its text before then, to
@@ -239,7 +248,12 @@ def to_dict(row: Ruling, current_version: str | None = None, *, answered: bool =
             "option": row.option, "text": row.text, "reason": row.reason,
             "would_change": row.would_change, "sources": list(row.sources or []),
             "nothing_recorded": row.nothing_recorded, "agent_id": row.agent_id,
-            "model": row.model,
+            # GRPH-3347. None = not recorded, never a blank or a guess; `identity_note` says in
+            # words which of the two is missing. The watcher fills an empty one from its launch.
+            "model": row.model or None,
+            "harness": row.harness or None,
+            "identity_note": waits_svc.not_recorded_note({"model": row.model,
+                                                          "harness": row.harness}),
             # GRPH-3156. None = recorded before the preamble was read: say neither.
             "preamble_version": row.preamble_version,
             "purpose_conflict": row.purpose_conflict or "",
@@ -294,7 +308,8 @@ def current_for_person(db: Session, item: Item, rows: list[Ruling] | None = None
     out = [r for r in for_item(db, item, rows) if r["question_version"] == version]
     d = _decision(item)
     left = d.get("arbiter_left_to_person")
-    return {"question_version": version, "rulings": out, "arbiter_tries": _tries(item, version),
+    return {"question_version": version, "rulings": out,
+            "arbiter_tries": [_try_read(t) for t in _tries(item, version)],
             "arbiter_left_to_person": left if isinstance(left, dict)
             and left.get("question_version") == version else None}
 
@@ -408,7 +423,7 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
         project_id=wait.project_id, item_id=wait.id, question_version=version,
         question=question, options=options, kind=kind, option=option, text=text,
         reason=reason, would_change=would_change, sources=resolved, nothing_recorded=note,
-        agent_id=agent or "", model=_model_of(db, agent),
+        agent_id=agent or "", model=_model_of(db, agent), harness=_harness_of(db, agent),
         preamble_version=preamble_version, purpose_conflict=purpose_conflict,
         standards=stored, standards_searched=searched,
         answer_first=kind == "recommend" and _draw_answer_first(),
@@ -461,6 +476,29 @@ def _tries(item: Item, version: str) -> list[dict]:
             if isinstance(t, dict) and t.get("question_version") == version]
 
 
+def _try_read(t: dict) -> dict:
+    """One stored try as a read returns it (GRPH-3347): model/harness/asker_model/asker_harness
+    are None when not recorded, `identity_note` says in words which are missing, and `same_model`
+    is recomputed from the try's own two models — True when both are known and equal, False when
+    both are known and differ, None when either is unknown. Recomputing reads a try stored before
+    this change (which wrote `same_model: false` for an unknown asker) as not-recorded, never as
+    "different"."""
+    model = str(t.get("model") or "")
+    harness = str(t.get("harness") or "")
+    asker = str(t.get("asker_model") or "")
+    asker_harness = str(t.get("asker_harness") or "")
+    out = dict(t)
+    out["model"] = model or None
+    out["harness"] = harness or None
+    out["asker_model"] = asker or None
+    out["asker_harness"] = asker_harness or None
+    out["same_model"] = (model == asker) if (model and asker) else None
+    out["identity_note"] = waits_svc.not_recorded_note(
+        {"model": model, "harness": harness,
+         "asker's model": asker, "asker's harness": asker_harness})
+    return out
+
+
 def _has_ruling(db: Session, item: Item, version: str) -> bool:
     return db.scalars(select(Ruling.id).where(
         Ruling.item_id == item.id, Ruling.question_version == version)).first() is not None
@@ -477,8 +515,16 @@ def _outside_work(db: Session, item: Item) -> bool:
     return any(outside_review.filed_by_request_review(it) for it in about)
 
 
-def _asker_model(db: Session, item: Item) -> str:
-    return _model_of(db, str(_decision(item).get("asked_by") or ""))
+def _asker_model(item: Item) -> str:
+    """The asker's model as snapshotted when the question was filed (GRPH-3347), "" when not
+    recorded. A question filed before the snapshot, or by a credential rather than a registered
+    agent, reads as not recorded: the asker's current capabilities are not what it ran on then."""
+    return str(_decision(item).get("asker_model") or "")
+
+
+def _asker_harness(item: Item) -> str:
+    """The asker's harness as snapshotted at filing (GRPH-3347), "" when not recorded."""
+    return str(_decision(item).get("asker_harness") or "")
 
 
 def wanted(db: Session, project_id: str) -> list[dict]:
@@ -506,7 +552,7 @@ def wanted(db: Session, project_id: str) -> list[dict]:
             # the question is left to the person until it is edited.
             continue
         out.append({"id": item.key, "question_version": version, "tries": tries,
-                    "asker_model": _asker_model(db, item)})
+                    "asker_model": _asker_model(item)})
     return out
 
 
@@ -521,10 +567,18 @@ def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
 
 
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
-               detail: str = "", question_version: str = "") -> dict:
-    """Record one arbiter child on the question it ran for: its model, the asker's model beside
-    it, and how it ended. The last try on a version that left no recommendation, and one that
-    never started, also record `decision.arbiter_left_to_person` with why. Touches nothing but `decision`.
+               detail: str = "", question_version: str = "", harness: str = "") -> dict:
+    """Record one arbiter child on the question it ran for: its model and harness, the asker's
+    model and harness beside them, and how it ended. The last try on a version that left no
+    recommendation, and one that never started, also record `decision.arbiter_left_to_person`
+    with why.
+
+    GRPH-3347: the watcher started the child, so it knows the model and harness it ran on even
+    when the child registered without capabilities. What it names here backfills the
+    recommendation row's empty `model`/`harness` on this version (a value the child declared is
+    kept, never overwritten). `same_model` is True only when both models are known and equal,
+    False when both are known and differ, and None when either is unknown — an unknown is never
+    reported as "different".
 
     The try counts on `question_version`, the version the child was started for, so an edit
     while it ran neither costs the new version a try nor turns a recommendation made on the old
@@ -548,8 +602,10 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     if not waits_svc.is_decision_wait(found):
         raise ArbiterTryRefused(f"{found.key} is not a decision wait")
     model = (model or "").strip()
+    harness = (harness or "").strip()
     detail = (detail or "").strip()[:500]
-    asker = _asker_model(db, found)
+    asker = _asker_model(found)
+    asker_harness = _asker_harness(found)
     try:
         wait = db.execute(select(Item).where(Item.id == found.id).with_for_update()
                           .execution_options(populate_existing=True)).scalar_one()
@@ -557,12 +613,22 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
         recommended = _has_ruling(db, wait, version)
         if ended == "exited":
             ended = "recommended" if recommended else "no_recommendation"
+        # GRPH-3347. The watcher's launch facts fill the recommendation's empty model/harness.
+        row = db.scalars(select(Ruling).where(Ruling.item_id == wait.id,
+                                              Ruling.question_version == version)).first()
+        if row is not None:
+            if model and not row.model:
+                row.model = model
+            if harness and not row.harness:
+                row.harness = harness
         d = dict(_decision(wait))
         tries = list(d.get("arbiter_tries") or [])
         entry = {"n": len(_tries(wait, version)) + 1, "question_version": version,
-                 "model": model, "asker_model": asker,
-                 "same_model": bool(model and asker and model == asker), "ended": ended,
-                 "recommended": recommended, "detail": detail, "at": utcnow().isoformat()}
+                 "model": model, "harness": harness,
+                 "asker_model": asker, "asker_harness": asker_harness,
+                 "same_model": (model == asker) if (model and asker) else None,
+                 "ended": ended, "recommended": recommended, "detail": detail,
+                 "at": utcnow().isoformat()}
         tries.append(entry)
         d["arbiter_tries"] = tries
         if not recommended and ended == "failed_to_start":
@@ -579,7 +645,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
         db.rollback()
         raise
     left = d.get("arbiter_left_to_person") or {}
-    return {"wait": wait.key, "try": entry,
+    return {"wait": wait.key, "try": _try_read(entry),
             "left_to_person": left if left.get("question_version") == version else None}
 
 

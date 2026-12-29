@@ -6349,6 +6349,9 @@ class Ruling(Base):
     nothing_recorded: Mapped[str] = mapped_column(Text, default="", server_default="")
     agent_id: Mapped[str] = mapped_column(String, default="", server_default="")
     model: Mapped[str] = mapped_column(String, default="", server_default="")
+    # GRPH-3347: the harness (adapter/CLI) the arbiter ran on. Empty = not recorded; the
+    # watcher fills it from what it launched when the child registered without capabilities.
+    harness: Mapped[str] = mapped_column(String, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     # GRPH-3111: chosen at random when recorded; the text is read by nobody until the question
     # is answered. `outcome` is accepted | answered_differently | passed_on once it is.

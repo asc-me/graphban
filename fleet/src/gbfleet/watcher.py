@@ -1455,9 +1455,9 @@ class ArbiterView(Protocol):
         setting. A reply without `standards` (a box from before GRPH-3200) reads as off."""
 
     def record(self, *, wait: str, model: str, ended: str, detail: str,
-               question_version: str = "") -> dict:
+               question_version: str = "", harness: str = "") -> dict:
         """Record one try on the version it ran on; raises ObservationRefused when it did not
-        land."""
+        land. `harness` is the adapter the watcher launched (GRPH-3347), "" when not known."""
 
 
 class ArbiterServerView:
@@ -1479,9 +1479,9 @@ class ArbiterServerView:
         return got if "on" in got and "wanted" in got else None
 
     def record(self, *, wait: str, model: str, ended: str, detail: str,
-               question_version: str = "") -> dict:
-        got = self.client.post_arbiter_try(wait=wait, model=model, ended=ended, detail=detail,
-                                           question_version=question_version,
+               question_version: str = "", harness: str = "") -> dict:
+        got = self.client.post_arbiter_try(wait=wait, model=model, harness=harness, ended=ended,
+                                           detail=detail, question_version=question_version,
                                            project_id=self.project, strict=True)
         return got or {}
 
@@ -1575,8 +1575,12 @@ def spawn_arbiter(template: list[str], directory: Path, wait: str,
             f.unlink(missing_ok=True)
         raise OSError("this host cannot read a process start token (no `ps`, no /proc), so an "
                       "arbiter child could not be stopped safely; not started")
+    # GRPH-3347: the harness is the adapter the watcher launched (the vendor half of a
+    # `vendor:model` lane). The child may register without capabilities; the watcher knows what
+    # it started, so the try it records carries this even then.
+    harness = (adapter or "").partition(":")[0]
     record.write_text(json.dumps({"pid": proc.pid, "token": token,
-                                  "started": now(), "n": n, "model": model,
+                                  "started": now(), "n": n, "model": model, "harness": harness,
                                   "question_version": question_version, "stopped": False}))
     return proc
 
@@ -1756,6 +1760,7 @@ def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float
                   else "the child exited")
         try:
             got = view.record(wait=wait, model=str(rec.get("model") or ""),
+                              harness=str(rec.get("harness") or ""),
                               ended="timed_out" if stopped else "exited", detail=detail,
                               question_version=str(rec.get("question_version") or ""))
         except ObservationRefused as exc:

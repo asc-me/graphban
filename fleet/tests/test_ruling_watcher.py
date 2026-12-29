@@ -61,11 +61,12 @@ class FakeServer:
             out["standards"] = self.standards
         return out
 
-    def record(self, *, wait, model, ended, detail, question_version=""):
+    def record(self, *, wait, model, ended, detail, question_version="", harness=""):
         q = self.questions[wait]
         if ended == "exited":
             ended = "recommended" if q["recommended"] else "no_recommendation"
-        entry = {"n": len(q["tries"]) + 1, "model": model, "ended": ended, "detail": detail}
+        entry = {"n": len(q["tries"]) + 1, "model": model, "harness": harness,
+                 "ended": ended, "detail": detail}
         q["tries"].append(entry)
         self.recorded.append({"wait": wait, **entry})
         if not q["recommended"] and entry["n"] >= 2:
@@ -172,7 +173,8 @@ def test_a_child_past_fifteen_minutes_is_stopped_and_the_try_recorded(tmp_path):
             proc.wait()
     if server.recorded == []:  # reaped by `wait` above only now: the next cycle records it
         watcher.reap_arbiters(server, tmp_path, now=lambda: 1000.0 + 16 * 60, log=lines.append)
-    assert server.recorded == [{"wait": "GRPH-9", "n": 1, "model": "opus", "ended": "timed_out",
+    assert server.recorded == [{"wait": "GRPH-9", "n": 1, "model": "opus", "harness": "",
+                                "ended": "timed_out",
                                 "detail": "stopped at its 15 min time limit"}]
     assert any("stopped at its 15 min time limit" in line for line in lines)
     assert not list(tmp_path.glob("GRPH-9*")), "the seat, config and record go with the child"
@@ -191,9 +193,32 @@ def test_a_child_that_exited_before_its_token_was_read_is_a_try(tmp_path, monkey
     assert (rec["pid"], rec["token"], rec["n"]) == (procs[0].pid, None, 1)
     assert not any("could not start" in line for line in lines)
     assert watcher.reap_arbiters(server, tmp_path, log=lines.append) == ["GRPH-9"]
-    assert server.recorded == [{"wait": "GRPH-9", "n": 1, "model": "opus",
+    assert server.recorded == [{"wait": "GRPH-9", "n": 1, "model": "opus", "harness": "",
                                 "ended": "no_recommendation", "detail": "the child exited"}]
     assert not list(tmp_path.glob("GRPH-9*")), "the seat, config and record go with the try"
+
+
+def test_the_try_records_the_harness_the_watcher_launched(tmp_path):
+    """GRPH-3347: the watcher started the child, so it knows the harness even though the child
+    registers without capabilities. The launch's adapter rides the record into the try."""
+    server = FakeServer()
+    procs = []
+
+    def start(wait, n, version="", **_):
+        p = watcher.spawn_arbiter([sys.executable, "-c", "print('ok')"], tmp_path, wait,
+                                  code="SEAT-1", seat_id="", key=ARBITER_KEY,
+                                  server="http://gb.invalid", watcher_key=WATCHER_KEY,
+                                  adapter="claude:opus", model="opus", n=n)
+        procs.append(p)
+        return p
+
+    assert watcher.cycle_rulings(server, directory=tmp_path, start=start,
+                                 log=lambda s: None) == ["GRPH-9"]
+    rec = json.loads(watcher._arbiter_files(tmp_path, "GRPH-9")[0].read_text())
+    assert rec["harness"] == "claude"
+    _drain(procs)
+    assert watcher.reap_arbiters(server, tmp_path, log=lambda s: None) == ["GRPH-9"]
+    assert (server.recorded[0]["model"], server.recorded[0]["harness"]) == ("opus", "claude")
 
 
 @pytest.mark.parametrize("exited_first", [False, True], ids=["as_it_falls", "exited_first"])
