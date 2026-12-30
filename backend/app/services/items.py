@@ -1430,6 +1430,12 @@ def _evidence_payload(raw) -> list:
     return list(raw)
 
 
+def evidence_kind(receipt: dict) -> str:
+    """Use the same kind for authorization and storage, before checking receipt fields."""
+    kind = str(receipt.get("kind") or "note").lower()
+    return kind if kind in _EVIDENCE_KINDS else "note"
+
+
 def normalize_evidence_report(raw) -> tuple[list[dict], list[dict]]:
     """`normalize_evidence`, and one `{index, reason}` for each receipt it refused.
 
@@ -1453,9 +1459,7 @@ def normalize_evidence_report(raw) -> tuple[list[dict], list[dict]]:
                             "reason": f"{type(e).__name__} is not a receipt — send an "
                                       "object, or a string for a plain note"})
             continue
-        kind = str(e.get("kind") or "note").lower()
-        if kind not in _EVIDENCE_KINDS:
-            kind = "note"
+        kind = evidence_kind(e)
         detail = str(e.get("detail") or "").strip()
         url = str(e.get("url") or "").strip()
         row = {"kind": kind, "detail": detail, "url": url}

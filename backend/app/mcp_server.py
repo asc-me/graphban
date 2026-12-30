@@ -3877,9 +3877,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     # Refused rather than silently demoted to a `note`. A demotion here would leave the
     # caller believing it had attested something and the item quietly unprovable — the
     # failure would surface much later, at a refusal nobody could explain.
-    if writes and any(
+    evidence = (args.get("evidence") or []) if writes else []
+    if any(
             isinstance(e, dict) and e.get("adapter") == items_svc.OWNER_CLOSE_ADAPTER
-            for e in (args.get("evidence") or [])):
+            for e in evidence):
         # THE CALL (GRPH-1030). A gate-scoped key could otherwise mint `owner.close`
         # and complete through update_item, impersonating a human owner. The adapter
         # is a REST-only act.
@@ -3888,20 +3889,19 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             hint="record proof as test or sabotage receipts; a human owner closes "
                  "merged work from Tracker",
         )
-    if writes and (args.get("head_commit") or any(
-            (e or {}).get("kind") == "attestation"
-            for e in (args.get("evidence") or []) if isinstance(e, dict))):
-        attesting = any(
-            (e or {}).get("kind") == "attestation"
-            for e in (args.get("evidence") or []) if isinstance(e, dict))
+    attestations = [
+        e for e in evidence
+        if isinstance(e, dict) and items_svc.evidence_kind(e) == "attestation"
+    ]
+    if writes and (args.get("head_commit") or attestations):
         if "gate" not in (key.scopes or []):
             # An attestation stays gate-only. A head_commit alone is the builder naming
             # the push the supervisor already recorded (GRPH-2637). An unverified head
             # is still refused, and the refusal still names `head_commit`.
-            if attesting or not _builder_head_on_branch(db, key, args, session_id):
+            if attestations or not _builder_head_on_branch(db, key, args, session_id):
                 why = (
                     "the head is not on the item's branch"
-                    if not attesting
+                    if not attestations
                     else "those need the 'gate' scope, which is held by completion "
                          "adapters (CI, a reviewer signing off), not by building agents"
                 )
@@ -3926,9 +3926,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # already use — the self-review ban was never held up by the role, it was held up
             # by authorship. A fleet-wave key needs attribution even before its first
             # registration. A standalone adapter key can attest without an agent.
-            if (key.fleet_wave or "").strip() or (
-                    db.query(Agent.id).filter(Agent.api_key_id == key.id).first()
-                    is not None):
+            if attestations and (
+                    (key.fleet_wave or "").strip()
+                    or db.query(Agent.id).filter(Agent.api_key_id == key.id).first() is not None):
                 _named = args.get("agent_id")
                 _named_id = _named.strip() if isinstance(_named, str) else ""
                 # `_agent_for_call` ignores an id that is not on this key and falls
@@ -3943,9 +3943,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                         rule_id="review.role_gated_tools",
                         hint="pass `agent_id` with the attestation",
                     )
-                if any(isinstance(e, dict) and e.get("kind") == "attestation"
-                       and str(e.get("adapter") or "").strip().lower() == "ci"
-                       for e in (args.get("evidence") or [])):
+                if any(str(e.get("adapter") or "").strip().lower() == "ci" for e in attestations):
                     raise errors.Refused(
                         403,
                         f"api key {key.name!r} cannot store an attestation under the `ci` adapter name",
