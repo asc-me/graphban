@@ -28,7 +28,9 @@ export interface PostureView {
   proxyHint: boolean;
 }
 
-export function postureWarnings(p: InstancePosture): PostureWarning[] {
+/** Self-hosted by default: invites are hosted-only (every invite route 404s otherwise), so
+ *  `invite_only` there admits nobody and the advice has to differ (GRPH-3365). */
+export function postureWarnings(p: InstancePosture, hosted = false): PostureWarning[] {
   const out: PostureWarning[] = [];
   if (!p.jwt_secret_set || !p.jwt_secret_strong) {
     out.push({
@@ -40,11 +42,22 @@ export function postureWarnings(p: InstancePosture): PostureWarning[] {
     });
   }
   if (p.signup_open) {
-    out.push({
-      id: "signup",
-      text: "Your account exists, but anyone who can reach this box can still create one.",
-      env: "SIGNUP_MODE=invite_only",
-    });
+    const open = "Your account exists, but anyone who can reach this box can still create one.";
+    out.push(
+      hosted
+        ? {
+            id: "signup",
+            text: `${open} With invite-only sign-up, let the next person in by inviting them to your organization.`,
+            env: "SIGNUP_MODE=invite_only",
+          }
+        : {
+            id: "signup",
+            text:
+              `${open} Close sign-up once everyone has an account. This server cannot send invites, so to let ` +
+              "the next person in, set SIGNUP_MODE=open, restart, and close it again after they sign up.",
+            env: "SIGNUP_MODE=closed",
+          },
+    );
   }
   if (!p.secret_encryption_key_set) {
     out.push({
@@ -56,16 +69,20 @@ export function postureWarnings(p: InstancePosture): PostureWarning[] {
   if (!p.app_base_url_set) {
     out.push({
       id: "base_url",
-      text: "APP_BASE_URL is still localhost, so invite links point at the wrong place.",
+      text: `APP_BASE_URL is still localhost, so ${hosted ? "invite links point" : "emailed links point"} at the wrong place.`,
       env: "APP_BASE_URL=https://graphban.example.com",
     });
   }
   return out;
 }
 
-export function postureView(p: InstancePosture | null | undefined, where: Where | null): PostureView | null {
+export function postureView(
+  p: InstancePosture | null | undefined,
+  where: Where | null,
+  hosted = false,
+): PostureView | null {
   if (!p) return null;
-  const all = postureWarnings(p);
+  const all = postureWarnings(p, hosted);
   if (all.length === 0) return null;
   if (where === "dedicated_server") return { main: all, collapsed: null, advanced: [], proxyHint: true };
   // "This computer" (or not yet answered): collapse to one line. A loopback-only box is not

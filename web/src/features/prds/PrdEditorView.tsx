@@ -306,7 +306,7 @@ export function PrdEditorView() {
               {grill && <GrillProgress state={grill} prdId={id} />}
               <ApprovalEval prdId={id} grillComplete={!!grill?.complete} />
               <div className="min-h-0 flex-1">
-                <GrillPanel prdId={id} onApply={(b) => { setBody(b); setRightTab("preview"); }} />
+                <GrillPanel prdId={id} projectId={prd.project_id} onApply={(b) => { setBody(b); setRightTab("preview"); }} />
               </div>
             </div>
           ) : rightTab === "coverage" ? (
