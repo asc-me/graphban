@@ -1461,7 +1461,10 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]],
                 continue
             label = version
         else:
-            lock = _newest_lock(rows)
+            # A versionless citation pins the live version, else the newest approved
+            # (GRPH-3268): the reader with no version named is given the same one, so a
+            # PRD cannot rely on a newer version that is approved but not yet built.
+            lock, _live = live_or_newest(rows)
             if lock is None:
                 if mark == "none" and (home, slug, "") not in seen:
                     seen.add((home, slug, ""))
