@@ -8,7 +8,7 @@ import type { AutoUpdateStatus } from "@/lib/types";
 
 function status(over: Partial<AutoUpdateStatus> = {}): AutoUpdateStatus {
   return {
-    available: true, unavailable_reason: "", enabled: false, timezone: "UTC",
+    available: true, unavailable_reason: "", can_install: true, enabled: false, timezone: "UTC",
     timezone_set: false, host_now: "2026-11-02T10:30:00+00:00",
     check: { days: [0, 1, 2, 3, 4, 5, 6], start: "02:00", end: "05:00" },
     install: { days: [0, 1, 2, 3, 4, 5, 6], start: "02:00", end: "05:00" },
