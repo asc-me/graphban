@@ -3742,3 +3742,97 @@ def test_an_idea_linked_after_the_last_answer_reopens_the_grill(db, pid):
     db.refresh(prd)
     assert prd.status != "approved"
     assert not any("IDEA NEVER READ" in body for body in _locked_bodies(db, pid))
+
+
+# ---- Going live (GRPH-3268, P156) -------------------------------------------------------
+
+from app.services import items as items_svc  # noqa: E402
+from tests import attest  # noqa: E402
+
+
+def _prd_with_drafts(db, pid, *slugs, base=None):
+    """An approved PRD that changed each slug, with no items yet."""
+    prd = prd_svc.create_prd(db, title="Going live", project_id=pid, body=BODY)
+    for slug in slugs:
+        _save_draft(db, pid, prd, f"## Flow\nchange for {slug}", slug=slug, title=slug)
+    approve(db, prd)
+    return prd
+
+
+def _state(db, pid, slug, label):
+    db.expire_all()
+    row = next(r for r in _history(db, pid, slug)
+               if r.status == docs.LOCKED and docs.spec_label(r) == label)
+    return row.spec_state, row.spec_flag
+
+
+def _open_item(db, pid, prd, title):
+    return items_svc.create_item(db, title=title, project_id=pid, prd_id=prd.id)
+
+
+def test_the_last_item_done_makes_the_produced_version_live_and_one_open_does_not(db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    one, two = _open_item(db, pid, prd, "one"), _open_item(db, pid, prd, "two")
+    assert _state(db, pid, "auth-flow", "1.0") == ("", "")
+    attest.complete(db, one.id)
+    assert _state(db, pid, "auth-flow", "1.0") == ("", "")  # still approved, not live
+    attest.complete(db, two.id)
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", "")
+
+
+def test_a_prd_that_changed_two_specs_makes_both_live_on_its_last_item(db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow", "billing-flow")
+    one, two = _open_item(db, pid, prd, "one"), _open_item(db, pid, prd, "two")
+    attest.complete(db, one.id)
+    assert _state(db, pid, "auth-flow", "1.0")[0] == ""
+    assert _state(db, pid, "billing-flow", "1.0")[0] == ""
+    attest.complete(db, two.id)
+    assert _state(db, pid, "auth-flow", "1.0")[0] == "live"
+    assert _state(db, pid, "billing-flow", "1.0")[0] == "live"
+
+
+def test_a_prd_with_no_items_leaves_its_version_approved(db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    # The check runs on a status change with nothing of this PRD's in the ledger.
+    from app.models import Item
+    ghost = Item(project_id=pid, prd_id=prd.id, status="done", title="not stored")
+    docs.on_item_status(db, ghost, "in_progress")
+    assert _state(db, pid, "auth-flow", "1.0") == ("", "")
+
+
+def test_closing_with_deferred_work_leaves_the_version_approved_until_answered(db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    item = _open_item(db, pid, prd, "only")
+    prd_svc.close_prd(db, prd, dispositions=[
+        {"section": sec, "disposition": "deferred", "reason": "later"}
+        for sec in ("Spacing", "Tokens")], closed_by="user:u1")
+    attest.complete(db, item.id)
+    assert _state(db, pid, "auth-flow", "1.0") == ("", "")
+    docs.answer_live(db, prd, {"auth-flow@1.0": True})
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", "")
+
+
+def test_a_newer_version_live_first_supersedes_the_older_prd_version(db, pid):
+    prd2 = _prd_with_drafts(db, pid, "auth-flow")           # 1.0 approved
+    prd3 = prd_svc.create_prd(db, title="Second", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd3, "## Flow\nsecond change", base="1.0")
+    approve(db, prd3)                                         # 2.0 approved
+    assert _state(db, pid, "auth-flow", "2.0") == ("", "")
+    attest.complete(db, _open_item(db, pid, prd3, "three").id)
+    assert _state(db, pid, "auth-flow", "2.0")[0] == "live"
+    assert _state(db, pid, "auth-flow", "1.0")[0] == "superseded"
+    attest.complete(db, _open_item(db, pid, prd2, "two").id)
+    assert _state(db, pid, "auth-flow", "2.0")[0] == "live"
+    assert _state(db, pid, "auth-flow", "1.0")[0] == "superseded"
+
+
+def test_reopening_an_item_flags_the_live_version_and_finishing_it_clears_the_flag(db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    item = _open_item(db, pid, prd, "only")
+    attest.complete(db, item.id)
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", "")
+    items_svc.update_item(db, item.id, status="in_progress")
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", item.key)
+    attest.complete(db, item.id)
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", "")
+

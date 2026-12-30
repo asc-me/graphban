@@ -4504,6 +4504,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # transition above does not run again when the Merger records the landing,
         # or when an owner-close `on_base` attestation arrives on a done item.
         release_when_named_blockers_done(db, item)
+    # GRPH-3268. The server checks whether a spec version goes live when an item's status
+    # changes, here; no drain or scheduled job polls for it.
+    if item.status != prev_status:
+        from app.services import documents as documents_svc
+        documents_svc.on_item_status(db, item, prev_status)
     if any(isinstance(t, str) and t.strip().lower() == "bug" for t in (item.tags or [])):
         from app.services import harness as harness_svc
         harness_svc.on_bug_updated(db, item)

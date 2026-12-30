@@ -5851,6 +5851,10 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # GRPH-2574. The helper reads `work_on_base`: an open PR with no merge receipt
     # leaves the dependent blocked. The Merger's later receipt is what clears it.
     items_svc.release_when_named_blockers_done(db, item)
+    # GRPH-3268. Same reason: this writer can finish a PRD's last item, which makes the
+    # spec versions it produced live.
+    from app.services import documents as documents_svc
+    documents_svc.on_item_status(db, item, "review")
     # GRPH-1972. Same reason: a stall whose last open build item this was clears here too.
     from app.services.alerts import clear_settled_stall
     clear_settled_stall(db, item.prd_id)

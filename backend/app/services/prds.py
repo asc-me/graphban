@@ -3479,8 +3479,13 @@ class CloseRefused(ValueError):
 def close_prd(
     db: Session, prd: Prd, *, dispositions: list[dict], closed_by: str,
     verdict: str = "", judge_reachable: bool = True, created_by: str | None = None,
+    spec_live: dict[str, bool] | None = None,
 ) -> dict:
     """Close a PRD — the terminal state (GRPH-244).
+
+    Closing with deferred work does not make the versions the PRD produced live
+    (GRPH-3268): `spec_live` is the closing person's answer per version
+    (`slug@major.minor` -> live or not). Unanswered, they stay approved.
 
     **Close gates on disposition, not on delivery.** A PRD may always be closed; what it
     may not do is close while pretending nothing was missed. Every baselined section the
@@ -3575,6 +3580,8 @@ def close_prd(
 
     documents_svc.release_prd_drafts(db, prd, commit=False)
     db.commit()
+    if spec_live:
+        documents_svc.answer_live(db, prd, spec_live)
     from app.services import design_sets as design_svc
 
     design_svc.freeze_for_prd(db, prd.id, project_id=prd.project_id)
