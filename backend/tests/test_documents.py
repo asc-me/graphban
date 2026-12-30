@@ -4657,6 +4657,23 @@ def test_mcp_search_docs_history_holds_no_current_idea_or_draft(client, auth, db
             ("crowd-flow", "superseded", "1.0")}, extra
 
 
+def test_search_docs_named_kinds_decide_whether_a_spec_is_searched(db, pid):
+    """A live spec comes back by default and for kinds naming prd, draft or design; a
+    kinds list naming only reference, contract or preamble returns no spec hit."""
+    _five_saves_then_two_accepts(db, pid)
+    live = {("live", "2.0")}
+    for kwargs in ({}, {"kinds": "prd,draft"}, {"kinds": "prd"}, {"kinds": "draft"},
+                   {"kinds": "design"}, {"kinds": "reference,prd"}, {"include_reference": True}):
+        got = _spec_hits(db, pid, "crowd-flow", **kwargs)
+        assert {(h["status"], h["version"]) for h in got} == live, kwargs
+    for kinds in ("reference", "contract", "preamble", "reference,contract,preamble"):
+        for status in (None, "live", "superseded", "idea,draft,approved,live,superseded"):
+            hits = docs.search_docs(db, pid, "zebrafish", top_k=50, kinds=kinds,
+                                    status=status)["results"]
+            assert not [h for h in hits if h.get("kind") == "system_spec"], (kinds, status)
+            assert not any("zebrafish" in h["text"] for h in hits), (kinds, status)
+
+
 def test_get_document_by_slug_carries_alignment_and_cited_by(db, pid):
     idea = _idea(db, pid, _crowd_body("slug read"), slug="crowd-flow", raw=True)
     by_id = docs.get_document(db, pid, idea["id"])

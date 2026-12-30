@@ -2230,6 +2230,9 @@ def _doc_status(doc: Document, chunk: DocumentChunk, approved: bool) -> str:
 SEARCH_KINDS = ("prd", "draft", "design", "preamble", "reference", "contract")
 # What the Specs page search box reads when it names no kinds.
 DEFAULT_SEARCH_KINDS = ("prd", "draft")
+# The named kinds that search system specs too (GRPH-3274). Naming only the others
+# (preamble, reference, contract) returns no spec hit.
+SPEC_SEARCH_KINDS = frozenset({"prd", "draft", "design"})
 
 
 def parse_kinds(raw: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...] | None:
@@ -2429,7 +2432,12 @@ def search_docs(
     latest_ref: dict[str, int] = {}
     spec_keep: dict[str, str] = {}
     history = "superseded" in statuses
-    for slug in {doc.slug for _, doc in rows if doc is not None and doc.kind == SYSTEM_SPEC}:
+    # A spec is searched when no kinds are named (live by default) or when `kinds` names
+    # prd, draft or design. A caller narrowing to references, contracts or the preamble
+    # gets no spec text mixed in: `kinds`, when given, decides what is searched.
+    include_specs = named is None or bool(SPEC_SEARCH_KINDS & set(named))
+    spec_slugs = {doc.slug for _, doc in rows if doc is not None and doc.kind == SYSTEM_SPEC}
+    for slug in spec_slugs if include_specs else ():
         spec_keep.update(_spec_search_keep(
             db, _spec_rows(db, project_id, slug),
             include_drafts=include_drafts, history=history))
