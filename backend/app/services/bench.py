@@ -931,15 +931,24 @@ def create_request(db: Session, *, project_id: str, user_id: str, mode: str = "q
     return request_dict(req)
 
 
-def read_request(db: Session, project_id: str) -> dict | None:
+def read_request(db: Session, project_id: str, *, persist_lapse: bool = False) -> dict | None:
     """The open request, else the latest one, else None."""
     from app.models import BenchRequest
 
-    _lapse(db, project_id)
+    if persist_lapse:
+        _lapse(db, project_id)
     req = _open_request(db, project_id) or db.scalar(
         select(BenchRequest).where(BenchRequest.project_id == project_id)
         .order_by(BenchRequest.created_at.desc()))
-    return request_dict(req) if req is not None else None
+    if req is None:
+        return None
+    if not persist_lapse:
+        # Show the same effective lease state without locking or dirtying a stored row.
+        now = _now()
+        if _needs_lapse(req, now):
+            db.expunge(req)
+            _lapse_one(req, now)
+    return request_dict(req)
 
 
 def _get(db: Session, project_id: str, request_id: str):

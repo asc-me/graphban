@@ -17,7 +17,19 @@ def _project(key, project_id: str | None, db: Session) -> str:
     pid = project_id or getattr(key, "project_id", None)
     if not pid:
         raise HTTPException(422, "name a project_id")
-    authz.require_writable(db, key.user_id, pid)
+    if pid not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "project not found")
+    return pid
+
+
+def _read_project(principal, project_id: str | None, db: Session) -> str:
+    """A person's read access, or a key's own reach (scope project, owner's access)."""
+    pid = project_id or getattr(principal, "project_id", None)
+    if isinstance(principal, User):
+        authz.require_readable(db, principal.id, pid)
+        return pid
+    if not pid or pid not in authz.key_readable_ids(db, principal):
+        raise HTTPException(404, "project not found")
     return pid
 
 
@@ -65,9 +77,7 @@ def list_results(project_id: str | None = None, vendor: str | None = None,
                  model: str | None = None, db: Session = Depends(get_db),
                  principal=Depends(get_user_or_agent_key)):
     """A read a person makes too: baselines are shown beside the grid (P98 D11)."""
-    user_id = principal.id if isinstance(principal, User) else principal.user_id
-    pid = project_id or getattr(principal, "project_id", None)
-    authz.require_readable(db, user_id, pid)
+    pid = _read_project(principal, project_id, db)
     return {"results": bench_svc.list_results(db, pid, vendor=vendor, model=model)}
 
 
@@ -91,9 +101,7 @@ def _suite_write(fn, body: dict, project_id: str | None, db: Session, key):
 def get_suite(project_id: str | None = None, db: Session = Depends(get_db),
               principal=Depends(get_user_or_agent_key)):
     """The repo suite: its current version and tasks (GRPH-P98 §3)."""
-    user_id = principal.id if isinstance(principal, User) else principal.user_id
-    pid = project_id or getattr(principal, "project_id", None)
-    authz.require_readable(db, user_id, pid)
+    pid = _read_project(principal, project_id, db)
     return bench_svc.get_suite(db, pid)
 
 
@@ -161,11 +169,12 @@ def create_request(project_id: str | None = None, mode: str = "quick", db: Sessi
 def read_request(project_id: str | None = None, db: Session = Depends(get_db),
                  principal=Depends(get_user_or_agent_key)):
     """The open request, else the latest, else `{"request": null}`."""
-    user_id = principal.id if isinstance(principal, User) else principal.user_id
-    pid = project_id or getattr(principal, "project_id", None)
-    pid = _req_project(pid, db, user_id, write=False)
-    out = bench_svc.read_request(db, pid)
-    db.commit()
+    pid = _read_project(principal, project_id, db)
+    can_write = (authz.can_write(db, principal.id, pid) if isinstance(principal, User)
+                 else pid in authz.key_writable_ids(db, principal))
+    out = bench_svc.read_request(db, pid, persist_lapse=can_write)
+    if can_write:
+        db.commit()
     return {"request": out}
 
 
@@ -260,7 +269,5 @@ def list_vendor_terms(project_id: str | None = None, db: Session = Depends(get_d
                       principal=Depends(get_user_or_agent_key)):
     from app.services import bench_snapshot
 
-    user_id = principal.id if isinstance(principal, User) else principal.user_id
-    pid = _req_project(project_id or getattr(principal, "project_id", None), db, user_id,
-                       write=False)
+    pid = _read_project(principal, project_id, db)
     return {"vendor_terms": bench_snapshot.list_vendor_terms(db, pid)}
