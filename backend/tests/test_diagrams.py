@@ -135,7 +135,9 @@ def test_comment_line_problems_are_named_by_body_line():
         "  %% group g3: A, Q",
         "```",
     ])
-    probs = [(p["block"], p["line"], p["reason"]) for p in diagram_problems(body)]
+    # The state diagram's lines are also reported as not shown (GRPH-3369), tested below.
+    probs = [(p["block"], p["line"], p["reason"]) for p in diagram_problems(body)
+             if "is not shown" not in p["reason"]]
     assert probs == [
         (1, 7, 'step 1 goes from "a" to "c", which are not connected'),
         (1, 8, 'step 2 names "zz", which does not exist'),
