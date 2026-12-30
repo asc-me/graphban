@@ -89,6 +89,34 @@ Change a number here and in `ci.yml` together, or that test goes red.
   26 GB. The table adds up to the whole host without it. Before you add a runner or raise a
   limit, load the model and check `MemAvailable` (`grep MemAvailable /proc/meminfo`) while it
   is loaded and CI is busy. A table that adds up is not enough.
+- **Graphics memory is counted here, and no cgroup sees it (GRPH-3376)**: the host's integrated
+  GPU takes its memory from system RAM. Read at 03:12 UTC on 2026-12-30, `mem_info_gtt_used`
+  (`/sys/class/drm/card*/device/mem_info_gtt_used`) was 24.3 GB: ollama had
+  `qwen3.6:35b-a3b-coding-mtp-q4_K_M` loaded at 22 GB plus `bge-m3` at 0.7 GB. That memory is
+  in no process and no runner's cgroup, so `MemoryMax`, the table and the kernel's per-process
+  table all miss it. Count it as **about 24 GB taken from the 59 GiB while the model is
+  loaded**, which leaves roughly 35 GiB for the table's 10 x 4.5 GiB + 14 GiB = 59 GiB. The
+  table does not fit in that. Ollama's `OLLAMA_KEEP_ALIVE=30m` on the live Graphban server
+  (ubuntu-srv, `OLLAMA_CHAT_MODEL`) keeps the model loaded for 30 minutes after each chat
+  call, so it is loaded far more of the time than it is used.
+
+### Whole-machine memory kills on ms-s1-ubt (GRPH-3376)
+
+Between 2026-12-28 and 2026-12-30 02:25 UTC the kernel killed 159 processes in nine periods,
+all for the whole machine running out, none for a runner passing its own limit. In the
+periods checked, whole CI runs hung until the 15-minute limit: 7 runs, 6 of them on main or a
+release tag (52309811874, 52309877711, 52460888524, 52485589386 on main; 52423721169,
+52572108934 on release tags) and one on a PRD branch (52516561395). All nine periods began 2
+to 24 minutes after a chat call, inside the 30-minute keep-alive window. The process table
+at each kill adds up to about 15 GB resident and 5 GB swapped, which leaves roughly 10 GB of
+the gap unexplained: the GPU figure was read once, not during a kill.
+
+The model's placement and keep-alive are the host owner's to change, not a build seat's.
+Still to record here, by the owner:
+
+- The change chosen (model placement, `OLLAMA_KEEP_ALIVE`, or both): _not yet chosen_.
+- Whole-machine memory kills on ms-s1-ubt for the two days after that change, against the 159
+  before it: _not yet counted_. Count with `journalctl -k --since <date> | grep -c 'Killed process'`.
 - **Workers**: the backend jobs set `PYTEST_XDIST_AUTO_NUM_WORKERS: "4"`, and every runner's
   `.env` sets `PYTEST_XDIST_AUTO_NUM_WORKERS=4` too, so a job that runs `pytest -n auto`
   without its own bound (the fleet job, for one) gets 4 workers on this host and not 32.
