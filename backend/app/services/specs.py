@@ -112,26 +112,14 @@ def preamble_view(db: Session, project_id: str) -> dict | None:
 
 
 def _reference_text(doc: Document) -> str | None:
-    """The reference document's text, when the row's chunks rebuild it; else None.
+    """The document's text, when the row's chunks rebuild it; else None.
 
-    The row keeps `documents.extract`'s sections, not the text as written, and extraction
-    drops the spacing around a heading. So two shapes are tried, and a shape counts only
-    when it hashes to the row: `documents.body_text` (a heading directly over its text), and
-    a blank line after each heading with the pieces of one long section joined back.
-    Anything else is not guessed at: the caller says `unreadable` and returns the sections.
+    `documents.stored_text` tries the saved exact text on a new system spec, and on an
+    older kept-text row the two shapes extraction used to leave: a heading directly over
+    its text, and a blank line after each heading. Anything else is not guessed at: the
+    caller says `unreadable` and returns the sections.
     """
-    chunks = sorted(doc.chunks, key=lambda c: c.ordinal)
-    merged: list[tuple[str, str]] = []
-    for c in chunks:
-        if merged and c.heading and merged[-1][0] == c.heading:
-            merged[-1] = (c.heading, f"{merged[-1][1]}\n\n{c.text}")
-        else:
-            merged.append((c.heading, c.text))
-    spaced = "\n\n".join(f"## {h}\n\n{t}" if h else t for h, t in merged)
-    for text in (documents_svc.body_text(doc), spaced):
-        if content_hash(text) == doc.content_hash:
-            return text
-    return None
+    return documents_svc.stored_text(doc)
 
 
 def _stack_reader_view(db: Session, project_id: str, doc_id: str) -> dict:
@@ -214,8 +202,8 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
         "prd_id": doc.prd_id,
         "content_hash": doc.content_hash, "created_by": doc.created_by,
         **accepted,
-        "sections": [{"heading": c.heading, "text": c.text}
-                     for c in sorted(doc.chunks, key=lambda c: c.ordinal)],
+        "sections": [{"heading": s["heading"], "text": s["text"]}
+                     for s in documents_svc.reader_sections(doc)],
         **_body(_reference_text(doc), doc.content_hash, doc.blob_status),
         "history": [{"id": r.id, "version": r.version, "content_hash": r.content_hash,
                      "created_by": r.created_by, "current": r.id == newest,
