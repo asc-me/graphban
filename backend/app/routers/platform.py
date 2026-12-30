@@ -158,6 +158,27 @@ def _refuse_channel_change(db: Session, user: User) -> None:
             target=("instance", "release_channel"))
 
 
+INSTALL_ADMIN_RULE = "release.install_needs_box_admin"
+
+
+def _refuse_install_unless_box_admin(db: Session, user: User, what: str) -> None:
+    """Starting an install, or letting the box install on its own, is the box's call (GRPH-3360).
+
+    Self-host refuses anyone who is not a box admin, before the box's own state is
+    read. Hosted keeps its existing answers (operator-updated; no apply path).
+    """
+    from app.services import code_sync
+
+    if settings.hosted_mode:
+        return
+    if not code_sync.is_box_admin(db, user):
+        raise errors.Refused(
+            403, f"only a box admin can {what}",
+            rule_id=INSTALL_ADMIN_RULE,
+            hint="ask the box's operator, or an owner/admin of one of their projects",
+            target=("instance", "update_install"))
+
+
 @router.patch("/update-channel")
 def patch_update_channel(body: UpdateChannelIn, db: Session = Depends(get_db),
                          user: User = Depends(get_current_user)):
@@ -181,7 +202,7 @@ def patch_update_channel(body: UpdateChannelIn, db: Session = Depends(get_db),
 
 @router.post("/update-apply")
 def update_apply(body: UpdateApplyIn, db: Session = Depends(get_db),
-                 _: User = Depends(get_current_user)):
+                 user: User = Depends(get_current_user)):
     """Start an apply of the advertised latest tag (P32).
 
     JWT operator only — not MCP. Compose: host helper starts `deploy.sh`.
@@ -189,7 +210,9 @@ def update_apply(body: UpdateApplyIn, db: Session = Depends(get_db),
     Returns 202 when that has started; this process is about to stop. Hosted
     403. No apply path 503. Feed could not be asked 503. Tag that is not the
     advertised cut 409. The tag is the one Check offered for this box's channel.
+    Self-host: 403 unless the caller is a box admin (GRPH-3360).
     """
+    _refuse_install_unless_box_admin(db, user, "install an update")
     got = instance_update.apply(body.tag, channel=auto_update_svc.box_channel(db))
     if not got.get("ok"):
         raise HTTPException(got.get("status") or 500, got.get("error") or "apply failed")
@@ -219,6 +242,7 @@ def get_auto_update(db: Session = Depends(get_db), _: User = Depends(get_current
 def patch_auto_update(body: AutoUpdatePatch, db: Session = Depends(get_db),
                       user: User = Depends(get_current_user)):
     """Opt in or change the windows. Hosted and no-apply boxes cannot enable it (400)."""
+    _refuse_install_unless_box_admin(db, user, "change auto-update")
     values = body.model_dump(exclude_unset=True)
     if values.get("enabled"):
         why = auto_update_svc.unavailable_reason()
