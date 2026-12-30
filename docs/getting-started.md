@@ -136,13 +136,13 @@ reach it. A local demo can turn the check off with `ALLOW_PLACEHOLDER_EMAILS=tru
 4. **First job** — a prompt to paste into your agent, and live counts of code nodes, memories
    and items as it works. You don't have to wait for them.
 
-Step ③, connecting your agent, is not in the dialog yet (GRPH-1362). Until it is, follow
-[Talk to it as an agent](#talk-to-it-as-an-agent-mcp) below.
+Step ③, connecting your agent, is in the dialog: it shows the pairing code to approve and the
+command to run. [Talk to it as an agent](#talk-to-it-as-an-agent-mcp) below has the rest.
 
 A step shows ✓ only when the server can show it: clicking **Next** never ticks anything, and a
 check that could not run shows **?** with its reason. **Finish later** (or Esc) closes the
-dialog and leaves a **Finish setup n/N** chip in the top bar that reopens it on the first
-unfinished step. **Finish** is always available, lists anything still open, and clears the chip.
+dialog and leaves a **Finish setup n/N** chip in the top bar that reopens it on its list of sections.
+**Finish** is always available, lists anything still open, and clears the chip.
 Accounts that existed before the quick start shipped are treated as finished. Add more projects
 later from the switcher at the top of the left nav.
 

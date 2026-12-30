@@ -1421,7 +1421,7 @@ export const api = {
       { method: "POST", body: JSON.stringify({ target_id: targetId }) },
     ),
   declineRequest: (id: string) =>
-    request<RequestItem & { action_id: string | null }>(
+    request<RequestItem & { action_id: string | null; notified?: boolean | null }>(
       `/requests/${encodeURIComponent(id)}/decline`,
       { method: "POST", body: JSON.stringify({}) },
     ),

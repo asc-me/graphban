@@ -282,3 +282,23 @@ def test_the_prd_section_still_states_the_rule():
     assert "test_prd_sync.py" in section, (
         "the section no longer says what IS enforced, which is the half a reader acts on")
     assert "GRPH-465" in section, "the record of the dropped both-copies expectation is gone"
+
+
+def test_requests_docs_list_linked_as_a_live_status():
+    """GRPH-3367: `linked` is set by the link dialog (`link_request` writes it).
+    A prior attempt labelled it legacy and dropped the sentence that linking sets
+    it. `triaging` is the leftover; `linked` is not."""
+    text = (_REPO / "docs" / "requests-and-feedback.md").read_text()
+    status_line = next(
+        (line for line in text.splitlines() if line.startswith("| `status`")),
+        "",
+    )
+    assert status_line, "docs/requests-and-feedback.md has no status row"
+    assert "`linked`" in status_line, (
+        "the status row must list `linked`; the link dialog still sets it")
+    assert "`linked` and `triaging` are legacy" not in status_line, (
+        "`linked` is a live status, not legacy")
+    assert "`triaging` is legacy" in status_line, (
+        "`triaging` is the leftover status and should be marked legacy")
+    assert "which sets status to `linked`" in text, (
+        "the link-dialog sentence must say linking sets status to `linked`")

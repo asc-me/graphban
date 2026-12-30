@@ -247,13 +247,14 @@ def pair_start(url: str) -> dict:
     return Client(url).call("POST", "/api/cli/pair")
 
 
-def pair_poll(url: str, device_code: str, *, machine_id: str = "", label: str = "") -> dict:
+def pair_poll(url: str, device_code: str, *, machine_id: str = "", label: str = "",
+              timeout: float | None = None) -> dict:
     body: dict = {"device_code": device_code}
     if machine_id:
         body["machine_id"] = machine_id
     if label:
         body["label"] = label
-    return Client(url).call("POST", "/api/cli/pair/token", body)
+    return Client(url).call("POST", "/api/cli/pair/token", body, timeout=timeout)
 
 
 def authenticated(url: str, *, act: str = "") -> Client:
