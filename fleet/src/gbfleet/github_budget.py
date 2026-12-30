@@ -3,8 +3,9 @@
 `gh api rate_limit` does not spend the primary quota. A conditional GET that comes
 back 304 does not either, and it costs no GraphQL points because it is not GraphQL.
 
-The cache lives in this process, not in `gh --cache`. Dropping it is how the test
-proves a second read is a full listing: `gh`'s own cache would still answer it.
+The cache is ours (`github_etags`), not `gh --cache`, which would answer without asking
+GitHub. It is held in memory and on disk, so a restart does not pay for the listing again
+(GRPH-3384).
 """
 from __future__ import annotations
 
@@ -29,8 +30,10 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _HOST = re.compile(r"^[a-z][a-z0-9+.-]*://(?:[^/@]+@)?([^/:]+)", re.IGNORECASE)
 
 _auth: dict[str, bool | None] = {}
-_listings: dict[tuple[str, str], dict] = {}
+_listings: dict[tuple[str, str, str], dict] = {}
 _calls: Counter[str] = Counter()
+#: Of this cycle's calls, how many GitHub answered 304 and so did not charge.
+_free = 0
 # Rate-limit reads only. Tests replace this; patching subprocess.run would also
 # replace git, which `until.run` needs while it is proving the cycle log.
 _RUN = subprocess.run
@@ -41,12 +44,15 @@ _losses = 0
 
 def reset() -> None:
     """Drop the run's auth answers, listing cache, and call counts."""
-    from . import github_pulls
+    from . import github_etags, github_pulls
 
+    global _free
     _auth.clear()
     _listings.clear()
     _calls.clear()
+    _free = 0
     github_pulls.clear()
+    github_etags.reset()
 
 
 def begin_cycle() -> None:
@@ -54,7 +60,9 @@ def begin_cycle() -> None:
     status read lasts the cycle (GRPH-2828)."""
     from . import github_pulls
 
+    global _free
     _calls.clear()
+    _free = 0
     github_pulls.clear()
 
 
@@ -188,8 +196,14 @@ def auth_failure(text: str) -> bool:
 
 
 def note_result(done) -> None:
-    """A credential refusal forgets the cached auth answer. Any other miss does not."""
+    """A credential refusal forgets the cached auth answer. Any other miss does not.
+    A 304 is counted as a free call."""
+    global _free
     if done is None or getattr(done, "returncode", 0) == 0:
+        return
+    stdout = _clean(getattr(done, "stdout", "") or "")
+    if _not_modified(_split_http(stdout)[0], done, stdout):
+        _free += 1
         return
     text = f"{getattr(done, 'stderr', '') or ''}\n{getattr(done, 'stdout', '') or ''}"
     if auth_failure(text):
@@ -340,6 +354,7 @@ def meter(repo: Path | str | None):
         after = snapshot(repo)
         api = CALLS.since(made, CALLS.snapshot())
         observe.emit("cycle", **cost_fields(before, after, dict(_calls)),
+                     calls_charged=max(0, sum(_calls.values()) - _free), calls_free=_free,
                      api_calls=api, api_calls_total=sum(api.values()))
         low = low_fields(after)
         if low is not None:
@@ -516,6 +531,24 @@ def _fetch(repo, kind: str, page: int, etag: str | None, run, timeout: float) ->
     return got
 
 
+def _seen(rows: list) -> dict[str, str]:
+    """`{number: updated_at}` of one page, to tell next time which rows have not moved."""
+    return {str(row.get("number")): str(row.get("updated_at"))
+            for row in rows if isinstance(row, dict) and row.get("updated_at")}
+
+
+def _reaches_known(rows: list, cached: dict) -> bool:
+    """True when this page holds a row unchanged since the cached read. The listing is
+    newest-updated first, so every change since that read sorts above such a row, and is
+    on this page."""
+    seen = cached.get("seen") or {}
+    return any(seen.get(number) == updated for number, updated in _seen(rows).items())
+
+
+def _number(row: dict):
+    return row.get("number")
+
+
 def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 120.0):
     """`(rows, rate-limit line)`.
 
@@ -523,20 +556,32 @@ def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 1
     is not "no pulls". The line is set only for a rate limit. A 304 with
     a cached listing returns those rows and does not fetch again. A 304 with nothing
     cached (the cache was dropped) fetches the listing in full.
+
+    When page 1 changed (GRPH-3384): `merged` and `all` rows never leave their listing, so
+    a page 1 that reaches a row already known is laid over the cached rows and no later
+    page is read. An open PR does leave the open listing, without showing on any page, so
+    there every later page is asked for, conditionally.
     """
-    key = (_repo_key(repo), kind)
-    cached = _listings.get(key)
-    etag = None
-    if cached and cached.get("etag") and int(cached.get("limit") or 0) >= limit:
-        etag = cached["etag"]
+    from . import github_etags
+
+    name = f"listing:{kind}"
+    key = (github_etags.identity(), _repo_key(repo), kind)
+    cached = _listings.get(key) or github_etags.load(repo, name)
+    if not (cached and isinstance(cached.get("rows"), list)
+            and int(cached.get("limit") or 0) >= limit):
+        cached = None
+    etag = cached.get("etag") if cached else None
+    if kind == "open" and cached and cached.get("pages"):
+        etag = None  # a PR closed on a later page leaves page 1 as it was
     page = _fetch(repo, kind, 1, etag, run, timeout)
     if page.not_modified:
-        if cached and cached.get("rows") is not None and int(cached.get("limit") or 0) >= limit:
+        if cached:
             return _project(cached["rows"], fields), ""
         page = _fetch(repo, kind, 1, None, run, timeout)
     if page.not_modified or page.failed or page.rows is None:
         return None, page.rate_line
     rows = list(page.rows)
+    pages: dict[str, dict] = {}
     if not page.bare:
         # The merged walk keeps going past `limit` CLOSED rows until it has `limit`
         # merged ones: closed-unmerged drafts must not crowd merged heads out of the
@@ -544,15 +589,32 @@ def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 1
         cap = MAX_PAGES if kind == "merged" else max(1, ceil(limit / PER_PAGE))
         number = 1
         more = page.more and len(page.rows) >= PER_PAGE and not _enough(rows, kind, limit)
+        if more and cached and kind != "open" and _reaches_known(page.rows, cached):
+            fresh = {_number(row) for row in page.rows if isinstance(row, dict)}
+            rows.extend(row for row in cached["rows"] if _number(row) not in fresh)
+            more = False
         while more and number < cap:
             number += 1
-            nxt = _fetch(repo, kind, number, None, run, timeout)
-            if nxt.failed or nxt.not_modified or nxt.rows is None:
+            old = (cached.get("pages") or {}).get(str(number)) if cached else None
+            nxt = _fetch(repo, kind, number, old["etag"] if old else None, run, timeout)
+            if nxt.not_modified and old:
+                nxt.rows, nxt.etag, nxt.more = old["rows"], old["etag"], old["more"]
+                full = old["full"]
+            elif nxt.failed or nxt.not_modified or nxt.rows is None:
                 return None, nxt.rate_line
+            else:
+                full = len(nxt.rows) >= PER_PAGE
+            if kind == "open" and nxt.etag:
+                pages[str(number)] = {"etag": nxt.etag, "more": nxt.more, "full": full,
+                                      "rows": _project(nxt.rows, "")}
             rows.extend(nxt.rows)
-            more = nxt.more and len(nxt.rows) >= PER_PAGE and not _enough(rows, kind, limit)
+            more = nxt.more and full and not _enough(rows, kind, limit)
     kept = [row for row in rows if isinstance(row, dict) and _keep(row, kind)]
     if len(kept) > limit:
         kept = kept[:limit]
-    _listings[key] = {"rows": kept, "etag": page.etag, "limit": limit}
+    # Stored as `gh` shapes them: a REST pull carries two whole repository objects.
+    entry = {"rows": _project(kept, ""), "etag": page.etag, "limit": limit,
+             "seen": _seen(page.rows), "pages": pages}
+    _listings[key] = entry
+    github_etags.save(repo, name, entry)
     return _project(kept, fields), ""

@@ -23,17 +23,24 @@ Sabotage: route `propose._pr_view` back to `_gh(repo, "pr", "view", ...)`; the c
 fails naming the GraphQL argv. Drop the `_reuse[key] = ...` store in `github_pulls._get`;
 the reuse test fails at two calls. Compare against 15% instead of `LOW_SHARE`, or drop the
 emit in `meter`; the 19% test fails.
+
+GRPH-3384, at the foot of the file: stop sending `If-None-Match` (drop the two `-H` lines,
+in `github_pulls._get` and `github_budget._argv`) and the charged-call counts fail.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import stat
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from gbfleet import events as events_mod
-from gbfleet import github_budget, github_pulls, github_rate, propose, until_merge
+from gbfleet import (github_budget, github_etags, github_pulls, github_rate, propose,
+                     until_merge)
 from gbfleet import worktree as wt_mod
 
 pytestmark = pytest.mark.rest_pr_reads
@@ -312,3 +319,283 @@ def test_teardown_lists_open_prs_over_rest(monkeypatch, tmp_path: Path):
     assert [row["headRefName"] for row in got] == ["gb/w-1", "gb/w-2"]
     [argv] = seen
     assert argv[:2] == ["gh", "api"] and propose._call_limit(tuple(argv[1:])) == "rest"
+
+
+# -- GRPH-3384: conditional reads, kept across runs --------------------------------------
+
+
+class EtagGh(FakeGh):
+    """A `gh api --include` that answers 304 to a matching `If-None-Match`. `charged` lists
+    the endpoints it answered in full."""
+
+    def __init__(self, numbers):
+        super().__init__(numbers)
+        self.charged: list[str] = []
+        self.free: list[str] = []
+        self.pulls: dict[int, dict] = {}
+        self.conclusion = "success"
+
+    def pull(self, n: int) -> dict:
+        return self.pulls.setdefault(n, {**_pull(n, detail=True),
+                                         "base": {"ref": "main", "repo": {
+                                             "full_name": "o/r",
+                                             "temp_clone_token": "SECRET-IN-BODY"}}})
+
+    def answer(self, endpoint: str):
+        parts = endpoint.partition("?")[0].split("/")
+        if len(parts) == 5 and parts[3] == "pulls":
+            return self.pull(int(parts[4]))
+        if parts[-1] == "runs":
+            return {"workflow_runs": []}
+        if parts[-1] == "check-runs":
+            got = super().answer(endpoint)
+            got["check_runs"][0]["conclusion"] = self.conclusion
+            return got
+        return super().answer(endpoint)
+
+    def __call__(self, argv, *args, **kw):
+        argv = [str(a) for a in argv]
+        if argv[:2] != ["gh", "api"]:
+            return super().__call__(argv, *args, **kw)
+        self.calls.append(argv)
+        endpoint = argv[-1]
+        body = json.dumps(self.answer(endpoint))
+        etag = f'W/"{hashlib.sha256(body.encode()).hexdigest()}"'
+        if f"If-None-Match: {etag}" in argv:
+            self.free.append(endpoint)
+            return subprocess.CompletedProcess(
+                argv, 1, f"HTTP/2.0 304 Not Modified\r\nEtag: {etag}\r\n\r\n", "gh: HTTP 304")
+        self.charged.append(endpoint)
+        return subprocess.CompletedProcess(
+            argv, 0, f"HTTP/2.0 200 OK\r\nEtag: {etag}\r\n\r\n{body}", "")
+
+
+def _checkout(path: Path, url: str = "https://github.com/o/r.git") -> Path:
+    path.mkdir(exist_ok=True)
+    REAL_RUN(["git", "init", "-q"], cwd=path, check=True)
+    REAL_RUN(["git", "remote", "add", "origin", url], cwd=path, check=True)
+    return path
+
+
+def _read(repo: Path, n: int) -> dict:
+    done = propose._pr_view(repo, str(n), "state,headRefOid,mergeStateStatus,"
+                                          "statusCheckRollup,commits")
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def _new_process():
+    """What a restarted drain holds: nothing in memory."""
+    github_budget.reset()
+
+
+def test_unchanged_prs_are_not_charged_again_over_three_passes(monkeypatch, tmp_path: Path):
+    repo = _checkout(tmp_path / "a")
+    gh = EtagGh(range(1, 21))
+    monkeypatch.setattr(subprocess, "run", gh)
+    seen = []
+    charged = []
+    for _ in range(3):
+        github_budget.begin_cycle()
+        gh.charged.clear()
+        seen.append([_read(repo, n) for n in range(1, 21)])
+        charged.append(list(gh.charged))
+    assert len(charged[0]) == 20 * 4
+    assert charged[1] == [] and charged[2] == [], charged[1:]
+    assert seen[0] == seen[1] == seen[2]
+
+
+@pytest.mark.parametrize("change", ["head", "checks", "merge_state"])
+def test_a_change_is_seen_on_the_next_read(monkeypatch, tmp_path: Path, change):
+    repo = _checkout(tmp_path / "a")
+    gh = EtagGh([7])
+    monkeypatch.setattr(subprocess, "run", gh)
+    before = _read(repo, 7)
+    if change == "head":
+        gh.pull(7)["head"]["sha"] = _sha(8)
+    elif change == "checks":
+        gh.conclusion = "failure"
+    else:
+        gh.pull(7)["mergeable_state"] = "dirty"
+    github_budget.begin_cycle()
+    after = _read(repo, 7)
+    assert after != before
+    assert {"head": after["headRefOid"] == _sha(8),
+            "checks": after["statusCheckRollup"][0]["conclusion"] == "FAILURE",
+            "merge_state": after["mergeStateStatus"] == "DIRTY"}[change]
+
+
+def test_a_second_drain_of_the_repository_reads_the_first_ones_answers(
+        monkeypatch, tmp_path: Path):
+    first, second = _checkout(tmp_path / "a"), _checkout(tmp_path / "b")
+    gh = EtagGh([7])
+    monkeypatch.setattr(subprocess, "run", gh)
+    want = _read(first, 7)
+    _new_process()
+    github_rate._budget.identity = "octocat"
+    gh.charged.clear()
+    assert _read(second, 7) == want
+    assert gh.charged == []
+
+
+@pytest.mark.parametrize("other", ["login", "repository"])
+def test_another_identity_or_repository_is_not_offered_the_answers(
+        monkeypatch, tmp_path: Path, other):
+    first = _checkout(tmp_path / "a")
+    second = first if other == "login" else _checkout(
+        tmp_path / "b", "https://github.com/o/elsewhere.git")
+    gh = EtagGh([7])
+    monkeypatch.setattr(subprocess, "run", gh)
+    _read(first, 7)
+    _new_process()
+    github_rate._budget.identity = "someone-else" if other == "login" else "octocat"
+    gh.calls.clear()
+    _read(second, 7)
+    assert gh.calls and not any("If-None-Match" in a for c in gh.calls for a in c), gh.calls
+
+
+@pytest.mark.parametrize("damage", ["garbage", "wrong_shape", "gone", "unwritable"])
+def test_a_damaged_or_missing_store_is_a_full_read(monkeypatch, tmp_path: Path, damage):
+    repo = _checkout(tmp_path / "a")
+    gh = EtagGh([7])
+    monkeypatch.setattr(subprocess, "run", gh)
+    if damage == "unwritable":
+        blocker = tmp_path / "file"
+        blocker.write_text("x")
+        monkeypatch.setattr(github_etags, "root", lambda: blocker / "under")
+    want = _read(repo, 7)
+    for path in list(github_etags.root().glob("*/*.json")):
+        if damage == "gone":
+            path.unlink()
+        else:
+            path.write_text("{" if damage == "garbage" else '{"entry": [1]}')
+    _new_process()
+    github_rate._budget.identity = "octocat"
+    gh.charged.clear()
+    assert _read(repo, 7) == want
+    assert len(gh.charged) == 4
+
+
+def test_the_store_holds_no_token_and_only_its_owner_reads_it(monkeypatch, tmp_path: Path):
+    repo = _checkout(tmp_path / "a")
+    monkeypatch.setenv("GH_TOKEN", "ghs_SECRET-IN-ENV")
+    monkeypatch.setattr(subprocess, "run", EtagGh([7]))
+    _read(repo, 7)
+    base = github_etags.root()
+    files = list(base.glob("*/*"))
+    assert len(files) == 4, files
+    assert not any("SECRET" in f.read_text() for f in files)
+    if os.name != "nt":
+        for path in [base, *base.glob("*"), *files]:
+            assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0, path
+
+
+def test_the_store_stays_within_its_size_limit(monkeypatch, tmp_path: Path):
+    repo = _checkout(tmp_path / "a")
+    monkeypatch.setattr(subprocess, "run", EtagGh(range(1, 21)))
+    monkeypatch.setattr(github_etags, "PRUNE_EVERY", 1)
+    monkeypatch.setattr(github_etags, "MAX_BYTES", 4000)
+    for n in range(1, 21):
+        _read(repo, n)
+    kept = sum(f.stat().st_size for f in github_etags.root().glob("*/*"))
+    assert 0 < kept <= 4000, kept
+
+
+class ListingGh:
+    """`GET /pulls` in pages of 100, newest-updated first, with ETags."""
+
+    def __init__(self, count: int):
+        self.rows = {n: {**_pull(n), "updated_at": f"2026-01-01T{n:08d}Z"}
+                     for n in range(1, count + 1)}
+        self.charged: list[int] = []
+
+    def touch(self, n: int, stamp: int, **change):
+        self.rows[n] = {**self.rows[n], **change, "updated_at": f"2026-02-01T{stamp:08d}Z"}
+
+    def __call__(self, argv, timeout=120.0):
+        query = argv[-1].partition("?")[2]
+        args = dict(part.split("=", 1) for part in query.split("&"))
+        rows = sorted((r for r in self.rows.values()
+                       if args["state"] == "all" or r["state"] == args["state"]),
+                      key=lambda r: r["updated_at"], reverse=True)
+        page = int(args["page"])
+        body = json.dumps(rows[(page - 1) * 100:page * 100])
+        etag = f'"{hashlib.sha256(body.encode()).hexdigest()}"'
+        if f"If-None-Match: {etag}" in argv:
+            return subprocess.CompletedProcess(argv, 1, "HTTP/2.0 304 Not Modified\n\n",
+                                               "gh: HTTP 304")
+        self.charged.append(page)
+        link = '\nLink: <x>; rel="next"' if page * 100 < len(rows) else ""
+        return subprocess.CompletedProcess(
+            argv, 0, f"HTTP/2.0 200 OK\nEtag: {etag}{link}\n\n{body}", "")
+
+
+def _listing(repo: Path, gh: ListingGh, kind: str) -> list[dict]:
+    rows, line = github_budget.listing(repo, kind, "number,title,state", 800, run=gh)
+    assert rows is not None and line == ""
+    return rows
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_one_changed_pr_of_800_charges_one_page(monkeypatch, tmp_path: Path, restart):
+    repo = _checkout(tmp_path / "a")
+    gh = ListingGh(800)
+    assert len(_listing(repo, gh, "all")) == 800
+    assert gh.charged == list(range(1, 9))
+    if restart:
+        _new_process()
+        github_rate._budget.identity = "octocat"
+    gh.charged.clear()
+    gh.touch(1, 1, title="changed")  # the oldest, on page 8
+    rows = _listing(repo, gh, "all")
+    assert gh.charged == [1]
+    assert rows[0]["title"] == "changed" and len(rows) == 800
+    assert sorted(r["number"] for r in rows) == list(range(1, 801))
+
+
+def test_more_changes_than_a_page_holds_are_read_in_full(tmp_path: Path):
+    repo = _checkout(tmp_path / "a")
+    gh = ListingGh(300)
+    _listing(repo, gh, "all")
+    for n in range(1, 151):
+        gh.touch(n, n, title="changed")
+    gh.charged.clear()
+    rows = _listing(repo, gh, "all")
+    assert gh.charged == [1, 2, 3]
+    assert sum(r["title"] == "changed" for r in rows) == 150
+
+
+def test_an_open_pr_closed_on_a_later_page_leaves_the_listing(tmp_path: Path):
+    repo = _checkout(tmp_path / "a")
+    gh = ListingGh(250)
+    _listing(repo, gh, "open")
+    gh.charged.clear()
+    _listing(repo, gh, "open")
+    assert gh.charged == [1]  # page 1 is asked plainly; pages 2 and 3 are 304
+    gh.rows[1] = {**gh.rows[1], "state": "closed"}
+    assert 1 not in {r["number"] for r in _listing(repo, gh, "open")}
+
+
+def test_a_merge_asks_github_for_the_head_right_before_it(monkeypatch, tmp_path: Path):
+    repo = _checkout(tmp_path / "a")
+    gh = EtagGh([7])
+    monkeypatch.setattr(subprocess, "run", gh)
+    assert propose.view(repo, "7")[0]["headRefOid"] == _sha(7)
+    gh.pull(7)["head"]["sha"] = "8" * 40  # pushed within the reuse window
+    got = propose.merge(repo, "GRPH-7", "7", reviewed=_sha(7), green={_sha(7)})
+    assert not got.ok and "8" * 12 in got.reason, got.reason
+    assert not any(c[1:3] == ["pr", "merge"] for c in gh.calls)
+
+
+def test_the_cycle_log_separates_charged_calls_from_free_ones(monkeypatch, tmp_path: Path):
+    from gbfleet import observe
+    repo = _checkout(tmp_path / "a")
+    monkeypatch.setattr(subprocess, "run", EtagGh([7]))
+    _read(repo, 7)
+    seen: list[tuple[str, dict]] = []
+    monkeypatch.setattr(observe, "emit", lambda kind, **kw: seen.append((kind, kw)))
+    with github_budget.meter(repo):
+        _read(repo, 7)
+        propose._gh(repo, "api", "repos/{owner}/{repo}/pulls/9")
+    [fields] = [f for k, f in seen if k == "cycle"]
+    assert (fields["calls_free"], fields["calls_charged"]) == (4, 1)
