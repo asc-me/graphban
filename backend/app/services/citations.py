@@ -106,6 +106,12 @@ _SPEC_VALID = re.compile(
     r"^@spec:(?:[A-Za-z][A-Za-z0-9]{1,3}/)?[a-z0-9]+(?:-[a-z0-9]+)*(?:@[0-9]+\.[0-9]+)?$")
 
 
+def is_spec_token(token: str) -> bool:
+    """True when the WHOLE token is a well-formed `@spec:` citation. Check this before
+    `parse_spec_token`: a half-written token is not a citation and resolves to nothing."""
+    return bool(_SPEC_VALID.match(token or ""))
+
+
 def parse_spec_token(token: str) -> tuple[str, str, str]:
     """`(project_tag, slug, version)` for a well-formed `@spec:` token. `project_tag` is
     empty for a local citation; `version` is empty when the token names none, meaning the

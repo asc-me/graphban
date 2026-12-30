@@ -901,6 +901,8 @@ def test_a_spec_citation_in_prose_and_a_diagram_label_resolves_to_its_version(cl
 
     rows = prds_svc.resolve_diagram_citations(db, "core", ["@spec:auth-flow@1.0"])["citations"]
     assert rows[0]["status"] == "resolved", rows
+    # The row carries what a link needs: the locked document's id and the owning project.
+    assert rows[0]["spec"]["id"] and rows[0]["spec"]["project"] == "CP", rows
     # The one batch the reader sends answers the same.
     res = client.post("/api/documents/citations/resolve", headers=auth,
                       json={"project_id": "core", "citations": ["@spec:auth-flow@1.0"]})
@@ -952,6 +954,7 @@ def test_a_prd_relies_on_a_spec_in_a_linked_project(client, mcp_key, db):
     # The citation itself resolves through the live link.
     rows = prds_svc.resolve_diagram_citations(db, "core", ["@spec:WA/auth-flow@1.0"])["citations"]
     assert rows[0]["status"] == "resolved", rows
+    assert rows[0]["spec"]["id"], rows
     # A later web lock moves only live_version and behind, as a local one does.
     _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v2", base="1.0")
     assert _specs_list(client, mcp_key, reader.id) == [
@@ -1007,3 +1010,37 @@ def test_with_the_link_removed_the_cross_project_citation_is_unresolved(client, 
                                 reason="the link is gone", requested_by=PERSON)
     approve(db, reader)
     assert _specs_list(client, mcp_key, reader.id) == []
+
+
+@pytest.mark.parametrize("token", [
+    "@spec:auth-flow@", "@spec:/auth-flow", "@spec:/auth-flow@1.0", "@spec:WA/auth-flow@",
+    "@spec:WA/", "@spec:auth_flow@1.0", "@spec:auth-flow@2"])
+def test_a_malformed_spec_token_is_unresolved_with_a_reason(db, token):
+    """The whole token is checked first: a form `spec_tokens` would not pin is not
+    reported as resolved."""
+    _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v1")
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    _link_core_to_web(db)
+    row = prds_svc.resolve_diagram_citations(db, "core", [token])["citations"][0]
+    assert row["status"] == "unresolved", row
+    assert row["reason"] and "spec" not in row, row
+
+
+def test_a_pin_whose_link_was_removed_keeps_its_version_and_reads_no_live_version(
+        client, mcp_key, db):
+    """After the link is removed a later lock in the other project is not read: the
+    recorded version stays, live_version is null and the pin is not shown as current."""
+    from app.services import project_links
+    from tests.prd_approve import approve
+
+    _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v1")
+    _link_core_to_web(db)
+    reader = prds_svc.create_prd(
+        db, title="Reader", project_id="core",
+        body="## Flow\nRely on @spec:WA/auth-flow@1.0.\n\n### Acceptance\n- follows web\n")
+    approve(db, reader)
+    project_links.remove(db, from_project_id="core", to_project_id="web", user_id="u1")
+    _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v2", base="1.0")
+    assert _specs_list(client, mcp_key, reader.id) == [
+        {"project": "web", "slug": "auth-flow", "relation": "relies", "base": None,
+         "version": "1.0", "live_version": None, "behind": 0}]

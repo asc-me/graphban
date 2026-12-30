@@ -16536,36 +16536,45 @@ def _project_by_tag(db: Session, tag: str) -> str | None:
     return history.project_id if history is not None else None
 
 
-def _resolve_spec(db: Session, project_id: str, ref: str) -> tuple[str, str, str]:
+def _resolve_spec(db: Session, project_id: str, ref: str) -> tuple[str, str, str, dict]:
     """Resolve `@spec:[<project>/]<slug>[@<version>]` (GRPH-3264, P156).
 
-    A locked version is a link to that version. A version that does not exist, a spec
-    with no locked version, or an unknown slug is unresolved with its reason. A
-    cross-project citation needs a live link to the spec's home project; without one it
-    is unresolved `no link to that project`, as other cross-project citations are. A
-    versionless token means the live (newest locked) version."""
+    Returns `(status, reason, label, spec)`. `spec` is what a link needs to open the exact
+    version: `{id, project}`, the locked document's id and the tag of the project that owns
+    it; empty when unresolved. A locked version is a link to that version. A malformed
+    token, a version that does not exist, a spec with no locked version, or an unknown
+    slug is unresolved with its reason. A cross-project citation needs a live link to the
+    spec's home project; without one it is unresolved `no link to that project`, as other
+    cross-project citations are. A versionless token means the live (newest locked)
+    version."""
+    from app.models import Project
     from app.services import citations as citations_svc
     from app.services import documents as documents_svc
 
-    project_tag, slug, version = citations_svc.parse_spec_token(f"@spec:{ref}")
+    token = f"@spec:{ref}"
+    if not citations_svc.is_spec_token(token):
+        return "unresolved", "malformed spec citation", "", {}
+    project_tag, slug, version = citations_svc.parse_spec_token(token)
     target = project_id
     if project_tag:
         home = _project_by_tag(db, project_tag)
         if home is None or (home != project_id and not _live_link(db, project_id, home)):
-            return "unresolved", "no link to that project", ""
+            return "unresolved", "no link to that project", "", {}
         target = home
     rows = documents_svc._spec_rows(db, target, slug)
     if not rows:
-        return "unresolved", "no such spec", ""
+        return "unresolved", "no such spec", "", {}
     if version:
         hit = next((r for r in rows if r.status == documents_svc.LOCKED
                     and documents_svc.spec_label(r) == version), None)
         if hit is None:
-            return "unresolved", "no such version", ""
-        return "resolved", "", ""
-    if documents_svc._newest_lock(rows) is None:
-        return "unresolved", "no locked version", ""
-    return "resolved", "", ""
+            return "unresolved", "no such version", "", {}
+    else:
+        hit = documents_svc._newest_lock(rows)
+        if hit is None:
+            return "unresolved", "no locked version", "", {}
+    owner = db.get(Project, target)
+    return "resolved", "", "", {"id": hit.id, "project": owner.tag if owner else ""}
 
 
 def _resolve_prd(db: Session, project_id: str, prd_id: str, heading: str) -> tuple[str, str]:
@@ -16637,19 +16646,22 @@ def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -
     An item or a code path that exists only in another project is `no such item`
     / `not in the code graph`, the same as one that does not exist.
     """
-    cache: dict[str, tuple[str, str, str]] = {}
+    cache: dict[str, tuple[str, str, str, dict]] = {}
     rows: list[dict] = []
     for raw in tokens:
         token = raw.strip() if isinstance(raw, str) else ""
         if token in cache:
-            status, reason, label = cache[token]
+            status, reason, label, spec = cache[token]
             row = _citation(token, status, reason)
             if label:
                 row["label"] = label
+            if spec:
+                row["spec"] = spec
             rows.append(row)
             continue
         parsed = parse_diagram_citation(token)
         label = ""
+        spec: dict = {}
         if parsed is None:
             status, reason = "unresolved", "not a citation"
         else:
@@ -16663,12 +16675,14 @@ def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -
             elif kind == "doc":
                 status, reason, label = _resolve_doc(db, project_id, ref)
             elif kind == "spec":
-                status, reason, label = _resolve_spec(db, project_id, ref)
+                status, reason, label, spec = _resolve_spec(db, project_id, ref)
             else:
                 status, reason = _resolve_stack(db, project_id, ref)
-        cache[token] = (status, reason, label)
+        cache[token] = (status, reason, label, spec)
         row = _citation(token, status, reason)
         if label:
             row["label"] = label
+        if spec:
+            row["spec"] = spec
         rows.append(row)
     return {"citations": rows}

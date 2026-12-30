@@ -1269,7 +1269,11 @@ def _spec_entry(db: Session, r: PrdSpec) -> dict:
     # A cross-project pin reads its live version and behind flag from the spec's home
     # project (GRPH-3264); a local row's home is the PRD's own project.
     home = r.spec_project or r.project_id
-    lock = _newest_lock(_spec_rows(db, home, r.slug))
+    # With the link gone no live link reaches the home project, so it is not read: the
+    # recorded version stays, `live_version` is null and the pin is not shown as current.
+    reachable = (home == r.project_id
+                 or prd_svc._live_link(db, r.project_id, home))
+    lock = _newest_lock(_spec_rows(db, home, r.slug)) if reachable else None
     live = spec_label(lock) if lock is not None else None
     version = r.produces or r.relies_on or None
     behind = (max(0, _version_key(live)[0] - _version_key(version)[0])
