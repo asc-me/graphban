@@ -12,6 +12,7 @@ import type {
   SpecLibraryIdea,
   SpecLibraryOtherDocument,
   SpecLibraryPrd,
+  SpecLibrarySpec,
   SpecScreen,
   SyncReport,
 } from "@/lib/api";
@@ -47,6 +48,12 @@ import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
 
 /** The selected row's highlight. Shared by every row so the panel's subject is never in doubt. */
 const SELECTED_ROW = "border-accent bg-surface-3 ring-1 ring-accent";
+
+/** Diagram types that can become a spec, and those that are always ideas (GRPH-3262). */
+const SPEC_TYPES = ["user-flow", "auth-flow", "logic-flow", "architecture", "data-model"];
+const IDEA_TYPES = ["mind-map", "freeform"];
+
+type Tab = "documents" | "diagrams";
 
 type PrdSort = "updated" | "id";
 
@@ -141,6 +148,7 @@ export function SpecsLibraryView() {
   const [status, setStatus] = React.useState<string>("all");
   const [selected, setSelected] = React.useState<Selection | null>(null);
   const [sort, setSort] = React.useState<PrdSort>("updated");
+  const [tab, setTab] = React.useState<Tab>("documents");
   const data = lib.data;
 
   function openConflict(id: string) {
@@ -161,7 +169,8 @@ export function SpecsLibraryView() {
     data.preamble == null &&
     data.documents.length === 0 &&
     (data.documents_other ?? []).length === 0 &&
-    (data.ideas ?? []).length === 0
+    (data.ideas ?? []).length === 0 &&
+    (data.specs ?? []).length === 0
   ) {
     body = (
       <PlannerEmpty
@@ -178,6 +187,7 @@ export function SpecsLibraryView() {
     body = (
       <LibraryBody
         data={data}
+        tab={tab}
         filter={filter}
         status={status}
         selected={selected}
@@ -208,6 +218,23 @@ export function SpecsLibraryView() {
           </div>
         }
       />
+      <div role="tablist" aria-label="Specs sections" className="flex gap-1.5 border-b border-line px-5 pt-2">
+        {(["documents", "diagrams"] as Tab[]).map((t) => (
+          <button
+            key={t}
+            type="button"
+            role="tab"
+            aria-selected={tab === t}
+            onClick={() => setTab(t)}
+            className={cn(
+              "rounded-t-[7px] border border-b-0 px-3 py-1 text-[12px]",
+              tab === t ? "border-control-hover bg-surface-4 text-fg" : "border-transparent text-muted hover:text-fg-2",
+            )}
+          >
+            {t === "documents" ? "Documents" : "Diagrams"}
+          </button>
+        ))}
+      </div>
       <div className="border-b border-line px-5 py-2.5">
         <Input
           aria-label="Filter specs by id or title"
@@ -215,7 +242,7 @@ export function SpecsLibraryView() {
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
         />
-        {data && data.prds.length > 0 && (
+        {data && data.prds.length > 0 && tab === "documents" && (
           <StatusChips prds={data.prds} value={status} onChange={setStatus} />
         )}
         {activeId && (
@@ -250,6 +277,7 @@ export function SpecsLibraryView() {
 
 function LibraryBody({
   data,
+  tab,
   filter,
   status = "all",
   selected,
@@ -259,6 +287,7 @@ function LibraryBody({
   onOpenConflict,
 }: {
   data: SpecLibrary;
+  tab: Tab;
   filter: string;
   status?: string;
   selected: Selection | null;
@@ -270,6 +299,7 @@ function LibraryBody({
   const { activeId } = useProjectCtx();
   const canWrite = useCanWriteProject(activeId);
   const q = filter.trim();
+  if (tab === "diagrams") return <DiagramsPanel data={data} q={q} />;
   const preambleHit = data.preamble != null && hit(q, data.preamble.title, [data.preamble.id]);
   const showPreambleAbsence = data.preamble == null && !q;
   const prds = sortPrds(
@@ -283,7 +313,6 @@ function LibraryBody({
     (d) => d.kind === "screen" && hit(q, d.title, [d.set_id, d.prd_id, d.screen]),
   );
   const others = data.documents_other ?? [];
-  const ideas = (data.ideas ?? []).filter((d) => hit(q, d.title, [d.id, d.slug]));
   const references = others.filter((d) => d.kind === "reference" && hit(q, d.title, [d.id, d.prd_id ?? ""]));
   const contracts = others.filter(
     (d) => d.kind === "contract" && hit(q, d.title, [d.id, d.link_id, d.from_project_id, d.to_project_id]),
@@ -299,7 +328,6 @@ function LibraryBody({
     prds.length > 0 ||
     constraints.length > 0 ||
     screens.length > 0 ||
-    ideas.length > 0 ||
     references.length > 0 ||
     contracts.length > 0;
 
@@ -401,17 +429,6 @@ function LibraryBody({
             </ul>
           </Group>
         )}
-        {ideas.length > 0 && (
-          <Group heading="Ideas" count={ideas.length}>
-            <ul className="space-y-1.5">
-              {ideas.map((d) => (
-                <li key={d.id}>
-                  <IdeaRow doc={d} />
-                </li>
-              ))}
-            </ul>
-          </Group>
-        )}
         {references.length > 0 && (
           <Group heading="Reference documents" count={references.length}>
             <ul className="space-y-1.5">
@@ -437,6 +454,105 @@ function LibraryBody({
       </div>
       <Detail data={data} selected={selected} onOpenConflict={onOpenConflict} />
     </div>
+  );
+}
+
+/** The Diagrams tab (GRPH-3271): system specs with their live and newer versions, then ideas
+ *  under their own heading, narrowed by a row of type filters with a count each. */
+function DiagramsPanel({ data, q }: { data: SpecLibrary; q: string }) {
+  const [type, setType] = React.useState("all");
+  const allSpecs = data.specs ?? [];
+  const allIdeas = data.ideas ?? [];
+  const typeOf = (t?: string) => t || "freeform";
+  const count = (t: string) =>
+    [...allSpecs, ...allIdeas].filter((d) => t === "all" || typeOf(d.diagram_type) === t).length;
+  const ok = (d: { title: string; slug: string; diagram_type?: string }) =>
+    (type === "all" || typeOf(d.diagram_type) === type) && hit(q, d.title, [d.slug]);
+  const specs = allSpecs.filter(ok);
+  const ideas = allIdeas.filter(ok);
+  const chip = (t: string) => (
+    <button
+      key={t}
+      type="button"
+      aria-pressed={type === t}
+      onClick={() => setType(t)}
+      className={cn(
+        "inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-[12px]",
+        type === t ? "border-control-hover bg-surface-4 text-fg" : "border-control bg-surface-2 text-muted hover:text-fg-2",
+      )}
+    >
+      {t === "all" ? "All" : t}
+      <span className="font-mono text-meta text-faint">{count(t)}</span>
+    </button>
+  );
+  return (
+    <div className="space-y-5 p-4" data-testid="diagrams-tab">
+      <div className="space-y-1.5" role="group" aria-label="Filter diagrams by type">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {chip("all")}
+          <span className="font-mono text-[10px] uppercase tracking-wide text-faint">Can become a spec</span>
+          {SPEC_TYPES.map(chip)}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-mono text-[10px] uppercase tracking-wide text-faint">Always ideas</span>
+          {IDEA_TYPES.map(chip)}
+        </div>
+      </div>
+      {specs.length === 0 && ideas.length === 0 && (
+        <p className="text-body text-muted">No diagrams match this filter.</p>
+      )}
+      {specs.length > 0 && (
+        <Group heading="System specs" count={specs.length}>
+          <ul className="space-y-1.5">
+            {specs.map((d) => (
+              <li key={d.slug}>
+                <SpecRow doc={d} />
+              </li>
+            ))}
+          </ul>
+        </Group>
+      )}
+      {ideas.length > 0 && (
+        <Group heading="Ideas" count={ideas.length}>
+          <p className="mb-1.5 text-small text-muted">Agents never build from an idea.</p>
+          <ul className="space-y-1.5">
+            {ideas.map((d) => (
+              <li key={d.id}>
+                <IdeaRow doc={d} />
+              </li>
+            ))}
+          </ul>
+        </Group>
+      )}
+    </div>
+  );
+}
+
+/** A system spec: its live version, and any newer approved or draft version beside it. */
+function SpecRow({ doc }: { doc: SpecLibrarySpec }) {
+  const open = doc.live?.id ?? doc.newer[0]?.id;
+  const body = (
+    <>
+      <Id title={doc.slug} />
+      <Title>{doc.title}</Title>
+      <span className="font-mono text-[10px] text-muted-2">{doc.diagram_type || "freeform"}</span>
+      <span className="font-mono text-[10.5px] text-muted">
+        {doc.live ? `Live v${doc.live.spec_version}` : "Not live yet"}
+      </span>
+      {doc.newer.map((n) => (
+        <span key={n.id} className="font-mono text-[10.5px] text-muted-2">
+          {n.status === "approved" ? "Approved" : "Draft"} v{n.spec_version}
+        </span>
+      ))}
+    </>
+  );
+  const cls = "flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-[12px] border border-control bg-surface-2 px-3 py-2 text-left hover:border-control-hover";
+  return open ? (
+    <Link to={`/prds/documents/${encodeURIComponent(open)}`} data-testid={`spec-row-spec-${doc.slug}`} className={cls}>
+      {body}
+    </Link>
+  ) : (
+    <div data-testid={`spec-row-spec-${doc.slug}`} className={cls}>{body}</div>
   );
 }
 
@@ -707,6 +823,7 @@ function IdeaRow({ doc }: { doc: SpecLibraryIdea }) {
       <span className="font-mono text-[10px] uppercase tracking-wide text-muted">Idea</span>
       <Id title={doc.slug} />
       <Title>{doc.title}</Title>
+      <span className="font-mono text-[10px] text-muted-2">{doc.diagram_type || "freeform"}</span>
       <span className="font-mono text-[10px] text-muted-2">v{doc.version}</span>
       <HashChip label="hash" hash={doc.content_hash} />
     </Link>

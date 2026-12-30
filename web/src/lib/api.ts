@@ -2551,6 +2551,20 @@ export interface SpecLibrary {
   documents_other?: SpecLibraryOtherDocument[];
   /** System-spec ideas: no PRD (GRPH-3257). Absent on an older box. Empty is none, not unread. */
   ideas?: SpecLibraryIdea[];
+  /** System specs (GRPH-3271): each with its live version and any newer one. Absent on an older box. */
+  specs?: SpecLibrarySpec[];
+}
+
+/** One system spec on the Diagrams tab. `live` is the version that describes the system today
+ *  (null when none is live yet); `newer` is every approved or draft version past it. No body. */
+export interface SpecLibrarySpec {
+  kind: "system_spec";
+  slug: string;
+  title: string;
+  /** The type tag: user-flow, auth-flow, logic-flow, architecture, data-model, mind-map, freeform. */
+  diagram_type?: string;
+  live: { id: string; spec_version: string; content_hash: string } | null;
+  newer: { id: string; spec_version: string; status: "approved" | "draft" }[];
 }
 
 /** One idea on the Specs list. No body. */
@@ -2562,6 +2576,8 @@ export interface SpecLibraryIdea {
   version: number;
   content_hash: string;
   status: string;
+  /** The type tag; a missing tag counts as freeform. */
+  diagram_type?: string;
 }
 
 /** What `GET /specs/search` can be asked to search (GRPH-3000). `prd` is PRD baselines and

@@ -160,22 +160,57 @@ describe("Specs PRD list (GRPH-2156)", () => {
   });
 });
 
-describe("Specs lists ideas under their own heading (GRPH-3257)", () => {
-  it("lists ideas apart from PRDs, with the word Idea on the row", async () => {
-    mocks.specLibrary.mockResolvedValue({
+describe("Diagrams tab (GRPH-3257, GRPH-3271)", () => {
+  /** Shape of `GET /specs/library` after GRPH-3271: `specs` and `diagram_type` are real fields. */
+  function withDiagrams(): SpecLibrary {
+    return {
       ...library(),
-      ideas: [{
-        kind: "system_spec", id: "DOC-idea", slug: "auth-flow", title: "Auth flow",
-        version: 1, content_hash: H("9"), status: "idea",
+      specs: [{
+        kind: "system_spec", slug: "auth", title: "Auth", diagram_type: "auth-flow",
+        live: { id: "DOC-auth-1", spec_version: "1.0", content_hash: H("8") },
+        newer: [{ id: "DOC-auth-2", spec_version: "2.0", status: "approved" }],
       }],
-    });
+      ideas: [{
+        kind: "system_spec", id: "DOC-idea", slug: "brain", title: "Brainstorm",
+        version: 1, content_hash: H("9"), status: "idea", diagram_type: "mind-map",
+      }],
+    };
+  }
+
+  async function openTab() {
     show();
-    const ideas = await screen.findByRole("region", { name: /Ideas/ });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("tab", { name: "Diagrams" }));
+    return user;
+  }
+
+  it("lists a spec with its live and newer approved version, and ideas under their own heading", async () => {
+    mocks.specLibrary.mockResolvedValue(withDiagrams());
+    await openTab();
+    const specs = await screen.findByRole("region", { name: /System specs/ });
+    const row = within(specs).getByTestId("spec-row-spec-auth");
+    expect(row).toHaveTextContent("Live v1.0");
+    expect(row).toHaveTextContent("Approved v2.0");
+    const ideas = screen.getByRole("region", { name: /Ideas/ });
     expect(within(ideas).getByTestId("specs-group-ideas-count")).toHaveTextContent("1");
-    const row = within(ideas).getByTestId("spec-row-idea-auth-flow");
-    expect(row).toHaveTextContent("Idea");
-    expect(row).toHaveTextContent("Auth flow");
-    expect(within(ideas).queryByText("Newest")).toBeNull();
+    const idea = within(ideas).getByTestId("spec-row-idea-brain");
+    expect(idea).toHaveTextContent("Idea");
+    expect(idea.className).toContain("border-dashed");
+    expect(within(ideas).queryByText("Auth")).toBeNull();
+    expect(within(ideas).getByText(/never build from an idea/)).toBeInTheDocument();
+  });
+
+  it("filters by type with a count for each", async () => {
+    mocks.specLibrary.mockResolvedValue(withDiagrams());
+    const user = await openTab();
+    const group = await screen.findByRole("group", { name: "Filter diagrams by type" });
+    const chip = (n: string) => within(group).getByRole("button", { name: new RegExp(`^${n}`) });
+    expect(chip("All")).toHaveTextContent("2");
+    expect(chip("auth-flow")).toHaveTextContent("1");
+    expect(chip("user-flow")).toHaveTextContent("0");
+    await user.click(chip("mind-map"));
+    expect(screen.queryByTestId("spec-row-spec-auth")).toBeNull();
+    expect(screen.getByTestId("spec-row-idea-brain")).toBeInTheDocument();
   });
 });
 
