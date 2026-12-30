@@ -2599,6 +2599,8 @@ export interface SpecLibrarySpec {
   title: string;
   /** The type tag: user-flow, auth-flow, logic-flow, architecture, data-model, mind-map, freeform. */
   diagram_type?: string;
+  /** Every type the spec holds a diagram of; the type filter matches any of them. */
+  diagram_types?: string[];
   live: { id: string; spec_version: string; content_hash: string } | null;
   newer: { id: string; spec_version: string; status: "approved" | "draft" }[];
 }
@@ -2614,6 +2616,8 @@ export interface SpecLibraryIdea {
   status: string;
   /** The type tag; a missing tag counts as freeform. */
   diagram_type?: string;
+  /** Every type the idea holds a diagram of; the type filter matches any of them. */
+  diagram_types?: string[];
 }
 
 /** What `GET /specs/search` can be asked to search (GRPH-3000). `prd` is PRD baselines and
