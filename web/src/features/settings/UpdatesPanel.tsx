@@ -277,6 +277,9 @@ function installHint(data: UpdateCheck | undefined): string {
   if (data.state === "current") {
     return "Install is disabled — this box is already on the latest release.";
   }
+  if (!data.hosted && data.can_install !== true) {
+    return "Install is disabled: only a box admin can install an update (release.install_needs_box_admin).";
+  }
   if (data.apply || data.hosted) {
     return "";
   }
@@ -602,6 +605,7 @@ export function UpdatesPanel() {
     data?.apply
     && data.state === "available"
     && !hosted
+    && data.can_install === true
     && (data.via === "compose" || data.via === "native"),
   );
   const tag = data?.latest?.tag ?? "";

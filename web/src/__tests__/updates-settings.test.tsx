@@ -45,6 +45,7 @@ function payload(over: Partial<UpdateCheck> = {}): UpdateCheck {
     apply: false,
     via: "",
     hosted: false,
+    can_install: true,
     note: "",
     ...over,
   };
@@ -82,7 +83,7 @@ vi.mock("@/lib/api", () => ({
     rulePackStatus: vi.fn(async () => ({ installed: false, loaded: false, name: null, version: null, sha256: null, installed_at: null, installed_by: null, reason: "none" })),
     rulePackAvailable: vi.fn(async () => ({ state: "current", installed_version: null, version: null, notes: null, feed_error: null })),
     autoUpdate: vi.fn(async () => ({
-      available: false, unavailable_reason: "no apply path", enabled: false, timezone: "UTC",
+      available: false, unavailable_reason: "no apply path", can_install: true, enabled: false, timezone: "UTC",
       timezone_set: false, host_now: "2026-11-02T10:30:00+00:00",
       check: { days: [0, 1, 2, 3, 4, 5, 6], start: "02:00", end: "05:00" },
       install: { days: [0, 1, 2, 3, 4, 5, 6], start: "02:00", end: "05:00" },
@@ -173,6 +174,25 @@ describe("Updates Settings page", () => {
     );
     renderPage();
     await waitFor(() => expect(screen.getByRole("button", { name: /^install$/i })).toBeEnabled());
+  });
+
+  it("a member who is not a box admin sees Install disabled and the rule, not a button that fails", async () => {
+    updateCheckSpy.mockResolvedValue({ ...available(), can_install: false });
+    vi.mocked(api.autoUpdate).mockResolvedValue({
+      available: true, unavailable_reason: "", can_install: false, enabled: false, timezone: "UTC",
+      timezone_set: false, host_now: "2026-11-02T10:30:00+00:00",
+      check: { days: [0, 1, 2, 3, 4, 5, 6], start: "02:00", end: "05:00" },
+      install: { days: [0, 1, 2, 3, 4, 5, 6], start: "02:00", end: "05:00" },
+      next_check_at: null, last_check_at: null, last_check_state: "", last_auto_install_tag: "",
+      last_auto_install_at: null, last_auto_install_outcome: "", last_auto_install_error: "",
+    });
+    renderPage();
+    expect(await screen.findByRole("heading", { name: /update available/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^install$/i })).toBeDisabled();
+    expect(screen.getByText(/only a box admin can install an update \(release\.install_needs_box_admin\)/i)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: /update this box automatically/i })).toBeDisabled();
+    expect(screen.getByText(/only a box admin can change auto-update \(release\.install_needs_box_admin\)/i)).toBeInTheDocument();
+    expect(updateApplySpy).not.toHaveBeenCalled();
   });
 
   it("THE CALL: Confirm install posts the advertised tag, says it installed, and reloads", async () => {
@@ -686,7 +706,7 @@ describe("Updates nav source", () => {
   it("an automatic install shows the progress in the Status card and no Install", async () => {
     updateCheckSpy.mockResolvedValue(available());
     vi.mocked(api.autoUpdate).mockResolvedValueOnce({
-      available: true, unavailable_reason: "", enabled: true, timezone: "UTC", timezone_set: true,
+      available: true, unavailable_reason: "", can_install: true, enabled: true, timezone: "UTC", timezone_set: true,
       host_now: "2026-11-02T10:30:00+00:00",
       check: { days: [0], start: "02:00", end: "05:00" }, install: { days: [0], start: "02:00", end: "05:00" },
       next_check_at: null, last_check_at: null, last_check_state: "", last_auto_install_tag: "2026.10.1",

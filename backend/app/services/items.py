@@ -6411,7 +6411,7 @@ UNBLOCKED_OPEN_STATUSES = ("backlog", "next")
 #: Moving from `blocked` to one of these settles the old blocker: cleared or refused. `review`
 #: is here and not above (GRPH-3029) because a blocker written on a review row is a person-only
 #: step that holds it; only the one carried over from `blocked` is stale.
-LEAVING_BLOCKED_STATUSES = (*UNBLOCKED_OPEN_STATUSES, "review")
+LEAVING_BLOCKED_STATUSES = (*UNBLOCKED_OPEN_STATUSES, "in_progress", "review")
 
 
 class BlockerDisagrees(ValueError):
@@ -6490,7 +6490,7 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
     Returns the fields to write and the blocker text this call clears, if any.
     Raises `BlockerDisagrees` before anything is written.
 
-    1. Leaving `blocked` for `backlog`/`next`/`review` with the blocker untouched: refused,
+    1. Leaving `blocked` for `backlog`/`next`/`in_progress`/`review` with the blocker untouched: refused,
        naming the blocker, while it waits on an open item or a typed wait.
        Otherwise the blocker clears in the same call and the caller writes a note.
     2. A non-empty blocker on a `backlog`/`next` item: the item becomes `blocked`.
@@ -6512,6 +6512,13 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
                 f"{current!r} still waits on {', '.join(open_waits)}. Clear the "
                 "blocker in the same call (blocker=\"\") or leave it blocked")
         return {**fields, "blocker": ""}, current
+    if (item.status == "in_progress" and asked_status in UNBLOCKED_OPEN_STATUSES
+            and not blocker_given and current):
+        # GRPH-3358: a live blocker on an in_progress task cannot ride along to next/backlog.
+        raise BlockerDisagrees(
+            f"{item.key} cannot move from in_progress to {asked_status} with blocker "
+            f"{current!r} still set. Send status=blocked, or clear the blocker "
+            "(blocker=\"\") in the same call")
     incoming = (fields.get("blocker") or "").strip() if blocker_given else ""
     if (incoming and new_status in ("blocked", *UNBLOCKED_OPEN_STATUSES)
             and _blocker_text_satisfied(db, item, incoming)):
