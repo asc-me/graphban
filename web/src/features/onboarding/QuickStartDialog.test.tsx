@@ -831,6 +831,21 @@ describe("step ① posture check (GRPH-1365)", () => {
     expect(screen.getByText("JWT_SECRET=$(openssl rand -hex 32)")).toBeInTheDocument();
   });
 
+  it.each([
+    [false, "SIGNUP_MODE=closed"],
+    [true, "SIGNUP_MODE=invite_only"],
+  ])("gives the sign-up advice that works when hosted is %s (GRPH-3365)", async (hosted, env) => {
+    srv.hosted = hosted;
+    srv.posture = { ...GOOD, signup_open: true };
+    srv.projects = [CORE];
+    const user = userEvent.setup();
+    renderFrame();
+    await enter(user, "project");
+    await screen.findByRole("heading", { name: "Confirm your project" });
+    await user.click(screen.getByRole("button", { name: "Advanced" }));
+    expect(await screen.findByText(env)).toBeInTheDocument();
+  });
+
   it("shows nothing when the box is fine", async () => {
     srv.posture = GOOD;
     await toProjectStep();

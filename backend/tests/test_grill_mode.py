@@ -64,10 +64,10 @@ def test_grill_foreign_prd_hidden(client, auth):
 
 
 def test_grill_apply_requires_write(client, auth):
-    # ops is read-only on core → can grill (stream) but not apply (it captures shards).
+    # ops is read-only on core → neither grill (stream records and grades) nor apply.
     core_prd = client.post("/api/prds", json={"title": "C", "project_id": "core"}, headers=auth).json()
     ops = _login(client, "ops@ascme-labs.com")
     assert client.post(f"/api/prds/{core_prd['id']}/grill/stream",
-                       json={"message": "", "history": []}, headers=ops).status_code == 200
+                       json={"message": "", "history": []}, headers=ops).status_code == 403
     assert client.post(f"/api/prds/{core_prd['id']}/grill/apply",
                        json={"history": []}, headers=ops).status_code == 403

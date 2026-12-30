@@ -632,12 +632,14 @@ def ai(prd_id: str, body: PrdAiIn, db: Session = Depends(get_db), user: User = D
 
 @router.post("/{prd_id}/grill/stream")
 def grill_stream(prd_id: str, body: GrillIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """Interactive grill (AL-67): SSE `delta` events then `done`. Read-only — the
-    proposed edits land via grill/apply → save. Light-context (PRD-grounded only)."""
+    """Interactive grill (AL-67): SSE `delta` events then `done`. The body is not edited
+    here (that is grill/apply → save), but the round records the caller's answer and
+    grades it, and approval derives from those grades. So it mutates → writable
+    (GRPH-3361). A reader sees the conversation through GET /grill."""
     prd = _visible_prd(db, user, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
-    authz.require_readable(db, user.id, prd.project_id, "prd")
+    authz.require_writable(db, user.id, prd.project_id, "prd")
     # Record the caller's side BEFORE generating (AL-296). The server owns the
     # conversation now, so an answer must survive a stream that dies mid-reply — losing
     # it would silently roll back progress toward approval.

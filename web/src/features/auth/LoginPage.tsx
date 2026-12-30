@@ -58,7 +58,12 @@ export function LoginPage() {
   const { data: config } = useConfig();
   // A box with zero users opens on sign-up (GRPH-1581); an explicit choice always wins.
   const [picked, setPicked] = React.useState<Mode | null>(null);
-  const mode: Mode = picked ?? (config?.has_users === false ? "signup" : "signin");
+  // Only an invite gets past a closed sign-up, and an invite link has its own page, so this
+  // one offers no sign-up it knows would be refused (GRPH-3365). Unread config offers it.
+  const signupShut = config?.signup_mode === "invite_only" || config?.signup_mode === "closed";
+  const mode: Mode = signupShut
+    ? "signin"
+    : (picked ?? (config?.has_users === false ? "signup" : "signin"));
   const [name, setName] = React.useState("");
   const [handle, setHandle] = React.useState("");
   const [email, setEmail] = React.useState("");
@@ -285,7 +290,9 @@ export function LoginPage() {
           )}
 
           <div className="mt-5 text-center text-[12px] text-muted">
-            {isSignup ? (
+            {signupShut && config ? (
+              <p>{signupShutReason(config)}</p>
+            ) : isSignup ? (
               <>
                 Already have an account?{" "}
                 <button
@@ -313,6 +320,27 @@ export function LoginPage() {
       </div>
     </div>
   );
+}
+
+/** Why this page offers no sign-up, and what lets the next person in (GRPH-3365). */
+function signupShutReason({
+  hosted_mode,
+  signup_mode,
+  has_users,
+}: {
+  hosted_mode: boolean;
+  signup_mode: string;
+  has_users?: boolean;
+}): string {
+  if (has_users === false) {
+    return "This server has no accounts yet and sign-up is closed. To create the first one, set SIGNUP_MODE=open, restart the server and reload this page.";
+  }
+  if (hosted_mode) {
+    return signup_mode === "invite_only"
+      ? "Sign-up is by invitation. If you were invited, open the link in your invitation."
+      : "Sign-up is closed on this server.";
+  }
+  return "Sign-up is closed on this server. To get an account, ask whoever runs it to set SIGNUP_MODE=open and restart it.";
 }
 
 function Field({
