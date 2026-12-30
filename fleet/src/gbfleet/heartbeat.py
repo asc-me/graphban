@@ -760,8 +760,10 @@ class DrainLeases:
                 reason = (f"host {host}'s branch {branch} moved after its cluster lease lapsed "
                           f"at {lapsed_at} (last reported {head or 'no commit'}); look at that "
                           "branch before this work is built again")
-                # The branch goes with the ask: the server holds only the items whose lease
-                # names it, not the whole cluster (GRPH-2677).
+                # The branch goes with the ask. One row naming it is its owner (GRPH-2677).
+                # Several rows name it when keep stamped the seated child's branch onto the
+                # cluster; the server then holds only the item whose own work it is
+                # (GRPH-3452).
                 held = self._ask(items, hold=True, reason=reason, branch=branch)
                 if held is not None and held.get("held"):
                     observe.emit("cluster_held_for_person", item=seed,

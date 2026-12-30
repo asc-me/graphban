@@ -10,7 +10,9 @@ its leased work becomes available to the other after lease expiry." What these t
   the other host then takes the work; a lapsed item with a branch is offered as `lapsed` and
   taken only on `takeover`, and the old holder, back, is refused;
 - a moved branch holds the cluster for a person: its open items are blocked, its rows go;
-  naming the moved branch holds only the items whose lease names it (GRPH-2677);
+  naming the moved branch holds only the item that owns it — one lease row naming it
+  (GRPH-2677), or, when the cluster shares that name, the item whose own work it is
+  (GRPH-3452);
 - `declare_host` writes the host's capacity, adapters and seats, renews what it keeps and gives
   back the rest; the drain record carries both, which the Outposts page reads;
 - the routes are the key's.
@@ -200,25 +202,93 @@ def test_a_lapsed_lease_names_the_commits_gbfleet_recorded_on_its_item(
     assert known == {i0: ["b" * 40, "c" * 9], i1: ["b" * 40, "c" * 9]}
 
 
+def _seat_shared_branch(db, proj, planner, i0, i1, *, now):
+    assert _ask(db, proj, planner, [i0, i1], now=now, host="box-a")["granted"]
+    _keep(db, proj, planner, "box-a",
+          [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40},
+           {"item": i1, "branch": "gb/wave-1", "head": "a" * 40}], now=now)
+
+
 def test_a_cluster_only_item_is_not_held_over_its_seated_siblings_branch(
         db, proj, planner, host_b, drain):
-    """GRPH-3452: the cluster's lease rows all name the seated child's branch. The branch
-    moved by a commit recorded on the seated item; the other item must show that commit as
-    known so it can be taken over. An unrecorded tip is in neither list.
+    """GRPH-3452: the cluster's lease rows all name the seated child's branch. A tip recorded
+    on the seated item is that branch's own work: the other item is offered it and a new
+    agent takes the cluster over, and neither item is blocked. An unrecorded tip holds only
+    the seated item — the one whose evidence names the branch — and the other item stays
+    free to take.
 
-    Sabotage: use `_known_commits(db, item_id)` in `cluster_lease` and i1's list is empty."""
+    Sabotage: use `_known_commits(db, item_id)` in `cluster_lease` and i1 is not offered the
+    recorded tip. Select every lease row with the shared branch in `hold_lapsed` and the
+    unrecorded tip blocks both items."""
     i0, i1, _ = drain["items"]
     item = db.get(Item, keys_svc.resolve_item(db, i0))
     item.evidence = [{"kind": "note", "detail": f"gbfleet: committed {'b' * 40} on `gb/wave-1`"}]
     db.commit()
-    assert _ask(db, proj, planner, [i0, i1], now=T0, host="box-a")["granted"]
-    _keep(db, proj, planner, "box-a", [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40},
-                                       {"item": i1, "branch": "gb/wave-1", "head": "a" * 40}],
-          now=T0)
-    asked = _ask(db, proj, host_b, [i1], now=T0 + timedelta(seconds=151), host="box-b")
+    _seat_shared_branch(db, proj, planner, i0, i1, now=T0)
+    later = T0 + timedelta(seconds=151)
+    asked = _ask(db, proj, host_b, [i0, i1], now=later, host="box-b")
     assert asked["granted"] is False
-    assert asked["lapsed"][0]["known_commits"] == ["b" * 40]
-    assert "c" * 40 not in asked["lapsed"][0]["known_commits"]
+    known = {x["item"]: x["known_commits"] for x in asked["lapsed"]}
+    assert known == {i0: ["b" * 40], i1: ["b" * 40]}
+    assert "c" * 40 not in known[i0] and "c" * 40 not in known[i1]
+    # The recorded tip: takeover, not a hold. The item that was only in the cluster is granted.
+    took = _ask(db, proj, host_b, [i0, i1], now=later, host="box-b", takeover=True)
+    assert took["granted"] is True and sorted(took["items"]) == sorted([i0, i1])
+    for key in (i0, i1):
+        row = db.get(Item, keys_svc.resolve_item(db, key))
+        db.refresh(row)
+        assert row.status == "next" and not row.blocker
+    # Seat the same shared branch again, and hold it for a tip nobody recorded.
+    assert _ask(db, proj, host_b, [i0, i1], now=later, release=True)["released"] == 2
+    _seat_shared_branch(db, proj, planner, i0, i1, now=later)
+    held_at = later + timedelta(seconds=151)
+    held = drains_svc.hold_lapsed(
+        db, project_id=proj, agent_id=host_b, drain_ref="main", items=[i0, i1],
+        branch="gb/wave-1", now=held_at,
+        reason="box-a's branch gb/wave-1 moved after its cluster lease lapsed")
+    assert held["held"] is True and held["blocked"] == [i0]
+    owner = db.get(Item, keys_svc.resolve_item(db, i0))
+    db.refresh(owner)
+    assert owner.status == "blocked"
+    assert owner.blocker.startswith("held for a person: box-a's branch gb/wave-1 moved")
+    passenger = db.get(Item, keys_svc.resolve_item(db, i1))
+    db.refresh(passenger)
+    assert passenger.status == "next" and not passenger.blocker
+    assert [(r["item"], r["branch"], r["live"])
+            for r in drains_svc.list_drains(db, proj)[0]["leases"]] == [
+                (i1, "gb/wave-1", False)]
+    took_other = _ask(db, proj, host_b, [i1], now=held_at, host="box-b", takeover=True)
+    assert took_other["granted"] is True
+
+
+def test_an_unrecorded_tip_holds_only_the_item_whose_own_branch_moved(
+        db, proj, planner, host_b, drain):
+    """GRPH-3452: the tip is on nobody's evidence. The seated item's own branch is the one
+    that moved; the other item's branch is its own, and keep stamped the seated branch onto
+    both lease rows. Only the seated item is blocked.
+
+    Sabotage: select every row with the shared branch in `hold_lapsed` and both are blocked."""
+    i0, i1, _ = drain["items"]
+    owner = db.get(Item, keys_svc.resolve_item(db, i0))
+    owner.branch = "gb/wave-1"
+    other = db.get(Item, keys_svc.resolve_item(db, i1))
+    other.branch = "gb/wave-2"
+    db.commit()
+    _seat_shared_branch(db, proj, planner, i0, i1, now=T0)
+    later = T0 + timedelta(seconds=151)
+    held = drains_svc.hold_lapsed(
+        db, project_id=proj, agent_id=host_b, drain_ref="main", items=[i0, i1],
+        branch="gb/wave-1", now=later,
+        reason="box-a's branch gb/wave-1 moved after its cluster lease lapsed")
+    assert held["held"] is True and held["blocked"] == [i0]
+    owner = db.get(Item, keys_svc.resolve_item(db, i0))
+    db.refresh(owner)
+    assert owner.status == "blocked" and owner.blocker.startswith("held for a person:")
+    other = db.get(Item, keys_svc.resolve_item(db, i1))
+    db.refresh(other)
+    assert other.status == "next" and not other.blocker
+    assert [(r["item"], r["branch"]) for r in drains_svc.list_drains(db, proj)[0]["leases"]] == [
+        (i1, "gb/wave-1")]
 
 
 def test_a_lapsed_lease_names_the_heads_of_every_gbfleet_head_note(
@@ -332,6 +402,29 @@ def test_the_route_holds_only_the_owner_of_the_named_branch(
     _keep(db, proj, planner, "box-a",
           [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40},
            {"item": i1, "branch": "gb/wave-2", "head": "c" * 40}], now=T0)
+    held = client.post("/api/fleet/cluster-lease",
+                       json={"project_id": proj, "agent_id": host_b, "drain": "main",
+                             "items": [i0, i1], "hold": True, "branch": "gb/wave-1",
+                             "reason": "box-a's branch gb/wave-1 moved"}, headers=hdr)
+    assert held.status_code == 200, held.text
+    assert held.json()["held"] is True and held.json()["blocked"] == [i0]
+    item1 = db.get(Item, keys_svc.resolve_item(db, i1))
+    db.refresh(item1)
+    assert item1.status == "next" and not item1.blocker
+
+
+def test_the_route_holds_only_the_owner_when_the_cluster_shares_the_branch(
+        client, db, proj, key, planner, host_b, drain):
+    """The wire carries `branch` into the shared-branch hold (GRPH-3452). Both lease rows
+    name gb/wave-1; only the item whose evidence names it is blocked.
+
+    Sabotage: drop `branch=body.branch` from the route and both items are blocked."""
+    hdr = {"X-API-Key": key}
+    i0, i1, _ = drain["items"]
+    item = db.get(Item, keys_svc.resolve_item(db, i0))
+    item.evidence = [{"kind": "note", "detail": f"gbfleet: committed {'b' * 40} on `gb/wave-1`"}]
+    db.commit()
+    _seat_shared_branch(db, proj, planner, i0, i1, now=T0)
     held = client.post("/api/fleet/cluster-lease",
                        json={"project_id": proj, "agent_id": host_b, "drain": "main",
                              "items": [i0, i1], "hold": True, "branch": "gb/wave-1",

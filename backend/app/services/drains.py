@@ -1230,6 +1230,24 @@ def _branch_known_commits(db: Session, branch: str, item_id: str) -> list[str]:
     return seen
 
 
+def _item_owns_branch(item: Item, branch: str) -> bool:
+    """Whether `branch` is this item's own work, not a sibling's lease stamp (GRPH-3452).
+
+    `keep` writes the seated child's branch onto every lease row of the cluster, so the row
+    naming the branch is not ownership. The item's own `branch` is, and so is a supervisor
+    note that names this branch on this item — a commit, a cut, or a merge of main.
+    """
+    if (item.branch or "").strip() == branch:
+        return True
+    token = f"`{branch}`"
+    for entry in item.evidence or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("branch") == branch or token in str(entry.get("detail") or ""):
+            return True
+    return False
+
+
 def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                   items: Iterable[str], host: str = "", takeover: bool = False,
                   release: bool = False, now: datetime | None = None,
@@ -1344,10 +1362,14 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     the person clearing the blocker frees the cluster with nothing left behind. Refused, with
     nothing written, while any of the items is leased live: that host is still building.
 
-    `branch` names the moved branch (GRPH-2677): then only the items whose lease row names it
-    own that branch's work and are held; the rest of the cluster is not blocked for work that
-    is not theirs, and their rows stay for the normal takeover check. No row naming it means
-    nothing is held. Empty keeps the whole-cluster hold an older caller sends.
+    `branch` names the moved branch (GRPH-2677): a single lease row naming it owns that
+    branch and is held. Several rows naming it do not (GRPH-3452) — `keep` stamps the seated
+    child's branch onto the whole cluster — so only the items whose own work the branch is
+    are held. The rest stay unblocked, and their rows stay for the normal takeover check.
+    When none of the sharers record the branch as their own, the stamp is the only signal
+    and each named row is still held: an owner the ledger cannot see is not a passenger.
+    No row naming it means nothing is held. Empty keeps the whole-cluster hold an older
+    caller sends.
     """
     from app.services import items as items_svc
 
@@ -1361,7 +1383,18 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
         raise DrainRefused("say why the cluster is held for a person")
     rows = list(db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all())
     if branch:
-        owned = {r.item_id for r in rows if r.branch == branch}
+        named = [r for r in rows if r.branch == branch]
+        if len(named) > 1:
+            # At least one sharer records the branch as its own work: the others were
+            # stamped by keep and do not own the move (GRPH-3452).
+            recorded = []
+            for row in named:
+                item = db.get(Item, row.item_id)
+                if item is not None and _item_owns_branch(item, branch):
+                    recorded.append(row)
+            if recorded:
+                named = recorded
+        owned = {r.item_id for r in named}
         wanted = [(item_id, key) for item_id, key in wanted if item_id in owned]
         ids = [item_id for item_id, _ in wanted]
         rows = [r for r in rows if r.item_id in owned]
