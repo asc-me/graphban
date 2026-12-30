@@ -716,12 +716,31 @@ def _direction_block(direction: dict | None) -> list[str]:
     return parts
 
 
-def grill_context(prd: Prd, history: list[dict], direction: dict | None = None) -> str:
+def _spec_block(specs: list[dict] | None) -> list[str]:
+    """The current draft of each spec the PRD changes, read with the body (GRPH-3266)."""
+    parts: list[str] = []
+    for spec in specs or []:
+        parts += ["", f"Spec draft under review — {spec.get('title') or spec['slug']} "
+                      f"(@spec:{spec['slug']}, draft {spec.get('version', '')}):",
+                  spec.get("text") or "(empty)"]
+    return parts
+
+
+def grill_specs(db, prd: Prd) -> list[dict]:
+    """The spec drafts a grill of `prd` reads alongside its body."""
+    from app.services import documents as documents_svc
+
+    return documents_svc.grill_spec_drafts(db, prd)
+
+
+def grill_context(prd: Prd, history: list[dict], direction: dict | None = None,
+                  specs: list[dict] | None = None) -> str:
     """Light-context grounding for a grill: the PRD itself + the conversation so far.
     On a linked box `direction` is the project's intent and strategy (GRPH-P129).
     Deliberately does NOT pull memory/code (that's the heavy-context code-chat path)."""
     parts = _direction_block(direction)
     parts += [f"PRD under review — {prd.title} ({prd.status}):", prd.body or "(empty)"]
+    parts += _spec_block(specs)
     t = _transcript(history)
     if t:
         parts += ["", "Conversation so far:", t]
@@ -923,7 +942,7 @@ def grill_questions(db: Session, prd_id: str, *, transport=None,
         provider=resolved.provider_id,
         model=getattr(resolved.chat, "model", ""),
         system=GRILL_CHAT_SYSTEM,
-        context=grill_context(prd, history, _grill_direction(db, prd)),
+        context=grill_context(prd, history, _grill_direction(db, prd), grill_specs(db, prd)),
         question=_grill_question(history),
     )
     # The model reads the body and may not notice what decompose cannot read (GRPH-2219),
@@ -4682,7 +4701,7 @@ def grill_apply(db: Session, prd_id: str, history: list[dict]) -> str:
         return prd.body.rstrip() + "\n\n" + block
     return chat.chat(
         system=GRILL_APPLY_SYSTEM,
-        context=grill_context(prd, history),
+        context=grill_context(prd, history, specs=grill_specs(db, prd)),
         question="Return the updated PRD markdown body incorporating the decisions above.",
     )
 

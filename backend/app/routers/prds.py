@@ -654,7 +654,7 @@ def grill_stream(prd_id: str, body: GrillIn, db: Session = Depends(get_db), user
     # and this value is fed back into `record_grill_turns`, which appends the suffix past
     # what it is given: hand it the whole of history and every earlier turn re-appends.
     history = prd_svc.grill_history(db, prd.id, since=prd_svc.grill_window(db, prd.id))
-    context = prd_svc.grill_context(prd, history)
+    context = prd_svc.grill_context(prd, history, specs=prd_svc.grill_specs(db, prd))
     question = body.message or "Begin — ask your opening clarifying questions about this PRD."
 
     # Resolve the project's provider eagerly, while the request DB session is open.
