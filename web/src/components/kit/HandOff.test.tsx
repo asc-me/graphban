@@ -45,8 +45,11 @@ describe("HandOff", () => {
     expect(screen.queryByText("same vendor")).toBeNull();
   });
 
-  it("an undeclared face reads '?' rather than blank", () => {
+  it("an undeclared face draws the undeclared mark rather than blank", () => {
     render(<HandOff builder={blank} />);
-    expect(screen.getByTestId("hand-off-builder").textContent).toContain("?");
+    expect(screen.getByTestId("hand-off-builder").querySelector('[data-testid="agent-face"]')).toHaveAttribute(
+      "data-shape",
+      "undeclared",
+    );
   });
 });
