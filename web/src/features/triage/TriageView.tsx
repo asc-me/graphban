@@ -9,12 +9,15 @@ import { FETCH_FAILED, PlannerError, TriageQueueSkeleton } from "@/components/pl
 import { useProjectCtx } from "@/features/ProjectContext";
 import { tagFromPath } from "@/lib/routes";
 import { errorDetail } from "@/lib/errors";
-import { keys, useArbiter, useMaintenanceLine, useSetArbiter, useSetArbiterStandards, useTriageFeed } from "@/lib/queries";
+import { keys, useArbiter, useMaintenanceLine, useSetArbiter, useSetArbiterStandards, useTriageFeed, useTriageWatch } from "@/lib/queries";
 import type { DrainNote as DrainNoteData, TriageFeedRow } from "@/lib/types";
 
 import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
-import { NEEDS_YOU_GROUP_LABEL, NO_FILTERS, SaysSameNeeded, VIEWS, WORK_WORD, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, filtersActive, formatAge, inView, matchesFilters, rowTitle, type TriageAction, type TriageFilters, type Undo } from "./actions";
+import { useReducedMotion } from "@/components/kit/shapes";
+import "@/components/kit/kit.css";
+import { NEEDS_YOU_GROUP_LABEL, NO_FILTERS, SaysSameNeeded, VIEWS, WORK_WORD, acceptableRuling, actionsFor, answerTextAction, answeredMetaCopy, askerAnswer, askerDiffers, duplicateHintCopy, filtersActive, formatAge, inView, matchesFilters, rowTitle, type TriageAction, type TriageFilters, type Undo } from "./actions";
 import { DrainNote } from "./DrainNote";
+import { TriageBot, askerMove, leaveMs, type LeaveMode } from "./motion";
 import { RulingsSummary } from "./RulingsSummary";
 import { OPEN_ANSWER_EVENT, TriageDetail, sourceHref } from "./TriageDetail";
 import type { TriageView as TriageViewId } from "@/lib/types";
@@ -150,6 +153,13 @@ export function TriageView() {
   // means the same as the recommendation (GRPH-3111).
   const [asking, setAsking] = useState<SaysSameNeeded | null>(null);
   const busy = useRef(false);
+  // Rows whose answer is being acted out (GRPH-3353): they stay listed until the motion ends.
+  // `ok` is the server having accepted the answer.
+  const [leaving, setLeaving] = useState<Record<string, { mode: LeaveMode; ok: boolean }>>({});
+  const reduced = useReducedMotion();
+  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  useEffect(() => () => timers.current.forEach(clearTimeout), []);
+  const [playing, setPlaying] = useState<string | null>(null);
   // A second bell click while Triage is already open changes only the query string.
   useEffect(() => {
     if (linked) {
@@ -159,7 +169,10 @@ export function TriageView() {
     }
   }, [linked]);
 
-  const hidden = useMemo(() => new Set(processed.map((p) => p.row.id)), [processed]);
+  const hidden = useMemo(
+    () => new Set(processed.map((p) => p.row.id).filter((id) => !leaving[id])),
+    [processed, leaving],
+  );
   // An answered decision comes back as its own receipt row, so answering it here does not hide it.
   const live = useMemo(
     () => (feedQ.data?.rows ?? []).filter((r) => r.kind === "answered" || !hidden.has(r.id)),
@@ -184,11 +197,29 @@ export function TriageView() {
   const linkMissing = !!linked && !!feedQ.data && !feedQ.isFetching
     && !(feedQ.data.rows).some((r) => r.id === linked || ((r.kind === "blocker" || r.kind === "answered") && r.blocks?.id === linked));
   // A linked key that is not in the feed selects nothing: never a different row (GRPH-1606).
-  const sel = shown.find((r) => r.id === resolvedSel) ?? (linkMissing ? null : (shown[0] ?? null));
+  const listed = shown.find((r) => r.id === resolvedSel) ?? (linkMissing ? null : (shown[0] ?? null));
+  // While the open question waits on the arbiter, re-read it: often while it works (GRPH-3353).
+  const [watchEvery, setWatchEvery] = useState<number | false>(false);
+  const watchQ = useTriageWatch(projectId, watchEvery, { data: feedQ.data, updatedAt: feedQ.dataUpdatedAt });
+  const sel = useMemo(() => {
+    if (listed?.kind !== "blocker" || !listed.decision || watchQ.dataUpdatedAt <= feedQ.dataUpdatedAt) return listed;
+    const fresh = watchQ.data?.rows.find((r) => r.id === listed.id);
+    // Only the decision: the rest of the row, and the queue, stay as they were read.
+    return fresh?.kind === "blocker" && fresh.decision ? { ...listed, decision: fresh.decision } : listed;
+  }, [listed, watchQ.data, watchQ.dataUpdatedAt, feedQ.dataUpdatedAt]);
+  const waitingOn = sel?.kind === "blocker" && sel.decision
+    && !sel.decision.rulings?.length && !sel.decision.arbiter_left_to_person ? sel.decision : null;
+  const nextWatch = !waitingOn ? false : waitingOn.arbiter_working ? 2000 : 10_000;
+  useEffect(() => { setWatchEvery(nextWatch); }, [nextWatch]);
   // The create-the-line notice belongs to the row it was raised on.
   const selRowId = sel?.id ?? null;
   useEffect(() => { setNotice(null); setAsking(null); }, [selRowId]);
-  const actions = useMemo(() => (sel ? actionsFor(sel, projectId, line) : []), [sel, projectId, line]);
+  const actions = useMemo(
+    () => (sel ? actionsFor(sel, projectId, line) : [])
+      // Accept waits for the typed-out answer to finish, the key as well as the button.
+      .filter((a) => !(a.acceptsRuling && playing === sel?.id)),
+    [sel, projectId, line, playing],
+  );
 
   // An answer or an undo moves the agreement numbers too; a closed panel has no
   // query, so invalidating its key fetches nothing (GRPH-3112).
@@ -202,12 +233,22 @@ export function TriageView() {
 
   const run = useCallback(
     async (action: TriageAction, reason?: string) => {
-      if (!sel || busy.current) return;
+      if (!sel || busy.current || leaving[sel.id]) return;
       busy.current = true;
       setConfirming(null);
       setError(null);
-      const i = shown.indexOf(sel);
+      const i = shown.findIndex((r) => r.id === sel.id);
       const next = shown[i + 1] ?? shown[i - 1] ?? null;
+      const id = sel.id;
+      const from = selId;
+      const started = Date.now();
+      const agreedOn = sel.kind === "blocker" && askerAnswer(sel) && acceptableRuling(sel) && !askerDiffers(sel)
+        ? askerAnswer(sel) : undefined;
+      const mode: LeaveMode | null = !action.answers || sel.kind !== "blocker" || reduced ? null
+        : agreedOn && (action.acceptsRuling || action.label === agreedOn) ? "agree"
+          : action.acceptsRuling ? "accept" : "answer";
+      const stay = () => setLeaving(({ [id]: _, ...rest }) => rest);
+      if (mode) setLeaving((l) => ({ ...l, [id]: { mode, ok: false } }));
       try {
         const { result, undo, command, drain, itemId } = await action.run(reason);
         if (action.stays) {
@@ -219,9 +260,18 @@ export function TriageView() {
         setNotice(null);
         setProcessed((p) => [...p, { row: sel, result, undo, command, drain, itemId }]);
         // An answered decision comes back as its own receipt row, so stay on it (GRPH-1655).
-        setSelId(action.answers ? sel.id : (next?.id ?? null));
-        void refresh();
+        // Someone who moved to another ticket while this was in flight stays there.
+        if (action.answers) setSelId((cur) => (cur === from ? sel.id : cur));
+        else setSelId(next?.id ?? null);
+        if (mode) {
+          setLeaving((l) => ({ ...l, [id]: { mode, ok: true } }));
+          timers.current.push(setTimeout(() => { void refresh().finally(stay); },
+            Math.max(0, leaveMs(mode) - (Date.now() - started))));
+        } else {
+          void refresh();
+        }
       } catch (e) {
+        if (mode) stay();
         if (e instanceof SaysSameNeeded) { setAsking(e); return; }
         // The row stays: a failed action must not look processed.
         setError(`${action.label} failed — ${e instanceof Error ? e.message : "the request failed"}`);
@@ -237,7 +287,7 @@ export function TriageView() {
         }
       }
     },
-    [sel, shown, refresh, qc, projectId],
+    [sel, selId, shown, leaving, reduced, refresh, qc, projectId],
   );
 
   const trigger = useCallback(
@@ -267,7 +317,7 @@ export function TriageView() {
   const move = useCallback(
     (dir: number) => {
       if (!shown.length) return;
-      const i = Math.max(0, sel ? shown.indexOf(sel) : 0);
+      const i = Math.max(0, shown.findIndex((r) => r.id === sel?.id));
       setSelId(shown[Math.min(shown.length - 1, Math.max(0, i + dir))].id);
     },
     [shown, sel],
@@ -561,7 +611,7 @@ export function TriageView() {
       ) : (
       <div className="grid min-h-0 flex-1 content-start items-start gap-3 p-6 pt-3 lg:grid-cols-[360px_1fr]">
         <div className="flex max-h-full min-h-0 flex-col overflow-hidden rounded-[13px] border border-line bg-surface">
-          <div className="min-h-0 overflow-y-auto" role="listbox" aria-label="Triage queue">
+          <div className="min-h-0 overflow-y-auto overflow-x-hidden" role="listbox" aria-label="Triage queue">
             {failedRead ? (
               <PlannerError message={FETCH_FAILED} onRetry={() => void feedQ.refetch()} />
             ) : loading ? (
@@ -614,11 +664,13 @@ export function TriageView() {
                       {/* The next step in words, then the bot, type of work, PRD, rank reason
                           and outpost (the approved design's row). */}
                       <div className="mt-0.5 pl-[18px] text-small text-fg-2" data-testid="row-next-step">
-                        {r.next_step ?? "Not recorded"}
+                        {leaving[r.id]?.ok ? <span className="text-st-done">Answered</span> : (r.next_step ?? "Not recorded")}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 pl-[18px] font-mono text-meta text-faint-2">
                         {r.agent?.model && (
-                          <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} />
+                          <TriageBot hop={on} move={askerMove(leaving[r.id]?.mode)}>
+                            <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} />
+                          </TriageBot>
                         )}
                         <span>{WORK_WORD[r.work ?? ""] ?? "Not recorded"}{r.prd ? ` · ${r.prd.id}` : ""}</span>
                         {r.rank_reason && <span>· {r.rank_reason}</span>}
@@ -635,8 +687,9 @@ export function TriageView() {
         </div>
 
         {sel && (
-          <div className="max-h-full min-h-0 overflow-y-auto rounded-[13px] border border-line bg-surface">
+          <div className="max-h-full min-h-0 overflow-y-auto overflow-x-hidden rounded-[13px] border border-line bg-surface">
             <TriageDetail row={sel} actions={actions} onAction={trigger}
+              leaving={leaving[sel.id]?.mode} onPlaying={setPlaying}
               onAnswerText={(t) => void run(answerTextAction(sel, t))}
               onOpenRow={(id) => { setTab("all"); setFilters(NO_FILTERS); setSelId(id); }} />
           </div>

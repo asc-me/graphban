@@ -1891,6 +1891,8 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     expect(screen.getByTestId("asker-recommendation")).toBeInTheDocument();
     expect(screen.getByTestId("recommendation")).toBeInTheDocument();
     expect(screen.queryByTestId("asker-agrees")).toBeNull();
+    // The arbiter's Accept arrives when its answer has played out (GRPH-3353).
+    await screen.findByRole("button", { name: /Accept recommendation/ }, { timeout: 3000 });
     expect(screen.getAllByRole("button", { name: /Accept/ })).toHaveLength(1);
     expect(screen.getByRole("button", { name: /Accept recommendation/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Accept the asking agent's answer/ })).toBeNull();

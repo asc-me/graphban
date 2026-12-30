@@ -38,3 +38,49 @@
 @media (prefers-reduced-motion: reduce) {
   .kit-grow { animation: none; transform: none; }
 }
+
+/* Triage motion (GRPH-3353). Only Triage uses these classes. Nothing here is the information:
+   the status and the answer are text, so reduced motion stops every one of them. */
+.triage-bot { display: inline-flex; }
+
+@keyframes triageBlink {
+  0%, 94%, 100% { transform: scaleY(1); }
+  97% { transform: scaleY(0.15); }
+}
+@keyframes triageHop {
+  0%, 92%, 100% { transform: translateY(0); }
+  96% { transform: translateY(-3px); }
+}
+@keyframes triageBob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2px); }
+}
+@keyframes triageJump {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-6px); }
+}
+/* Lean back 5px, then off the right edge. */
+@keyframes triageRun {
+  0% { transform: translateX(0); opacity: 1; }
+  25% { transform: translateX(-5px) rotate(-8deg); opacity: 1; }
+  100% { transform: translateX(60vw); opacity: 0; }
+}
+@keyframes triageShimmer {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+.triage-blink { animation: triageBlink 4s linear infinite; }
+.triage-hop { animation: triageHop 5s ease-out infinite; }
+.triage-bob { animation: triageBob 1.2s ease-in-out infinite; }
+.triage-jump { animation: triageJump 320ms ease-out both; }
+.triage-run { animation: triageRun 600ms ease-in both; }
+.triage-jump-run { animation: triageJump 320ms ease-out, triageRun 600ms ease-in 320ms forwards; }
+.triage-shimmer { animation: triageShimmer 1.4s ease-in-out infinite; }
+.triage-dot { animation: triageShimmer 1.2s ease-in-out infinite; }
+.triage-caret { animation: triageShimmer 0.8s steps(1) infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .triage-blink, .triage-hop, .triage-bob, .triage-jump, .triage-run, .triage-jump-run,
+  .triage-shimmer, .triage-dot, .triage-caret { animation: none; }
+}
