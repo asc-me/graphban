@@ -22,7 +22,10 @@ def test_every_writing_tool_is_allowed_or_refused():
     assert not unlisted, f"a writing tool on neither PRD-key list: {sorted(unlisted)}"
 
 
-@pytest.mark.parametrize("tool", ["create_project", "create_prd", "create_line", "close_prd"])
+@pytest.mark.parametrize("tool", [
+    "create_project", "create_prd", "create_line", "close_prd",
+    "request_review", "post_comment",
+])
 def test_a_refused_tool_is_refused_by_name(client, drain, tool):
     err = _err(_mcp(client, drain["plaintext"], tool, {"name": "x", "title": "x"}))
     assert tool in err["message"]
@@ -43,6 +46,46 @@ def test_its_own_work_still_goes_through(client, drain, mine):
     item = _item(client, key, "mine", ["a.py"], prd_id=mine["id"])
     assert item
     _ok(_mcp(client, key, "heartbeat", {"agent_id": agent}))
+
+
+def _wait(client, key, title, prd_id):
+    return _ok(_mcp(client, key, "create_item", {
+        "title": title, "prd_id": prd_id, "issue": "the drain needs a choice",
+        "question": "which store?", "options": ["redis", "postgres"],
+    }))["id"]
+
+
+def test_a_prd_key_cannot_answer_another_prds_wait(client, drain, mine, theirs, owner_key):
+    """Clause 1 and clause 4: another PRD's wait is refused; its own wait still answers."""
+    key = drain["plaintext"]
+    agent = _agent(client, key, "w")
+    outside = _wait(client, owner_key, "other PRD's wait", theirs["id"])
+    inside = _wait(client, owner_key, "the drain's wait", mine["id"])
+    source = {"kind": "session", "quote": "the user said redis"}
+
+    err = _err(_mcp(client, key, "answer_wait", {
+        "wait": outside, "answer": "redis", "agent_id": agent, "source": source}))
+    assert err.get("rule_id") == authz.PRD_KEY_RULE, err
+    assert "limited to PRD" in err["message"]
+    assert outside in err["message"]
+
+    out = _ok(_mcp(client, key, "answer_wait", {
+        "wait": inside, "answer": "redis", "agent_id": agent, "source": source}))
+    assert out["wait"] == inside
+
+
+def test_a_prd_key_cannot_extract_lessons_from_another_prds_item(
+        client, drain, mine, theirs, owner_key):
+    outside = _item(client, owner_key, "other PRD's work", ["ops/deploy.sh"], prd_id=theirs["id"])
+    inside = _item(client, owner_key, "the drain's work", ["svc/a.py"], prd_id=mine["id"])
+    err = _err(_mcp(client, drain["plaintext"], "extract_lessons", {"id": outside}))
+    assert err.get("rule_id") == authz.PRD_KEY_RULE, err
+    assert "limited to PRD" in err["message"]
+    res = _mcp(client, drain["plaintext"], "extract_lessons", {"id": inside})
+    if res.get("isError"):
+        assert res["structuredContent"]["error"].get("rule_id") != authz.PRD_KEY_RULE, res
+    else:
+        _ok(res)
 
 
 def test_drain_routes_refuse_another_prd(client, auth, drain, mine, theirs):

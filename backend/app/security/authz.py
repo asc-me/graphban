@@ -743,10 +743,15 @@ PRD_KEY_ALLOWED_WRITES = frozenset({
     "claim_review", "release_item",
     # Build, review and finish its own PRD's items (the item bound is in PRD_KEY_ITEM_WRITES).
     "update_item", "create_item", "bounce", "sign_off", "link_items", "unlink_items",
-    "link_code", "unlink_code", "request_review", "describe_code",
+    "link_code", "unlink_code",
+    # describe_code writes the project's code graph after a drain changes paths: the next
+    # child of this drain reads that record, so it is a record the drain needs.
+    "describe_code",
     # The records its drain needs for them.
     "delegate", "mint_enrolment", "add_to_drain", "remove_from_drain",
-    "add_memory", "answer_wait", "post_comment", "report_entitlement_event",
+    # add_memory writes a candidate shard the drain's next child searches; item_id, when
+    # sent, is bound in PRD_KEY_ITEM_WRITES. answer_wait and extract_lessons name an item.
+    "add_memory", "answer_wait", "report_entitlement_event",
     "extract_lessons", "report_graphban_issue",
     # Edits only its own PRD (PRD_KEY_PRD_EDITS).
     "update_prd",
@@ -763,6 +768,9 @@ PRD_KEY_REFUSED_WRITES = frozenset({
     "review_recommendation", "recommend_ruling", "file_finding", "file_suggested_item",
     "resolve_finding", "record_scan", "open_design", "put_canvas", "put_set_constraints",
     "compile_prompts", "confirm_tier",
+    # A PRD drain does not file an outside-review item (request_review names no PRD) or
+    # post on a PRD-link thread (post_comment names a two-project link).
+    "request_review", "post_comment",
 })
 #: Tools that name a PRD to edit, and the arg naming it.
 PRD_KEY_PRD_EDITS: dict[str, str] = {"update_prd": "prd_id"}
@@ -888,6 +896,10 @@ PRD_KEY_ITEM_WRITES: dict[str, tuple[str, ...]] = {
     "delegate": ("id",),
     "mint_enrolment": ("item",),
     "create_item": ("blocks", "found_during"),
+    # GRPH-3422: these write an item and were on the allowlist with no PRD bound.
+    "answer_wait": ("wait",),
+    "extract_lessons": ("id",),
+    "add_memory": ("item_id",),
     # GRPH-2394: these name no item, only a PRD or line (PRD_KEY_PRD_ARGS below).
     "add_to_drain": (),
     "remove_from_drain": (),
