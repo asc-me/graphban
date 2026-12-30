@@ -584,7 +584,8 @@ timings.
 | GET | `/api/prds/{id}/evidence` | JWT | What the delivered work offers as proof, bound to the intent it supports |
 | GET | `/api/prds/{id}/close-readiness` | JWT | Whether this PRD can close, in which mode, and what is outstanding |
 | GET | `/api/prds/{id}/close-report` | JWT | Delivered work against the original intent |
-| POST | `/api/prds/{id}/close` | JWT | Close a PRD. The terminal state |
+| POST | `/api/prds/{id}/close` | JWT | Close a PRD. The terminal state; `spec_live` answers per produced spec version whether it is live |
+| POST | `/api/prds/{id}/spec-live` | JWT | A person answers whether each spec version a closed PRD produced is live (`{answers: {"slug@1.0": true}}`) |
 | GET | `/api/prds/{id}/lineage` | JWT | Where this PRD's dropped intent came from and went |
 | POST | `/api/prds/{id}/promote` | JWT | Promote dropped intent into a backlog item or a successor PRD |
 | GET | `/api/prds/{id}/verdicts` | JWT | Sign-off verdicts recorded against this PRD. Claims with provenance |

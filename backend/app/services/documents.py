@@ -102,7 +102,7 @@ from sqlalchemy.orm import Session
 
 from app import errors
 from app.hashing import content_hash
-from app.models import Document, DocumentChunk, Prd, PrdSpec, Project
+from app.models import Document, DocumentChunk, Item, Prd, PrdSpec, Project
 from app.services import citations as citations_svc
 from app.services import handles
 from app.services import prds as prd_svc
@@ -583,6 +583,152 @@ def _newest_lock(rows: list[Document]) -> Document | None:
     return next((r for r in reversed(rows) if r.status == LOCKED), None)
 
 
+def _state_of(doc: Document) -> str:
+    """`live`, `superseded` or `approved` for a locked version; empty for any other row."""
+    if doc.kind != SYSTEM_SPEC or doc.status != LOCKED:
+        return ""
+    return doc.spec_state or "approved"
+
+
+def _supersede_below(rows: list[Document], new: Document) -> None:
+    """`new` went live: every older locked version of the slug that is not already
+    superseded is superseded now (GRPH-3268). The live version only moves forward."""
+    for r in rows:
+        if (r is not new and r.status == LOCKED and r.spec_state != "superseded"
+                and _version_key(spec_label(r)) < _version_key(spec_label(new))):
+            r.spec_state, r.spec_flag = "superseded", ""
+
+
+def _go_live(rows: list[Document], doc: Document) -> bool:
+    """Make one approved version live. When a newer version is already live this one is
+    superseded instead and the live one stays. Returns whether `doc` became live."""
+    if doc.spec_state:
+        return False
+    newer_live = any(r.spec_state == "live"
+                     and _version_key(spec_label(r)) > _version_key(spec_label(doc))
+                     for r in rows if r.status == LOCKED)
+    if newer_live:
+        doc.spec_state = "superseded"
+        return False
+    doc.spec_state = "live"
+    _supersede_below(rows, doc)
+    return True
+
+
+def _flag_keys(doc: Document) -> list[str]:
+    """The reopened items a live version is flagged for, oldest first. The flag holds until
+    every one of them is done again: one slot would lose an open item to the next."""
+    return [k for k in (doc.spec_flag or "").split(",") if k]
+
+
+def live_or_newest(rows: list[Document]) -> tuple[Document | None, bool]:
+    """The version a reader gets with no version named (GRPH-3268): the live one; failing
+    that the newest approved, marked not live. `(None, False)` when nothing is locked."""
+    live = next((r for r in reversed(rows) if r.status == LOCKED and r.spec_state == "live"),
+                None)
+    if live is not None:
+        return live, True
+    return _newest_lock(rows), False
+
+
+def check_live_answers(db: Session, prd: Prd, answers: dict[str, bool], *,
+                       dispositions: list[dict] | None = None) -> None:
+    """Refuse an answer before anything commits (GRPH-3268). A person answers only for a PRD
+    closed with deferred work: `dispositions` are the ones being recorded by a close in
+    progress; otherwise the PRD's own close record is read. An answer naming a version the
+    PRD did not produce, or saying a live version is not, is refused."""
+    recorded = dispositions if dispositions is not None else (
+        (prd.close_record or {}).get("dispositions") or [])
+    if not any(d.get("disposition") == "deferred" for d in recorded):
+        raise errors.Validation(
+            f"{prd.id} has no deferred work to answer for",
+            hint="a version goes live when every item of its PRD is done; a person answers "
+                 "only when the PRD is closed with work deferred")
+    produced = {f"{d.slug}@{spec_label(d)}": d for d in _produced(db, prd)}
+    docs = set(produced)
+    gone = sorted(k for k, live in answers.items() if not live and k in produced
+                  and produced[k].spec_state == "live")
+    if gone:
+        raise errors.Validation(
+            f"{', '.join(gone)} is already live",
+            hint="a live version stays live; a person accepts a corrected version instead")
+    unknown = sorted(k for k in answers if k not in docs)
+    if unknown:
+        raise errors.Validation(
+            f"{', '.join(unknown)} is not a version {prd.id} produced",
+            hint="produced: " + (", ".join(sorted(docs)) or "none"))
+
+
+def _produced(db: Session, prd: Prd) -> list[Document]:
+    """The locked versions this PRD's latest approval produced, one per slug."""
+    out = []
+    seen: set[str] = set()
+    for r in reversed(list(db.scalars(select(PrdSpec).where(
+            PrdSpec.project_id == prd.project_id, PrdSpec.prd_id == prd.id,
+            PrdSpec.settled_version > 0).order_by(PrdSpec.created_at, PrdSpec.id)))):
+        if not r.produces or r.slug in seen:
+            continue
+        seen.add(r.slug)
+        doc = next((d for d in _spec_rows(db, prd.project_id, r.slug)
+                    if d.status == LOCKED and spec_label(d) == r.produces), None)
+        if doc is not None:
+            out.append(doc)
+    return out
+
+
+def on_item_status(db: Session, item, prev_status: str) -> None:
+    """An item's status changed (GRPH-3268, P156). Checked here, when it changes: no drain
+    or scheduled job polls for it. Commits only when something moved.
+
+    The last item of a PRD going done makes every version the PRD produced live, together.
+    A PRD with no items never does, and a closed PRD with deferred work waits for the
+    person's answer (`answer_live`). An item leaving `done` flags the live versions its PRD
+    produced, naming it; done again clears the flag."""
+    if not item.prd_id or (item.status == "done") == (prev_status == "done"):
+        return
+    prd = db.scalar(select(Prd).where(Prd.id == item.prd_id, Prd.project_id == item.project_id))
+    if prd is None:
+        return
+    docs = _produced(db, prd)
+    if not docs:
+        return
+    changed = False
+    if item.status != "done":
+        for d in docs:
+            keys = _flag_keys(d)
+            if d.spec_state == "live" and item.key not in keys:
+                d.spec_flag, changed = ",".join(keys + [item.key]), True
+    else:
+        for d in docs:
+            keys = _flag_keys(d)
+            if keys and item.key in keys:
+                d.spec_flag, changed = ",".join(k for k in keys if k != item.key), True
+        items = list(db.scalars(select(Item.status).where(
+            Item.project_id == prd.project_id, Item.prd_id == prd.id)))
+        deferred = any(x.get("disposition") == "deferred"
+                       for x in ((prd.close_record or {}).get("dispositions") or []))
+        if items and all(s == "done" for s in items) and not deferred:
+            for d in docs:
+                before = d.spec_state
+                _go_live(_spec_rows(db, d.project_id, d.slug), d)
+                changed = changed or d.spec_state != before
+    if changed:
+        db.commit()
+
+
+def answer_live(db: Session, prd: Prd, answers: dict[str, bool]) -> list[dict]:
+    """The person closing a PRD with deferred work says, per version it produced
+    (`slug@major.minor`), whether it is live (GRPH-3268). Until answered it stays approved.
+    A version named that the PRD did not produce is refused."""
+    check_live_answers(db, prd, answers)
+    docs = {f"{d.slug}@{spec_label(d)}": d for d in _produced(db, prd)}
+    for key, live in answers.items():
+        if live:
+            _go_live(_spec_rows(db, docs[key].project_id, docs[key].slug), docs[key])
+    db.commit()
+    return [to_dict(docs[k]) for k in answers]
+
+
 def _idea_rows(rows: list[Document]) -> list[Document]:
     """A spec's idea: its rows that are ideas now and are newer than the newest locked
     version, oldest first. An idea at or before a lock is the locked spec's past."""
@@ -892,10 +1038,12 @@ def accept_spec(
         spec_base=spec_label(lock) if lock is not None else "", status=LOCKED,
         content_hash=current.content_hash, spec_text_hash=current.spec_text_hash,
         governing=True, created_by=current.created_by,
-        accepted_by=person, accepted_commit=at_commit.strip(), relayed_by=relayed_by)
+        accepted_by=person, accepted_commit=at_commit.strip(), relayed_by=relayed_by,
+        spec_state="live")
     _chunk(doc, body)
     doc.content_hash = current.content_hash
     db.add(doc)
+    _supersede_below(rows, doc)
     citations_svc.record_document(db, doc)
     db.commit()
     return to_dict(doc)
@@ -1331,7 +1479,10 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]],
                 continue
             label = version
         else:
-            lock = _newest_lock(rows)
+            # A versionless citation pins the live version, else the newest approved
+            # (GRPH-3268): the reader with no version named is given the same one, so a
+            # PRD cannot rely on a newer version that is approved but not yet built.
+            lock, _live = live_or_newest(rows)
             if lock is None:
                 if mark == "none" and (home, slug, "") not in seen:
                     seen.add((home, slug, ""))
@@ -1371,7 +1522,8 @@ def _spec_entry(db: Session, r: PrdSpec) -> dict:
     # recorded version stays, `live_version` is null and the pin is not shown as current.
     reachable = (home == r.project_id
                  or prd_svc._live_link(db, r.project_id, home))
-    lock = _newest_lock(_spec_rows(db, home, r.slug)) if reachable else None
+    lock, is_live = (live_or_newest(_spec_rows(db, home, r.slug)) if reachable
+                     else (None, False))
     live = spec_label(lock) if lock is not None else None
     version = r.produces or r.relies_on or None
     behind = (max(0, _version_key(live)[0] - _version_key(version)[0])
@@ -1380,6 +1532,7 @@ def _spec_entry(db: Session, r: PrdSpec) -> dict:
             "relation": "changes" if r.produces else "relies",
             "base": (r.relies_on or None) if r.produces else None,
             "version": version, "live_version": live, "behind": behind,
+            "live": is_live,
             **({"stack_state": r.stack_state} if r.stack_state else {})}
 
 
@@ -1624,12 +1777,15 @@ def to_dict(doc: Document) -> dict:
         "spec_base": doc.spec_base if doc.kind == SYSTEM_SPEC else "",
         "content_hash": doc.content_hash, "governing": doc.governing,
         "accepted": doc.accepted, "blob_status": doc.blob_status,
+        "spec_state": _state_of(doc),
         "chunks": [{"heading": c.heading, "text": c.text, "content_hash": c.content_hash,
                     "extractor_version": c.extractor_version}
                    for c in doc.chunks if c.governing or doc.kind in _KEPT_TEXT],
     }
     if doc.stale_reason:
         out["stale_reason"] = doc.stale_reason
+    if doc.spec_flag:
+        out["spec_flag"] = doc.spec_flag
     # An as-built acceptance (GRPH-3269). Omitted when absent: a version locked by a PRD's
     # approval was grilled, not accepted as built, and "" would read as "nobody accepted".
     # relayed_by is omitted when the person accepted signed in — no relay happened.
@@ -1790,7 +1946,8 @@ def snapshot_stack(db: Session, project_id: str, *, created_by: str,
         version=(newest.version + 1) if newest is not None else 1,
         spec_major=major, spec_minor=0, spec_base="", status=LOCKED,
         content_hash=content_hash(body), spec_text_hash=identity,
-        governing=True, created_by=created_by)
+        governing=True, created_by=created_by, spec_state="live")
+    _supersede_below(rows, doc)
     # Keep the saved Markdown as one chunk. `_chunk` splits on `## ` and drops the
     # headings and blank lines, so `@spec:stack@1.0` would not return the snapshot
     # as it was saved. The generated map already presents itself as one chunk.

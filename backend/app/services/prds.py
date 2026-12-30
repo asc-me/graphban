@@ -3479,8 +3479,13 @@ class CloseRefused(ValueError):
 def close_prd(
     db: Session, prd: Prd, *, dispositions: list[dict], closed_by: str,
     verdict: str = "", judge_reachable: bool = True, created_by: str | None = None,
+    spec_live: dict[str, bool] | None = None,
 ) -> dict:
     """Close a PRD — the terminal state (GRPH-244).
+
+    Closing with deferred work does not make the versions the PRD produced live
+    (GRPH-3268): `spec_live` is the closing person's answer per version
+    (`slug@major.minor` -> live or not). Unanswered, they stay approved.
 
     **Close gates on disposition, not on delivery.** A PRD may always be closed; what it
     may not do is close while pretending nothing was missed. Every baselined section the
@@ -3512,12 +3517,20 @@ def close_prd(
     that each commit, and a close recorded against a disposition that does not exist would
     be far worse than a promoted item somebody has to look at.
     """
+    from app.services.documents import check_live_answers as documents_svc_check
+
     ready = close_readiness(db, prd, judge_reachable=judge_reachable)
     if not ready["can_close"]:
         raise CloseRefused(ready["blocked_on"])
     if prd.close_record is not None:
         raise CloseRefused(f"{prd.key} is already closed; post-close work is a new PRD")
 
+    if spec_live:
+        # Before anything commits: an unknown name leaves the PRD open (GRPH-3268).
+        try:
+            documents_svc_check(db, prd, spec_live, dispositions=dispositions)
+        except errors.Validation as e:
+            raise CloseRefused(str(e))
     outstanding = set(dropped_intent(db, prd))
     named = [str(d.get("section") or "").strip() for d in dispositions]
     if len(named) != len(set(named)):
@@ -3575,6 +3588,8 @@ def close_prd(
 
     documents_svc.release_prd_drafts(db, prd, commit=False)
     db.commit()
+    if spec_live:
+        documents_svc.answer_live(db, prd, spec_live)
     from app.services import design_sets as design_svc
 
     design_svc.freeze_for_prd(db, prd.id, project_id=prd.project_id)
@@ -16672,7 +16687,8 @@ def _resolve_spec(db: Session, project_id: str, ref: str) -> tuple[str, str, str
         if hit is None:
             return "unresolved", "no such version", "", {}
     else:
-        hit = documents_svc._newest_lock(rows)
+        # No version named reads the live one, else the newest approved (GRPH-3268).
+        hit, _live = documents_svc.live_or_newest(rows)
         if hit is None:
             return "unresolved", "no locked version", "", {}
     owner = db.get(Project, target)

@@ -5677,6 +5677,13 @@ class Document(Base):
     # PRD's approval was grilled, not accepted as built. accepted_by is always `user:<id>`.
     accepted_by: Mapped[str] = mapped_column(String, default="", server_default="")
     accepted_commit: Mapped[str] = mapped_column(String, default="", server_default="")
+    # Where a locked `system_spec` version stands against the system (GRPH-3268, P156).
+    # Empty: approved, agreed but not built. `live`: describes the system today.
+    # `superseded`: a newer version went live first, so this one never will.
+    spec_state: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The item that was reopened or reverted after this version went live. The version
+    # stays live; the flag clears when the item is done again or a person accepts a fix.
+    spec_flag: Mapped[str] = mapped_column(String, default="", server_default="")
     # The credential that relayed the acceptance (GRPH-3269): an agent passing on a real
     # member's act. Empty when the person accepted signed in — no relay happened.
     relayed_by: Mapped[str] = mapped_column(String, default="", server_default="")
