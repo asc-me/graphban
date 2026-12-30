@@ -11,7 +11,8 @@ Ledger rows for the non-PRD governing documents. A PRD stays a PRD: the index re
 | canvas          | never (blob only)                 | design-set operations     |
 | reference       | only with `include_reference`     | a person or an agent key  |
 | contract        | never (stored, not embedded)      | `put_contract`            |
-| system_spec     | never while it is an idea         | a person or an agent key  |
+| system_spec     | live by default; ideas and drafts | a person or an agent key  |
+|                 | only with include_drafts          |                           |
 
 A `reference` row (GRPH-1495) is a review, analysis or audit. It is never governing: default
 search excludes it and says so, and an opted-in hit carries `kind: "reference"`. A new body for
@@ -2177,7 +2178,9 @@ def _spec_by_slug(db: Session, project_id: str, slug: str, version: str) -> dict
         "version_state": state, "live": state == "live",
         "live_version": spec_label(live_row) if live_row is not None else None,
         "newer_approved": spec_label(newer[-1]) if newer else None,
-        "diagrams": diagrams_svc.diagram_types(body)})
+        "diagrams": diagrams_svc.diagram_types(body),
+        "alignment": spec_alignment.for_document(db, doc),
+    } | citations_svc.cited_by_document(db, doc))
 
 
 def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = "",
@@ -2281,6 +2284,67 @@ def _text_only_cands(db: Session, project_id: str, kinds: tuple[str, ...]) -> li
     return out
 
 
+def _spec_search_keep(
+    db: Session, rows: list[Document], *, include_drafts: bool, history: bool,
+) -> dict[str, str]:
+    """Which rows of one spec slug search may return, mapped to the status the hit carries.
+
+    Live always. With `include_drafts`: the newest idea, and only while it is not already
+    locked; the newest live draft of each PRD; the newest approved version that is not
+    live. Older idea saves, settled drafts and superseded locks are history: they come
+    back only when `history` is true (`status` names `superseded`), labelled superseded.
+    """
+    keep: dict[str, str] = {}
+    live = next((r for r in rows if r.status == LOCKED and r.spec_state == "live"), None)
+    if live is not None:
+        keep[live.id] = "live"
+    if include_drafts:
+        ideas = _idea_rows(rows)
+        if ideas:
+            keep[ideas[-1].id] = "idea"
+        for prd_id in {r.prd_id for r in rows if r.status == DRAFT and r.prd_id}:
+            prd = db.get(Prd, prd_id)
+            if prd is None:
+                continue
+            mine = _own_live_drafts(db, rows, prd)
+            if mine:
+                keep[mine[-1].id] = "draft"
+        approved = [r for r in rows if r.status == LOCKED
+                    and (_state_of(r) or "approved") == "approved"]
+        if approved:
+            newest = max(approved, key=lambda r: _version_key(spec_label(r)))
+            keep.setdefault(newest.id, "approved")
+    if history:
+        for r in rows:
+            keep.setdefault(r.id, "superseded")
+    return keep
+
+
+def _live_ahead_of_same_spec(hits: list[dict]) -> list[dict]:
+    """A live spec hit ranks ahead of an idea or draft of the same slug (GRPH-3274)."""
+    out = list(hits)
+    slugs = [h["slug"] for h in out
+             if h.get("kind") == SYSTEM_SPEC and h.get("slug") and h.get("status") == "live"]
+    for slug in dict.fromkeys(slugs):
+        live_idx = [i for i, h in enumerate(out)
+                    if h.get("kind") == SYSTEM_SPEC and h.get("slug") == slug
+                    and h.get("status") == "live"]
+        other_idx = [i for i, h in enumerate(out)
+                     if h.get("kind") == SYSTEM_SPEC and h.get("slug") == slug
+                     and h.get("status") in ("idea", "draft")]
+        if not live_idx or not other_idx or min(live_idx) < min(other_idx):
+            continue
+        live_hits = [out[i] for i in live_idx]
+        for i in reversed(live_idx):
+            del out[i]
+        insert_at = next(i for i, h in enumerate(out)
+                         if h.get("kind") == SYSTEM_SPEC and h.get("slug") == slug
+                         and h.get("status") in ("idea", "draft"))
+        for j, hit in enumerate(live_hits):
+            out.insert(insert_at + j, hit)
+    return out
+
+
 def search_docs(
     db: Session, project_id: str, query: str, *, top_k: int = 10, include_drafts: bool = False,
     include_design: bool = False, include_reference: bool = False,
@@ -2357,6 +2421,12 @@ def search_docs(
         .where(DocumentChunk.project_id == project_id)).all()
     verdicts: dict[str, bool] = {}
     latest_ref: dict[str, int] = {}
+    spec_keep: dict[str, str] = {}
+    history = "superseded" in statuses
+    for slug in {doc.slug for _, doc in rows if doc is not None and doc.kind == SYSTEM_SPEC}:
+        spec_keep.update(_spec_search_keep(
+            db, _spec_rows(db, project_id, slug),
+            include_drafts=include_drafts, history=history))
     for c, doc in rows:
         if doc is None:  # PRD baseline chunk
             st = "baseline" if c.governing else "superseded"
@@ -2382,10 +2452,12 @@ def search_docs(
                                "text": c.text, "content_hash": c.content_hash}, c.embedding))
                 continue
             if doc.kind == SYSTEM_SPEC:
-                # The live version by default, labelled; every other version (idea, draft,
-                # approved but not live, superseded) only with `include_drafts` (GRPH-3274).
-                st = reader_version_state(doc)
-                if st != "live" and not include_drafts:
+                # Live by default. Ideas and drafts only with include_drafts, and only the
+                # newest unlocked idea and the newest live draft of each PRD: every save is
+                # a row, and older saves otherwise fill top_k and hide the live version
+                # (GRPH-3274). History only when status names superseded.
+                st = spec_keep.get(doc.id)
+                if st is None:
                     continue
                 hit = {"source_id": doc.id, "document_id": doc.id, "kind": doc.kind,
                        "status": st, "slug": doc.slug, "spec_version": spec_label(doc)}
@@ -2453,6 +2525,7 @@ def search_docs(
                 merged.extend(weak)
                 weak = []
     merged.extend(weak)
+    merged = _live_ahead_of_same_spec(merged)
     k = max(1, int(top_k))
     hits = merged[:k]
     text_cut = sum(1 for h in merged[k:] if h["match"] == "text")

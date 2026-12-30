@@ -6749,8 +6749,7 @@ def tool_get_design_set(call: ToolCall) -> Any:
 def tool_get_document(call: ToolCall) -> Any:
     db, args, pid = call.db, call.args, call.pid
     return documents_svc.get_document(
-        db, pid, str(args.get("id") or ""), slug=str(args.get("slug") or ""),
-        version=str(args.get("version") or ""))
+        db, pid, str(args.get("id") or ""), slug=str(args.get("slug") or ""))
 
 
 def tool_search_docs(call: ToolCall) -> Any:

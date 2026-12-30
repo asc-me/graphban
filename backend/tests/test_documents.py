@@ -4524,3 +4524,58 @@ def test_search_docs_hides_spec_drafts_and_ideas_and_labels_an_idea_as_idea(db, 
     hits = docs.search_docs(db, pid, "zebrafish", include_drafts=True)["results"]
     idea = next(h for h in hits if h["kind"] == "system_spec")
     assert idea["status"] == "idea" and idea["version"] == "0.1"
+
+
+def _crowd_body(tag):
+    return (f"## Flow\n{tag} zebrafish\n\n## Rules\n{tag} must hold\n" + _SPEC_DIAGRAM)
+
+
+def _five_saves_then_two_accepts(db, pid, slug="crowd-flow"):
+    """Five idea saves, accepted as 1.0, a correction accepted as 2.0 — the bounce probe."""
+    for i in range(1, 6):
+        _idea(db, pid, _crowd_body(f"save {i}"), slug=slug, raw=True)
+    _accept(db, pid, slug=slug)
+    _idea(db, pid, _crowd_body("correction"), slug=slug, raw=True, base="1.0")
+    return _accept(db, pid, slug=slug)
+
+
+def test_search_docs_old_saves_do_not_crowd_out_the_live_version(db, pid):
+    """Five saves then two accepts: live 2.0 is in the hits, and the spec gives no idea."""
+    live = _five_saves_then_two_accepts(db, pid)
+    assert live["spec_version"] == "2.0"
+    for kwargs in ({"kinds": "prd,draft"}, {"kinds": "draft"}, {"include_drafts": True}):
+        hits = docs.search_docs(db, pid, "zebrafish", **kwargs)["results"]
+        spec = [h for h in hits if h.get("kind") == "system_spec" and h.get("slug") == "crowd-flow"]
+        assert any(h["status"] == "live" and h["version"] == "2.0" for h in spec), kwargs
+        ideas = [h for h in spec if h["status"] == "idea"]
+        assert len({h["document_id"] for h in ideas}) <= 1, kwargs
+        assert not ideas, kwargs
+
+
+def test_search_docs_returns_only_the_newest_unlocked_idea(db, pid):
+    for i in range(1, 6):
+        _idea(db, pid, _crowd_body(f"save {i}"), slug="crowd-flow", raw=True)
+    hits = docs.search_docs(db, pid, "zebrafish", include_drafts=True)["results"]
+    ideas = [h for h in hits if h.get("kind") == "system_spec" and h.get("slug") == "crowd-flow"]
+    assert ideas and all(h["status"] == "idea" and h["version"] == "0.5" for h in ideas)
+    assert len({h["document_id"] for h in ideas}) == 1
+
+
+def test_search_docs_ranks_a_live_hit_ahead_of_an_idea_of_the_same_spec(db, pid):
+    _five_saves_then_two_accepts(db, pid)
+    _idea(db, pid, _crowd_body("later idea"), slug="crowd-flow", raw=True, base="2.0")
+    hits = docs.search_docs(db, pid, "zebrafish", include_drafts=True)["results"]
+    spec = [h for h in hits if h.get("kind") == "system_spec" and h.get("slug") == "crowd-flow"]
+    assert spec[0]["status"] == "live" and spec[0]["version"] == "2.0"
+    assert any(h["status"] == "idea" and h["version"] == "2.1" for h in spec)
+    live_at = next(i for i, h in enumerate(spec) if h["status"] == "live")
+    idea_at = next(i for i, h in enumerate(spec) if h["status"] == "idea")
+    assert live_at < idea_at
+
+
+def test_get_document_by_slug_carries_alignment_and_cited_by(db, pid):
+    idea = _idea(db, pid, _crowd_body("slug read"), slug="crowd-flow", raw=True)
+    by_id = docs.get_document(db, pid, idea["id"])
+    by_slug = docs.get_document(db, pid, slug="crowd-flow")
+    for key in ("alignment", "cited_by", "cited_by_state"):
+        assert key in by_slug and by_slug[key] == by_id[key]
