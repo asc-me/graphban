@@ -203,3 +203,11 @@ describe("GRPH-3307 lines meet the shape's edge", () => {
     expect(pathMeetingShapes(d, null, null)).toBe(d);
   });
 });
+describe("GRPH-3363 connection labels", () => {
+  it("a quoted connection label reads the same as an unquoted one", () => {
+    const quoted = readCanvasDiagram('flowchart LR\n  a -->|"yes"| b\n')!;
+    const plain = readCanvasDiagram("flowchart LR\n  a -->|yes| b\n")!;
+    expect(quoted.connections[0].label).toBe("yes");
+    expect(plain.connections[0].label).toBe("yes");
+  });
+});
