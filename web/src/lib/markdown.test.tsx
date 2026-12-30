@@ -311,6 +311,25 @@ function expectUnrendered(container: HTMLElement, body: string, reason: string) 
 }
 
 describe("GRPH-2702 sketch fences", () => {
+  it("draws a sketch that carries a type key the same as one without (GRPH-3389)", () => {
+    // The chat's mermaid_to_sketch convert writes the diagram's type into the scene, so
+    // converting back can restore the tag. The reader takes shapes and arrows only.
+    const typed = JSON.stringify({ ...JSON.parse(SCENE_TEXT), type: "user-flow" }, null, 2);
+    const parsed = parseSketch(typed);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.scene).toEqual(SCENE);
+
+    const { container } = renderSketch(typed);
+    const drawing = container.querySelector("[data-testid=sketch-drawing]");
+    expect(drawing).not.toBeNull();
+    expect(container.querySelector("[data-testid=sketch-unrendered]")).toBeNull();
+    for (const kind of SHAPE_KINDS) {
+      expect(drawing!.querySelector(`[data-kind="${kind}"]`)).not.toBeNull();
+    }
+    expect(drawing!.querySelectorAll("[data-testid=sketch-arrow]")).toHaveLength(2);
+  });
+
   it("round-trips every shape and labelled arrows: parse, render, serialise to the same text", () => {
     expect(serialiseSketch(SCENE)).toBe(SCENE_TEXT);
     const parsed = parseSketch(SCENE_TEXT);

@@ -878,6 +878,17 @@ export function ReferenceReaderView() {
     ? [...doc.history].reverse().find((h) => h.prd_id === doc.prd_id
       && (h.version_state === "draft" || h.status === "draft"))
     : undefined;
+  // The chat on a draft edits THIS draft (GRPH-3389). An approved change saves a new version;
+  // open this PRD's newest draft, not `current`, which can be another PRD's row.
+  const draftApplied = async () => {
+    await qc.invalidateQueries({ queryKey: keys.specDocument(activeId, doc.id) });
+    qc.invalidateQueries({ queryKey: keys.specLibrary(activeId) });
+    if (doc.prd_id) qc.invalidateQueries({ queryKey: keys.specPrd(activeId, doc.prd_id) });
+    const fresh = await api.specDocument(activeId, doc.id);
+    const own = [...fresh.history].reverse().find((h) => h.prd_id === doc.prd_id
+      && (h.version_state === "draft" || h.status === "draft"));
+    if (own && own.id !== doc.id) navigate(`/prds/documents/${own.id}`);
+  };
   const specNumber = spec && doc.spec_version ? doc.spec_version : "";
   // A position can be saved only on the newest idea whose stored text is shown. A locked
   // version, a PRD's draft, an older version, a reference document or a body that is not
@@ -1032,16 +1043,19 @@ export function ReferenceReaderView() {
                       <button type="button" data-testid="draft-pane-preview" onClick={() => setDraftPane("preview")}
                         className={cn("rounded-md px-2 py-1 text-small", draftPane === "preview" ? "bg-surface-4 text-fg" : "text-muted")}>Visual</button>
                       <button type="button" data-testid="draft-pane-chat" onClick={() => setDraftPane("chat")}
-                        className={cn("rounded-md px-2 py-1 text-small", draftPane === "chat" ? "bg-surface-4 text-fg" : "text-muted")}>PRD chat</button>
+                        className={cn("rounded-md px-2 py-1 text-small", draftPane === "chat" ? "bg-surface-4 text-fg" : "text-muted")}>Chat</button>
                     </div>
                     {draftPane === "preview" ? (
                       <Markdown source={draftBody} onChange={setDraftBody} />
                     ) : (
                       <div className="flex min-h-0 flex-1 flex-col">
-                        <p className="mb-2 flex-none text-small text-muted" data-testid="draft-chat-note">
-                          This is the PRD's assistant. It cannot change this spec draft.
-                        </p>
-                        <AssistantPanel entityType="prd" entityId={doc.prd_id!} projectId={activeId} />
+                        {draftBody !== doc.body ? (
+                          <p className="text-small text-st-blocked" data-testid="draft-chat-unsaved">
+                            You have unsaved changes in this draft. Save the draft first: a chat edit opens a new version and would drop them.
+                          </p>
+                        ) : (
+                          <AssistantPanel entityType="document" entityId={doc.id} projectId={activeId} onApplied={draftApplied} />
+                        )}
                       </div>
                     )}
                   </div>
