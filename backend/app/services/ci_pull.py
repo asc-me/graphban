@@ -153,8 +153,8 @@ REFUSED_MAX_SECONDS = 86400.0
 #: Answers that mean GitHub will not show this to the token. 410 and 451 are what a deleted or
 #: blocked repository answers (GRPH-3383): left out, such a pull request was asked every gap.
 REFUSED_STATUSES = (403, 404, 410, 451)
-#: Poll key -> its standing refusal. This process only, like the poll clock: a restart asks
-#: each refused pull request once more.
+#: Poll key -> its standing refusal. On the first pass, _hydrate restores stored waits
+#: so a restart keeps both the remaining delay and the previous wait for backoff.
 _refused: dict[str, "_Refusal"] = {}
 #: GRPH-3383. The waits are also stored (`CiPullNote` rows keyed `refusal:<poll key>`), so a
 #: restart, another worker or a new leader keeps them. This process reads them once.
