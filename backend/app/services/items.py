@@ -1430,6 +1430,12 @@ def _evidence_payload(raw) -> list:
     return list(raw)
 
 
+def evidence_kind(receipt: dict) -> str:
+    """Use the same kind for authorization and storage, before checking receipt fields."""
+    kind = str(receipt.get("kind") or "note").lower()
+    return kind if kind in _EVIDENCE_KINDS else "note"
+
+
 def normalize_evidence_report(raw) -> tuple[list[dict], list[dict]]:
     """`normalize_evidence`, and one `{index, reason}` for each receipt it refused.
 
@@ -1453,9 +1459,7 @@ def normalize_evidence_report(raw) -> tuple[list[dict], list[dict]]:
                             "reason": f"{type(e).__name__} is not a receipt — send an "
                                       "object, or a string for a plain note"})
             continue
-        kind = str(e.get("kind") or "note").lower()
-        if kind not in _EVIDENCE_KINDS:
-            kind = "note"
+        kind = evidence_kind(e)
         detail = str(e.get("detail") or "").strip()
         url = str(e.get("url") or "").strip()
         row = {"kind": kind, "detail": detail, "url": url}
@@ -2612,6 +2616,11 @@ class EvidenceRequired(Exception):
     evidence its class needs (GRPH-1271). A 409 at the boundaries, naming the rule."""
 
 
+class EvidenceCIFailed(EvidenceRequired):
+    """CI answered at the item's head and the answer was a failure (GRPH-3453). Waiting does
+    not change it, so a boundary must not hint at waiting: the fix is a new push."""
+
+
 class PRCooldown(Exception):
     """`done` was asked for too soon after the PR was linked (GRPH-567).
 
@@ -2688,6 +2697,19 @@ def _full_engine_run(receipts, engine: str) -> bool:
     return False
 
 
+def _newest_suite_green(evidence, commit: str) -> dict | None:
+    """The newest `suite_green` predicate with a real verdict at `commit`, or None."""
+    found = None
+    for a in attestation_receipts(evidence):
+        if a.get("commit") != commit:
+            continue
+        for q in a.get("predicates") or []:
+            if (isinstance(q, dict) and q.get("name") == CI_PREDICATE
+                    and isinstance(q.get("passed"), bool)):
+                found = q
+    return found
+
+
 def require_engine_evidence(db: Session, item: Item, incoming, head: str | None = None) -> None:
     """The `evidence_required` primitive, bound to `build.engine_evidence` (GRPH-1271).
 
@@ -2702,6 +2724,10 @@ def require_engine_evidence(db: Session, item: Item, incoming, head: str | None 
     a local full receipt still does too. An attestation at another commit, or a failing one,
     counts for nothing, and with no head named there is nothing to bind it to. The other
     modes keep the local full receipt.
+
+    **A failed run is an answer, not a wait (GRPH-3453).** When the newest `suite_green` at the
+    head is a failure the refusal is `EvidenceCIFailed`: it quotes the attestation's detail and
+    says to fix and push. A later pass at the same head (a rerun) admits the item.
     """
     from app.services import rule_toggles
 
@@ -2720,11 +2746,15 @@ def require_engine_evidence(db: Session, item: Item, incoming, head: str | None 
         return
     waiting = ""
     at = ""
+    failed = None
     if rule_toggles.test_scope_mode(db, item.project_id) == "agent_targeted":
         # GRPH-2637. The head under review is the pushed commit, not a stale column.
         # `review_commit` is the call: returning the column here refuses a green push.
         at = review_commit(item, declared=head)
-        if at and CI_PREDICATE in attested_predicates(merged, commit=at):
+        newest = _newest_suite_green(merged, at) if at else None
+        if newest is not None and newest.get("passed") is False:
+            failed = newest
+        elif at and CI_PREDICATE in attested_predicates(merged, commit=at):
             return
         where = f"{at[:12]}" if at else "(none is recorded; push and let CI report)"
         keep = ""
@@ -2745,6 +2775,13 @@ def require_engine_evidence(db: Session, item: Item, incoming, head: str | None 
                                  item_id=item.id, commit=(at or head or item.head_commit),
                                  detail={"path": path, "engine": engine})
         return
+    if failed is not None:
+        detail = str(failed.get("detail") or "").strip().rstrip(".")
+        said = f": {detail}" if detail else " (the attestation records no detail)"
+        raise EvidenceCIFailed(
+            f"{item.key} cannot move to review while {ENGINE_EVIDENCE_RULE} is on: it touches "
+            f"{path} and CI failed at {at[:12]}, where {CI_PREDICATE} is attested as failed"
+            f"{said}. Fix it on this branch and push; CI then reports at the new head.")
     raise EvidenceRequired(
         f"{item.key} cannot move to review while {ENGINE_EVIDENCE_RULE} is on: it touches "
         f"{path} and carries no test receipt recording a full {engine} suite run.{waiting} Record one "
