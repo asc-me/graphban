@@ -1,11 +1,15 @@
 """Key-authenticated REST routes apply the key's own scopes and project (GRPH-3415).
 
 Every route that accepts an API key is called with a read-only key made for one project,
-aimed at another project. None may answer 2xx unless it is listed in `NOT_PROJECT_BOUND`
-with the reason it is not about a project. A new route that takes a key and forgets the
-reach check fails here until it is fixed or listed.
+aimed at another project. Each call carries a body the route's schema accepts and path ids
+that exist in the other project, so a 422 or a missing-row 404 cannot stand in for the
+reach check. None may answer 2xx unless listed in `NOT_PROJECT_BOUND`. A route whose
+refusal happens before the reach check is listed in `CANNOT_REACH` with the reason.
+A new route that takes a key and forgets the check fails here until it is fixed or listed.
 """
 from __future__ import annotations
+
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.routing import APIRoute
@@ -16,16 +20,95 @@ KEY_DEPS = {get_agent_key, get_user_or_agent_key}
 
 #: (method, path) pairs that take a key but answer nothing tied to a project.
 NOT_PROJECT_BOUND = {
-    ("GET", "/api/rules/contract"),
-    # Instance-wide: they take no project from the request.
-    ("GET", "/api/playbooks"),
-    ("POST", "/api/harness/contribute"),
-    ("POST", "/api/harness/snapshot/fetch"),
-    ("POST", "/api/api-keys/adopt/confirm"),
-    ("GET", "/api/platform/snapshot"),
-    # Answers 200 with an empty list for a project outside the key's reach.
-    ("GET", "/api/fleet/watchers/paused"),
+    ("GET", "/api/rules/contract"):
+        "instance-wide contract; takes no project from the request",
+    ("GET", "/api/playbooks"):
+        "instance-wide pack; takes no project from the request",
+    ("POST", "/api/harness/contribute"):
+        "instance-wide telemetry post; takes no project from the request",
+    ("POST", "/api/harness/snapshot/fetch"):
+        "instance-wide snapshot pull; takes no project from the request",
+    ("POST", "/api/api-keys/adopt/confirm"):
+        "adopts the calling key; takes no project from the request",
+    ("GET", "/api/platform/snapshot"):
+        "instance-wide published prior; takes no project from the request",
+    ("GET", "/api/fleet/watchers/paused"):
+        "answers 200 with an empty list for a project outside the key's reach",
+    ("GET", "/api/fleet/watcher-attempts"):
+        "reads this key's own watcher children; the request names no project",
+    ("GET", "/api/fleet/qwen-unreported"):
+        "reads this key's own project; the request names no project",
+    ("GET", "/api/fleet/drain-notices/latest"):
+        "reads this key's own cap notice; the request names no project",
 }
+
+#: Routes a read-only project key cannot drive as far as the reach check, and why.
+CANNOT_REACH = {
+    ("PUT", "/api/projects/{project_id}/no-ci"):
+        "rules.person_adopts refuses an API key before any project check",
+    ("POST", "/api/items/{item_id}/settle-not-checked"):
+        "rules.person_adopts refuses an API key before any project check",
+    ("POST", "/api/projects/{project_id}/rules/custom"):
+        "rules.person_adopts refuses an API key before any project check",
+    ("POST", "/api/projects/{project_id}/rules/custom/{rule_id}/remove"):
+        "rules.person_adopts refuses an API key before any project check",
+    ("POST", "/api/projects/{project_id}/rules/proposals/adopt"):
+        "rules.person_adopts refuses an API key before any project check",
+    ("POST", "/api/projects/{project_id}/rules/import-runs/{run_id}/adopt"):
+        "rules.person_adopts refuses an API key before any project check",
+    ("POST", "/api/projects/{project_id}/rules/proposals/{proposal_id}/dismiss"):
+        "rules.person_adopts refuses an API key before any project check",
+    ("POST", "/api/projects/{project_id}/rules/{rule_id}/promote"):
+        "rules.person_adopts refuses an API key before any project check",
+    ("GET", "/api/orgs/{org_id}/rules/proposals"):
+        "rules.person_adopts refuses an API key; the route is org-scoped, not project-scoped",
+    ("POST", "/api/orgs/{org_id}/rules/proposals/adopt"):
+        "rules.person_adopts refuses an API key; the route is org-scoped, not project-scoped",
+    ("POST", "/api/orgs/{org_id}/rules/proposals/{proposal_id}/dismiss"):
+        "rules.person_adopts refuses an API key; the route is org-scoped, not project-scoped",
+    ("GET", "/api/orgs/{org_id}/rules/custom"):
+        "rules.person_adopts refuses an API key; the route is org-scoped, not project-scoped",
+    ("POST", "/api/orgs/{org_id}/rules/custom"):
+        "rules.person_adopts refuses an API key; the route is org-scoped, not project-scoped",
+    ("POST", "/api/harness/platform/snapshot"):
+        "hosted-only: self-host answers 404 before any project check",
+    ("POST", "/api/harness/platform/roll"):
+        "hosted-only: self-host answers 404 before any project check",
+    ("POST", "/api/platform/contributions"):
+        "needs the sync scope; a read key is refused before any project check",
+    ("GET", "/api/sync/org-overview"):
+        "needs a sync key on an org project; a read key is refused before any project check",
+    ("GET", "/api/sync/rule-decisions"):
+        "needs a sync key on an org project; a read key is refused before any project check",
+    ("POST", "/api/sync/rule-decisions/applied"):
+        "needs a sync key on an org project; a read key is refused before any project check",
+    ("GET", "/api/sync/destination"):
+        "needs a sync key on an org project; a read key is refused before any project check",
+    ("POST", "/api/sync/code-graph"):
+        "needs the sync scope; a read key is refused before any project check",
+    ("DELETE", "/api/sync/code-graph"):
+        "needs the sync scope; a read key is refused before any project check",
+    ("GET", "/api/sync/gitops"):
+        "needs the sync scope; a read key is refused before any project check",
+}
+
+#: POST routes that read rather than store. Own-project write-scope test skips these.
+READ_POSTS = {
+    ("POST", "/api/agent/code/map/pin"),
+}
+
+#: Substrings that mean the reach (or write-scope) check refused the call.
+REACH_MARKERS = (
+    "project not found",
+    "no such project",
+    "no such seat",
+    "no such attempt",
+    "no such item",
+    "no such prd",
+    "no such line",
+    "write access on the project",
+    "write access on the project is required",
+)
 
 
 def _uses_key(dep) -> bool:
@@ -52,6 +135,217 @@ def _key_routes(app):
     return out
 
 
+def _resolve(schema, ref):
+    cur = schema
+    for part in ref[2:].split("/"):
+        cur = cur[part]
+    return cur
+
+
+def _flatten(schema, node, depth=0):
+    if not node or depth > 6:
+        return node or {}
+    if "$ref" in node:
+        return _flatten(schema, _resolve(schema, node["$ref"]), depth + 1)
+    if "allOf" in node:
+        merged = {"type": "object", "properties": {}, "required": []}
+        for part in node["allOf"]:
+            flat = _flatten(schema, part, depth + 1)
+            merged["properties"].update(flat.get("properties") or {})
+            merged["required"] = list(dict.fromkeys(
+                (merged.get("required") or []) + (flat.get("required") or [])))
+        return merged
+    for key in ("anyOf", "oneOf"):
+        if key in node:
+            for opt in node[key]:
+                flat = _flatten(schema, opt, depth + 1)
+                if flat.get("type") != "null":
+                    return flat
+    return node
+
+
+def _sample(schema, node, ids, depth=0):
+    node = _flatten(schema, node, depth)
+    if "enum" in node:
+        return node["enum"][0]
+    kind = node.get("type")
+    if kind == "object" or "properties" in node:
+        out = {}
+        props = node.get("properties") or {}
+        required = set(node.get("required") or [])
+        for name, spec in props.items():
+            if name in required or name == "project_id":
+                out[name] = _field(schema, name, spec, ids, depth + 1)
+        return out
+    if kind == "array":
+        return []
+    if kind == "integer":
+        return 1
+    if kind == "number":
+        return 1.0
+    if kind == "boolean":
+        return False
+    fmt = node.get("format")
+    if fmt == "date-time":
+        return datetime.now(timezone.utc).isoformat()
+    if fmt == "date":
+        return datetime.now(timezone.utc).date().isoformat()
+    return "x"
+
+
+def _field(schema, name, spec, ids, depth):
+    special = {
+        "project_id": ids["project"],
+        "item_id": ids["item"],
+        "enrolment_code": ids["enrolment"],
+        "enrolment_id": ids["enrolment_id"],
+        "org_id": ids["org"],
+        "agent_id": "reach-agent",
+        "drain": "reach-drain",
+        "host": "reach-host",
+        "watcher": "reach-watcher",
+        "event": "tick",
+        "every": 60,
+        "kind": "guidance",
+        "outcome": "working",
+        "action": "state",
+        "reason": "reach",
+        "root": "/tmp/reach",
+        "items": [],
+        "wait": "reach-wait",
+        "ended": "recommended",
+        "scanner_id": "reach",
+        "path": "README.md",
+        "scanned_sha": "abc1234",
+        "machine": "reach-host",
+        "harness": "claude",
+        "asked_at": datetime.now(timezone.utc).isoformat(),
+        "slug": "reach-rule",
+        "primitive": "done_predicates",
+        "title": "reach",
+        "why": "reach",
+        "proposal_ids": [1],
+        "finding_ids": [1],
+        "ids": ["1"],
+        "point": "reach",
+        "version": "1",
+        "wave_prefix": "reach",
+        "since": datetime.now(timezone.utc).isoformat(),
+        "prd": ids["prd"],
+        "stalled": False,
+        "harnesses": [],
+        "text": "reach",
+        "stage": "all",
+    }
+    if name in special:
+        return special[name]
+    return _sample(schema, spec, ids, depth)
+
+
+#: Bodies the OpenAPI required-set does not fill far enough to pass the route's own checks.
+BODY_EXTRA = {
+    ("POST", "/api/fleet/attempts"): lambda ids: {"enrolment_code": ids["enrolment"]},
+    ("POST", "/api/fleet/seat-launches"): lambda ids: {"enrolment_code": ids["enrolment"]},
+    ("POST", "/api/fleet/observations"): lambda ids: {
+        "kind": "cut_from", "item_id": ids["item"], "branch": "gb/reach",
+        "base": "abcdef1"},
+    ("POST", "/api/fleet/drain-notices"): lambda ids: {
+        "outcome": "working", "prd": ids["prd"], "project_id": ids["project"]},
+    ("POST", "/api/artifacts/inventory"): lambda ids: {
+        "root": "/tmp/reach", "items": [], "project_id": ids["project"]},
+    ("POST", "/api/learning/run"): lambda ids: {"project_id": ids["project"], "stage": "all"},
+    ("POST", "/api/projects/{project_id}/rules/proposals"): lambda ids: {
+        "kind": "guidance", "stage": "Merge", "label": "reach", "text": "reach"},
+}
+
+
+def _path_ids(ids):
+    return {
+        "project_id": ids["project"],
+        "rec_id": str(ids["rec"]),
+        "item_id": str(ids["item"]),
+        "request_id": str(ids["request"]),
+        "rule_id": str(ids["rule"]),
+        "proposal_id": str(ids["proposal"]),
+        "run_id": str(ids["run"]),
+        "org_id": str(ids["org"]),
+    }
+
+
+def _fill_url(path, ids):
+    url = path
+    values = _path_ids(ids)
+    for part in [p[1:-1] for p in path.split("/") if p.startswith("{")]:
+        url = url.replace("{" + part + "}", values.get(part, "1"))
+    return url
+
+
+def _request_bits(app, method, path, ids):
+    schema = app.openapi()
+    op = (schema.get("paths") or {}).get(path, {}).get(method.lower()) or {}
+    params = {}
+    for p in op.get("parameters") or []:
+        if p.get("in") != "query":
+            continue
+        name = p["name"]
+        if name == "project_id" or p.get("required"):
+            params[name] = _field(schema, name, p.get("schema") or {}, ids, 0)
+    if any(p.get("name") == "project_id" and p.get("in") == "query"
+           for p in (op.get("parameters") or [])):
+        params["project_id"] = ids["project"]
+    body = None
+    rb = op.get("requestBody")
+    if rb:
+        content = (rb.get("content") or {}).get("application/json") or {}
+        body = _sample(schema, content.get("schema") or {}, ids)
+        if not isinstance(body, dict):
+            body = {}
+    extra = BODY_EXTRA.get((method, path))
+    if extra:
+        body = {**(body or {}), **extra(ids)}
+    return _fill_url(path, ids), params, body
+
+
+def _detail(response) -> str:
+    try:
+        payload = response.json()
+    except Exception:
+        return (response.text or "")[:200]
+    detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+    return str(detail)
+
+
+def _is_reach_refusal(response) -> bool:
+    if response.status_code not in (403, 404):
+        return False
+    text = _detail(response).lower()
+    return any(marker in text for marker in REACH_MARKERS)
+
+
+def _mint_key(client, auth, project_id, scopes, name):
+    r = client.post("/api/api-keys", json={"name": name, "project_id": project_id,
+                                           "scopes": scopes},
+                    headers=auth)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _bind_wave_cut(key_id, seat_id, item_id, wave):
+    """Make `_wave_cut_item` true so a missing write check on observations would store."""
+    from app.db import SessionLocal
+    from app.models import ApiKey, Enrolment
+
+    db = SessionLocal()
+    try:
+        seat = db.get(Enrolment, seat_id)
+        seat.item_id = item_id
+        key = db.get(ApiKey, key_id)
+        key.fleet_wave = wave
+        db.commit()
+    finally:
+        db.close()
+
+
 @pytest.fixture()
 def two_projects(client, auth):
     a = client.post("/api/projects", json={"name": "Mine"}, headers=auth).json()["id"]
@@ -59,23 +353,193 @@ def two_projects(client, auth):
     return a, b
 
 
-def test_read_only_key_for_another_project_is_refused_everywhere(client, auth, two_projects):
+@pytest.fixture()
+def theirs_ids(client, auth, two_projects):
+    from app.db import SessionLocal
+    from app.models import ArtifactRecommendation, Project
+
+    _mine, theirs = two_projects
+    item = client.post("/api/items", json={"title": "theirs", "project_id": theirs},
+                       headers=auth)
+    assert item.status_code == 201, item.text
+    prd = client.post("/api/prds", json={"title": "P", "project_id": theirs,
+                                         "body": "## Goal\n\nReach.\n"},
+                      headers=auth)
+    assert prd.status_code == 201, prd.text
+    seats = client.post("/api/fleet/seats", json={"project_id": theirs, "roles": ["worker"]},
+                        headers=auth)
+    assert seats.status_code == 201, seats.text
+    seat = seats.json()["seats"][0]
+    db = SessionLocal()
+    try:
+        rec = ArtifactRecommendation(project_id=theirs, tier="rule", title="reach")
+        db.add(rec)
+        from app.models import Enrolment
+        row = db.get(Enrolment, seat["id"])
+        row.item_id = item.json()["id"]
+        db.commit()
+        db.refresh(rec)
+        rec_id = rec.id
+        org = db.get(Project, theirs).org_id or "none"
+    finally:
+        db.close()
+    return {
+        "project": theirs,
+        "item": item.json()["id"],
+        "prd": prd.json()["id"],
+        "enrolment": seat["code"],
+        "enrolment_id": seat["id"],
+        "wave": seats.json()["wave"],
+        "rec": rec_id,
+        "org": org,
+        "request": "1",
+        "rule": "1",
+        "proposal": "1",
+        "run": "1",
+    }
+
+
+def test_read_only_key_for_another_project_is_refused_everywhere(
+        client, auth, two_projects, theirs_ids):
     from app.main import app
 
     mine, theirs = two_projects
-    key = client.post("/api/api-keys", json={"name": "ro", "project_id": mine,
-                                             "scopes": ["read"]},
-                      headers=auth).json()["plaintext"]
-    leaks = []
+    minted = _mint_key(client, auth, mine, ["read"], "ro-other")
+    key = minted["plaintext"]
+    ids = dict(theirs_ids)
+    ids["project"] = theirs
+    _bind_wave_cut(minted["id"], ids["enrolment_id"], ids["item"], ids["wave"])
+    leaks, missed, vacuous, stale = [], [], [], []
+    seen_unreachable = set()
     for method, path in _key_routes(app):
-        if (method, path) in NOT_PROJECT_BOUND:
+        pair = (method, path)
+        url, params, body = _request_bits(app, method, path, ids)
+        r = client.request(method, url, params=params or None, json=body,
+                           headers={"X-API-Key": key})
+        if pair in NOT_PROJECT_BOUND:
             continue
-        url = path
-        for part in [p[1:-1] for p in path.split("/") if p.startswith("{")]:
-            url = url.replace("{" + part + "}", "1")
-        r = client.request(method, url, params={"project_id": theirs},
-                           json={"project_id": theirs} if method != "GET" else None,
+        if 200 <= r.status_code < 300:
+            leaks.append((method, path, r.status_code, _detail(r)))
+            continue
+        if pair in CANNOT_REACH:
+            seen_unreachable.add(pair)
+            continue
+        if r.status_code == 422:
+            vacuous.append((method, path, _detail(r)))
+            continue
+        if not _is_reach_refusal(r):
+            missed.append((method, path, r.status_code, _detail(r)))
+    listed = set(CANNOT_REACH)
+    routes = set(_key_routes(app))
+    stale = sorted(listed - routes)
+    unused = sorted(listed - seen_unreachable)
+    missing_bound = sorted(set(NOT_PROJECT_BOUND) - routes)
+    assert leaks == [], f"key-authenticated routes that answered another project: {leaks}"
+    assert vacuous == [], (
+        "routes answered 422 before the reach check; give them a valid body or list "
+        f"them in CANNOT_REACH: {vacuous}")
+    assert missed == [], (
+        "routes refused for a reason other than the reach check; list them in "
+        f"CANNOT_REACH with why: {missed}")
+    assert stale == [], f"CANNOT_REACH names routes that are gone: {stale}"
+    assert unused == [], f"CANNOT_REACH routes were not hit: {unused}"
+    assert missing_bound == [], f"NOT_PROJECT_BOUND names routes that are gone: {missing_bound}"
+
+
+def test_read_only_key_on_own_project_cannot_write(client, auth, two_projects, theirs_ids):
+    """Acceptance clause 1: no write scope means every storing route refuses."""
+    from app.main import app
+
+    mine, _theirs = two_projects
+    minted = _mint_key(client, auth, mine, ["read"], "ro-own")
+    key = minted["plaintext"]
+    ids = dict(theirs_ids)
+    ids["project"] = mine
+    # Fixtures above live in B. Recreate the ones write routes look up, in A.
+    item = client.post("/api/items", json={"title": "mine", "project_id": mine},
+                       headers=auth)
+    assert item.status_code == 201, item.text
+    ids["item"] = item.json()["id"]
+    prd = client.post("/api/prds", json={"title": "P", "project_id": mine,
+                                         "body": "## Goal\n\nReach.\n"},
+                      headers=auth)
+    assert prd.status_code == 201, prd.text
+    ids["prd"] = prd.json()["id"]
+    seats = client.post("/api/fleet/seats", json={"project_id": mine, "roles": ["worker"]},
+                        headers=auth)
+    assert seats.status_code == 201, seats.text
+    ids["enrolment"] = seats.json()["seats"][0]["code"]
+    ids["enrolment_id"] = seats.json()["seats"][0]["id"]
+    ids["wave"] = seats.json()["wave"]
+    from app.db import SessionLocal
+    from app.models import ArtifactRecommendation
+    db = SessionLocal()
+    try:
+        rec = ArtifactRecommendation(project_id=mine, tier="rule", title="own")
+        db.add(rec)
+        db.commit()
+        db.refresh(rec)
+        ids["rec"] = rec.id
+    finally:
+        db.close()
+    _bind_wave_cut(minted["id"], ids["enrolment_id"], ids["item"], ids["wave"])
+
+    leaks, vacuous, missed = [], [], []
+    for method, path in _key_routes(app):
+        pair = (method, path)
+        if method == "GET" or pair in NOT_PROJECT_BOUND or pair in READ_POSTS:
+            continue
+        url, params, body = _request_bits(app, method, path, ids)
+        r = client.request(method, url, params=params or None, json=body,
                            headers={"X-API-Key": key})
         if 200 <= r.status_code < 300:
-            leaks.append((method, path, r.status_code))
-    assert leaks == [], f"key-authenticated routes that answered another project: {leaks}"
+            leaks.append((method, path, r.status_code, _detail(r)))
+            continue
+        if pair in CANNOT_REACH:
+            continue
+        if r.status_code == 422:
+            vacuous.append((method, path, _detail(r)))
+            continue
+        if not _is_reach_refusal(r):
+            missed.append((method, path, r.status_code, _detail(r)))
+    assert leaks == [], f"read-only key stored something on its own project: {leaks}"
+    assert vacuous == [], f"own-project write routes answered 422: {vacuous}"
+    assert missed == [], (
+        "own-project write routes refused for a reason other than write scope: "
+        f"{missed}")
+
+
+def test_write_key_for_another_project_is_refused_on_writes(
+        client, auth, two_projects, theirs_ids):
+    """A write key made for A still cannot store on B: project reach, not write scope."""
+    from app.main import app
+
+    mine, theirs = two_projects
+    minted = _mint_key(client, auth, mine, ["read", "write"], "rw-other")
+    key = minted["plaintext"]
+    ids = dict(theirs_ids)
+    ids["project"] = theirs
+    _bind_wave_cut(minted["id"], ids["enrolment_id"], ids["item"], ids["wave"])
+    leaks, vacuous, missed = [], [], []
+    for method, path in _key_routes(app):
+        pair = (method, path)
+        if method == "GET" or pair in NOT_PROJECT_BOUND or pair in READ_POSTS:
+            continue
+        if pair in CANNOT_REACH:
+            continue
+        url, params, body = _request_bits(app, method, path, ids)
+        r = client.request(method, url, params=params or None, json=body,
+                           headers={"X-API-Key": key})
+        if 200 <= r.status_code < 300:
+            leaks.append((method, path, r.status_code, _detail(r)))
+            continue
+        if r.status_code == 422:
+            vacuous.append((method, path, _detail(r)))
+            continue
+        if not _is_reach_refusal(r):
+            missed.append((method, path, r.status_code, _detail(r)))
+    assert leaks == [], f"write key for A stored on B: {leaks}"
+    assert vacuous == [], f"write-key cross-project writes answered 422: {vacuous}"
+    assert missed == [], (
+        "write-key cross-project writes refused for a reason other than reach: "
+        f"{missed}")
