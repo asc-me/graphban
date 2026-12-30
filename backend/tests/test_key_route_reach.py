@@ -24,9 +24,6 @@ from fastapi.routing import APIRoute
 from sqlalchemy import event
 
 from app.db import engine
-from app.security.deps import get_agent_key, get_user_or_agent_key
-
-KEY_DEPS = {get_agent_key, get_user_or_agent_key}
 
 #: (method, path) pairs that take a key but answer nothing tied to a project.
 NOT_PROJECT_BOUND = {
@@ -58,6 +55,14 @@ NOT_PROJECT_BOUND = {
 
 #: Routes a read-only project key cannot drive as far as the reach check, and why.
 CANNOT_REACH = {
+    ("PUT", "/api/projects/{project_id}/arbiter"):
+        "project.arbiter_person_only refuses keys before looking up the project",
+    ("POST", "/api/projects/{project_id}/archive"):
+        "project.archive_person_only refuses keys before looking up the project",
+    ("POST", "/api/projects/{project_id}/unarchive"):
+        "project.archive_person_only refuses keys before looking up the project",
+    ("DELETE", "/api/projects/{project_id}"):
+        "project.archive_person_only refuses keys before looking up the project",
     ("PUT", "/api/projects/{project_id}/no-ci"):
         "rules.person_adopts refuses an API key before any project check",
     ("POST", "/api/items/{item_id}/settle-not-checked"):
@@ -147,11 +152,14 @@ def _observation_kinds():
     return sorted(named | set(fleet_svc.OBSERVATION_KINDS))
 
 
-def _observation_answers(client, key, ids, *, reads=True):
+def _observation_answers(client, minted, ids, *, reads=True):
     """Send every observation `kind` about `ids`. Returns (leaks, missed, unlisted)."""
     from app.services import fleet as fleet_svc
 
-    url, headers = "/api/fleet/observations", {"X-API-Key": key}
+    # Bind the wave only now. A wave key cannot mint, which would mask a missing
+    # project check in the preceding POST /api/fleet/keys request.
+    _bind_wave_cut(minted["id"], ids["enrolment_id"], ids["item"], ids["wave"])
+    url, headers = "/api/fleet/observations", {"X-API-Key": minted["plaintext"]}
     leaks, missed = [], []
     known = (set(fleet_svc.OBSERVATION_KINDS) | set(OBSERVATION_EXTRA_WRITES)
              | set(OBSERVATION_READS))
@@ -180,7 +188,14 @@ def _canaries(ids):
 
 
 def _uses_key(dep) -> bool:
-    if dep.call in KEY_DEPS:
+    # A wrapper can call get_agent_key itself instead of declaring Depends(get_agent_key).
+    # Follow the header through the dependency tree so new wrappers need no registration.
+    if any(field.alias.lower() == "x-api-key" for field in dep.header_params):
+        return True
+    # A handler or wrapper can also read the header directly from Request. Check
+    # references to the resolvers in its body, including module-qualified calls.
+    if inspect.isfunction(dep.call) and {"get_agent_key", "get_user_or_agent_key"}.intersection(
+            dep.call.__code__.co_names):
         return True
     return any(_uses_key(d) for d in dep.dependencies)
 
@@ -197,10 +212,20 @@ def _walk(routes, prefix=""):
 def _key_routes(app):
     out = []
     for path, r in _walk(app.routes):
-        if _uses_key(r.dependant):
+        if path != "/api/mcp" and _uses_key(r.dependant):
             for m in sorted(r.methods - {"HEAD", "OPTIONS"}):
                 out.append((m, path))
     return out
+
+
+def test_key_inventory_includes_wrapped_auth():
+    from app.main import app
+
+    assert {
+        ("GET", "/api/projects/{project_id}/arbiter"),
+        ("GET", "/api/projects/{project_id}/rulings/summary"),
+        ("POST", "/api/fleet/keys"),
+    } <= set(_key_routes(app))
 
 
 def _resolve(schema, ref):
@@ -312,6 +337,7 @@ def _field(schema, name, spec, ids, depth):
 
 #: Bodies the OpenAPI required-set does not fill far enough to pass the route's own checks.
 BODY_EXTRA = {
+    ("POST", "/api/fleet/keys"): lambda ids: {"role": "planner"},
     ("POST", "/api/fleet/attempts"): lambda ids: {"enrolment_code": ids["enrolment"]},
     ("POST", "/api/fleet/seat-launches"): lambda ids: {"enrolment_code": ids["enrolment"]},
     ("POST", "/api/fleet/observations"): lambda ids: {
@@ -490,7 +516,6 @@ def test_key_for_another_project_is_refused_everywhere(
     key = minted["plaintext"]
     ids = dict(theirs_ids)
     ids["project"] = theirs
-    _bind_wave_cut(minted["id"], ids["enrolment_id"], ids["item"], ids["wave"])
     leaks, missed, vacuous, stale = [], [], [], []
     seen_unreachable = set()
     for method, path in _key_routes(app):
@@ -515,7 +540,7 @@ def test_key_for_another_project_is_refused_everywhere(
             continue
         if not _is_reach_refusal(r):
             missed.append((method, path, r.status_code, _detail(r)))
-    kind_leaks, kind_missed, unlisted = _observation_answers(client, key, ids)
+    kind_leaks, kind_missed, unlisted = _observation_answers(client, minted, ids)
     leaks += kind_leaks
     missed += kind_missed
     assert unlisted == [], (
@@ -576,8 +601,6 @@ def test_read_only_key_on_own_project_cannot_write(client, auth, two_projects, t
         ids["rec"] = rec.id
     finally:
         db.close()
-    _bind_wave_cut(minted["id"], ids["enrolment_id"], ids["item"], ids["wave"])
-
     leaks, vacuous, missed = [], [], []
     read_writes = []
 
@@ -628,7 +651,7 @@ def test_read_only_key_on_own_project_cannot_write(client, auth, two_projects, t
         if not _is_reach_refusal(r):
             missed.append((method, path, r.status_code, _detail(r)))
     # Every storing `kind` of the observations route, not only the one body above.
-    kind_leaks, kind_missed, _unlisted = _observation_answers(client, key, ids, reads=False)
+    kind_leaks, kind_missed, _unlisted = _observation_answers(client, minted, ids, reads=False)
     leaks += kind_leaks
     missed += kind_missed
     assert read_writes == [], f"read-only GET issued a write: {read_writes}"
@@ -649,7 +672,6 @@ def test_write_key_for_another_project_is_refused_on_writes(
     key = minted["plaintext"]
     ids = dict(theirs_ids)
     ids["project"] = theirs
-    _bind_wave_cut(minted["id"], ids["enrolment_id"], ids["item"], ids["wave"])
     leaks, vacuous, missed = [], [], []
     for method, path in _key_routes(app):
         pair = (method, path)
@@ -668,7 +690,7 @@ def test_write_key_for_another_project_is_refused_on_writes(
             continue
         if not _is_reach_refusal(r):
             missed.append((method, path, r.status_code, _detail(r)))
-    kind_leaks, kind_missed, _unlisted = _observation_answers(client, key, ids)
+    kind_leaks, kind_missed, _unlisted = _observation_answers(client, minted, ids)
     leaks += kind_leaks
     missed += kind_missed
     assert leaks == [], f"write key for A stored on B, or read it: {leaks}"
