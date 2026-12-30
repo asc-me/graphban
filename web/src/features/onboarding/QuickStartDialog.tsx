@@ -291,6 +291,7 @@ export function QuickStartDialog({
           )}
           {screen === "project" && (
             <ProjectStep
+              hosted={hosted}
               projectId={projectId}
               projectName={project?.name ?? ""}
               projectTag={project?.tag ?? ""}
@@ -897,7 +898,7 @@ const WHERE_CHANGES: [string, string, string][] = [
   [
     "Safety check (①)",
     "Quiet; loopback-only boxes aren't exposed, and any warnings collapse into one line.",
-    "Active; JWT_SECRET, SIGNUP_MODE=invite_only, SECRET_ENCRYPTION_KEY and REQUIRE_STRONG_SECRET become main-path warnings, and TRUSTED_HOPS/HTTPS go under Advanced.",
+    "Active; JWT_SECRET, SIGNUP_MODE, SECRET_ENCRYPTION_KEY and REQUIRE_STRONG_SECRET become main-path warnings, and TRUSTED_HOPS/HTTPS go under Advanced.",
   ],
   [
     "Ollama URL (②)",
@@ -1047,6 +1048,7 @@ function WhereStep({
 // ── ① Project ──────────────────────────────────────────────────────────────────────────
 
 function ProjectStep({
+  hosted,
   projectId,
   projectName,
   projectTag,
@@ -1060,6 +1062,7 @@ function ProjectStep({
   onFinishLater,
   first,
 }: {
+  hosted: boolean;
   projectId: string;
   projectName: string;
   projectTag: string;
@@ -1082,7 +1085,7 @@ function ProjectStep({
   const [repo, setRepo] = React.useState(repoUrl);
   const posture = useInstancePosture();
   // An unreadable posture (403, offline) is hidden, never drawn as "all clear".
-  const view = postureView(posture.isSuccess ? posture.data : null, where);
+  const view = postureView(posture.isSuccess ? posture.data : null, where, hosted);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const tagField = useTagField(name);
