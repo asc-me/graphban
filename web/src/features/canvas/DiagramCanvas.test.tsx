@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as React from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -1380,5 +1383,101 @@ describe("GRPH-3307 box shapes", () => {
     fireEvent.blur(dbInput);
     expect(writes.at(-1)).toContain("db[(Specs store)]");
     expect(readCanvasDiagram(writes.at(-1)!)!.boxes.db.shape).toBe("cylinder");
+  });
+});
+
+describe("shape outlines can be seen (GRPH-3368)", () => {
+  const CSS = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../index.css"), "utf8");
+  type Rgb = number[];
+
+  /** `#rrggbb` or `rgb(r, g, b)`, whichever the style keeps. */
+  function rgb(value: string): Rgb {
+    if (value.startsWith("#")) return [1, 3, 5].map((i) => parseInt(value.slice(i, i + 2), 16));
+    return value.match(/\d+/g)!.map(Number);
+  }
+
+  function token(name: string): Rgb {
+    const hex = new RegExp(`--color-${name}:\\s*#([0-9a-fA-F]{6});`).exec(CSS)?.[1];
+    if (!hex) throw new Error(`no hex token --color-${name} in index.css`);
+    return rgb(`#${hex}`);
+  }
+
+  function luminance(color: Rgb): number {
+    const [r, g, b] = color.map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  }
+
+  function contrast(a: Rgb, b: Rgb): number {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi! + 0.05) / (lo! + 0.05);
+  }
+
+  /** The token an element's `fill-*` or `stroke-*` class names. */
+  function named(element: Element, prefix: "fill" | "stroke" | "bg"): Rgb {
+    const name = new RegExp(`(?:^|\\s)${prefix}-([a-z0-9-]+)`).exec(element.getAttribute("class") ?? "")?.[1];
+    if (!name) throw new Error(`no ${prefix}- class on ${element.outerHTML.slice(0, 120)}`);
+    return token(name);
+  }
+
+  /** What an element's paint looks like over `behind`, its tint and fill opacity applied. */
+  function painted(element: Element, behind: Rgb): Rgb {
+    const tint = (element as SVGElement).style.fill;
+    const color = tint ? rgb(tint) : named(element, "fill");
+    const alpha = Number(element.getAttribute("fill-opacity") ?? 1);
+    return color.map((v, i) => alpha * v + (1 - alpha) * behind[i]!);
+  }
+
+  const DRAWN = [
+    "flowchart LR",
+    '  subgraph g["Group"]',
+    "    p[Plain step]",
+    "    q{Decide?}",
+    "    db[(Specs)]",
+    "  end",
+    "  o[Outside]",
+    "  p --> q",
+    "  q --> db",
+  ].join("\n");
+
+  function outlines(show: string) {
+    render(<DiagramCanvas source={DRAWN} />);
+    if (show) fireEvent.change(screen.getByLabelText("Show"), { target: { value: show } });
+    const canvas = screen.getByTestId("diagram-canvas");
+    const backdrop = named(canvas, "bg");
+    const frame = canvas.querySelector('[data-canvas-group="g"] rect')!;
+    const inside = painted(frame, backdrop);
+    const shapes = ["p", "q", "db", "o"].map((id) => ({
+      id,
+      shape: canvas.querySelector(`[data-canvas-box="${id}"] :is(rect:not([stroke="none"]), polygon, path)`)!,
+      behind: id === "o" ? backdrop : inside,
+    }));
+    return [{ id: "g", shape: frame, behind: backdrop }, ...shapes];
+  }
+
+  it.each(["", "group"])("every outline holds 3:1 against what is behind it (show: %j)", (show) => {
+    for (const { id, shape, behind } of outlines(show)) {
+      const line = named(shape, "stroke");
+      expect(contrast(line, behind), `${id} against what is around it`).toBeGreaterThanOrEqual(3);
+      expect(contrast(line, painted(shape, behind)), `${id} against its own fill`).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  it("the Show tint paints, over the fill class", () => {
+    const tinted = outlines("group").filter(({ shape }) => (shape as SVGElement).style.fill);
+    expect(tinted.map(({ id }) => id)).toEqual(["g", "p", "q", "db", "o"]);
+  });
+
+  it("selected, followed and dimmed boxes differ from ordinary ones", () => {
+    render(<DiagramCanvas source={DRAWN} />);
+    const box = (id: string) => screen.getByTestId("diagram-canvas").querySelector(`[data-canvas-box="${id}"]`)!;
+    const ordinary = named(box("o").querySelector("rect")!, "stroke");
+    fireEvent.click(box("p"));
+    const selected = box("p").querySelector("rect")!;
+    // Selected: another hue and a wider line. Followed flow steps use the same paint.
+    expect(named(selected, "stroke")).not.toEqual(ordinary);
+    expect(Number(selected.getAttribute("stroke-width"))).toBeGreaterThan(
+      Number(box("o").querySelector("rect")!.getAttribute("stroke-width")),
+    );
+    expect(box("o").getAttribute("opacity")).toBe("0.28");
   });
 });

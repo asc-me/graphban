@@ -925,6 +925,11 @@ _UNLINKED_PROJECT_REFS = (
     ("prd_link_messages", "project_id"),
     # No foreign key at all: the append-only old→new map would outlive its project.
     ("prd_renumbers", "project_id"),
+    # A pin of a spec in a linked project (GRPH-3264) records its home project here. With
+    # that project gone there is no spec to rely on, so the pin goes; the PRD that cited it
+    # keeps its text and the token reads as unresolved. The PRD's own project is
+    # `prd_specs.project_id`, a real foreign key the walk follows.
+    ("prd_specs", "spec_project"),
     ("remote_spec", "project_id"),
     ("sync_manifest", "project_id"),
     ("sync_outbox", "project_id"),
