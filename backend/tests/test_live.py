@@ -654,3 +654,28 @@ def test_rooms_carry_each_projects_own_done_today(client, auth, db):
     assert {d["timezone"] for d in got.values()} == {"UTC"}
     one = client.get("/api/live?project_id=lrB", headers=auth).json()
     assert one["done_today"]["count"] == 2
+
+
+def test_unheld_tickets_are_listed_capped_and_counted(db, proj):
+    """GRPH-3404: waiting and blocked tickets get rows; backlog is counted, never listed."""
+    rows = [("next", None), ("next", None), ("in_progress", None), ("review", None),
+            ("blocked", "needs a person"), ("backlog", None), ("backlog", None),
+            ("done", None)]
+    for n, (status, blocker) in enumerate(rows, start=1):
+        db.add(Item(id=f"uh{n}", project_id=proj, number=n, title=f"t{n}", status=status,
+                    blocker=blocker or "", sort_order=10 - n))
+    db.add(Item(id="uh_held", project_id=proj, number=99, title="held", status="in_progress",
+                claimed_by="agent-x"))
+    db.commit()
+    tag = db.get(Project, proj).tag
+    held = {f"{tag}-99"} if tag else {"99"}
+    out = live_svc.unheld_tickets(db, proj, held, cap=1)
+    listed = {t["status"] for t in out["tickets"]}
+    assert "backlog" not in listed and "done" not in listed
+    plan = out["totals"]["plan"]
+    assert plan["total"] == 5 and plan["backlog"] == 2  # two next, one blocked, two backlog
+    # capped at one per stage: the plan stage lists one of its three listable tickets
+    assert sum(1 for t in out["tickets"] if t["stage"] == "plan") == 1
+    assert out["totals"]["build"]["total"] >= 1
+    assert all("sort_order" in t and "question_state" in t for t in out["tickets"])
+    assert not any(t["title"] == "held" for t in out["tickets"])

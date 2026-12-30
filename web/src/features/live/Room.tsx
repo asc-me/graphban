@@ -11,6 +11,7 @@ import {
   roomCounts,
   roomTickets,
   stageAgentCounts,
+  unheldMore,
   ticketsByPrd,
   ticketFaceFill,
   ticketsByStage,
@@ -49,7 +50,7 @@ function Chip({ t, travel, onTicket }: { t: RoomTicket; travel: boolean; onTicke
       data-ticket={t.id}
       data-travel={travel ? "moving" : undefined}
       className={cn("inline-flex flex-wrap items-center gap-1", travel && "live-travel")}
-      title={`${t.id} · ${t.title} · ${t.holderLabel}`}
+      title={t.held ? `${t.id} · ${t.title} · ${t.holderLabel}` : `${t.id} · ${t.title} · no holder`}
     >
       {onTicket ? (
         <button
@@ -61,14 +62,14 @@ function Chip({ t, travel, onTicket }: { t: RoomTicket; travel: boolean; onTicke
           <TicketChip
             id={t.id}
             bounces={t.bounces}
-            face={{ vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) }}
+            face={t.held ? { vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) } : null}
           />
         </button>
       ) : (
         <TicketChip
           id={t.id}
           bounces={t.bounces}
-          face={{ vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) }}
+          face={t.held ? { vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) } : null}
         />
       )}
       <QueueStatus t={t} />
@@ -96,12 +97,14 @@ function StageRow({
   reduced,
   label,
   onTicket,
+  unheld,
 }: {
   tickets: RoomTicket[];
   moved: Set<string>;
   reduced: boolean;
   label?: string;
   onTicket?: (id: string) => void;
+  unheld?: LiveRoom["unheld"];
 }) {
   const byStage = ticketsByStage(tickets);
   return (
@@ -117,6 +120,11 @@ function StageRow({
           {byStage[s].map((t) => (
             <Chip key={t.id} t={t} travel={moved.has(t.id) && !reduced} onTicket={onTicket} />
           ))}
+          {unheld && unheldMore(unheld, s) > 0 && (
+            <span data-testid="room-more" className="text-small text-faint">
+              +{unheldMore(unheld, s)} more
+            </span>
+          )}
         </div>
       ))}
     </div>
@@ -126,7 +134,7 @@ function StageRow({
 /** One room (GRPH-2937): a project's seven stages, its tickets as Ticket Chips, the agents
  *  working at each stage, and a count line. */
 export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide, onTicket }: RoomProps) {
-  const tickets = roomTickets(room.board);
+  const tickets = roomTickets(room.board, room.unheld);
   const counts = roomCounts(room.board, tickets);
   return (
     <section
@@ -166,9 +174,10 @@ export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide, o
           Hide {room.name}
         </button>
       </header>
-      <StageStrip className="mt-2" counts={stageAgentCounts(room.board)} />
+      <p className="mt-2 text-small text-faint">Number above each stage: agents working there</p>
+      <StageStrip counts={stageAgentCounts(room.board)} />
       {view === "stage" ? (
-        <StageRow tickets={tickets} moved={moved} reduced={reduced} onTicket={onTicket} />
+        <StageRow tickets={tickets} moved={moved} reduced={reduced} onTicket={onTicket} unheld={room.unheld} />
       ) : (
         <div className="mt-1 space-y-1">
           {ticketsByPrd(tickets).map((g) => (
@@ -177,10 +186,10 @@ export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide, o
               <StageRow tickets={g.tickets} moved={moved} reduced={reduced} label={g.key} onTicket={onTicket} />
             </div>
           ))}
-          {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets held.</p>}
+          {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets.</p>}
         </div>
       )}
-      {open && <RoomQueues tickets={tickets} name={room.name} />}
+      {open && <RoomQueues tickets={tickets} name={room.name} unheld={room.unheld} />}
     </section>
   );
 }

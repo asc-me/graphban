@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, case, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app import tagging
 from app.models import Agent, ApiKey, Item, Line, Prd, Project, User
@@ -617,6 +617,68 @@ def linked_set(db: Session, project_id: str) -> dict[str, str]:
     return out
 
 
+#: Unheld tickets listed per stage in a room. The true total rides beside it (GRPH-3404).
+UNHELD_CAP = 25
+#: Statuses whose unheld tickets are listed. `backlog` is counted at its stage, never listed.
+_UNHELD_LISTED = ("next", "in_progress", "review", "blocked")
+
+
+def unheld_tickets(db: Session, project_id: str, held_keys: set[str],
+                   *, cap: int = UNHELD_CAP) -> dict:
+    """Tickets in `backlog`..`blocked` that no agent holds, for one room (GRPH-3404).
+
+    `board()` draws a room from agents' holdings only, so a ticket waiting for a builder, a
+    reviewer or a person had no row. This reads them in a fixed number of statements however
+    many there are: one for the rows, one for the tag, then the batched stage, PRD, line and
+    question reads over the capped list only. `held_keys` are the rendered keys the board
+    already shows, so a held ticket is never also unheld.
+
+    `totals[stage]` is `{total, backlog}`: every unheld ticket at the stage, and how many of
+    those are backlog (counted, never listed). A stage with more listable tickets than `cap`
+    lists the first `cap` in tracker order, so a capped list never reads as complete.
+    """
+    tag = db.scalar(select(Project.tag).where(Project.id == project_id))
+    rows = db.scalars(
+        select(Item).options(load_only(
+            Item.id, Item.project_id, Item.number, Item.title, Item.status, Item.kind,
+            Item.sort_order, Item.prd_id, Item.line_id, Item.blocker, Item.claimed_by,
+            Item.review_claimed_by, Item.tags, Item.decision))
+        .where(Item.project_id == project_id,
+               Item.status.in_(("backlog", *_UNHELD_LISTED)))).all()
+    cands = [(tagging.render(tag, "item", it.number), it) for it in rows]
+    # A blocked ticket keeps the lease it was blocked under, which names no live holder;
+    # every other status is unheld when nobody claims it. Held keys are the board's own.
+    cands = [(k, it) for k, it in cands if k not in held_keys
+             and (it.status == "blocked" or not (it.claimed_by or it.review_claimed_by))]
+    staged = stage_svc.for_items(db, [it for _, it in cands])
+    totals = {s: {"total": 0, "backlog": 0} for s in stage_svc.STAGES}
+    by_stage: dict[str, list[tuple[str, Item]]] = {s: [] for s in stage_svc.STAGES}
+    for k, it in cands:
+        st = staged[it.id]["stage"]
+        if st not in totals:
+            continue
+        totals[st]["total"] += 1
+        if it.status == "backlog":
+            totals[st]["backlog"] += 1
+        else:
+            by_stage[st].append((k, it))
+    picked: list[tuple[str, Item]] = []
+    for s in stage_svc.STAGES:
+        by_stage[s].sort(key=lambda p: (p[1].sort_order or 0, p[1].number))
+        picked.extend(by_stage[s][:cap])
+    items = [it for _, it in picked]
+    prd_keys = _rendered_keys(db, Prd, "prd", {i.prd_id for i in items if i.prd_id}, project_id)
+    line_keys = _rendered_keys(db, Line, "line", {i.line_id for i in items if i.line_id},
+                               project_id)
+    questions = waits_svc.question_states(db, items)
+    tickets = [{
+        "id": k, "title": it.title, "status": it.status,
+        "stage": staged[it.id]["stage"], "blocked": staged[it.id]["blocked"],
+        **_holding_order(it, prd_keys, line_keys, questions),
+    } for k, it in picked]
+    return {"cap": cap, "tickets": tickets, "totals": totals}
+
+
 def rooms(db: Session, project_id: str, *, readable: set[str] | frozenset[str],
           viewer_id: str | None = None, board_fn=None) -> dict:
     """One read for the Live rooms: the board of every project in `linked_set`.
@@ -637,10 +699,16 @@ def rooms(db: Session, project_id: str, *, readable: set[str] | frozenset[str],
                                   key=lambda p: ((names.get(p) or "").lower(), p))
     out = []
     for pid in order:
+        board_out = compose(db, pid, viewer_id=viewer_id)
         out.append({
             "project_id": pid,
             "name": names.get(pid) or pid,
             "direction": members[pid],
-            "board": compose(db, pid, viewer_id=viewer_id),
+            "board": board_out,
+            # GRPH-3404: tickets nobody holds. Beside the board, not in it: `board()` is also
+            # the agent board's read and is polled per room.
+            "unheld": unheld_tickets(db, pid, {
+                h.get("id") for u in board_out.get("users", []) for a in u.get("agents", [])
+                for h in (a.get("holdings") or [])}),
         })
     return {"served_at": served_at, "project_id": project_id, "rooms": out}
