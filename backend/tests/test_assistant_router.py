@@ -246,6 +246,59 @@ def test_update_prd_card_carries_a_text_diff_that_survives_reload(client, auth, 
     assert stored[0]["text_diff"] == action["text_diff"]
 
 
+def test_update_spec_draft_card_carries_a_section_diff_that_survives_reload(client, auth, monkeypatch):
+    """GRPH-3397: a pending spec-draft edit shows its section diff, and keeps it on reload."""
+    from app.routers import assistant as router
+    from app.services import documents as docs
+    from app.services import prds as prd_svc
+
+    db = SessionLocal()
+    try:
+        prd = prd_svc.create_prd(db, title="Spec diff", project_id="core",
+                                 body="## Tokens\nbody\n")
+        draft = docs.put_document(
+            db, project_id="core", kind="system_spec", title="Tokens", slug="spec-diff",
+            prd_id=prd.id, created_by="user:owner",
+            body="## Tokens\nUse the teal accent everywhere.\n\n## Other\nkeep\n")
+        doc_id = draft["id"]
+    finally:
+        db.close()
+
+    class _FakeSession:
+        def __init__(self):
+            self.n = 0
+
+        def run_turn(self, tools):
+            self.n += 1
+            if self.n == 1:
+                return ToolTurn(tool_calls=[ToolCall(
+                    id="c1", name="update_spec_draft",
+                    input={"heading": "Tokens", "body": "Use the amber accent everywhere."})],
+                    wants_tools=True)
+            return ToolTurn(text="Proposed.", wants_tools=False)
+
+        def add_results(self, results):
+            pass
+
+    class _FakeChat:
+        def tool_session(self, *, system, context, question):
+            return _FakeSession()
+
+    monkeypatch.setattr(router.platform_svc, "resolve_chat_for",
+                        lambda db, pid, prov: ("openai", _FakeChat()))
+    t = _new_thread(client, auth, "document", doc_id)
+    r = client.post(f"/api/assistant/threads/{t['id']}/message",
+                    json={"message": "recolour"}, headers=auth)
+    action = json.loads(next(d for e, d in _events(r.text) if e == "proposed_action"))
+    assert action["tool"] == "update_spec_draft" and action["status"] == "pending"
+    assert "-Use the teal accent everywhere." in action["text_diff"]
+    assert "+Use the amber accent everywhere." in action["text_diff"]
+
+    reloaded = client.get(f"/api/assistant/threads/{t['id']}", headers=auth).json()
+    stored = [a for m in reloaded["messages"] for a in m["proposed_actions"]]
+    assert stored[0]["text_diff"] == action["text_diff"]
+
+
 def _propose_prd_body(client, auth, monkeypatch, body: str):
     from app.routers import assistant as router
 
