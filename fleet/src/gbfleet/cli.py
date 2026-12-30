@@ -1862,11 +1862,29 @@ def _until(args) -> int:
             print(f"gbfleet until: --include-unopted applies only to --on "
                   f"{watcher_mod.PRD_APPROVED}", file=sys.stderr)
             return 2
+        template = [a for a in (args.argv or []) if a != "--"]
+        if (args.on in (watcher_mod.STUCK, watcher_mod.WAIT_DECISION)
+                and not template):
+            # A malformed --tier is skipped here and reported later with its own message.
+            # Catalog lookup is not done: an unavailable model must not hide the vendors.
+            bad = watcher_mod.unsupported_prompt_adapters(args.adapter, args.tier)
+            if bad:
+                print(f"gbfleet until: --on {args.on} has no default command for "
+                      f"{', '.join(bad)}; it can start only "
+                      f"{', '.join(sorted(watcher_mod.PROMPT_ADAPTERS))}. Use a supported "
+                      "adapter and tier, or pass the command after `--`.", file=sys.stderr)
+                return 2
         if args.model and args.on != watcher_mod.PRD_APPROVED:
             # Those watchers start their own children from `--adapter VENDOR:MODEL`; a second
-            # place to name the model would be dropped in silence.
-            print(f"gbfleet until: --on {args.on} takes its model as --adapter "
-                  f"{args.adapter.partition(':')[0]}:{args.model}, not --model", file=sys.stderr)
+            # place to name the model would be dropped in silence. A template after `--`
+            # skips the default-command check, so this path still must not recommend
+            # `--adapter VENDOR:MODEL` for a vendor the watcher cannot start (GRPH-3381).
+            vendor = args.adapter.partition(":")[0]
+            if vendor in watcher_mod.PROMPT_ADAPTERS:
+                print(f"gbfleet until: --on {args.on} takes its model as --adapter "
+                      f"{vendor}:{args.model}, not --model", file=sys.stderr)
+            else:
+                print(f"gbfleet until: --on {args.on} does not take --model", file=sys.stderr)
             return 2
         if args.prd or args.line is not None or args.drain:
             print("gbfleet until: --on cannot be combined with --prd, --line or --drain",
