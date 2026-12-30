@@ -4480,11 +4480,12 @@ def test_prd_facts_returns_no_id_when_the_linked_project_cannot_be_read(client, 
     assert docs.spec_document_id(db, other, "remote-auth", "1.0") == remote.id
 
 
-def test_a_section_over_the_embed_limit_reads_back_equal_to_the_saved_body(db, pid):
+@pytest.mark.parametrize("sep", ["\n\n", "\n\n\n", "\n  \n", "\n\t\n\n"])
+def test_a_section_over_the_embed_limit_reads_back_equal_to_the_saved_body(db, pid, sep):
     """GRPH-3393: a long section is split for search but `body_text` rebuilds the saved text:
     each heading once, and a long diagram block unbroken."""
     para = "word " * 300  # 1500 chars; five of them are over embed_max_chars
-    prose = "\n\n".join(f"p{i} {para.strip()}" for i in range(5))
+    prose = sep.join(f"p{i} {para.strip()}" for i in range(5))
     sketch = '{"shapes":[' + ",".join('{"id":"s%d"}' % i for i in range(900)) + "]}"
     assert len(prose) > 5000 and len(sketch) > 5000
     body = f"## Big\n{prose}\n\n## Flow\n```sketch\n{sketch}\n```\n\n## Tail\nshort"
