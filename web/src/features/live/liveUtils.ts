@@ -443,6 +443,17 @@ export interface HeldRow {
   postedAt: string | null;
 }
 
+/** The words for one held row: "held" once, whether or not the detail already starts with it
+ *  (gbfleet sends "held: ..."; older hosts too), and the kind in brackets only when it adds
+ *  something. A row with no detail names its kind instead. */
+export function heldLabel(kind: string | null, detail: string | null): { text: string; kind: string | null } {
+  const reason = (detail ?? "").replace(/^\s*held:\s*/i, "").trim();
+  if (!reason) {
+    return { text: kind && kind !== "held" ? `held: ${kind}` : "held", kind: null };
+  }
+  return { text: `held: ${reason}`, kind: kind && kind !== "held" ? kind : null };
+}
+
 export function heldRows(board: LiveBoard): HeldRow[] {
   const out: HeldRow[] = [];
   for (const set of board.held ?? []) {

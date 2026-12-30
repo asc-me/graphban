@@ -367,7 +367,7 @@ def test_each_measure_is_defined_once_with_exact_values(db):
     for it in made[:2]:
         items_svc.update_item(db, it.id, status="in_progress")
     for it in made[2:5]:
-        items_svc.update_item(db, it.id, status="blocked", blocker="needs a person")
+        items_svc.update_item(db, it.id, status="blocked", blocker="waiting on legal sign-off")
     for i in range(3):
         req_svc.create_request(db, type_="feedback", title=f"q {i}", project_id=pid)
     for i in range(2):
@@ -517,7 +517,7 @@ def _blocked_and_colliding(db, pid: str, tag: str):
     made = [items_svc.create_item(db, title=f"{tag}{i}", project_id=pid,
                                   touchpoints=["src/shared/one.py"]) for i in range(4)]
     for it in made[:2]:
-        items_svc.update_item(db, it.id, status="blocked", blocker="needs a person")
+        items_svc.update_item(db, it.id, status="blocked", blocker="waiting on legal sign-off")
     for it in made[2:]:
         items_svc.update_item(db, it.id, status="next")
     return made
