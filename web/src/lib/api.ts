@@ -1623,9 +1623,10 @@ export const api = {
   specDocument: (projectId: string, docId: string) =>
     request<SpecReferenceDocument>(
       `/specs/documents/${encodeURIComponent(docId)}?project_id=${encodeURIComponent(projectId)}`),
-  /** Accept a system-spec idea as built, as the signed-in person (GRPH-3269). */
+  /** Accept a system-spec idea as built, as the signed-in person (GRPH-3269).
+   *  The reply is the new locked row; the reader opens that id (GRPH-3391). */
   acceptSpec: (projectId: string, slug: string, commit: string) =>
-    request<unknown>("/specs/accept", {
+    request<SpecIdeaWrite>("/specs/accept", {
       method: "POST",
       body: JSON.stringify({ project_id: projectId, slug, commit }),
     }),
