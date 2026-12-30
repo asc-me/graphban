@@ -153,3 +153,36 @@ def test_a_non_box_admin_cannot_change_auto_update_and_state_is_not_read(client,
     monkeypatch.undo()
     ok = client.patch("/api/platform/auto-update", headers=auth, json={"timezone": "UTC"})
     assert ok.status_code == 200, ok.text
+
+
+def test_update_check_tells_a_member_they_cannot_install(client, auth, monkeypatch):
+    """The page reads can_install. Sabotage: drop it from update_check and a
+    member still sees Install enabled. The cache is per channel, so a box
+    admin's earlier check must not leak can_install true to the next caller."""
+    from app.services import instance_update as svc
+
+    monkeypatch.setattr(
+        svc, "fetch_latest",
+        lambda: {"tag": "2026.10.1", "url": "https://example/2026.10.1"},
+    )
+    monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)
+    monkeypatch.setattr(svc, "fetch_contract_api", lambda tag: None)
+    monkeypatch.setattr(svc, "fetch_release_list", lambda: [])
+    monkeypatch.setattr(
+        svc, "running",
+        lambda: {"version": "2026.09.1", "git_sha": "d596e57"},
+    )
+    svc._cache.update(at=0.0, payload=None, channel="", cuts=False)
+    admin = client.get("/api/platform/update-check", headers=auth)
+    assert admin.status_code == 200, admin.text
+    assert admin.json()["can_install"] is True
+    member = _member_headers(client)
+    got = client.get("/api/platform/update-check", headers=member)
+    assert got.status_code == 200, got.text
+    assert got.json()["can_install"] is False
+    auto_admin = client.get("/api/platform/auto-update", headers=auth)
+    assert auto_admin.status_code == 200, auto_admin.text
+    assert auto_admin.json()["can_install"] is True
+    auto_member = client.get("/api/platform/auto-update", headers=member)
+    assert auto_member.status_code == 200, auto_member.text
+    assert auto_member.json()["can_install"] is False
