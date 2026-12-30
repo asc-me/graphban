@@ -36,6 +36,7 @@ from app.services import harness as harness_svc
 from app.services import stack as stack_svc
 from app.services import scans as scans_svc
 from app.services import fleet as fleet_svc
+from app.services import documents as documents_svc
 from app.services.embedder import EmbedderRefused
 
 router = APIRouter(prefix="/platform", tags=["platform"])
@@ -702,6 +703,36 @@ def stack_export(project_id: str = "core", format: str = "markdown",
             "Cache-Control": "no-store",
         },
     )
+
+
+SNAPSHOT_WRITE_RULE = "stack.snapshot_needs_write"
+
+
+def _require_stack_snapshot_write(db: Session, who: User | ApiKey, project_id: str) -> str:
+    """Write access on the project. Returns the credential stamped on the snapshot."""
+    if isinstance(who, ApiKey):
+        if project_id not in authz.key_writable_ids(db, who):
+            if project_id in authz.key_readable_ids(db, who):
+                raise errors.Refused(
+                    403, "write access on the project is required to save a Stack snapshot",
+                    rule_id=SNAPSHOT_WRITE_RULE)
+            raise HTTPException(404, "project not found")
+        return fleet_svc.caller_identity(None, who)
+    authz.require_writable(db, who.id, project_id)
+    return who.id
+
+
+@router.post("/stack/snapshot")
+def stack_snapshot(project_id: str = "core", db: Session = Depends(get_db),
+                   who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Save the current Stack map as the next version (GRPH-3278).
+
+    A person or a project-write API key. An unchanged map (same boxes and
+    connections, liveness left out) returns the newest snapshot and stores
+    nothing. `put_document` still refuses slug `stack`.
+    """
+    created_by = _require_stack_snapshot_write(db, who, project_id)
+    return documents_svc.snapshot_stack(db, project_id, created_by=created_by)
 
 
 @router.get("/stack/health")

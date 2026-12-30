@@ -394,6 +394,40 @@ def asker_read(d: dict) -> dict:
                                                    "asker's harness": asker_harness}))}
 
 
+def check_asker_fields(issue: str | None, options: list | None, recommended: str | None,
+                       recommended_text: str | None, recommended_reason: str | None) -> None:
+    """GRPH-3345. A NEW question names its issue; a recommendation, when sent, carries a reason and
+    one of the options or text of its own. Raises ValueError saying what to add. Questions already
+    filed are never re-checked."""
+    if not (issue or "").strip():
+        raise ValueError(
+            "a question needs `issue`: one or two sentences saying what the issue is. "
+            "Add `recommended` (one of the options) or `recommended_text`, with "
+            "`recommended_reason`, to say what you would choose and why. Nothing was written.")
+    check_recommendation(
+        [str(o).strip() for o in (options or []) if str(o).strip()],
+        recommended, recommended_text, recommended_reason)
+
+
+def check_recommendation(opts: list, recommended: str | None, recommended_text: str | None,
+                         recommended_reason: str | None) -> dict | None:
+    option, text = (recommended or "").strip(), (recommended_text or "").strip()
+    reason = (recommended_reason or "").strip()
+    if not option and not text:
+        if reason:
+            raise ValueError("`recommended_reason` explains a recommendation: send `recommended` "
+                             "(one of the options) or `recommended_text` with it")
+        return None
+    if option and text:
+        raise ValueError("send `recommended` or `recommended_text`, not both")
+    if not reason:
+        raise ValueError("a recommendation needs `recommended_reason`: why you would choose it")
+    if option and option not in opts:
+        raise ValueError(f"`recommended` {option!r} is not one of the options: "
+                         f"{', '.join(opts) or 'none were sent'}")
+    return {"option": option, "reason": reason} if option else {"text": text, "reason": reason}
+
+
 def decision_dict(item: Item) -> dict | None:
     """The question/options/answer an item read carries. None when it is not a decision.
 
@@ -408,6 +442,12 @@ def decision_dict(item: Item) -> dict | None:
            "question_kind": d.get("question_kind") or DEFAULT_QUESTION_KIND}
     if d.get("subject"):
         out["subject"] = d["subject"]
+    # GRPH-3345: the issue and the asking agent's recommendation, only when the question has them
+    # (an older question, or one filed without a recommendation, carries no such field).
+    if d.get("issue"):
+        out["issue"] = d["issue"]
+    if isinstance(d.get("asker_recommendation"), dict):
+        out["asker_recommendation"] = dict(d["asker_recommendation"])
     if d.get("answer"):
         out["answer"] = d["answer"]
     out.update(asker_read(d))
@@ -531,8 +571,14 @@ def earlier_answer(item: Item) -> dict:
 def set_decision(item: Item, question: str | None, options: list | None, *,
                  question_kind: str | None = None, subject: str | None = None,
                  asked_by: str | None = None, asker_model: str | None = None,
-                 asker_harness: str | None = None) -> None:
+                 asker_harness: str | None = None, issue: str | None = None,
+                 recommended: str | None = None, recommended_text: str | None = None,
+                 recommended_reason: str | None = None) -> None:
     """Attach a question/options to a freshly filed wait. Tags it `wait:decision`.
+
+    `issue` (GRPH-3345) is what the question is about; `recommended` (one of `options`) or
+    `recommended_text`, with `recommended_reason`, is the asking agent's own opinion, checked by
+    `check_recommendation`. Stored beside the question but outside `question_version`.
 
     `question_kind` and `subject` are checked and stored by `create_item` first; here they ride
     the same dict. A kind or subject with no question is refused: they describe a question.
@@ -551,6 +597,11 @@ def set_decision(item: Item, question: str | None, options: list | None, *,
     if opts and not question:
         raise ValueError("`options` need a `question`")
     item.decision = {"question": question, "options": opts}
+    if (issue or "").strip():
+        item.decision["issue"] = issue.strip()
+    rec = check_recommendation(opts, recommended, recommended_text, recommended_reason)
+    if rec:
+        item.decision["asker_recommendation"] = rec
     if (question_kind or "").strip():
         # Unsent stays unstored, so a question filed as today stores what it did; reads say `other`.
         item.decision["question_kind"] = check_question_kind(question_kind)

@@ -255,10 +255,10 @@ def test_naming_an_open_ticket_can_mark_blocked(client, auth, key, db):
 def test_a_question_filed_blocked_is_accepted(client, auth, key):
     res = _ok(_mcp(client, key, "create_item",
                    {"title": "q", "project_id": "core", "status": "blocked",
-                    "question": "Which?", "options": ["a", "b"]}))
+                    "issue": "an issue", "question": "Which?", "options": ["a", "b"]}))
     assert res["status"] == "blocked"
     r = client.post("/api/items", json={"title": "q2", "project_id": "core",
-                                        "status": "blocked", "question": "Which?",
+                                        "status": "blocked", "issue": "an issue", "question": "Which?",
                                         "options": ["a", "b"]}, headers=auth)
     assert r.status_code == 201, r.text
     assert r.json()["status"] == "blocked"

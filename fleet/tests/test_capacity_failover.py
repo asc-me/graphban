@@ -5,15 +5,21 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from gbfleet import entitlements as ent
+from gbfleet import observe
+from gbfleet.matrix import Policy
 from gbfleet.spawn import VendorLimit
 from gbfleet.supervisor import Limits, Wave
+from gbfleet.tiers import TierTable
 from gbfleet.until import Report, _next_record, _skip_exhausted, run
+from gbfleet.until_delegate import _live_lane
 
 from tests.test_capacity_ledger import _tap
+from tests.test_matrix import _matrix, _row
 from tests.test_supervisor import KEY, _factory
 from tests.test_until import _clients
-from gbfleet.until import run
 
 SAID = "You've hit your limit · resets 12:20pm (America/New_York)"
 
@@ -243,3 +249,262 @@ def test_a_child_without_a_spend_record_sends_no_spend_event(
         limits=Limits(max_workers=1), entitlements={"gbagent": ["ent-1"]},
     )
     assert "spend" not in [e["event"] for e in events]
+
+
+def _limited_as(name):
+    def factory(seat, tree, instruction_file, debug_file=None):
+        raise VendorLimit("out of quota", adapter=name, said=f"{name}: {SAID}")
+    return factory
+
+
+def _pinned(git_repo, tmp_path, state, factories, asked, **kw):
+    """A run with `cheap` and `frontier` pinned, asking for cheap."""
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(
+        workspace, clusters=1, cluster_items=[["GRPH-7"]], workers=0, **kw)
+
+    def launch_for(adapter: str, model: str, **_):
+        asked.append(adapter)
+        return factories[adapter]
+
+    return planner, lambda **more: run(
+        git_repo, factories["fake"], planner, supervisor, api_key=KEY,
+        server="http://gb.invalid", adapter="fake", state=state, workspace=workspace,
+        poll=0, sleep=lambda _: None, empty_ticks=1, request="cheap",
+        limits=Limits(max_workers=1), launch_for=launch_for,
+        tiers=TierTable.parse(["cheap=qwen-code:q1", "frontier=grok:g1"]), **more)
+
+
+def test_a_pinned_tier_moves_to_another_lane_when_its_account_is_spent(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """Sabotage: return early from `failover` when `want in tiers.lanes` (no `next_lane`) and
+    this ends `capacity`."""
+    moved: list[dict] = []
+    good = _factory(scripts, "works_then_exits")
+    asked: list[str] = []
+    _, go = _pinned(git_repo, tmp_path, state,
+                    {"qwen-code": _limited_as("qwen-code"), "grok": good, "fake": good}, asked)
+    with observe.listening(lambda e, f: e == "failover" and moved.append(f)):
+        result = go()
+    assert result.reason != "capacity", result.detail
+    assert result.spawned == 1
+    assert asked.count("qwen-code") == 1 and "grok" in asked
+    assert [(m["left"], m["taken"]) for m in moved] == [("qwen-code:q1", "grok:g1")]
+
+
+def test_every_lane_spent_ends_capacity_naming_each_and_notifies_once(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """Sabotage: drop the `_say_spent` call and `notices` is empty."""
+    factories = {n: _limited_as(n) for n in ("qwen-code", "grok", "fake")}
+    notices: list[dict] = []
+    _, go = _pinned(git_repo, tmp_path, state, factories, [])
+    result = go(on_notice=notices.append)
+    assert result.reason == "capacity"
+    for name in factories:
+        assert f"{name}: {name}: {SAID}" in result.detail
+    assert len(notices) == 1
+    assert "GRPH-7" in [o["item"] for o in notices[0]["open"]]
+    assert "qwen-code is out of quota" in notices[0]["reason"] and SAID in notices[0]["reason"]
+
+
+def test_a_spent_lane_is_not_picked_for_a_later_spawn_or_review():
+    """Sabotage: test only `is_dead` in `_live_lane` and the spent lane comes back."""
+    wave = Wave()
+    wave.vendor_out["fake"] = SAID
+    tiers = TierTable.parse(["cheap=qwen-code:q1", "frontier=grok:g1"])
+    got = _live_lane(wave, ("fake", ""), "own", adapter="fake", tiers=tiers,
+                     launch_for=lambda a, m, **_: a, launch_factory="own")
+    assert got[0] == "qwen-code"
+    wave.vendor_out.update({"qwen-code": SAID, "grok": SAID})
+    got = _live_lane(wave, ("fake", ""), "own", adapter="fake", tiers=tiers,
+                     launch_for=lambda a, m, **_: a, launch_factory="own")
+    assert got[1][0] == "fake"  # nothing usable: the spawn then ends `capacity`
+
+
+def test_a_line_drain_sends_the_spent_notice_once_across_restarts(monkeypatch):
+    """Sabotage: drop the `last_notice` comparison and the second cycle sends again."""
+    from gbfleet import service as service_mod
+    from gbfleet import until_notices
+
+    kept: dict = {}
+    monkeypatch.setattr(until_notices, "service_drain", lambda prd: {"service": "s"})
+    monkeypatch.setattr(service_mod, "last_notice", lambda n: kept.get(n))
+    monkeypatch.setattr(service_mod, "record_notice", kept.__setitem__)
+    wave = Wave()
+    wave.vendor_out["qwen-code"] = SAID
+    send = lambda: until_notices.notify_spent_account(None, wave, None, ["GRPH-7"])
+    assert send() is not None
+    assert send() is None
+
+
+def _set_policy(monkeypatch, policy):
+    from gbfleet import mcp
+
+    real = mcp.read_preferences
+
+    def patched(client):
+        got = real(client)
+        return (got[0], policy, *got[2:])
+
+    monkeypatch.setattr(mcp, "read_preferences", patched)
+
+
+@pytest.mark.parametrize("matrix", [
+    pytest.param(None, id="no-matrix"),
+    pytest.param(_matrix(_row("qwen-code", "q1", local=True),
+                         _row("grok", "grok-4.7"), _row("fake", "f")), id="unmatched-pin"),
+    pytest.param(_matrix(_row("qwen-code", "q1", local=True),
+                         _row("grok", "", local=True), _row("fake", "f")), id="default-only"),
+])
+def test_local_only_requires_a_known_local_fallback(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch, matrix,
+):
+    """Sabotage: allow unknown locality and the spent pin launches grok:g1."""
+    _set_policy(monkeypatch, Policy(local_only=True))
+    good = _factory(scripts, "works_then_exits")
+    asked: list[str] = []
+    _, go = _pinned(git_repo, tmp_path, state,
+                    {"qwen-code": _limited_as("qwen-code"), "grok": good, "fake": good}, asked)
+    result = go(model="f", matrix=matrix)
+    assert asked == ["qwen-code"]
+    assert result.reason == "capacity"
+    assert result.spawned == 0
+
+
+def test_local_only_skips_cloud_and_uses_a_known_local_adapter(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    _set_policy(monkeypatch, Policy(local_only=True))
+    good = _factory(scripts, "works_then_exits")
+    asked: list[str] = []
+    _, go = _pinned(git_repo, tmp_path, state,
+                    {"qwen-code": _limited_as("qwen-code"), "grok": good, "fake": good}, asked)
+    matrix = _matrix(_row("qwen-code", "q1", local=True),
+                     _row("grok", "g1"), _row("fake", "f", local=True))
+    moved: list[dict] = []
+    with observe.listening(lambda e, f: e == "failover" and moved.append(f)):
+        result = go(model="f", matrix=matrix)
+    assert asked == ["qwen-code"]
+    assert [event["taken"] for event in moved] == ["fake:f"]
+    assert result.spawned == 1
+    assert result.reason != "capacity"
+
+
+def test_pinned_failover_does_not_take_a_harness_policy_forbids(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """Sabotage: drop the policy check in `_live_lane` and grok is launched.
+
+    The bounce at 68a30c60: `allowed_harnesses=("qwen-code",)` still failed over to grok.
+    """
+    _set_policy(monkeypatch, Policy(allowed_harnesses=("qwen-code",)))
+    good = _factory(scripts, "works_then_exits")
+    asked: list[str] = []
+    _, go = _pinned(git_repo, tmp_path, state,
+                    {"qwen-code": _limited_as("qwen-code"), "grok": good, "fake": good}, asked)
+    result = go()
+    assert "grok" not in asked and "fake" not in asked, asked
+    assert result.reason == "capacity", result.detail
+    assert result.spawned == 0
+
+
+def test_pinned_failover_still_takes_an_allowed_alternate(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """Policy that still allows grok must not block the unrestricted failover."""
+    _set_policy(monkeypatch, Policy(allowed_harnesses=("qwen-code", "grok")))
+    good = _factory(scripts, "works_then_exits")
+    asked: list[str] = []
+    _, go = _pinned(git_repo, tmp_path, state,
+                    {"qwen-code": _limited_as("qwen-code"), "grok": good, "fake": good}, asked)
+    result = go()
+    assert result.reason != "capacity", result.detail
+    assert "grok" in asked and "fake" not in asked, asked
+    assert result.spawned == 1
+
+
+def test_policy_filters_later_selection_and_every_forbidden_alternate():
+    """Sabotage: skip policy in `_live_lane` and a spent fake lane comes back as grok."""
+    wave = Wave()
+    wave.vendor_out["fake"] = SAID
+    tiers = TierTable.parse(["cheap=qwen-code:q1", "frontier=grok:g1"])
+    launch = lambda a, m, **_: a  # noqa: E731
+    allowed = Policy(allowed_harnesses=("qwen-code",))
+    got = _live_lane(wave, ("fake", ""), "own", adapter="fake", tiers=tiers,
+                     launch_for=launch, launch_factory="own", policy=allowed)
+    assert got[0] == "qwen-code"
+    none_left = Policy(allowed_harnesses=("fake",))
+    got = _live_lane(wave, ("fake", ""), "own", adapter="fake", tiers=tiers,
+                     launch_for=launch, launch_factory="own", policy=none_left)
+    assert got[1][0] == "fake"
+
+
+def test_a_review_does_not_fall_back_onto_a_forbidden_harness(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """Sabotage: drop policy from review failover `next_lane` and qwen-code reviews GRPH-9."""
+    _set_policy(monkeypatch, Policy(allowed_harnesses=("fake",)))
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(
+        workspace, clusters=0, cluster_items=[],
+        review=[{"id": "GRPH-9", "status": "review", "claimed_by": "GRPH-A1",
+                 "review_claimed_by": "",
+                 "evidence": [{"kind": "test", "engine": "suite_green"}]}],
+        workers=0,
+    )
+    asked: list[str] = []
+    good = _factory(scripts, "works_then_exits")
+
+    def launch_for(adapter: str, model: str, **_):
+        asked.append(adapter)
+        return good
+
+    result = run(
+        git_repo, _limited_as("fake"), planner, supervisor, api_key=KEY,
+        server="http://gb.invalid", adapter="fake", state=state, workspace=workspace,
+        poll=0, sleep=lambda _: None, empty_ticks=1, limits=Limits(max_workers=1),
+        launch_for=launch_for,
+        tiers=TierTable.parse(["cheap=qwen-code:q1", "frontier=grok:g1"]),
+    )
+    assert "grok" not in asked and "qwen-code" not in asked, asked
+    assert result.spawned == 0
+    assert result.reason == "capacity", result.detail
+
+
+def test_a_later_review_skips_a_forbidden_lane_after_the_adapter_is_spent(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """Sabotage: drop policy from the review `_live_lane` call and grok is asked.
+
+    cheap is not pinned, so the build starts on `--adapter fake`. After that account is
+    spent, the review lane is chosen by `_live_lane` before launch: name order would take
+    grok unless policy removes it.
+    """
+    _set_policy(monkeypatch, Policy(allowed_harnesses=("fake", "qwen-code")))
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(
+        workspace, clusters=1, cluster_items=[["GRPH-7"]],
+        review=[{"id": "GRPH-9", "status": "review", "claimed_by": "GRPH-A1",
+                 "review_claimed_by": "",
+                 "evidence": [{"kind": "test", "engine": "suite_green"}]}],
+        workers=0,
+    )
+    asked: list[str] = []
+    good = _factory(scripts, "works_then_exits")
+
+    def launch_for(adapter: str, model: str, **_):
+        asked.append(adapter)
+        return _limited_as("fake") if adapter == "fake" else good
+
+    result = run(
+        git_repo, _limited_as("fake"), planner, supervisor, api_key=KEY,
+        server="http://gb.invalid", adapter="fake", state=state, workspace=workspace,
+        poll=0, sleep=lambda _: None, empty_ticks=1, limits=Limits(max_workers=1),
+        launch_for=launch_for,
+        tiers=TierTable.parse(["frontier=grok:g1", "s=qwen-code:q1"]),
+    )
+    assert "grok" not in asked, asked
+    assert "qwen-code" in asked, asked
+    assert result.reason != "capacity", result.detail

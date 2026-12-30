@@ -403,6 +403,50 @@ def notify_outcome(planner: Graphban, wave: Wave, reason: str, prd: str, *,
     return notice
 
 
+def notify_spent_account(planner: Graphban, wave: Wave, prd: str | None, items: list[str], *,
+                         on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """One notice that spent vendor accounts stopped the drain's work (GRPH-3357).
+
+    Each waiting item carries the vendor and its own words, reset text included, so the
+    text is the same every cycle: the server (a PRD run) or the service's last recorded
+    notice (a `--line` / `--drain` run) then sends it once, not once per restart.
+    """
+    if not wave.vendor_out:
+        return None
+    spent = "; ".join(f"{name} is out of quota: {words}"
+                      for name, words in sorted(wave.vendor_out.items()))
+    open_items = [{"item": item, "reason": f"waiting: {spent}"}
+                  for item in sorted(items) or ["adapter"]]
+    drain = service_drain(prd)
+    if prd:
+        try:
+            got = planner.post_drain_notice(prd=prd, outcome=outcome_mod.STALLED,
+                                            open_items=open_items)
+        except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+            observe.emit("drain_notice_failed", detail=str(exc))
+            return None
+        if not got.get("changed"):
+            return None
+    elif drain is not None:
+        from . import service as service_mod
+
+        last = service_mod.last_notice(drain["service"]) or {}
+        if last.get("outcome") == outcome_mod.STALLED and last.get("open") == open_items:
+            return None
+    notice = {"prd": prd or None, "outcome": outcome_mod.STALLED, "open": open_items,
+              "reason": spent, "sent_at": datetime.now(timezone.utc).isoformat()}
+    if drain is not None:
+        from . import service as service_mod
+
+        service_mod.record_notice(drain["service"], notice)
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    return notice
+
+
 def rate_limit_text(events) -> str:
     """The sentence a drain posts for its active GitHub holds (GRPH-2633): one clause per
     identity, naming the limit and the reset. Empty when nothing holds — the reset passed.

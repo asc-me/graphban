@@ -60,6 +60,8 @@ web_url = f"http://localhost:{web_port}"
 if not data.get("provisioned"):
     print(f"\nAlready set up — {data.get('reason')}.")
     print(f"Open {web_url} to sign in.")
+    print("Forgot the password? Reset it from this machine (no email needed):")
+    print("  docker compose exec api graphban admin reset-password --email <address> --generate")
     if pathlib.Path(config_file).exists():
         cfg = json.loads(pathlib.Path(config_file).read_text())
         print(f"\nYour MCP config is at {config_file} (project {cfg.get('project')}).")

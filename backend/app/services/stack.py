@@ -359,8 +359,13 @@ def _fact(key: str, value: Any, provenance: str) -> dict[str, str]:
     return {"key": key, "value": rendered, "provenance": provenance}
 
 
-def topology(db: Session, project_id: str) -> dict[str, Any]:
-    """Build the derived Stack map for one project the caller can already read."""
+def topology(db: Session, project_id: str, *,
+             release_offline: bool = True) -> dict[str, Any]:
+    """Build the derived Stack map for one project the caller can already read.
+
+    `release_offline` is passed to the roster read. A snapshot inside a PRD approval
+    sets it false so drawing the map does not commit (GRPH-3278).
+    """
     running = instance_update.running()
     db_live, db_meta = _db_probe(db)
     web_sha = _web_bundle_sha()
@@ -388,7 +393,8 @@ def topology(db: Session, project_id: str) -> dict[str, Any]:
         # groups: `online` and `total` stay exact (counted in SQL), and only the agents the
         # Fleet page lists are built. The whole roster built all 52,113 agents on the box to
         # draw a map that names a handful of hosts.
-        roster = fleet_svc.fleet_status(db, project_id, collapsed=True)
+        roster = fleet_svc.fleet_status(db, project_id, collapsed=True,
+                                        release_offline=release_offline)
     except Exception:  # noqa: BLE001
         logger.exception("fleet_status failed for stack topology")
         roster = None
@@ -584,14 +590,17 @@ def topology(db: Session, project_id: str) -> dict[str, Any]:
             "facts": [
                 _fact("online", vendor_online, "GET /api/fleet (capabilities.vendor != gbagent)"),
             ],
+            # Drawn only while a vendor agent is online. Snapshot identity leaves
+            # this box and its connections out: coming online is not architecture.
+            "drawn_when_online": True,
         })
         edges.append({
             "from": "fleet", "to": "vendor_agents", "protocol": "spawn local process",
-            "label": "spawn",
+            "label": "spawn", "drawn_when_online": True,
         })
         edges.append({
             "from": "vendor_agents", "to": "api", "protocol": "MCP JSON-RPC",
-            "label": "MCP",
+            "label": "MCP", "drawn_when_online": True,
         })
 
     # ── gban (user machines) — always present as a deployable; liveness unknown
@@ -1925,7 +1934,8 @@ _EXPORT_OPEN_SOURCES = frozenset({
 })
 
 
-def export_map(db: Session, project_id: str) -> dict[str, Any]:
+def export_map(db: Session, project_id: str, *,
+               release_offline: bool = True) -> dict[str, Any]:
     """The current Stack map as a downloadable document.
 
     `commit` is the one sha the map was generated from, and no box or
@@ -1934,8 +1944,11 @@ def export_map(db: Session, project_id: str) -> dict[str, Any]:
     project has `commit: null` and says so in `gaps`. A fact from a source
     outside `_EXPORT_OPEN_SOURCES` keeps its key and source and loses its
     value. Counts of `boxes` and `connections` match `topology()`.
+    `release_offline` is the roster sweep; a snapshot inside an approval
+    turns it off so the map read does not commit.
     """
-    return _scrub_export(_export_from_topology(topology(db, project_id)))
+    return _scrub_export(_export_from_topology(
+        topology(db, project_id, release_offline=release_offline)))
 
 
 def export_markdown(doc: dict[str, Any]) -> str:
@@ -2068,6 +2081,7 @@ def _export_box(node: dict[str, Any]) -> dict[str, Any]:
         "liveness": node.get("liveness"),
         "provenance": provenance,
         "facts": facts,
+        **({"drawn_when_online": True} if node.get("drawn_when_online") else {}),
     }
 
 
@@ -2085,6 +2099,8 @@ def _export_edge(edge: dict[str, Any]) -> dict[str, Any]:
         out["provenances"] = [p for p in extra if isinstance(p, dict)]
     if edge.get("state"):
         out["state"] = edge.get("state")
+    if edge.get("drawn_when_online"):
+        out["drawn_when_online"] = True
     return out
 
 

@@ -473,6 +473,32 @@ def test_stack_export_without_a_key_refuses(isolated, monkeypatch, capsys):
     assert "API key" in capsys.readouterr().err
 
 
+def test_stack_snapshot_prints_the_saved_document(isolated, monkeypatch, capsys):
+    seen: list[tuple[str, str, str]] = []
+
+    def fake_post(url, api_key, project_id):
+        seen.append((url, api_key, project_id))
+        return {"slug": "stack", "spec_version": "1.0"}
+
+    monkeypatch.setattr(stackmap, "post_snapshot", fake_post)
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_graphban")
+    assert main(["--server", "http://gb.invalid", "--project", "demo",
+                 "stack", "snapshot"]) == 0
+    out = capsys.readouterr().out
+    assert '"spec_version": "1.0"' in out
+    assert seen == [("http://gb.invalid", "gb_sk_graphban", "demo")]
+
+
+def test_stack_snapshot_without_a_key_refuses(isolated, monkeypatch, capsys):
+    monkeypatch.setattr(
+        stackmap, "post_snapshot",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("posted")))
+    monkeypatch.setattr("gban.doctor.resolve_supervisor_key", lambda *a, **k: "")
+    assert main(["--server", "http://gb.invalid", "--project", "demo",
+                 "stack", "snapshot"]) == EXIT_REFUSED
+    assert "API key" in capsys.readouterr().err
+
+
 def test_this_repo_compose_maps_without_leaking_defaults():
     """The checkout this command will actually be run against."""
     record, _warnings, _coverage = stackmap.build_record(ROOT)
