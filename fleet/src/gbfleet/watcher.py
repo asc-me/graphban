@@ -1136,16 +1136,31 @@ PROMPT_ADAPTERS: frozenset[str] = frozenset({"claude"})
 def unsupported_prompt_adapters(adapter: str, tiers: list[str] | None = None) -> list[str]:
     """Every adapter or `--tier` lane the watcher has no default command for, each named once
     (`grok` for `--adapter grok`, `frontier=grok:grok-4.7` for a lane), so one refusal lists
-    them all instead of one problem per start."""
-    from .tiers import TierTable
+    them all instead of one problem per start.
+
+    Vendor names are read from the `--tier` syntax alone. `TierTable.parse` resolves each
+    cell against the adapter catalog, and a missing model or an unreadable catalog would
+    otherwise hide every unsupported vendor behind that later error (GRPH-3381).
+    """
+    from .matrix import MatrixError, parse_cell
 
     found: list[str] = []
     vendor = adapter.partition(":")[0]
     if vendor not in PROMPT_ADAPTERS:
         found.append(f"adapter {vendor!r}")
-    for name, lane in TierTable.parse(tiers).lanes.items():
-        if lane.adapter not in PROMPT_ADAPTERS:
-            found.append(f"tier {name!r} ({lane.adapter!r})")
+    for spec in tiers or []:
+        if "=" not in spec:
+            continue
+        name, lane = spec.split("=", 1)
+        name = name.strip()
+        try:
+            cell = parse_cell(lane)
+        except MatrixError:
+            continue
+        if not name:
+            continue
+        if cell.adapter not in PROMPT_ADAPTERS:
+            found.append(f"tier {name!r} ({cell.adapter!r})")
     return found
 
 
