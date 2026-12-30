@@ -162,6 +162,21 @@ def test_by_role_is_the_full_census(db, proj):
     assert got["by_role"]["planner"] == 0
 
 
+def test_online_by_role_counts_only_online_agents(db, proj):
+    roster = [_agent_dict(id="p-on", active_role="planner")] + [
+        _agent_dict(id=f"p-off{i}", active_role="planner", state="offline")
+        for i in range(300)]
+    got = live_svc.board(
+        db, proj,
+        list_agents=lambda *a, **k: roster,
+        held_areas=lambda *a, **k: {"held": [], "off_map": []},
+    )
+    assert got["by_role"]["planner"] == 301
+    assert got["online_by_role"]["planner"] == 1
+    assert sum(got["online_by_role"].values()) == got["online_agents"]
+    assert got["online_truncated"] is False
+
+
 def test_truncation_is_stated(db, proj, owner_key):
     roster = [_agent_dict(id=f"a{i}", key=f"LV-A{i}") for i in range(3)]
     got = live_svc.board(
