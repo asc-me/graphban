@@ -7,7 +7,8 @@ from app import errors
 from app.mcp_server import LIVE_TOOL_COUNT, TOOLS
 from sqlalchemy import select
 
-from app.models import Document, Item
+from app.hashing import content_hash
+from app.models import Document, DocumentChunk, Item
 from app.services import documents as docs
 from app.services import prds as prd_svc
 from app.services import specs as specs_svc
@@ -4477,3 +4478,157 @@ def test_prd_facts_returns_no_id_when_the_linked_project_cannot_be_read(client, 
     row = next(s for s in facts.json()["specs"] if s["slug"] == "remote-auth")
     assert row["project"] == other and row["id"] is None
     assert docs.spec_document_id(db, other, "remote-auth", "1.0") == remote.id
+
+
+_AS_WRITTEN = [
+    "## Rules\n- Pay once.\n\n## Flow\n\n" + _SPEC_DIAGRAM + "\n",
+    "## Rules\n- Pay once.\n## Flow\ntext\n## Notes\nmore",
+    "# Title\n\nintro\n\n## Rules\n\n- Pay once.\n\n### Detail\n\nnested\n\n## Flow\n\nx",
+    "## Rules\n\n- Pay once.\n\n\n## Flow\n\nx\n\n",
+]
+
+
+@pytest.mark.parametrize("body", _AS_WRITTEN)
+def test_a_spec_with_odd_heading_spacing_reads_back_as_written_and_locks_as_written(
+        client, auth, db, pid, body):
+    """GRPH-3390: ideas and drafts read back `stored` with the exact text, and the locked
+    version after accepting reads back the same."""
+    res = client.put("/api/specs/ideas", headers=auth, json={
+        "project_id": pid, "slug": "odd-idea", "title": "Odd", "body": body})
+    assert res.status_code == 200, res.text
+    ids = [res.json()["id"]]
+    prd = prd_svc.create_prd(db, title="Owns odd draft", project_id=pid, body=BODY)
+    draft = docs.put_document(db, project_id=pid, kind="system_spec", body=body, title="Odd",
+                              slug="odd-draft", prd_id=prd.id, created_by=PERSON)
+    ids.append(draft["id"])
+    for doc_id in ids:
+        db.expire_all()
+        view = specs_svc.reference_view(db, pid, doc_id)
+        assert view["body_state"] == "stored" and view["body"] == body
+        assert docs.body_text(db.get(Document, doc_id)) == body
+
+
+def _odd_lockable(body):
+    """Odd spacing plus the Rules section and diagram accepting or approving needs."""
+    if "```" in body and "## Rules" in body:
+        return body
+    return body.rstrip() + "\n" + _SPEC_DIAGRAM + "\n## Rules\nmust hold\n"
+
+
+def test_accepting_or_approving_locks_odd_heading_spacing_as_stored(client, auth, db, pid):
+    """GRPH-3390: accepting an idea, or approving a PRD draft, locks the same text, and
+    the locked version reads back `stored` with that text."""
+    body = _odd_lockable("## Rules\n- Pay once.\n\n## Flow\n\n" + _SPEC_DIAGRAM + "\n")
+    idea = client.put("/api/specs/ideas", headers=auth, json={
+        "project_id": pid, "slug": "odd-lock-idea", "title": "Odd lock", "body": body})
+    assert idea.status_code == 200, idea.text
+    locked_idea = _accept(db, pid, slug="odd-lock-idea")
+    db.expire_all()
+    view = specs_svc.reference_view(db, pid, locked_idea["id"])
+    assert view["body_state"] == "stored" and view["body"] == body
+
+    prd = prd_svc.create_prd(db, title="Owns odd lock draft", project_id=pid, body=BODY)
+    draft = docs.put_document(db, project_id=pid, kind="system_spec", body=body, title="Odd",
+                              slug="odd-lock-draft", prd_id=prd.id, created_by=PERSON)
+    approve(db, prd)
+    locked = _history(db, pid, "odd-lock-draft")[-1]
+    assert locked.status == docs.LOCKED
+    db.expire_all()
+    view = specs_svc.reference_view(db, pid, locked.id)
+    assert view["body_state"] == "stored" and view["body"] == body
+    assert draft["id"] != locked.id
+
+
+def _rewrite_as_extractor_1(db, doc_id, body):
+    """Turn a saved row into the extractor-1 shape a server wrote before GRPH-3390."""
+    row = db.get(Document, doc_id)
+    row.chunks.clear()
+    db.flush()
+    for i, (heading, text) in enumerate(docs.extract(body) or [("", body or "")]):
+        row.chunks.append(DocumentChunk(
+            project_id=row.project_id, kind=row.kind, ordinal=i, heading=heading, text=text,
+            version=str(row.version or ""), content_hash=content_hash(text),
+            extractor_version="1", governing=row.governing, embedding=None))
+    db.commit()
+    db.expire_all()
+    return db.get(Document, doc_id)
+
+
+def test_a_legacy_extractor_1_row_is_not_relabelled_stored_unless_its_hash_matches(db, pid):
+    """GRPH-3390: a row saved before this change keeps the old hash-verified read. Mixed
+    spacing matches neither kept shape, so it stays unreadable rather than `stored`."""
+    mixed = "## Rules\nmust hold\n\n## Flow\n\n" + _SPEC_DIAGRAM + "\n"
+    idea = docs.put_document(db, project_id=pid, kind="system_spec", body=mixed, title="Legacy",
+                             slug="legacy-mixed", prd_id=None, created_by=PERSON)
+    row = _rewrite_as_extractor_1(db, idea["id"], mixed)
+    assert all(c.extractor_version == "1" for c in row.chunks)
+    view = specs_svc.reference_view(db, pid, row.id)
+    assert view["body_state"] == "unreadable" and view["body"] is None
+    assert docs.stored_text(row) is None
+
+
+def test_a_legacy_spaced_row_still_reads_stored_and_locks_the_same_text(db, pid):
+    """GRPH-3390: an extractor-1 row with a blank line after each heading still reads
+    `stored`, and accepting, approving, or opening a draft from it keeps that text."""
+    spaced = "## Rules\n\nmust hold\n\n## Flow\n\n" + _SPEC_DIAGRAM + "\n"
+    idea = docs.put_document(db, project_id=pid, kind="system_spec", body=spaced, title="Spaced",
+                             slug="legacy-spaced", prd_id=None, created_by=PERSON)
+    row = _rewrite_as_extractor_1(db, idea["id"], spaced)
+    view = specs_svc.reference_view(db, pid, row.id)
+    # Today's hash ignores a trailing newline, so the spaced rebuild is what the reader
+    # already returns; locking must keep that same text.
+    assert view["body_state"] == "stored" and view["body"].rstrip() == spaced.rstrip()
+    shown = view["body"]
+
+    locked = _accept(db, pid, slug="legacy-spaced")
+    db.expire_all()
+    view = specs_svc.reference_view(db, pid, locked["id"])
+    assert view["body_state"] == "stored" and view["body"] == shown
+
+    prd = prd_svc.create_prd(db, title="Legacy draft", project_id=pid, body=BODY)
+    draft = docs.put_document(db, project_id=pid, kind="system_spec", body=spaced, title="Spaced",
+                              slug="legacy-spaced-draft", prd_id=prd.id, created_by=PERSON)
+    _rewrite_as_extractor_1(db, draft["id"], spaced)
+    approve(db, prd)
+    locked_draft = _history(db, pid, "legacy-spaced-draft")[-1]
+    db.expire_all()
+    view = specs_svc.reference_view(db, pid, locked_draft.id)
+    assert view["body_state"] == "stored" and view["body"] == shown
+
+    nxt = prd_svc.create_prd(db, title="Draft from legacy lock", project_id=pid, body=BODY)
+    opened = docs.link_spec(db, project_id=pid, slug="legacy-spaced", prd_id=nxt.id,
+                            created_by=PERSON)
+    db.expire_all()
+    view = specs_svc.reference_view(db, pid, opened["id"])
+    assert view["body_state"] == "stored" and view["body"] == shown
+
+
+def test_heading_lines_with_extra_spaces_keep_the_rules_heading(db, pid):
+    """GRPH-3390: `## Rules  ` and `##  Rules` still list as Rules, as they did before."""
+    for slug, heading_line in (("trail", "## Rules  "), ("wide", "##  Rules")):
+        body = f"{heading_line}\nmust hold\n\n## Flow\n\n" + _SPEC_DIAGRAM + "\n"
+        idea = docs.put_document(db, project_id=pid, kind="system_spec", body=body,
+                                 title="Heading", slug=slug, prd_id=None, created_by=PERSON)
+        view = specs_svc.reference_view(db, pid, idea["id"])
+        assert view["body_state"] == "stored" and view["body"] == body
+        assert "Rules" in [s["heading"] for s in view["sections"]]
+        assert "" not in [s["heading"] for s in view["sections"] if s["text"].strip()]
+
+
+def test_a_long_system_spec_section_is_still_split_for_readers(db, pid, monkeypatch):
+    """GRPH-3390: exact storage does not hand search or get_document one huge piece."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "embed_max_chars", 40)
+    body = "## Rules\nmust hold\n\n## Flow\n\n" + "\n\n".join(
+        f"Paragraph number {i} of the section." for i in range(4)) + "\n" + _SPEC_DIAGRAM + "\n"
+    idea = docs.put_document(db, project_id=pid, kind="system_spec", body=body, title="Long",
+                             slug="long-flow", prd_id=None, created_by=PERSON)
+    got = docs.get_document(db, pid, idea["id"])
+    flow = [c for c in got["chunks"] if c["heading"] == "Flow"]
+    assert len(flow) > 1 and all(len(c["text"]) <= 40 for c in flow)
+    assert all(c["text"] == c["text"].strip() and c["text"] for c in got["chunks"])
+    view = specs_svc.reference_view(db, pid, idea["id"])
+    assert view["body_state"] == "stored" and view["body"] == body
+
+
