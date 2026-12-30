@@ -265,7 +265,7 @@ def test_one_pending_pass_survives_restart_and_resumes_once(client, key, proj, d
     assert _mcp(client, key, "sign_off", retry).get("isError")
     assert _stored(db, item).review_takes == 1
     for _ in range(2):
-        _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(HEAD)]}))
+        _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(HEAD)], "agent_id": second}))
     assert _stored(db, item).status == "review"
     assert not _ok(_mcp(client, key, "claim_review", {"agent_id": second}))["claimed"]
     resumed = _ok(_mcp(client, key, "claim_review", {"agent_id": first}))
@@ -282,7 +282,7 @@ def _replacement_signs_off(client, key, db, item, first, second) -> None:
     """The row waits for CI whoever asks; once green at the head it is the replacement's, in
     state `ready` and not `resume`, and it closes on the replacement's own evidence."""
     assert not _ok(_mcp(client, key, "claim_review", {"agent_id": second}))["claimed"]
-    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(HEAD)]}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(HEAD)], "agent_id": second}))
     claim = _ok(_mcp(client, key, "claim_review", {"agent_id": second}))
     assert claim["claimed"] and claim["item"]["review_wait"]["state"] == "ready", claim
     retry = {"id": item, "agent_id": second, "commit": HEAD}
