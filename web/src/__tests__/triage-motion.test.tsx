@@ -66,8 +66,9 @@ const detail = (row: TriageFeedRow) => (
   </MemoryRouter>
 );
 
-function renderView() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+const triageClient = () => new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+
+function renderView(qc = triageClient()) {
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/p/CORE/triage"]}>
@@ -273,6 +274,33 @@ describe("waiting on the arbiter", () => {
     expect(screen.queryByRole("button", { name: /SQLite/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Accept recommendation/ })).toBeNull();
   }, 10_000);
+
+  it("shows a saved answer whole on returning to a cached first ticket", async () => {
+    const qc = triageClient();
+    qc.setQueryData(["triage-feed", core.id], feed([looking]));
+    m.projectTriage.mockResolvedValue(feed([answered]));
+    renderView(qc);
+    await within(await screen.findByRole("listbox")).findByRole("option", { selected: true });
+    expect(screen.queryByTestId("arbiter-placeholder")).toBeNull();
+    await screen.findByRole("button", { name: /Accept recommendation/ });
+    expect(screen.queryByTestId("arbiter-typing")).toBeNull();
+    expect(screen.getByText("It is what the project already runs.")).toBeInTheDocument();
+    expect(card().className).not.toContain("h-64");
+  });
+
+  it("reads again when a previous visit's watch still says looking", async () => {
+    const qc = triageClient();
+    qc.setQueryData(["triage-feed", core.id], feed([looking]));
+    m.projectTriage.mockResolvedValueOnce(feed([looking])).mockResolvedValue(feed([answered]));
+    const first = renderView(qc);
+    await screen.findByTestId("arbiter-placeholder");
+    first.unmount();
+
+    renderView(qc);
+    await screen.findByRole("button", { name: /Accept recommendation/ });
+    expect(screen.getByText("It is what the project already runs.")).toBeInTheDocument();
+    expect(m.projectTriage).toHaveBeenCalledTimes(2);
+  });
 
   it("opens a ticket whose answer was already saved without replaying looking", async () => {
     const stale = question({ arbiter_working: { phase: "looking", model: "opus", harness: "claude" } }, "GRPH-921");

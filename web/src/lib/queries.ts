@@ -2499,16 +2499,17 @@ export function useTriageFeed(projectId: string) {
 
 /** A second read of the feed, only while the open question waits on the arbiter (GRPH-3353). The
  *  page takes the open ticket's `decision` from it, so the queue itself still never shifts.
- *  `generation` 0 is the ticket the page opened on: it starts from the feed already read.
- *  A later open passes a new generation with no seed, so that read starts after the click
- *  and is not the feed's stale row. */
+ *  Generation 0 starts from the feed fetched on this visit. A cached or later opening
+ *  gets a new generation with no seed, so the opening read starts after selection. */
 export function useTriageWatch(
   projectId: string, intervalMs: number | false,
   seed: { data: TriageFeed | undefined; updatedAt: number },
   generation = 0,
 ) {
+  // Generations restart on each visit. A previous visit's watch must never settle this one.
+  const visit = React.useId();
   return useQuery({
-    queryKey: ["triage-watch", projectId, generation],
+    queryKey: ["triage-watch", projectId, visit, generation],
     queryFn: () => api.projectTriage(projectId),
     enabled: !!projectId && intervalMs !== false,
     refetchInterval: intervalMs,

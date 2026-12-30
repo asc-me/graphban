@@ -229,22 +229,20 @@ export function TriageView() {
     && !(feedQ.data.rows).some((r) => r.id === linked || ((r.kind === "blocker" || r.kind === "answered") && r.blocks?.id === linked));
   // A linked key that is not in the feed selects nothing: never a different row (GRPH-1606).
   const listed = shown.find((r) => r.id === resolvedSel) ?? (linkMissing ? null : (shown[0] ?? null));
-  // The ticket the page opens on takes the feed just read. A later open of a question that
-  // is still unanswered re-reads before that row is shown: the feed is not polled, so the
-  // listed decision can still say the arbiter is looking after the answer was saved. That
-  // re-read is the initial one (the whole answer, no playout). A read that arrives after
-  // it, while the ticket stays open, is the arrival that plays out (GRPH-3353).
+  // A feed fetched on this visit is the first ticket's opening read. On return, even a
+  // cache hit within staleTime can still say looking after the answer was saved. Re-read
+  // cached and later openings before showing an unresolved decision. Only an answer that
+  // arrives after that opening read plays out (GRPH-3353).
   const shownId = listed?.id ?? null;
   const [openGate, setOpenGate] = useState<{ id: string | null; pending: boolean; gen: number }>(
     { id: null, pending: false, gen: 0 },
   );
   if (shownId !== openGate.id) {
-    const first = openGate.id === null;
-    const unresolved = questionUnresolved(listed);
+    const needsRead = questionUnresolved(listed) && (openGate.id !== null || !feedQ.isFetchedAfterMount);
     setOpenGate({
       id: shownId,
-      pending: !first && unresolved,
-      gen: first || !unresolved ? openGate.gen : openGate.gen + 1,
+      pending: needsRead,
+      gen: needsRead ? openGate.gen + 1 : openGate.gen,
     });
   }
   const listedDecision = listed?.kind === "blocker" ? listed.decision : undefined;
