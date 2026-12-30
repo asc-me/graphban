@@ -143,7 +143,7 @@ function scanFlowLine(
       if (line[i] === "|") {
         const end = line.indexOf("|", i + 1);
         if (end < 0) return null;
-        pendingLabel = plainLabel(line.slice(i + 1, end).trim());
+        pendingLabel = stripQuotes(line.slice(i + 1, end));
         i = end + 1;
         while (line[i] === " ") i++;
       }
