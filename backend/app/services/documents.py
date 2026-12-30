@@ -1046,7 +1046,7 @@ def grill_spec_drafts(db: Session, prd: Prd) -> list[dict]:
             continue
         doc = mine[-1]
         out.append({"slug": slug, "title": doc.title, "version": spec_label(doc),
-                    "text": body_text(doc)})
+                    "text": body_text(doc), "saved_at": doc.created_at})
     return out
 
 
@@ -1119,9 +1119,35 @@ def unlockable_drafts(db: Session, prd: Prd | None) -> list[str]:
     return out
 
 
+def draft_content_holds(db: Session, prd: Prd | None) -> list[str]:
+    """One sentence per way a spec draft this PRD owns cannot become a version (GRPH-3267).
+
+    The grill holds on these because the version is about to lock: a diagram block that
+    cannot be drawn, an idea-only diagram (a mind map, a freeform tag), no diagram that can
+    be a spec, or no Rules section. Each names the block or what is missing.
+    """
+    if prd is None:
+        return []
+    from app.services.diagrams import diagram_problems, has_spec_diagram, idea_only_blocks
+
+    out: list[str] = []
+    for d in grill_spec_drafts(db, prd):
+        slug, text = d["slug"], d["text"]
+        for p in diagram_problems(text):
+            where = f"block {p['block']}" + (f" line {p['line']}" if p.get("line") else "")
+            out.append(f"spec {slug}: diagram {where} cannot be drawn: {p['reason']}")
+        for b in idea_only_blocks(text):
+            out.append(f"spec {slug}: diagram block {b['block']} is idea-only: {b['reason']}")
+        if not has_spec_diagram(text):
+            out.append(f"spec {slug} has no diagram that can be a spec")
+        if not any(h.strip().casefold() == "rules" for h, _ in extract(text)):
+            out.append(f"spec {slug} has no Rules section")
+    return out
+
+
 def unlockable_drafts_hold(db: Session, prd: Prd | None) -> str:
     """What holds this PRD's approval because a draft it owns cannot lock, else ""."""
-    bad = unlockable_drafts(db, prd)
+    bad = unlockable_drafts(db, prd) + draft_content_holds(db, prd)
     if not bad:
         return ""
     return "A system spec this PRD owns cannot be locked: " + "; ".join(bad)

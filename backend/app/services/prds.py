@@ -1669,6 +1669,8 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
     from app.services import documents as documents_svc
 
     spec_hold = documents_svc.unlockable_drafts_hold(db, prd)
+    if not spec_hold and prd is not None and answered:
+        spec_hold = _draft_after_last_answer_hold(db, prd, project_id)
     if spec_hold:
         # Structural too (GRPH-3258): approval locks every spec draft the PRD owns. One it
         # cannot lock holds the grill and is named here. Approving past it would leave the
@@ -4595,6 +4597,35 @@ def unfolded_answers(db: Session, prd: Prd) -> list[dict]:
         if missing:
             out.append({"answer": n, "seq": t.seq, "missing_sentences": missing})
     return out
+
+
+def _draft_after_last_answer_hold(db: Session, prd: Prd, project_id: str | None) -> str:
+    """A spec draft saved after the last answer was not read by the grill (GRPH-3267).
+
+    It reopens the grill, so that text is not locked unread. A draft that holds the answers
+    it was saved after (the author folded them in) is the grill's own result and does not.
+    """
+    from app.services import documents as documents_svc
+
+    window = grill_window(db, prd.id, project_id=project_id)
+    answers = [t for t in grill_turns(db, prd.id, project_id=prd.project_id)
+               if t.role == "user" and t.seq >= window]
+    if not answers:
+        return ""
+
+    def _aware(dt):
+        return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
+
+    last = max(_aware(t.created_at) for t in answers)
+    words = grill_absorb_words(db, prd)
+    if all(answer_in_body(getattr(t, "text", None), words) for t in answers):
+        return ""
+    unread = [d["slug"] for d in documents_svc.grill_spec_drafts(db, prd)
+              if _aware(d["saved_at"]) > last]
+    if not unread:
+        return ""
+    return ("A spec draft was saved after the last answer, so the grill has not read it: "
+            + ", ".join(unread) + ". Answer a question about it.")
 
 
 def grill_absorption(db: Session, prd_id: str, *, project_id: str | None = None) -> dict:
