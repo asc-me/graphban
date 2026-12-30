@@ -4605,7 +4605,7 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
     github_rate.note(done, repo=repo)
     github_budget.note_call(("api", endpoint))
     github_budget.note_result(done)
-    status, headers, _body, _bare = github_budget._split_http(done.stdout or "")
+    status, headers, body, bare = github_budget._split_http(done.stdout or "")
     if github_budget._not_modified(status, done):
         return True
     if done.returncode == 0:
@@ -4613,13 +4613,23 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         if github_etags.usable_etag(new_etag) and github_etags.identity():
             github_etags.save(repo, "probe:pulls", {"etag": new_etag})
         return True
-    text = f"{done.stderr or ''}\n{done.stdout or ''}"
+    # `--include` puts the status line and headers on stdout. Match only stderr and
+    # the body: a header such as `X-Ratelimit-Remaining: 4403` contains "403", and
+    # reading that as a refusal dropped a working `gh` on a transient 5xx (GRPH-3409).
+    said = body if not bare else (done.stdout or "")
+    text = f"{done.stderr or ''}\n{said}"
     if gh_not_authenticated(text):
         return False
     low = text.lower()
     if "rate limit" in low:
         # GRPH-3143. GitHub answers a spent allowance with a 403. That is not the 403 of a
         # repo this login may not read, and reading it as one dropped a working `gh`.
+        return None
+    if status in (403, 404):
+        return False
+    if status:
+        # 401 stays unread, as it was before `--include`. Any other parsed status
+        # (a 5xx, a timeout GitHub named) is a call that could not be made.
         return None
     if any(mark in low for mark in ("403", "404", "forbidden", "not found")):
         return False

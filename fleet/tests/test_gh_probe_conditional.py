@@ -70,6 +70,45 @@ def test_other_answers_are_unchanged_with_a_stored_etag(monkeypatch, tmp_path):
     assert wt.gh_can_read_prs(tmp_path) is None
 
 
+#: Headers `gh api --include` prints. `X-Ratelimit-Remaining: 4403` contains "403".
+_INCLUDE_HEADERS = (
+    "X-Ratelimit-Remaining: 4403\r\n"
+    "X-Ratelimit-Reset: 1735580000\r\n"
+    "Content-Length: 40\r\n"
+    "X-GitHub-Request-Id: A403:4041:ABCD\r\n"
+)
+
+
+def _include(status_line: str, body: str, stderr: str):
+    stdout = f"{status_line}\r\n{_INCLUDE_HEADERS}\r\n{body}"
+    return subprocess.CompletedProcess(["gh"], 1, stdout, stderr)
+
+
+def test_include_envelopes_keep_the_old_answers(monkeypatch, tmp_path):
+    """`--include` headers must not turn a 5xx into a 403/404 refusal.
+
+    Sabotage: match "403"/"404" against stderr+stdout again and the 502 case
+    reads False.
+    """
+    for done, want in [
+        (_include("HTTP/2.0 401 Bad credentials", '{"message":"Bad credentials"}',
+                  "gh: Bad credentials (HTTP 401)"), None),
+        (_include("HTTP/2.0 403 Forbidden",
+                  '{"message":"Resource not accessible by integration"}',
+                  "gh: Resource not accessible by integration (HTTP 403)"), False),
+        (_include("HTTP/2.0 404 Not Found", '{"message":"Not Found"}',
+                  "gh: Not Found (HTTP 404)"), False),
+        (_include("HTTP/2.0 403 Forbidden",
+                  '{"message":"API rate limit exceeded for user ID 1."}',
+                  "gh: API rate limit exceeded for user ID 1. (HTTP 403)"), None),
+        (_include("HTTP/2.0 502 Bad Gateway", '{"message":"Server Error"}',
+                  "gh: Server Error (HTTP 502)"), None),
+    ]:
+        github_etags.save(tmp_path, "probe:pulls", {"etag": '"abc"'})
+        _run(monkeypatch, [done])
+        assert wt.gh_can_read_prs(tmp_path) is want, done.stderr
+
+
 def test_no_credential_asks_nothing(monkeypatch, tmp_path):
     from gbfleet import github_token
     monkeypatch.setattr(github_token, "gh_refusal", lambda: "no token")
