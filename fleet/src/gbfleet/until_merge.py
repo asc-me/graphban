@@ -3009,6 +3009,59 @@ def _step_timed_out(log: str) -> str:
 _NAMES_A_TEST = re.compile(r"^(?:FAILED|ERROR|FAIL)\s+\S", re.M)
 
 
+#: The header `web/e2e/harness-test.ts` prints for each failed browser test (GRPH-3033).
+_HARNESS_PAGE = "[harness page] "
+#: Where the list reporter's own output resumes. It is indented like a block's lines are.
+_REPORTER_LINE = re.compile(
+    r"^  (?:(?:\u2713|\u2718|\u00d7|\u00b1|-|ok|x)\s+\d+ |\d+(?:\) | (?:failed|passed|flaky|skipped|did not run|interrupted)\b))")
+_HARNESS_BLOCKS = 5
+#: Lines kept from each end of a long block: console errors come first, and what was asked
+#: for and never answered (what a blank page is made of) comes last.
+_HARNESS_HEAD_LINES = 8
+_HARNESS_TAIL_LINES = 4
+
+
+def _harness_pages_from_log(log: str, max_bytes: int = 3072) -> str:
+    """The `[harness page]` blocks of a failed browser step (GRPH-3380), or "".
+
+    The list reporter prints one beside its test, far above the end of the step, so the
+    step's tail never holds it. A block is its header and the indented lines under it. What
+    the caps drop is counted, so a cut note does not read as the whole of it.
+    """
+    lines = [_LOG_STAMP.sub("", ln) for ln in _ANSI.sub("", log or "").replace("\r", "")
+             .splitlines()]
+    blocks: list[list[str]] = []
+    for i, line in enumerate(lines):
+        if not line.startswith(_HARNESS_PAGE):
+            continue
+        block = [line]
+        for ln in lines[i + 1:]:
+            if not ln.startswith("  ") or _REPORTER_LINE.match(ln):
+                break
+            block.append(ln)
+        if block not in blocks:
+            blocks.append(block)
+    out: list[str] = []
+    used = shown = 0
+    for block in blocks[:_HARNESS_BLOCKS]:
+        rows = block[1:]
+        cut = len(rows) - _HARNESS_HEAD_LINES - _HARNESS_TAIL_LINES
+        if cut > 0:
+            rows = (rows[:_HARNESS_HEAD_LINES] + [f"  ... {cut} line(s) cut ..."]
+                    + rows[-_HARNESS_TAIL_LINES:])
+        text = "\n".join(ln[:_STEP_LINE_WIDTH] for ln in [block[0], *rows])
+        size = len(text.encode("utf-8")) + 1
+        if used + size > max_bytes:
+            break
+        used += size
+        shown += 1
+        out.append(text)
+    if len(blocks) > shown:
+        out.append(f"{len(blocks) - shown} more [harness page] block(s) cut; "
+                   "they are in the job log")
+    return "\n".join(out)
+
+
 def failed_test_summary(repo: Path, branch: str, named: list[str] | None = None) -> str:
     """The failing tests of `branch`'s red CI jobs, or why they could not be read (GRPH-1458).
 
@@ -3068,6 +3121,9 @@ def failed_test_summary(repo: Path, branch: str, named: list[str] | None = None)
             step = _failed_step_from_log(got.stdout or "")
             parts.append(f"{name}: log read, no pytest FAILED or ERROR lines found "
                          f"(looked for {_FORMATS_LOOKED_FOR})" + (f"\n{step}" if step else ""))
+        pages = _harness_pages_from_log(got.stdout or "")
+        if pages:
+            parts.append(f"{name}: what the browser reported:\n{pages}")
     return "\n".join(parts) or "failing test names unavailable: no failed check in the rollup"
 
 
