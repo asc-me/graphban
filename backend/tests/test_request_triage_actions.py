@@ -88,6 +88,7 @@ def test_decline_notifies_and_undoes(client, auth, db):
     email_svc.outbox.clear()
     d = client.post(f"/api/requests/{rid}/decline", headers=auth, json={"reason": "out of scope"})
     assert d.json()["status"] == "declined"
+    assert d.json()["notified"] is True
     assert [m.to for m in email_svc.outbox] == ["sub@example.com"]
     assert _events(db, "request_decline") == 1
     u = client.post(f"/api/requests/{rid}/undo", headers=auth, json={"action_id": d.json()["action_id"]})
@@ -96,7 +97,8 @@ def test_decline_notifies_and_undoes(client, auth, db):
 
 def test_decline_without_email_still_writes_event(client, auth, db):
     rid = _mk(client, auth)
-    assert client.post(f"/api/requests/{rid}/decline", headers=auth, json={}).status_code == 200
+    r = client.post(f"/api/requests/{rid}/decline", headers=auth, json={})
+    assert r.status_code == 200 and r.json()["notified"] is False
     assert _events(db, "request_decline") == 1
 
 
