@@ -10,7 +10,7 @@ Three rules this module holds:
 
 - **The key never leaves.** `view` returns a fingerprint, never the PEM, and there is no route
   that reads the stored key back. Rotation is a person pasting a new one, not the box minting.
-- **The manifest's permissions are exactly the five drains need.** `PERMISSIONS` is the one
+- **The manifest's permissions are exactly the six drains need.** `PERMISSIONS` is the one
   spelling; the manifest sent to GitHub and the permissions shown on the page read the same
   constant, so the page cannot claim a narrower App than the one it asked GitHub to create.
 - **An unchecked repository is not an unreachable one.** `unknown` (GitHub could not be asked)
@@ -38,16 +38,41 @@ from app.security import secrets
 SINGLETON_ID = "box"
 
 #: The least drains need, and nothing else (PRD-134, "The org's GitHub App" 3). Contents and
-#: Pull requests write so a drain can push a branch, open a PR and merge; Checks and Actions
-#: read so the box can read a head's CI; Metadata read is what every GitHub App carries.
+#: Pull requests write so a drain can push a branch, open a PR and merge; Checks, Actions
+#: and Commit statuses read so the box can read a head's CI (a private repo refuses the
+#: status route without the last, GRPH-3382); Metadata read is what every GitHub App carries.
 #: A release is a person's act outside any drain, so nothing here grants what a release needs.
 PERMISSIONS: dict[str, str] = {
     "contents": "write",
     "pull_requests": "write",
     "checks": "read",
     "actions": "read",
+    "statuses": "read",
     "metadata": "read",
 }
+
+
+def without_statuses(permissions: dict[str, str]) -> dict[str, str]:
+    """`permissions` less Commit statuses, for a mint GitHub refused (422) because an App
+    connected before that permission was asked for does not hold it (GRPH-3382)."""
+    return {k: v for k, v in permissions.items() if k != "statuses"}
+
+
+def _missing_permissions(granted: object) -> list[str]:
+    """The permissions `PERMISSIONS` asks for that an installation's own list lacks or holds
+    at a lower level. A non-dict answer says nothing, so nothing is named."""
+    if not isinstance(granted, dict):
+        return []
+    rank = {"read": 1, "write": 2, "admin": 3}
+    return sorted(k for k, v in PERMISSIONS.items()
+                  if rank.get(str(granted.get(k) or ""), 0) < rank.get(v, 0))
+
+
+#: How GitHub's own page names a permission, for the sentence that says what to approve.
+PERMISSION_LABELS = {"statuses": "Commit statuses: Read", "checks": "Checks: Read",
+                     "actions": "Actions: Read", "contents": "Contents: Read and write",
+                     "pull_requests": "Pull requests: Read and write",
+                     "metadata": "Metadata: Read"}
 
 API = "https://api.github.com"
 GITHUB = "https://github.com"
@@ -431,7 +456,10 @@ def ask_installation(jwt_token: str, owner: str, repo: str) -> dict:
         if installation is None:
             return {"state": "unknown", "installation_id": "",
                     "detail": "GitHub's answer carried no installation"}
-        return {"state": "reachable", "installation_id": str(installation), "detail": ""}
+        out = {"state": "reachable", "installation_id": str(installation), "detail": ""}
+        if isinstance(body, dict) and isinstance(body.get("permissions"), dict):
+            out["missing_permissions"] = _missing_permissions(body["permissions"])
+        return out
     if status in (403, 429):
         return {"state": "unknown", "installation_id": "",
                 "detail": f"GitHub rate limited the check ({status})"}
@@ -498,9 +526,15 @@ def _project_reach(row: GitHubApp | None, project: Project) -> dict:
     stored = (row.reach or {}).get(f"{owner}/{name}")
     if not isinstance(stored, dict):
         return {"state": "unknown", "installation_id": "", "detail": "not checked yet"}
+    missing = [str(m) for m in stored.get("missing_permissions") or []]
+    detail = str(stored.get("detail") or "")
+    if missing:
+        names = ", ".join(PERMISSION_LABELS.get(m, m) for m in missing)
+        detail = (f"the installation lacks {names}; approve the App's new permissions on "
+                  "GitHub (the App's installation page, then Review request)")
     return {"state": str(stored.get("state") or "unknown"),
             "installation_id": str(stored.get("installation_id") or ""),
-            "detail": str(stored.get("detail") or "")}
+            "detail": detail, "missing_permissions": missing}
 
 
 def view(db: Session) -> dict:

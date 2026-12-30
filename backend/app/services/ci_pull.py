@@ -1108,7 +1108,7 @@ _APP_TOKEN_MARGIN = 60.0
 #: Read is all this loop does: checks, the Actions runs, the pull for a head, and (contents)
 #: the base branch, which names the checks it requires.
 _TOKEN_PERMISSIONS = {"checks": "read", "actions": "read", "pull_requests": "read",
-                      "contents": "read", "metadata": "read"}
+                      "statuses": "read", "contents": "read", "metadata": "read"}
 #: Box-minted tokens by `owner/repo`: `(token, wall-clock expiry)`. This process only.
 _app_tokens: dict[str, tuple[str, float]] = {}
 
@@ -1237,6 +1237,16 @@ def _mint_here(row, owner: str, repo: str) -> _Holder:
                                         "User-Agent": "graphban-api"},
                           json={"repositories": [repo], "permissions": dict(_TOKEN_PERMISSIONS)},
                           timeout=_FETCH_TIMEOUT)
+        if int(getattr(resp, "status_code", 0) or 0) == 422:
+            # GRPH-3382: an installation without `statuses` refuses the whole mint; ask again
+            # without it so the other reads still work.
+            resp = httpx.post(url, headers={"Authorization": f"Bearer {jwt_token}",
+                                            "Accept": "application/vnd.github+json",
+                                            "User-Agent": "graphban-api"},
+                              json={"repositories": [repo],
+                                    "permissions": github_app.without_statuses(
+                                        _TOKEN_PERMISSIONS)},
+                              timeout=_FETCH_TIMEOUT)
     except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
         return _Holder(problem=f"{PREFIX}: {who} could not mint a token: {type(exc).__name__}")
     status = int(getattr(resp, "status_code", 0) or 0)
