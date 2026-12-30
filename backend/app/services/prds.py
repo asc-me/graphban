@@ -4858,6 +4858,10 @@ _HIGH_FIDELITY_RE = re.compile(
     r"mockup|wireframe|prototype|gesture|responsive|styling|aesthetic|onboarding flow)\b",
     re.IGNORECASE,
 )
+#: UI vocabulary `_UI_CUE` lacks, enough to say "design" is about a screen.
+_SCREENLESS_UI = re.compile(
+    r"\b(?:ui|ux|mockups?|wireframes?|layouts?|styling|responsive|visual|animations?|"
+    r"user interface)\b", re.IGNORECASE)
 _FIDELITY_MIN_HITS = 2
 _FIDELITY_PER_WORDS = 100
 _WORD_RE = re.compile(r"[A-Za-z0-9']+")
@@ -4913,6 +4917,14 @@ def fidelity_reading(body: str, *, heading: str = "", named_design: bool = False
     terms = list(heading_terms)
     if body_dominates:
         terms = _unique_terms(terms + matches)
+    # GRPH-3479. "design" alone ("The design review") reviews a spec, unless the section
+    # has a screen. "Design first" says it has one.
+    text = f"{heading}\n{prose}"
+    if _says_design_first(body):
+        terms = terms or ["design"]
+    elif set(terms) == {"design"} and not (_section_describes_ui(text)
+                                           or _SCREENLESS_UI.search(text)):
+        terms = []
     if terms:
         return {"fidelity": "high", "terms": terms}
     return {"fidelity": "low", "terms": []}
@@ -7395,7 +7407,17 @@ def _files_written_as(body: str) -> dict[str, list[str]]:
     return out
 
 
-def _prose_subsystem_files(text: str, edges, body: str = "") -> list[tuple[str, str]]:
+def _product_names(db: Session, project_id: str) -> set[str]:
+    """What the product is called, lowercased: in prose it names no function (GRPH-3479)."""
+    from app.models import Project
+
+    project = db.get(Project, project_id)
+    name = (getattr(project, "name", "") or "").strip().lower()
+    return {"graphban", name} - {""}
+
+
+def _prose_subsystem_files(text: str, edges, body: str = "",
+                           product: set[str] = frozenset()) -> list[tuple[str, str]]:
     """`(path, evidence)` for a prose subsystem name one source file defines.
 
     A plain word is English before it is a name when it is backticked (GRPH-2028):
@@ -7421,6 +7443,8 @@ def _prose_subsystem_files(text: str, edges, body: str = "") -> list[tuple[str, 
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for token in _prose_subsystem_names(text):
+        if token.lower() in product:
+            continue
         source = [p for p in defined.get(token.lower(), []) if not _definition_rank(p)]
         uniq = list(dict.fromkeys(source))
         if len(uniq) != 1:
@@ -8246,13 +8270,14 @@ def command_home(nodes, edges, command: str) -> tuple[str, str] | None:
 _PROGRAM_HOME_WHY = "the section names no file;"
 
 
-def program_home(nodes, text: str, prd_body: str, title: str) -> tuple[str, str] | None:
+def program_home(nodes, text: str, prd_body: str) -> tuple[str, str] | None:
     """`(directory, evidence)` of the one program a section with no file is about (GRPH-3061).
 
     P151 is about gban's printed output: "Terminal behaviour" names no file, no symbol and no
     command, yet every word of it is gban's. The programs are those the PRD names commands of
-    (`gban doctor`); the section's own words say which, else the PRD's title does. Two, or
-    none, say nothing.
+    (`gban doctor`); the section's own words say which. Two, or none, say nothing. The PRD's
+    title never does (GRPH-3479): a word in it ("security") is not what each section changes,
+    so such a section is reported unplaced.
     """
     programs: set[str] = set()
     for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", prd_body or "")):
@@ -8266,16 +8291,13 @@ def program_home(nodes, text: str, prd_body: str, title: str) -> tuple[str, str]
         return [p for p in homes
                 if re.search(rf"(?<![\w-]){re.escape(p)}(?![\w-])", where or "", re.IGNORECASE)]
 
-    for where, whose in ((text, "the section"), (title, "the PRD's title")):
-        named = said(where)
-        if len(named) == 1:
-            program = named[0]
-            return homes[program][0], (
-                f"{_PROGRAM_HOME_WHY} {whose} says it is about `{program}`, whose "
-                f"commands the PRD names and whose code the graph puts here")
-        if named:
-            return None
-    return None
+    named = said(text)
+    if len(named) != 1:
+        return None
+    program = named[0]
+    return homes[program][0], (
+        f"{_PROGRAM_HOME_WHY} the section says it is about `{program}`, whose "
+        "commands the PRD names and whose code the graph puts here")
 
 
 #: A bare program, the first word of a command: `gbfleet`, `gban`.
@@ -8876,6 +8898,12 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 # Named only through its program: an existing module is placed, never a
                 # create the section did not ask for.
                 continue
+            # GRPH-3479. A command is never a screen, and `stack no` in a check's syntax
+            # names no command: neither is a file to create.
+            create_in = [d for d in dirs if not _is_web_touchpoint(f"{d}/")]
+            if not create_in or sub.lower() in _FILTER_WORDS:
+                continue
+            directory = create_in[0]
             created = f"{directory}/{sub}{_sibling_extension(nodes, directory)}"
             if creates is not None:
                 creates.setdefault(created, f"{program} {sub}")
@@ -10900,6 +10928,31 @@ def _anchored_web_files(nodes, text: str,
     return out
 
 
+#: "Repo: agentledger (backend)", "Repo: backend only". "(backend, web)" is not one.
+_BACKEND_ONLY_REPO = re.compile(
+    r"^[\s>*_-]*repo[*_]*[ \t]*:[*_]*[ \t]*"
+    r"(?:[^\n()]*\([ \t]*backend(?:[ \t]+only)?[ \t]*\)"
+    r"|backend(?:[ \t]+only)?\b(?![ \t]*(?:,|and\b|\+|/|&)))",
+    re.IGNORECASE | re.MULTILINE,
+)
+#: "Design first" opening a line or a sentence: the section is a screen to be designed.
+_DESIGN_FIRST = re.compile(
+    r"(?:^[\s>*_#-]*|[.!?:][*_]*[ \t]+[*_]*)design[ \t]+first\b", re.IGNORECASE | re.MULTILINE)
+#: A word of a check or filter ("stack no", "stack only"), never a subcommand to create.
+_FILTER_WORDS = frozenset({"no", "not", "only", "any", "all", "none", "is", "has", "in",
+                           "with", "without", "every"})
+
+
+def _backend_only(text: str) -> bool:
+    """Whether the section says its repo part is the backend alone (GRPH-3479)."""
+    return _BACKEND_ONLY_REPO.search(_FENCED_BLOCK.sub(" ", text or "")) is not None
+
+
+def _says_design_first(text: str) -> bool:
+    body = _blank_quoted_spans(_FENCED_BLOCK.sub(" ", text or ""))
+    return _DESIGN_FIRST.search(body) is not None
+
+
 def _section_describes_ui(text: str) -> bool:
     """Whether the section is about a screen, a diagram or a component."""
     return _UI_CUE.search(_FENCED_BLOCK.sub(" ", text or "")) is not None
@@ -11478,7 +11531,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # wins its own evidence. This is the call that places a subsystem written only
     # in prose; dropping it leaves the section with the quoted examples or with
     # nothing.
-    for path, evidence in _prose_subsystem_files(raw, edges, getattr(prd, "body", "") or ""):
+    for path, evidence in _prose_subsystem_files(raw, edges, getattr(prd, "body", "") or "",
+                                                 _product_names(db, prd.project_id)):
         add(path, evidence)
     # GRPH-2821. "sign-off" said throughout a section is `sign_off`; a framing gloss
     # ("holds its files (`_occupy_review_globs`)") is what the heading's hold means.
@@ -11559,8 +11613,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     program_dir = None
     if not found and not offered and not listed_commands and not any(
             kind == "command" for _token, kind in _named_things(raw)):
-        program_dir = program_home(nodes, raw, getattr(prd, "body", "") or "",
-                                   getattr(prd, "title", "") or "")
+        program_dir = program_home(nodes, raw, getattr(prd, "body", "") or "")
         if program_dir:
             surface_paths.add(f"{program_dir[0]}/")
             add(f"{program_dir[0]}/", program_dir[1])
@@ -11636,6 +11689,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     out = _place_behavior_of_reads(out, nodes, raw, section)
     out = _augment_touchpoints(out, raw, nodes, edges, section)
     out = _whole_file_wins(out)
+    if _backend_only(raw):
+        out = [e for e in out if not _is_web_touchpoint(e["path"].split("::", 1)[0])]
     record = _RECORD.get()
     if record is not None:
         record[key] = _jsonish(out)
@@ -12568,7 +12623,10 @@ def resolve_touchpoint_keys(overrides: dict | None, sections: list[str],
     by_piece: dict[str, tuple[str, str]] = {}
     by_heading: dict[str, list[tuple[str, str]]] = {}
     for section in sections:
-        for heading in pieces.get(section) or []:
+        offered = list(pieces.get(section) or [])
+        # GRPH-3479. A split may offer a remainder; `unoffered_piece_keys` refuses the key
+        # when this one did not.
+        for heading in [*offered, _REMAINDER_HEADING] if offered else []:
             by_piece.setdefault(_section_key(f"{section} — {heading}"), (section, heading))
             by_heading.setdefault(_section_key(heading), []).append((section, heading))
     for key, value in (overrides or {}).items():
@@ -12610,11 +12668,6 @@ def resolve_touchpoint_keys(overrides: dict | None, sections: list[str],
     return normalized, ignored
 
 
-def _offered_headings(proposal: dict) -> list[str]:
-    """The pieces a proposal offered, remainder excluded."""
-    return [s["heading"] for s in proposal.get("sub_items") or [] if not s.get("remainder")]
-
-
 def unoffered_piece_keys(overrides: dict, proposals: list[dict]) -> list[dict]:
     """Piece keys of `overrides` whose section offered no such piece (GRPH-3189).
 
@@ -12624,13 +12677,16 @@ def unoffered_piece_keys(overrides: dict, proposals: list[dict]) -> list[dict]:
     """
     out: list[dict] = []
     for pr in proposals:
-        offered = {_section_key(f"{pr['section']} — {h}") for h in _offered_headings(pr)}
+        offered = {_section_key(f"{pr['section']} — {s['heading']}")
+                   for s in pr.get("sub_items") or []}
         prefix = f"{pr['section']} — "
         for key in overrides:
             if str(key).startswith(prefix) and _section_key(str(key)) not in offered:
+                why = ("offers no remainder piece; key a piece it offered"
+                       if offered else
+                       "was not split, so it offers no piece; key the section instead")
                 out.append({"key": key,
-                            "reason": (f"{pr['section']!r} was not split, so it offers no "
-                                       "piece; key the section instead"),
+                            "reason": f"{pr['section']!r} {why}",
                             "accepted": TOUCHPOINT_KEY_FORMS, "refuses": True})
     return out
 
@@ -14751,6 +14807,11 @@ def _remainder_piece(prd: Prd, pr: dict, left: list[dict], context: str) -> dict
     evidence = _evidence_for(
         touchpoints, *(sub.get("touchpoint_evidence") or [] for sub in left),
         pr.get("touchpoint_evidence") or [])
+    given = pr.get("_remainder_given")
+    if given is not None:
+        # GRPH-3479. The caller keyed a list to the remainder; it wins, as for any piece.
+        touchpoints = list(given)
+        evidence = _given_evidence(given, "given by the caller for this piece")
     blocker = _piece_blocker(
         prd.key, no_clause, not touchpoints, pr.get("_gate_blocker") or "")
     # GRPH-3057. A piece that creates a file is still its creator once it is folded in
@@ -14783,7 +14844,8 @@ def _blocks_to_file(blocks: list[dict], proposals: list[dict], splits: dict | No
     for pr in proposals:
         headings = [s["heading"] for s in pr["sub_items"] if not s.get("remainder")]
         if _accepted_headings(splits, pr["section"], headings) or any(
-                _piece_override(overrides, pr["section"], h) is not None for h in headings):
+                _piece_override(overrides, pr["section"], h) is not None
+                for h in [s["heading"] for s in pr["sub_items"]]):
             shaped.add(pr["section"])
     return [b for b in blocks if not shaped & set(b["sections"])]
 
@@ -14855,7 +14917,9 @@ def _file_beside_blocks(db: Session, prd: Prd, pr: dict, clauses: list[str],
     paths, whole = placed
     # Files, not symbols: a plain item's touchpoints are files (GRPH-2671).
     touchpoints = list(dict.fromkeys(
-        [*(t.split("::", 1)[0] for t in paths), *pr["_given"], *([] if whole else pr["touchpoints"])]))
+        [*(t.split("::", 1)[0] for t in paths
+           if not (_backend_only(pr["_own_body"]) and _is_web_touchpoint(t))),
+         *pr["_given"], *([] if whole else pr["touchpoints"])]))
     own = _body_carrying(pr["_own_body"], clauses)
     in_body = parse_acceptance_text(own)
     body = (f"The rest of this section's acceptance is on {keys_filed}. This item carries "
@@ -14873,7 +14937,8 @@ def _strip_split_scratch(proposals: list[dict]) -> None:
     """Drop the piece text the filing loop needed. It is not part of the proposal."""
     for pr in proposals:
         for key in ("_preamble", "_level_clauses", "_remainder_pieces", "_gate_text",
-                    "_design_text", "_gate_blocker", "_own_body", "_given", "_all_clauses"):
+                    "_design_text", "_gate_blocker", "_own_body", "_given", "_all_clauses",
+                    "_remainder_given"):
             pr.pop(key, None)
         for sub in pr.get("sub_items") or []:
             sub.pop("_gbody", None)
@@ -15567,6 +15632,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             tp_evidence = _layer_touchpoints(
                 db, prd, p["section"], body, clauses, tp_evidence)
             tps = [e["path"] for e in tp_evidence]
+        # GRPH-3479. The layer pass reads the clauses and can put a page back.
+        backend_only = _backend_only(body) and not piece_files(body)
+        if backend_only:
+            tps = [t for t in tps if t in given or not _is_web_touchpoint(t)]
+            tp_evidence = [e for e in tp_evidence if e["path"] in tps]
         web_tps = [t for t in tps if _is_web_touchpoint(t)]
         other_tps = [t for t in tps if not _is_web_touchpoint(t)]
         # Named pages plus behaviour work: a second item does the UI and depends on this
@@ -15773,6 +15843,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     if inherited:
                         sub_tps = list(tps)
                         sub_ev = _inherited_evidence(sub_tps, tp_evidence)
+                if backend_only and not piece_files(gbody):
+                    sub_tps = [t for t in sub_tps
+                               if t in given or t in (override or [])
+                               or not _is_web_touchpoint(t)]
+                    sub_ev = [e for e in sub_ev if e["path"] in sub_tps]
                 # GRPH-2767. The piece touchpoints the dry run filed. A search hit
                 # create sees, or a file described in between, does not replace them.
                 # GRPH-2886. A dry run from before pieces recorded evidence is not reused:
@@ -15904,6 +15979,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     "_preamble": split_framing, "_level_clauses": list(unplaced),
                     "_gate_text": gate_text, "_design_text": design_text,
                     "_gate_blocker": gate["blocker"] if gate else "",
+                    "_remainder_given": _piece_override(
+                        overrides, p["section"], _REMAINDER_HEADING),
                 }, remainder_pieces, context)
                 sub_items.append({
                     "heading": _REMAINDER_HEADING,
@@ -16147,6 +16224,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "_all_clauses": [*accepted, *(c for c in dict.fromkeys(parse_acceptance(body)[0])
                                           if not restated_by(c, accepted))],
             "_given": list(given),
+            "_remainder_given": _piece_override(overrides, p["section"], _REMAINDER_HEADING),
         })
         # GRPH-1946. A clause unplaced inside a split and carried by no offered piece
         # belongs to no item; the top-level count says so rather than reading 0.
@@ -16172,7 +16250,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             })
         elif design is not None:
             ui_skipped.append({"section": p["section"], "why": _UI_ALREADY_WEB})
-        elif _ui_work(p["section"], body, clauses):
+        elif _ui_work(p["section"], body, clauses) or _says_design_first(body):
             # GRPH-2740. The section is the page. Listing it is how the dry run says
             # so. same_item: the proposal already is that UI, so create must not file
             # a second item that depends on itself.
@@ -16203,7 +16281,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     if design_svc.mentions_ui(intro) and design_svc.parse_inline_design(intro) is None:
         ui_without_design.append("(intro)")
     for title, text in bodies.items():
-        if design_svc.mentions_ui(f"{title}\n{text}") and design_svc.named_design(
+        if (design_svc.mentions_ui(f"{title}\n{text}")
+                or _says_design_first(text)) and design_svc.named_design(
                 db, prd.id, title, text, project_id=prd.project_id) is None:
             ui_without_design.append(title)
     # GRPH-2751. After overrides and the UI split, so the files compared are the
@@ -16239,6 +16318,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         [(pr["section"], bodies.get(pr["section"], ""), pr["_all_clauses"])
          for pr in proposals],
         live_nodes, graph_edges, gone_files, prd_text=prd.body or "")
+    # GRPH-3479. A block of backend-only sections reserves no web file.
+    backend_sections = {pr["section"] for pr in proposals
+                        if _backend_only(bodies.get(pr["section"], ""))}
+    for block in blocks:
+        if set(block["sections"]) <= backend_sections:
+            for row in (block, *block["pieces"]):
+                row["touchpoints"] = [t for t in row["touchpoints"]
+                                      if not _is_web_touchpoint(t.split("::", 1)[0])]
     for pr in proposals:
         pr["blocks"] = [b["id"] for b in blocks if pr["section"] in b["sections"]]
         pr["unplaced_symbols"] = unplaced_symbols[pr["section"]]
