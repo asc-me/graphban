@@ -8,6 +8,7 @@ Most routes are session-authenticated, unlike the MCP surface beside it. The cal
 a human deciding how to spend a fleet. `POST /keys` also accepts an API key and copies that
 key's owner onto the mint (GRPH-2779).
 """
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -31,7 +32,64 @@ from app.services import harness as harness_svc
 from app.services import harness_models as harness_models_svc
 from app.services import delegation as delegation_svc
 
-router = APIRouter(prefix="/fleet", tags=["fleet"])
+_PREFIX = "/fleet"
+
+
+def _presented_api_key(authorization: str | None, x_api_key: str | None) -> str:
+    """The API key a request presents, read the way `get_agent_key` reads it: `X-API-Key`,
+    else an `Authorization: Bearer` that is a key and not a session token. "" for none."""
+    if x_api_key:
+        return x_api_key
+    if authorization and authorization.lower().startswith("bearer "):
+        candidate = authorization.split(" ", 1)[1]
+        if is_api_key(candidate):
+            return candidate
+    return ""
+
+
+async def _request_body(request: Request) -> bytes:
+    return await request.body()
+
+
+def _prd_key_gate(
+    request: Request,
+    raw_body: bytes = Depends(_request_body),
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> None:
+    """In front of every route of this router: a key limited to one PRD reaches only the
+    routes, and names only the ids, that `authz.PRD_KEY_FLEET_ROUTES` lists for its PRD.
+
+    A session, an unlimited key and a key that does not verify pass through; the route's own
+    credential check answers those. A request that presents a PRD-limited key is held to it
+    even when it also carries a session. The body is the JSON the handler's model is built
+    from, so the ids judged here are the ids the handler acts on.
+    """
+    from app.security.apikey import _find_by_plaintext, verify_api_key
+
+    raw = _presented_api_key(authorization, x_api_key)
+    if not raw:
+        return
+    row = _find_by_plaintext(db, raw)
+    if row is None or not row.prd_id:
+        return
+    key = verify_api_key(db, raw)
+    if key is None or not key.prd_id:
+        return
+    try:
+        body = json.loads(raw_body) if raw_body else None
+    except ValueError:
+        body = None  # not JSON: the handler's own validation refuses it
+    # The path under the API prefix, which is how the table names a route. None of the
+    # listed routes takes a path parameter, so the request's path is the route's.
+    path = request.url.path
+    at = path.find(_PREFIX + "/")
+    authz.require_prd_key_route(db, key, request.method, path[at:] if at >= 0 else path,
+                                query=request.query_params, body=body)
+
+
+router = APIRouter(prefix=_PREFIX, tags=["fleet"], dependencies=[Depends(_prd_key_gate)])
 
 
 @router.get("")
@@ -137,12 +195,7 @@ def _mint_caller(
 ) -> User | ApiKey:
     """JWT session or API key. `get_user_or_agent_key` drops `request`, so a session
     mint would lose `session_id` and write an ownerless key."""
-    raw = x_api_key
-    if not raw and authorization and authorization.lower().startswith("bearer "):
-        candidate = authorization.split(" ", 1)[1]
-        if is_api_key(candidate):
-            raw = candidate
-    if raw:
+    if _presented_api_key(authorization, x_api_key):
         return get_agent_key(request=request, authorization=authorization,
                              x_api_key=x_api_key, db=db)
     return get_current_user(request=request, authorization=authorization, db=db)
@@ -555,8 +608,6 @@ def post_merger_lease(body: MergerLeaseIn, db: Session = Depends(get_db),
 
     # The project first: a stranger is a 404 whatever else the body says or leaves out.
     pid = _watcher_project(db, key, body.project_id)
-    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
-                                authz.key_writable_ids(db, key))
     if not (body.drain or "").strip() and not (body.scope or "").strip():
         raise HTTPException(422, "name the drain, or the scope the merger runs on")
     try:
@@ -612,12 +663,6 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
-    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
-                                authz.key_writable_ids(db, key))
-    # A key limited to one PRD leases, takes over, holds and releases that PRD's items only.
-    authz.require_prd_key_items(db, key, body.items, "a cluster lease")
-    for scope in body.scopes:
-        authz.require_prd_key_drain(db, key, "", scope, authz.key_writable_ids(db, key))
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -691,18 +736,6 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
-    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
-                                authz.key_writable_ids(db, key))
-    for scope in body.scopes:
-        authz.require_prd_key_drain(db, key, "", scope, authz.key_writable_ids(db, key))
-    # The leases it keeps and the waits it reports are stored by item: for a key limited to
-    # one PRD, that PRD's items only.
-    waits = body.reservation_waits
-    waited = waits.get("items") if isinstance(waits, dict) else None
-    named = [*body.keep, *(waited if isinstance(waited, list) else [])]
-    authz.require_prd_key_items(
-        db, key, [row.get("item") for row in named if isinstance(row, dict)],
-        "a host declaration")
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -756,8 +789,6 @@ def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
-    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
-                                authz.key_writable_ids(db, key))
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -794,8 +825,6 @@ def post_gitlab_token(body: GithubTokenIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
-    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
-                                authz.key_writable_ids(db, key))
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -837,8 +866,6 @@ def post_drain_cycle(body: DrainCycleIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
-    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
-                                authz.key_writable_ids(db, key))
     try:
         fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -1053,10 +1080,6 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
                                     delegation_id=body.delegation_id)
     if target is None or not authz.can_write(db, key.user_id, target.project_id):
         raise HTTPException(404, "no such attempt")
-    if not authz.prd_key_reaches_attempt(db, key, target):
-        # A key limited to one PRD records the attempts of that PRD's seats; any other
-        # address answers as one that does not exist.
-        raise HTTPException(404, "no such attempt")
     if key.review_seat_id and (target.seat is None or target.seat.id != key.review_seat_id):
         # GRPH-3087. A review-seat key records only its own child's attempt; any other
         # address answers as one that does not exist.
@@ -1202,7 +1225,6 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
     that key's seats did not cut is 404, the same answer as an item the key cannot see —
     the refusal must not say which.
     """
-    authz.require_prd_key_items(db, key, [body.item_id], "an observation")
     try:
         out = fleet_svc.record_observation(
             db, key, item_key=body.item_id, kind=body.kind, branch=body.branch,
@@ -1239,11 +1261,6 @@ def post_seat_launch(body: SeatLaunchIn, db: Session = Depends(get_db),
     """
     if not authz.can_write(db, key.user_id, fleet_svc.project_of_enrolment_code(
             db, body.enrolment_code)):
-        raise HTTPException(404, "no such seat")
-    target = harness_svc.target_for(db, enrolment_code=body.enrolment_code)
-    if target is not None and not authz.prd_key_reaches_attempt(db, key, target):
-        # A key limited to one PRD records a launch only on a seat of that PRD; any other
-        # seat answers as one that does not exist.
         raise HTTPException(404, "no such seat")
     try:
         out = fleet_svc.record_seat_launch(
@@ -1306,13 +1323,6 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     from app.services import keys as keys_svc
     from app.services import push as push_svc
 
-    if body.outcome in (CAP_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES):
-        authz.require_not_prd_key(key, f"a {body.outcome} notice")
-    # A key limited to one PRD names only that PRD's items as open or held, on every shape
-    # of notice: the held set and a capability notice's waiting items are stored as sent.
-    authz.require_prd_key_items(
-        db, key, [o.item for o in body.open_items] + [h.item for h in body.held or []],
-        "a drain notice")
     if body.outcome == CAP_OUTCOME:
         return _post_cap_notice(body, db, key)
     if body.outcome == CAPABILITY_OUTCOME:
@@ -1337,9 +1347,6 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     # The caller's projects, not a box-wide get: a console id such as PRD-2 is
     # shared, and db.get(Prd, id) then returns None (GRPH-2718).
     projects = [body.project_id] if body.project_id else list(writable)
-    # A key limited to one PRD posts that PRD's notice only, on a drain that holds it: the
-    # notice alerts the PRD's owner and replaces the named drain's held set.
-    authz.require_prd_key_drain(db, key, body.drain or "", body.prd or "", projects)
     prd = keys_svc.prd_for_ref(db, (body.prd or "").strip(), projects)
     if prd is None or prd.project_id not in writable \
             or (body.project_id is not None and prd.project_id != body.project_id):
@@ -1377,8 +1384,6 @@ def _post_line_held(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
     if not drain:
         raise HTTPException(422, "drain names the drain a line scope is in")
     writable = authz.key_writable_ids(db, key)
-    # A line is not the PRD of a key limited to one, so that key posts no line notice.
-    authz.require_prd_key_drain(db, key, drain, body.line or "", writable)
     line = keys_svc.find(db, (body.line or "").strip(), "line")
     if not isinstance(line, Line) or line.project_id not in writable \
             or (body.project_id is not None and line.project_id != body.project_id):
@@ -1507,7 +1512,6 @@ def post_watcher_report(body: WatcherReportIn, db: Session = Depends(get_db),
     if body.every <= 0:
         raise HTTPException(422, "every is the watcher's interval in seconds, above zero")
     pid = _watcher_project(db, key, body.project_id)
-    authz.require_not_prd_key(key, "a watcher report")
     row = alerts_svc.record_watcher_report(db, pid, watcher, event, body.every)
     return {"project_id": pid, "watcher": watcher, "event": event, "every": row.every_seconds,
             "reported_at": row.reported_at.isoformat()}
@@ -1536,7 +1540,6 @@ def _post_capability_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> di
     if not drain or not capability:
         raise HTTPException(422, "a capability notice names the drain and the capability")
     pid = _watcher_project(db, key, body.project_id)
-    authz.require_prd_key_drain(db, key, drain, "", authz.key_writable_ids(db, key))
     items = []
     for row in body.open_items:
         if row.item.strip() and row.item.strip() not in items:
@@ -1562,7 +1565,6 @@ def _post_rate_limit_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> di
     if not drain:
         raise HTTPException(422, "a rate-limit notice names the drain")
     pid = _watcher_project(db, key, body.project_id)
-    authz.require_prd_key_drain(db, key, drain, "", authz.key_writable_ids(db, key))
     out = alerts_svc.post_rate_limit_notice(db, pid, drain=drain, text=body.text)
     return {"outcome": RATE_LIMIT_OUTCOME, "drain": drain,
             "alerts": len(out["alerts"]), "cleared": out["cleared"],
@@ -1682,7 +1684,6 @@ def post_unstick(body: UnstickIn, db: Session = Depends(get_db),
         raise HTTPException(422, "drain and reason are required")
     if body.project_id not in authz.key_writable_ids(db, key):
         raise HTTPException(404, "no such project")
-    authz.require_not_prd_key(key, "an unstick seat or alert")
     pid, drain, reason = body.project_id, body.drain.strip(), body.reason.strip()
     wave = fleet_svc.unstick_wave(drain, reason)
     if body.action == "state":
