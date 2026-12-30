@@ -692,4 +692,41 @@ describe("Live rooms (GRPH-2937)", () => {
       await waitFor(() => expect(screen.queryByTestId("rooms-not-updating")).toBeNull());
     });
   });
+  describe("Bot theme on Live", () => {
+    beforeEach(() => window.localStorage.clear());
+    afterEach(() => window.localStorage.clear());
+
+    const shapes = (el: HTMLElement) =>
+      within(el).getAllByTestId("agent-face").map((f) => f.getAttribute("data-shape"));
+
+    it("the header button opens and closes the panel; a vendor's new shape and Reset reach the room faces", async () => {
+      rooms.rooms[0] = room("core", "Core", board([
+        agent("r1", [holding("CORE-2", "review", { status: "review", hold: "review" })],
+          { vendor: "openai", model: "gpt-5" }),
+        agent("b1", [holding("CORE-2", "review", { status: "review", hold: "build" })]),
+      ]));
+      renderLive();
+      const core0 = await roomEl("Core");
+      const core = () => core0;
+      const review = stageCell(core0, "review");
+      // Default: Anthropic square (chip + builder), OpenAI circle (reviewer).
+      expect(shapes(review)).toEqual(["square", "square", "circle"]);
+
+      const btn = screen.getByRole("button", { name: "Bot theme" });
+      expect(btn).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("bot-theme-panel")).toBeNull();
+      fireEvent.click(btn);
+      expect(btn).toHaveAttribute("aria-expanded", "true");
+      fireEvent.change(screen.getByLabelText("Anthropic shape"), { target: { value: "star" } });
+      fireEvent.change(screen.getByLabelText("OpenAI shape"), { target: { value: "diamond" } });
+      await waitFor(() => expect(shapes(stageCell(core(), "review"))).toEqual(["star", "star", "diamond"]));
+
+      fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+      await waitFor(() => expect(shapes(stageCell(core(), "review"))).toEqual(["square", "square", "circle"]));
+
+      fireEvent.click(btn);
+      expect(btn).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("bot-theme-panel")).toBeNull();
+    });
+  });
 });

@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 
 import { LiveBoardSkeleton, PlannerEmpty, PlannerError } from "@/components/planner/PlannerStates";
+import { BotThemePanel } from "@/components/kit/BotThemePanel";
 import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { useReducedMotion } from "@/components/kit/shapes";
@@ -104,6 +105,7 @@ export function LiveView() {
   // the feeds. The shell's sidebar badge and bell observe two of the same reads with their
   // own interval; that is theirs, so what Live draws while paused is a snapshot.
   const [paused, setPaused] = React.useState(false);
+  const [themeOpen, setThemeOpen] = React.useState(false);
   const { data, isLoading, isError, refetch } = useLive(activeId, user, paused);
   const { data: fleet } = useFleet(activeId, paused);
   const fleetTo = config?.hosted_mode && active?.tag
@@ -240,12 +242,27 @@ export function LiveView() {
               {/* Under reduced motion nothing travels; the control says so. */}
               {reduced && <span className="ml-1.5 text-faint">Motion is off</span>}
             </button>
+            <button
+              type="button"
+              aria-expanded={themeOpen}
+              aria-controls="live-bot-theme"
+              onClick={() => setThemeOpen((o) => !o)}
+              className="rounded-lg border border-control px-2.5 py-1 text-[12px] text-muted hover:border-control-hover hover:text-fg-2"
+            >
+              Bot theme
+            </button>
             <Link to={fleetTo} className="text-body text-muted hover:text-fg-2">
               Fleet
             </Link>
           </div>
         }
       />
+
+      {themeOpen && (
+        <div id="live-bot-theme" className="flex-none border-b border-line px-5 py-3">
+          <BotThemePanel />
+        </div>
+      )}
 
       {view === "agents" && board?.online_truncated && (
         <div
