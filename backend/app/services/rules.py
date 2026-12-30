@@ -526,6 +526,10 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "there is refused, naming the open one so the asker depends on it. The same subject "
          "in another project is a separate question.",
          "enforced", _src("app/services/items.py", "SubjectOpen"), "code", risk="standard"),
+    Rule("decision.question_names_issue", "build", "A new question names its issue",
+         "A new question says what the issue is, and a recommendation from the asker carries a "
+         "reason and one of the options or its own text; otherwise it is refused saying what to add.",
+         "enforced", _src("app/mcp_server.py", "tool_create_item"), "code", risk="standard"),
     Rule("decision.subject_names_project", "build", "A question with a subject names its project",
          "A key that can see several projects names the project when it files a question with "
          "a subject.",
