@@ -1368,9 +1368,10 @@ function ModelStep({
   const [result, setResult] = React.useState<{ status: SetupStatus; text: string } | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
-  // saveModelCredential inserts a row on every call. Remember the input that already
-  // stored so Next does not insert it again; an edit no longer matches.
-  const savedInput = React.useRef<{ claude: string; ollama: string }>({ claude: "", ollama: "" });
+  // Test call and Probe each select their own credential. Keep both IDs so Next
+  // can switch back to an unchanged input without inserting another row.
+  const saved = React.useRef<Partial<Record<"anthropic" | "ollama", { value: string; id: string }>>>({});
+  const activeId = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     const first: ModelChoice[] = defaultChoice ? [DEFAULT_CHOICE] : [];
@@ -1394,15 +1395,26 @@ function ModelStep({
     ]);
   }
 
-  /** Save the credential, point this project at it, and report what the server answered. */
-  async function save(kind: "ollama" | "anthropic", body: { base_url?: string; api_key?: string }): Promise<boolean> {
+  /** Test and Probe store a fresh credential. Next can reuse a matching one. */
+  async function save(kind: "ollama" | "anthropic", value: string, action: "test" | "next"): Promise<boolean> {
+    const previous = saved.current[kind];
+    const existing = action === "next" && previous?.value === value ? previous : undefined;
+    if (existing && existing.id === activeId.current) return true;
+
     setBusy(true);
     setError("");
-    setResult({ status: "pending", text: kind === "ollama" ? "Probing…" : "Testing…" });
+    setResult({ status: "pending", text: existing ? "Selecting model…" : kind === "ollama" ? "Probing…" : "Testing…" });
     try {
+      if (existing) {
+        await api.setProjectCredential(projectId, { credential_id: existing.id });
+        activeId.current = existing.id;
+        await refreshModel();
+        return true;
+      }
+      const body = kind === "anthropic" ? { api_key: value } : { base_url: value };
       const created = await saveModelCredential(projectId, kind, body);
-      if (kind === "anthropic") savedInput.current.claude = body.api_key ?? "";
-      else savedInput.current.ollama = body.base_url ?? "";
+      saved.current[kind] = { value, id: created.id };
+      activeId.current = created.id;
       await refreshModel();
       if (created.state === "valid") {
         setResult({ status: "done", text: "Answered. Saved and set for this project." });
@@ -1430,21 +1442,12 @@ function ModelStep({
   async function next() {
     setError("");
     // A key or address typed but not yet saved must not be dropped by Next.
-    // Test call and Probe already stored this input; saving it again inserts another row.
     if (choice === "claude" && claudeKey.trim()) {
-      const key = claudeKey.trim();
-      if (savedInput.current.claude !== key) {
-        if (!(await save("anthropic", { api_key: key }))) return;
-      }
-      onDone();
+      if (await save("anthropic", claudeKey.trim(), "next")) onDone();
       return;
     }
     if (choice === "ollama" && ollamaUrl.trim() && ollamaUrl !== ollamaDefault) {
-      const url = normalizeAddress(ollamaUrl);
-      if (savedInput.current.ollama !== url) {
-        if (!(await save("ollama", { base_url: url }))) return;
-      }
-      onDone();
+      if (await save("ollama", normalizeAddress(ollamaUrl), "next")) onDone();
       return;
     }
     if (harnessName(choice) && choice !== servingHarness) {
@@ -1510,7 +1513,7 @@ function ModelStep({
           {chat.source === "fallback" && " (fallback)"}
         </p>
       )}
-      <fieldset className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+      <fieldset disabled={busy} className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
         <legend className="sr-only">Model</legend>
         {defaultChoice && (
           <Choice
@@ -1655,7 +1658,7 @@ function ModelStep({
               variant="outline"
               type="button"
               disabled={!ollamaUrl.trim() || busy || !projectId}
-              onClick={() => save("ollama", { base_url: normalizeAddress(ollamaUrl) })}
+              onClick={() => save("ollama", normalizeAddress(ollamaUrl), "test")}
             >
               Probe
             </Button>
@@ -1685,7 +1688,7 @@ function ModelStep({
               variant="outline"
               type="button"
               disabled={!claudeKey.trim() || busy || !projectId}
-              onClick={() => save("anthropic", { api_key: claudeKey.trim() })}
+              onClick={() => save("anthropic", claudeKey.trim(), "test")}
             >
               Test call
             </Button>

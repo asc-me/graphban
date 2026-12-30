@@ -875,6 +875,7 @@ describe("step ① posture check (GRPH-1365)", () => {
       await screen.findByRole("heading", { name: "Pick a model" });
       await user.click(screen.getByRole("radio", { name: /Cloud/ }));
       await screen.findByLabelText("Anthropic API key");
+      return user;
     }
 
     it("GRPH-3366: a key typed and left to Next is saved, not dropped", async () => {
@@ -957,6 +958,39 @@ describe("step ① posture check (GRPH-1365)", () => {
       expect(input).toBeDisabled();
       finishSave();
       await waitFor(() => expect(input).not.toBeInTheDocument());
+    });
+
+    it.each([
+      { first: "claude", second: "ollama", open: toClaudeCard, other: /Ollama/, back: /Cloud/ },
+      { first: "ollama", second: "claude", open: toOllamaCard, other: /Cloud/, back: /Ollama/ },
+    ])("GRPH-3366: Next reselects $first after saving both providers", async ({ first, second, open, other, back }) => {
+      srv.posture = GOOD;
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.createCredential).mockClear()
+        .mockResolvedValueOnce({ id: first, state: "valid" })
+        .mockResolvedValueOnce({ id: second, state: "valid" });
+      vi.mocked(api.setProjectCredential).mockClear();
+      const user = await open();
+      const saveClaude = async () => {
+        await user.type(screen.getByLabelText("Anthropic API key"), "sk-ant-first");
+        await user.click(screen.getByRole("button", { name: "Test call" }));
+        await screen.findByText(/Answered\. Saved and set/);
+      };
+      const saveOllama = async () => {
+        const url = screen.getByLabelText("Ollama URL");
+        await user.clear(url);
+        await user.type(url, "http://gpu-box:11434");
+        await user.click(screen.getByRole("button", { name: "Probe" }));
+        await screen.findByText(/Answered\. Saved and set/);
+      };
+      await (first === "claude" ? saveClaude() : saveOllama());
+      await user.click(screen.getByRole("radio", { name: other }));
+      await (first === "claude" ? saveOllama() : saveClaude());
+      await user.click(screen.getByRole("radio", { name: back }));
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await waitFor(() => expect(screen.queryByText("Pick a model")).not.toBeInTheDocument());
+      expect(api.createCredential).toHaveBeenCalledTimes(2);
+      expect(api.setProjectCredential).toHaveBeenLastCalledWith("core", { credential_id: first });
     });
 
     it("GRPH-3366: Probe then Next stores a custom Ollama URL once", async () => {
