@@ -26,6 +26,8 @@ emit in `meter`; the 19% test fails.
 
 GRPH-3384, at the foot of the file: stop sending `If-None-Match` (drop the two `-H` lines,
 in `github_pulls._get` and `github_budget._argv`) and the charged-call counts fail.
+Skip `_conditional_body` or `_usable_listing` and a stored body of '{' or a listing
+limit of "oops" errors or stays conditional instead of a full read.
 """
 from __future__ import annotations
 
@@ -476,6 +478,29 @@ def test_a_damaged_or_missing_store_is_a_full_read(monkeypatch, tmp_path: Path, 
     assert len(gh.charged) == 4
 
 
+def test_a_stored_body_that_is_not_the_payload_is_a_full_read(monkeypatch, tmp_path: Path):
+    """The outer JSON and the ETag survive; the body is '{'. That must not be sent
+    conditionally: a 304 would answer with '{' and the read would fail instead of asking."""
+    repo = _checkout(tmp_path / "a")
+    gh = EtagGh([7])
+    monkeypatch.setattr(subprocess, "run", gh)
+    want = _read(repo, 7)
+    files = list(github_etags.root().glob("*/*.json"))
+    assert files
+    for path in files:
+        record = json.loads(path.read_text())
+        assert record["entry"]["etag"]
+        record["entry"]["body"] = "{"
+        path.write_text(json.dumps(record))
+    _new_process()
+    github_rate._budget.identity = "octocat"
+    gh.charged.clear()
+    gh.calls.clear()
+    assert _read(repo, 7) == want
+    assert len(gh.charged) == 4
+    assert not any("If-None-Match" in arg for call in gh.calls for arg in call)
+
+
 def test_the_store_holds_no_token_and_only_its_owner_reads_it(monkeypatch, tmp_path: Path):
     repo = _checkout(tmp_path / "a")
     monkeypatch.setenv("GH_TOKEN", "ghs_SECRET-IN-ENV")
@@ -534,6 +559,24 @@ def _listing(repo: Path, gh: ListingGh, kind: str) -> list[dict]:
     rows, line = github_budget.listing(repo, kind, "number,title,state", 800, run=gh)
     assert rows is not None and line == ""
     return rows
+
+
+def test_a_listing_whose_stored_limit_is_not_a_number_is_a_full_read(tmp_path: Path):
+    """`limit: "oops"` used to raise ValueError in `listing` before GitHub was asked."""
+    repo = _checkout(tmp_path / "a")
+    gh = ListingGh(800)
+    assert len(_listing(repo, gh, "all")) == 800
+    files = list(github_etags.root().glob("*/*.json"))
+    assert files
+    for path in files:
+        record = json.loads(path.read_text())
+        record["entry"]["limit"] = "oops"
+        path.write_text(json.dumps(record))
+    _new_process()
+    github_rate._budget.identity = "octocat"
+    gh.charged.clear()
+    assert len(_listing(repo, gh, "all")) == 800
+    assert gh.charged == list(range(1, 9))
 
 
 @pytest.mark.parametrize("restart", [False, True])

@@ -74,7 +74,9 @@ and the summary says what to install.
 
 **Unchanged PRs cost nothing to re-read (GRPH-3384).** The drain's REST reads send the last
 ETag (`If-None-Match`), and a 304, which GitHub does not charge, is answered from the stored
-body. A stored body is never used without asking. The answers are kept under
+body. A stored body is never used without asking. A body that is not the JSON that
+endpoint returns, or a listing whose stored limit is not a number, is not sent
+conditionally: the read is full, and it does not raise. The answers are kept under
 `~/.graphban/github-reads` (`GRAPHBAN_HOME`), owner-only and at most 64 MB, so a restart and
 the other drains of that repository on the host use them; they are keyed by GitHub identity
 and repository, and hold no token. Deleting the directory costs one full read. When page 1 of

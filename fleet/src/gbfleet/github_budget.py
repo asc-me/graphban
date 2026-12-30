@@ -549,6 +549,42 @@ def _number(row: dict):
     return row.get("number")
 
 
+def _usable_page(page) -> dict | None:
+    """A later page worth a conditional read, or None when that stored page is damaged."""
+    if not isinstance(page, dict):
+        return None
+    rows, etag = page.get("rows"), page.get("etag")
+    if (not isinstance(rows, list) or not isinstance(etag, str) or not etag
+            or not isinstance(page.get("more"), bool) or not isinstance(page.get("full"), bool)):
+        return None
+    return page
+
+
+def _usable_listing(cached, limit: int) -> dict | None:
+    """A stored listing this read may trust.
+
+    A limit that is not a number, or any other field the walk reads, is damage: the
+    caller asks GitHub in full. It must not raise before that ask."""
+    if not isinstance(cached, dict) or not isinstance(cached.get("rows"), list):
+        return None
+    try:
+        kept = int(cached.get("limit") or 0)
+    except (TypeError, ValueError):
+        return None
+    if kept < limit:
+        return None
+    etag = cached.get("etag")
+    if etag is not None and not isinstance(etag, str):
+        return None
+    seen = cached.get("seen") or {}
+    pages = cached.get("pages") or {}
+    if not isinstance(seen, dict) or not isinstance(pages, dict):
+        return None
+    if any(_usable_page(page) is None for page in pages.values()):
+        return None
+    return cached
+
+
 def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 120.0):
     """`(rows, rate-limit line)`.
 
@@ -566,10 +602,7 @@ def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 1
 
     name = f"listing:{kind}"
     key = (github_etags.identity(), _repo_key(repo), kind)
-    cached = _listings.get(key) or github_etags.load(repo, name)
-    if not (cached and isinstance(cached.get("rows"), list)
-            and int(cached.get("limit") or 0) >= limit):
-        cached = None
+    cached = _usable_listing(_listings.get(key) or github_etags.load(repo, name), limit)
     etag = cached.get("etag") if cached else None
     if kind == "open" and cached and cached.get("pages"):
         etag = None  # a PR closed on a later page leaves page 1 as it was
@@ -595,7 +628,8 @@ def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 1
             more = False
         while more and number < cap:
             number += 1
-            old = (cached.get("pages") or {}).get(str(number)) if cached else None
+            old = (_usable_page((cached.get("pages") or {}).get(str(number)))
+                   if cached else None)
             nxt = _fetch(repo, kind, number, old["etag"] if old else None, run, timeout)
             if nxt.not_modified and old:
                 nxt.rows, nxt.etag, nxt.more = old["rows"], old["etag"], old["more"]
