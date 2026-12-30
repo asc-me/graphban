@@ -865,6 +865,21 @@ def diagram_type(body: str | None) -> str:
     return first or "freeform"
 
 
+def diagram_types(body: str | None) -> list[dict]:
+    """One `{block, type}` per diagram block in body order (GRPH-3274), `block` counting
+    from 1 as `diagram_problems` does. `type` is the type the block is listed under: its
+    tag when that fits, else `freeform` / `mind-map` (the same reading as `diagram_type`)."""
+    out: list[dict] = []
+    position = 0
+    for fence in _fences(body or ""):
+        if fence.lang not in DIAGRAM_LANGS:
+            continue
+        position += 1
+        drawing, tag, idea_only, _ = _classify_block(fence.lang, fence.inner)
+        out.append({"block": position, "type": _listed_type(drawing, tag) if idea_only else tag})
+    return out
+
+
 def idea_only_blocks(body: str | None) -> list[dict]:
     """One `{block, lang, drawing, tag, reason}` per diagram block that can never be a spec,
     in body order (GRPH-3262). `block` counts diagram blocks from 1, as `diagram_problems`

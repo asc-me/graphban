@@ -467,7 +467,8 @@ CORE_TOKENS = 9878  # GRPH-3345: -11, create_item gains issue + recommended + re
 # prd 3919 -> 3959 (GRPH-3269, merged onto GRPH-3299): `put_document` gains `accept`,
 # `accepted_by` and `commit` (accepting an idea as built). The whole bill is this tier;
 # CORE_TOKENS does not move. MEASURED_TOKENS 21206 -> 21247 with it.
-TIER_TOKENS = {"prd": 3959, "codegraph": 1819, "fleet": 2302, "misc": 3328}
+# prd 3959 -> 3961 (GRPH-3274): `get_document` description names spec slug[@1.0].
+TIER_TOKENS = {"prd": 3961, "codegraph": 1819, "fleet": 2302, "misc": 3328}
 # misc 3329 -> 3328: `propose_rule` says a `change` may loosen, paid inside its description.
 # misc 3113 -> 3317 (GRPH-3107): `recommend_ruling`, the arbiter's recommendation.
 # misc 2975 -> 3114 (GRPH-3048): `request_review`. 3114 -> 3113 (GRPH-3049): `summary`, a
