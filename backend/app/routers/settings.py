@@ -21,16 +21,19 @@ from __future__ import annotations
 import dataclasses
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app import errors
+from app.errors import Refused
 from app.config import settings
 from app.db import get_db
 from app.models import Installation, User
+from app.security.apikey import is_api_key
 from app.security.deps import get_current_user
+from app.services import arbiter_config, code_sync
 from app.services import events as events_svc
 from app.services import github_app, gitlab, installation_sync, logexport, origin_app
 from app.services import linear as linear_svc
@@ -748,3 +751,58 @@ def rotate_gitlab_token(installation_id: str, body: GitLabRotateIn,
                                  "fingerprint": row.token_fingerprint})
     db.commit()
     return installation_sync.catalog_view(db)
+
+
+# ---- the arbiter: one setting for the server (GRPH-3424, GRPH-P163) ----
+
+ARBITER_KEY_RULE = "settings.arbiter_person_only"
+ARBITER_ADMIN_RULE = "settings.arbiter_needs_box_admin"
+
+
+class ArbiterSettingIn(BaseModel):
+    """Every field optional; one left out is left as it is."""
+    on: bool | None = None
+    model: str | None = Field(default=None, max_length=200)
+    max_running: int | None = Field(default=None, ge=1, le=100)
+
+
+def _arbiter_setting_out(db: Session, user: User) -> dict:
+    return {**arbiter_config.read(db), "can_change": code_sync.is_box_admin(db, user)}
+
+
+@router.get("/arbiter")
+def get_arbiter_setting(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """The server's arbiter setting: `{on, model, max_running, can_change}`. A signed-in person."""
+    return _arbiter_setting_out(db, user)
+
+
+@router.put("/arbiter")
+def put_arbiter_setting(
+    body: ArbiterSettingIn,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Change the server's arbiter setting. A server admin who is signed in only: an API key
+    (`settings.arbiter_person_only`) and any other person (`settings.arbiter_needs_box_admin`)
+    are refused and nothing changes. Each change writes a `set_arbiter_setting` event."""
+    bearer = authorization.split(" ", 1)[1] if authorization and \
+        authorization.lower().startswith("bearer ") else ""
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(403, "changing the server's arbiter setting is a person's act: an API key "
+                      "cannot do it", rule_id=ARBITER_KEY_RULE,
+                      hint="a server admin does it from the settings page")
+    user = get_current_user(request=request, authorization=authorization, db=db)
+    if not code_sync.is_box_admin(db, user):
+        raise Refused(403, "only a server admin can change the arbiter setting",
+                      rule_id=ARBITER_ADMIN_RULE,
+                      hint="ask the server's operator, or an owner/admin of one of their projects")
+    if body.on is None and body.model is None and body.max_running is None:
+        raise HTTPException(422, "send `on`, `model`, `max_running` or any of them")
+    before, after = arbiter_config.write(db, on=body.on, model=body.model,
+                                         max_running=body.max_running)
+    if before != after:
+        events_svc.record_user(db, user, action="set_arbiter_setting", target_type="instance",
+                               target_id="arbiter", meta={"from": before, "to": after})
+    return _arbiter_setting_out(db, user)

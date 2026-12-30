@@ -221,7 +221,7 @@ def test_an_api_key_cannot_turn_the_arbiter_on(client, auth, db):
         assert r.status_code == 403, r.text
         assert "project.arbiter_person_only" in r.text
     db.expire_all()
-    assert db.get(Project, "core").arbiter_on is False
+    assert db.get(Project, "core").arbiter_mode == "follow"
 
 
 def test_the_arbiter_is_off_until_an_owner_or_admin_turns_it_on(client, auth, db):

@@ -32,6 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Agent, ApiKey, Item, Project, Ruling
+from app.services import arbiter_config
 from app.services import waits as waits_svc
 
 KINDS = ("recommend", "decline")
@@ -583,8 +584,8 @@ def wanted(db: Session, project_id: str) -> list[dict]:
 
 def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
     """The project's arbiter switch and, while it is on, the questions wanted now."""
-    on = bool(project.arbiter_on)
-    return {"project_id": project.id, "on": on, "can_change": can_change,
+    on = arbiter_config.arbiter_is_on(db, project)
+    return {"project_id": project.id, "on": on, "mode": project.arbiter_mode, "can_change": can_change,
             # GRPH-3200: may the default child search for industry standards. A watcher that
             # reads no such field grants no web tool.
             "standards": bool(project.arbiter_standards),
