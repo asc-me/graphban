@@ -9707,7 +9707,7 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         raise ObservationError(422, "an observation names an item")
     stored = keys_svc.resolve_item(db, named)
     item = db.get(Item, stored) if stored else None
-    if item is None or not authz.can_write(db, api_key.user_id, item.project_id):
+    if item is None or item.project_id not in authz.key_writable_ids(db, api_key):
         raise ObservationError(404, "no such item")
     if not _wave_cut_item(db, api_key, item):
         raise ObservationError(404, "no such item")

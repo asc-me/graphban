@@ -434,7 +434,8 @@ def run_review_checks(project_id: str | None = None, db: Session = Depends(get_d
     pid = project_id or getattr(key, "project_id", None)
     if not pid:
         raise HTTPException(422, "name a project_id")
-    authz.require_writable(db, key.user_id, pid)
+    if pid not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "project not found")
     rows = harness_svc.check_reviews(db, pid)
     db.commit()
     return {"checks": rows}
