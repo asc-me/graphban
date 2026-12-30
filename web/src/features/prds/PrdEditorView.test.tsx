@@ -25,6 +25,10 @@ const mocks = vi.hoisted(() => ({
   specLibrary: vi.fn(),
   updatePrd: vi.fn(),
   decomposePrd: vi.fn(),
+  specPrd: vi.fn(),
+  closeReport: vi.fn(),
+  myMemberships: vi.fn(),
+  answerSpecLive: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -43,6 +47,10 @@ vi.mock("@/lib/api", () => ({
     specLibrary: mocks.specLibrary,
     updatePrd: mocks.updatePrd,
     decomposePrd: mocks.decomposePrd,
+    specPrd: mocks.specPrd,
+    closeReport: mocks.closeReport,
+    myMemberships: mocks.myMemberships,
+    answerSpecLive: mocks.answerSpecLive,
   },
 }));
 
@@ -123,6 +131,7 @@ beforeEach(() => {
   Object.values(mocks).forEach((m) => m.mockReset());
   mocks.prdRenumbers.mockResolvedValue([]);
   mocks.specLibrary.mockResolvedValue({ prds: [], preamble: null, documents: [], conflict_ids: [], documents_other: [] });
+  mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
 });
 
 describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
@@ -267,5 +276,82 @@ describe("Fill gaps failure (GRPH-3372)", () => {
     await openTab("Coverage");
     await userEvent.setup().click(await screen.findByRole("button", { name: /Fill 1 gap/ }));
     expect(await screen.findByTestId("fill-gaps-error")).toHaveTextContent("section S3 has no acceptance");
+  });
+});
+
+describe("PRD page asks whether a closed PRD's spec versions are live (GRPH-3388)", () => {
+  const spec = (over: Record<string, unknown> = {}) => ({
+    project: "core", slug: "auth-flow", relation: "changes", base: null, version: "1.0",
+    live_version: "1.0", behind: 0, live: false, ...over,
+  });
+  function setup(opts: { deferred?: boolean; specs?: unknown[] } = {}) {
+    const deferred = opts.deferred ?? true;
+    mocks.specPrd.mockResolvedValue({
+      prd_id: "GRPH-P103", status: "closed", version: "v1.0", content_hash: "h", baseline_hash: "b",
+      baseline_version: "v1.0", design_set: null, specs: opts.specs ?? [spec()],
+    });
+    mocks.closeReport.mockResolvedValue({
+      governed: true, original_version: "v1.0", sections: [], dropped: [], expanded_scope: [],
+      added_after_approval: [],
+      closed: { closed_at: "x", closed_by: "user:1", mode: "m", baseline_version: "v1.0", verdict: "", disclosure: null,
+        dispositions: deferred ? [{ section: "S2", disposition: "deferred", target: null, reason: "later" }] : [] },
+    });
+  }
+
+  it("answering live posts the answer and refreshes the state", async () => {
+    setup();
+    mocks.answerSpecLive.mockResolvedValue([]);
+    await show("closed");
+    const row = await screen.findByTestId("spec-live-row");
+    expect(row).toHaveTextContent("auth-flow@1.0");
+    // After the answer the server reports the version live.
+    mocks.specPrd.mockResolvedValue({
+      prd_id: "GRPH-P103", status: "closed", version: "v1.0", content_hash: "h", baseline_hash: "b",
+      baseline_version: "v1.0", design_set: null, specs: [spec({ live: true })],
+    });
+    await userEvent.setup().click(within(row).getByRole("button", { name: "Mark live" }));
+    expect(mocks.answerSpecLive).toHaveBeenCalledWith("GRPH-P103", { "auth-flow@1.0": true });
+    await waitFor(() => expect(screen.queryByTestId("spec-live")).toBeNull());
+  });
+
+  it("does not ask for an open PRD", async () => {
+    setup();
+    await show("approved");
+    await waitFor(() => expect(mocks.specPrd).toHaveBeenCalled());
+    expect(screen.queryByTestId("spec-live")).toBeNull();
+  });
+
+  it("does not ask when nothing was deferred", async () => {
+    setup({ deferred: false });
+    await show("closed");
+    await waitFor(() => expect(mocks.closeReport).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId("spec-live")).toBeNull();
+  });
+
+  it("does not ask about a version already live or superseded", async () => {
+    setup({ specs: [spec({ live: true }), spec({ slug: "old", version: "1.0", live_version: "2.0" })] });
+    await show("closed");
+    await waitFor(() => expect(mocks.closeReport).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId("spec-live")).toBeNull();
+  });
+
+  it("shows a refusal in words beside the question", async () => {
+    setup();
+    mocks.answerSpecLive.mockRejectedValue(new Error(JSON.stringify({ detail: "auth-flow@1.0 is not a version GRPH-P103 produced" })));
+    await show("closed");
+    const row = await screen.findByTestId("spec-live-row");
+    await userEvent.setup().click(within(row).getByRole("button", { name: "Mark live" }));
+    expect(await within(row).findByRole("alert")).toHaveTextContent("is not a version GRPH-P103 produced");
+  });
+
+  it("shows the state and no controls without write access", async () => {
+    setup();
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "read" }]);
+    await show("closed");
+    const row = await screen.findByTestId("spec-live-row");
+    expect(row).toHaveTextContent("approved, not live");
+    expect(within(row).queryByRole("button")).toBeNull();
   });
 });

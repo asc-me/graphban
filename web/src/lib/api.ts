@@ -1678,6 +1678,13 @@ export const api = {
   // why it is the spine of the reviewer view: a section a rebaseline removed does not
   // exist in the governing one, so no other surface can show it was cut.
   closeReport: (id: string) => request<CloseReport>(`/prds/${id}/close-report`),
+  /** GRPH-3388: a person says a version a closed PRD produced is live. The server stores only a
+   *  true answer, so the page offers "Mark live" and never asks a question it cannot record. */
+  answerSpecLive: (id: string, answers: Record<string, boolean>) =>
+    request<unknown>(`/prds/${encodeURIComponent(id)}/spec-live`, {
+      method: "POST",
+      body: JSON.stringify({ answers }),
+    }),
   prdCompleteness: (id: string) => request<PrdCompleteness>(`/prds/${id}/completeness`),
   prdEvidence: (id: string) => request<EvidenceRollup>(`/prds/${id}/evidence`),
   auditCoverage: (id: string) => request<AuditCoverage>(`/prds/${id}/audit-coverage`),
@@ -2339,6 +2346,20 @@ export interface SpecPrdFacts {
   baseline_hash: string | null;
   baseline_version: string | null;
   design_set: SpecDesignSet | null;
+  /** The spec versions this PRD's approval produced or relied on (GRPH-3261). */
+  specs?: SpecPrdSpec[];
+}
+
+export interface SpecPrdSpec {
+  project: string;
+  slug: string;
+  relation: "changes" | "relies";
+  base: string | null;
+  version: string | null;
+  live_version: string | null;
+  behind: number;
+  /** Whether the spec's newest locked version is live. */
+  live: boolean;
 }
 
 export interface SpecScreen {

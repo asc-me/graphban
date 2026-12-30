@@ -18,7 +18,7 @@ import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
 import { lineDiff } from "@/lib/diff";
 import { Markdown } from "@/lib/markdown";
 import { publicApi } from "@/lib/publicApi";
-import { keys, useDismissPrdRenumber, useGrillState, useIntentDiff, useItems, usePrd, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
+import { keys, useDismissPrdRenumber, useGrillState, useIntentDiff, useItems, useCloseReport, usePrd, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
 import { useProjectCtx } from "@/features/ProjectContext";
 import type { BrokenCitation, Item, PrdStatus, PrdVersion, PrototypeVerdictOut } from "@/lib/types";
 
@@ -28,7 +28,7 @@ import { PRD_SETTABLE_STATUSES, PRD_STATUS_META, prdStatusMeta } from "./meta";
 import { ApprovalEval } from "./ApprovalEval";
 import { ApprovedIsEarned, GrillProgress } from "./GrillProgress";
 import { PrdRequestsPanel } from "./PrdRequests";
-import { useOpenAtHeading } from "./SpecReaderView";
+import { useCanWriteProject, useOpenAtHeading } from "./SpecReaderView";
 import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
@@ -201,6 +201,7 @@ export function PrdEditorView() {
       </ReaderHeader>
 
       <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
+      {closed && <SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} />}
       {diagramLocked && <RebaselineAction prdId={id} onDone={refresh} />}
       <RenumberNotice
         notices={renumbers}
@@ -409,6 +410,63 @@ function SpecFactsBand({ status, facts, closed }: { status: PrdStatus; facts?: i
       )}
       {closed && <span data-testid="closed-line">A closed PRD takes no edits. Changes after the close become a new PRD.</span>}
       {facts?.design_set && <DesignSetSummary ds={facts.design_set} />}
+    </div>
+  );
+}
+
+/** GRPH-3388: a PRD closed with deferred work leaves each version it produced approved until a
+ *  person says it is live. Only "Mark live" is offered: the server stores a true answer and
+ *  nothing for false, so a "not live" reply could not be told from no reply. Leaving a version
+ *  alone is the not-live answer. A version already live, or one a newer lock superseded, is not
+ *  asked about. Without write access the state shows and the controls do not. */
+function SpecLivePanel({ prdId, projectId, facts, onAnswered }: {
+  prdId: string; projectId: string; facts?: import("@/lib/api").SpecPrdFacts; onAnswered: () => void;
+}) {
+  const { data: report } = useCloseReport(prdId);
+  const canWrite = useCanWriteProject(projectId);
+  const [err, setErr] = React.useState<Record<string, string>>({});
+  const [busy, setBusy] = React.useState("");
+  const deferred = !!report?.closed?.dispositions?.some((d) => d.disposition === "deferred");
+  if (!deferred) return null;
+  const waiting = (facts?.specs ?? []).filter(
+    (s) => s.relation === "changes" && s.version && !s.live && s.live_version === s.version);
+  if (!waiting.length) return null;
+
+  async function markLive(key: string) {
+    setBusy(key);
+    setErr((e) => ({ ...e, [key]: "" }));
+    try {
+      await api.answerSpecLive(prdId, { [key]: true });
+      onAnswered();
+    } catch (e) {
+      setErr((m) => ({ ...m, [key]: errText(e) }));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return (
+    <div className="flex-none border-b border-line px-5 py-2 text-small" data-testid="spec-live">
+      <div className="text-muted">
+        This PRD closed with work deferred. These versions stay approved until a person marks them live.
+      </div>
+      <ul className="mt-1 space-y-1">
+        {waiting.map((s) => {
+          const key = `${s.slug}@${s.version}`;
+          return (
+            <li key={key} className="flex flex-wrap items-center gap-2" data-testid="spec-live-row">
+              <span className="font-mono text-[11px]">{key}</span>
+              <span className="text-muted">approved, not live</span>
+              {canWrite && (
+                <Button size="sm" variant="outline" disabled={busy === key} onClick={() => markLive(key)}>
+                  Mark live
+                </Button>
+              )}
+              {err[key] && <span role="alert" className="text-red-500" data-testid="spec-live-error">{err[key]}</span>}
+            </li>
+          );
+        })}
+      </ul>
     </div>
   );
 }
