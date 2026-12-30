@@ -6,8 +6,12 @@ from app.security import apikey as apikey_mod
 
 
 def _mint(client, auth, project_id, origin="quickstart"):
-    r = client.post("/api/api-keys", json={"name": "alex-mbp", "project_id": project_id,
-                                           "origin": origin}, headers=auth)
+    # start.sh / graphban init mint with origin omitted (NULL). Sending origin=None
+    # is the same row; omitting the field matches that mint.
+    body = {"name": "alex-mbp", "project_id": project_id}
+    if origin is not None:
+        body["origin"] = origin
+    r = client.post("/api/api-keys", json=body, headers=auth)
     assert r.status_code == 201, r.text
     return r.json()
 
@@ -86,10 +90,13 @@ def test_inactive_key_row_leaves_it_unticked(client, auth):
     assert _connect(client, auth, pid)["status"] == "pending"
 
 
-@pytest.mark.parametrize("origin", ["quickstart", "gban_setup", "web", "fleet"])
+@pytest.mark.parametrize("origin", ["quickstart", "gban_setup", "web", "fleet", None])
 def test_a_used_live_key_of_any_origin_ticks_it_with_a_last_call(client, auth, origin):
-    pid = _proj(client, auth, f"ConnO-{origin}")
+    # None is start.sh / graphban init: bootstrap.generate_api_key omits origin.
+    # A filter that drops NULL would still pass the four named origins.
+    pid = _proj(client, auth, f"ConnO-{origin or 'null'}")
     key = _mint(client, auth, pid, origin=origin)
+    assert key["origin"] == origin
     _call(client, key["plaintext"])
     step = _connect(client, auth, pid)
     assert step["status"] == "done" and step["proof"] == "first_call"
