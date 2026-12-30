@@ -207,6 +207,29 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(build.queryByTestId("hand-off")).toBeNull();
   });
 
+  it("a ticket's face is coloured by its issue type, not the holder's model (GRPH-3403)", async () => {
+    rooms.rooms[0] = room("core", "Core", board([
+      agent("b1", [
+        holding("CORE-1", "build", { kind: "fix" }),
+        holding("CORE-2", "build", { kind: "feature" }),
+        holding("CORE-3", "build", { kind: "chore" }),
+      ]),
+    ]));
+    renderLive();
+    const core = await roomEl("Core");
+    const build = within(stageCell(core, "build"));
+    const faceOf = (id: string) => {
+      const chip = build.getAllByTestId("room-ticket").find((el) => el.getAttribute("data-ticket") === id)!;
+      return within(chip).getAllByTestId("agent-face")[0];
+    };
+    expect(faceOf("CORE-1").getAttribute("data-fill")).toBe("issue:bug");
+    expect(faceOf("CORE-2").getAttribute("data-fill")).toBe("issue:feature");
+    const chore = faceOf("CORE-3");
+    expect(within(chore).getByTestId("agent-face-shape")).toHaveAttribute("fill", "var(--color-faint)");
+    // The shape still follows the holder's family.
+    expect(faceOf("CORE-1").getAttribute("data-shape")).toBe("square");
+  });
+
   it("a ticket at Review hands off from its builder to the agent holding the review claim", async () => {
     // The reviewer's row comes first: the builder is still the holder and the reviewer the
     // far side of the Hand-off, on one chip.
