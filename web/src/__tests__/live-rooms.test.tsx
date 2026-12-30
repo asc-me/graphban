@@ -185,6 +185,39 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(core.getByTestId("queue-backlog")).toHaveTextContent("1 in backlog");
   });
 
+  it("labels the stage number as agents working, separately from the ticket total (GRPH-3404)", async () => {
+    const u = (id: string, stage: LiveStage, status: string) => ({
+      id, title: `t ${id}`, status, stage, blocked: false, question_state: null,
+      sort_order: 0, number: Number(id.split("-")[1]), kind: "feature", prd: null, line: null,
+    });
+    // Plan has two waiting tickets and no agent working there, so the stage number and
+    // the ticket total cannot be the same figure.
+    rooms = {
+      served_at: "2026-12-25T12:00:10Z", project_id: "core",
+      rooms: [{
+        ...room("core", "Core", board([], {
+          stages: LIVE_STAGES.map((stage) => ({ stage, agents: 0 })),
+        })),
+        unheld: {
+          cap: 8,
+          tickets: [u("CORE-2", "plan", "next"), u("CORE-3", "plan", "next")],
+          totals: { plan: { total: 2, backlog: 0 } },
+        },
+      }],
+    };
+    renderLive();
+    const core = await roomEl("Core");
+    expect(core.getByText("Number above each stage: agents working there")).toBeInTheDocument();
+    const planStrip = core.getAllByTestId("stage-cell").find((c) => c.getAttribute("data-stage") === "plan")!;
+    expect(within(planStrip).getByTestId("stage-count")).toHaveTextContent("0");
+    const plan = within(stageCell(core, "plan"));
+    expect(plan.getByText("CORE-2")).toBeInTheDocument();
+    expect(plan.getByText("CORE-3")).toBeInTheDocument();
+    fireEvent.click(core.getByText("Open Core"));
+    const queue = core.getAllByTestId("room-queue").find((q) => q.getAttribute("data-stage") === "plan")!;
+    expect(within(queue).getByTitle("tickets at this stage")).toHaveTextContent("2");
+  });
+
   it("an older server without unheld still renders held tickets (GRPH-3404)", async () => {
     renderLive();
     const core = await roomEl("Core");
@@ -375,6 +408,38 @@ describe("Live rooms (GRPH-2937)", () => {
     const first = within(queue).getAllByTestId("queue-row")[0];
     expect(within(first).getByTestId("queue-holder")).toHaveTextContent("agent-a3");
     expect(within(first).getByText("working")).toBeInTheDocument();
+  });
+
+  it("the open room lists held and unheld tickets together in sort_order, then number (GRPH-3404)", async () => {
+    const u = (id: string, sort_order: number) => ({
+      id, title: `t ${id}`, status: "next", stage: "build" as const, blocked: false,
+      question_state: null, sort_order, number: Number(id.split("-")[1]),
+      kind: "feature", prd: null, line: null,
+    });
+    rooms.rooms[0] = {
+      ...room("core", "Core", board([
+        agent("a1", [holding("CORE-5", "build", { sort_order: 1 })]),
+        agent("a2", [holding("CORE-9", "build", { sort_order: 2 })]),
+      ])),
+      unheld: {
+        cap: 8,
+        tickets: [u("CORE-3", 1), u("CORE-7", 2)],
+        totals: { build: { total: 4, backlog: 0 } },
+      },
+    };
+    renderLive();
+    const core = await roomEl("Core");
+    fireEvent.click(core.getByRole("button", { name: "Open Core" }));
+    const queue = core.getAllByTestId("room-queue").find((q) => q.getAttribute("data-stage") === "build")!;
+    const ids = within(queue).getAllByTestId("queue-row").map((r) => r.getAttribute("data-ticket"));
+    expect(ids).toEqual(["CORE-3", "CORE-5", "CORE-7", "CORE-9"]);
+    const holderOf = (id: string) =>
+      within(queue).getAllByTestId("queue-row").find((r) => r.getAttribute("data-ticket") === id)!
+        .querySelector("[data-testid=queue-holder]")!.textContent;
+    expect(holderOf("CORE-3")).toBe("");
+    expect(holderOf("CORE-7")).toBe("");
+    expect(holderOf("CORE-5")).toBe("agent-a1");
+    expect(holderOf("CORE-9")).toBe("agent-a2");
   });
 
   it("a hidden room's needs-a-person alert still appears in the alerts list", async () => {
