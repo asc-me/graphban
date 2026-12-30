@@ -2,16 +2,16 @@
 
 Off for every existing row. Reversible.
 
-Revision ID: 0349
-Revises: 0348
+Revision ID: 0350
+Revises: 0349
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0349"
-down_revision: Union[str, None] = "0348"
+revision: str = "0350"
+down_revision: Union[str, None] = "0349"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
