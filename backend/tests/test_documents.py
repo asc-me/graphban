@@ -4309,6 +4309,22 @@ def test_library_idea_carries_its_diagram_type(client, auth, db, pid):
     assert {s["slug"] for s in out["specs"]}.isdisjoint({*ideas, "plain"})
 
 
+def test_library_idea_lists_every_diagram_type_it_holds(client, auth, db, pid):
+    """GRPH-3398: the type filter matches any diagram in the document, so the reply names
+    each distinct type once; the row's main type is unchanged."""
+    flow = _mm("%% type: user-flow\n" + _FLOW)
+    logic = _mm("%% type: logic-flow\n" + _FLOW)
+    _idea(db, pid, "## Flows\n" + flow + logic + flow, slug="two", title="Two", raw=True)
+    _idea(db, pid, "## Flow\n" + flow, slug="one", title="One", raw=True)
+    _idea(db, pid, "## Notes\nnone", slug="plain", title="Plain", raw=True)
+
+    got = {i["slug"]: i for i in _library(client, auth, pid)["ideas"]}
+    assert got["two"]["diagram_types"] == ["user-flow", "logic-flow"]
+    assert got["two"]["diagram_type"] == "user-flow"
+    assert got["one"]["diagram_types"] == ["user-flow"]
+    assert got["plain"]["diagram_types"] == ["freeform"]
+
+
 def test_diagram_type_of_a_document_with_several_diagrams():
     """One type per document: the first block that can be a spec, else the first block
     that is not freeform, else freeform. Always a known type."""

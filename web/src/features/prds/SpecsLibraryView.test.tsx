@@ -215,6 +215,21 @@ describe("Diagrams tab (GRPH-3257, GRPH-3271)", () => {
     expect(screen.getByTestId("spec-row-idea-brain")).toBeInTheDocument();
   });
 
+  it("lists a document under every type it holds a diagram of, counted once in each (GRPH-3398)", async () => {
+    const lib = withDiagrams();
+    lib.specs![0] = { ...lib.specs![0], diagram_type: "user-flow", diagram_types: ["user-flow", "logic-flow"] };
+    mocks.specLibrary.mockResolvedValue(lib);
+    const user = await openTab();
+    const group = await screen.findByRole("group", { name: "Filter diagrams by type" });
+    const chip = (n: string) => within(group).getByRole("button", { name: new RegExp(`^${n}`) });
+    expect(chip("All")).toHaveTextContent("2");
+    expect(chip("user-flow")).toHaveTextContent("1");
+    expect(chip("logic-flow")).toHaveTextContent("1");
+    await user.click(chip("logic-flow"));
+    expect(screen.getByTestId("spec-row-spec-auth")).toBeInTheDocument();
+    expect(screen.queryByTestId("spec-row-idea-brain")).toBeNull();
+  });
+
   it("lists only documents of the chosen type, and each filter's count matches its list", async () => {
     mocks.specLibrary.mockResolvedValue(withDiagrams());
     const user = await openTab();

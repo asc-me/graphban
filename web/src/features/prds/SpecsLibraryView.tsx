@@ -468,10 +468,11 @@ function DiagramsPanel({ data, q, canWrite }: { data: SpecLibrary; q: string; ca
   const allSpecs = data.specs ?? [];
   const allIdeas = data.ideas ?? [];
   const typeOf = (t?: string) => t || "freeform";
-  const count = (t: string) =>
-    [...allSpecs, ...allIdeas].filter((d) => t === "all" || typeOf(d.diagram_type) === t).length;
-  const ok = (d: { title: string; slug: string; diagram_type?: string }) =>
-    (type === "all" || typeOf(d.diagram_type) === type) && hit(q, d.title, [d.slug]);
+  const has = (d: { diagram_type?: string; diagram_types?: string[] }, t: string) =>
+    t === "all" || (d.diagram_types?.length ? d.diagram_types : [typeOf(d.diagram_type)]).includes(t);
+  const count = (t: string) => [...allSpecs, ...allIdeas].filter((d) => has(d, t)).length;
+  const ok = (d: { title: string; slug: string; diagram_type?: string; diagram_types?: string[] }) =>
+    has(d, type) && hit(q, d.title, [d.slug]);
   const specs = allSpecs.filter(ok);
   const ideas = allIdeas.filter(ok);
   const chip = (t: string) => (

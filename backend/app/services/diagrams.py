@@ -850,7 +850,7 @@ def diagram_type(body: str | None) -> str:
     - failing that, the type of the first block that is not freeform (a mind map, or a
       known tag on a drawing it does not fit);
     - failing that, `freeform`: no diagram block, only sketches, or no known tag.
-    The other diagrams in the document are not counted by the type filter.
+    This is the row's main type; the filter matches every type in `diagram_type_set`.
     """
     first = ""
     for fence in _fences(body or ""):
@@ -878,6 +878,16 @@ def diagram_types(body: str | None) -> list[dict]:
         drawing, tag, idea_only, _ = _classify_block(fence.lang, fence.inner)
         out.append({"block": position, "type": _listed_type(drawing, tag) if idea_only else tag})
     return out
+
+
+def diagram_type_set(body: str | None) -> list[str]:
+    """Every distinct type a document holds a diagram of, in body order (GRPH-3398): what the
+    type filter matches. A document with no diagram block is `["freeform"]`, as `diagram_type`."""
+    seen: list[str] = []
+    for entry in diagram_types(body):
+        if entry["type"] not in seen:
+            seen.append(entry["type"])
+    return seen or ["freeform"]
 
 
 def idea_only_blocks(body: str | None) -> list[dict]:

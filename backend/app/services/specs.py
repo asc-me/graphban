@@ -419,6 +419,7 @@ def _ideas(db: Session, project_id: str) -> list[dict]:
         "content_hash": doc.content_hash,
         "status": doc.status,
         "diagram_type": diagrams_svc.diagram_type(documents_svc.body_text(doc)),
+        "diagram_types": diagrams_svc.diagram_type_set(documents_svc.body_text(doc)),
     } for doc in sorted(latest.values(), key=lambda d: d.slug)]
 
 
@@ -480,6 +481,7 @@ def _library_specs(db: Session, project_id: str) -> list[dict]:
             "slug": slug,
             "title": shown.title,
             "diagram_type": diagrams_svc.diagram_type(documents_svc.body_text(shown)),
+            "diagram_types": diagrams_svc.diagram_type_set(documents_svc.body_text(shown)),
             "live": None if live_row is None else {
                 "id": live_row.id,
                 "spec_version": documents_svc.spec_label(live_row),
