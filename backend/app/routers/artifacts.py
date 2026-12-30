@@ -133,7 +133,8 @@ def post_inventory(body: InventoryIn, db: Session = Depends(get_db),
     there would be an absence read as a finding.
     """
     project_id = body.project_id or key.project_id or "core"
-    authz.require_writable(db, key.user_id, project_id)
+    if project_id not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "project not found")
     if not body.root:
         raise HTTPException(422, "root is required — it scopes which rows may be orphaned")
     return inv_svc.record_scan(db, project_id=project_id, root=body.root,
@@ -170,6 +171,7 @@ def record_use(rec_id: int, db: Session = Depends(get_db),
     rec = db.get(ArtifactRecommendation, rec_id)
     if rec is None:
         raise HTTPException(404, "no such artifact")
-    authz.require_writable(db, key.user_id, rec.project_id)
+    if rec.project_id not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "project not found")
     art_svc.record_use(db, rec_id, signal="hook-self-report")
     return {"ok": True, "recommendation_id": rec_id}

@@ -435,6 +435,8 @@ def renew_idle_key(db: Session, user: User, session_id: str | None,
     new.review_item_id = row.review_item_id
     new.arbiter_seat_id = row.arbiter_seat_id
     new.arbiter_question_id = row.arbiter_question_id
+    # Dropping this would let the successor outlive the key that asked for the old one.
+    new.minted_by_key_id = row.minted_by_key_id
     new.base_url = row.base_url
     if row.expires_at is not None:
         new.expires_at = row.expires_at
@@ -760,6 +762,17 @@ def arbiter_key_alive(db: Session, row: ApiKey) -> bool:
     return question_open(db, row.arbiter_question_id)
 
 
+def _minting_key_alive(db: Session, row: ApiKey) -> bool:
+    parent = db.get(ApiKey, row.minted_by_key_id)
+    if parent is None or parent.revoked:
+        return False
+    if parent.expires_at is not None:
+        ends = parent.expires_at if parent.expires_at.tzinfo else parent.expires_at.replace(tzinfo=timezone.utc)
+        if ends <= utcnow():
+            return False
+    return True
+
+
 def verify_api_key(db: Session, raw: str) -> ApiKey | None:
     if not is_api_key(raw):
         return None
@@ -796,6 +809,11 @@ def _verified(db: Session, facts: tuple | None) -> ApiKey | None:
     # An arbiter key dies with its seat and with its question (GRPH-3109): once the question
     # is answered, or the seat revoked, every call is refused. Derived on every call.
     if row.arbiter_seat_id and not arbiter_key_alive(db, row):
+        return None
+    # A key minted on another key's say dies with that key: revoked, expired or gone.
+    if row.minted_by_key_id and not _minting_key_alive(db, row):
+        mark_revoked(row, "owner_ending")
+        db.commit()
         return None
     alive, act = _owner_verdict(facts)
     if not alive:

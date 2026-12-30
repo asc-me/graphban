@@ -1023,7 +1023,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
     target = harness_svc.target_for(db, enrolment_code=body.enrolment_code,
                                     enrolment_id=body.enrolment_id,
                                     delegation_id=body.delegation_id)
-    if target is None or not authz.can_write(db, key.user_id, target.project_id):
+    if target is None or target.project_id not in authz.key_writable_ids(db, key):
         raise HTTPException(404, "no such attempt")
     if key.review_seat_id and (target.seat is None or target.seat.id != key.review_seat_id):
         # GRPH-3087. A review-seat key records only its own child's attempt; any other
@@ -1204,8 +1204,8 @@ def post_seat_launch(body: SeatLaunchIn, db: Session = Depends(get_db),
     Authenticated by the key, like `/attempts`, and only the key of the seat's minter: any
     other caller gets the 404 an unknown code gets. A seat already registered on is 409.
     """
-    if not authz.can_write(db, key.user_id, fleet_svc.project_of_enrolment_code(
-            db, body.enrolment_code)):
+    if fleet_svc.project_of_enrolment_code(
+            db, body.enrolment_code) not in authz.key_writable_ids(db, key):
         raise HTTPException(404, "no such seat")
     try:
         out = fleet_svc.record_seat_launch(

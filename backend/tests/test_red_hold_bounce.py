@@ -19,7 +19,7 @@ from app.services import items as items_svc
 from app.services.items import COMMITTED_MARKER
 from tests.test_claim_review_not_yet import _park, _ready, _reviewer, _suite
 from tests.test_delegation import (  # noqa: F401 — fixtures
-    _mcp, _ok, _stored, db, key, proj)
+    _agent, _mcp, _ok, _stored, db, key, proj)
 from tests.test_review_needs_person_red_ci import JOBS, RUN
 
 OLD = "a" * 40  # push A
@@ -39,9 +39,17 @@ def _pushed_a_then_b(client, key, db) -> tuple[str, str]:
     return planner, item
 
 
+def _poster(client, key) -> str:
+    """The shared key has registered agents, so a gate write must name one (GRPH-3419)."""
+    return _agent(client, key, "attest", role_hint="worker",
+                  capabilities={"vendor": "test", "instance": "attest"})
+
+
 def _red(client, key, item, commit: str) -> None:
-    _ok(_mcp(client, key, "update_item", {"id": item, "head_commit": commit}))
-    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [{
+    who = _poster(client, key)
+    _ok(_mcp(client, key, "update_item",
+             {"id": item, "head_commit": commit, "agent_id": who}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": who, "evidence": [{
         "kind": "attestation", "adapter": "github-actions", "commit": commit,
         "run_ref": RUN, "branch": "gb/p95",
         "predicates": [{"name": items_svc.CI_PREDICATE, "passed": False, "detail": JOBS}]}]}))
@@ -99,7 +107,8 @@ def test_a_red_run_on_the_older_push_does_not_bounce_even_with_the_column_moved_
     db.commit()
     assert fleet_svc.held_for_ci(_stored(db, item)) == OLD
 
-    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [{
+    _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": _poster(client, key),
+        "evidence": [{
         "kind": "attestation", "adapter": "github-actions", "commit": OLD,
         "run_ref": RUN, "branch": "gb/p95",
         "predicates": [{"name": items_svc.CI_PREDICATE, "passed": False, "detail": JOBS}]}]}))
@@ -110,8 +119,10 @@ def test_a_red_run_on_the_older_push_does_not_bounce_even_with_the_column_moved_
 
 
 def _red_with(client, key, item, commit: str, detail: str) -> None:
-    _ok(_mcp(client, key, "update_item", {"id": item, "head_commit": commit}))
-    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [{
+    who = _poster(client, key)
+    _ok(_mcp(client, key, "update_item",
+             {"id": item, "head_commit": commit, "agent_id": who}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": who, "evidence": [{
         "kind": "attestation", "adapter": "github-actions", "commit": commit,
         "run_ref": RUN, "branch": "gb/p95",
         "predicates": [{"name": items_svc.CI_PREDICATE, "passed": False, "detail": detail}]}]}))
@@ -224,7 +235,8 @@ def test_a_green_rerun_of_a_killed_head_releases_the_hold(
     _red_with(client, key, item, NEW, KILLED)
     assert box.drain(item, planner) == ([], [item], [])
 
-    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(NEW)]}))
+    _ok(_mcp(client, key, "update_item",
+             {"id": item, "evidence": [_suite(NEW)], "agent_id": r3}))
 
     assert not box.review.review_hold_withheld(box.row(item))
     assert _ok(_mcp(client, key, "claim_review", {"agent_id": r3}))["claimed"]
