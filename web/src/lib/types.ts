@@ -2321,6 +2321,8 @@ export interface GrillState {
   outstanding: string[];
   deferred: string[];
   complete: boolean;
+  /** What still holds approval besides the four areas, in the server's words. */
+  outstanding_questions?: string[];
   /** FALSE means the outcomes above were not judged against the newest answer — the
    *  grader could not be asked. Without it, a dead grader and a thin answer look the
    *  same to whoever is answering (GRPH-485). */

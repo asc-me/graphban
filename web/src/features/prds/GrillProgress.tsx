@@ -28,6 +28,12 @@ const OUTCOME_META = {
   unanswered: { icon: CircleDashed, color: "#8b949e", label: "open" },
 } as const;
 
+/** Holds the server raises from the PRD's own content (acceptance list, drain cost, a spec
+ *  that cannot lock): no answer in the grill reaches them, only an edit does. */
+function needsPrdEdit(q: string): boolean {
+  return /acceptance|per-run|--line|--drain|spec .*cannot be locked/i.test(q);
+}
+
 export function GrillProgress({ state, prdId }: { state: GrillState; prdId: string }) {
   const names = Object.keys(state.dimensions);
   const defer = useGrillDefer(prdId);
@@ -107,10 +113,31 @@ export function GrillProgress({ state, prdId }: { state: GrillState; prdId: stri
           )}
         </p>
       ) : (
+        <>
+        {state.outstanding.length === 0 && (state.outstanding_questions ?? []).length > 0 && (
+          <div data-testid="grill-holds" className="mt-2.5 rounded-[9px] border border-line-2 bg-surface-3/40 px-2.5 py-2">
+            <p className="mb-1 text-small font-medium text-fg-2">
+              Every area is settled, but approval is still held by:
+            </p>
+            <ul className="flex flex-col gap-1.5">
+              {(state.outstanding_questions ?? []).map((q) => (
+                <li key={q} className="text-small leading-snug text-fg-2">
+                  {q}
+                  {needsPrdEdit(q) && (
+                    <span className="ml-1 font-mono text-[10px] uppercase text-[#e0b34a]">
+                      edit the PRD — another answer will not clear this
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <p className="mt-2.5 text-small leading-snug text-faint">
           Approval is earned, not picked — Approved unlocks when every question has an
           answer the eval accepts.
         </p>
+        </>
       )}
     </div>
   );
