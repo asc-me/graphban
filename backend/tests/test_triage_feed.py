@@ -51,9 +51,9 @@ def test_all_kinds_needs_you_first_with_view_counts(client, auth, db, triage_pro
     pid = triage_project
     req_svc.create_request(db, type_="bug", title="Crash on save", project_id=pid)
     req_svc.create_request(db, type_="feature", title="Dark mode", project_id=pid)
-    a = items_svc.create_item(db, project_id=pid, title="Edit router",
+    a = items_svc.create_item(db, project_id=pid, title="Edit router", status="next",
                               touchpoints=["app/routers/x.py"])
-    b = items_svc.create_item(db, project_id=pid, title="Edit router too",
+    b = items_svc.create_item(db, project_id=pid, title="Edit router too", status="next",
                               touchpoints=["app/routers/x.py"])
     blocked = _blocked(db, "Needs a call", reason="waiting on a person in legal", project=pid)
     f = _feed(client, auth, pid)
@@ -82,7 +82,7 @@ def test_all_kinds_needs_you_first_with_view_counts(client, auth, db, triage_pro
 
 def test_collision_recommendation_blocked_when_a_member_is_held(client, auth):
     held = _item(client, auth, "Held member", touchpoints=["app/shared.py"], status="in_progress")
-    _item(client, auth, "Waiting behind", touchpoints=["app/shared.py"])
+    _item(client, auth, "Waiting behind", status="next", touchpoints=["app/shared.py"])
     f = _feed(client, auth)
     col = next(r for r in f["rows"] if r["kind"] == "collision"
                and held in {m["id"] for m in r["members"]})
@@ -120,13 +120,13 @@ def test_snoozed_request_returns_after_its_date(client, auth, db):
 
 
 def test_collision_id_stable_until_member_set_changes(client, auth):
-    _item(client, auth, "One", touchpoints=["app/a.py"])
-    _item(client, auth, "Two", touchpoints=["app/a.py"])
+    _item(client, auth, "One", status="next", touchpoints=["app/a.py"])
+    _item(client, auth, "Two", status="next", touchpoints=["app/a.py"])
     def ids():
         return {r["id"] for r in _feed(client, auth)["rows"] if r["kind"] == "collision"}
     first = ids()
     assert first and ids() == first
-    _item(client, auth, "Three", touchpoints=["app/a.py"])
+    _item(client, auth, "Three", status="next", touchpoints=["app/a.py"])
     assert ids() != first
 
 
@@ -1098,3 +1098,18 @@ def test_an_answered_decision_is_a_receipt_in_no_view(client, auth, db):
     assert row["next_step"] == "Answered"
     for v in ("needs_you", "waiting", "no_reason"):
         assert f["counts"][v] == sum(r["view"] == v for r in f["rows"])
+
+
+def test_collision_row_ignores_blocked_and_backlog_chain(client, auth):
+    """GRPH-3400: blocked/backlog tickets neither make nor join a row, nor chain two others."""
+    _item(client, auth, "A", status="next", touchpoints=["app/p.py"])
+    _item(client, auth, "B", status="next", touchpoints=["app/q.py"])
+    _item(client, auth, "Bridge", status="blocked", touchpoints=["app/p.py", "app/q.py"])
+    _item(client, auth, "Idle", status="backlog", touchpoints=["app/p.py"])
+    f = _feed(client, auth)
+    assert not any(r["kind"] == "collision" for r in f["rows"])
+    _item(client, auth, "C", status="in_progress", touchpoints=["app/p.py"])
+    f = _feed(client, auth)
+    rows = [r for r in f["rows"] if r["kind"] == "collision"]
+    assert len(rows) == 1 and len(rows[0]["members"]) == 2
+    assert {m["title"] for m in rows[0]["members"]} == {"A", "C"}

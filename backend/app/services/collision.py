@@ -1104,6 +1104,26 @@ def open_clusters(db: Session, project_id: str | None) -> list[dict]:
                       _shared_patterns(db, project_id))
 
 
+# Statuses of work that could run at the same time now (GRPH-3400). Blocked and backlog work
+# cannot, so it neither makes nor joins a row Triage asks a person about.
+ACTIVE_STATUSES = ("next", "in_progress", "review")
+
+
+def active_clusters(db: Session, project_id: str | None) -> list[dict]:
+    """Collision clusters over only the items that could run together now.
+
+    Partitioned afresh rather than filtered from `open_clusters`: a blocked ticket must not
+    join two others through a chain. Decisions are still judged against `open_clusters` too
+    (see `_live`), so a decision survives its first claim."""
+    pool = [it for it in items_svc.list_items(db, project_id=project_id, open_only=True)
+            if it.status in ACTIVE_STATUSES]
+    from app.services import fleet as fleet_svc
+    areas, predicted = _areas_for(db, pool, project_id)
+    return _partition([it.id for it in pool], areas, predicted,
+                      fleet_svc.project_hard_areas(db, project_id),
+                      _shared_patterns(db, project_id))
+
+
 def _live(db: Session, project_id: str | None, *, clusters: list[dict] | None = None):
     """Decisions not undone and whose member set is still a cluster; expires the rest."""
     from sqlalchemy import select
@@ -1117,6 +1137,9 @@ def _live(db: Session, project_id: str | None, *, clusters: list[dict] | None = 
         return []
     keys = {member_key(c["items"]) for c in (clusters if clusters is not None
                                               else open_clusters(db, project_id))}
+    # A decision made on a Triage row names the active cluster, which is narrower than the
+    # open one; it stays live while either set is still a cluster.
+    keys |= {member_key(c["items"]) for c in active_clusters(db, project_id)}
     now = items_svc.utcnow()
     live = []
     for r in rows:
@@ -1156,7 +1179,7 @@ def decide(db: Session, project_id: str, members: list[str], decision: str, *,
         raise OverrideRefused("override needs a planner or the project owner; a worker "
                               "credential may not allow overlapping claims")
     ids = [keys_svc.resolve_item(db, m) or m for m in members]
-    clusters = open_clusters(db, project_id)
+    clusters = open_clusters(db, project_id) + active_clusters(db, project_id)
     if not any(c["collides"] and member_key(c["items"]) == member_key(ids) for c in clusters):
         raise DecisionError("those items are not a current collision cluster; it may have "
                             "changed — reload triage")
@@ -1230,7 +1253,7 @@ def decisions(db: Session, project_id: str) -> list:
 def triage(db: Session, project_id: str) -> list[dict]:
     """Colliding clusters nobody has answered: the triage feed. A cluster reappears here when
     its decision is undone or expires, or its snooze runs out."""
-    clusters = open_clusters(db, project_id)
+    clusters = active_clusters(db, project_id)
     answered = {r.member_key for r in decisions(db, project_id)}
     return [c for c in clusters if c["collides"] and member_key(c["items"]) not in answered]
 

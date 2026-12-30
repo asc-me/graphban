@@ -22,7 +22,7 @@ def db(client, monkeypatch):
 
 def _item(db, title, tp):
     return items_svc.create_item(db, title=title, description="", project_id="core",
-                                 touchpoints=[tp])
+                                 touchpoints=[tp], status="next")
 
 
 def _agent(db, n):
