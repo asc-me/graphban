@@ -50,7 +50,8 @@ def library(project_id: str, db: Session = Depends(get_db),
     """One list: PRDs, the preamble or null, design-set documents, `documents_other`
     (reference documents and live-link contracts), `ideas` (system specs with no PRD),
     and `specs` (each locked or drafted system spec with its live and newer versions).
-    Idea and spec rows carry `diagram_type`. No bodies.
+    Idea and spec rows carry `diagram_type` (`diagrams.diagram_type`: one type per
+    document, the drawing first). A spec's `newer` holds one draft per PRD. No bodies.
 
     The text filter on the Specs page is not this endpoint. `conflict_ids` counts rows
     whose sync state is conflict, not a failed export and not a file that could not be read.

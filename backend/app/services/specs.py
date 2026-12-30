@@ -25,6 +25,7 @@ from app.hashing import content_hash
 from app.models import DesignAcceptance, DesignSet, Document
 from app.services import citations as citations_svc
 from app.services import design_sets as design_svc
+from app.services import diagrams as diagrams_svc
 from app.services import documents as documents_svc
 from app.services import prds as prd_svc
 from app.services import spec_pull
@@ -419,22 +420,8 @@ def _ideas(db: Session, project_id: str) -> list[dict]:
         "version": doc.version,
         "content_hash": doc.content_hash,
         "status": doc.status,
-        "diagram_type": _diagram_type(documents_svc.body_text(doc)),
+        "diagram_type": diagrams_svc.diagram_type(documents_svc.body_text(doc)),
     } for doc in sorted(latest.values(), key=lambda d: d.slug)]
-
-
-def _diagram_type(body: str) -> str:
-    """The type tag of a spec or idea body (GRPH-3262). No tag, or a tag nobody knows,
-    is freeform — the same rule `diagrams.SPEC_TYPE_TAGS` / `IDEA_TYPE_TAGS` apply."""
-    from app.services.diagrams import ALL_TYPE_TAGS, DIAGRAM_LANGS, _classify_block, _fences
-
-    for fence in _fences(body or ""):
-        if fence.lang not in DIAGRAM_LANGS:
-            continue
-        _, tag, _, _ = _classify_block(fence.lang, fence.inner)
-        if tag in ALL_TYPE_TAGS:
-            return tag
-    return "freeform"
 
 
 def _library_specs(db: Session, project_id: str) -> list[dict]:
@@ -442,9 +429,14 @@ def _library_specs(db: Session, project_id: str) -> list[dict]:
 
     `live` is the row whose spec_state is live (GRPH-3268), or null when none is.
     `newer` holds the approved and draft rows above that live version, never a
-    superseded one. A slug whose only rows are ideas is not listed here: `_ideas`
+    superseded one. A PRD has one current draft of a spec, its newest save: `newer`
+    holds that one row per PRD, not one per save, and two PRDs drafting the same spec
+    are two entries. A slug whose only rows are ideas is not listed here: `_ideas`
     already has it. A draft with no lock is listed, with `live` null, so it is
     not dropped from both lists.
+
+    `diagram_type` is `diagrams.diagram_type` of the version shown: one type for the
+    document, however many diagrams it holds.
     """
     slugs = sorted({
         slug for slug in db.scalars(select(Document.slug).where(
@@ -462,6 +454,9 @@ def _library_specs(db: Session, project_id: str) -> list[dict]:
                   and (newest_lock is None or r.version > newest_lock.version)]
         if newest_lock is None and not drafts:
             continue
+        # Every save of a draft is a row. Rows are oldest first, so the last one kept
+        # for a PRD is its current draft.
+        current_ids = set({r.prd_id: r.id for r in drafts}.values())
         live_row = next(
             (r for r in rows
              if r.status == documents_svc.LOCKED and documents_svc._state_of(r) == "live"),
@@ -479,15 +474,14 @@ def _library_specs(db: Session, project_id: str) -> list[dict]:
                 if state in ("live", "superseded"):
                     continue
                 newer.append({"id": r.id, "spec_version": label, "status": "approved"})
-            elif r.status == documents_svc.DRAFT and (
-                    newest_lock is None or r.version > newest_lock.version):
+            elif r.id in current_ids:
                 newer.append({"id": r.id, "spec_version": label, "status": "draft"})
         shown = live_row or lock or drafts[-1]
         out.append({
             "kind": "system_spec",
             "slug": slug,
             "title": shown.title,
-            "diagram_type": _diagram_type(documents_svc.body_text(shown)),
+            "diagram_type": diagrams_svc.diagram_type(documents_svc.body_text(shown)),
             "live": None if live_row is None else {
                 "id": live_row.id,
                 "spec_version": documents_svc.spec_label(live_row),

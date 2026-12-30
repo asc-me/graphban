@@ -828,6 +828,43 @@ def _classify_block(lang: str, inner: str) -> tuple[str, str | None, bool, str]:
     return family, tag, False, ""
 
 
+def _listed_type(drawing: str, tag: str | None) -> str:
+    """The type one block is listed under, drawing first: a mind map is `mind-map` whatever
+    its tag and a sketch is `freeform`, because each has one possible type and needs no
+    tag (P156). Any other drawing is its tag when the tag is a known type, else `freeform`."""
+    if drawing == "mindmap":
+        return "mind-map"
+    if drawing == "sketch":
+        return "freeform"
+    return tag if tag in ALL_TYPE_TAGS else "freeform"
+
+
+def diagram_type(body: str | None) -> str:
+    """The one type a document is listed and filtered under (GRPH-3271): always one of
+    `ALL_TYPE_TAGS`. It reads each block through `_classify_block`, so the list and the
+    spec gate cannot disagree about what a mind map or a sketch is.
+
+    A document can hold several diagrams of different types and is listed under one:
+    - the tag of the first block that can be a spec (its tag fits its drawing), since
+      that diagram is what makes the document a spec;
+    - failing that, the type of the first block that is not freeform (a mind map, or a
+      known tag on a drawing it does not fit);
+    - failing that, `freeform`: no diagram block, only sketches, or no known tag.
+    The other diagrams in the document are not counted by the type filter.
+    """
+    first = ""
+    for fence in _fences(body or ""):
+        if fence.lang not in DIAGRAM_LANGS:
+            continue
+        drawing, tag, idea_only, _ = _classify_block(fence.lang, fence.inner)
+        if not idea_only:
+            return tag
+        listed = _listed_type(drawing, tag)
+        if not first and listed != "freeform":
+            first = listed
+    return first or "freeform"
+
+
 def idea_only_blocks(body: str | None) -> list[dict]:
     """One `{block, lang, drawing, tag, reason}` per diagram block that can never be a spec,
     in body order (GRPH-3262). `block` counts diagram blocks from 1, as `diagram_problems`
