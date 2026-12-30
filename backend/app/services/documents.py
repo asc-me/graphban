@@ -1032,6 +1032,24 @@ def _owned_draft_slugs(db: Session, prd: Prd) -> list[str]:
             if _own_live_drafts(db, _spec_rows(db, prd.project_id, slug), prd)]
 
 
+def grill_spec_drafts(db: Session, prd: Prd) -> list[dict]:
+    """The current draft of every spec this PRD changes, for the grill to read (GRPH-3266).
+
+    The newest live draft of each spec the PRD owns, as `{slug, title, version, text}`,
+    sorted by slug. Settled drafts are history and are not read: they are what an earlier
+    approval locked.
+    """
+    out: list[dict] = []
+    for slug in _owned_draft_slugs(db, prd):
+        mine = _own_live_drafts(db, _spec_rows(db, prd.project_id, slug), prd)
+        if not mine:
+            continue
+        doc = mine[-1]
+        out.append({"slug": slug, "title": doc.title, "version": spec_label(doc),
+                    "text": body_text(doc)})
+    return out
+
+
 def _passed_over(
     db: Session, prd: Prd, rows: list[Document], mine: Document, lock: Document | None,
 ) -> Document | None:

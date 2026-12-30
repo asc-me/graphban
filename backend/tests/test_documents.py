@@ -3521,3 +3521,80 @@ def test_versionless_spec_stack_resolves_to_the_current_map_and_versioned_to_the
     assert view["body"] == docs.get_document(db, pid, slug="stack")["body"]
     snap_view = specs_svc.reference_view(db, pid, first["id"])
     assert snap_view["body"] == docs.get_document(db, pid, slug="stack@1.0")["body"]
+
+
+def test_the_grill_question_source_text_includes_the_current_spec_draft(db, pid, monkeypatch):
+    """GRPH-3266: the text passed to the grader holds the PRD body and the newest draft of
+    every spec the PRD changes; a later save replaces the earlier one. Sabotage: drop
+    `grill_specs` from the call and both asserts fail."""
+    from app.services.platform import Resolved
+
+    prd = prd_svc.create_prd(db, title="Changes auth", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd, "## Flow\nDRAFT-ONE-TOKEN-REFRESH")
+    captured: dict = {}
+
+    class Chat:
+        model = "fake"
+
+        def chat(self, **kwargs):
+            captured.update(kwargs)
+            return "- What expires the token?"
+
+    monkeypatch.setattr(prd_svc.platform_svc, "resolve_role",
+                        lambda _db, _pid, _role: Resolved("anthropic", Chat(), model="fake"))
+    prd_svc.grill_questions(db, prd.id)
+    assert "Use the teal accent everywhere." in captured["context"]
+    assert "DRAFT-ONE-TOKEN-REFRESH" in captured["context"]
+
+    _save_draft(db, pid, prd, "## Flow\nDRAFT-TWO-SESSION-EXPIRY", base="0.1")
+    prd_svc.grill_questions(db, prd.id)
+    assert "DRAFT-TWO-SESSION-EXPIRY" in captured["context"]
+    assert "DRAFT-ONE-TOKEN-REFRESH" not in captured["context"]
+
+
+_DRAFT_ANSWER = "The refresh token expires after thirty days of no use."
+
+
+def _record_answer(db, prd, text):
+    history = prd_svc.grill_history(db, prd.id, since=prd_svc.grill_window(db, prd.id))
+    prd_svc.record_grill_turns(db, prd.id, history + [{"role": "user", "text": text}],
+                               via="agent", actor="agent:test")
+
+
+def test_an_edit_to_the_current_spec_draft_absorbs_a_grill_answer(db, pid):
+    """GRPH-3266 bounce: an edit to the draft answers a grill question the same way an
+    edit to the body does. Save a draft, record the answer, save the next draft holding
+    that sentence: absorption and unfolded_answers both clear. The same sentence in the
+    body already did. Sabotage: search only `prd.body` and both still report it missing."""
+    prd = prd_svc.create_prd(db, title="Changes auth", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd, "## Flow\nDRAFT-ONE")
+    _record_answer(db, prd, _DRAFT_ANSWER)
+
+    behind = prd_svc.grill_absorption(db, prd.id)
+    unfolded = prd_svc.unfolded_answers(db, prd)
+    assert behind["absorbed"] is False and behind["answers_behind"] == 1
+    assert unfolded and _DRAFT_ANSWER in unfolded[0]["missing_sentences"]
+
+    _save_draft(db, pid, prd, f"## Flow\n{_DRAFT_ANSWER}", base="0.1")
+
+    cleared = prd_svc.grill_absorption(db, prd.id)
+    assert cleared["absorbed"] is True and cleared["answers_behind"] == 0
+    assert prd_svc.unfolded_answers(db, prd) == []
+
+
+def test_a_settled_spec_draft_does_not_absorb_a_grill_answer(db, pid):
+    """Settled drafts are history: once approval locks the draft that held the sentence,
+    absorption and unfolded_answers report it missing again unless the body holds it."""
+    prd = prd_svc.create_prd(db, title="Changes auth", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd, "## Flow\nDRAFT-ONE")
+    _record_answer(db, prd, _DRAFT_ANSWER)
+    _save_draft(db, pid, prd, f"## Flow\n{_DRAFT_ANSWER}", base="0.1")
+    assert prd_svc.grill_absorption(db, prd.id)["absorbed"] is True
+    assert prd_svc.unfolded_answers(db, prd) == []
+
+    approve(db, prd)
+    db.refresh(prd)
+    assert prd_svc.grill_specs(db, prd) == []
+    missing = prd_svc.unfolded_answers(db, prd)
+    assert any(_DRAFT_ANSWER in u["missing_sentences"] for u in missing)
+    assert prd_svc.grill_absorption(db, prd.id)["absorbed"] is False

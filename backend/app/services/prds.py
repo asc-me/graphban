@@ -716,12 +716,31 @@ def _direction_block(direction: dict | None) -> list[str]:
     return parts
 
 
-def grill_context(prd: Prd, history: list[dict], direction: dict | None = None) -> str:
+def _spec_block(specs: list[dict] | None) -> list[str]:
+    """The current draft of each spec the PRD changes, read with the body (GRPH-3266)."""
+    parts: list[str] = []
+    for spec in specs or []:
+        parts += ["", f"Spec draft under review — {spec.get('title') or spec['slug']} "
+                      f"(@spec:{spec['slug']}, draft {spec.get('version', '')}):",
+                  spec.get("text") or "(empty)"]
+    return parts
+
+
+def grill_specs(db, prd: Prd) -> list[dict]:
+    """The spec drafts a grill of `prd` reads alongside its body."""
+    from app.services import documents as documents_svc
+
+    return documents_svc.grill_spec_drafts(db, prd)
+
+
+def grill_context(prd: Prd, history: list[dict], direction: dict | None = None,
+                  specs: list[dict] | None = None) -> str:
     """Light-context grounding for a grill: the PRD itself + the conversation so far.
     On a linked box `direction` is the project's intent and strategy (GRPH-P129).
     Deliberately does NOT pull memory/code (that's the heavy-context code-chat path)."""
     parts = _direction_block(direction)
     parts += [f"PRD under review — {prd.title} ({prd.status}):", prd.body or "(empty)"]
+    parts += _spec_block(specs)
     t = _transcript(history)
     if t:
         parts += ["", "Conversation so far:", t]
@@ -923,7 +942,7 @@ def grill_questions(db: Session, prd_id: str, *, transport=None,
         provider=resolved.provider_id,
         model=getattr(resolved.chat, "model", ""),
         system=GRILL_CHAT_SYSTEM,
-        context=grill_context(prd, history, _grill_direction(db, prd)),
+        context=grill_context(prd, history, _grill_direction(db, prd), grill_specs(db, prd)),
         question=_grill_question(history),
     )
     # The model reads the body and may not notice what decompose cannot read (GRPH-2219),
@@ -2349,7 +2368,9 @@ def _scope_rebaseline_decisions(db: Session, prd: Prd, graded: dict,
     scope = rebaseline_scope(db, prd)
     if not scope or not answer_turns:
         return graded
-    body_words = f" {_words(prd.body)} "
+    # Folded means written down: the body or a current spec draft (GRPH-3266).
+    # Scope still reads the PRD sections the correction touches.
+    body_words = grill_absorb_words(db, prd)
     if not all(answer_in_body(t.text, body_words) for t in answer_turns):
         return graded
     bodies = section_bodies(prd.body or "")
@@ -2410,7 +2431,7 @@ def _close_folded_decisions(db: Session, prd: Prd, graded: dict,
                    else (graded.get(other) or {}).get("outcome", existing.get(other)))
         if outcome not in ("resolved", "deferred"):
             return graded
-    body_words = f" {_words(prd.body)} "
+    body_words = grill_absorb_words(db, prd)
     if not all(answer_in_body(t.text, body_words) for t in answer_turns):
         return graded
     if unanswered_round_questions(db, prd.id):
@@ -4518,6 +4539,16 @@ def _words(text: str | None) -> str:
     return " ".join(_WORD.findall((text or "").lower()))
 
 
+def grill_absorb_words(db: Session, prd: Prd) -> str:
+    """Words a grill answer may be folded into: the PRD body and the current draft of
+    every spec the PRD changes (GRPH-3266). Settled drafts are history and are not in
+    `grill_specs`, so they do not count. An edit to the draft answers a question the
+    same way an edit to the body does."""
+    parts = [prd.body or ""]
+    parts += [spec.get("text") or "" for spec in grill_specs(db, prd)]
+    return f" {_words(' '.join(parts))} "
+
+
 def answer_in_body(answer: str | None, body_words: str) -> bool:
     """Whether every sentence of `answer` appears, word for word, in the body (GRPH-1516).
 
@@ -4546,7 +4577,8 @@ def missing_sentences(answer: str | None, body_words: str) -> list[str]:
 
 def unfolded_answers(db: Session, prd: Prd) -> list[dict]:
     """This interrogation's answers that fail `answer_in_body`, numbered as the grader
-    numbers them, each with the sentences the body is missing (GRPH-2802).
+    numbers them, each with the sentences the body and current spec drafts are missing
+    (GRPH-2802, GRPH-3266).
 
     These are what hold the folded-answers exit (GRPH-2245) and the rebaseline exit
     (GRPH-2131) shut. `grill_absorption` only orders edits against answers, so a body
@@ -4556,7 +4588,7 @@ def unfolded_answers(db: Session, prd: Prd) -> list[dict]:
                                project_id=prd.project_id)
         if t.role == "user" and (t.text or "").strip()
     ]
-    body_words = f" {_words(prd.body)} "
+    body_words = grill_absorb_words(db, prd)
     out = []
     for n, t in enumerate(turns, 1):
         missing = missing_sentences(t.text, body_words)
@@ -4607,8 +4639,9 @@ def grill_absorption(db: Session, prd_id: str, *, project_id: str | None = None)
     # failed every real fold: the section says `**Wire path** is \`/v1/systemone\`` where the
     # answer said "Wire path is /v1/systemone", or restates the answer's two sentences in
     # two places. So case, whitespace, punctuation and markdown marks are ignored, and each
-    # sentence of the answer has to appear in the body on its own.
-    body_words = f" {_words(prd.body)} "
+    # sentence of the answer has to appear in the body or a current spec draft on its own
+    # (GRPH-3266). Settled drafts do not count.
+    body_words = grill_absorb_words(db, prd)
 
     def _in_body(t):
         return answer_in_body(getattr(t, "text", None), body_words)
@@ -4682,7 +4715,7 @@ def grill_apply(db: Session, prd_id: str, history: list[dict]) -> str:
         return prd.body.rstrip() + "\n\n" + block
     return chat.chat(
         system=GRILL_APPLY_SYSTEM,
-        context=grill_context(prd, history),
+        context=grill_context(prd, history, specs=grill_specs(db, prd)),
         question="Return the updated PRD markdown body incorporating the decisions above.",
     )
 
