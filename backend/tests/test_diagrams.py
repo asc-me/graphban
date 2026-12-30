@@ -1213,3 +1213,10 @@ def test_diagram_problems_reports_a_malformed_section_line_with_its_line_number(
         "```",
     ])
     assert diagram_problems(ok) == []
+
+
+def test_a_quoted_connection_label_reads_the_same_as_an_unquoted_one():
+    quoted = read_diagram('flowchart LR\n  a -->|"yes"| b\n')
+    plain = read_diagram("flowchart LR\n  a -->|yes| b\n")
+    assert [c.label for c in quoted.connections] == ["yes"]
+    assert [c.label for c in plain.connections] == ["yes"]
