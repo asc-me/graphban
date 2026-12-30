@@ -20,8 +20,8 @@ from sqlalchemy.orm import Session
 from app.services.diagram_edit import DiagramError, _fences, _parse_sketch
 
 _PRD_ID = r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*"
-_NEXT_CITE = r"\s+@(?:code|item|stack|prd|doc):"
-_SIMPLE = r"@(?:code|item|stack|doc):[^\s\"'`\[\](){}|]+"
+_NEXT_CITE = r"\s+@(?:code|item|stack|prd|doc|spec):"
+_SIMPLE = r"@(?:code|item|stack|doc|spec):[^\s\"'`\[\](){}|]+"
 _LABEL_RE = re.compile(
     rf"{_SIMPLE}|@prd:{_PRD_ID}(?:#(?:(?!{_NEXT_CITE})[^\"'\[\]|\n])+)?")
 _PROSE_RE = re.compile(
@@ -96,20 +96,40 @@ def citation_tokens(body: str | None, *, prose: re.Pattern = _PROSE_RE,
     return list(dict.fromkeys(found))
 
 
-# Whole `@spec:` token first, then keep it only when ALL of it is a local slug with an
-# optional `@major.minor` (GRPH-3263, P156). A partial match used to pin a prefix the
-# author did not write (`@spec:auth-flow@2`, `@spec:auth_flow`, `@spec:auth/auth-flow`).
-# The cross-project form is GRPH-3264; until then it is not a token this reader records.
+# Whole `@spec:` token first, then keep it only when ALL of it is a slug with an
+# optional `@major.minor`, optionally prefixed by a project tag and `/` (GRPH-3263,
+# GRPH-3264, P156). A partial match used to pin a prefix the author did not write
+# (`@spec:auth-flow@2`, `@spec:auth_flow`). The cross-project form names the spec's
+# home project by its tag, the way `@prd:` and `@item:` name another project.
 _SPEC_RAW = re.compile(r"@spec:[^\s\"'`\[\](){}|]+")
-_SPEC_VALID = re.compile(r"^@spec:[a-z0-9]+(?:-[a-z0-9]+)*(?:@[0-9]+\.[0-9]+)?$")
+_SPEC_VALID = re.compile(
+    r"^@spec:(?:[A-Za-z][A-Za-z0-9]{1,3}/)?[a-z0-9]+(?:-[a-z0-9]+)*(?:@[0-9]+\.[0-9]+)?$")
+
+
+def is_spec_token(token: str) -> bool:
+    """True when the WHOLE token is a well-formed `@spec:` citation. Check this before
+    `parse_spec_token`: a half-written token is not a citation and resolves to nothing."""
+    return bool(_SPEC_VALID.match(token or ""))
+
+
+def parse_spec_token(token: str) -> tuple[str, str, str]:
+    """`(project_tag, slug, version)` for a well-formed `@spec:` token. `project_tag` is
+    empty for a local citation; `version` is empty when the token names none, meaning the
+    live version. Only call this on a token `_SPEC_VALID` accepted."""
+    rest = token[len("@spec:"):]
+    project_tag = ""
+    if "/" in rest:
+        project_tag, _, rest = rest.partition("/")
+    slug, _, version = rest.partition("@")
+    return project_tag, slug, version
 
 
 def spec_tokens(body: str | None) -> list[str]:
-    """Every well-formed local `@spec:` citation in the body, once each, in first-seen
-    order, read the way `citation_tokens` reads the others. The whole token is read
-    before it is accepted: a malformed or cross-project form is not returned, so
-    approval records nothing for it. A token with no `@<version>` means the live
-    version at the moment of approval."""
+    """Every well-formed `@spec:` citation in the body, once each, in first-seen order,
+    read the way `citation_tokens` reads the others — local (`@spec:auth-flow@1.0`) and
+    cross-project (`@spec:WA/auth-flow@1.0`). The whole token is read before it is
+    accepted: a malformed form is not returned, so approval records nothing for it. A
+    token with no `@<version>` means the live version at the moment of approval."""
     return [t for t in citation_tokens(body, prose=_SPEC_RAW, label=_SPEC_RAW)
             if _SPEC_VALID.match(t)]
 

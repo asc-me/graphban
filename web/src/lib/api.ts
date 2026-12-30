@@ -494,6 +494,8 @@ export interface DiagramCitation {
   reason: string;
   /** Present when the cited document is a system-spec idea (GRPH-3257). */
   label?: string;
+  /** Present on a resolved `@spec:` token: the locked version's document id and its project's tag (GRPH-3264). */
+  spec?: { id: string; project: string };
 }
 
 /** The whole document's citations, in the order sent. Empty means the document had none. */
