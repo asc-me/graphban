@@ -1368,9 +1368,10 @@ function ModelStep({
   const [result, setResult] = React.useState<{ status: SetupStatus; text: string } | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
-  // Test call and Probe each select their own credential. Keep both IDs so Next
-  // can switch back to an unchanged input without inserting another row.
-  const saved = React.useRef<Partial<Record<"anthropic" | "ollama", { value: string; id: string }>>>({});
+  // Test call, Probe and Next each store a credential and point the project at it. Remember
+  // every value this visit stored, by provider, and which one the project is on now, so Next
+  // can put the project back on the visible provider without inserting another row.
+  const saved = React.useRef({ anthropic: new Map<string, string>(), ollama: new Map<string, string>() });
   const activeId = React.useRef<string | null>(null);
 
   React.useEffect(() => {
@@ -1397,23 +1398,22 @@ function ModelStep({
 
   /** Test and Probe store a fresh credential. Next can reuse a matching one. */
   async function save(kind: "ollama" | "anthropic", value: string, action: "test" | "next"): Promise<boolean> {
-    const previous = saved.current[kind];
-    const existing = action === "next" && previous?.value === value ? previous : undefined;
-    if (existing && existing.id === activeId.current) return true;
+    const existing = action === "next" ? saved.current[kind].get(value) : undefined;
+    if (existing && existing === activeId.current) return true;
 
     setBusy(true);
     setError("");
     setResult({ status: "pending", text: existing ? "Selecting model…" : kind === "ollama" ? "Probing…" : "Testing…" });
     try {
       if (existing) {
-        await api.setProjectCredential(projectId, { credential_id: existing.id });
-        activeId.current = existing.id;
+        await api.setProjectCredential(projectId, { credential_id: existing });
+        activeId.current = existing;
         await refreshModel();
         return true;
       }
       const body = kind === "anthropic" ? { api_key: value } : { base_url: value };
       const created = await saveModelCredential(projectId, kind, body);
-      saved.current[kind] = { value, id: created.id };
+      saved.current[kind].set(value, created.id);
       activeId.current = created.id;
       await refreshModel();
       if (created.state === "valid") {
@@ -1446,9 +1446,17 @@ function ModelStep({
       if (await save("anthropic", claudeKey.trim(), "next")) onDone();
       return;
     }
-    if (choice === "ollama" && ollamaUrl.trim() && ollamaUrl !== ollamaDefault) {
-      if (await save("ollama", normalizeAddress(ollamaUrl), "next")) onDone();
-      return;
+    if (choice === "ollama" && ollamaUrl.trim()) {
+      const address = normalizeAddress(ollamaUrl);
+      // The prefilled address is nobody's input, and the box shows it even when Ollama answers
+      // this project from another address. So Next leaves it alone in that one case: untouched,
+      // not stored on this visit, and Ollama already answering. Otherwise the person picked
+      // Ollama at the address shown, and Next stores it or reselects the one Probe stored.
+      const keep = ollamaUrl === ollamaDefault && !saved.current.ollama.has(address) && servingChoice === "ollama";
+      if (!keep) {
+        if (await save("ollama", address, "next")) onDone();
+        return;
+      }
     }
     if (harnessName(choice) && choice !== servingHarness) {
       const picked = harnesses.find((h) => h.id === choice);
@@ -1461,6 +1469,8 @@ function ModelStep({
         return;
       }
       setBusy(true);
+      // The project moves to the harness; a failure part-way leaves it unknown.
+      activeId.current = null;
       try {
         await storeLocalHarness(projectId, choice, harnessOffer.data, bridgeToken);
         await refreshModel();
@@ -1482,6 +1492,7 @@ function ModelStep({
         return;
       }
     } else if (choice === DEFAULT_CHOICE && (offline || picked === DEFAULT_CHOICE)) {
+      activeId.current = null;
       try {
         await confirm.mutateAsync({ projectId, body: { decision: "model", use_default: true } });
         await qc.invalidateQueries({ queryKey: ["credentials", projectId] });

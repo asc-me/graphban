@@ -960,10 +960,15 @@ describe("step ① posture check (GRPH-1365)", () => {
       await waitFor(() => expect(input).not.toBeInTheDocument());
     });
 
+    const OLLAMA_DEFAULT = "http://host.docker.internal:11434";
+
     it.each([
-      { first: "claude", second: "ollama", open: toClaudeCard, other: /Ollama/, back: /Cloud/ },
-      { first: "ollama", second: "claude", open: toOllamaCard, other: /Cloud/, back: /Ollama/ },
-    ])("GRPH-3366: Next reselects $first after saving both providers", async ({ first, second, open, other, back }) => {
+      { first: "claude", second: "ollama", open: toClaudeCard, other: /Ollama/, back: /Cloud/, url: "http://gpu-box:11434" },
+      { first: "ollama", second: "claude", open: toOllamaCard, other: /Cloud/, back: /Ollama/, url: "http://gpu-box:11434" },
+      // The prefilled address, never edited: Probe stored it, so Next must still reselect it.
+      { first: "claude", second: "ollama", open: toClaudeCard, other: /Ollama/, back: /Cloud/, url: OLLAMA_DEFAULT },
+      { first: "ollama", second: "claude", open: toOllamaCard, other: /Cloud/, back: /Ollama/, url: OLLAMA_DEFAULT },
+    ])("GRPH-3366: Next reselects $first after saving both providers (Ollama at $url)", async ({ first, second, open, other, back, url: address }) => {
       srv.posture = GOOD;
       const { api } = await import("@/lib/api");
       vi.mocked(api.createCredential).mockClear()
@@ -978,8 +983,12 @@ describe("step ① posture check (GRPH-1365)", () => {
       };
       const saveOllama = async () => {
         const url = screen.getByLabelText("Ollama URL");
-        await user.clear(url);
-        await user.type(url, "http://gpu-box:11434");
+        if (address === OLLAMA_DEFAULT) {
+          expect(url).toHaveValue(OLLAMA_DEFAULT);
+        } else {
+          await user.clear(url);
+          await user.type(url, address);
+        }
         await user.click(screen.getByRole("button", { name: "Probe" }));
         await screen.findByText(/Answered\. Saved and set/);
       };
@@ -991,6 +1000,66 @@ describe("step ① posture check (GRPH-1365)", () => {
       await waitFor(() => expect(screen.queryByText("Pick a model")).not.toBeInTheDocument());
       expect(api.createCredential).toHaveBeenCalledTimes(2);
       expect(api.setProjectCredential).toHaveBeenLastCalledWith("core", { credential_id: first });
+      expect(vi.mocked(api.setProjectCredential).mock.calls.map((c) => c[1].credential_id)).toEqual([first, second, first]);
+    });
+
+    it("GRPH-3366: Next stores the prefilled Ollama address when Ollama was picked and never probed", async () => {
+      srv.posture = GOOD;
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.createCredential).mockClear().mockResolvedValueOnce({ id: "ollama", state: "valid" });
+      vi.mocked(api.setProjectCredential).mockClear();
+      const user = await toOllamaCard();
+      expect(screen.getByLabelText("Ollama URL")).toHaveValue(OLLAMA_DEFAULT);
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await waitFor(() => expect(screen.queryByText("Pick a model")).not.toBeInTheDocument());
+      expect(api.createCredential).toHaveBeenCalledTimes(1);
+      expect(api.createCredential).toHaveBeenCalledWith(
+        "core",
+        expect.objectContaining({ kind: "ollama", base_url: OLLAMA_DEFAULT }),
+      );
+      expect(api.setProjectCredential).toHaveBeenLastCalledWith("core", { credential_id: "ollama" });
+    });
+
+    it("GRPH-3366: Next leaves the prefilled Ollama address alone when Ollama already answers the project", async () => {
+      srv.posture = GOOD;
+      srv.chat = { id: "own", kind: "ollama", label: "Local", model: "custom", source: "project" };
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.createCredential).mockClear();
+      vi.mocked(api.setProjectCredential).mockClear();
+      const user = await toProjectStep();
+      await user.click(screen.getByRole("checkbox", { name: /workspace I want agents/ }));
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await screen.findByRole("heading", { name: "Pick a model" });
+      expect(screen.getByRole("radio", { name: /Ollama/ })).toBeChecked();
+      expect(screen.getByLabelText("Ollama URL")).toHaveValue(OLLAMA_DEFAULT);
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await waitFor(() => expect(screen.queryByText("Pick a model")).not.toBeInTheDocument());
+      expect(api.createCredential).not.toHaveBeenCalled();
+      expect(api.setProjectCredential).not.toHaveBeenCalled();
+    });
+
+    it("GRPH-3366: Next reuses a key saved earlier in the visit instead of storing it again", async () => {
+      srv.posture = GOOD;
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.createCredential).mockClear()
+        .mockResolvedValueOnce({ id: "k1", state: "valid" })
+        .mockResolvedValueOnce({ id: "k2", state: "valid" });
+      vi.mocked(api.setProjectCredential).mockClear();
+      const user = await toClaudeCard();
+      const key = screen.getByLabelText("Anthropic API key");
+      await user.type(key, "sk-ant-one");
+      await user.click(screen.getByRole("button", { name: "Test call" }));
+      await screen.findByText(/Answered\. Saved and set/);
+      await user.clear(key);
+      await user.type(key, "sk-ant-two");
+      await user.click(screen.getByRole("button", { name: "Test call" }));
+      await screen.findByText(/Answered\. Saved and set/);
+      await user.clear(key);
+      await user.type(key, "sk-ant-one");
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await waitFor(() => expect(screen.queryByText("Pick a model")).not.toBeInTheDocument());
+      expect(api.createCredential).toHaveBeenCalledTimes(2);
+      expect(api.setProjectCredential).toHaveBeenLastCalledWith("core", { credential_id: "k1" });
     });
 
     it("GRPH-3366: Probe then Next stores a custom Ollama URL once", async () => {
