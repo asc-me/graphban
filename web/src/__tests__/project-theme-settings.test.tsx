@@ -129,6 +129,34 @@ describe("Settings project theme (GRPH-1802)", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: keys.projects });
   });
 
+  it("cancels the saved timer on unmount and still clears it while mounted", async () => {
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout");
+    const { unmount } = renderSettings();
+    const user = await shown();
+    const realSet = globalThis.setTimeout;
+    const resets: ReturnType<typeof setTimeout>[] = [];
+    const setSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: TimerHandler, ms?: number, ...a: unknown[]) => {
+      const id = realSet(fn as () => void, ms, ...a) as unknown as ReturnType<typeof setTimeout>;
+      if (ms === 1500) resets.push(id);
+      return id;
+    }) as unknown as typeof setTimeout);
+    await user.click(screen.getByRole("button", { name: "Save project" }));
+    expect(await screen.findByRole("button", { name: "Saved" })).toBeInTheDocument();
+    expect(resets).toHaveLength(1);
+    // Still mounted: the indicator clears when the timer fires.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save project" })).toBeInTheDocument(), { timeout: 3000 });
+
+    // Save again, then unmount before the reset fires.
+    await user.click(screen.getByRole("button", { name: "Save project" }));
+    await screen.findByRole("button", { name: "Saved" });
+    const pending = resets[resets.length - 1];
+    clearSpy.mockClear();
+    unmount();
+    expect(clearSpy).toHaveBeenCalledWith(pending);
+    setSpy.mockRestore();
+    clearSpy.mockRestore();
+  });
+
   it("saves accent2 null when Ombre switches to Solid", async () => {
     renderSettings();
     const user = await shown();

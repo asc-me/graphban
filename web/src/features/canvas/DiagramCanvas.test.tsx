@@ -1386,6 +1386,101 @@ describe("GRPH-3307 box shapes", () => {
   });
 });
 
+describe("GRPH-3362 the canvas opens at a readable size", () => {
+  const chain = (direction: string, n: number) =>
+    [
+      `flowchart ${direction}`,
+      ...Array.from({ length: n - 1 }, (_, i) => `  s${i}[Step ${i}] --> s${i + 1}[Step ${i + 1}]`),
+    ].join("\n");
+
+  const measure = (width: number) => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+    vi.stubGlobal("innerHeight", 1000);
+  };
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  /** What is on screen, in CSS pixels, worked out from the SVG the way a browser would. */
+  function onScreen(columnWidth = 1100) {
+    const svg = screen.getByLabelText("Diagram canvas") as unknown as SVGSVGElement;
+    const [, , vw, vh] = svg.getAttribute("viewBox")!.split(" ").map(Number);
+    const height = parseFloat(svg.style.height);
+    const base = Math.min(columnWidth / vw, height / vh);
+    const outer = svg.querySelector("g")!;
+    const numbers = (el: Element) => el.getAttribute("transform")!.match(/-?[\d.]+(e-?\d+)?/g)!.map(Number);
+    const [x, y, k] = numbers(outer);
+    const [padX, padY] = numbers(outer.querySelector("g")!);
+    const box = (id: string) => {
+      const rect = svg.querySelector(`[data-canvas-box="${id}"] rect`)!;
+      const at = (name: string) => Number(rect.getAttribute(name));
+      return {
+        left: base * (x + k * (at("x") + padX)),
+        top: base * (y + k * (at("y") + padY)),
+        right: base * (x + k * (at("x") + at("width") + padX)),
+        bottom: base * (y + k * (at("y") + at("height") + padY)),
+      };
+    };
+    const inside = (id: string) => {
+      const at = box(id);
+      return at.left >= -0.5 && at.top >= -0.5 && at.right <= columnWidth + 0.5 && at.bottom <= height + 0.5;
+    };
+    return { height, textPx: 12 * base * k, inside };
+  }
+
+  it.each([
+    ["left-to-right, 12 boxes", "LR", 12],
+    ["top-to-bottom, 11 boxes", "TD", 11],
+    ["right-to-left, 12 boxes", "RL", 12],
+    ["bottom-to-top, 11 boxes", "BT", 11],
+  ])("opens %s at its start, at least 11px, with the overview map", (_, direction, n) => {
+    measure(1100);
+    render(<DiagramCanvas source={chain(direction, n)} />);
+    const view = onScreen();
+    expect(view.textPx).toBeGreaterThanOrEqual(11 - 1e-6);
+    expect(view.inside("s0")).toBe(true);
+    expect(view.inside(`s${n - 1}`)).toBe(false);
+    expect(screen.getByTestId("canvas-overview")).toBeTruthy();
+  });
+
+  it("gives each diagram its own height, up to a limit", () => {
+    measure(1100);
+    const heights = [chain("LR", 3), chain("TD", 4), chain("TD", 30)].map((source) => {
+      render(<DiagramCanvas source={source} />);
+      const { height } = onScreen();
+      cleanup();
+      return height;
+    });
+    expect(heights).toEqual([180, 372, 640]);
+  });
+
+  it("shows the whole diagram when Fit is pressed", () => {
+    measure(1100);
+    render(<DiagramCanvas source={chain("LR", 12)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    const view = onScreen();
+    expect(view.inside("s0")).toBe(true);
+    expect(view.inside("s11")).toBe(true);
+    expect(screen.queryByTestId("canvas-overview")).toBeNull();
+  });
+
+  it("brings the current step of a chosen flow to a readable size", () => {
+    measure(1100);
+    const source = `${chain("LR", 12)}\n  %% flow "Late"\n  %%   1. s9 > s10: go\n  %%   2. s10 > s11: finish`;
+    render(<DiagramCanvas source={source} />);
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    expect(onScreen().textPx).toBeLessThan(11);
+    fireEvent.change(screen.getByLabelText("Follow a flow"), { target: { value: "Late" } });
+    let view = onScreen();
+    expect(view.textPx).toBeGreaterThanOrEqual(11 - 1e-6);
+    expect([view.inside("s9"), view.inside("s10")]).toEqual([true, true]);
+    fireEvent.click(screen.getByRole("button", { name: "Next step" }));
+    view = onScreen();
+    expect([view.inside("s10"), view.inside("s11")]).toEqual([true, true]);
+  });
+});
+
 describe("shape outlines can be seen (GRPH-3368)", () => {
   const CSS = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../index.css"), "utf8");
   type Rgb = number[];

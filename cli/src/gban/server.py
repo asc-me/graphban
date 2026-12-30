@@ -480,8 +480,9 @@ def bind_host(lan: bool) -> str:
 
 
 def override_text(lan: bool) -> str:
-    """gban's own compose override: the bind, and what the base file does not forward to the
-    API. `!override` replaces the base file's port list rather than adding to it, which is the
+    """gban's own compose override: the bind, and what this install requires of the API (an
+    encryption key and a strong JWT secret). Every other setting reaches the API through the
+    base compose file. `!override` replaces the base file's port list rather than adding to it, which is the
     only way to take the all-interfaces binding away. Ports come from the env file."""
     host = bind_host(lan)
     return "\n".join([
