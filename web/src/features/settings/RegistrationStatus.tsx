@@ -13,6 +13,7 @@
 import * as React from "react";
 
 import { CardGridSkeleton, PlannerError } from "@/components/planner/PlannerStates";
+import { BoxAdminOnly, isBoxAdminRefusal } from "@/features/settings/BoxAdminOnly";
 import type { RegistrationStatus } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { useRegistrationStatus } from "@/lib/queries";
@@ -107,6 +108,7 @@ export function RegistrationStatusView({ status }: { status: RegistrationStatus 
 
 export function RegistrationStatusPanel() {
   const q = useRegistrationStatus();
+  if (isBoxAdminRefusal(q.error)) return <BoxAdminOnly />;
   return (
     <div className="max-w-2xl">
       <h2 className="text-[15px] font-semibold">Registration</h2>

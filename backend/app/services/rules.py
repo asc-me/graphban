@@ -239,6 +239,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "signed-in member who is not a box admin is refused before anything runs.",
          "enforced", _src("app/routers/platform.py", "_refuse_install_unless_box_admin"), "code",
          scope="org", risk="standard"),
+    Rule("settings.needs_box_admin", "build", "Box-wide settings need the box admin",
+         "On a self-hosted box, the HTTPS, sign-in address, log export, GitHub App, installation "
+         "and client-metadata settings belong to the box admin. A signed-in person who is not "
+         "the box admin is refused.",
+         "enforced", _src("app/routers/settings.py", "_operator"), "code",
+         scope="org", risk="standard"),
     Rule("github_app.hosted_operator", "build", "A hosted box's GitHub App is the operator's",
          "The App belongs to the box's org and its private key is a box secret. On a hosted "
          "box the operator connects it; the callback that receives the App's id and key is "

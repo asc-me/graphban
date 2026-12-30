@@ -35,20 +35,23 @@ from app.security.apikey import is_api_key
 from app.security.deps import get_current_user
 from app.services import arbiter_config, code_sync
 from app.services import events as events_svc
-from app.services import github_app, gitlab, installation_sync, logexport, origin_app
+from app.services import code_sync, github_app, gitlab, installation_sync, logexport, origin_app
 from app.services import linear as linear_svc
 from app.services import projects as projects_svc
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
+BOX_ADMIN_ONLY = "Only the admin of this box can change its box-wide settings."
 HOSTED_REFUSED = ("This is a hosted instance: its operator configures log export, not a tenant "
                   "of it.")
 
 
-def _operator(user: User = Depends(get_current_user)) -> User:
-    """A logged-in operator on a self-host box. The gate the other "This box" panels use."""
+def _operator(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> User:
+    """The box admin on a self-host box (`code_sync.is_box_admin`, as installs and auto-update)."""
     if settings.hosted_mode:
         raise HTTPException(403, HOSTED_REFUSED)
+    if not code_sync.is_box_admin(db, user):
+        raise errors.Refused(403, BOX_ADMIN_ONLY, rule_id="settings.needs_box_admin")
     return user
 
 
