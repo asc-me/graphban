@@ -17,6 +17,7 @@ read model from a row the server already holds, so it writes nothing and is skip
 from __future__ import annotations
 
 import ast
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -303,3 +304,23 @@ def test_no_progress_record_is_not_sent():
     calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
     assert not any(c.endswith(".call") for c in calls), calls
     assert "_write_no_progress_blocker" in calls, calls
+
+# --- GRPH-3410 ---
+
+_OWNER_STEPS_3410 = [
+    "Waiting on a decision by Dana, the project owner: whether to accept the auth spec as built.",
+    "Dana, the project owner, reads the auth spec and, if it is right, chooses \"Accept as built\".",
+    "Waiting on a decision by Dana, the project owner: Dana reads the auth spec and chooses "
+    "\"Accept as built\" on its page.",
+    "the owner reads the spec and chooses Accept as built",
+]
+
+
+@pytest.mark.parametrize("text", _OWNER_STEPS_3410)
+def test_fleet_and_server_classify_owner_texts_alike_3410(text):
+    from app.services.items import _blocker_states_a_step
+    assert blocker_names_person_or_decision(text) and _blocker_states_a_step(text)
+    src = (FLEET / "supervisor.py").read_text()
+    m = re.search(r"^_PERSON_OR_DECISION = re\.compile\((.+), re\.IGNORECASE\)$", src, re.M)
+    assert m
+    assert re.search(eval(m.group(1)), text, re.IGNORECASE)

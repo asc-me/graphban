@@ -13,15 +13,11 @@ they are needed.
 """
 from __future__ import annotations
 
-import re
-from pathlib import Path
-
 import pytest
 from sqlalchemy import select
 
 from app.models import Item, Link
 from app.services import items as items_svc
-from app.services.items import blocker_names_person_or_decision
 from tests import attest
 
 RULE = "build.blocker_names_what_it_waits_on"
@@ -447,12 +443,3 @@ def test_only_its_own_key_says_it_cannot_wait_on_itself(client, key, auth, db):
     assert "cannot wait on itself" in e["message"]
     assert "resolve to no item" not in e["message"]
 
-
-@pytest.mark.parametrize("text", _OWNER_STEPS)
-def test_fleet_and_server_classify_owner_texts_alike(text):
-    from app.services.items import _blocker_states_a_step
-    assert blocker_names_person_or_decision(text) and _blocker_states_a_step(text)
-    src = (Path(__file__).resolve().parents[2] / "fleet/src/gbfleet/supervisor.py").read_text()
-    m = re.search(r"^_PERSON_OR_DECISION = re\.compile\((.+), re\.IGNORECASE\)$", src, re.M)
-    assert m
-    assert re.search(eval(m.group(1)), text, re.IGNORECASE)
