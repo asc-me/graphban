@@ -3927,6 +3927,27 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # by authorship.  An adapter key (CI, a sync bridge) carries no agent identity, so
             # `_agent_for_call` returns None, the comparison has nothing to compare, and the
             # write proceeds exactly as today.
+            # A key that registered agents (or a fleet-wave key) must say WHICH agent is
+            # attesting, so the authorship check below always has someone to compare. Only
+            # a key with no agents behind it (CI, a sync bridge) attests anonymously.
+            if (key.fleet_wave or "").strip() or (
+                    db.query(Agent.id).filter(Agent.api_key_id == key.id).first()
+                    is not None):
+                _named = args.get("agent_id")
+                if not (isinstance(_named, str) and _named.strip()):
+                    raise authz.Forbidden(
+                        f"api key {key.name!r} is used by registered agents, so an "
+                        "`attestation` must name the agent making it",
+                        hint="pass `agent_id` with the attestation",
+                    )
+                if any(isinstance(e, dict) and e.get("kind") == "attestation"
+                       and str(e.get("adapter") or "").strip().lower() == "ci"
+                       for e in (args.get("evidence") or [])):
+                    raise authz.Forbidden(
+                        f"api key {key.name!r} is used by registered agents and cannot "
+                        "store an attestation under the `ci` adapter name",
+                        hint="attest under your own adapter name; `ci` is for the CI key",
+                    )
             _author = _agent_for_call(db, key, args, session_id)
             if _author:
                 _item_ref = args.get("id") or args.get("item_id")
