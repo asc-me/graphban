@@ -454,10 +454,21 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
   let width = Math.max(320, packed.w + MARGIN * 2);
   let height = Math.max(180, packed.h + MARGIN * 2);
 
+  const lanes = scene.boxes.filter((box) => box.parent === null && box.kind === "group" && box.lane && !box.closed);
   const routed = routeConnections(
     boxes,
     scene.connections,
     (index) => scene.connections[index].label.length * LABEL_CHAR_W,
+    {
+      open: new Set(lanes.map((lane) => lane.id)),
+      titles: lanes.map((lane) => ({
+        id: lane.id,
+        x: boxes[lane.id].x,
+        y: boxes[lane.id].y,
+        w: Math.min(boxes[lane.id].w, lane.label.length * TITLE_CHAR_W + 20),
+        h: TITLE,
+      })),
+    },
   );
   width = Math.max(width, routed.width + MARGIN);
   height = Math.max(height, routed.height + MARGIN);
