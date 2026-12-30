@@ -72,12 +72,25 @@ class FakeLedger:
                              "revoked": False, "last_used": None, "plaintext": key}
         return key_id
 
+    def fresh_key(self) -> str:
+        """A new random key whose display prefix no other key here shares.
+
+        The prefix is only `PREFIX_LEN` chars (4 random hex), so two random keys collide on it
+        about once in 65536 runs. `remove`/`rekey` rightly refuse to revoke a key whose prefix
+        another drain's key shares, so a collision made a test exit non-zero at random on CI
+        (GRPH-3413). The tests that want a collision build one on purpose (`twin`)."""
+        taken = {row["prefix"] for row in self.keys.values()}
+        while True:
+            key = "gb_test_" + secrets.token_hex(16)
+            if key[:PREFIX_LEN] not in taken:
+                return key
+
     def open(self, server: str) -> "FakeLedger":
         self.opened.append(server)
         return self
 
     def mint_prd_key(self, prd: str, label: str, *, project: str = "") -> dict:
-        key = "gb_test_" + secrets.token_hex(16)
+        key = self.fresh_key()
         key_id = self.add(key, label)
         self.minted.append((prd, label, project))
         self.events.append(("mint", key_id))
@@ -284,7 +297,7 @@ def _install(world, name: str, key: str, *, marker: str | None = None,
 
 
 def _key(world) -> str:
-    key = "gb_test_" + secrets.token_hex(16)
+    key = world["ledger"].fresh_key()
     world["ledger"].add(key)
     return key
 
@@ -1504,3 +1517,15 @@ def test_the_session_lists_and_revokes_on_its_own_paths_only(tmp_path, monkeypat
     session.revoke_key("key_1")
     assert seen == [("POST", "/api/auth/refresh"), ("GET", "/api/api-keys"),
                     ("DELETE", "/api/api-keys/key_1")]
+
+
+def test_fresh_keys_never_share_a_display_prefix(monkeypatch):
+    """GRPH-3413: the CI-only failure was a 1-in-65536 prefix collision between random keys.
+    With the random part forced to collide, the ledger still hands out distinct prefixes."""
+    ledger = FakeLedger()
+    parts = iter(["a" * 32, "a" * 32, "b" * 32])
+    monkeypatch.setattr(secrets, "token_hex", lambda n: next(parts))
+    first = ledger.fresh_key()
+    ledger.add(first)
+    second = ledger.fresh_key()
+    assert first[:PREFIX_LEN] != second[:PREFIX_LEN]
