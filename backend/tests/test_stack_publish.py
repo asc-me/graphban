@@ -1046,9 +1046,10 @@ def test_the_running_sync_pushes_at_most_hourly_and_a_failure_does_not_stop_the_
     assert len(console.boxes) == 1 and len(console.sent) == 2
     _loop(mapped, 30, st)
     assert len(console.boxes) == 1
+    n = len(console.sent)
     console.box = (422, {"failures": []})
     _loop(mapped, 61, st)
-    assert len(console.boxes) == 2 and len(console.sent) >= 2
+    assert len(console.boxes) == 2 and len(console.sent) > n
     _loop(mapped, 70, st)
     assert len(console.boxes) == 2
 
@@ -1072,8 +1073,8 @@ def test_a_newly_advertised_category_is_sent_after_the_five_minute_limit(mapped,
     _loop(mapped, 0, st)
     assert all("repository" not in b["health"] for _, b, _ in console.sent)
     n = len(console.sent)
-    console.box = (200, {"capabilities": ["scan_secrets"]})
-    _loop(mapped, 61, st)  # the box push runs; the new list moves the marker
+    _receipt(["scan_secrets"], mapped)  # as a manual sync would, between hourly resends
+    _due(mapped, 6, st)
     assert len(console.sent) > n
     assert all("repository" in b["health"] for c, b, _ in console.sent[n:] if c == "c1")
 
