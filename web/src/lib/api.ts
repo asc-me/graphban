@@ -613,8 +613,8 @@ export const api = {
   // registered, DELIBERATELY — it must not be usable to discover who has an account here.
   // So this returns nothing: there is no answer to branch on, and a caller that tried would
   // be reintroducing the oracle the API refuses to be.
-  async requestPasswordReset(email: string): Promise<void> {
-    await request<{ detail: string }>(
+  async requestPasswordReset(email: string): Promise<{ email_configured?: boolean }> {
+    return await request<{ detail: string; email_configured?: boolean }>(
       "/auth/password-reset",
       { method: "POST", body: JSON.stringify({ email }) },
       false,   // no refresh-retry: there is no session to refresh, that is why we are here

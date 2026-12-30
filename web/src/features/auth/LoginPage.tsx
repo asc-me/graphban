@@ -71,6 +71,7 @@ export function LoginPage() {
   const [acceptLicense, setAcceptLicense] = React.useState(false);
   const [productUpdates, setProductUpdates] = React.useState(false);
   const [sent, setSent] = React.useState(false);
+  const [noEmail, setNoEmail] = React.useState(false);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
 
@@ -114,7 +115,8 @@ export function LoginPage() {
     setBusy(true);
     setError("");
     try {
-      await api.requestPasswordReset(email.trim());
+      const res = await api.requestPasswordReset(email.trim());
+      if (res && res.email_configured === false) setNoEmail(true);
     } catch {
       // Swallowed on purpose. The request endpoint answers 202 for every address, so the only
       // errors reachable here are transport or the rate limit — and surfacing "429" beside an
@@ -256,7 +258,9 @@ export function LoginPage() {
                 // than "Email sent", because `send_email` falls back to an in-process outbox
                 // and the server cannot observe delivery either.
                 <span className="text-muted">
-                  If an account exists for that address, a reset link is on its way. Check your inbox.
+                  {noEmail
+                    ? "Email is not set up on this server, so no reset link was sent. The operator can reset a password from the server with: graphban admin reset-password --email <address> (see docs/getting-started.md)."
+                    : "If an account exists for that address, a reset link is on its way. Check your inbox."}
                 </span>
               ) : (
                 <>

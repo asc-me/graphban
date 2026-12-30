@@ -42,6 +42,7 @@ from urllib.parse import urlparse
 PRODUCER_ID = "gban"
 _POST_PATH = "/api/platform/stack/app"
 _EXPORT_PATH = "/api/platform/stack/export"
+_SNAPSHOT_PATH = "/api/platform/stack/snapshot"
 
 _SKIP_DIRS = frozenset({
     ".git", "node_modules", ".venv", "venv", "dist", "build", "target",
@@ -2933,3 +2934,16 @@ def fetch_export(url: str, api_key: str, project_id: str, fmt: str) -> str:
         raise Refused(exc.code, str(detail), "") from None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         raise Unreachable(f"could not reach {url}: {exc}") from exc
+
+
+def post_snapshot(url: str, api_key: str, project_id: str) -> dict:
+    """POST the current Stack map as the next snapshot. Needs a project-write key.
+
+    The login session is not sent. An unchanged map returns the newest snapshot.
+    """
+    from urllib.parse import urlencode
+
+    from gban.client import Client
+
+    query = urlencode({"project_id": project_id})
+    return Client(url, api_key=api_key).call("POST", _SNAPSHOT_PATH + "?" + query)

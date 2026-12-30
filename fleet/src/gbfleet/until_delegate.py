@@ -106,24 +106,75 @@ def _skip_exhausted(wave: Wave, check):
     return wrapped
 
 
-def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
-               tiers: TierTable | None, launch_for, launch_factory, model: str = ""):
-    """`(factory, chosen)` on an adapter this run has not called dead, or None (GRPH-2118).
+def _lane_spent(wave: Wave, name: str) -> bool:
+    """Dead this run, or its vendor account is out of quota (GRPH-3357)."""
+    return wave.adapters.is_dead(name) or name in wave.vendor_out
 
-    `chosen` itself when it is alive. Otherwise the first other configured lane that is:
-    the `--tier` lanes in name order, then the run's own `--adapter`. A build child and a
-    review child fall back the same way — the other tier's adapter is still an adapter the
-    operator configured for this drain, and a worker seat builds and reviews alike.
+
+def _policy_allows(policy: matrix_mod.Policy | None, harness: str, model: str = "",
+                   matrix: matrix_mod.Matrix | None = None) -> bool:
+    """Under `local_only`, a fallback needs a local row for this exact harness and model."""
+    if policy is None:
+        return True
+    if policy.allowed_harnesses and harness not in policy.allowed_harnesses:
+        return False
+    if not policy.local_only:
+        return True
+    return matrix is not None and any(
+        row.local and row.harness == harness and row.model == model for row in matrix.rows
+    )
+
+
+def _configured_adapters(adapter: str, tiers: TierTable | None) -> list[str]:
+    """The adapters the operator named for this drain: `--tier` lanes, then `--adapter`."""
+    lanes = sorted(tiers.lanes.items()) if tiers is not None else []
+    return list(dict.fromkeys(a for a in [*(lane.adapter for _n, lane in lanes), adapter] if a))
+
+
+def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
+               tiers: TierTable | None, launch_for, launch_factory, model: str = "",
+               policy=None, matrix=None):
+    """`(factory, chosen)` on a lane this run can still use (GRPH-2118, GRPH-3357).
+
+    `chosen` itself when its adapter is neither dead nor out of quota. Otherwise the first
+    other configured lane that is neither: the `--tier` lanes in name order, then the run's
+    own `--adapter`. A build child and a review child fall back the same way — the other
+    tier's adapter is still an adapter the operator configured for this drain, and a worker
+    seat builds and reviews alike. A fallback the project's policy forbids is skipped, the
+    same way a spent or dead lane is: the operator's pin does not outrank `allowed_harnesses`
+    or `local_only`.
+
+    With no usable lane, a lane that is out of quota but not dead is returned, so the spawn
+    ends `capacity` with the vendor's words. None only when every remaining lane is dead
+    or forbidden.
     """
+    if not _lane_spent(wave, chosen[0]):
+        return factory, chosen
+    others = []
+    if tiers is not None and launch_for is not None:
+        others = [(lane.adapter, lane) for _name, lane in sorted(tiers.lanes.items())
+                  if lane.adapter]
+    if adapter:
+        others.append((adapter, None))
+
+    def _built(name, lane):
+        if lane is None:
+            return launch_factory, (name, model)
+        return (launch_for(lane.adapter, lane.model, **lane.launch_kwargs()),
+                (lane.adapter, lane.model, lane.effort))
+
+    def _ok(name, lane) -> bool:
+        picked_model = model if lane is None else lane.model
+        return _policy_allows(policy, name, picked_model, matrix)
+
+    for name, lane in others:
+        if not _lane_spent(wave, name) and _ok(name, lane):
+            return _built(name, lane)
     if not wave.adapters.is_dead(chosen[0]):
         return factory, chosen
-    if tiers is not None and launch_for is not None:
-        for _name, lane in sorted(tiers.lanes.items()):
-            if lane.adapter and not wave.adapters.is_dead(lane.adapter):
-                return (launch_for(lane.adapter, lane.model, **lane.launch_kwargs()),
-                        (lane.adapter, lane.model, lane.effort))
-    if adapter and not wave.adapters.is_dead(adapter):
-        return launch_factory, (adapter, model)
+    for name, lane in others:
+        if not wave.adapters.is_dead(name) and _ok(name, lane):
+            return _built(name, lane)
     return None
 
 
@@ -133,11 +184,28 @@ def _effort_of(chosen: tuple) -> str:
     return chosen[2] if len(chosen) > 2 else ""
 
 
+def _lane_name(chosen: tuple) -> str:
+    model = chosen[1] if len(chosen) > 1 else ""
+    return f"{chosen[0]}:{model}" if model else str(chosen[0])
+
+
+def _note_failover(chosen: tuple, picked: tuple, item: str, why: str = "") -> None:
+    """A `failover` line naming the vendor and model left and taken (GRPH-3357)."""
+    left, taken = _lane_name(chosen), _lane_name(picked)
+    observe.emit("failover", item=item or "", left=left, taken=taken,
+                 detail=f"{why or chosen[0] + ' exhausted'}; left {left}, "
+                        f"continuing on {taken}")
+
+
 def _fall_back(wave: Wave, chosen: tuple[str, str], picked: tuple[str, str], item: str) -> None:
-    if picked[0] != chosen[0]:
+    if picked[0] == chosen[0]:
+        return
+    if wave.adapters.is_dead(chosen[0]):
         observe.emit("adapter_fallback", item=item or "", detail=(
             f"{chosen[0]} is dead this run ({wave.adapters.dead.get(chosen[0], '')}); "
             f"spawning on {picked[0]}"))
+    else:
+        _note_failover(chosen, picked, item)
 
 
 def notify_adapter_dead(planner: Graphban, wave: Wave, prd: str | None, *,
@@ -383,9 +451,21 @@ def _selecting(factory, record):
     return wrapped
 
 
-def _capacity_detail(wave: Wave, last: str) -> str:
-    names = ", ".join(sorted(wave.exhausted)) or "none recorded"
-    return f"no entitlement with headroom is left (exhausted: {names}). {last}"
+def _capacity_detail(wave: Wave, last: str, configured: list[str] | None = None) -> str:
+    """Why a wave ends `capacity`: each spent account or lane in the vendor's own words,
+    and any configured lane this run did not try."""
+    said = {name: str(row.get("said") or "") for name, row in wave.exhausted.items()}
+    tried = {str(row.get("adapter") or "") for row in wave.exhausted.values()}
+    for name, words in wave.vendor_out.items():
+        if name not in tried:
+            said[name] = words
+    for name, words in wave.adapters.dead.items():
+        said.setdefault(name, f"dead: {words}")
+    names = "; ".join(f"{n}: {said[n]}" for n in sorted(said)) or "none recorded"
+    untried = [a for a in configured or []
+               if a not in tried and not _lane_spent(wave, a)]
+    left = f" Configured but not tried: {', '.join(untried)}." if untried else ""
+    return f"no entitlement with headroom is left (exhausted: {names}).{left} {last}"
 
 
 def _report_capacity_utilization(planner: Graphban, wave: Wave) -> None:
@@ -2057,18 +2137,21 @@ def _block_ready(planner: Graphban, item_id: str, details: dict) -> "block_mod.B
     return block_mod.with_bounce(block, details)
 
 
-def block_lane(chosen: tuple, factory, *, wave: Wave, tiers: TierTable | None, launch_for):
+def block_lane(chosen: tuple, factory, *, wave: Wave, tiers: TierTable | None, launch_for,
+               policy=None, matrix=None):
     """`(factory, chosen)` for a block parent whose adapter may be dead, or None.
 
     `_live_lane` falls back to any configured lane. A block parent falls back only to
-    another lane at frontier or above; with none, it is not spawned.
+    another lane at frontier or above; with none, it is not spawned. Policy still filters
+    those lanes (GRPH-3357).
     """
-    if not wave.adapters.is_dead(chosen[0]):
+    if not _lane_spent(wave, chosen[0]):
         return factory, chosen
     high = {n: lane for n, lane in (tiers.lanes if tiers is not None else {}).items()
             if n in block_mod.PARENT_TIERS}
     return _live_lane(wave, chosen, factory, adapter="", tiers=TierTable(lanes=high),
-                      launch_for=launch_for, launch_factory=factory)
+                      launch_for=launch_for, launch_factory=factory,
+                      policy=policy, matrix=matrix)
 
 
 def _reach_of(details: dict) -> str:

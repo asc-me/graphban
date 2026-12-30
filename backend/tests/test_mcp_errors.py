@@ -220,7 +220,7 @@ def test_decision_wait_commits_the_idempotency_key_with_the_item(client, auth, m
 
     monkeypatch.setattr(waits_svc, "attach_to_claim", spy)
     first = _call(client, plaintext, "create_item", {
-        "title": "ask", "question": "ship it?", "idempotency_key": "wait-key",
+        "title": "ask", "issue": "an issue", "question": "ship it?", "idempotency_key": "wait-key",
         "project_id": _proj,
     })["result"]
     assert not first.get("isError"), first
@@ -228,7 +228,7 @@ def test_decision_wait_commits_the_idempotency_key_with_the_item(client, auth, m
     assert seen["after_item"] is not None
     assert seen["after_key"] == seen["after_item"]
     again = _call(client, plaintext, "create_item", {
-        "title": "ask again", "question": "ship it?", "idempotency_key": "wait-key",
+        "title": "ask again", "issue": "an issue", "question": "ship it?", "idempotency_key": "wait-key",
         "project_id": _proj,
     })["result"]
     assert not again.get("isError"), again

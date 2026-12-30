@@ -288,7 +288,10 @@ def request_password_reset(body: PasswordResetRequestIn, request: Request,
     # The token is deliberately NOT returned. `request_reset` hands it back for tests; a route
     # that echoed it would make the reset link readable by whoever could call the endpoint,
     # which is everyone.
-    return _RESET_SENT
+    # Global, not per-address: says whether this server can send mail at all, so the sign-in
+    # page can point an operator at `graphban admin reset-password` instead of "check your
+    # inbox". Identical for every address, so it reveals nothing about accounts.
+    return {**_RESET_SENT, "email_configured": bool(settings.smtp_host)}
 
 
 @router.post("/password-reset/confirm", response_model=TokenOut)

@@ -637,7 +637,10 @@ describe("GRPH-3252 lanes", () => {
       drawn.forEach((edge, i) => {
         const own = boxesOfConnection(layout.boxes, edge.from, edge.to);
         for (const box of Object.values(layout.boxes)) {
-          if (!own.has(box.id) && lineCrossesBox(paths[i], box)) crosses.push(`${edge.from}->${edge.to} x ${box.id}`);
+          // A lane is a band: a line between two others runs across it, but not over its title.
+          const band = box.id.startsWith("role");
+          const hit = band ? { ...box, w: Math.min(box.w, "Role 0".length * 6.5 + 20), h: 22 } : box;
+          if (!own.has(box.id) && lineCrossesBox(paths[i], hit)) crosses.push(`${edge.from}->${edge.to} x ${box.id}`);
         }
         const from = layout.boxes[edge.from];
         const to = layout.boxes[edge.to];
@@ -806,5 +809,172 @@ describe("GRPH-3304 connection labels stay readable", () => {
     expectRoutesHold(layout);
     const again = layoutScene(diagram, visibleScene(diagram, new Set()));
     expect(again, "the same text gives the same positions").toEqual(layout);
+  });
+});
+
+describe("GRPH-3364 labels stay off other lines, and lanes are crossed, not gone around", () => {
+  // Three flowcharts from real specs, without their flows: the drawing is the same.
+  const TASK = [
+    "flowchart TB",
+    `    ASK["Agent asks for this task"]`,
+    `    B{"Blocked, or has a blocker?"}`,
+    `    K{"A question for a person, or built elsewhere?"}`,
+    `    L{"Held by a live claim?"}`,
+    `    O{"Lease run out?"}`,
+    `    ST{"Backlog or Next?"}`,
+    `    M{"Maintenance task with acceptance and files listed?"}`,
+    `    P{"Held for the builder it was bounced to?"}`,
+    `    SE{"Within this agent's seat and tier?"}`,
+    `    YES["Claimed: In progress"]`,
+    `    NO["Not offered"]`,
+    `    REF["Refused, with the reason"]`,
+    "    ASK --> B",
+    "    B -->|yes| NO",
+    "    B -->|no| K",
+    "    K -->|yes| NO",
+    "    K -->|no| L",
+    "    L -->|yes| NO",
+    "    L -->|no| O",
+    "    O -->|yes, someone left it| P",
+    "    O -->|never claimed| ST",
+    "    ST -->|no| NO",
+    "    ST -->|yes| M",
+    "    M -->|details missing| NO",
+    "    M -->|ready, or not maintenance| P",
+    "    P -->|yes| NO",
+    "    P -->|no| SE",
+    "    SE -->|yes| YES",
+    "    SE -->|no| REF",
+  ];
+  const FIRST_DAY = [
+    "flowchart LR",
+    `  which{"Which agent?"}`,
+    `  tools["Install the gban tools"]`,
+    `  pair["Terminal shows a code"]`,
+    `  approve["Type the code in step 3"]`,
+    `  setup["gban setup or gban adopt"]`,
+    `  report["Computer reports itself healthy"]`,
+    `  key["Create a key in step 3"]`,
+    `  paste["Paste the command or settings"]`,
+    `  restart["Restart the agent"]`,
+    `  call["Agent makes its first call"]`,
+    `  ticked["Step 3 ticked"]`,
+    "  which -->|Claude Code, Grok| tools",
+    "  tools --> pair",
+    "  pair --> approve",
+    "  approve --> setup",
+    "  setup --> report",
+    "  report --> ticked",
+    "  which -->|any other| key",
+    "  key --> paste",
+    "  paste --> restart",
+    "  restart --> call",
+    "  call --> ticked",
+    `  %% lane person "Person": which, approve, key, paste, restart`,
+    `  %% lane terminal "Terminal": tools, pair, setup, report`,
+    `  %% lane server "Graphban": ticked`,
+    `  %% lane agent "Agent": call`,
+  ];
+  const SHIP = [
+    "flowchart LR",
+    `  opt["Turns on building by service"]`,
+    `  start["Finds the approved PRD"]`,
+    `  claim["Claims a task"]`,
+    `  code["Builds and pushes"]`,
+    `  pr["Opens a draft pull request"]`,
+    `  ci{"CI green?"}`,
+    `  review{"Is it right?"}`,
+    `  may{"May the service merge?"}`,
+    `  land["Merges"]`,
+    `  hand["Merges on GitHub, records it"]`,
+    `  done["On main"]`,
+    "  opt --> start",
+    "  start --> claim",
+    "  claim --> code",
+    "  code --> pr",
+    "  pr --> ci",
+    "  ci -->|no| claim",
+    "  ci -->|yes| review",
+    "  review -->|no, with a reason| claim",
+    "  review -->|yes| may",
+    "  may -->|yes| land",
+    "  may -->|no| hand",
+    "  land -->|conflict| claim",
+    "  land --> done",
+    "  hand --> done",
+    `  %% lane person "Person": opt, hand`,
+    `  %% lane service "Build service": start, pr, may, land, done`,
+    `  %% lane builder "Building agent": claim, code`,
+    `  %% lane checks "CI and reviewing agent": ci, review`,
+  ];
+
+  function expectLabelsOwnTheirPlace(layout: CanvasLayout): void {
+    const paths = layout.connections.map((edge) => pointsFromPath(edge.d));
+    const rects = layout.connections.map((edge) => (edge.label ? labelRect(edge, edge.labelW) : null));
+    const faults: string[] = [];
+    rects.forEach((rect, i) => {
+      if (!rect) return;
+      const name = `"${layout.connections[i].label}" ${layout.connections[i].from}->${layout.connections[i].to}`;
+      layout.connections.forEach((other, j) => {
+        if (i === j) return;
+        const on = paths[j].slice(1).some((b, k) => {
+          const a = paths[j][k];
+          return (
+            Math.max(a.x, b.x) > rect.x && Math.min(a.x, b.x) < rect.x + rect.w &&
+            Math.max(a.y, b.y) > rect.y && Math.min(a.y, b.y) < rect.y + rect.h
+          );
+        });
+        if (on) faults.push(`${name} is on the line ${other.from}->${other.to}`);
+        const q = rects[j];
+        if (j > i && q && rect.x < q.x + q.w && q.x < rect.x + rect.w && rect.y < q.y + q.h && q.y < rect.y + rect.h) {
+          faults.push(`${name} is on the label of ${other.from}->${other.to}`);
+        }
+      });
+    });
+    expect(faults).toEqual([]);
+  }
+
+  function expectRules(layout: CanvasLayout, lanes: string[]): void {
+    const paths = layout.connections.map((edge) => pointsFromPath(edge.d));
+    layout.connections.forEach((edge, i) => {
+      const own = boxesOfConnection(layout.boxes, edge.from, edge.to);
+      for (const box of Object.values(layout.boxes)) {
+        if (own.has(box.id) || lanes.includes(box.id)) continue;
+        expect(lineCrossesBox(paths[i], box), `${edge.from}->${edge.to} clears ${box.id}`).toBe(false);
+      }
+    });
+    expect(anySharedTrack(paths), "no two lines share a track").toBe(false);
+  }
+
+  it("the task diagram: no label is on another line or label", () => {
+    const { scene, layout } = lay(TASK);
+    expectPlaced(scene, layout);
+    expect(layout.connections.filter((edge) => edge.to === "NO")).toHaveLength(6);
+    expectLabelsOwnTheirPlace(layout);
+    expectRules(layout, []);
+  });
+
+  it.each([
+    { name: "first day", lines: FIRST_DAY, lanes: ["person", "terminal", "server", "agent"], forward: ["restart", "call"] },
+    { name: "idea to shipped", lines: SHIP, lanes: ["person", "service", "builder", "checks"], forward: ["pr", "ci"] },
+  ])("the $name lanes: forward lines stay inside the lanes and labels stay readable", ({ lines, lanes, forward }) => {
+    const { scene, layout } = lay(lines);
+    expectPlaced(scene, layout);
+    const frames = lanes.map((id) => layout.boxes[id]);
+    const left = Math.min(...frames.map((f) => f.x));
+    const right = Math.max(...frames.map((f) => f.x + f.w));
+    const top = Math.min(...frames.map((f) => f.y));
+    const bottom = Math.max(...frames.map((f) => f.y + f.h));
+    // These diagrams read left to right, so a later step is further right.
+    const later = layout.connections.filter((edge) => layout.boxes[edge.to].x > layout.boxes[edge.from].x);
+    expect(later.map((edge) => [edge.from, edge.to])).toContainEqual(forward);
+    for (const edge of later) {
+      for (const p of pointsFromPath(edge.d)) {
+        const inside = p.x >= left && p.x <= right && p.y >= top && p.y <= bottom;
+        expect(inside, `${edge.from}->${edge.to} stays in the lanes`).toBe(true);
+      }
+    }
+    expectLabelsOwnTheirPlace(layout);
+    expectRules(layout, lanes);
   });
 });
