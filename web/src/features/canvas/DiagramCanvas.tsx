@@ -433,7 +433,8 @@ function BoxShape({
   fillOpacity?: number;
 }) {
   const outline = outlineOf(shape, laid);
-  const paint = { className, strokeWidth, fill, fillOpacity };
+  // A style, not the attribute: the fill class would win over an attribute.
+  const paint = { className, strokeWidth, style: fill ? { fill } : undefined, fillOpacity };
   if (outline.tag === "rect") {
     return (
       <>
@@ -1133,8 +1134,9 @@ export function DiagramCanvas({
                     width={laid.w}
                     height={laid.h}
                     rx={8}
-                    className="fill-surface stroke-line-2"
-                    fill={word ? colorOf(word) : undefined}
+                    className="fill-surface stroke-diagram-outline"
+                    // A style, not the attribute: the fill class would win over an attribute.
+                    style={word ? { fill: colorOf(word) } : undefined}
                     fillOpacity={word ? 0.18 : undefined}
                   />
                   <text
@@ -1286,7 +1288,7 @@ export function DiagramCanvas({
                     className={
                       highlighted || onCurrent || closedGroup || selected === box.id
                         ? "fill-surface-2 stroke-accent"
-                        : "fill-surface stroke-line-2"
+                        : "fill-surface stroke-diagram-outline"
                     }
                     strokeWidth={highlighted || onCurrent || selected === box.id ? 2.5 : 1}
                     fill={word ? colorOf(word) : undefined}
