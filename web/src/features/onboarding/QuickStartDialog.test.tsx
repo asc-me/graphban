@@ -862,6 +862,19 @@ describe("step ① posture check (GRPH-1365)", () => {
       await screen.findByLabelText("Anthropic API key");
     }
 
+    it("GRPH-3366: a key typed and left to Next is saved, not dropped", async () => {
+      srv.posture = GOOD;
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.createCredential).mockClear();
+      await toClaudeCard();
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText("Anthropic API key"), "sk-ant-typed");
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await waitFor(() =>
+        expect(api.createCredential).toHaveBeenCalledWith("core", expect.objectContaining({ api_key: "sk-ant-typed" })),
+      );
+    });
+
     it("warns when the key is unset", async () => {
       srv.posture = { ...GOOD, secret_encryption_key_set: false };
       await toClaudeCard();
