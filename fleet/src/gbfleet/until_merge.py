@@ -1273,7 +1273,9 @@ def _take_external_red(row: dict, item: str, head: str, job: str, logged: set,
         logged.add(log_key)
         from . import propose
         unread = str(getattr(propose.ci_rollup, "required_note", "") or "")
-        extra = f" ({unread})" if unread else ""
+        statuses = str(getattr(propose.ci_rollup, "statuses_note", "") or "")
+        extra_bits = [bit for bit in (unread, statuses) if bit]
+        extra = f" ({'; '.join(extra_bits)})" if extra_bits else ""
         observe.emit(
             "ci_red_external", item=item, commit=head, job=job,
             detail=f"{item}: external check red at {head[:12]}: {job}{extra}")
@@ -1736,6 +1738,7 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
     on, with no run registered past `ci_never_ran_after`, is bounced as its own event.
     A queued or running rollup still waits. Green does not read the merge state.
     """
+    from . import propose
     ready: list[dict] = []
     waiting: list[dict] = []
     blocked: list[dict] = []
@@ -1745,7 +1748,18 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
         # not `item.branch`. A head that does not descend stays on `item.branch` and
         # is named; it is not skipped in silence.
         branch, _pr_head = review_ci_branch(repo, row, logged)
+        # A stubbed verdict does not write the note. Clear it first so a previous
+        # rollup's sentence is not reported as this row's.
+        propose.ci_rollup.statuses_note = ""
         state, head, job = ci_verdict(repo, branch)
+        statuses_note = str(getattr(propose.ci_rollup, "statuses_note", "") or "")
+        if statuses_note:
+            key = ("statuses_unread", item, head)
+            if key not in logged:
+                logged.add(key)
+                observe.emit(
+                    "statuses_unread", item=item, commit=head,
+                    detail=f"{item}: {statuses_note}")
         # A rollup already queued or running. The ledger can also turn `unknown`
         # into `pending` when nothing has attested this head; that is not a run.
         github_pending = state == "pending"
@@ -1791,8 +1805,11 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
             key = ("review_waits_on_ci", item, head)
             if key not in logged:
                 logged.add(key)
-                observe.emit("review_waits_on_ci", item=item, commit=head,
-                             detail=f"{item}: CI has not finished at {head[:12]}")
+                detail = f"{item}: CI has not finished at {head[:12]}"
+                if statuses_note:
+                    held = (f"; required check {job} is not in the rollup" if job else "")
+                    detail = f"{item}: {statuses_note}{held} at {head[:12]}"
+                observe.emit("review_waits_on_ci", item=item, commit=head, detail=detail)
             waiting.append(row)
             continue
         if state == "external":

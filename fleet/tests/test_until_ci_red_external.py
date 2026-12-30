@@ -65,19 +65,27 @@ class _Planner:
         return {}
 
 
-def _gh(monkeypatch, rollup, *, rules=None, rules_rc=0):
+#: The sentence `github_pulls.view` writes when the status route is refused.
+UNREAD = "commit statuses could not be read (Commit statuses: Read)"
+
+
+def _gh(monkeypatch, rollup, *, rules=None, rules_rc=0, statuses_unread=""):
     """A fake `gh`: `pr view` returns the rollup; the rules endpoint returns `rules`.
 
     `rules is None` with `rules_rc == 0` is a successful read of no required checks.
     A non-zero `rules_rc` is an unreadable required set, which is not that.
+    `statuses_unread` is the view's `statusesUnread` field (GRPH-3382).
     """
     def fake(repo, *args, **kw):
         if args[:2] == ("pr", "view"):
-            body = json.dumps({
+            body_obj = {
                 "headRefOid": HEAD,
                 "baseRefName": "main",
                 "statusCheckRollup": rollup,
-            })
+            }
+            if statuses_unread:
+                body_obj["statusesUnread"] = statuses_unread
+            body = json.dumps(body_obj)
             return subprocess.CompletedProcess(args, 0, body, "")
         joined = " ".join(str(a) for a in args)
         if args and args[0] == "api" and "rules/branches" in joined:
@@ -228,3 +236,68 @@ def test_persistent_external_red_is_a_named_hold_not_a_bounce(monkeypatch):
     assert again == ([], [ROW], [])
     assert [tool for tool, _ in planner.calls].count("update_item") == 1
     assert not any(tool == "bounce" for tool, _ in planner.calls)
+
+
+def test_unread_statuses_are_named_on_the_drain(monkeypatch):
+    """GRPH-3382. The view's `statusesUnread` is a drain line, not a field nothing reads.
+
+    Sabotage: drop the `statuses_unread` emit in `_ci_attested`. This assertion goes red.
+    """
+    got, seen, planner = _attested(
+        monkeypatch, [ACTIONS_OK], statuses_unread=UNREAD)
+    assert got == ([ROW], [], [])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("green", HEAD, "")
+    assert propose.ci_green(Path("."), "gb/x", HEAD) is True
+    assert propose.ci_rollup.statuses_note == UNREAD
+    named = [kw["detail"] for ev, kw in seen if ev == "statuses_unread"]
+    assert named and UNREAD in named[0]
+    assert not any(tool == "bounce" for tool, _ in planner.calls)
+
+
+def test_a_missing_required_status_is_not_merge_ready(monkeypatch):
+    """A required context absent from an unread-statuses rollup holds the drain.
+
+    The check-runs passed. Without this, `ci_rollup` is green and the row is ready.
+    Sabotage: delete the `missing` return in `ci_rollup`. Both assertions go red.
+    """
+    got, seen, planner = _attested(
+        monkeypatch, [ACTIONS_OK], rules=_rules("ci/circleci"),
+        statuses_unread=UNREAD)
+    assert got == ([], [ROW], [])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("pending", HEAD, "ci/circleci")
+    assert propose.ci_green(Path("."), "gb/x", HEAD) is False
+    waits = [kw["detail"] for ev, kw in seen if ev == "review_waits_on_ci"]
+    assert waits and UNREAD in waits[0] and "ci/circleci" in waits[0]
+    assert not any(tool == "bounce" for tool, _ in planner.calls)
+
+
+def test_a_required_context_the_check_runs_covered_stays_green(monkeypatch):
+    got, seen, _planner = _attested(
+        monkeypatch, [ACTIONS_OK], rules=_rules("CI"), statuses_unread=UNREAD)
+    assert propose.ci_rollup(Path("."), "gb/x") == ("green", HEAD, "")
+    assert got == ([ROW], [], [])
+    assert any(UNREAD in kw.get("detail", "") for ev, kw in seen if ev == "statuses_unread")
+
+
+def test_unread_statuses_with_no_checks_and_nothing_required_stay_unknown(monkeypatch):
+    _gh(monkeypatch, [], statuses_unread=UNREAD)
+    assert propose.ci_rollup(Path("."), "gb/x") == ("unknown", HEAD, "")
+    assert propose.ci_rollup.statuses_note == UNREAD
+
+
+def test_an_unread_required_status_holds_even_with_no_check_runs(monkeypatch):
+    got, _seen, planner = _attested(
+        monkeypatch, [], rules=_rules("ci/circleci"), statuses_unread=UNREAD)
+    assert propose.ci_rollup(Path("."), "gb/x") == ("pending", HEAD, "ci/circleci")
+    assert propose.ci_green(Path("."), "gb/x", HEAD) is False
+    assert got == ([], [ROW], [])
+    assert not any(tool == "bounce" for tool, _ in planner.calls)
+
+
+def test_a_failed_actions_job_stays_red_when_statuses_are_unread(monkeypatch):
+    got, seen, planner = _attested(
+        monkeypatch, [ACTIONS_FAIL], rules=_rules("ci/circleci"),
+        statuses_unread=UNREAD)
+    assert got == ([], [], [ROW])
+    assert any(tool == "bounce" for tool, _ in planner.calls)
+    assert any(ev == "statuses_unread" and UNREAD in kw["detail"] for ev, kw in seen)

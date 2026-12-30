@@ -1478,5 +1478,6 @@ and Metadata read. A private repository refuses `commits/{sha}/status` without C
 statuses: Read. An App connected before that permission was added is named on the settings
 page (reach check) with what to approve on GitHub; minting a token for it still works, minus
 the permission it lacks. When a drain's status read is refused (403/404, not a rate limit),
-it uses the check-runs alone and reports `statusesUnread`; a required check that is only a
-commit status is then missing from the rollup and still holds the merge.
+it uses the check-runs alone and the drain log says commit statuses could not be read.
+A required context missing from that rollup keeps CI pending, so the drain does not
+treat the head as merge-ready on its own.

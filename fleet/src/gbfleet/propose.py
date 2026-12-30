@@ -619,8 +619,13 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
     `ci_rollup.required_note` is "" after a read that could see the required set, and
     `required checks unread` when that read failed — an empty note is not "we looked and
     none are required" unless the rules call itself succeeded.
+    `ci_rollup.statuses_note` is "" when commit statuses were read, and the view's
+    `statusesUnread` sentence when they were not (GRPH-3382). A required context that
+    is missing from that rollup is `pending`, not `green`: the drain does not treat the
+    head as merge-ready on its own. `unknown` would not hold a reviewer.
     """
     ci_rollup.required_note = ""
+    ci_rollup.statuses_note = ""
     if not branch or not find():
         return "unknown", "", ""
     try:
@@ -635,7 +640,14 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
         return "unknown", "", ""
     head = str(data.get("headRefOid") or "")
     rollup = data.get("statusCheckRollup") or []
-    if not head or not isinstance(rollup, list) or not rollup:
+    statuses_note = str(data.get("statusesUnread") or "").strip()
+    if statuses_note:
+        ci_rollup.statuses_note = statuses_note
+    if not head or not isinstance(rollup, list):
+        return "unknown", head, ""
+    # No checks is unknown, not pending (GRPH-1392), unless the empty list is an
+    # unread status rollup that still has to be compared with the required set.
+    if not rollup and not statuses_note:
         return "unknown", head, ""
     actions_failed: list[str] = []
     actions_running = False
@@ -663,8 +675,9 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
     if actions_failed:
         return "red", head, actions_failed[0]
     required: set[str] | None = None
-    if external_failed:
+    if external_failed or statuses_note:
         required = required_contexts(repo, str(data.get("baseRefName") or ""))
+    if external_failed:
         if required is None:
             # Looked and could not tell. Do not promote the external failure into repo CI:
             # that is the bounce GRPH-1757 removes. The note says the set was unread.
@@ -673,6 +686,16 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
             required_hit = [name for name in external_failed if name in required]
             if required_hit:
                 return "red", head, required_hit[0]
+    if statuses_note and required:
+        present = {_check_name(c) for c in rollup if isinstance(c, dict)}
+        missing = sorted(name for name in required if name not in present)
+        if missing:
+            # GRPH-3382. The context is absent because commit statuses were not read.
+            # Pending holds the merge. Green would not, and unknown would not hold
+            # a reviewer.
+            return "pending", head, missing[0]
+    if not rollup:
+        return "unknown", head, ""
     if actions_running or (external_running and not external_failed):
         return "pending", head, ""
     if external_failed:
@@ -681,6 +704,7 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
 
 
 ci_rollup.required_note = ""
+ci_rollup.statuses_note = ""
 
 
 def ci_green(repo: Path, branch: str, head: str) -> bool:

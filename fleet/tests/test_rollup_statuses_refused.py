@@ -40,8 +40,8 @@ def test_a_rate_limited_status_read_still_fails_the_read(tmp_path):
 
 
 def test_a_required_status_only_check_stays_missing_from_the_rollup(tmp_path):
-    """The merge gate matches required names against the rollup; a status context that
-    could not be read is absent, so it is not satisfied."""
+    """The name is absent from the rollup. The hold is ci_rollup staying pending:
+    test_a_missing_required_status_is_not_merge_ready."""
     refused = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 403")
     kept, _, _ = _roll(refused, tmp_path)
     assert "ci/external-status" not in {c.get("name") or c.get("context") for c in kept}
