@@ -12,6 +12,7 @@ kinds are still returned.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -63,6 +64,18 @@ WAIT_STEP_WORDS = {"merge": "You do the merge",
 #: Link types that record one ticket touching another. `code` and `tag` links name a code
 #: node or a tag, not a ticket, so they are not "affects".
 _AFFECT_LINK_TYPES = ("dependency", "semantic", "found_during", "fixes")
+
+
+_PERSON_WORDS = re.compile(
+    r"\b(a person|person|people|human|the owner|owner|you|your)\b", re.IGNORECASE)
+
+
+def _names_a_person(item: Item) -> bool:
+    """A blocked ticket whose own text or tag says a person has the next step (GRPH-3399):
+    `refuse_unnamed_blocker` accepts a person's step written in words, with no `wait:` tag."""
+    if any(str(t).lower() == "wait:human" for t in item.tags or []):
+        return True
+    return bool(_PERSON_WORDS.search(item.blocker or ""))
 
 
 def _first_paragraph(text: object) -> str:
@@ -476,13 +489,20 @@ def _blocker_facts(db, ctx, item: Item, b: dict, qs: str | None, holder: Item,
     # A ticket whose state comes from a question it DEPENDS ON is blocked on other work: the
     # question's own row is the person's. Only the row's own handed question is needs-you.
     own_question = waits_svc.is_decision_wait(item) and qs == waits_svc.RESPONSE_NEEDED
+    # GRPH-3399: a blocked ticket with no unfinished dependency whose blocker names a person.
+    written_step = (not human_step and not is_decision and item.status == "blocked"
+                    and not prio.blocked_by(ctx, item) and _names_a_person(item))
+    human_step = human_step or written_step
     needs_you = own_question or human_step
     group = None
     if needs_you:
         view = "needs_you"
         if is_decision or human_step:
             # Only a question can hold up a drain. A person's step ranks by the tickets it blocks.
-            drain = drain_of(holder.prd_id) if own_question else "unknown"
+            # A question with no PRD or line of its own, and nothing waiting on it, holds up
+            # no drain: `drain_status` of no PRD answers from any live agent (GRPH-3399).
+            drain = drain_of(holder.prd_id) if own_question and (
+                holder.prd_id or holder.line_id) else "unknown"
             impact = alerts_svc.impact_of(drain, bool(holds_up))
             group = {"drain_waiting": "drain", "blocks": "blocks"}.get(impact) \
                 or ("questions" if is_decision else "other")
@@ -493,7 +513,7 @@ def _blocker_facts(db, ctx, item: Item, b: dict, qs: str | None, holder: Item,
         elif human_step:
             kinds = {t.split(":", 1)[1] for t in waits_svc.wait_tags_on(item)}
             next_step = next((WAIT_STEP_WORDS[k] for k in WAIT_STEP_WORDS if k in kinds),
-                             "Your step")
+                             (item.blocker or "").strip() or "Your step")
         else:
             next_step = NOT_RECORDED
     elif item.status == "blocked":
@@ -507,7 +527,7 @@ def _blocker_facts(db, ctx, item: Item, b: dict, qs: str | None, holder: Item,
         elif qs == waits_svc.CHECKING:
             next_step = "An agent is checking context"
         else:
-            next_step = NOT_RECORDED
+            next_step = (item.blocker or "").strip() or NOT_RECORDED
     else:
         # An open decision on an unblocked item, still Checking context: an agent is looking.
         view, next_step = "waiting", "An agent is checking context"
@@ -522,7 +542,11 @@ def _blocker_facts(db, ctx, item: Item, b: dict, qs: str | None, holder: Item,
         else:
             rank_reason = "your step" if human_step else NOT_RECORDED
     else:
-        rank_reason = "waiting on other work" if view == "waiting" else "no reason recorded"
+        if view == "waiting":
+            on_work = bool(prio.blocked_by(ctx, item)) or qs == waits_svc.CHECKING
+            rank_reason = "waiting on other work" if on_work or not item.blocker else "reason written"
+        else:
+            rank_reason = "no reason recorded"
     if is_decision:
         issue = str((item.decision or {}).get("issue") or "").strip()
         if not issue:

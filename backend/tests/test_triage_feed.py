@@ -55,7 +55,7 @@ def test_all_kinds_needs_you_first_with_view_counts(client, auth, db, triage_pro
                               touchpoints=["app/routers/x.py"])
     b = items_svc.create_item(db, project_id=pid, title="Edit router too",
                               touchpoints=["app/routers/x.py"])
-    blocked = _blocked(db, "Needs a call", reason="waiting on a person in legal", project=pid)
+    blocked = _blocked(db, "Needs a call", reason="waiting on legal sign-off", project=pid)
     f = _feed(client, auth, pid)
     kinds = [r["kind"] for r in f["rows"]]
     assert {"bug", "feature", "collision", "blocker"} <= set(kinds)
@@ -68,9 +68,10 @@ def test_all_kinds_needs_you_first_with_view_counts(client, auth, db, triage_pro
     assert c["all"] == len(f["rows"])
     assert all(r["view"] == "needs_you" for r in f["rows"][:c["needs_you"]])
     blocker = next(r for r in f["rows"] if r["id"] == blocked.key)
-    assert blocker["reason"] == "waiting on a person in legal"
+    assert blocker["reason"] == "waiting on legal sign-off"
     assert blocker["view"] == "waiting"
-    assert blocker["next_step"] == "Not recorded"  # a written reason is not a next step
+    assert blocker["next_step"] == "waiting on legal sign-off"  # the blocker's own text
+    assert blocker["rank_reason"] != "waiting on other work"
     col = next(r for r in f["rows"] if r["kind"] == "collision"
                and {a.key, b.key} <= {m["id"] for m in r["members"]})
     assert col["risk"] == "serialize"
@@ -992,7 +993,7 @@ def test_next_step_names_the_last_unfinished_ticket_and_survives_a_loop(client, 
     rows = {r["id"]: r for r in _feed(client, auth)["rows"]}
     assert rows[t1.key]["next_step"] == f"Waiting on {t3.key}, which is also blocked"
     assert rows[t2.key]["next_step"] == f"Waiting on {t3.key}, which is also blocked"
-    assert rows[t3.key]["next_step"] == "Not recorded"
+    assert rows[t3.key]["next_step"] == "x"  # the blocker text, not "Not recorded"
     # A loop, written straight to the model: the page still answers, naming one of the two.
     l1 = _blocked(db, "l1")
     l2 = _blocked(db, "l2")
@@ -1098,3 +1099,20 @@ def test_an_answered_decision_is_a_receipt_in_no_view(client, auth, db):
     assert row["next_step"] == "Answered"
     for v in ("needs_you", "waiting", "no_reason"):
         assert f["counts"][v] == sum(r["view"] == v for r in f["rows"])
+
+
+def test_a_person_step_written_in_words_is_needs_you_unless_it_has_a_dependency(
+        client, auth, db, triage_project):
+    from app.services import links as links_svc
+
+    pid = triage_project
+    walk = _blocked(db, "walk", reason="waiting on the owner to walk it", project=pid)
+    human = _blocked(db, "human", reason="x", project=pid, tags=["wait:human"])
+    dep = _blocked(db, "dep", reason="other", project=pid)
+    mixed = _blocked(db, "mixed", reason="Needs a person: re-walk it", project=pid)
+    links_svc.create_link(db, a=mixed.id, b=dep.id, type_="dependency", project_id=pid)
+    rows = {r["id"]: r for r in _feed(client, auth, pid)["rows"]}
+    assert rows[walk.key]["view"] == "needs_you"
+    assert rows[walk.key]["next_step"] == "waiting on the owner to walk it"
+    assert rows[human.key]["view"] == "needs_you"
+    assert rows[mixed.key]["view"] == "waiting"
