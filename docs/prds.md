@@ -185,7 +185,8 @@ Documents are kept through one storage port. `SPEC_STORE`, read once at start, p
 adapter: `local` (the default, a local folder with today's paths) or `s3` (any S3-compatible
 store; endpoint, bucket, prefix and credentials come from the environment). An unknown value stops the box at start. Under the
 project's root the store holds `PRDs/<name>.md` (two-way), and export-only `preamble.md`,
-`references/<title>.md`, `contracts/<link id>.md` and `manifest.json`. Document blobs live
+`references/<title>.md`, `contracts/<link id>.md`, `specs/<slug>/<version>.md`,
+`specs/<slug>/live.md` and `manifest.json`. Document blobs live
 under `blobs/<sha256>`; changing the setting copies nothing by itself, and
 `python -m app.spec_store copy --from <adapter> --to <adapter>` copies blobs between stores.
 
