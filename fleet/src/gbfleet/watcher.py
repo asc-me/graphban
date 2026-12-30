@@ -2881,8 +2881,17 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             # it is not `unsafe` — the server enforces the rule on the child itself.
             log(f"watcher: {iid} skipped: its branch has no linked PR (pr_unlinked); "
                 "claim_review withholds it until a PR url is recorded")
+        elif row.get("review_publish_pending"):
+            # GRPH-3411. The server withholds this row from `claim_review` (publish_pending)
+            # until its supervisor reports the push; a seat minted for it comes back empty.
+            log(f"watcher: {iid} skipped: its supervisor has not reported the branch "
+                "published (publish_pending); claim_review withholds it until then")
         elif drain_running(directory, f"review-{iid}"):
             log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
+        elif (left := idle_backoff_left(directory, iid, row)):
+            log(f"watcher: {iid} skipped: its last reviewer exited 0 and left it unchanged "
+                f"(nothing claimed, signed off or bounced); backing off {left:.0f}s or until "
+                "the item changes")
         elif (left := launch_failed_recently(directory, iid)):
             log(f"watcher: {iid} skipped: its last reviewer failed to launch; next try in "
                 f"{left:.0f}s")
@@ -2951,6 +2960,7 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             log(f"watcher: {row['id']} started an outside reviewer in a container, on a "
                 f"review-only seat scoped to {seat_label(row)}")
         else:
+            mark_seen(directory, row["id"], row)
             start(row["id"], code)
             log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
         return done([row["id"]])
@@ -3396,6 +3406,44 @@ def launch_failed_recently(directory: Path, item: str, *, now: float | None = No
     return max(0.0, left)
 
 
+#: GRPH-3411. How long an item a reviewer left unchanged (exit 0, no claim, sign-off, bounce
+#: or evidence) is passed over, unless it changes first.
+IDLE_BACKOFF_SEC = 3600
+
+
+def row_fingerprint(row: dict) -> str:
+    """What changes when anything is recorded on the item: its version, else the pieces a
+    reviewer's work moves (status, holder, evidence count, head)."""
+    if row.get("version"):
+        return f"v:{row['version']}"
+    return "|".join(str(x) for x in (
+        row.get("status"), row.get("review_claimed_by"), len(row.get("evidence") or []),
+        row.get("head_commit"), row.get("updated_at")))
+
+
+def mark_seen(directory: Path, item: str, row: dict) -> None:
+    """Remember the row as it was when its reviewer started."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"review-{item}.seen").write_text(row_fingerprint(row))
+    except OSError:
+        pass
+
+
+def idle_backoff_left(directory: Path, item: str, row: dict, *,
+                      now: float | None = None) -> float:
+    """Seconds left of the back-off after a reviewer exited 0 leaving `row` unchanged; 0 when
+    the row changed, the time ran out, or there is no such mark."""
+    try:
+        at, fp = (directory / f"review-{item}.idle").read_text().split(None, 1)
+        left = float(at) + IDLE_BACKOFF_SEC - (time.time() if now is None else now)
+    except (OSError, ValueError):
+        return 0.0
+    if fp.strip() != row_fingerprint(row):
+        return 0.0
+    return max(0.0, left)
+
+
 def note_exit(directory: Path, item: str, returncode: int, ran_for: float,
               log: Callable[[str], None] = print, *, now: float | None = None) -> None:
     """Record a reviewer's exit. One that died early and non-zero marks the item so the
@@ -3409,6 +3457,16 @@ def note_exit(directory: Path, item: str, returncode: int, ran_for: float,
     else:
         log(f"watcher: {item}'s reviewer exited {returncode}")
         marker.unlink(missing_ok=True)
+    idle = directory / f"review-{item}.idle"
+    idle.unlink(missing_ok=True)
+    if returncode == 0:
+        try:
+            fp = (directory / f"review-{item}.seen").read_text()
+            idle.write_text(f"{time.time() if now is None else now} {fp}")
+            log(f"watcher: {item}'s reviewer exited 0 and left the item unchanged; no new seat "
+                f"for it for {IDLE_BACKOFF_SEC}s unless it changes")
+        except OSError:
+            pass
 
 
 def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> subprocess.Popen:

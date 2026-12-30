@@ -1062,3 +1062,33 @@ def test_pr_unlinked_mirror():
     assert watcher.pr_unlinked({"branch": "gb/x", "evidence": [
         {"kind": "attestation", "adapter": "owner.close",
          "predicates": [{"name": "on_base", "passed": True}]}]}) is False
+
+
+def test_publish_pending_row_is_skipped_and_the_next_one_started(tmp_path):
+    view = FakeView([_row("GRPH-1", review_publish_pending=True), _row("GRPH-2")])
+    minted, started, logs = [], [], []
+    for _ in range(2):
+        (tmp_path / "review-GRPH-2.pid").unlink(missing_ok=True)
+        _run(view, tmp_path, minted, started, logs)
+    assert minted == ["GRPH-2", "GRPH-2"]
+    assert any("GRPH-1 skipped" in ln and "publish_pending" in ln for ln in logs)
+
+
+def test_a_clean_exit_that_changed_nothing_backs_the_item_off_until_it_changes(tmp_path):
+    first = _row("GRPH-1", version="a")
+    view = FakeView([first, _row("GRPH-2")])
+    minted, started, logs = [], [], []
+    _run(view, tmp_path, minted, started, logs)
+    assert minted == ["GRPH-1"]
+    (tmp_path / "review-GRPH-1.pid").unlink()
+    watcher.note_exit(tmp_path, "GRPH-1", 0, 400.0, logs.append)
+    assert any("left the item unchanged" in ln for ln in logs)
+    _run(view, tmp_path, minted, started, logs)
+    assert minted == ["GRPH-1", "GRPH-2"]
+    assert any("GRPH-1 skipped" in ln and "backing off" in ln for ln in logs)
+    # The item changed: the back-off ends.
+    assert watcher.idle_backoff_left(tmp_path, "GRPH-1", _row("GRPH-1", version="b")) == 0
+    # Its time ran out.
+    assert watcher.idle_backoff_left(
+        tmp_path, "GRPH-1", first,
+        now=__import__("time").time() + watcher.IDLE_BACKOFF_SEC + 1) == 0
