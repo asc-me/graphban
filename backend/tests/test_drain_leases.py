@@ -20,9 +20,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import update
 
 from app.db import SessionLocal
 from app.models import Item
+from app.models.drain import DrainLease
 from app.services import drains as drains_svc
 from app.services import fleet as fleet_svc
 from app.services import keys as keys_svc
@@ -37,6 +39,13 @@ T0 = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
 def host_b(client, key):
     """A second host attached to the same drain on the drain's one supervisor key."""
     got = _ok(_mcp(client, key, "register_agent", {"label": "outpost", "role_hint": "planner"}))
+    return got["agent_id"]
+
+
+@pytest.fixture()
+def host_c(client, key):
+    """A third host: the dead host's own machine, back under a new agent id."""
+    got = _ok(_mcp(client, key, "register_agent", {"label": "restart", "role_hint": "planner"}))
     return got["agent_id"]
 
 
@@ -207,10 +216,10 @@ def test_a_lapsed_lease_names_the_commits_gbfleet_recorded_on_its_item(
     asked = _ask(db, proj, host_b, [i0, i1], now=T0 + timedelta(seconds=151), host="box-b")
     assert asked["granted"] is False
     known = {x["item"]: x["known_commits"] for x in asked["lapsed"]}
-    # Only the owner in this drain supplies tips, even when asked for the sibling alone.
-    assert known == {i0: ["b" * 40, "c" * 9], i1: ["b" * 40, "c" * 9]}
-    alone = _ask(db, proj, host_b, [i1], now=T0 + timedelta(seconds=151), host="box-b")
-    assert alone["lapsed"][0]["known_commits"] == ["b" * 40, "c" * 9]
+    # Only the owner in this drain supplies tips: not i1's other branch, not another drain's
+    # same-named one. i1's row carries the stamp, but the branch is i0's work, so i1 is not
+    # offered as lapsed at all (GRPH-3452).
+    assert known == {i0: ["b" * 40, "c" * 9]}
 
 
 def _seat_shared_branch(db, proj, planner, i0, i1, *, now):
@@ -222,15 +231,16 @@ def _seat_shared_branch(db, proj, planner, i0, i1, *, now):
 
 def test_a_cluster_only_item_is_not_held_over_its_seated_siblings_branch(
         db, proj, planner, host_b, drain):
-    """GRPH-3452: the cluster's lease rows all name the seated child's branch. A tip recorded
-    on the seated item is that branch's own work: the other item is offered it and a new
-    agent takes the cluster over, and neither item is blocked. An unrecorded tip holds only
-    the seated item — the one whose evidence names the branch — and the other item stays
-    free to take.
+    """GRPH-3452: a cluster of two with a seat on one, and the lease rows of both name the
+    seated child's branch, as an older `keep` wrote them. The lease lapses and the branch
+    moves to a commit recorded on the seated item. Only the seated item is offered as
+    lapsed, with that commit; a new agent takes the cluster over and neither item is
+    blocked. An unrecorded tip holds only the seated item — the one whose evidence names
+    the branch — and the other item stays free to take.
 
-    Sabotage: use only the requested item's commits in `cluster_lease` and i1 is not offered the
-    recorded tip. Select every lease row with the shared branch in `hold_lapsed` and the
-    unrecorded tip blocks both items."""
+    Sabotage: read ownership from the lease row in `cluster_lease` and i1 is offered as
+    lapsed with no known commit. Select every lease row with the shared branch in
+    `hold_lapsed` and the unrecorded tip blocks both items."""
     i0, i1, _ = drain["items"]
     item = db.get(Item, keys_svc.resolve_item(db, i0))
     item.evidence = [{"kind": "note", "detail": f"gbfleet: committed {'b' * 40} on `gb/wave-1`"}]
@@ -239,9 +249,7 @@ def test_a_cluster_only_item_is_not_held_over_its_seated_siblings_branch(
     later = T0 + timedelta(seconds=151)
     asked = _ask(db, proj, host_b, [i0, i1], now=later, host="box-b")
     assert asked["granted"] is False
-    known = {x["item"]: x["known_commits"] for x in asked["lapsed"]}
-    assert known == {i0: ["b" * 40], i1: ["b" * 40]}
-    assert "c" * 40 not in known[i0] and "c" * 40 not in known[i1]
+    assert {x["item"]: x["known_commits"] for x in asked["lapsed"]} == {i0: ["b" * 40]}
     # The recorded tip: takeover, not a hold. The item that was only in the cluster is granted.
     took = _ask(db, proj, host_b, [i0, i1], now=later, host="box-b", takeover=True)
     assert took["granted"] is True and sorted(took["items"]) == sorted([i0, i1])
@@ -274,6 +282,151 @@ def test_a_cluster_only_item_is_not_held_over_its_seated_siblings_branch(
         branch="gb/wave-1", now=held_at, reason="moved")
     assert again["held"] is False and again["blocked"] == []
     assert _ask(db, proj, host_b, [i1], now=held_at, host="box-b")["granted"]
+
+
+def _leases(db, proj):
+    return {r["item"]: r["branch"] for r in drains_svc.list_drains(db, proj)[0]["leases"]}
+
+
+def _free(db, key):
+    item = db.get(Item, keys_svc.resolve_item(db, key))
+    db.refresh(item)
+    return item.status == "next" and not item.blocker
+
+
+def test_the_owner_taken_over_first_leaves_the_other_item_free_for_a_new_agent(
+        db, proj, planner, host_b, host_c, drain):
+    """GRPH-3452, the incident's own order. Host A seats i0 with i1 in its cluster and
+    lapses; both rows name i0's branch. Host B takes i0 over alone, from its recorded tip.
+    Only then does a third agent ask for i1 alone. The seat's row is B's by now, so nothing
+    about "the lapsed holder's rows" names the owner any more. i1 is granted without a
+    branch check, and a hold naming the branch holds nothing.
+
+    Sabotage: drop `_retire_sibling_stamps` from the takeover and i1's row still names
+    gb/wave-1. Key `_branch_owners` on the lapsed holder as well and i1 is offered as lapsed
+    with no known commit, and the hold blocks it. The next test pins the lookup by itself."""
+    i0, i1, _ = drain["items"]
+    item = db.get(Item, keys_svc.resolve_item(db, i0))
+    item.evidence = [{"kind": "note", "detail": f"gbfleet: committed {'b' * 40} on `gb/wave-1`"}]
+    db.commit()
+    _seat_shared_branch(db, proj, planner, i0, i1, now=T0)
+    later = T0 + timedelta(seconds=151)
+    assert _ask(db, proj, host_b, [i0], now=later, host="box-b", takeover=True)["granted"]
+    # The dead seat's stamp went from the row of the item that does not own the branch.
+    assert _leases(db, proj) == {i0: None, i1: None}
+    held = drains_svc.hold_lapsed(db, project_id=proj, agent_id=host_c, drain_ref="main",
+                                  items=[i1], branch="gb/wave-1", now=later, reason="moved")
+    assert held["held"] is False and held["blocked"] == []
+    asked = _ask(db, proj, host_c, [i1], now=later, host="box-c")
+    assert asked["granted"] is True and asked["lapsed"] == []
+    assert _free(db, i0) and _free(db, i1)
+
+
+def test_a_stamp_left_on_a_sibling_resolves_to_the_owner_whoever_holds_it_now(
+        db, proj, planner, host_b, host_c, drain):
+    """GRPH-3452: a row taken over before the stamps were retired. i1's lapsed row still
+    names i0's branch under the dead holder, and i0's row is another agent's — first with
+    no branch, then renewed with it, then released with only the item's own `branch` left
+    to say whose it is. Each time the owner is found across the drain: i1 is not offered as
+    lapsed, a hold naming the branch says `unowned` and blocks nothing, and i1 is granted.
+
+    Sabotage: key `_branch_owners` on the lapsed holder's agent id and every step offers
+    i1 as lapsed with no known commit; the hold then blocks it."""
+    i0, i1, _ = drain["items"]
+    item = db.get(Item, keys_svc.resolve_item(db, i0))
+    item.evidence = [{"kind": "note", "detail": f"gbfleet: committed {'b' * 40} on `gb/wave-1`"}]
+    db.commit()
+    later = T0 + timedelta(seconds=151)
+
+    def stale():
+        """i1 lapsed under the dead holder with i0's branch on its row; i0 is host B's."""
+        _ask(db, proj, host_b, [i0, i1], now=later, release=True)
+        _ask(db, proj, host_c, [i0, i1], now=later, release=True)
+        db.execute(DrainLease.__table__.delete())
+        db.commit()
+        _seat_shared_branch(db, proj, planner, i0, i1, now=T0)
+        assert _ask(db, proj, host_b, [i0], now=later, host="box-b", takeover=True)["granted"]
+        db.execute(update(DrainLease).where(DrainLease.item_key == i1)
+                   .values(branch="gb/wave-1", head="a" * 40))
+        db.commit()
+        assert _leases(db, proj) == {i0: None, i1: "gb/wave-1"}
+
+    def sibling_is_free():
+        held = drains_svc.hold_lapsed(db, project_id=proj, agent_id=host_c, drain_ref="main",
+                                      items=[i1], branch="gb/wave-1", now=later,
+                                      reason="moved")
+        assert held["held"] is False and held["blocked"] == [] and held["unowned"] is True
+        asked = _ask(db, proj, host_c, [i1], now=later, host="box-c")
+        assert asked["granted"] is True and asked["lapsed"] == []
+        assert _free(db, i0) and _free(db, i1)
+
+    # The owner's row is host B's and names no branch yet.
+    stale()
+    sibling_is_free()
+    # Host B's own seat on i0 renewed the row with the branch.
+    stale()
+    _keep(db, proj, host_b, "box-b", [{"item": i0, "branch": "gb/wave-1", "head": "b" * 40}],
+          now=later)
+    sibling_is_free()
+    # Host B gave i0 back. The open item's own branch still says whose work it is.
+    stale()
+    item = db.get(Item, keys_svc.resolve_item(db, i0))
+    item.evidence, item.branch = [], "gb/wave-1"
+    db.commit()
+    assert _ask(db, proj, host_b, [i0], now=later, release=True)["released"] == 1
+    sibling_is_free()
+
+
+def test_taking_the_other_item_first_leaves_the_owners_branch_check_in_place(
+        db, proj, planner, host_b, host_c, drain):
+    """GRPH-3452: the item that was only in the cluster is taken first. The owner's lapsed
+    row keeps its branch and is still offered as lapsed with its recorded commits, so its
+    takeover is still gated on the branch check; a third item's stamp goes.
+
+    Sabotage: retire every stamp of the seat on a takeover and i0 is granted unchecked."""
+    i0, i1, i2 = drain["items"]
+    item = db.get(Item, keys_svc.resolve_item(db, i0))
+    item.evidence = [{"kind": "note", "detail": f"gbfleet: committed {'b' * 40} on `gb/wave-1`"}]
+    db.commit()
+    assert _ask(db, proj, planner, [i0, i1, i2], now=T0, host="box-a")["granted"]
+    _keep(db, proj, planner, "box-a",
+          [{"item": k, "branch": "gb/wave-1", "head": "a" * 40} for k in (i0, i1, i2)], now=T0)
+    later = T0 + timedelta(seconds=151)
+    assert _ask(db, proj, host_c, [i1], now=later, host="box-c")["granted"] is True
+    assert _leases(db, proj) == {i0: "gb/wave-1", i1: None, i2: None}
+    asked = _ask(db, proj, host_b, [i0], now=later, host="box-b")
+    assert asked["granted"] is False
+    assert [(x["item"], x["known_commits"]) for x in asked["lapsed"]] == [(i0, ["b" * 40])]
+    # A tip nobody recorded still holds the owner, and only the owner.
+    held = drains_svc.hold_lapsed(db, project_id=proj, agent_id=host_b, drain_ref="main",
+                                  items=[i0, i2], branch="gb/wave-1", now=later,
+                                  reason="box-a's branch gb/wave-1 moved")
+    assert held["held"] is True and held["blocked"] == [i0]
+    assert _free(db, i1) and _free(db, i2)
+
+
+def test_a_stamp_nothing_in_the_drain_owns_still_holds_its_item(
+        db, proj, planner, host_b, drain):
+    """GRPH-3452: no item of the drain records the branch as its work — the only item that
+    names it is done, and a line reuses branch names. The row naming the moved branch is
+    then all there is to go on, and its item is held for a person as before (GRPH-2677).
+
+    Sabotage: count a done item's `branch` in `_branch_owners` and i1 is granted unchecked."""
+    i0, i1, _ = drain["items"]
+    done = db.get(Item, keys_svc.resolve_item(db, i0))
+    done.branch, done.status = "gb/wave-1", "done"
+    db.commit()
+    assert _ask(db, proj, planner, [i1], now=T0, host="box-a")["granted"]
+    _keep(db, proj, planner, "box-a", [{"item": i1, "branch": "gb/wave-1", "head": "a" * 40}],
+          now=T0)
+    later = T0 + timedelta(seconds=151)
+    asked = _ask(db, proj, host_b, [i1], now=later, host="box-b")
+    assert asked["granted"] is False
+    assert [(x["item"], x["known_commits"]) for x in asked["lapsed"]] == [(i1, [])]
+    held = drains_svc.hold_lapsed(db, project_id=proj, agent_id=host_b, drain_ref="main",
+                                  items=[i1], branch="gb/wave-1", now=later,
+                                  reason="box-a's branch gb/wave-1 moved")
+    assert held["held"] is True and held["blocked"] == [i1]
 
 
 def test_an_unrecorded_tip_holds_only_the_item_whose_own_branch_moved(

@@ -833,7 +833,7 @@ class DrainLeases:
         if capabilities is not None and (push_absent or "push" in capabilities):
             self.note_capabilities(capabilities)
         running = [c for c in live if getattr(c, "running", False)]
-        rows: list[dict] = []
+        by_item: dict[str, dict] = {}
         dropped = False
         for seed in list(self.held):
             child = owners.get(seed)
@@ -844,11 +844,21 @@ class DrainLeases:
                 dropped = True
                 continue
             head = _worktree_head(child)
-            for item in self.held[seed]:
-                row = {"item": item, "branch": getattr(child, "branch", None) or None}
-                if head:
-                    row["head"] = head
-                rows.append(row)
+            held = self.held[seed]
+            for item in held:
+                # GRPH-3452. The child builds `seed` on its branch; the rest of the cluster is
+                # only kept from other hosts. A row naming the branch says "this item's work is
+                # on it", and a lapsed one is checked, or held for a person, on that word. So
+                # only the seated item's row carries the branch and head.
+                if item == seed or seed not in held:
+                    row = {"item": item, "branch": getattr(child, "branch", None) or None}
+                    if head:
+                        row["head"] = head
+                    by_item[item] = row
+                else:
+                    # Two seeds can hold one cluster. The seat's own row is the one posted.
+                    by_item.setdefault(item, {"item": item, "branch": None})
+        rows = list(by_item.values())
         # GRPH-2612. The page reads the posted summary. Open elapsed changes every cycle,
         # so the throttle key names items and path counts, not the seconds.
         posted = reservation_waits
