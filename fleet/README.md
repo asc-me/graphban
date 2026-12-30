@@ -264,11 +264,14 @@ matrix resolves (ending at local `gbagent` when the profile allows it).
 
 **A tier pinned with `--tier` fails over too** (GRPH-3357). The matrix does not choose for a
 pinned tier, so the seat moves to your other configured lanes: the `--tier` lanes in tier-name
-order, then `--adapter`, skipping any that is dead or out of quota. Review children move the
-same way. This can land cheap work on a dearer model; a pin is not strict, so do not
-configure a lane you would not want used. A block parent moves only to a lane at `frontier` or
-above. The `failover` log line names the vendor and model left and taken, and a spent vendor
-is not picked again in that run.
+order, then `--adapter`, skipping any that is dead, out of quota, or forbidden by the
+project's policy (`allowed_harnesses`, `local_only`). Review children and later spawns in
+the same run move the same way. This can land cheap work on a dearer model; a pin is not
+strict, so do not configure a lane you would not want used. A block parent moves only to a
+lane at `frontier` or above. The `failover` log line names the vendor and model left and
+taken, and a spent vendor is not picked again in that run. When every remaining lane is
+spent or forbidden, the wave ends `capacity` rather than launching a harness the policy
+removed.
 
 Nothing left ends the wave `reason: "capacity"` — not `cap`, and no longer `vendor_limit` —
 with every exhausted record, the vendor's words verbatim including the reset time, any
