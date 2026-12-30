@@ -96,7 +96,7 @@ _MID_END = "UNIQUE_END_OF_THE_SECTION_THAT_STRADDLES_THE_CUT"
 
 def _long_draft(db, pid, prd_id, slug):
     """Start and Fill are shown whole, Middle starts before the context cut and ends after
-    it, and End lies wholly past it. Each section is short enough to be stored as one piece."""
+    it, and End lies wholly past it. The stored draft reads back as this exact text."""
     body = ("## Start\nshort opening\n\n"
             "## Fill\n" + ("fill text " * 290).strip() + "\n\n"
             "## Middle\n" + ("section text " * 320).strip() + f"\n{_MID_END}\n\n"
