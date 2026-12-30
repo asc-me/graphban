@@ -1779,9 +1779,34 @@ def _generated_stack(db: Session, project_id: str) -> dict:
     }
 
 
-def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = "") -> dict:
+def _stack_snapshot(db: Session, project_id: str, version: str) -> dict:
+    """A saved Stack snapshot read by its label (`@spec:stack@1.0`). A version that was
+    never saved is refused naming the ones that were, never answered with the current map."""
+    rows = [r for r in _spec_rows(db, project_id, STACK_SLUG) if r.status == LOCKED]
+    row = next((r for r in rows if spec_label(r) == version), None)
+    if row is None:
+        have = ", ".join(spec_label(r) for r in rows) or "none"
+        raise errors.NotFound(f"no Stack snapshot {version} (saved: {have})")
+    # An older snapshot's chunks are no longer governing, so read the text from the row.
+    body = "".join(c.text for c in row.chunks)
+    return to_dict(row) | {"body": body, "generated": False}
+
+
+def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = "",
+                 version: str = "") -> dict:
+    """`stack` is the current generated map; `stack@2.0` (or `version="2.0"`) is that
+    saved snapshot (GRPH-3276). The current map is read live, past the newest snapshot."""
     slug = (slug or "").strip()
     doc_id = (doc_id or "").strip()
+    version = (version or "").strip()
+    if "@" in slug:
+        slug, _, at = slug.partition("@")
+        version = version or at.strip()
+    if "@" in doc_id and doc_id.partition("@")[0] == STACK_SLUG:
+        doc_id, _, at = doc_id.partition("@")
+        version = version or at.strip()
+    if version and (slug == STACK_SLUG or (not slug and doc_id == STACK_SLUG)):
+        return _stack_snapshot(db, project_id, version)
     if slug and slug != STACK_SLUG:
         raise errors.Validation(
             f"get_document reads slug {STACK_SLUG!r} only",

@@ -3470,3 +3470,21 @@ def test_both_stack_citations_are_marked_in_either_order(db, pid, monkeypatch):
         entry = _stack_entry_after_break(db, pid, monkeypatch, cite + " " * n)
         assert len(entry) == 1, entry
         assert entry[0]["version"] == "1.0" and entry[0]["stack_state"] == "stale"
+
+
+def test_spec_stack_reads_current_map_past_the_newest_snapshot_and_versioned_reads_the_snapshot(
+        db, pid, monkeypatch):
+    """`stack` is the current generated map; `stack@1.0` is that saved snapshot (GRPH-3276)."""
+    _fake_map(monkeypatch)
+    first = docs.snapshot_stack(db, pid, created_by=PERSON)
+    assert first["spec_version"] == "1.0"
+    _fake_map(monkeypatch, edges=[1])  # the map moves past the newest snapshot
+    current = docs.get_document(db, pid, slug="stack")
+    assert current["generated"] is True and current["version"] == 0
+    assert "sql" in current["body"]
+    snap = docs.get_document(db, pid, slug="stack@1.0")
+    assert snap["id"] == first["id"] and snap["spec_version"] == "1.0"
+    assert docs.get_document(db, pid, slug="stack", version="1.0")["id"] == first["id"]
+    assert snap["body"] != current["body"]
+    with pytest.raises(errors.NotFound):
+        docs.get_document(db, pid, slug="stack@9.0")
