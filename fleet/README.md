@@ -265,7 +265,9 @@ matrix resolves (ending at local `gbagent` when the profile allows it).
 **A tier pinned with `--tier` fails over too** (GRPH-3357). The matrix does not choose for a
 pinned tier, so the seat moves to your other configured lanes: the `--tier` lanes in tier-name
 order, then `--adapter`, skipping any that is dead, out of quota, or forbidden by the
-project's policy (`allowed_harnesses`, `local_only`). Review children and later spawns in
+project's policy (`allowed_harnesses`, `local_only`). With `local_only`, a fallback needs a
+local matrix row for the exact harness and model. A row for the harness default covers only
+an unnamed model. Without a matrix, no fallback qualifies. Review children and later spawns in
 the same run move the same way. This can land cheap work on a dearer model; a pin is not
 strict, so do not configure a lane you would not want used. A block parent moves only to a
 lane at `frontier` or above. The `failover` log line names the vendor and model left and

@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from gbfleet import entitlements as ent
 from gbfleet import observe
 from gbfleet.matrix import Policy
@@ -15,6 +17,7 @@ from gbfleet.until import Report, _next_record, _skip_exhausted, run
 from gbfleet.until_delegate import _live_lane
 
 from tests.test_capacity_ledger import _tap
+from tests.test_matrix import _matrix, _row
 from tests.test_supervisor import KEY, _factory
 from tests.test_until import _clients
 
@@ -336,17 +339,57 @@ def test_a_line_drain_sends_the_spent_notice_once_across_restarts(monkeypatch):
     assert send() is None
 
 
-def _allow_only(monkeypatch, *harnesses):
-    """A project policy that allows only `harnesses`, read the way the wave reads it."""
+def _set_policy(monkeypatch, policy):
     from gbfleet import mcp
 
     real = mcp.read_preferences
 
     def patched(client):
         got = real(client)
-        return (got[0], Policy(allowed_harnesses=tuple(harnesses)), *got[2:])
+        return (got[0], policy, *got[2:])
 
     monkeypatch.setattr(mcp, "read_preferences", patched)
+
+
+@pytest.mark.parametrize("matrix", [
+    pytest.param(None, id="no-matrix"),
+    pytest.param(_matrix(_row("qwen-code", "q1", local=True),
+                         _row("grok", "grok-4.7"), _row("fake", "f")), id="unmatched-pin"),
+    pytest.param(_matrix(_row("qwen-code", "q1", local=True),
+                         _row("grok", "", local=True), _row("fake", "f")), id="default-only"),
+])
+def test_local_only_requires_a_known_local_fallback(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch, matrix,
+):
+    """Sabotage: allow unknown locality and the spent pin launches grok:g1."""
+    _set_policy(monkeypatch, Policy(local_only=True))
+    good = _factory(scripts, "works_then_exits")
+    asked: list[str] = []
+    _, go = _pinned(git_repo, tmp_path, state,
+                    {"qwen-code": _limited_as("qwen-code"), "grok": good, "fake": good}, asked)
+    result = go(model="f", matrix=matrix)
+    assert asked == ["qwen-code"]
+    assert result.reason == "capacity"
+    assert result.spawned == 0
+
+
+def test_local_only_skips_cloud_and_uses_a_known_local_adapter(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    _set_policy(monkeypatch, Policy(local_only=True))
+    good = _factory(scripts, "works_then_exits")
+    asked: list[str] = []
+    _, go = _pinned(git_repo, tmp_path, state,
+                    {"qwen-code": _limited_as("qwen-code"), "grok": good, "fake": good}, asked)
+    matrix = _matrix(_row("qwen-code", "q1", local=True),
+                     _row("grok", "g1"), _row("fake", "f", local=True))
+    moved: list[dict] = []
+    with observe.listening(lambda e, f: e == "failover" and moved.append(f)):
+        result = go(model="f", matrix=matrix)
+    assert asked == ["qwen-code"]
+    assert [event["taken"] for event in moved] == ["fake:f"]
+    assert result.spawned == 1
+    assert result.reason != "capacity"
 
 
 def test_pinned_failover_does_not_take_a_harness_policy_forbids(
@@ -356,7 +399,7 @@ def test_pinned_failover_does_not_take_a_harness_policy_forbids(
 
     The bounce at 68a30c60: `allowed_harnesses=("qwen-code",)` still failed over to grok.
     """
-    _allow_only(monkeypatch, "qwen-code")
+    _set_policy(monkeypatch, Policy(allowed_harnesses=("qwen-code",)))
     good = _factory(scripts, "works_then_exits")
     asked: list[str] = []
     _, go = _pinned(git_repo, tmp_path, state,
@@ -371,7 +414,7 @@ def test_pinned_failover_still_takes_an_allowed_alternate(
     git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
 ):
     """Policy that still allows grok must not block the unrestricted failover."""
-    _allow_only(monkeypatch, "qwen-code", "grok")
+    _set_policy(monkeypatch, Policy(allowed_harnesses=("qwen-code", "grok")))
     good = _factory(scripts, "works_then_exits")
     asked: list[str] = []
     _, go = _pinned(git_repo, tmp_path, state,
@@ -402,7 +445,7 @@ def test_a_review_does_not_fall_back_onto_a_forbidden_harness(
     git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
 ):
     """Sabotage: drop policy from review failover `next_lane` and qwen-code reviews GRPH-9."""
-    _allow_only(monkeypatch, "fake")
+    _set_policy(monkeypatch, Policy(allowed_harnesses=("fake",)))
     workspace = tmp_path / "ws"
     planner, supervisor = _clients(
         workspace, clusters=0, cluster_items=[],
@@ -439,7 +482,7 @@ def test_a_later_review_skips_a_forbidden_lane_after_the_adapter_is_spent(
     spent, the review lane is chosen by `_live_lane` before launch: name order would take
     grok unless policy removes it.
     """
-    _allow_only(monkeypatch, "fake", "qwen-code")
+    _set_policy(monkeypatch, Policy(allowed_harnesses=("fake", "qwen-code")))
     workspace = tmp_path / "ws"
     planner, supervisor = _clients(
         workspace, clusters=1, cluster_items=[["GRPH-7"]],

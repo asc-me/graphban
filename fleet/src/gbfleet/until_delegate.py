@@ -111,24 +111,18 @@ def _lane_spent(wave: Wave, name: str) -> bool:
     return wave.adapters.is_dead(name) or name in wave.vendor_out
 
 
-def _policy_allows(policy, harness: str, model: str = "", matrix=None) -> bool:
-    """True when the project's hard policy does not forbid this harness (GRPH-3357).
-
-    `allowed_harnesses` is a name check. `local_only` needs a matrix row for the lane:
-    a matching row that is not local is refused; with no matrix the lane is left as the
-    operator configured it, because locality was not measured.
-    """
+def _policy_allows(policy: matrix_mod.Policy | None, harness: str, model: str = "",
+                   matrix: matrix_mod.Matrix | None = None) -> bool:
+    """Under `local_only`, a fallback needs a local row for this exact harness and model."""
     if policy is None:
         return True
-    allowed = tuple(getattr(policy, "allowed_harnesses", ()) or ())
-    if allowed and harness not in allowed:
+    if policy.allowed_harnesses and harness not in policy.allowed_harnesses:
         return False
-    if getattr(policy, "local_only", False) and matrix is not None:
-        rows = [r for r in matrix.rows
-                if r.harness == harness and (not model or not r.model or r.model == model)]
-        if rows and not any(r.local for r in rows):
-            return False
-    return True
+    if not policy.local_only:
+        return True
+    return matrix is not None and any(
+        row.local and row.harness == harness and row.model == model for row in matrix.rows
+    )
 
 
 def _configured_adapters(adapter: str, tiers: TierTable | None) -> list[str]:
