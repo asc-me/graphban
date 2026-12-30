@@ -695,6 +695,14 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
                                 authz.key_writable_ids(db, key))
     for scope in body.scopes:
         authz.require_prd_key_drain(db, key, "", scope, authz.key_writable_ids(db, key))
+    # The leases it keeps and the waits it reports are stored by item: for a key limited to
+    # one PRD, that PRD's items only.
+    waits = body.reservation_waits
+    waited = waits.get("items") if isinstance(waits, dict) else None
+    named = [*body.keep, *(waited if isinstance(waited, list) else [])]
+    authz.require_prd_key_items(
+        db, key, [row.get("item") for row in named if isinstance(row, dict)],
+        "a host declaration")
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -1232,6 +1240,11 @@ def post_seat_launch(body: SeatLaunchIn, db: Session = Depends(get_db),
     if not authz.can_write(db, key.user_id, fleet_svc.project_of_enrolment_code(
             db, body.enrolment_code)):
         raise HTTPException(404, "no such seat")
+    target = harness_svc.target_for(db, enrolment_code=body.enrolment_code)
+    if target is not None and not authz.prd_key_reaches_attempt(db, key, target):
+        # A key limited to one PRD records a launch only on a seat of that PRD; any other
+        # seat answers as one that does not exist.
+        raise HTTPException(404, "no such seat")
     try:
         out = fleet_svc.record_seat_launch(
             db, key, code=body.enrolment_code,
@@ -1295,6 +1308,11 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
 
     if body.outcome in (CAP_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES):
         authz.require_not_prd_key(key, f"a {body.outcome} notice")
+    # A key limited to one PRD names only that PRD's items as open or held, on every shape
+    # of notice: the held set and a capability notice's waiting items are stored as sent.
+    authz.require_prd_key_items(
+        db, key, [o.item for o in body.open_items] + [h.item for h in body.held or []],
+        "a drain notice")
     if body.outcome == CAP_OUTCOME:
         return _post_cap_notice(body, db, key)
     if body.outcome == CAPABILITY_OUTCOME:

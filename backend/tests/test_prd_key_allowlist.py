@@ -276,11 +276,27 @@ def test_a_host_declaration_keeps_no_foreign_lease_and_seats_no_foreign_scope(
     base = {"drain": "own", "agent_id": d["agent"], "host": "h"}
     _refused(client.post("/api/fleet/drain-host", json={**base, "scopes": [d["other"]]},
                          headers=d["limited_hdr"]))
-    # `keep` renews only a lease this agent holds, and it can hold none on a foreign item.
-    got = client.post("/api/fleet/drain-host", headers=d["limited_hdr"], json={
-        **base, "keep": [{"item": outside, "branch": "b", "head": "a" * 40}]})
-    assert got.status_code == 200, got.text
+    _refused(client.post("/api/fleet/drain-host", headers=d["limited_hdr"], json={
+        **base, "keep": [{"item": outside, "branch": "b", "head": "a" * 40}]}))
+    waits = {"measured": True, "items": [{"item": outside, "seconds": 5}]}
+    _refused(client.post("/api/fleet/drain-host", headers=d["limited_hdr"],
+                         json={**base, "reservation_waits": waits}))
+    from app.models.drain import Drain, DrainHost
+
+    db.expire_all()
     assert _leases(db) == []
+    assert db.query(DrainHost).count() == 0
+    assert all(not row.reservation_waits for row in db.query(Drain).all())
+    # control: its own PRD's item is reported as waiting, and a bad shape is still not a refusal
+    inside = _item(client, d["planner_key"], "inside", ["y.py"], prd_id=d["own"])
+    waits["items"] = [{"item": inside, "seconds": 5}]
+    for sent in (waits, "not a summary"):
+        got = client.post("/api/fleet/drain-host", headers=d["limited_hdr"],
+                          json={**base, "reservation_waits": sent})
+        assert got.status_code == 200, got.text
+    db.expire_all()
+    stored = db.query(Drain).filter(Drain.name == "own").one().reservation_waits
+    assert inside in str(stored) and outside not in str(stored), stored
     # control: its own scope is declared
     own = client.post("/api/fleet/drain-host", json={**base, "scopes": [d["own"]]},
                       headers=d["limited_hdr"])
@@ -412,3 +428,90 @@ def test_a_prd_key_writes_no_watcher_record(client, db, two_drains):
     ok = client.post("/api/fleet/unstick", headers=d["planner_hdr"],
                      json={**unstick, "action": "alert", "prd": d["other"]})
     assert ok.status_code == 200, ok.text
+
+
+def test_a_drain_notice_names_only_its_own_prds_items(client, db, two_drains):
+    from app.models import Alert
+    from app.services import hold_reasons
+
+    d = two_drains
+    outside = _item(client, d["planner_key"], "outside", ["x.py"], prd_id=d["other"])
+    inside = _item(client, d["planner_key"], "inside", ["y.py"], prd_id=d["own"])
+
+    def post(**body):
+        return client.post("/api/fleet/drain-notices", json=body, headers=d["limited_hdr"])
+
+    own = {"prd": d["own"], "drain": "own"}
+    _refused(post(**own, outcome="working", held=[{"item": outside, "detail": "foreign"}]))
+    # Refused whole: its own item beside a foreign one is not stored either.
+    _refused(post(**own, outcome="working",
+                  held=[{"item": inside}, {"item": outside}]))
+    _refused(post(**own, outcome="stalled", open_items=[{"item": outside, "reason": "r"}]))
+    _refused(post(prd=d["own"], outcome="stalled", open_items=[{"item": outside}]))
+    _refused(post(outcome="capability", drain="own", condition="gh",
+                  open_items=[{"item": outside}]))
+    db.expire_all()
+    assert hold_reasons.for_project(db, d["proj"]) == []
+    assert db.query(Alert).count() == 0
+    # control: its own PRD's items are stored as held, as open and as waiting on a capability
+    ok = post(**own, outcome="working", held=[{"item": inside, "detail": "busy"}])
+    assert ok.status_code == 200, ok.text
+    stored = hold_reasons.for_project(db, d["proj"])
+    assert [h["item"] for h in stored[0]["items"]] == [inside], stored
+    ok = post(**own, outcome="stalled", open_items=[{"item": inside, "reason": "r"}])
+    assert ok.status_code == 200, ok.text
+    ok = post(outcome="capability", drain="own", condition="gh", open_items=[{"item": inside}])
+    assert ok.status_code == 200 and ok.json()["items"] == [inside], ok.text
+
+
+def _person_seat(client, auth, db, proj, **fields):
+    """A seat a person issued from the box, so no agent minted it; `fields` set on its row."""
+    from app.models import Enrolment
+
+    got = client.post("/api/fleet/seats", json={"project_id": proj, "roles": ["worker"]},
+                      headers=auth)
+    assert got.status_code == 201, got.text
+    seat = got.json()["seats"][0]
+    row = db.get(Enrolment, seat["id"])
+    for name, value in fields.items():
+        setattr(row, name, value)
+    db.commit()
+    return seat["id"], seat["code"]
+
+
+def _launched(db, seat_id):
+    from app.models import Enrolment
+
+    db.expire_all()
+    return db.get(Enrolment, seat_id).launched
+
+
+def test_a_seat_launch_is_recorded_for_its_own_prds_seats_only(client, auth, db, two_drains):
+    from app.services import keys as keys_svc
+
+    d = two_drains
+    outside = _item(client, d["planner_key"], "outside", ["x.py"], prd_id=d["other"])
+    foreign = [
+        _person_seat(client, auth, db, d["proj"], prd_id=_stored_prd(db, d["other"])),
+        _person_seat(client, auth, db, d["proj"], item_id=keys_svc.resolve_item(db, outside)),
+        _person_seat(client, auth, db, d["proj"]),  # minted for no PRD at all
+    ]
+
+    def launch(code, hdr):
+        return client.post("/api/fleet/seat-launches", headers=hdr,
+                           json={"enrolment_code": code, "model": "other", "host": "h"})
+
+    for seat_id, code in foreign:
+        got = launch(code, d["limited_hdr"])
+        assert got.status_code == 404, got.text
+        # the same answer an unknown code gets
+        assert got.json() == launch("WORKER-NOSUCH", d["limited_hdr"]).json()
+        assert _launched(db, seat_id) is None
+    # control: its own PRD's seat is recorded, and an unlimited key records the other PRD's
+    seat_id, code = _person_seat(client, auth, db, d["proj"],
+                                 prd_id=_stored_prd(db, d["own"]))
+    got = launch(code, d["limited_hdr"])
+    assert got.status_code == 200, got.text
+    assert _launched(db, seat_id) == {"model": "other", "host": "h"}
+    got = launch(foreign[0][1], d["planner_hdr"])
+    assert got.status_code == 200, got.text
