@@ -266,7 +266,7 @@ def send_message(thread_id: str, body: MessageIn, db: Session = Depends(get_db),
                             else:
                                 ev["diff"] = card
                         else:
-                            text_diff = approval.text_diff_for(db, thread, action)
+                            text_diff = approval.text_diff_for(db, thread, action, user.id)
                             if text_diff is not None:
                                 ev["text_diff"] = text_diff
                         proposals.append(ev)
