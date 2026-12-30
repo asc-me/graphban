@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { configure, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Outlet, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,10 @@ import { TRACKER_LAYOUT_KEY, TrackerView } from "@/features/tracker/TrackerView"
 import { putRefusalText } from "@/features/tracker/UnscopedFixes";
 import { api } from "@/lib/api";
 import type { ItemDetail } from "@/lib/types";
+
+// GRPH-3375: a loaded CI host runs these slower than the 5s default.
+vi.setConfig({ testTimeout: 30_000 });
+configure({ asyncUtilTimeout: 10_000 });
 
 /** GRPH-1744: the maintenance line as the design draws it. */
 

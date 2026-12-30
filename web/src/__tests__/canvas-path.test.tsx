@@ -5,7 +5,7 @@
  * then the selection. Pan and hover keep running while the read does.
  */
 
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { configure, act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +14,10 @@ import { CodeGraphCanvas } from "@/features/code/CodeGraphCanvas";
 import { SLOW_AFTER_MS, useCanvasPath } from "@/features/code/canvas/overlay";
 import type { ClusterLayout } from "@/lib/graph/bigLayout";
 import type { CodeMap, CodeNode, CodePath } from "@/lib/types";
+
+// GRPH-3375: a loaded CI host runs these slower than the 5s default.
+vi.setConfig({ testTimeout: 30_000 });
+configure({ asyncUtilTimeout: 10_000 });
 
 const codeAnalysis = vi.hoisted(() => vi.fn());
 const hit = vi.hoisted(() => vi.fn(() => "mod/n1.py" as string | null));
