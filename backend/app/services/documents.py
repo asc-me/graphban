@@ -1149,7 +1149,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     bad = unlockable_drafts(db, prd)
     if bad:
         raise errors.Validation("; ".join(bad), hint=_lock_hold_hint(db, prd))
-    snapshot_for_approval(db, prd)
+    stack_state = snapshot_for_approval(db, prd)
     locked = []
     # slug -> the versions this approval's own row already names (base and produced).
     acted: dict[str, set[str]] = {}
@@ -1195,12 +1195,13 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
                          settled_version=doc.version)
         acted[slug] = {base_label, f"{nxt_major}.0"}
         locked.append(doc)
-    _record_cited_specs(db, prd, acted)
+    _record_cited_specs(db, prd, acted, stack_state=stack_state)
     _settle(db, commit)
     return [to_dict(d) for d in locked]
 
 
-def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> None:
+def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]],
+                        stack_state: str = "") -> None:
     """Pin every `@spec:` citation in the PRD's body to an exact version (GRPH-3263).
 
     A versioned token pins the locked version it names; a versionless one pins the live
@@ -1238,6 +1239,9 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> No
         if home == prd.project_id and slug in acted and (not version or version in acted[slug]):
             continue
         rows = _spec_rows(db, home, slug)
+        # The map could not be refreshed at this approval (GRPH-3279): a local Stack
+        # citation is marked, not refused.
+        mark = stack_state if (slug == STACK_SLUG and home == prd.project_id) else ""
         if version:
             if not any(r.status == LOCKED and spec_label(r) == version for r in rows):
                 continue
@@ -1245,18 +1249,23 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> No
         else:
             lock = _newest_lock(rows)
             if lock is None:
+                if mark == "none" and (home, slug, "") not in seen:
+                    seen.add((home, slug, ""))
+                    _record_reliance(db, prd, slug, relies_on="", produces="",
+                                     settled_version=0, stack_state="none")
                 continue
             label = spec_label(lock)
         if (home, slug, label) in seen:
             continue
         seen.add((home, slug, label))
         _record_reliance(db, prd, slug, relies_on=label, produces="", settled_version=0,
-                         spec_project="" if home == prd.project_id else home)
+                         spec_project="" if home == prd.project_id else home,
+                         stack_state="stale" if mark else "")
 
 
 def _record_reliance(
     db: Session, prd: Prd, slug: str, *, relies_on: str, produces: str, settled_version: int,
-    spec_project: str = "",
+    spec_project: str = "", stack_state: str = "",
 ) -> None:
     """One approval's reliance on a spec, in the approval's transaction. Does not commit.
 
@@ -1267,7 +1276,7 @@ def _record_reliance(
     db.add(PrdSpec(
         id=new_id(), project_id=prd.project_id, prd_id=prd.id, slug=slug,
         relies_on=relies_on, produces=produces, settled_version=settled_version,
-        spec_project=spec_project))
+        spec_project=spec_project, stack_state=stack_state))
 
 
 def _spec_entry(db: Session, r: PrdSpec) -> dict:
@@ -1286,7 +1295,8 @@ def _spec_entry(db: Session, r: PrdSpec) -> dict:
     return {"project": home, "slug": r.slug,
             "relation": "changes" if r.produces else "relies",
             "base": (r.relies_on or None) if r.produces else None,
-            "version": version, "live_version": live, "behind": behind}
+            "version": version, "live_version": live, "behind": behind,
+            **({"stack_state": r.stack_state} if r.stack_state else {})}
 
 
 def specs_for_prd(db: Session, prd_id: str, project_id: str) -> list[dict]:
@@ -1721,17 +1731,20 @@ def _cites_local_stack(db: Session, prd: Prd) -> bool:
     return False
 
 
-def snapshot_for_approval(db: Session, prd: Prd) -> None:
+def snapshot_for_approval(db: Session, prd: Prd) -> str:
     """A PRD that cites `@spec:stack` takes a snapshot when it is approved. Does not
-    commit. A map that cannot be read leaves the approval alone: citing it pins nothing."""
+    commit. A map that cannot be read leaves the approval alone (GRPH-3279): the PRD
+    relies on the last snapshot, returned as "stale", or on none, returned as "none".
+    "" is a snapshot taken, or no citation of the map."""
     if not _cites_local_stack(db, prd):
-        return
+        return ""
     try:
         with db.begin_nested():
             snapshot_stack(db, prd.project_id, created_by="system", commit=False)
     except Exception:  # noqa: BLE001 — approval must land even if the map cannot be built
         logger.exception("stack snapshot failed during approval of %s", prd.id)
-        return
+        return "stale" if _newest_lock(_spec_rows(db, prd.project_id, STACK_SLUG)) else "none"
+    return ""
 
 
 def _generated_stack(db: Session, project_id: str) -> dict:
