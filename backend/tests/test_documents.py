@@ -3948,3 +3948,99 @@ def test_answering_no_for_a_live_version_is_refused_and_an_agent_key_cannot_answ
                                 dispositions=[{"disposition": "deferred"}])
     res = client.post(f"/api/prds/{prd.id}/spec-live", json={"answers": {}})
     assert res.status_code == 401
+
+
+# ---- GRPH-3265 (PRD-156): specs and PRDs, remainder ----
+
+
+def test_an_idea_holding_only_a_mind_map_is_saved_and_cited_but_not_linked_or_accepted(db, pid):
+    """Acceptance: saved, cited, and refused a link and an acceptance, naming the block and
+    `mindmap`."""
+    from app.services import prds as prds_svc
+
+    body = "## Flow\n" + _mm(_MINDMAP)
+    saved = _idea(db, pid, body, slug="mind-only")
+    assert saved["status"] == docs.IDEA
+    cites = prds_svc.resolve_diagram_citations(db, pid, ["@spec:mind-only"])["citations"]
+    assert cites and cites[0]["status"] == "unresolved"
+    prd = prd_svc.create_prd(db, title="Mind link", project_id=pid, body=BODY)
+    with pytest.raises(errors.Validation, match=r"block 1 \(mindmap\)"):
+        docs.link_spec(db, project_id=pid, slug="mind-only", prd_id=prd.id)
+    with pytest.raises(errors.Validation, match=r"block 1 \(mindmap\)"):
+        _accept(db, pid, slug="mind-only")
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "mind-only")] == [docs.IDEA]
+
+
+def test_every_spec_type_links_in_its_drawings_and_is_refused_in_every_other(db, pid):
+    """Acceptance: walks the server's own lists of types and drawings."""
+    from app.services import diagrams as dg
+
+    sample = {
+        "flowchart": "flowchart LR\n  A-->B\n", "journey": "journey\n  title t\n  section s\n    a: 5: Me\n",
+        "sequence": "sequenceDiagram\n  A->>B: hi\n", "state": "stateDiagram-v2\n  [*] --> A\n",
+        "er": "erDiagram\n  A ||--o{ B : has\n", "class": "classDiagram\n  class A\n",
+        "architecture": "architecture-beta\n  service a(server)[A]\n",
+        "c4": "C4Context\n  Person(a, \"A\")\n", "mindmap": _MINDMAP,
+    }
+    families = set(sample)
+    for tag in sorted(dg.SPEC_TYPE_TAGS):
+        for fam in sorted(families):
+            blocks = dg.idea_only_blocks(_mm(f"%% type: {tag}\n" + sample[fam]))
+            assert (not blocks) == (fam in dg._TYPE_DRAWINGS[tag]), (tag, fam)
+    for tag in sorted(dg.IDEA_TYPE_TAGS):
+        for fam in sorted(families):
+            assert dg.idea_only_blocks(_mm(f"%% type: {tag}\n" + sample[fam])), (tag, fam)
+    assert families >= {f for v in dg._TYPE_DRAWINGS.values() for f in v}
+
+
+def test_changing_only_the_tag_of_a_draft_stores_a_minor_and_a_locked_tag_cannot_change(db, pid):
+    from tests.prd_approve import approve
+
+    prd = prd_svc.create_prd(db, title="Tag only", project_id=pid, body=BODY)
+    one = _lockable("## Flow\nv1")
+    first = docs.put_document(db, project_id=pid, kind="system_spec", body=one, title="Flow",
+                              slug="tag-only", prd_id=prd.id, created_by=PERSON)
+    other = one.replace("%% type: user-flow", "%% type: logic-flow")
+    assert other != one
+    second = docs.put_document(db, project_id=pid, kind="system_spec", body=other, title="Flow",
+                               slug="tag-only", prd_id=prd.id, created_by=PERSON,
+                               base=first["spec_version"])
+    assert second["spec_version"] != first["spec_version"] and second["status"] == docs.DRAFT
+    approve(db, prd)
+    locked = [r for r in _history(db, pid, "tag-only") if r.status == docs.LOCKED][-1]
+    before = docs.body_text(locked)
+    with pytest.raises(errors.Validation):
+        docs.put_document(db, project_id=pid, kind="system_spec",
+                          body=before.replace("logic-flow", "user-flow"), title="Flow",
+                          slug="tag-only", prd_id=prd.id, created_by=PERSON,
+                          base=docs.spec_label(locked))
+    db.expire_all()
+    assert docs.body_text(
+        [r for r in _history(db, pid, "tag-only") if r.status == docs.LOCKED][-1]) == before
+
+
+def test_a_person_and_an_agent_key_can_each_set_the_type_of_an_idea(db, pid):
+    for who, slug in ((PERSON, "typed-by-person"), ("key:agent", "typed-by-agent")):
+        _idea(db, pid, "## Flow\n" + _mm(_FLOW), slug=slug, by=who)
+        typed = _idea(db, pid, "## Flow\n" + _mm("%% type: auth-flow\n" + _FLOW),
+                      slug=slug, by=who)
+        assert typed["status"] == docs.IDEA
+        assert "type: auth-flow" in docs.body_text(_history(db, pid, slug)[-1])
+        assert all(r.status == docs.IDEA for r in _history(db, pid, slug))
+
+
+def test_a_prd_that_is_behind_can_still_have_its_items_claimed_and_completed(db, pid):
+    prd2 = _prd_with_drafts(db, pid, "auth-flow")
+    prd3 = prd_svc.create_prd(db, title="Second", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd3, "## Flow\nsecond change", base="1.0")
+    approve(db, prd3)
+    attest.complete(db, _open_item(db, pid, prd3, "three").id)
+    assert _state(db, pid, "auth-flow", "1.0")[0] == "superseded"  # prd2 is behind
+    item = _open_item(db, pid, prd2, "late")
+    items_svc.update_item(db, item.id, status="next")
+    claimed = items_svc.claim_item(db, item.id, "agent-late")
+    assert claimed is not None and claimed.status == "in_progress"
+    attest.complete(db, item.id)
+    db.expire_all()
+    assert db.get(Item, item.id).status == "done"

@@ -505,7 +505,8 @@ def _refuse_idea_only(slug: str, body: str) -> None:
     if bad:
         b = bad[0]
         raise errors.Validation(
-            f"{slug} cannot be linked or accepted as a spec: block {b['block']} {b['reason']}",
+            f"{slug} cannot be linked or accepted as a spec: block {b['block']} "
+            f"({b['drawing']}): {b['reason']}",
             hint="move the idea-only diagram to an idea of its own, or tag the block with a "
                  "type that fits the drawing and can be a spec")
 
