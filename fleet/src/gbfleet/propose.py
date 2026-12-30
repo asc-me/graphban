@@ -2780,6 +2780,10 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         return Merged(item=item_id, skipped=True,
                       reason="the item names no PR and no branch")
 
+    # GRPH-3384. The head and checks a merge acts on are asked for now, never reused from
+    # earlier in the cycle. Unchanged ones are a 304 and cost nothing.
+    from . import github_pulls
+    github_pulls.clear()
     pr, err = view(repo, selector)
     # GRPH-1348. `view` retries a branch selector against `pr list`. A recorded URL that
     # 404s does not: the item's `pr` field points at a PR that is gone while the branch

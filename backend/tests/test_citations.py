@@ -485,6 +485,16 @@ def test_a_prd_never_approved_is_cited_by_its_live_body(db):
 # ---------------------------------------------------------------------------------------
 
 PERSON = "user:owner"
+_LOCKABLE_TAIL = (
+    "\n```mermaid\n%% type: user-flow\nflowchart LR\n  A-->B\n```\n"
+    "\n## Rules\nmust hold\n"
+)
+
+
+def _lockable(body):
+    """A draft body that can lock: the diagram and Rules section the grill holds on
+    (GRPH-3267). Drafts that test something else go through this."""
+    return body + _LOCKABLE_TAIL
 
 
 def _lock_spec(db, slug, body, *, base=""):
@@ -494,7 +504,7 @@ def _lock_spec(db, slug, body, *, base=""):
     prd = prds_svc.create_prd(db, title=f"{slug} change", project_id="core",
                               body="## Flow\nchange\n\n### Acceptance\n- the flow changes\n")
     documents_svc.put_document(db, project_id="core", kind="system_spec", slug=slug,
-                               title=slug, body=body, prd_id=prd.id, created_by=PERSON,
+                               title=slug, body=_lockable(body), prd_id=prd.id, created_by=PERSON,
                                base=base)
     approve(db, prd)
     rows = db.scalars(select(Document).where(
@@ -533,7 +543,7 @@ def test_approval_records_exact_versions_and_a_later_lock_moves_only_live_and_be
         body="## Flow\nRely on @spec:auth-flow@1.0.\n\n"
              "### Acceptance\n- the flow follows auth-flow 1.0\n")
     documents_svc.put_document(db, project_id="core", kind="system_spec", slug="billing-flow",
-                               title="billing-flow", body="## Flow\nbilling v1",
+                               title="billing-flow", body=_lockable("## Flow\nbilling v1"),
                                prd_id=reader.id, created_by=PERSON)
     approve(db, reader)
 
@@ -589,7 +599,7 @@ def test_an_idea_or_unknown_version_pins_nothing_and_a_changed_spec_keeps_its_ro
              "Unknown @spec:data-model@9.9.\n`@spec:data-model`\n\n"
              "### Acceptance\n- the flow changes\n")
     documents_svc.put_document(db, project_id="core", kind="system_spec", slug="auth-flow",
-                               title="auth-flow", body="## Flow\nv2", prd_id=reader.id,
+                               title="auth-flow", body=_lockable("## Flow\nv2"), prd_id=reader.id,
                                created_by=PERSON, base="1.0")
     approve(db, reader)
     assert _specs_by_slug(client, mcp_key, reader.id) == {
@@ -646,7 +656,7 @@ def test_a_reapproval_drops_a_removed_citation_and_keeps_a_produced_version(
         db, title="Changer", project_id="core",
         body="## Flow\nChange the flow.\n\n### Acceptance\n- the flow changes\n")
     documents_svc.put_document(db, project_id="core", kind="system_spec", slug="auth-flow",
-                               title="auth-flow", body="## Flow\nv2", prd_id=changer.id,
+                               title="auth-flow", body=_lockable("## Flow\nv2"), prd_id=changer.id,
                                created_by=PERSON, base="1.0")
     approve(db, changer)
     settled_before = list(db.scalars(select(PrdSpec.settled_version).where(
@@ -701,7 +711,7 @@ def test_an_items_brief_carries_the_base_and_produced_version(client, mcp_key, d
         db, title="Changer", project_id="core",
         body="## Flow\nChange the flow.\n\n### Acceptance\n- the flow changes\n")
     documents_svc.put_document(db, project_id="core", kind="system_spec", slug="auth-flow",
-                               title="auth-flow", body="## Flow\nv2", prd_id=changer.id,
+                               title="auth-flow", body=_lockable("## Flow\nv2"), prd_id=changer.id,
                                created_by=PERSON, base="1.0")
     approve(db, changer)
     item = items_svc.create_item(db, project_id="core", title="Build the flow",
@@ -736,7 +746,7 @@ def _lock_spec_in(db, project_id, slug, body, *, base=""):
     prd = prds_svc.create_prd(db, title=f"{project_id} {slug} change", project_id=project_id,
                               body="## Flow\nchange\n\n### Acceptance\n- the flow changes\n")
     documents_svc.put_document(db, project_id=project_id, kind="system_spec", slug=slug,
-                               title=slug, body=body, prd_id=prd.id, created_by=PERSON,
+                               title=slug, body=_lockable(body), prd_id=prd.id, created_by=PERSON,
                                base=base)
     approve(db, prd)
     return prd
@@ -767,7 +777,7 @@ def test_two_projects_sharing_a_stored_prd_id_keep_and_read_only_their_own_specs
     theirs = _shared_prd(db, web, "## Flow\nRely on @spec:auth-flow@2.0.\n\n"
                                   "### Acceptance\n- the flow follows web's 2.0\n", 9263)
     documents_svc.put_document(db, project_id=web, kind="system_spec", slug="billing-flow",
-                               title="billing-flow", body="## Flow\nweb billing",
+                               title="billing-flow", body=_lockable("## Flow\nweb billing"),
                                prd_id=SHARED, created_by=PERSON)
     ours = _shared_prd(db, "core", "## Flow\nRely on @spec:auth-flow@1.0.\n\n"
                                    "### Acceptance\n- the flow follows core's 1.0\n", 9264)
@@ -828,7 +838,7 @@ def test_the_filing_project_reading_its_item_back_is_given_no_specs(client, auth
         db, title="Changer", project_id=w.source,
         body="## Flow\nChange the flow.\n\n### Acceptance\n- the flow changes\n")
     documents_svc.put_document(db, project_id=w.source, kind="system_spec", slug="auth-flow",
-                               title="auth-flow", body="## Flow\nv1", prd_id=changer.id,
+                               title="auth-flow", body=_lockable("## Flow\nv1"), prd_id=changer.id,
                                created_by=PERSON)
     approve(db, changer)
     row = db.get(Item, _stored_item(filed["id"]))
@@ -861,7 +871,7 @@ def test_a_prd_that_changes_a_spec_and_cites_an_older_version_returns_both(
              "See @spec:auth-flow and @spec:auth-flow@3.0.\n\n"
              "### Acceptance\n- the flow changes\n")
     documents_svc.put_document(db, project_id="core", kind="system_spec", slug="auth-flow",
-                               title="auth-flow", body="## Flow\nv3", prd_id=changer.id,
+                               title="auth-flow", body=_lockable("## Flow\nv3"), prd_id=changer.id,
                                created_by=PERSON, base="2.0")
     approve(db, changer)
     want = [

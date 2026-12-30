@@ -629,7 +629,10 @@ def test_prose_and_two_diagrams_resolve_in_one_request(client, auth, db, pid, mo
 PERSON = "user:owner"
 
 
-def _idea(db, pid, body, *, slug="auth-flow", title="Auth flow", by=PERSON, **kw):
+def _idea(db, pid, body, *, slug="auth-flow", title="Auth flow", by=PERSON, raw=False,
+          **kw):
+    if not raw and "```" not in body and "## Rules" not in body and body.startswith("## Flow\nv"):
+        body = _lockable(body)  # a bare placeholder idea that must lock (GRPH-3267)
     return docs.put_document(db, project_id=pid, kind="system_spec", body=body, title=title,
                              slug=slug, prd_id=kw.pop("prd_id", None), created_by=by, **kw)
 
@@ -735,7 +738,7 @@ def test_linking_an_idea_keeps_text_number_and_history_and_approval_locks_at_1_0
 
     prd = prd_svc.create_prd(db, title="Auth draft", project_id=pid, body=BODY)
     linked = docs.put_document(
-        db, project_id=pid, kind="system_spec", body="## Flow\nv3", title="Auth flow",
+        db, project_id=pid, kind="system_spec", body=_lockable("## Flow\nv3"), title="Auth flow",
         slug="auth-flow", prd_id=prd.id, created_by=PERSON)
     assert linked["id"] == idea["id"]
     assert linked["status"] == "draft" and linked["prd_id"] == prd.id
@@ -793,8 +796,16 @@ def test_unlinking_a_draft_returns_it_to_an_idea(db, pid):
     assert back["spec_version"] == "0.1"
 
 
-def _draft(db, pid, body, prd_ref, *, slug="auth-flow", title="Auth flow"):
-    return docs.put_document(db, project_id=pid, kind="system_spec", body=body, title=title,
+def _lockable(body):
+    """A draft body that can lock: the diagram and Rules section the grill holds on
+    (GRPH-3267). Drafts that test something else go through this."""
+    return body + "\n" + _SPEC_DIAGRAM + "\n## Rules\nmust hold\n"
+
+
+def _draft(db, pid, body, prd_ref, *, slug="auth-flow", title="Auth flow", raw=False):
+    return docs.put_document(db, project_id=pid, kind="system_spec",
+                             body=body if raw else _lockable(body),
+                             title=title,
                              slug=slug, prd_id=prd_ref, created_by=PERSON)
 
 
@@ -870,14 +881,17 @@ def test_a_draft_the_prd_owns_and_cannot_lock_holds_approval_and_is_named(db, pi
     assert "link it again" in (held.value.hint or "").lower()
     db.rollback()
 
-    # Unlinked and linked again, the same PRD approves and the spec locks.
+    # Unlinked and linked again, the same PRD can lock. Linking after the last
+    # answer reopens the grill (GRPH-3267): the adopted draft was not in the
+    # hash record, so a further answer is what lets approval lock it.
     docs.unlink_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
     assert {(r.status, r.prd_id) for r in _history(db, pid, "auth-flow")} == {("idea", None)}
     docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    assert prd_svc.completion(db, prd.id, project_id=pid)["complete"] is False
+    approve(db, prd)
     assert prd_svc.completion(db, prd.id, project_id=pid)["complete"] is True
-    prd_svc.sync_status(db, prd)
     assert prd_svc.get_prd(db, prd.id).status == "approved"
-    assert _history(db, pid, "auth-flow")[-1].status == "approved"
+    assert _history(db, pid, "auth-flow")[-1].status == docs.LOCKED
 
 
 @pytest.mark.parametrize("slug", ["", "Bad Slug!", "../../etc/x"])
@@ -1211,11 +1225,11 @@ def test_trailing_spaces_and_line_endings_are_not_a_change_but_reordered_text_is
     """The one identity rule: trailing spaces on a line and the line-ending style are
     ignored; the text is otherwise compared as written, so re-ordered nodes are a change
     even when the picture looks the same."""
-    first = _idea(db, pid, "## Flow\nv1\nmore")
-    again = _idea(db, pid, "## Flow  \nv1\t\nmore\r\n")
+    first = _idea(db, pid, "## Flow\nv1\nmore", raw=True)
+    again = _idea(db, pid, "## Flow  \nv1\t\nmore\r\n", raw=True)
     assert again["id"] == first["id"] and again["version"] == 1
     assert len(_history(db, pid, "auth-flow")) == 1
-    changed = _idea(db, pid, "## Flow\r\nmore\r\nv1\r\n")
+    changed = _idea(db, pid, "## Flow\r\nmore\r\nv1\r\n", raw=True)
     assert changed["version"] == 2 and changed["spec_version"] == "0.2"
     assert docs.spec_text_hash("a \nb\r\n") == docs.spec_text_hash("a\nb\n")
     assert docs.spec_text_hash("a\nb") != docs.spec_text_hash("b\na")
@@ -1225,11 +1239,11 @@ def test_a_save_stores_the_identity_hash_so_a_later_normalized_save_is_the_same_
     """The identity hash is stored with the row: a later save whose text differs only in
     trailing spaces matches it. Without the stored hash the raw digest would differ and
     the same text would take a new minor."""
-    first = _idea(db, pid, "## Flow\nv1  \nmore")
+    first = _idea(db, pid, "## Flow\nv1  \nmore", raw=True)
     row = _history(db, pid, "auth-flow")[-1]
     assert row.spec_text_hash == docs.spec_text_hash("## Flow\nv1  \nmore")
     assert row.spec_text_hash != row.content_hash
-    again = _idea(db, pid, "## Flow\nv1\nmore")
+    again = _idea(db, pid, "## Flow\nv1\nmore", raw=True)
     assert again["id"] == first["id"] and len(_history(db, pid, "auth-flow")) == 1
 
 
@@ -1238,7 +1252,7 @@ def test_a_draft_save_with_the_same_text_modulo_spaces_and_line_endings_stores_n
     prd = prd_svc.create_prd(db, title="Auth numbering", project_id=pid, body=BODY)
     first = _draft(db, pid, "## Flow\nv1", prd.id)
     assert first["spec_version"] == "0.1"
-    same = _draft(db, pid, "## Flow  \r\nv1\r\n", prd.id)
+    same = _draft(db, pid, _lockable("## Flow  \nv1").replace("\n", "\r\n"), prd.id, raw=True)
     assert same["id"] == first["id"] and same["spec_version"] == "0.1"
     changed = _draft(db, pid, "## Flow\nv2", prd.id)
     assert changed["spec_version"] == "0.2" and changed["id"] != first["id"]
@@ -1329,8 +1343,9 @@ def _locked_at_1_0(db, pid, body="## Flow\nv1"):
 
 
 def _save_draft(db, pid, prd, body, *, base="", slug="auth-flow", title="Auth flow"):
-    return docs.put_document(db, project_id=pid, kind="system_spec", body=body, title=title,
-                             slug=slug, prd_id=prd.id, created_by=PERSON, base=base)
+    return docs.put_document(db, project_id=pid, kind="system_spec", body=_lockable(body),
+                             title=title, slug=slug, prd_id=prd.id, created_by=PERSON,
+                             base=base)
 
 
 def test_two_saves_based_on_0_2_the_first_stores_0_3_the_second_is_refused_naming_it(db, pid):
@@ -1766,10 +1781,10 @@ def test_an_idea_saved_after_a_withdrawn_draft_takes_the_next_minor_of_its_major
     prd_svc.withdraw_filed_prd(db, d, closed_by=PERSON)
     count = len(_history(db, pid, "auth-flow"))
 
-    idea = _idea(db, pid, "## Flow\nDDD edited as an idea", base="2.1")
+    idea = _idea(db, pid, _lockable("## Flow\nDDD edited as an idea"), base="2.1")
     assert idea["status"] == docs.IDEA and idea["prd_id"] is None
     assert idea["spec_version"] == "2.2" and idea["version"] == count + 1
-    again = _idea(db, pid, "## Flow\nDDD edited twice")
+    again = _idea(db, pid, _lockable("## Flow\nDDD edited twice"))
     assert again["spec_version"] == "2.3"
     labels = [docs.spec_label(r) for r in _history(db, pid, "auth-flow")]
     assert len(set(labels)) == len(labels)  # no number is used twice
@@ -2536,7 +2551,7 @@ def test_a_correction_from_a_prd_approved_live_version_accepts_at_2_0(db, pid):
     """Part 4 for a PRD-produced lock (P156 Risks): a person starts an idea from the live
     1.0, changes it, and accepts it as built. The result is 2.0 and live; the PRD's 1.0
     no longer governs and its text is unchanged in the history."""
-    original = "## Flow\nthe PRD flow\n\n## Rules\nmust hold"
+    original = _lockable("## Flow\nthe PRD flow")
     prd, locked = _locked_at_1_0(db, pid, body=original)
     before = (locked.content_hash, locked.spec_text_hash, locked.title)
     assert locked.prd_id == prd.id and locked.governing is True
@@ -3614,3 +3629,116 @@ def test_text_only_in_a_version_an_earlier_approval_locked_does_not_absorb_a_new
     missing = prd_svc.unfolded_answers(db, prd)
     assert any(_DRAFT_ANSWER in u["missing_sentences"] for u in missing)
     assert prd_svc.grill_absorption(db, prd.id)["absorbed"] is False
+
+
+# ---- GRPH-3267: a grill cannot finish while a spec draft cannot lock -----------------
+
+
+def _holds(db, pid, prd):
+    return prd_svc.completion(db, prd.id, project_id=pid)["outstanding_questions"]
+
+
+def _raw_draft(db, pid, prd, body, base=""):
+    return docs.put_document(db, project_id=pid, kind="system_spec", body=body,
+                             title="Auth flow", slug="auth-flow", prd_id=prd.id,
+                             created_by=PERSON, base=base)
+
+
+def test_an_undrawable_mermaid_block_in_a_spec_draft_holds_the_grill_until_fixed(db, pid):
+    """GRPH-3267: the hold names the block; a fixed draft clears it. Sabotage: drop
+    `diagram_problems` from `draft_content_holds` and the first assert fails."""
+    prd = prd_svc.create_prd(db, title="Bad block", project_id=pid, body=BODY)
+    good = _lockable("## Flow\nv1")
+    broken = good + "\n" + _mm("%% type: user-flow\nflowchart TD\n  A --> ")
+    _raw_draft(db, pid, prd, good)
+    _raw_draft(db, pid, prd, broken)
+    held = [q for q in _holds(db, pid, prd) if "cannot be drawn" in q]
+    assert held and "auth-flow" in held[0] and "block 2" in held[0]
+    _raw_draft(db, pid, prd, good, base="")
+    assert not [q for q in _holds(db, pid, prd) if "cannot be drawn" in q]
+
+
+def test_a_mind_map_or_freeform_tag_in_a_linked_draft_holds_the_grill_until_removed(db, pid):
+    prd = prd_svc.create_prd(db, title="Idea only", project_id=pid, body=BODY)
+    good = _lockable("## Flow\nv1")
+    _raw_draft(db, pid, prd, good)
+    _raw_draft(db, pid, prd, good + "\n" + _mm(_MINDMAP))
+    assert any("idea-only" in q and "block 2" in q for q in _holds(db, pid, prd))
+    _raw_draft(db, pid, prd, good)
+    assert not any("idea-only" in q for q in _holds(db, pid, prd))
+    freeform = good.replace("%% type: user-flow", "%% type: freeform")
+    assert freeform != good
+    _raw_draft(db, pid, prd, freeform)
+    assert any("idea-only" in q for q in _holds(db, pid, prd))
+    _raw_draft(db, pid, prd, good)
+    assert not any("idea-only" in q for q in _holds(db, pid, prd))
+
+
+def test_a_linked_draft_with_no_rules_or_no_spec_diagram_holds_the_grill_and_says_what(db, pid):
+    prd = prd_svc.create_prd(db, title="Missing", project_id=pid, body=BODY)
+    _raw_draft(db, pid, prd, "## Flow\n" + _SPEC_DIAGRAM)
+    held = _holds(db, pid, prd)
+    assert any("no Rules section" in q for q in held)
+    assert not any("no diagram" in q for q in held)
+    _raw_draft(db, pid, prd, "## Flow\nprose only\n\n## Rules\nmust hold")
+    held = _holds(db, pid, prd)
+    assert any("no diagram that can be a spec" in q for q in held)
+    assert not any("no Rules" in q for q in held)
+
+
+def _resolve_grill(db, prd):
+    for name in prd_svc.DIMENSIONS:
+        prd_svc.set_dimension(db, prd.id, name, "resolved")
+
+
+def _locked_bodies(db, pid, slug="auth-flow"):
+    return [docs.body_text(r) for r in _history(db, pid, slug) if r.status == docs.LOCKED]
+
+
+def test_a_spec_draft_saved_after_the_last_answer_reopens_the_grill(db, pid):
+    prd = prd_svc.create_prd(db, title="Unread", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd, "## Flow\nDRAFT-ONE")
+    _record_answer(db, prd, _DRAFT_ANSWER)
+    assert not [q for q in _holds(db, pid, prd) if "saved after the last answer" in q]
+    _save_draft(db, pid, prd, "## Flow\nDRAFT-TWO-UNREAD", base="0.1")
+    held = [q for q in _holds(db, pid, prd) if "saved after the last answer" in q]
+    assert held and "auth-flow" in held[0]
+    assert prd_svc.completion(db, prd.id, project_id=pid)["complete"] is False
+    _resolve_grill(db, prd)
+    prd_svc.sync_status(db, prd)
+    db.refresh(prd)
+    assert prd.status != "approved"
+    assert not any("DRAFT-TWO-UNREAD" in body for body in _locked_bodies(db, pid))
+
+
+def test_a_draft_that_folds_the_answer_and_adds_text_reopens_the_grill(db, pid):
+    """Folding the answer in is the normal flow; extra unread text still holds, and
+    that text is not locked. Sabotage: restore the all-folded exemption and the hold
+    is missing."""
+    prd = prd_svc.create_prd(db, title="Folded unread", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd, "## Flow\nDRAFT-ONE")
+    _record_answer(db, prd, _DRAFT_ANSWER)
+    _save_draft(db, pid, prd, f"## Flow\n{_DRAFT_ANSWER}\nBRAND-NEW-UNREAD-RULE", base="0.1")
+    held = [q for q in _holds(db, pid, prd) if "saved after the last answer" in q]
+    assert held and "auth-flow" in held[0]
+    _resolve_grill(db, prd)
+    prd_svc.sync_status(db, prd)
+    db.refresh(prd)
+    assert prd.status != "approved"
+    assert not any("BRAND-NEW-UNREAD-RULE" in body for body in _locked_bodies(db, pid))
+
+
+def test_an_idea_linked_after_the_last_answer_reopens_the_grill(db, pid):
+    """`link_spec` keeps the idea row, so created_at is older than the answer. The
+    spec was not among the drafts at that answer, so it holds and is not locked."""
+    _idea(db, pid, _lockable("## Flow\nIDEA NEVER READ"))
+    prd = prd_svc.create_prd(db, title="Linked unread", project_id=pid, body=BODY)
+    _record_answer(db, prd, _DRAFT_ANSWER)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    held = [q for q in _holds(db, pid, prd) if "saved after the last answer" in q]
+    assert held and "auth-flow" in held[0]
+    _resolve_grill(db, prd)
+    prd_svc.sync_status(db, prd)
+    db.refresh(prd)
+    assert prd.status != "approved"
+    assert not any("IDEA NEVER READ" in body for body in _locked_bodies(db, pid))

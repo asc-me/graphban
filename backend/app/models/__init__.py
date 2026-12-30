@@ -1960,6 +1960,12 @@ class Prd(Base):
     # hold the grill while a question that was put to the author has no answer yet, instead
     # of completing on dimensions a grader judged resolved from earlier answers.
     grill_round: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Content hash of each spec draft this PRD owned at the last grill answer
+    # (GRPH-3267): `{slug: content_hash}`. Approval locks only a draft the grill
+    # read; a save or a link after that answer does not match and holds.
+    grill_spec_hashes: Mapped[dict] = mapped_column(
+        JSON, default=dict, server_default="{}", nullable=False
+    )
     updated: Mapped[str] = mapped_column(String, default="")  # display date from design
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
