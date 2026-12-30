@@ -4477,3 +4477,50 @@ def test_prd_facts_returns_no_id_when_the_linked_project_cannot_be_read(client, 
     row = next(s for s in facts.json()["specs"] if s["slug"] == "remote-auth")
     assert row["project"] == other and row["id"] is None
     assert docs.spec_document_id(db, other, "remote-auth", "1.0") == remote.id
+
+
+# ---- GRPH-3274 (PRD-156): agents read specs by slug and search them ----
+
+def test_get_document_by_slug_reads_live_names_newer_approved_and_types_diagrams(db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    attest.complete(db, _open_item(db, pid, prd, "one").id)             # 1.0 live
+    prd2 = prd_svc.create_prd(db, title="Next", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd2, "## Flow\nnext", base="1.0")
+    approve(db, prd2)                                                    # 2.0 approved
+    _open_item(db, pid, prd2, "open")
+    out = docs.get_document(db, pid, slug="auth-flow")
+    assert out["spec_version"] == "1.0" and out["live"] is True
+    assert out["version_state"] == "live" and out["newer_approved"] == "2.0"
+    assert isinstance(out["diagrams"], list)
+    assert docs.get_document(db, pid, slug="auth-flow", version="2.0")["version_state"] == "approved"
+    assert docs.get_document(db, pid, slug="auth-flow@2.0")["spec_version"] == "2.0"
+
+
+def test_get_document_by_slug_with_nothing_live_returns_approved_marked_not_live(db, pid):
+    _prd_with_drafts(db, pid, "auth-flow")
+    out = docs.get_document(db, pid, slug="auth-flow")
+    assert out["spec_version"] == "1.0" and out["live"] is False
+    assert out["version_state"] == "approved" and out["newer_approved"] is None
+
+
+def test_get_document_by_slug_with_only_an_idea_returns_it_marked_an_idea(db, pid):
+    _idea(db, pid, "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW) + "\n## Rules\nr",
+          slug="only-idea")
+    out = docs.get_document(db, pid, slug="only-idea")
+    assert out["version_state"] == "idea" and out["live"] is False
+    assert out["diagrams"] == [{"block": 1, "type": "user-flow"}]
+    with pytest.raises(errors.NotFound):
+        docs.get_document(db, pid, slug="no-such-spec")
+
+
+def test_search_docs_hides_spec_drafts_and_ideas_and_labels_an_idea_as_idea(db, pid):
+    _idea(db, pid, "## Flow\nzebrafish idea text", slug="only-idea", raw=True)
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    attest.complete(db, _open_item(db, pid, prd, "one").id)             # live
+    hits = docs.search_docs(db, pid, "zebrafish change")["results"]
+    assert all(h["status"] == "live" for h in hits if h["kind"] == "system_spec")
+    assert not any("zebrafish" in h["text"] for h in hits)
+    assert any(h["kind"] == "system_spec" and h["status"] == "live" for h in hits)
+    hits = docs.search_docs(db, pid, "zebrafish", include_drafts=True)["results"]
+    idea = next(h for h in hits if h["kind"] == "system_spec")
+    assert idea["status"] == "idea" and idea["version"] == "0.1"

@@ -2148,6 +2148,38 @@ def _stack_snapshot(db: Session, project_id: str, version: str) -> dict:
     return to_dict(row) | {"body": body_text(row), "generated": False}
 
 
+def _spec_by_slug(db: Session, project_id: str, slug: str, version: str) -> dict:
+    """A system spec read by slug (GRPH-3274). No version: the live one; failing that the
+    newest approved, marked `live: false`; failing that the newest idea or draft, marked by
+    its `version_state`. Always names `newer_approved` when a later approved version exists,
+    and carries each diagram's type."""
+    from app.services import diagrams as diagrams_svc
+
+    rows = _spec_rows(db, project_id, slug)
+    if not rows:
+        raise errors.NotFound(f"no system spec with slug {slug!r}")
+    if version:
+        doc = next((r for r in reversed(rows) if spec_label(r) == version), None)
+        if doc is None:
+            have = ", ".join(spec_label(r) for r in rows)
+            raise errors.NotFound(f"no version {version} of {slug} (have: {have})")
+    else:
+        doc, _ = live_or_newest(rows)
+        if doc is None:
+            doc = rows[-1]
+    body = body_text(doc)
+    state = reader_version_state(doc)
+    live_row = next((r for r in rows if r.status == LOCKED and r.spec_state == "live"), None)
+    newer = [r for r in rows if r.status == LOCKED
+             and _version_key(spec_label(r)) > _version_key(spec_label(doc))]
+    return (to_dict(doc) | {
+        "body": body, "slug": slug, "spec_version": spec_label(doc),
+        "version_state": state, "live": state == "live",
+        "live_version": spec_label(live_row) if live_row is not None else None,
+        "newer_approved": spec_label(newer[-1]) if newer else None,
+        "diagrams": diagrams_svc.diagram_types(body)})
+
+
 def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = "",
                  version: str = "") -> dict:
     """`stack` is the current generated map; `stack@2.0` (or `version="2.0"`) is that
@@ -2164,9 +2196,7 @@ def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = 
     if version and (slug == STACK_SLUG or (not slug and doc_id == STACK_SLUG)):
         return _stack_snapshot(db, project_id, version)
     if slug and slug != STACK_SLUG:
-        raise errors.Validation(
-            f"get_document reads slug {STACK_SLUG!r} only",
-            hint="pass id for a stored document; slug stack is the generated Stack map")
+        return _spec_by_slug(db, project_id, slug, version)
     if slug == STACK_SLUG or (not slug and doc_id == STACK_SLUG):
         return _generated_stack(db, project_id)
     if not doc_id:
@@ -2181,6 +2211,9 @@ def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = 
 
 
 def _doc_status(doc: Document, chunk: DocumentChunk, approved: bool) -> str:
+    if doc.kind == SYSTEM_SPEC:
+        # idea, draft, approved, live or superseded: what the version is, not whether it governs
+        return reader_version_state(doc)
     if not chunk.governing:
         return "superseded"
     if doc.status == "stale":
@@ -2347,6 +2380,18 @@ def search_docs(
                 cands.append(({"source_id": doc.id, "document_id": doc.id, "kind": REFERENCE,
                                "status": "reference", "version": c.version, "heading": c.heading,
                                "text": c.text, "content_hash": c.content_hash}, c.embedding))
+                continue
+            if doc.kind == SYSTEM_SPEC:
+                # The live version by default, labelled; every other version (idea, draft,
+                # approved but not live, superseded) only with `include_drafts` (GRPH-3274).
+                st = reader_version_state(doc)
+                if st != "live" and not include_drafts:
+                    continue
+                hit = {"source_id": doc.id, "document_id": doc.id, "kind": doc.kind,
+                       "status": st, "slug": doc.slug, "spec_version": spec_label(doc)}
+                hit.update(version=spec_label(doc), heading=c.heading, text=c.text,
+                           content_hash=c.content_hash)
+                cands.append((hit, c.embedding))
                 continue
             if doc.kind in NEVER_INDEXED or (not doc.governing and not include_drafts):
                 continue

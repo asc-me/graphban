@@ -1690,7 +1690,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_document",
-        "description": "Document by id; slug stack current map, stack@1.0 a snapshot.",
+        "description": "Document by id; slug stack map, stack@1.0 snapshot, or spec slug[@1.0].",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "string"}, "slug": {"type": "string"}},
@@ -6749,7 +6749,8 @@ def tool_get_design_set(call: ToolCall) -> Any:
 def tool_get_document(call: ToolCall) -> Any:
     db, args, pid = call.db, call.args, call.pid
     return documents_svc.get_document(
-        db, pid, str(args.get("id") or ""), slug=str(args.get("slug") or ""))
+        db, pid, str(args.get("id") or ""), slug=str(args.get("slug") or ""),
+        version=str(args.get("version") or ""))
 
 
 def tool_search_docs(call: ToolCall) -> Any:
