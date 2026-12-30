@@ -27,6 +27,10 @@ class InvalidPair(Exception):
     """Unknown, expired, or already-used. One exception so the three cannot be told apart."""
 
 
+class PairingSignedOut(InvalidPair):
+    """The approver's sign-ins were ended after they approved; the person must pair again."""
+
+
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -75,7 +79,7 @@ def approve(db: Session, *, user_code: str, user: User) -> None:
         update(CliPair)
         .where(CliPair.user_code == code, CliPair.used_at.is_(None),
                CliPair.expires_at > now, CliPair.approved_user_id.is_(None))
-        .values(approved_user_id=user.id)
+        .values(approved_user_id=user.id, approved_token_version=user.token_version)
         .execution_options(synchronize_session=False))
     if res.rowcount != 1:
         db.rollback()
@@ -94,6 +98,8 @@ def redeem(db: Session, *, device_code: str) -> User | None:
     user = db.get(User, row.approved_user_id)
     if user is None:
         raise InvalidPair()
+    if user.token_version != row.approved_token_version:
+        raise PairingSignedOut()
     res = db.execute(
         update(CliPair)
         .where(CliPair.id == row.id, CliPair.used_at.is_(None))
