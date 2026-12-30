@@ -39,7 +39,8 @@ def open_run(body: dict, project_id: str | None = None, db: Session = Depends(ge
     """Open a bench run: a scratch project and one bound seat per task."""
     pid = _project(key, project_id, db)
     try:
-        out = bench_svc.open_run(db, project_id=pid, user_id=key.user_id, body=body)
+        out = bench_svc.open_run(db, project_id=pid, user_id=key.user_id, body=body,
+                                 asking_key=key)
     except AttemptRefused as e:
         raise HTTPException(e.status, str(e))
     db.commit()
