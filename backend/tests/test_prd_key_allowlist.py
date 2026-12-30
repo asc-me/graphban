@@ -105,3 +105,133 @@ def test_drain_routes_refuse_another_prd(client, auth, drain, mine, theirs):
     r = client.post("/api/fleet/merger-lease", json={"agent_id": agent, "scope": mine["id"]},
                     headers=key)
     assert r.status_code != 403, r.text
+
+
+# ---- the drain routes read and write only the drain holding the key's PRD ---------------------
+
+@pytest.fixture()
+def two_drains(client, auth, db, proj):
+    """Two approved PRDs in one project, each on its own drain, and a key limited to the first."""
+    from tests import test_drains as td
+
+    planner_key = client.post(
+        "/api/api-keys",
+        json={"name": "supervisor", "project_id": proj, "expires_in_days": None,
+              "tool_tiers": ["fleet", "prd"], "origin": "gban_setup"},
+        headers=auth).json()["plaintext"]
+    planner = _ok(_mcp(client, planner_key, "register_agent",
+                       {"label": "p", "role_hint": "planner"}))["agent_id"]
+    own = td._prd(client, auth, db, proj, "own")
+    other = td._prd(client, auth, db, proj, "other")
+    _ok(td._add(client, planner_key, planner, "own", own))
+    _ok(td._add(client, planner_key, planner, "other", other))
+    minted = _mint(client, auth, prd_id=own)
+    assert minted.status_code == 201, minted.text
+    limited = minted.json()["plaintext"]
+    return {"proj": proj, "own": own, "other": other, "limited": limited,
+            "limited_hdr": {"X-API-Key": limited}, "planner_hdr": {"X-API-Key": planner_key},
+            "agent": _agent(client, limited, "w")}
+
+
+def _cycle(db, proj, drain_name, host):
+    from app.services import drains as drains_svc
+
+    return drains_svc.record_cycle(db, project_id=proj, drain_ref=drain_name, host=host,
+                                   stalled=False, fleet_version="1.0.0")
+
+
+def _refused(r):
+    assert r.status_code == 403, r.text
+    assert "limited to PRD" in r.text, r.text
+
+
+def test_drain_cycles_are_read_for_its_own_drain_only(client, db, two_drains):
+    d = two_drains
+    _cycle(db, d["proj"], "own", "host-own")
+    _cycle(db, d["proj"], "other", "host-other")
+    params = {"project_id": d["proj"]}
+    got = client.get("/api/fleet/drain-cycles", params=params, headers=d["limited_hdr"])
+    assert got.status_code == 200, got.text
+    assert [(c["drain"], c["host"]) for c in got.json()["cycles"]] == [("own", "host-own")]
+    assert got.json()["scoped_to_prd"]
+    # control: an unlimited key of the same project reads both drains, and is not marked scoped
+    whole = client.get("/api/fleet/drain-cycles", params=params, headers=d["planner_hdr"])
+    assert sorted(c["drain"] for c in whole.json()["cycles"]) == ["other", "own"]
+    assert "scoped_to_prd" not in whole.json()
+
+
+def test_drain_cycles_are_empty_for_a_key_whose_prd_is_on_no_drain(
+        client, auth, db, drain, two_drains):
+    """`drain` is limited to a PRD no drain holds: it reads none of the project's cycles."""
+    _cycle(db, two_drains["proj"], "other", "host-other")
+    got = client.get("/api/fleet/drain-cycles", params={"project_id": two_drains["proj"]},
+                     headers={"X-API-Key": drain["plaintext"]})
+    assert got.status_code == 200, got.text
+    assert got.json()["cycles"] == []
+
+
+def test_drain_routes_refuse_another_drain_by_name(client, db, two_drains):
+    d = two_drains
+    hdr, agent = d["limited_hdr"], d["agent"]
+    for path, extra in (("/api/fleet/drain-host", {"host": "h"}),
+                        ("/api/fleet/github-token", {"host": "h"}),
+                        ("/api/fleet/gitlab-token", {"host": "h"}),
+                        ("/api/fleet/merger-lease", {}),
+                        ("/api/fleet/cluster-lease", {"items": []}),
+                        ("/api/fleet/drain-cycle", {"host": "h", "stalled": False})):
+        _refused(client.post(path, json={"agent_id": agent, "drain": "other", **extra},
+                             headers=hdr))
+    # control: the drain holding its PRD is reached by name
+    own = client.post("/api/fleet/drain-cycle", headers=hdr, json={
+        "agent_id": agent, "drain": "own", "host": "h", "stalled": False})
+    assert own.status_code == 200, own.text
+    host = client.post("/api/fleet/drain-host", headers=hdr,
+                       json={"agent_id": agent, "drain": "own", "host": "h"})
+    assert host.status_code == 200, host.text
+
+
+def test_a_drain_notice_is_posted_for_its_own_prd_and_drain_only(client, db, two_drains):
+    d = two_drains
+    hdr = d["limited_hdr"]
+
+    def post(**body):
+        return client.post("/api/fleet/drain-notices", json=body, headers=hdr)
+
+    _refused(post(prd=d["other"], outcome="stalled"))
+    _refused(post(prd=d["own"], outcome="stalled", drain="other"))
+    _refused(post(outcome="rate_limit", drain="other", text="waiting on GitHub"))
+    _refused(post(outcome="capability", drain="other", condition="gh"))
+    # Nothing was written for the other PRD or drain.
+    from app.models import Alert
+    from app.services import hold_reasons
+
+    assert db.query(Alert).count() == 0
+    assert hold_reasons.for_project(db, d["proj"]) == []
+    # control: its own PRD's notice lands, with and without its own drain named
+    for extra in ({}, {"drain": "own"}):
+        ok = post(prd=d["own"], outcome="working", held=[], **extra)
+        assert ok.status_code == 200, ok.text
+    ok = post(outcome="rate_limit", drain="own", text="waiting on GitHub")
+    assert ok.status_code == 200, ok.text
+
+
+def test_a_prd_key_posts_no_line_notice(client, auth, db, two_drains):
+    d = two_drains
+    line = client.post(f"/api/projects/{d['proj']}/line", json={"title": "Maintenance"},
+                       headers=auth)
+    assert line.status_code in (200, 201), line.text
+    body = {"line": line.json()["id"], "outcome": "working", "drain": "own", "held": []}
+    _refused(client.post("/api/fleet/drain-notices", json=body, headers=d["limited_hdr"]))
+    # control: an unlimited key posts the same notice
+    ok = client.post("/api/fleet/drain-notices", json=body, headers=d["planner_hdr"])
+    assert ok.status_code == 200, ok.text
+
+
+def test_a_stuck_alert_names_its_own_prd_only(client, db, two_drains):
+    d = two_drains
+    body = {"project_id": d["proj"], "action": "alert", "drain": "unit-a", "reason": "idle"}
+    _refused(client.post("/api/fleet/unstick", json={**body, "prd": d["other"]},
+                         headers=d["limited_hdr"]))
+    ok = client.post("/api/fleet/unstick", json={**body, "prd": d["own"]},
+                     headers=d["limited_hdr"])
+    assert ok.status_code == 200, ok.text

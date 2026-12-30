@@ -852,17 +852,19 @@ def get_drain_cycles(project_id: str | None = None, db: Session = Depends(get_db
     write, defaulting to its own. Either refusal is 404, the same answer as a
     project that does not exist. API-key-only answered 401 to a session, which the
     cross-org read sweep treats as a leak.
+
+    A key limited to one PRD reads only the cycles of the drain holding that PRD, and the
+    answer's `scoped_to_prd` names it.
     """
     from app.services import drains as drains_svc
 
     if isinstance(who, ApiKey):
         pid = _watcher_project(db, who, project_id)
-    else:
-        if project_id is None:
-            raise HTTPException(422, "project_id is required")
-        authz.require_readable(db, who.id, project_id)
-        pid = project_id
-    return drains_svc.list_cycles(db, pid)
+        return drains_svc.list_cycles(db, pid, prd_id=who.prd_id or None)
+    if project_id is None:
+        raise HTTPException(422, "project_id is required")
+    authz.require_readable(db, who.id, project_id)
+    return drains_svc.list_cycles(db, project_id)
 
 
 # ---- GRPH-1003: the tier map -----------------------------------------------------------------
@@ -1304,6 +1306,9 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     # The caller's projects, not a box-wide get: a console id such as PRD-2 is
     # shared, and db.get(Prd, id) then returns None (GRPH-2718).
     projects = [body.project_id] if body.project_id else list(writable)
+    # A key limited to one PRD posts that PRD's notice only, on a drain that holds it: the
+    # notice alerts the PRD's owner and replaces the named drain's held set.
+    authz.require_prd_key_drain(db, key, body.drain or "", body.prd or "", projects)
     prd = keys_svc.prd_for_ref(db, (body.prd or "").strip(), projects)
     if prd is None or prd.project_id not in writable \
             or (body.project_id is not None and prd.project_id != body.project_id):
@@ -1341,6 +1346,8 @@ def _post_line_held(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
     if not drain:
         raise HTTPException(422, "drain names the drain a line scope is in")
     writable = authz.key_writable_ids(db, key)
+    # A line is not the PRD of a key limited to one, so that key posts no line notice.
+    authz.require_prd_key_drain(db, key, drain, body.line or "", writable)
     line = keys_svc.find(db, (body.line or "").strip(), "line")
     if not isinstance(line, Line) or line.project_id not in writable \
             or (body.project_id is not None and line.project_id != body.project_id):
@@ -1497,6 +1504,7 @@ def _post_capability_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> di
     if not drain or not capability:
         raise HTTPException(422, "a capability notice names the drain and the capability")
     pid = _watcher_project(db, key, body.project_id)
+    authz.require_prd_key_drain(db, key, drain, "", authz.key_writable_ids(db, key))
     items = []
     for row in body.open_items:
         if row.item.strip() and row.item.strip() not in items:
@@ -1522,6 +1530,7 @@ def _post_rate_limit_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> di
     if not drain:
         raise HTTPException(422, "a rate-limit notice names the drain")
     pid = _watcher_project(db, key, body.project_id)
+    authz.require_prd_key_drain(db, key, drain, "", authz.key_writable_ids(db, key))
     out = alerts_svc.post_rate_limit_notice(db, pid, drain=drain, text=body.text)
     return {"outcome": RATE_LIMIT_OUTCOME, "drain": drain,
             "alerts": len(out["alerts"]), "cleared": out["cleared"],
@@ -1669,6 +1678,9 @@ def post_unstick(body: UnstickIn, db: Session = Depends(get_db),
         if body.prd:
             from app.models import Prd
 
+            # A key limited to one PRD raises a stuck alert on that PRD only. The drain here
+            # is a service name on the watcher's host, which no drain record resolves.
+            authz.require_prd_key_drain(db, key, "", body.prd, [pid])
             sid = keys_svc.resolve_prd_in(db, body.prd, pid)
             prd = db.get(Prd, (pid, sid)) if sid else None
             prd_id = prd.id if prd is not None else None
