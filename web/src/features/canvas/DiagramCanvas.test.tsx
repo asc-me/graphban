@@ -278,9 +278,9 @@ describe("GRPH-3238 canvas groups", () => {
     const canvas = screen.getByTestId("diagram-canvas");
     expect(connections()).toHaveLength(12);
     expectPathsPaintBeforeLabels(canvas);
-    // These two labels sit on lines that a later connection also uses. The background
-    // hides that line only when the later path is painted first.
-    for (const name of ["writes and locks", "takes fixes from"]) {
+    // This label has no clear place in its crowded gap, so later connections cross it.
+    // The background hides them only when their paths are painted first.
+    for (const name of ["writes and locks"]) {
       const group = connections().find((el) => el.textContent === name);
       expect(group, name).toBeTruthy();
       const bg = group!.querySelector("[data-label-background]")!;
@@ -295,6 +295,14 @@ describe("GRPH-3238 canvas groups", () => {
         expect(path.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING, name).not.toBe(0);
       }
     }
+    // GRPH-3364: this one used to be crossed too, and now stands where no other line runs.
+    const moved = connections().find((el) => el.textContent === "takes fixes from")!;
+    const movedRect = labelBackgroundRect(moved.querySelector("[data-label-background]")!);
+    expect(
+      connectionPaths(canvas).filter(
+        (path) => path !== connectionPath(moved) && pathHitsRect(path.getAttribute("d") ?? "", movedRect),
+      ),
+    ).toHaveLength(0);
   });
 });
 
