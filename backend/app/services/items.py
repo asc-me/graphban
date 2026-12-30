@@ -204,9 +204,10 @@ def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
                allow_chore: bool = False) -> None:
     """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix.
 
-    `allow_chore` is the project-link filing path only (GRPH-2577): a chore filed
-    through a link lands on the linked project's maintenance line. It does not
-    relax the rule for an ordinary create.
+    `allow_chore` is for a chore filed through a project link (GRPH-2577), which
+    lands on the linked project's maintenance line: the filing itself, and a later
+    update that leaves it on that line (GRPH-3359). It does not relax the rule for
+    an ordinary create or for moving a chore onto a line.
     """
     if not line_id:
         return
@@ -4154,10 +4155,16 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         if fields.get("line_id"):
             from app.services import lines as lines_svc
             new_line = lines_svc.resolve_for_item(db, fields["line_id"], item.project_id)
+        # GRPH-3359. A chore filed through a link already sits on the line legally, so an
+        # update that leaves it there is allowed. Putting a chore onto a line is not.
+        stays_linked_chore = bool(
+            item.filed_from_project_id and item.kind == "chore"
+            and item.line_id and new_line == item.line_id)
         check_line(
             new_line or None,
             fields["prd_id"] if fields.get("prd_id") is not None else item.prd_id,
             fields["kind"] if fields.get("kind") is not None else item.kind,
+            allow_chore=stays_linked_chore,
         )
         fields = {**fields, "line_id": new_line or None}
     if fields.get("prd_id") is not None:
