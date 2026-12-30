@@ -39,11 +39,12 @@ often when `ci_pull_seconds` is higher, and not at all once a pass is on the
 item. A failure is not that answer: GitHub re-runs the same head, and the
 later attempt is polled on the same gap until one of them passes.
 
-A pull request GitHub refuses (a 403 that is not a rate limit, or a 404) is asked about less
-often each time (GRPH-3144): an hour after the first refusal, then twice as long after each
-one, at most a day (`_Waits`). A new head, pull request or branch on the item, or a changed
-token or installation for the repository, makes it due again at once. The stored sentence
-stays while it waits.
+A pull request GitHub refuses (a 403 that is not a rate limit, a 404, a 410 or a 451) is asked
+about less often each time (GRPH-3144): an hour after the first refusal, then twice as long
+after each one, at most a day (`_Waits`). Those waits are stored, so a restart, another worker
+or a new leader keeps them (GRPH-3383). A new head, pull request or branch on the item, or a
+changed token or installation for the repository, makes it due again at once. The stored
+sentence stays while it waits, and names the pull request without a query string or fragment.
 
 A pull request merged outside the drain (GRPH-3035) is learned here too: `_poll_merges`
 asks `GET /pulls/{n}` for done items whose `waiting_to_merge` row is still open, at most
@@ -423,7 +424,7 @@ def _poll(db: Session, clock: float) -> None:
     via: dict[str, list[str]] = {}
     for index, key in enumerate(pull_order):
         rows = by_pull[key]
-        item, owner, repo, number, url = rows[0]
+        item, owner, repo, number, _url = rows[0]
         held = pull_held(key)
         if held:
             standing.append(held)
@@ -442,7 +443,7 @@ def _poll(db: Session, clock: float) -> None:
                 _set_last_error(db, problems[0])
                 return
             continue
-        sha, fault = _lookup_head(owner, repo, number, (item.branch or "").strip(), url,
+        sha, fault = _lookup_head(owner, repo, number, (item.branch or "").strip(),
                                   holder.token, listings)
         if sha:
             waits.read(key)
@@ -1339,8 +1340,8 @@ class _Fetched:
                  workflows: list | None = None, spent_out: bool = False,
                  refused: bool = False, unlisted: bool = False):
         self.runs = runs
-        #: GRPH-3144. GitHub will not show this to the token on any route (403 or 404, never a
-        #: rate limit), so asking again soon spends the allowance on the same answer.
+        #: GRPH-3144. GitHub will not show this to the token on any route (403, 404, 410 or
+        #: 451, never a rate limit), so asking again soon spends the allowance on the same answer.
         self.refused = refused
         #: Refused, but the token does read the repository's workflow runs, and none of them
         #: named the pull request.
@@ -1987,7 +1988,7 @@ def _missing_checks(owner: str, repo: str, sha: str, token: str,
 
 
 def _cannot_read(fault: _Fetched) -> bool:
-    """A 403 or a 404 that is not a rate limit: this token does not reach that route."""
+    """A 403, 404, 410 or 451 that is not a rate limit: this token does not reach that route."""
     return fault.status in REFUSED_STATUSES and not fault.backoff
 
 
@@ -2060,7 +2061,29 @@ def _status(run) -> str:
     return str(run.get("status") or "unknown") if isinstance(run, dict) else "unknown"
 
 
-def _lookup_head(owner: str, repo: str, number: str, branch: str, url: str,
+def _shown_pull(owner: str, repo: str, number: str) -> str:
+    """The pull request named in a sentence: host and path only, never a query or fragment.
+
+    The item's recorded URL may carry `?access_token=` or another suffix. That text must not
+    land in `/health`, the done refusal, or a stored wait (GRPH-3383).
+    """
+    return f"https://github.com/{owner}/{repo}/pull/{number}"
+
+
+def _stored_problem(problem: str) -> str:
+    """A sentence with query strings, fragments and userinfo taken off every URL in it."""
+    def clean(match: re.Match) -> str:
+        raw = match.group(0)
+        parts = urlsplit(raw)
+        host = parts.hostname or ""
+        if not host:
+            return raw.split("?", 1)[0].split("#", 1)[0]
+        netloc = host if parts.port is None else f"{host}:{parts.port}"
+        return f"{parts.scheme}://{netloc}{parts.path}"
+    return re.sub(r"https?://[^\s)]+", clean, problem, flags=re.IGNORECASE)
+
+
+def _lookup_head(owner: str, repo: str, number: str, branch: str,
                  token: str, listings: dict) -> tuple[str, _Fetched | None]:
     """The head of pull request `number`, over whichever route this token reads.
 
@@ -2128,7 +2151,8 @@ def _lookup_head(owner: str, repo: str, number: str, branch: str, url: str,
         tail = f"the newest {len(runs)} pull_request Actions runs{scope} did not list it"
     else:
         tail = f"no pull_request Actions run{scope} listed it"
-    return "", _Fetched(problem=f"{HEAD_NOT_FOUND}: {refused} and {tail} ({url})", status=200,
+    shown = _shown_pull(owner, repo, number)
+    return "", _Fetched(problem=f"{HEAD_NOT_FOUND}: {refused} and {tail} ({shown})", status=200,
                         refused=unshown, unlisted=unshown)
 
 
@@ -2563,7 +2587,8 @@ def _store(db: Session, key: str, refusal: "_Refusal") -> None:
     was known, and the sentence. Never a token, and never what a token is made of."""
     left = max(refusal.until - refusal.clock, 0.0)
     body = json.dumps({"wait": refusal.wait, "until": _wall() + left,
-                       "known": sorted(refusal.known), "problem": refusal.problem})
+                       "known": sorted(refusal.known),
+                       "problem": _stored_problem(refusal.problem)})
     try:
         _upsert(db, REFUSAL_KEY_PREFIX + key, body)
         db.commit()
@@ -2595,7 +2620,7 @@ def _hydrate(db: Session, clock: float) -> None:
             data = json.loads(body)
             wait, until = float(data["wait"]), float(data["until"])
             known = frozenset(str(k) for k in data["known"])
-            problem = str(data["problem"])
+            problem = _stored_problem(str(data["problem"]))
         except (ValueError, TypeError, KeyError):
             stale.append(note_key)
             continue

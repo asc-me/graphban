@@ -508,11 +508,29 @@ def test_nothing_that_could_be_a_token_is_stored(db, monkeypatch, wall):
         assert "test-token" not in row.body
 
 
+def test_a_query_on_the_pull_url_is_not_stored_with_the_wait(db, monkeypatch):
+    """A recorded URL may carry `?access_token=`. `_lookup_head` used to put that raw URL in
+    the sentence `_store` writes, so the wait held something that could be used as a token."""
+    item = _headless(db)
+    item.github_url = "https://github.com/gone/p74-walk/pull/1?access_token=demo_value_only"
+    db.commit()
+    calls = _refusing(monkeypatch, pulls=404, listing=None)
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 2
+    rows = [r for r in db.query(CiPullNote).all() if r.key.startswith("refusal:")]
+    assert rows
+    for row in rows:
+        assert "demo_value_only" not in row.body
+        assert "access_token" not in row.body
+        assert "?" not in row.body
+
+
 @pytest.mark.parametrize("pulls, listing", [(404, 410), (410, 410), (404, 451), (451, 451)])
 def test_a_deleted_repository_is_asked_less_often_each_time(db, monkeypatch, pulls, listing):
-    """The p74-walk case. A deleted repository answers 410 (or 451), which only 403 and 404
-    counted as a refusal, so the PR and its runs listing were asked on every poll gap and the
-    wait never grew. Sabotage: take 410 and 451 out of `REFUSED_STATUSES`."""
+    """A deleted or blocked repository that answers 410 or 451. Before those statuses counted
+    as a refusal, the PR and its runs listing were asked on every poll gap and the wait never
+    grew — one possible cause of the p74-walk short waits. Sabotage: take 410 and 451 out of
+    `REFUSED_STATUSES`."""
     _headless(db)
     calls = _refusing(monkeypatch, pulls=pulls, listing=listing)
     asked = _asked_at(db, calls, 0, 6 * DAY, step=600)
