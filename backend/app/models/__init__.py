@@ -656,6 +656,10 @@ class CliPair(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     approved_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The approver's `User.token_version` at approval: a later sign-out-everywhere, password
+    # change or reset bumps it, and redeem then refuses the pairing.
+    approved_token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0",
+                                                        nullable=False)
 
 
 class Machine(Base):
