@@ -429,6 +429,12 @@ def renew_idle_key(db: Session, user: User, session_id: str | None,
         owner_kind="session", owner_id=session_id, session_id=session_id)
     new.prd_id = row.prd_id
     new.fleet_wave = row.fleet_wave
+    # A seat-bound key keeps the seat, item and question that bound it; dropping them
+    # would widen the successor to an unrestricted key.
+    new.review_seat_id = row.review_seat_id
+    new.review_item_id = row.review_item_id
+    new.arbiter_seat_id = row.arbiter_seat_id
+    new.arbiter_question_id = row.arbiter_question_id
     new.base_url = row.base_url
     if row.expires_at is not None:
         new.expires_at = row.expires_at
