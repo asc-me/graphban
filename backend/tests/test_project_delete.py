@@ -314,6 +314,8 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
                 continue  # names and the console's tag ride on a row inserted by its id column
             if (name, column) == ("sync_project", "cloud_project_id"):
                 continue
+            if (name, column) == ("prd_specs", "spec_project"):
+                continue  # pinned through a PRD; see test_a_pin_of_a_deleted_projects_spec_goes
             for n, pid in enumerate((walk["pid"], other)):
                 extra = dict(parents.get(name, {}))
                 # The filed item lives in another project. filed_from_project_id names
@@ -330,6 +332,8 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
                 db.execute(tables[name].insert().values(**row))
         db.commit()
         for name, column in svc._UNLINKED_PROJECT_REFS:
+            if (name, column) == ("prd_specs", "spec_project"):
+                continue
             assert _count(db, tables[name], column, walk["pid"]) == 1, name
     finally:
         db.close()
@@ -339,6 +343,8 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
     db = _db()
     try:
         for name, column in svc._UNLINKED_PROJECT_REFS:
+            if (name, column) == ("prd_specs", "spec_project"):
+                continue
             assert _count(db, tables[name], column, walk["pid"]) == 0, \
                 f"{name}.{column} still holds the deleted project"
             assert _count(db, tables[name], column, other) == 1, \
@@ -514,5 +520,38 @@ def test_a_hosted_org_owner_is_an_admin_and_a_plain_org_member_is_not(client, mo
         assert not projects_svc.may_delete_permanently(db, db.get(User, "u3"), project)
         project.org_id = None  # a hosted project with no org has no org admin
         assert not projects_svc.may_delete_permanently(db, db.get(User, "u1"), project)
+    finally:
+        db.close()
+
+
+def test_a_pin_of_a_deleted_projects_spec_goes_and_another_projects_pin_stays(
+        client, auth, walk):
+    """A cross-project pin (GRPH-3264) records the spec's home project in
+    `prd_specs.spec_project`. Deleting that home project removes the pin, since there is no
+    spec left to rely on; a pin into another project, and the PRD's own rows, stay."""
+    from sqlalchemy import func, select
+
+    from app.models import PrdSpec
+    from app.services import prds as prds_svc
+
+    db = _db()
+    try:
+        prd = prds_svc.create_prd(db, title="relies", project_id="core")
+        for home, slug in ((walk["pid"], "gone"), ("elsewhere", "stays")):
+            db.add(PrdSpec(id=f"pin-{slug}", project_id="core", prd_id=prd.id, slug=slug,
+                           relies_on="1.0", produces="", settled_version=0,
+                           spec_project=home))
+        db.commit()
+    finally:
+        db.close()
+
+    assert client.delete(f"/api/projects/{walk['pid']}", headers=auth).status_code == 200
+
+    db = _db()
+    try:
+        left = set(db.scalars(select(PrdSpec.id).where(PrdSpec.project_id == "core")))
+        assert "pin-gone" not in left and "pin-stays" in left
+        assert db.scalar(select(func.count()).select_from(PrdSpec).where(
+            PrdSpec.spec_project == walk["pid"])) == 0
     finally:
         db.close()
