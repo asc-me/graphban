@@ -418,7 +418,10 @@ def test_answer_grill_that_completes_a_grill_with_the_answer_in_the_spec_draft_i
                       headers=auth).json()["plaintext"]
     prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
     docs.put_document(db, project_id="core", kind="system_spec",
-                      body=f"## Flow\n{FRESH_ANSWERS[0]}", title="Flow", slug="flow",
+                      body=(f"## Flow\n{FRESH_ANSWERS[0]}\n"
+                            "```mermaid\n%% type: user-flow\nflowchart LR\n  A-->B\n```\n"
+                            "\n## Rules\nmust hold\n"),
+                      title="Flow", slug="flow",
                       prd_id=prd.id, created_by="user:test")
     out = _mcp(client, key, "answer_grill", {"prd_id": prd.key, "answer": FRESH_ANSWERS[0]})
 

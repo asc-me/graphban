@@ -4550,8 +4550,8 @@ def _words(text: str | None) -> str:
 def grill_absorb_words(db: Session, prd: Prd) -> str:
     """Words a grill answer may be folded into: the PRD body and the current draft of
     every spec the PRD changes (GRPH-3266). Settled drafts are not in `grill_specs`; the
-    version this PRD's approval locked counts, an earlier approval's does not. An edit to the draft answers a question the
-    same way an edit to the body does."""
+    version this PRD's approval locked counts, an earlier approval's does not. An edit to
+    the draft answers a question the same way an edit to the body does."""
     parts = [prd.body or ""]
     parts += [spec.get("text") or "" for spec in grill_specs(db, prd)]
     # The version this PRD's approval locked holds the draft the answer was folded into
