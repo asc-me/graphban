@@ -25,24 +25,30 @@ from app.services import assistant_tools as at
 from app.services import diagram_edit
 from app.services import events as events_svc
 
-_REVERTIBLE = {"update_item", "update_prd", "grill_apply", "edit_diagram"}  # prior_value can be re-applied
+_REVERTIBLE = {"update_item", "update_prd", "grill_apply", "edit_diagram", "update_spec_draft"}  # prior_value can be re-applied
+_DRAFT_WRITES = ("update_spec_draft", "edit_diagram")  # the writes that change a spec draft's text
 
 
-def _ctx(db: Session, thread: AssistantThread, user_id: str, defer=None) -> at.ToolContext:
+def _ctx(db: Session, thread: AssistantThread, user_id: str, defer=None,
+         restoring: bool = False, reads: set[str] | None = None) -> at.ToolContext:
     return at.ToolContext(db=db, user_id=user_id, project_id=thread.project_id,
                           entity_type=thread.entity_type, entity_id=thread.entity_id,
-                          thread_id=thread.id, defer=defer)
+                          thread_id=thread.id, defer=defer, restoring=restoring, reads=reads)
 
 
 def process_call(
-    db: Session, thread: AssistantThread, user_id: str, call: ToolCall
+    db: Session, thread: AssistantThread, user_id: str, call: ToolCall,
+    reads: set[str] | None = None,
 ) -> tuple[ToolResult, AssistantProposedAction | None]:
     """Route one tool call for the assistant loop: reads execute immediately; writes stage
     a pending proposal. Returns (result-fed-back-to-model, proposed action or None). The
-    SSE surface uses the returned action to emit a `proposed_action` event."""
+    SSE surface uses the returned action to emit a `proposed_action` event.
+
+    `reads` is one turn's record of the draft sections the model read in full. The caller
+    keeps one set for the whole turn, so a read and the edit that follows it share it."""
     if not asst.thread_entity_ok(db, thread):
         return ToolResult(id=call.id, content="not found", is_error=True), None
-    ctx = _ctx(db, thread, user_id)
+    ctx = _ctx(db, thread, user_id, reads=reads)
     kind = at.tool_kind(call.name)
     if kind is None:
         return ToolResult(id=call.id, content=f"unknown tool: {call.name}", is_error=True), None
@@ -56,7 +62,17 @@ def process_call(
         return ToolResult(id=call.id, content="not authorized to write in this project", is_error=True), None
     # A diagram edit that cannot be drawn is not staged. An empty proposal would read as a
     # change that is not there.
-    if call.name == "edit_diagram":
+    if thread.entity_type == "document" and call.name in _DRAFT_WRITES:
+        # A draft write is staged with a fingerprint of the text it replaces. It is refused
+        # here when the model was not shown that text, and at apply when the text has
+        # changed since. `seen` is the server's: one sent by the model is dropped.
+        args = {k: v for k, v in (call.input or {}).items() if k != "seen"}
+        try:
+            args["seen"] = at.draft_edit_seen(ctx, call.name, args)
+        except ValueError as e:
+            return ToolResult(id=call.id, content=str(e), is_error=True), None
+        call = ToolCall(id=call.id, name=call.name, input=args)
+    elif call.name == "edit_diagram":
         problem = diagram_edit.refusal(db, thread.entity_type, thread.entity_id, call.input or {})
         if problem:
             return ToolResult(id=call.id, content=problem, is_error=True), None
@@ -67,8 +83,10 @@ def process_call(
 def executor(db: Session, thread: AssistantThread, user_id: str):
     """The `execute` callback for run_tool_loop (non-streaming callers): reads execute,
     writes stage. SSE callers use process_call directly to surface proposals."""
+    reads: set[str] = set()  # one loop is one turn
+
     def execute(call: ToolCall) -> ToolResult:
-        return process_call(db, thread, user_id, call)[0]
+        return process_call(db, thread, user_id, call, reads)[0]
 
     return execute
 
@@ -90,6 +108,11 @@ def stage(db: Session, thread: AssistantThread, call: ToolCall) -> AssistantProp
     db.commit()
     db.refresh(action)
     return action
+
+
+def action_statuses(db: Session, thread_id: str) -> dict[str, str]:
+    """Each proposal's status now (pending | applied | rejected | reverted), by id."""
+    return {a.id: a.status for a in _thread_actions(db, thread_id)}
 
 
 def list_pending(db: Session, thread_id: str) -> list[AssistantProposedAction]:
@@ -115,6 +138,13 @@ def apply(db: Session, action_id: str, *, user_id: str,
     if result.is_error:
         return action, result.content  # leave pending so it can be retried/rejected
 
+    if prior is not None and thread.entity_type == "document":
+        # The draft version this write made. Undo must not drop a later save (GRPH-3389).
+        from app.services import diagram_edit
+
+        head = diagram_edit.draft_head(db, thread.entity_id)
+        if head is not None:
+            prior = {**prior, "after_version": head.version}
     action.prior_value = prior
     action.status = "applied"
     action.decided_at = utcnow()
@@ -151,12 +181,19 @@ def revert(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropo
     thread = db.get(AssistantThread, action.thread_id)
     if thread is None or not asst.thread_entity_ok(db, thread):
         return action, "not found"
-    ctx = _ctx(db, thread, user_id)
+    ctx = _ctx(db, thread, user_id, restoring=True)
+    if thread.entity_type == "document" and "after_version" in action.prior_value:
+        from app.services import diagram_edit
+
+        head = diagram_edit.draft_head(db, thread.entity_id)
+        if head is None or head.version != action.prior_value["after_version"]:
+            return action, ("not undone: the draft was saved again after this change, and undoing "
+                            "would drop that later save. Edit the newest version instead.")
     # grill_apply and edit_diagram rewrote the body; undo them with a plain field restore.
     if action.tool == "grill_apply":
         revert_tool = "update_prd"
     elif action.tool == "edit_diagram":
-        revert_tool = "update_prd" if thread.entity_type == "prd" else "update_item"
+        revert_tool = {"prd": "update_prd", "document": "update_spec_draft"}.get(thread.entity_type, "update_item")
     else:
         revert_tool = action.tool
     result = at.dispatch(ctx, ToolCall(id=action.id, name=revert_tool, input=action.prior_value))
@@ -198,6 +235,12 @@ def _capture_prior(db: Session, ctx: at.ToolContext, action: AssistantProposedAc
         prd = db.get(Prd, ctx.entity_id)
         if prd:
             return {"body": prd.body}
+    elif action.tool == "update_spec_draft" or (action.tool == "edit_diagram" and ctx.entity_type == "document"):
+        from app.services import diagram_edit
+
+        body = diagram_edit.load_body(db, "document", ctx.entity_id)
+        if body is not None:
+            return {"body": body}
     elif action.tool == "edit_diagram":
         if ctx.entity_type == "prd":
             prd = db.get(Prd, ctx.entity_id)
@@ -215,6 +258,10 @@ def _summarize(thread: AssistantThread, call: ToolCall) -> str:
     if call.name == "update_item":
         changes = ", ".join(f"{k}={v!r}" for k, v in args.items())
         return f"Update {thread.entity_id}: {changes}"
+    if call.name == "update_spec_draft":
+        heading = args.get("heading")
+        part = f"the {heading.strip()} section" if isinstance(heading, str) and heading.strip() else "the whole text"
+        return f"Update spec draft {thread.entity_id}: {part}"
     if call.name == "update_prd":
         return f"Update PRD {thread.entity_id}: {', '.join(args)}"
     if call.name == "create_item":

@@ -1267,7 +1267,7 @@ export interface LessonList {
 export interface AssistantThread {
   id: string;
   project_id: string;
-  entity_type: "item" | "prd";
+  entity_type: "item" | "prd" | "document";
   entity_id: string;
   provider: string;
   model: string;

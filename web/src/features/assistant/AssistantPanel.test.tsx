@@ -59,9 +59,20 @@ const textProposal: ProposedAction = {
   text_diff: "--- before\n+++ after\n-old line\n+new line",
 };
 
+const newItem: ProposedAction = {
+  id: "pa-item",
+  tool: "create_item",
+  summary: "Create item: Follow up",
+  status: "pending",
+};
+
+/** The cards the thread loads with. null is the default three pending cards. */
+const loaded = vi.hoisted(() => ({ proposed: null as unknown[] | null }));
+
 const calls = vi.hoisted(() => ({
   apply: vi.fn(async (_id: string) => ({ status: "applied", result: "updated" })),
   reject: vi.fn(async (_id: string) => ({ status: "rejected" })),
+  revert: vi.fn(async (_id: string) => ({ status: "reverted", result: "undone" })),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -82,11 +93,12 @@ vi.mock("@/lib/api", () => ({
       messages: [{
         id: "m1", seq: 1, role: "assistant", content: "Proposed the flowchart.",
         tool_calls: [], tool_results: [],
-        proposed_actions: [change, created, textProposal],
+        proposed_actions: loaded.proposed ?? [change, created, newItem],
       }],
     })),
     applyAction: (id: string) => calls.apply(id),
     rejectAction: (id: string) => calls.reject(id),
+    revertAction: (id: string) => calls.revert(id),
     assistantStream: vi.fn(),
     createAssistantThread: vi.fn(),
     setThreadModel: vi.fn(),
@@ -100,8 +112,12 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup();
+  loaded.proposed = null;
   calls.apply.mockClear();
   calls.reject.mockClear();
+  calls.revert.mockClear();
+  calls.apply.mockImplementation(async (_id: string) => ({ status: "applied", result: "updated" }));
+  calls.revert.mockImplementation(async (_id: string) => ({ status: "reverted", result: "undone" }));
 });
 
 it("shows the diagram before and after, the text diff, and approve or reject", async () => {
@@ -136,6 +152,7 @@ it("shows the diagram before and after, the text diff, and approve or reject", a
 }, 20000);
 
 it("GRPH-3396: a text proposal shows its diff in a scrolling block before Approve", async () => {
+  loaded.proposed = [textProposal];
   render(<AssistantPanel entityType="prd" entityId="PRD-9" projectId="core" />);
   const diff = await screen.findByTestId("text-diff");
   expect(diff.textContent).toContain("+new line");
@@ -143,3 +160,68 @@ it("GRPH-3396: a text proposal shows its diff in a scrolling block before Approv
   const card = diff.parentElement as HTMLElement;
   expect(within(card).getByTestId("proposal-approve")).toBeTruthy();
 });
+
+it("offers Undo only for a spec draft's text and diagram edits (GRPH-3389)", async () => {
+  const user = userEvent.setup();
+  // An item or PRD edit has no 'saved again since' check on the server, so no Undo there.
+  const prd = render(<AssistantPanel entityType="prd" entityId="PRD-9" projectId="core" />);
+  let cards = await screen.findAllByTestId("diagram-proposal");
+  let changed = cards[0].parentElement as HTMLElement;
+  await user.click(within(changed).getByTestId("proposal-approve"));
+  expect(await within(changed).findByText("applied")).toBeTruthy();
+  expect(screen.queryByTestId("proposal-undo")).toBeNull();
+  prd.unmount();
+
+  render(<AssistantPanel entityType="document" entityId="DOC-S" projectId="core" />);
+  cards = await screen.findAllByTestId("diagram-proposal");
+  changed = cards[0].parentElement as HTMLElement;
+  await user.click(within(changed).getByTestId("proposal-approve"));
+  expect(await within(changed).findByText("applied")).toBeTruthy();
+  expect(within(changed).getByTestId("proposal-undo")).toBeTruthy();
+  // A write that cannot be put back (a created item, a memory) has no Undo on a draft either.
+  const item = (await screen.findByText("Create item: Follow up")).parentElement as HTMLElement;
+  await user.click(within(item).getByTestId("proposal-approve"));
+  expect(await within(item).findByText("applied")).toBeTruthy();
+  expect(within(item).queryByTestId("proposal-undo")).toBeNull();
+}, 20000);
+
+it("a reloaded draft thread shows an applied card as applied, with Undo and no Approve (GRPH-3389)", async () => {
+  // An approved draft edit opens the new version, which loads the thread again. The
+  // server sends each card's status as it is now, not as it was when the turn ended.
+  loaded.proposed = [{ ...change, status: "applied" }, created];
+  render(<AssistantPanel entityType="document" entityId="DOC-S2" projectId="core" />);
+  const cards = await screen.findAllByTestId("diagram-proposal");
+  const done = cards[0].parentElement as HTMLElement;
+  expect(within(done).getByText("applied")).toBeTruthy();
+  expect(within(done).getByTestId("proposal-undo")).toBeTruthy();
+  expect(within(done).queryByTestId("proposal-approve")).toBeNull();
+  const open = cards[1].parentElement as HTMLElement;
+  expect(within(open).getByTestId("proposal-approve")).toBeTruthy();
+  expect(within(open).queryByTestId("proposal-undo")).toBeNull();
+}, 20000);
+
+it("shows the server's reason when apply or undo is refused (GRPH-3389)", async () => {
+  const user = userEvent.setup();
+  calls.apply.mockImplementation(async () => ({
+    status: "pending",
+    result: "DOC-S is not a draft (approved): its text is not edited here, so the change was refused and the document is unchanged.",
+  }));
+  render(<AssistantPanel entityType="document" entityId="DOC-S" projectId="core" />);
+  const cards = await screen.findAllByTestId("diagram-proposal");
+  const changed = cards[0].parentElement as HTMLElement;
+  await user.click(within(changed).getByTestId("proposal-approve"));
+  const said = await within(changed).findByTestId("diagram-proposal-refusal");
+  expect(said.textContent).toContain("not a draft");
+  expect(within(changed).queryByText("applied")).toBeNull();
+
+  calls.apply.mockImplementation(async () => ({ status: "applied", result: "updated" }));
+  calls.revert.mockImplementation(async () => ({
+    status: "applied",
+    result: "not undone: the draft was saved again after this change, and undoing would drop that later save. Edit the newest version instead.",
+  }));
+  await user.click(within(changed).getByTestId("proposal-approve"));
+  expect(await within(changed).findByText("applied")).toBeTruthy();
+  await user.click(within(changed).getByTestId("proposal-undo"));
+  const undoSaid = await within(changed).findByTestId("diagram-proposal-refusal");
+  expect(undoSaid.textContent).toContain("saved again");
+}, 20000);

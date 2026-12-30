@@ -35,7 +35,7 @@ from app.services import quotas
 router = APIRouter(prefix="/assistant", tags=["assistant"])
 
 _SYSTEM = (
-    "You are Graphban's in-app assistant, scoped to a single item or PRD. Help the user "
+    "You are Graphban's in-app assistant, scoped to a single item, PRD or spec draft. Help the user "
     "brainstorm, review, and refine it. Use the tools to read context and to PROPOSE changes "
     "— proposed writes are shown to the user for approval and are NOT applied automatically. "
     "To create or change a diagram, call edit_diagram. "
@@ -149,10 +149,15 @@ def get_thread(thread_id: str, db: Session = Depends(get_db), user: User = Depen
         raise HTTPException(404, "thread not found")
     authz.require_readable(db, user.id, t.project_id)
     out = _thread_out(t)
+    # A message keeps the card as it was when the turn ended. The proposal row is what
+    # apply, reject and undo change, so a reloaded card takes its status from the row.
+    now = approval.action_statuses(db, t.id)
     out["messages"] = [
         {"id": m.id, "seq": m.seq, "role": m.role, "content": m.content,
          "tool_calls": m.tool_calls or [], "tool_results": m.tool_results or [],
-         "proposed_actions": m.proposed_actions or []}
+         "proposed_actions": [
+             {**a, "status": now.get(a.get("id"), a.get("status"))} if isinstance(a, dict) else a
+             for a in (m.proposed_actions or [])]}
         for m in t.messages
     ]
     return out
@@ -227,6 +232,7 @@ def send_message(thread_id: str, body: MessageIn, db: Session = Depends(get_db),
                 "No AI model is active — replies use the offline stub. Pick a model above or configure one in Settings."}))
 
         final_text, calls, results_log, proposals = "", [], [], []
+        reads: set[str] = set()  # the draft sections read in full this turn
         try:
             for _ in range(MAX_ITERS):
                 turn = yield from _run_turn(session, tools)  # text streams token-level here
@@ -244,7 +250,7 @@ def send_message(thread_id: str, body: MessageIn, db: Session = Depends(get_db),
                 for call in turn.tool_calls:
                     yield _sse("tool_call", json.dumps({"id": call.id, "name": call.name, "input": call.input}))
                     calls.append({"id": call.id, "name": call.name, "input": call.input})
-                    result, action = approval.process_call(db, thread, user.id, call)
+                    result, action = approval.process_call(db, thread, user.id, call, reads)
                     fed_back.append(result)
                     if action is not None:  # a staged write awaiting approval
                         ev = {"id": action.id, "tool": action.tool, "summary": action.summary,
@@ -305,3 +311,18 @@ def reject_action(action_id: str, db: Session = Depends(get_db), user: User = De
     _action_or_404(db, user, action_id)
     action = approval.reject(db, action_id)
     return {"status": action.status if action else "not_found"}
+
+
+@router.post("/actions/{action_id}/revert")
+def revert_action(action_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    action = _action_or_404(db, user, action_id)
+    # Undo is the draft chat's: a draft undo is refused when the draft was saved again
+    # since. An item or PRD edit has no such check, so undoing one here would write the
+    # old text over anyone's later edit.
+    thread = asst_svc.get_thread(db, action.thread_id)
+    if thread is None or thread.entity_type != "document":
+        return {"status": action.status,
+                "result": "not undone: undo is for a chat edit of a spec draft. An item or PRD "
+                          "change is not undone here, because that would drop any edit made since."}
+    action, result = approval.revert(db, action_id, user_id=user.id)
+    return {"status": action.status if action else "not_found", "result": result}
