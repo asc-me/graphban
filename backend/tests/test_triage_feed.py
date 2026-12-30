@@ -1116,3 +1116,59 @@ def test_a_person_step_written_in_words_is_needs_you_unless_it_has_a_dependency(
     assert rows[walk.key]["next_step"] == "waiting on the owner to walk it"
     assert rows[human.key]["view"] == "needs_you"
     assert rows[mixed.key]["view"] == "waiting"
+
+
+def test_bare_you_or_owner_in_a_blocker_is_not_a_person_step(client, auth, db, triage_project):
+    pid = triage_project
+    ci = _blocked(db, "ci", reason="waiting on CI before you can merge", project=pid)
+    code = _blocked(db, "codeowner", reason="code owner review in the other repo", project=pid)
+    rows = {r["id"]: r for r in _feed(client, auth, pid)["rows"]}
+    assert rows[ci.key]["view"] == "waiting"
+    assert rows[ci.key]["next_step"] == "waiting on CI before you can merge"
+    assert rows[code.key]["view"] == "waiting"
+    assert rows[code.key]["next_step"] == "code owner review in the other repo"
+
+
+def test_unfiled_question_and_prd_holder_rank_the_same_on_triage_and_the_bell(
+        client, auth, db, triage_project):
+    """GRPH-3399: while a drain is live, an unfiled question nothing waits on is not
+    drain_waiting; a question with no PRD that holds up a ticket on a live PRD still is.
+    Triage and the bell agree in both cases."""
+    from app.models import Agent, Enrolment, utcnow
+    from app.services import alerts as alerts_svc
+    from app.services import items as items_svc
+    from app.services import links as links_svc
+    from app.services import prds as prds_svc
+
+    pid = triage_project
+    prd = prds_svc.create_prd(db, project_id=pid, title="Live", body="## A\n\nx\n")
+    db.add(Enrolment(id="enr-3399-live", project_id=pid, code_hash="x", role="worker",
+                     prd_id=prd.id, expires_at=utcnow() + timedelta(hours=1)))
+    db.flush()
+    db.add(Agent(id=f"{pid}-A3399", project_id=pid, number=3399, enrolment_id="enr-3399-live",
+                 state="working", last_seen_at=utcnow()))
+    db.commit()
+
+    loose = _handed_question(db, project=pid, title="unfiled nothing waits?")
+    ticket = items_svc.create_item(db, project_id=pid, title="on the live prd",
+                                   status="in_progress", prd_id=prd.id)
+    held = _handed_question(db, project=pid, title="unfiled holds up prd work?")
+    links_svc.create_link(db, a=ticket.id, b=held.id, type_="dependency", project_id=pid)
+    items_svc.update_item(db, ticket.id, status="blocked")
+
+    rows = {r["id"]: r for r in _feed(client, auth, pid)["rows"]}
+    loose_alert, = alerts_svc.write_for_wait(db, loose, ["u1"])
+    held_alert, = alerts_svc.write_for_wait(db, held, ["u1"])
+    db.commit()
+    loose_bell = alerts_svc.alert_dict(db, loose_alert)
+    held_bell = alerts_svc.alert_dict(db, held_alert)
+
+    assert rows[loose.key]["group"] == "questions"
+    assert loose_bell["impact"] != "drain_waiting"
+    assert loose_bell["impact"] == "question"
+    assert rows[held.key]["group"] == "drain"
+    assert held_bell["impact"] == "drain_waiting"
+    # One shared rule: the bell's impact names the same group Triage used.
+    bell_group = {"drain_waiting": "drain", "blocks": "blocks", "question": "questions"}
+    assert bell_group[loose_bell["impact"]] == rows[loose.key]["group"]
+    assert bell_group[held_bell["impact"]] == rows[held.key]["group"]

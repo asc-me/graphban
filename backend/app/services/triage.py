@@ -67,7 +67,7 @@ _AFFECT_LINK_TYPES = ("dependency", "semantic", "found_during", "fixes")
 
 
 _PERSON_WORDS = re.compile(
-    r"\b(a person|person|people|human|the owner|owner|you|your)\b", re.IGNORECASE)
+    r"\b(a person|a human|the owner)\b", re.IGNORECASE)
 
 
 def _names_a_person(item: Item) -> bool:
@@ -376,12 +376,12 @@ def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
         ruling_rows = rulings_svc.rows_for(db, [it for b, it in found if b.get("decision")])
         affects = _affects_many(db, items)
         # A wait with no PRD or line of its own is about the asking ticket's work (the holder
-        # rule `alerts.alert_dict` uses); a plain ticket is its own holder.
+        # rule `alerts.wait_holder` uses); a plain ticket is its own holder.
         holders: dict[str, Item] = {}
         for b, item in found:
             is_wait = bool(b.get("decision")) or bool(waits_svc.wait_tags_on(item))
-            holders[item.id] = item if (item.prd_id or item.line_id or not is_wait) \
-                else (first_dep.get(item.id) or item)
+            holders[item.id] = item if not is_wait else (
+                alerts_svc.wait_holder(item, first_dep.get(item.id)) or item)
         agent_ids = []
         for b, item in found:
             asker = first_dep.get(item.id) if b.get("decision") else None
@@ -499,10 +499,9 @@ def _blocker_facts(db, ctx, item: Item, b: dict, qs: str | None, holder: Item,
         view = "needs_you"
         if is_decision or human_step:
             # Only a question can hold up a drain. A person's step ranks by the tickets it blocks.
-            # A question with no PRD or line of its own, and nothing waiting on it, holds up
-            # no drain: `drain_status` of no PRD answers from any live agent (GRPH-3399).
-            drain = drain_of(holder.prd_id) if own_question and (
-                holder.prd_id or holder.line_id) else "unknown"
+            # The drain read is `alerts.drain_for_rank`, the same helper the bell uses: a
+            # holder with no PRD or line holds up no drain (GRPH-3399).
+            drain = alerts_svc.drain_for_rank(holder, drain_of) if own_question else "unknown"
             impact = alerts_svc.impact_of(drain, bool(holds_up))
             group = {"drain_waiting": "drain", "blocks": "blocks"}.get(impact) \
                 or ("questions" if is_decision else "other")

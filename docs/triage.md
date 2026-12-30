@@ -9,7 +9,8 @@ The page opens on **Needs you** — the rows a person can act on now: questions 
 person, `wait:` tickets naming a person's step (merge, secret, access, deploy), blocked
 tickets with no unfinished dependency whose blocker names a person, a human or the owner
 (the next step is the blocker's own text), untriaged requests, collisions and PRD link
-requests. A ticket blocked on other work is in **Waiting on other work**; one with only a
+requests. A blocker that only says "you", "your", "owner" or "people" stays in Waiting on
+other work. A ticket blocked on other work is in **Waiting on other work**; one with only a
 written reason that names neither a ticket nor a person is there too, showing that reason.
 A question nothing waits on, with no PRD or line of its own, is an **Other question** even
 while a drain runs. A blocked ticket
