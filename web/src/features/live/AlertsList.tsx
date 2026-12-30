@@ -36,13 +36,38 @@ interface NoticeGroup {
   count: number;
 }
 
-/** Repeats of one kind from one project and one drain or watcher (same run, PRD and title)
- *  collapse to their newest notice and a count. Newest group first. */
+const WATCHER_KINDS = new Set<AlertRow["kind"]>([
+  "watcher_notice", "watcher_cap", "watcher_refused",
+]);
+const DRAIN_KINDS = new Set<AlertRow["kind"]>([
+  "drain_drained", "drain_stalled", "drain_stuck",
+]);
+/** Real watcher titles are `watcher <name> <verb> <subject>` (fleet.py `_post_watcher_notice`). */
+const WATCHER_TITLE = /^watcher\s+(\S+)(?:\s+(started work on|finished \(idle\) on|is stuck on))?/;
+
+/** Watcher identity: kind, project and name. `watcher_notice` also keeps the event, because
+ *  started / idle / stuck share that kind. Drain identity: kind, project and `prd_id`. */
+export function noticeGroupKey(a: AlertRow): string {
+  const title = a.title ?? a.question;
+  if (WATCHER_KINDS.has(a.kind)) {
+    const m = WATCHER_TITLE.exec(title);
+    const name = m?.[1] ?? title;
+    const event = a.kind === "watcher_notice" ? (m?.[2] ?? "") : "";
+    return [a.project, a.kind, name, event].join("\u0000");
+  }
+  if (DRAIN_KINDS.has(a.kind)) {
+    return [a.project, a.kind, a.prd_id ?? title].join("\u0000");
+  }
+  return [a.project, a.kind, title].join("\u0000");
+}
+
+/** Repeats of one kind from one project and one drain or watcher collapse to their newest
+ *  notice and a count. Newest group first. */
 export function groupNotices(notices: AlertRow[]): NoticeGroup[] {
   const at = (a: AlertRow) => a.created_at ?? "";
   const groups = new Map<string, NoticeGroup>();
   for (const a of notices) {
-    const key = [a.project, a.kind, a.run_id ?? "", a.prd_id ?? "", a.title ?? a.question].join("\u0000");
+    const key = noticeGroupKey(a);
     const g = groups.get(key);
     if (!g) groups.set(key, { newest: a, count: 1 });
     else {

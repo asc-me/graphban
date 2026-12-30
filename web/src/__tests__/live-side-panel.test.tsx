@@ -195,25 +195,65 @@ describe("Live side panel (GRPH-2941)", () => {
   });
 
   it("with 3,000 notices at most 5 rows render, repeats collapse, and people stay above", async () => {
-    const notice = (i: number): AlertRow => ({
-      ...needsPerson(`n${i}`, "core", i % 2 ? "watcher w started work" : "watcher w finished (idle)"),
-      kind: "watcher_notice",
-      created_at: `2026-12-25T12:${String(i % 60).padStart(2, "0")}:00Z`,
-    });
+    const watchers = ["watch-a", "watch-b", "watch-c", "watch-d", "watch-e", "watch-f", "watch-g", "watch-h"];
+    const notice = (i: number): AlertRow => {
+      const watcher = watchers[i % watchers.length];
+      const started = Math.floor(i / watchers.length) % 2 === 0;
+      const subject = `CORE-${i}`;
+      return {
+        ...needsPerson(
+          `n${i}`,
+          "core",
+          started
+            ? `watcher ${watcher} started work on ${subject}`
+            : `watcher ${watcher} finished (idle) on ${subject}`,
+        ),
+        kind: "watcher_notice",
+        created_at: new Date(Date.parse("2026-12-25T00:00:00Z") + i * 1000).toISOString(),
+      };
+    };
     alerts = [needsPerson("p1", "core", "Pick one"), ...Array.from({ length: 3000 }, (_, i) => notice(i))];
     renderLive();
     const list = within(await screen.findByRole("region", { name: "Alerts" }));
     const notices = within(await list.findByRole("region", { name: "Notices" }));
     expect(notices.getByTestId("notices-total")).toHaveTextContent("3000");
-    expect(notices.getAllByTestId("live-alert").length).toBeLessThanOrEqual(5);
-    expect(notices.getAllByTestId("live-alert")).toHaveLength(2);
-    expect(notices.getAllByTestId("notice-count")[0]).toHaveTextContent("×1500");
+    // 8 watchers × 2 events = 16 groups, so this length fails if NOTICE_LIMIT is dropped.
+    expect(notices.getAllByTestId("live-alert")).toHaveLength(5);
+    expect(notices.getByRole("button", { name: "Show 11 more" })).toBeInTheDocument();
+    expect(notices.getAllByTestId("notice-count").length).toBeGreaterThan(0);
     expect(within(list.getByRole("region", { name: "Needs a person" })).getAllByTestId("live-alert")).toHaveLength(1);
+  });
+
+  it("same watcher notices on different subjects collapse to one row per event", async () => {
+    alerts = [
+      { ...needsPerson("a", "core", "watcher watch-prd-approved started work on CORE-1"),
+        kind: "watcher_notice", created_at: "2026-12-25T12:00:00Z" },
+      { ...needsPerson("b", "core", "watcher watch-prd-approved started work on CORE-2"),
+        kind: "watcher_notice", created_at: "2026-12-25T12:01:00Z" },
+      { ...needsPerson("c", "core", "watcher watch-prd-approved finished (idle) on CORE-2"),
+        kind: "watcher_notice", created_at: "2026-12-25T12:02:00Z" },
+      { ...needsPerson("d", "core", "GRPH-P1 stalled"),
+        kind: "drain_stalled", prd_id: "prd-1", created_at: "2026-12-25T12:03:00Z" },
+      { ...needsPerson("e", "core", "GRPH-P1 stalled on CORE-9"),
+        kind: "drain_stalled", prd_id: "prd-1", created_at: "2026-12-25T12:04:00Z" },
+    ];
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    const notices = within(await list.findByRole("region", { name: "Notices" }));
+    const rows = notices.getAllByTestId("live-alert");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent("GRPH-P1 stalled on CORE-9");
+    expect(rows[0]).toHaveTextContent("×2");
+    expect(rows[1]).toHaveTextContent("watcher watch-prd-approved finished (idle) on CORE-2");
+    expect(rows[2]).toHaveTextContent("watcher watch-prd-approved started work on CORE-2");
+    expect(rows[2]).toHaveTextContent("×2");
   });
 
   it("distinct notices beyond 5 sit behind a bounded, scrolling control", async () => {
     alerts = Array.from({ length: 8 }, (_, i) => ({
-      ...needsPerson(`d${i}`, "core", `drain ${i} stalled`), kind: "drain_stalled" as const,
+      ...needsPerson(`d${i}`, "core", `GRPH-P${i} stalled`),
+      kind: "drain_stalled" as const,
+      prd_id: `prd-${i}`,
     }));
     renderLive();
     const list = within(await screen.findByRole("region", { name: "Alerts" }));
