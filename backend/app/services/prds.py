@@ -16561,6 +16561,12 @@ def _resolve_spec(db: Session, project_id: str, ref: str) -> tuple[str, str, str
         if home is None or (home != project_id and not _live_link(db, project_id, home)):
             return "unresolved", "no link to that project", "", {}
         target = home
+    # `@spec:stack` is the current generated map, not the newest snapshot (GRPH-3276).
+    # The map exists even when no snapshot has been saved; `get_document` reads id `stack`.
+    if slug == documents_svc.STACK_SLUG and not version:
+        owner = db.get(Project, target)
+        return "resolved", "", "", {"id": documents_svc.STACK_SLUG,
+                                    "project": owner.tag if owner else ""}
     rows = documents_svc._spec_rows(db, target, slug)
     if not rows:
         return "unresolved", "no such spec", "", {}

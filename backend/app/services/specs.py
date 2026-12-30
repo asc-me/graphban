@@ -129,6 +129,40 @@ def _reference_text(doc: Document) -> str | None:
     return None
 
 
+def _stack_reader_view(db: Session, project_id: str, doc_id: str) -> dict:
+    """The generated Stack map, or one saved snapshot, in the reader's shape (GRPH-3276).
+
+    A versionless `@spec:stack` citation opens id `stack`. That is not a stored row, so
+    `db.get(Document, "stack")` would 404 and the link would land on nothing.
+    """
+    got = documents_svc.get_document(db, project_id, doc_id)
+    rows = documents_svc._spec_rows(db, project_id, documents_svc.STACK_SLUG)
+    generated = bool(got.get("generated"))
+    body = got.get("body") or ""
+    digest = got.get("content_hash") or content_hash(body)
+    history = [{"id": documents_svc.STACK_SLUG, "version": 0, "content_hash": digest,
+                "created_by": "", "current": generated, "status": "generated",
+                "spec_version": ""}]
+    history.extend({"id": r.id, "version": r.version, "content_hash": r.content_hash,
+                    "created_by": r.created_by, "current": (not generated and r.id == got["id"]),
+                    "status": r.status,
+                    "spec_version": documents_svc.spec_label(r)} for r in rows)
+    return {
+        "id": got["id"], "kind": documents_svc.SYSTEM_SPEC, "title": got.get("title") or "Stack map",
+        "version": got.get("version") or 0,
+        "status": "generated" if generated else got.get("status"),
+        "spec_version": "" if generated else (got.get("spec_version") or ""),
+        "prd_id": None, "slug": documents_svc.STACK_SLUG,
+        "content_hash": digest, "created_by": got.get("created_by") or "",
+        "sections": [{"heading": c.get("heading") or "", "text": c.get("text") or ""}
+                     for c in (got.get("chunks") or [])],
+        **_body(body, digest, "none"),
+        "history": history,
+        "cited_by": got.get("cited_by"),
+        "cited_by_state": got.get("cited_by_state") or "built",
+    }
+
+
 def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
     """One reference document as the reader shows it (GRPH-2998): the body state, the body
     when it hashes to its row, the sections the row holds, and every version of its title.
@@ -139,6 +173,8 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
     NotFound. `history` is oldest first; `current` marks the newest version, which is the one
     search reads, and each row's `id` opens that version here.
     """
+    if doc_id == documents_svc.STACK_SLUG or doc_id.startswith(documents_svc.STACK_SLUG + "@"):
+        return _stack_reader_view(db, project_id, doc_id)
     doc = db.get(Document, doc_id)
     readable = (documents_svc.REFERENCE, documents_svc.SYSTEM_SPEC)
     if doc is None or doc.project_id != project_id or doc.kind not in readable:

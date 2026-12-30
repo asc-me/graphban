@@ -1715,7 +1715,13 @@ def snapshot_stack(db: Session, project_id: str, *, created_by: str,
         spec_major=major, spec_minor=0, spec_base="", status=LOCKED,
         content_hash=content_hash(body), spec_text_hash=identity,
         governing=True, created_by=created_by)
-    _chunk(doc, body)
+    # Keep the saved Markdown as one chunk. `_chunk` splits on `## ` and drops the
+    # headings and blank lines, so `@spec:stack@1.0` would not return the snapshot
+    # as it was saved. The generated map already presents itself as one chunk.
+    doc.chunks.append(DocumentChunk(
+        project_id=doc.project_id, kind=doc.kind, ordinal=0, heading="", text=body,
+        version=str(doc.version or ""), content_hash=content_hash(body),
+        extractor_version=EXTRACTOR_VERSION, governing=True, embedding=None))
     db.add(doc)
     citations_svc.record_document(db, doc)
     _settle(db, commit)
@@ -1787,9 +1793,10 @@ def _stack_snapshot(db: Session, project_id: str, version: str) -> dict:
     if row is None:
         have = ", ".join(spec_label(r) for r in rows) or "none"
         raise errors.NotFound(f"no Stack snapshot {version} (saved: {have})")
-    # An older snapshot's chunks are no longer governing, so read the text from the row.
-    body = "".join(c.text for c in row.chunks)
-    return to_dict(row) | {"body": body, "generated": False}
+    # An older snapshot's chunks are no longer governing. `body_text` keeps SYSTEM_SPEC
+    # text, sorts by ordinal, and restores `##` headings on snapshots stored before the
+    # body was kept whole.
+    return to_dict(row) | {"body": body_text(row), "generated": False}
 
 
 def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = "",
