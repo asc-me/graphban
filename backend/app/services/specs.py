@@ -1,8 +1,9 @@
 """What Specs shows (GRPH-P66).
 
 `library` is the one list the Specs page reads (GRPH-1318): PRD rows, the preamble,
-design-set documents, (GRPH-2997) reference documents and link contracts, and (GRPH-3257)
-ideas, with each PRD's sync fact and no document bodies. `prd_facts`,
+design-set documents, (GRPH-2997) reference documents and link contracts, (GRPH-3257)
+ideas, and (GRPH-3271) system specs with their live and newer versions, with each PRD's
+sync fact and no document bodies. `prd_facts`,
 `preamble_view`, and `design_set_view` are the Spec reader (GRPH-1319), and `reference_view`
 is its read of one reference document or idea (GRPH-2998). Every write goes
 through the owning service (`prds`, `design_sets`, `documents`); nothing here writes.
@@ -346,6 +347,7 @@ def library(db: Session, project_id: str) -> dict:
         "remote_prds": spec_pull.list_remote(db, project_id),
         "documents_other": _other_documents(db, project_id, prd_keys),
         "ideas": _ideas(db, project_id),
+        "specs": _library_specs(db, project_id),
     }
 
 
@@ -417,7 +419,83 @@ def _ideas(db: Session, project_id: str) -> list[dict]:
         "version": doc.version,
         "content_hash": doc.content_hash,
         "status": doc.status,
+        "diagram_type": _diagram_type(documents_svc.body_text(doc)),
     } for doc in sorted(latest.values(), key=lambda d: d.slug)]
+
+
+def _diagram_type(body: str) -> str:
+    """The type tag of a spec or idea body (GRPH-3262). No tag, or a tag nobody knows,
+    is freeform — the same rule `diagrams.SPEC_TYPE_TAGS` / `IDEA_TYPE_TAGS` apply."""
+    from app.services.diagrams import ALL_TYPE_TAGS, DIAGRAM_LANGS, _classify_block, _fences
+
+    for fence in _fences(body or ""):
+        if fence.lang not in DIAGRAM_LANGS:
+            continue
+        _, tag, _, _ = _classify_block(fence.lang, fence.inner)
+        if tag in ALL_TYPE_TAGS:
+            return tag
+    return "freeform"
+
+
+def _library_specs(db: Session, project_id: str) -> list[dict]:
+    """One row per system-spec slug that has a locked version or a draft (GRPH-3271).
+
+    `live` is the row whose spec_state is live (GRPH-3268), or null when none is.
+    `newer` holds the approved and draft rows above that live version, never a
+    superseded one. A slug whose only rows are ideas is not listed here: `_ideas`
+    already has it. A draft with no lock is listed, with `live` null, so it is
+    not dropped from both lists.
+    """
+    slugs = sorted({
+        slug for slug in db.scalars(select(Document.slug).where(
+            Document.project_id == project_id,
+            Document.kind == documents_svc.SYSTEM_SPEC,
+        )) if slug
+    })
+    out = []
+    for slug in slugs:
+        rows = documents_svc._spec_rows(db, project_id, slug)
+        lock, _is_live = documents_svc.live_or_newest(rows)
+        newest_lock = documents_svc._newest_lock(rows)
+        # A lock leaves the drafts it settled as DRAFT, older than the locked row.
+        drafts = [r for r in rows if r.status == documents_svc.DRAFT
+                  and (newest_lock is None or r.version > newest_lock.version)]
+        if newest_lock is None and not drafts:
+            continue
+        live_row = next(
+            (r for r in rows
+             if r.status == documents_svc.LOCKED and documents_svc._state_of(r) == "live"),
+            None,
+        )
+        live_key = (documents_svc._version_key(documents_svc.spec_label(live_row))
+                    if live_row is not None else None)
+        newer = []
+        for r in rows:
+            label = documents_svc.spec_label(r)
+            if live_key is not None and documents_svc._version_key(label) <= live_key:
+                continue
+            if r.status == documents_svc.LOCKED:
+                state = documents_svc._state_of(r)
+                if state in ("live", "superseded"):
+                    continue
+                newer.append({"id": r.id, "spec_version": label, "status": "approved"})
+            elif r.status == documents_svc.DRAFT and (
+                    newest_lock is None or r.version > newest_lock.version):
+                newer.append({"id": r.id, "spec_version": label, "status": "draft"})
+        shown = live_row or lock or drafts[-1]
+        out.append({
+            "kind": "system_spec",
+            "slug": slug,
+            "title": shown.title,
+            "diagram_type": _diagram_type(documents_svc.body_text(shown)),
+            "live": None if live_row is None else {
+                "id": live_row.id,
+                "spec_version": documents_svc.spec_label(live_row),
+                "content_hash": live_row.content_hash,
+            },
+            "newer": newer,
+        })
+    return out
 
 
 def search(db: Session, project_id: str, q: str, kinds: str | None = None,

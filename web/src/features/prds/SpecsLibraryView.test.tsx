@@ -161,6 +161,7 @@ describe("Specs PRD list (GRPH-2156)", () => {
 });
 
 describe("Diagrams tab (GRPH-3257, GRPH-3271)", () => {
+  /** Shape of `GET /specs/library` after GRPH-3271: `specs` and `diagram_type` are real fields. */
   function withDiagrams(): SpecLibrary {
     return {
       ...library(),

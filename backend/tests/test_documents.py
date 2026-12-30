@@ -4115,3 +4115,72 @@ def test_a_prd_that_is_behind_can_still_have_its_items_claimed_and_completed(db,
     attest.complete(db, item.id)
     db.expire_all()
     assert db.get(Item, item.id).status == "done"
+
+
+# ---- GRPH-3271: the Diagrams tab reads specs and diagram_type from the library ----
+
+
+def _library(client, auth, pid):
+    r = client.get("/api/specs/library", params={"project_id": pid}, headers=auth)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_library_lists_a_live_spec_with_a_newer_approved_version(client, auth, db, pid):
+    """1.0 live and 2.0 approved: `live` is 1.0, `newer` holds 2.0 as approved."""
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    attest.complete(db, _open_item(db, pid, prd, "ship").id)
+    prd2 = prd_svc.create_prd(db, title="Second", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd2, "## Flow\nsecond change", base="1.0")
+    approve(db, prd2)
+
+    out = _library(client, auth, pid)
+    row = next(s for s in out["specs"] if s["slug"] == "auth-flow")
+    live = next(r for r in _history(db, pid, "auth-flow")
+                if r.status == docs.LOCKED and docs.spec_label(r) == "1.0")
+    approved = next(r for r in _history(db, pid, "auth-flow")
+                    if r.status == docs.LOCKED and docs.spec_label(r) == "2.0")
+    assert row["kind"] == "system_spec" and row["title"]
+    assert row["diagram_type"] == "user-flow"
+    assert row["live"] == {"id": live.id, "spec_version": "1.0",
+                           "content_hash": live.content_hash}
+    assert row["newer"] == [{"id": approved.id, "spec_version": "2.0", "status": "approved"}]
+    assert "auth-flow" not in {i["slug"] for i in out["ideas"]}
+
+
+def test_library_lists_a_spec_with_nothing_live_yet(client, auth, db, pid):
+    """Approved and not live: `live` is null and the approved version is in `newer`."""
+    _prd_with_drafts(db, pid, "auth-flow")
+    out = _library(client, auth, pid)
+    row = next(s for s in out["specs"] if s["slug"] == "auth-flow")
+    locked = next(r for r in _history(db, pid, "auth-flow")
+                  if r.status == docs.LOCKED and docs.spec_label(r) == "1.0")
+    assert row["live"] is None
+    assert row["newer"] == [{"id": locked.id, "spec_version": "1.0", "status": "approved"}]
+    assert row["diagram_type"] == "user-flow"
+
+
+def test_library_idea_carries_its_diagram_type(client, auth, db, pid):
+    """An idea's type is the tag; no tag is freeform. An idea-only slug is not a spec."""
+    _idea(db, pid, "## Flow\n" + _mm("%% type: mind-map\n" + _MINDMAP),
+          slug="brain", title="Brainstorm", raw=True)
+    _idea(db, pid, "## Notes\nno diagram here", slug="plain", title="Plain", raw=True)
+
+    out = _library(client, auth, pid)
+    by_slug = {i["slug"]: i for i in out["ideas"]}
+    assert by_slug["brain"]["diagram_type"] == "mind-map"
+    assert by_slug["plain"]["diagram_type"] == "freeform"
+    assert {s["slug"] for s in out["specs"]}.isdisjoint({"brain", "plain"})
+
+
+def test_library_lists_a_draft_only_slug_as_a_spec_not_an_idea(client, auth, db, pid):
+    """A PRD draft with no locked version is listed under specs with live null, not twice."""
+    prd = prd_svc.create_prd(db, title="Draft only", project_id=pid, body=BODY)
+    draft = _save_draft(db, pid, prd, "## Flow\nstill drafting")
+
+    out = _library(client, auth, pid)
+    row = next(s for s in out["specs"] if s["slug"] == "auth-flow")
+    assert row["live"] is None
+    assert row["newer"] == [{"id": draft["id"], "spec_version": draft["spec_version"],
+                             "status": "draft"}]
+    assert "auth-flow" not in {i["slug"] for i in out["ideas"]}
