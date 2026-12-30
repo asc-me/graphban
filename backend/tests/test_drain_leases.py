@@ -196,7 +196,29 @@ def test_a_lapsed_lease_names_the_commits_gbfleet_recorded_on_its_item(
     asked = _ask(db, proj, host_b, [i0, i1], now=T0 + timedelta(seconds=151), host="box-b")
     assert asked["granted"] is False
     known = {x["item"]: x["known_commits"] for x in asked["lapsed"]}
-    assert known == {i0: ["b" * 40, "c" * 9], i1: []}
+    # i1 names the same branch, so the commits recorded on i0 are its branch's own (GRPH-3452).
+    assert known == {i0: ["b" * 40, "c" * 9], i1: ["b" * 40, "c" * 9]}
+
+
+def test_a_cluster_only_item_is_not_held_over_its_seated_siblings_branch(
+        db, proj, planner, host_b, drain):
+    """GRPH-3452: the cluster's lease rows all name the seated child's branch. The branch
+    moved by a commit recorded on the seated item; the other item must show that commit as
+    known so it can be taken over. An unrecorded tip is in neither list.
+
+    Sabotage: use `_known_commits(db, item_id)` in `cluster_lease` and i1's list is empty."""
+    i0, i1, _ = drain["items"]
+    item = db.get(Item, keys_svc.resolve_item(db, i0))
+    item.evidence = [{"kind": "note", "detail": f"gbfleet: committed {'b' * 40} on `gb/wave-1`"}]
+    db.commit()
+    assert _ask(db, proj, planner, [i0, i1], now=T0, host="box-a")["granted"]
+    _keep(db, proj, planner, "box-a", [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40},
+                                       {"item": i1, "branch": "gb/wave-1", "head": "a" * 40}],
+          now=T0)
+    asked = _ask(db, proj, host_b, [i1], now=T0 + timedelta(seconds=151), host="box-b")
+    assert asked["granted"] is False
+    assert asked["lapsed"][0]["known_commits"] == ["b" * 40]
+    assert "c" * 40 not in asked["lapsed"][0]["known_commits"]
 
 
 def test_a_lapsed_lease_names_the_heads_of_every_gbfleet_head_note(

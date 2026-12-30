@@ -1214,6 +1214,22 @@ def _known_commits(db: Session, item_id: str) -> list[str]:
     return seen
 
 
+def _branch_known_commits(db: Session, branch: str, item_id: str) -> list[str]:
+    """Commits recorded on every item whose lease row names `branch`, plus `item_id`'s own.
+
+    The supervisor renews each item of a cluster with the seated child's branch, so an item
+    that was only in the cluster names a branch whose commits are recorded on another item.
+    A tip recorded on any of them is the branch's own known work, not a stranger's."""
+    owners = [item_id, *(i for i in db.scalars(
+        select(DrainLease.item_id).where(DrainLease.branch == branch)).all() if i != item_id)]
+    seen: list[str] = []
+    for owner in owners:
+        for sha in _known_commits(db, owner):
+            if sha not in seen:
+                seen.append(sha)
+    return seen
+
+
 def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                   items: Iterable[str], host: str = "", takeover: bool = False,
                   release: bool = False, now: datetime | None = None,
@@ -1273,7 +1289,7 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
             lapsed.append({"item": key, "host": row.host, "agent_id": row.agent_id,
                            "branch": row.branch, "head": row.head,
                            "lapsed_at": _aware(row.expires_at).isoformat(),
-                           "known_commits": _known_commits(db, item_id)})
+                           "known_commits": _branch_known_commits(db, row.branch, item_id)})
     refused = {"drain": drain.name, "drain_id": drain.id, "granted": False,
                "held_by": held_by, "lapsed": lapsed, "items": [k for _, k in wanted],
                "expires_at": None}
