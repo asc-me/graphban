@@ -638,3 +638,26 @@ def test_a_document_thread_refuses_what_is_not_this_projects_spec_draft(client, 
     finally:
         db.close()
 
+
+
+def test_a_pending_spec_draft_proposal_carries_the_section_diff(client):
+    """GRPH-3396: the card shows what the section would change, before Approve."""
+    db = SessionLocal()
+    try:
+        pid = db.scalars(select(Project.id)).first()
+        prd = prd_svc.create_prd(db, title="Diff draft", project_id=pid, body=BODY)
+        draft = docs.put_document(db, project_id=pid, kind="system_spec", body=BODY,
+                                  title="Tokens", slug="diff-draft", prd_id=prd.id,
+                                  created_by="user:owner")
+        thread = asst.create_thread(db, project_id=pid, entity_type="document",
+                                    entity_id=draft["id"], provider="anthropic")
+        res = approval.executor(db, thread, user_id="u1")(ToolCall(
+            id="c1", name="update_spec_draft",
+            input={"heading": "Tokens", "body": "Use the amber accent everywhere."}))
+        assert not res.is_error, res.content
+        (pa,) = approval.list_pending(db, thread.id)
+        diff = approval.text_diff_for(db, thread, pa, "u1")
+        assert "-Use the teal accent everywhere." in diff
+        assert "+Use the amber accent everywhere." in diff
+    finally:
+        db.close()

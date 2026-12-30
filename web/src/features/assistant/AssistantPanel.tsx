@@ -271,6 +271,14 @@ export function AssistantPanel({
                     <span className="font-mono text-[9px] uppercase tracking-wide text-[#e0b34a]">proposed · {a.tool}</span>
                   </div>
                   {isDiagramProposal(a) && <DiagramProposal action={a} />}
+                  {a.text_diff !== undefined && (
+                    <pre
+                      data-testid="text-diff"
+                      className="mb-2 max-h-48 overflow-auto whitespace-pre-wrap rounded-md border border-line-2 bg-surface-2 p-2 font-mono text-small text-fg-2"
+                    >
+                      {a.text_diff}
+                    </pre>
+                  )}
                   <p className="text-[12px] text-fg-2">{a.summary}</p>
                   {a.refusal && (
                     <div className="mt-2">

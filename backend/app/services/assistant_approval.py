@@ -12,6 +12,7 @@ stage. AL-175 wires it into the SSE loop; the apply/reject endpoints call this t
 """
 from __future__ import annotations
 
+import difflib
 import uuid
 
 from sqlalchemy.orm import Session
@@ -283,3 +284,56 @@ def _summarize(thread: AssistantThread, call: ToolCall) -> str:
         lang = str(args.get("lang") or "diagram").strip() or "diagram"
         return f"Change the {lang} diagram in {thread.entity_id}"
     return f"{call.name}({args})"
+
+
+TEXT_DIFF_LIMIT = 20000  # chars; a longer diff is cut and says so
+_NO_NEWLINE = "\\ No newline at end of file"
+
+
+def _unified(before: str, after: str) -> str:
+    # difflib keeps a last line that has no trailing newline as an unterminated
+    # record. Joining those records concatenates "-old" and "+new" into "-old+new",
+    # which the card reads as one deletion. Terminate each record and mark the
+    # missing newline, including when the only change is that newline.
+    records: list[str] = []
+    for rec in difflib.unified_diff(
+            before.splitlines(keepends=True), after.splitlines(keepends=True),
+            fromfile="before", tofile="after"):
+        if rec.endswith("\n"):
+            records.append(rec)
+        else:
+            records.append(rec + "\n")
+            records.append(_NO_NEWLINE + "\n")
+    diff = "".join(records)
+    if not diff:
+        return "(the proposed text is the same as the current text)"
+    if len(diff) > TEXT_DIFF_LIMIT:
+        diff = diff[:TEXT_DIFF_LIMIT] + f"\n… diff cut at {TEXT_DIFF_LIMIT} characters"
+    return diff
+
+
+def text_diff_for(db: Session, thread: AssistantThread, action: AssistantProposedAction,
+                  user_id: str = "") -> str | None:
+    """The unified diff of the text a pending update_prd or update_spec_draft would replace,
+    or None when the action proposes no text. Shown on the approve card so it is seen first."""
+    args = action.args or {}
+    if action.tool == "update_prd" and thread.entity_type == "prd":
+        new_body = args.get("body")
+        prd = db.get(Prd, thread.entity_id)
+        if not isinstance(new_body, str) or prd is None:
+            return None
+        return _unified(prd.body or "", new_body)
+    if action.tool == "update_spec_draft" and thread.entity_type == "document":
+        try:
+            text, start, end, heading = at._draft_text_target(_ctx(db, thread, user_id), args)
+        except ValueError:
+            return None
+        new = args["body"]
+        if heading:
+            from app.services import assistant as asst
+            replaced = asst.replace_section(text, heading, new)
+            if replaced is None:
+                return None
+            return _unified(text, replaced)
+        return _unified(text, new)
+    return None

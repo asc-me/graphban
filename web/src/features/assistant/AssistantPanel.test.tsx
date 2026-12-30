@@ -51,6 +51,14 @@ const created: ProposedAction = {
   diff: "--- before\n+++ after\n+```sketch\n",
 };
 
+const textProposal: ProposedAction = {
+  id: "pa-text",
+  tool: "update_prd",
+  summary: "Update PRD PRD-9: body",
+  status: "pending",
+  text_diff: "--- before\n+++ after\n-old line\n+new line",
+};
+
 const newItem: ProposedAction = {
   id: "pa-item",
   tool: "create_item",
@@ -142,6 +150,16 @@ it("shows the diagram before and after, the text diff, and approve or reject", a
   expect(calls.reject).toHaveBeenCalledWith("pa-create");
   expect(within(added).getByText("rejected")).toBeTruthy();
 }, 20000);
+
+it("GRPH-3396: a text proposal shows its diff in a scrolling block before Approve", async () => {
+  loaded.proposed = [textProposal];
+  render(<AssistantPanel entityType="prd" entityId="PRD-9" projectId="core" />);
+  const diff = await screen.findByTestId("text-diff");
+  expect(diff.textContent).toContain("+new line");
+  expect(diff.className).toContain("overflow-auto");
+  const card = diff.parentElement as HTMLElement;
+  expect(within(card).getByTestId("proposal-approve")).toBeTruthy();
+});
 
 it("offers Undo only for a spec draft's text and diagram edits (GRPH-3389)", async () => {
   const user = userEvent.setup();

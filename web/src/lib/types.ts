@@ -1285,6 +1285,8 @@ export interface ProposedAction {
   before_lang?: string;
   after_lang?: string;
   diff?: string;
+  /** Text proposal (GRPH-3396): the diff of the body an update would replace. */
+  text_diff?: string;
 }
 
 export interface AssistantMessage {
