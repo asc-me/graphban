@@ -1862,6 +1862,18 @@ def _until(args) -> int:
             print(f"gbfleet until: --include-unopted applies only to --on "
                   f"{watcher_mod.PRD_APPROVED}", file=sys.stderr)
             return 2
+        if (args.on in (watcher_mod.STUCK, watcher_mod.WAIT_DECISION)
+                and not [a for a in (args.argv or []) if a != "--"]):
+            try:
+                bad = watcher_mod.unsupported_prompt_adapters(args.adapter, args.tier)
+            except Exception:  # a malformed --tier is reported later, with its own message
+                bad = []
+            if bad:
+                print(f"gbfleet until: --on {args.on} has no default command for "
+                      f"{', '.join(bad)}; it can start only "
+                      f"{', '.join(sorted(watcher_mod.PROMPT_ADAPTERS))}. Use a supported "
+                      "adapter and tier, or pass the command after `--`.", file=sys.stderr)
+                return 2
         if args.model and args.on != watcher_mod.PRD_APPROVED:
             # Those watchers start their own children from `--adapter VENDOR:MODEL`; a second
             # place to name the model would be dropped in silence.

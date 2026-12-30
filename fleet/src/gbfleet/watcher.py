@@ -1133,6 +1133,22 @@ class ServerRecord:
 PROMPT_ADAPTERS: frozenset[str] = frozenset({"claude"})
 
 
+def unsupported_prompt_adapters(adapter: str, tiers: list[str] | None = None) -> list[str]:
+    """Every adapter or `--tier` lane the watcher has no default command for, each named once
+    (`grok` for `--adapter grok`, `frontier=grok:grok-4.7` for a lane), so one refusal lists
+    them all instead of one problem per start."""
+    from .tiers import TierTable
+
+    found: list[str] = []
+    vendor = adapter.partition(":")[0]
+    if vendor not in PROMPT_ADAPTERS:
+        found.append(f"adapter {vendor!r}")
+    for name, lane in TierTable.parse(tiers).lanes.items():
+        if lane.adapter not in PROMPT_ADAPTERS:
+            found.append(f"tier {name!r} ({lane.adapter!r})")
+    return found
+
+
 def answer_command(adapter: str, binary: str | None = None,
                    event: str = WAIT_DECISION) -> list[str]:
     """The answer child's executable and model flags, resolved through the adapter layer.
