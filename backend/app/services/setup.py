@@ -353,7 +353,7 @@ def _connect_step(db: Session, project_id: str, user_id: str | None = None) -> d
                    "the first call it makes is the proof."}
     try:
         keys = db.scalars(select(ApiKey).where(
-            ApiKey.project_id == project_id, ApiKey.origin == "quickstart",
+            ApiKey.project_id == project_id,
             ApiKey.revoked.is_(False), ApiKey.last_used.is_not(None)
         ).execution_options(populate_existing=True)).all()  # a row this session loaded earlier may be stale
         live = []

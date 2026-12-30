@@ -1,4 +1,5 @@
 """Quick-start step ③ and the `last_used` signal behind it (GRPH-1362)."""
+import pytest
 import sqlalchemy as sa
 
 from app.security import apikey as apikey_mod
@@ -85,12 +86,20 @@ def test_inactive_key_row_leaves_it_unticked(client, auth):
     assert _connect(client, auth, pid)["status"] == "pending"
 
 
-def test_another_origin_or_project_never_ticks_it(client, auth):
+@pytest.mark.parametrize("origin", ["quickstart", "gban_setup", "web", "fleet"])
+def test_a_used_live_key_of_any_origin_ticks_it_with_a_last_call(client, auth, origin):
+    pid = _proj(client, auth, f"ConnO-{origin}")
+    key = _mint(client, auth, pid, origin=origin)
+    _call(client, key["plaintext"])
+    step = _connect(client, auth, pid)
+    assert step["status"] == "done" and step["proof"] == "first_call"
+    assert step["last_call"]  # step ④ reads this to say the agent is working
+
+
+def test_another_project_never_ticks_it(client, auth):
     pid = _proj(client, auth, "ConnE")
     other = _proj(client, auth, "ConnF")
-    web = _mint(client, auth, pid, origin="web")
     elsewhere = _mint(client, auth, other)
-    _call(client, web["plaintext"])
     _call(client, elsewhere["plaintext"])
     assert _connect(client, auth, pid)["status"] == "pending"
 
