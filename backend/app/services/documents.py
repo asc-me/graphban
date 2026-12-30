@@ -146,6 +146,10 @@ _KEPT_TEXT = (REFERENCE, SYSTEM_SPEC)
 BLOB_STATUSES = ("none", "pending", "stored")
 # Bumped when chunking changes. Stored on every chunk; re-extraction is explicit.
 EXTRACTOR_VERSION = "1"
+# GRPH-3390: a system spec stores each section exactly as written, so `body_text` rebuilds
+# the saved text. Reference documents keep extractor 1: search still splits and strips them.
+EXACT_EXTRACTOR_VERSION = "2"
+_HEADING = re.compile(r"^##\s+(.*\S)\s*$")
 # A vector match below this cosine is a weak neighbour, not a hit: a chunk whose text holds
 # every query term ranks ahead of it (GRPH-3001).
 SIMILARITY_FLOOR = 0.3
@@ -194,7 +198,7 @@ def extract(body: str) -> list[tuple[str, str]]:
     sections: list[tuple[str, str]] = []
     head, buf = "", []
     for line in (body or "").splitlines():
-        m = re.match(r"^##\s+(.*\S)\s*$", line)
+        m = _HEADING.match(line)
         if m:
             if "".join(buf).strip():
                 sections.append((head, "\n".join(buf).strip()))
@@ -226,9 +230,45 @@ def _embeddable(db: Session, chunk: DocumentChunk, doc: Document | None) -> bool
     return doc.kind in DESIGN_DOCS and spec_alignment.approved(db, doc)
 
 
+def extract_exact(body: str) -> list[tuple[str, str]]:
+    """(heading, text) per `## ` section with nothing dropped.
+
+    `heading` is the same stripped name `extract` stores (`## Rules  ` and `##  Rules` are
+    both `Rules`). `text` is every character after `##` on the heading line, plus the rest
+    of the section, so joining `##{text}` (or `text` when heading is empty) gives `body`.
+    """
+    out: list[tuple[str, str]] = []
+    head, buf = "", []
+    for line in (body or "").splitlines(keepends=True):
+        bare = line.rstrip("\r\n")
+        m = _HEADING.match(bare)
+        if m:
+            if head or buf:
+                out.append((head, "".join(buf)))
+            head, buf = m.group(1), [line[2:]]
+        else:
+            buf.append(line)
+    if head or buf:
+        out.append((head, "".join(buf)))
+    return out
+
+
+def _exact_row(doc: Document) -> bool:
+    chunks = list(doc.chunks)
+    return (doc.kind == SYSTEM_SPEC and bool(chunks)
+            and all(c.extractor_version == EXACT_EXTRACTOR_VERSION for c in chunks))
+
+
 def _chunk(doc: Document, body: str) -> None:
     """Store the row's extracted text. No vector here: a write is not an acceptance, and
     `embed_document` runs when a prompt or review becomes governing."""
+    if doc.kind == SYSTEM_SPEC:
+        for i, (heading, text) in enumerate(extract_exact(body) or [("", body or "")]):
+            doc.chunks.append(DocumentChunk(
+                project_id=doc.project_id, kind=doc.kind, ordinal=i, heading=heading, text=text,
+                version=str(doc.version or ""), content_hash=content_hash(text),
+                extractor_version=EXACT_EXTRACTOR_VERSION, governing=True, embedding=None))
+        return
     for i, (heading, text) in enumerate(extract(body) or [("", body or "")]):
         doc.chunks.append(DocumentChunk(
             project_id=doc.project_id, kind=doc.kind, ordinal=i, heading=heading, text=text,
@@ -928,7 +968,7 @@ def _open_draft(
 
     An empty body copies the source's text (a link with no edit yet).
     """
-    text = body if (body or "").strip() else body_text(source)
+    text = body if (body or "").strip() else text_for_rewrite(source)
     _refuse_idea_only(slug, text)
     doc = Document(
         id=new_id(), project_id=prd.project_id, kind=SYSTEM_SPEC,
@@ -1083,7 +1123,7 @@ def accept_spec(
             f"{spec_label(lock)}, which is live",
             hint=f"read {spec_label(lock)} and save a correction based on it "
                  f"(put_document with base={spec_label(lock)}), then accept that")
-    body = body_text(current)
+    body = text_for_rewrite(current)
     identity = current.spec_text_hash or spec_text_hash(body)
     if lock is not None and _same_spec_text(lock, identity):
         raise errors.Validation(
@@ -1301,7 +1341,7 @@ def grill_spec_drafts(db: Session, prd: Prd) -> list[dict]:
         if not mine:
             continue
         doc = mine[-1]
-        text = body_text(doc)
+        text = text_for_rewrite(doc)
         out.append({"slug": slug, "title": doc.title, "version": spec_label(doc),
                     "text": text, "saved_at": doc.created_at,
                     "content_hash": doc.content_hash or content_hash(text)})
@@ -1332,7 +1372,7 @@ def locked_spec_texts(db: Session, prd: Prd, since) -> list[str]:
                  if r.status == LOCKED and r.prd_id == prd.id
                  and _aware(r.created_at) >= since]
         if locks:
-            out.append(body_text(locks[-1]))
+            out.append(text_for_rewrite(locks[-1]))
     return out
 
 
@@ -1509,7 +1549,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
             row.governing = False
             for c in row.chunks:
                 c.governing = False
-        body = body_text(current)
+        body = text_for_rewrite(current)
         doc = Document(
             id=new_id(), project_id=prd.project_id, kind=SYSTEM_SPEC,
             title=current.title, slug=slug, screen=slug, prd_id=prd.id,
@@ -1841,12 +1881,82 @@ def body_text(doc: Document) -> str:
     the text before the first `##`, which for a contract that names no section
     is the whole body.
     """
+    chunks = sorted(doc.chunks, key=lambda c: c.ordinal)
+    if _exact_row(doc):
+        return "".join(f"##{c.text}" if c.heading else c.text for c in chunks)
     parts = []
-    for c in sorted(doc.chunks, key=lambda c: c.ordinal):
+    for c in chunks:
         if not (c.governing or doc.kind in _KEPT_TEXT):
             continue
         parts.append(f"## {c.heading}\n{c.text}" if c.heading else c.text)
     return "\n\n".join(parts)
+
+
+def _spaced_text(doc: Document) -> str:
+    """The blank-line-after-heading shape `extract` drops, with long-section pieces joined."""
+    merged: list[tuple[str, str]] = []
+    for c in sorted(doc.chunks, key=lambda c: c.ordinal):
+        if merged and c.heading and merged[-1][0] == c.heading:
+            merged[-1] = (c.heading, f"{merged[-1][1]}\n\n{c.text}")
+        else:
+            merged.append((c.heading, c.text))
+    return "\n\n".join(f"## {h}\n\n{t}" if h else t for h, t in merged)
+
+
+def stored_text(doc: Document) -> str | None:
+    """The text that hashes to the row, or None when neither kept shape matches.
+
+    A new system spec stores the saved text, so `body_text` is enough. A row written
+    before that (extractor 1) kept sections, not spacing: try the tight rebuild, then a
+    blank line after each heading. Anything else is not guessed at.
+    """
+    if not doc.content_hash:
+        return None
+    tight = body_text(doc)
+    if content_hash(tight) == doc.content_hash:
+        return tight
+    if doc.kind in _KEPT_TEXT and not _exact_row(doc):
+        spaced = _spaced_text(doc)
+        if content_hash(spaced) == doc.content_hash:
+            return spaced
+    return None
+
+
+def text_for_rewrite(doc: Document) -> str:
+    """The text to copy onto a new row. Hash-matching when a kept shape matches; otherwise
+    today's `body_text`, so an unreadable row stays unreadable rather than being guessed."""
+    return stored_text(doc) or body_text(doc)
+
+
+def reader_sections(doc: Document) -> list[dict]:
+    """Heading and text as search and `get_document` have always returned them: split at
+    the embed limit, stripped, no blank pieces. Exact storage is for `body_text` only."""
+    from app.config import settings
+
+    limit = max(1, int(settings.embed_max_chars))
+    out: list[dict] = []
+    exact = _exact_row(doc)
+    for c in sorted(doc.chunks, key=lambda c: c.ordinal):
+        if not (c.governing or doc.kind in _KEPT_TEXT):
+            continue
+        heading = (c.heading or "").strip()
+        text = c.text or ""
+        if exact:
+            if heading:
+                nl = text.find("\n")
+                text = text[nl + 1:] if nl >= 0 else ""
+            for piece in _split_long(text, limit) if text.strip() else []:
+                piece = piece.strip()
+                if not piece:
+                    continue
+                out.append({"heading": heading, "text": piece,
+                            "content_hash": content_hash(piece),
+                            "extractor_version": c.extractor_version})
+        else:
+            out.append({"heading": heading, "text": text,
+                        "content_hash": c.content_hash,
+                        "extractor_version": c.extractor_version})
+    return out
 
 
 def write_contract_version(
@@ -1895,9 +2005,7 @@ def to_dict(doc: Document) -> dict:
         "content_hash": doc.content_hash, "governing": doc.governing,
         "accepted": doc.accepted, "blob_status": doc.blob_status,
         "spec_state": _state_of(doc),
-        "chunks": [{"heading": c.heading, "text": c.text, "content_hash": c.content_hash,
-                    "extractor_version": c.extractor_version}
-                   for c in doc.chunks if c.governing or doc.kind in _KEPT_TEXT],
+        "chunks": reader_sections(doc),
     }
     if doc.stale_reason:
         out["stale_reason"] = doc.stale_reason
@@ -2168,7 +2276,9 @@ def _spec_by_slug(db: Session, project_id: str, slug: str, version: str) -> dict
         doc, _ = live_or_newest(rows)
         if doc is None:
             doc = rows[-1]
-    body = body_text(doc)
+    # The text that hashes to the row when a kept shape matches (GRPH-3390), so a row
+    # stored before the saved text was kept reads back as it was written.
+    body = text_for_rewrite(doc)
     state = reader_version_state(doc)
     live_row = next((r for r in rows if r.status == LOCKED and r.spec_state == "live"), None)
     newer = [r for r in rows if r.status == LOCKED
@@ -2441,6 +2551,7 @@ def search_docs(
         spec_keep.update(_spec_search_keep(
             db, _spec_rows(db, project_id, slug),
             include_drafts=include_drafts, history=history))
+    seen_exact: set[str] = set()
     for c, doc in rows:
         if doc is None:  # PRD baseline chunk
             st = "baseline" if c.governing else "superseded"
@@ -2473,11 +2584,22 @@ def search_docs(
                 st = spec_keep.get(doc.id)
                 if st is None:
                     continue
+                label = spec_label(doc)
                 hit = {"source_id": doc.id, "document_id": doc.id, "kind": doc.kind,
-                       "status": st, "slug": doc.slug, "spec_version": spec_label(doc)}
-                hit.update(version=spec_label(doc), heading=c.heading, text=c.text,
-                           content_hash=c.content_hash)
-                cands.append((hit, c.embedding))
+                       "status": st, "slug": doc.slug, "spec_version": label,
+                       "version": label}
+                if not _exact_row(doc):
+                    # A row from before the saved text was kept: one chunk is one section.
+                    cands.append(({**hit, "heading": c.heading, "text": c.text,
+                                   "content_hash": c.content_hash}, c.embedding))
+                elif doc.id not in seen_exact:
+                    # A row that stores the saved text exactly (GRPH-3390): read it once,
+                    # as the reader does, so a hit is a piece no longer than the embed
+                    # limit and its text does not carry the heading line.
+                    seen_exact.add(doc.id)
+                    for s in reader_sections(doc):
+                        cands.append(({**hit, "heading": s["heading"], "text": s["text"],
+                                       "content_hash": s["content_hash"]}, None))
                 continue
             if doc.kind in NEVER_INDEXED or (not doc.governing and not include_drafts):
                 continue
@@ -2492,6 +2614,15 @@ def search_docs(
             hit = {"source_id": doc.id, "document_id": doc.id, "kind": doc.kind, "status": st}
             if st == "stale" and doc.stale_reason in ("preamble", "prd_baseline"):
                 hit["stale_reason"] = doc.stale_reason
+            if _exact_row(doc):
+                if doc.id in seen_exact:
+                    continue
+                seen_exact.add(doc.id)
+                for s in reader_sections(doc):
+                    cands.append(({**hit, "version": c.version, "heading": s["heading"],
+                                   "text": s["text"], "content_hash": s["content_hash"]},
+                                  None))
+                continue
         hit.update(version=c.version, heading=c.heading, text=c.text, content_hash=c.content_hash)
         cands.append((hit, c.embedding))
     cands.extend((hit, None) for hit in _text_only_cands(db, project_id, search))
