@@ -228,9 +228,9 @@ def test_project_scoped_api_key_targets_its_project(client, auth):
     assert any(i["title"] == "override task" for i in beta)
 
 
-def test_create_api_key_unknown_project_is_422(client, auth):
+def test_create_api_key_unknown_project_is_404(client, auth):
     r = client.post("/api/api-keys", json={"name": "x", "project_id": "nope"}, headers=auth)
-    assert r.status_code == 422
+    assert r.status_code == 404
 
 
 def test_mcp_get_context_and_list_projects(client, auth):
