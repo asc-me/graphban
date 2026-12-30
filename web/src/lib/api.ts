@@ -1774,6 +1774,8 @@ export const api = {
     request<{ status: string; result: string }>(`/assistant/actions/${id}/apply`, { method: "POST" }),
   rejectAction: (id: string) =>
     request<{ status: string }>(`/assistant/actions/${id}/reject`, { method: "POST" }),
+  revertAction: (id: string) =>
+    request<{ status: string; result: string }>(`/assistant/actions/${id}/revert`, { method: "POST" }),
 
   /** Stream one assistant turn over SSE, dispatching each event to a handler. */
   async assistantStream(

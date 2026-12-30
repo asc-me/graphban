@@ -38,6 +38,15 @@ function fence(lang: string, source: string): string {
 
 /** A diagram proposal is an approve/reject card with the drawing before, the drawing after,
  *  and the text diff. A missing field is said, not drawn as a blank diagram. */
+/** The chat writes that change a spec draft's text. Only these can be undone, and only on
+ *  a spec draft: the server refuses a draft undo when the draft was saved again since. An
+ *  item or PRD edit has no such check, so its card has no Undo (GRPH-3389). */
+const DRAFT_WRITES = new Set(["update_spec_draft", "edit_diagram"]);
+
+function canUndo(entityType: "item" | "prd" | "document", a: ProposedAction): boolean {
+  return entityType === "document" && a.status === "applied" && DRAFT_WRITES.has(a.tool);
+}
+
 function isDiagramProposal(a: ProposedAction): boolean {
   return a.tool === "edit_diagram" || a.before !== undefined || a.after !== undefined || a.diff !== undefined;
 }
@@ -85,11 +94,14 @@ export function AssistantPanel({
   entityId,
   projectId,
   entityTags = [],
+  onApplied,
 }: {
-  entityType: "item" | "prd";
+  entityType: "item" | "prd" | "document";
   entityId: string;
   projectId: string;
   entityTags?: string[];
+  /** Called after the person approves and the write lands (a spec draft saves a new version). */
+  onApplied?: () => void;
 }) {
   const [threadId, setThreadId] = React.useState<string | null>(null);
   const [messages, setMessages] = React.useState<Msg[]>([]);
@@ -132,7 +144,7 @@ export function AssistantPanel({
     return t.id;
   }
 
-  const intents = entityType === "prd"
+  const intents = entityType === "prd" || entityType === "document"
     ? INTENTS.prd
     : entityTags.map((t) => t.toLowerCase()).includes("bug") ? INTENTS.bug : INTENTS.ticket;
 
@@ -162,12 +174,27 @@ export function AssistantPanel({
     const res = approve ? await api.applyAction(action.id) : await api.rejectAction(action.id);
     // `"result" in res` leaves the property unknown: rejectAction's type may still have one.
     const result = "result" in res && typeof res.result === "string" ? res.result : "";
-    // Approving a diagram edit on an approved PRD leaves the proposal pending and names
-    // request_rebaseline. Showing that is the refusal; a silent pending card is not one.
-    const refusal = approve && isDiagramProposal(action) && res.status !== "applied"
-      && result.includes("request_rebaseline")
-      ? result
-      : "";
+    // A refused apply leaves the proposal pending. Show the server's reason for any
+    // refusal (locked draft, stale base, frozen baseline); a silent pending card is not one.
+    const refusal = approve && res.status !== "applied" && result ? result : "";
+    if (approve && res.status === "applied") onApplied?.();
+    setMessages((m) => m.map((msg, i) => i !== mi ? msg : {
+      ...msg,
+      proposed: msg.proposed.map((p, j) => j !== pi ? p : {
+        ...p,
+        status: res.status as ProposedAction["status"],
+        refusal,
+      }),
+    }));
+  }
+
+  async function undo(mi: number, pi: number) {
+    const action = messages[mi].proposed[pi];
+    const res = await api.revertAction(action.id);
+    const result = typeof res.result === "string" ? res.result : "";
+    // A refused undo leaves the change in place. Show the server's reason.
+    const refusal = res.status !== "reverted" && result ? result : "";
+    if (res.status === "reverted") onApplied?.();
     setMessages((m) => m.map((msg, i) => i !== mi ? msg : {
       ...msg,
       proposed: msg.proposed.map((p, j) => j !== pi ? p : {
@@ -211,7 +238,7 @@ export function AssistantPanel({
         {messages.length === 0 && (
           <div className="mt-6 text-center">
             <p className="text-body text-faint">
-              Brainstorm or review this {entityType}. The assistant can propose changes — you approve them.
+              Brainstorm or review this {entityType === "document" ? "spec draft" : entityType}. The assistant can propose changes — you approve them.
             </p>
             <div className="mt-3 flex flex-wrap justify-center gap-1.5">
               {intents.map(([label, prompt]) => (
@@ -263,7 +290,15 @@ export function AssistantPanel({
                       </button>
                     </div>
                   ) : (
-                    <div className="mt-1.5 font-mono text-[10px] uppercase tracking-wide text-faint">{a.status}</div>
+                    <div className="mt-1.5 flex items-center gap-2">
+                      <div className="font-mono text-[10px] uppercase tracking-wide text-faint">{a.status}</div>
+                      {canUndo(entityType, a) && (
+                        <button onClick={() => undo(mi, pi)} data-testid="proposal-undo"
+                          className="rounded-lg border border-control px-2 py-1 text-[11.5px] text-muted hover:text-ink">
+                          Undo
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               ))}
@@ -278,7 +313,7 @@ export function AssistantPanel({
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
           rows={2}
-          placeholder={`Ask about this ${entityType}, or propose a change…`}
+          placeholder={`Ask about this ${entityType === "document" ? "spec draft" : entityType}, or propose a change…`}
           className="min-h-0 flex-1 resize-none rounded-[10px] border border-control bg-surface-2 px-3 py-2 text-body text-fg-2 outline-none focus:border-control-hover"
         />
         <button

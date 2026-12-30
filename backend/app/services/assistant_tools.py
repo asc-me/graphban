@@ -36,11 +36,17 @@ class ToolContext:
     db: Session
     user_id: str
     project_id: str
-    entity_type: str  # item | prd
+    entity_type: str  # item | prd | document (a spec draft)
     entity_id: str
     thread_id: str = ""  # set for tools that read the conversation itself (grill_apply)
     # Schedules the model calls a completion triggers; None runs them inline (GRPH-3080).
     defer: Callable[[Callable[[], None]], None] | None = None
+    # Undo restores the captured full draft. The model never sets this: a truncated
+    # rewrite must still be refused, and a restore is the text that was saved.
+    restoring: bool = False
+    # Fingerprints of the draft sections read in full this turn (read_spec_section).
+    # A section past the context cut may be changed only after it was read.
+    reads: set[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +97,164 @@ def _create_item(ctx: ToolContext, inp: dict) -> str:
     return f"created {item.id}: {item.title}"
 
 
+def _write_draft(ctx: ToolContext, body: str, what: str) -> str:
+    """Save `body` as the next version of the spec draft this thread is about. The PRD
+    body is never touched; a stale or locked draft is refused by put_draft and raises."""
+    from app.services import assistant as asst
+    from app.services import documents as docs_svc
+
+    doc = asst.spec_draft_for(ctx.db, ctx.project_id, ctx.entity_id)
+    if doc is None:
+        raise ValueError(f"spec draft not found: {ctx.entity_id}")
+    if doc.status != docs_svc.DRAFT:
+        raise ValueError(f"{ctx.entity_id} is not a draft; its text is not edited here")
+    out = docs_svc.put_draft(
+        ctx.db, project_id=doc.project_id, body=body, title=doc.title, slug=doc.slug,
+        prd_id=doc.prd_id, created_by=f"user:{ctx.user_id}", base=docs_svc.spec_label(doc))
+    return f"updated {what} in spec draft {out.get('spec_version') or ctx.entity_id}"
+
+
+_CHANGED = ("not applied: {what} changed after this was proposed, so the change was written "
+            "against text that is no longer there. Ask for the change again.")
+
+
+def _draft_text(ctx: ToolContext) -> str:
+    from app.services import assistant as asst
+    from app.services import documents as docs_svc
+
+    doc = asst.spec_draft_for(ctx.db, ctx.project_id, ctx.entity_id)
+    if doc is None:
+        raise ValueError(f"spec draft not found: {ctx.entity_id}")
+    return docs_svc.body_text(doc) or ""
+
+
+def _draft_text_target(ctx: ToolContext, inp: dict) -> tuple[str, int, int, str]:
+    """(draft text, start, end, heading) of what an update_spec_draft call replaces.
+    Raises with the reason when the call names no body or no single section."""
+    from app.services import assistant as asst
+
+    if not isinstance(inp.get("body"), str):
+        raise ValueError("body is required")
+    heading = inp.get("heading")
+    heading = heading.strip() if isinstance(heading, str) else ""
+    text = _draft_text(ctx)
+    if not heading:
+        return text, 0, len(text), ""
+    sec = asst.find_section(text, heading)
+    if isinstance(sec, str):
+        raise ValueError(sec)
+    return text, sec.start, sec.end, heading
+
+
+def _unseen_text(ctx: ToolContext, text: str, start: int, end: int, heading: str) -> str | None:
+    """Why this text edit would drop text the assistant was not shown. None when it was shown."""
+    from app.services import assistant as asst
+
+    if asst.span_seen(text, start, end, ctx.reads):
+        return None
+    if not heading:
+        return ("this draft is longer than the assistant was shown, so a whole-text replace "
+                "would drop the unseen end. Name a heading and send only that section.")
+    if end - start > asst._READ_BUDGET:
+        return (f"the {heading} section was not shown in full and is too long to read here, "
+                f"so replacing it would drop text the assistant has not seen. "
+                f"The person can edit it in the draft editor.")
+    return (f"the {heading} section was not shown in full, so replacing it would drop text "
+            f"the assistant has not seen. Call read_spec_section with heading {heading!r} "
+            f"first, then send the change.")
+
+
+def _draft_diagram_plan(ctx: ToolContext, inp: dict) -> diagram_edit.Plan:
+    """The diagram change on this thread's draft. Raises with the reason when it cannot be
+    drawn, or when it would replace a block the assistant was not shown."""
+    from app.services import assistant as asst
+
+    text = _draft_text(ctx)
+    planned = diagram_edit.plan(text, inp)
+    if isinstance(planned, str):
+        raise ValueError(planned)
+    seen = inp.get("seen")
+    if isinstance(seen, str) and seen:
+        if draft_diagram_mark(planned) != seen:
+            raise ValueError(_CHANGED.format(what="the diagram"))
+        return planned
+    span = diagram_edit.replaced_span(text, inp)
+    if span is not None and not asst.span_seen(text, span[0], span[1], ctx.reads):
+        inside = [s.heading for s in asst.sections(text) if s.start <= span[0] and span[1] <= s.end]
+        how = (f"Call read_spec_section with heading {inside[0]!r} first, then send the change."
+               if inside else "The person can edit it in the draft editor.")
+        raise ValueError(
+            f"this draft's {planned.before_lang} diagram was not shown in full, so replacing "
+            f"it would drop a drawing the assistant has not seen. {how}")
+    return planned
+
+
+def draft_diagram_mark(planned: diagram_edit.Plan) -> str:
+    from app.services import assistant as asst
+
+    return asst.mark(f"{planned.before_lang}\n{planned.before}")
+
+
+def draft_edit_seen(ctx: ToolContext, name: str, inp: dict) -> str:
+    """Check a draft write before it is staged. Returns the fingerprint of the text it
+    would replace; apply refuses the write if that text has changed by then. Raises with
+    the reason when the write would replace text the assistant was not shown."""
+    from app.services import assistant as asst
+
+    if name == "edit_diagram":
+        return draft_diagram_mark(_draft_diagram_plan(ctx, inp))
+    text, start, end, heading = _draft_text_target(ctx, inp)
+    problem = _unseen_text(ctx, text, start, end, heading)
+    if problem:
+        raise ValueError(problem)
+    return asst.mark(text[start:end])
+
+
+def _read_spec_section(ctx: ToolContext, inp: dict) -> str:
+    from app.services import assistant as asst
+
+    text = _draft_text(ctx)
+    sec = asst.find_section(text, str(inp.get("heading") or ""))
+    if isinstance(sec, str):
+        raise ValueError(sec)
+    chunk = text[sec.start:sec.end]
+    if len(chunk) > asst._READ_BUDGET:
+        raise ValueError(
+            f"the {sec.heading} section is {len(chunk)} characters, more than can be read "
+            f"here ({asst._READ_BUDGET}). It cannot be changed in this chat; the person can "
+            f"edit it in the draft editor.")
+    if ctx.reads is not None:
+        ctx.reads.add(asst.mark(chunk))
+    return chunk
+
+
+def _update_spec_draft(ctx: ToolContext, inp: dict) -> str:
+    from app.services import assistant as asst
+
+    if ctx.restoring:
+        # Undo is not a rewrite: it puts back the full text captured before the edit.
+        if not isinstance(inp.get("body"), str):
+            raise ValueError("body is required")
+        return _write_draft(ctx, inp["body"], "the text")
+    text, start, end, heading = _draft_text_target(ctx, inp)
+    seen = inp.get("seen")
+    if isinstance(seen, str) and seen:
+        # Staged with the text it replaces fingerprinted. A save since then is not dropped.
+        if asst.mark(text[start:end]) != seen:
+            what = f"the {heading} section" if heading else "the draft"
+            raise ValueError(_CHANGED.format(what=what))
+    else:
+        problem = _unseen_text(ctx, text, start, end, heading)
+        if problem:
+            raise ValueError(problem)
+    if heading:
+        replaced = asst.replace_section(text, heading, inp["body"])
+        if replaced is None:
+            raise ValueError(f"no section headed {heading!r} in this draft")
+        return _write_draft(ctx, replaced, f"the {heading} section")
+    return _write_draft(ctx, inp["body"], "the text")
+
+
 def _edit_diagram(ctx: ToolContext, inp: dict) -> str:
     """Write the planned body. A refusal raises so dispatch marks the result an error
     and apply leaves the proposal pending instead of recording a change that did not happen."""
@@ -100,6 +264,9 @@ def _edit_diagram(ctx: ToolContext, inp: dict) -> str:
     frozen = diagram_edit.approved_refusal(ctx.db, ctx.entity_type, ctx.entity_id)
     if frozen:
         raise ValueError(frozen)
+    if ctx.entity_type == "document":
+        planned = _draft_diagram_plan(ctx, inp)
+        return _write_draft(ctx, planned.new_body, f"the {planned.after_lang or 'new'} diagram")
     planned = diagram_edit.plan_for(ctx.db, ctx.entity_type, ctx.entity_id, inp)
     if isinstance(planned, str):
         raise ValueError(planned)
@@ -274,15 +441,29 @@ _TOOLS: dict[str, _Tool] = {
     "edit_diagram": _Tool(
         ToolSpec(
             "edit_diagram",
-            "Propose a diagram change on THIS item or PRD. Nothing is written until the person "
+            "Propose a diagram change on THIS item, PRD or spec draft. Nothing is written until the person "
             "approves. convert=\"sketch_to_mermaid\" turns the first sketch into a flowchart with "
             "one node per shape and one edge per arrow; convert=\"mermaid_to_sketch\" turns the "
             "first flowchart back into a sketch. Or pass lang (\"mermaid\" or \"sketch\") and source "
             "(the block text, fences optional) to replace that block, or to add one when there is none.",
             {"type": "object", "properties": {"convert": _STR, "lang": _STR, "source": _STR}},
         ),
-        "write", _edit_diagram, entity_types=("item", "prd"),
+        "write", _edit_diagram, entity_types=("item", "prd", "document"),
     ),
+    "update_spec_draft": _Tool(
+        ToolSpec("update_spec_draft", "Change THIS spec draft's text. Nothing is written until the "
+                 "person approves; the PRD body is not changed. Pass heading to replace one ## "
+                 "section and keep the rest; omit heading only when the whole draft was shown. "
+                 "A section that was not shown in full must be read with read_spec_section first.",
+                 {"type": "object", "properties": {"body": _STR, "heading": _STR},
+                  "required": ["body"]}),
+        "write", _update_spec_draft, entity_types=("document",)),
+    "read_spec_section": _Tool(
+        ToolSpec("read_spec_section", "Read one ## section of THIS spec draft in full, by its "
+                 "heading. Use it for a section the context did not show in full, before "
+                 "changing that section or a diagram inside it.",
+                 {"type": "object", "properties": {"heading": _STR}, "required": ["heading"]}),
+        "read", _read_spec_section, entity_types=("document",)),
     "add_memory": _Tool(
         ToolSpec("add_memory", "Propose a memory shard (enters review as a candidate).",
                  {"type": "object", "properties": {"text": _STR}, "required": ["text"]}),

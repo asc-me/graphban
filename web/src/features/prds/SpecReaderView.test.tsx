@@ -30,6 +30,15 @@ const mocks = vi.hoisted(() => ({
   linkSpec: vi.fn(),
 }));
 
+vi.mock("@/features/assistant/AssistantPanel", () => ({
+  AssistantPanel: (p: { entityType: string; entityId: string; onApplied?: () => void }) => (
+    <div data-testid="assistant-panel">
+      <span data-testid="assistant-target">{p.entityType}:{p.entityId}</span>
+      <button onClick={() => p.onApplied?.()}>apply</button>
+    </div>
+  ),
+}));
+
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
   api: {
@@ -877,8 +886,39 @@ describe("reading one spec (GRPH-3273)", () => {
     expect(screen.getByTestId("diagram-open-bar")).toBeInTheDocument();
     expect(screen.getByTestId("diagram-block")).toBeInTheDocument();
     await userEvent.click(screen.getByTestId("draft-pane-chat"));
-    expect(screen.getByTestId("draft-chat-note")).toHaveTextContent(/cannot change this spec draft/);
-    expect(screen.getByTestId("assistant-panel")).toBeInTheDocument();
+    // GRPH-3389: one chat, and its target is the draft document, not the PRD.
+    expect(screen.queryByTestId("draft-chat-note")).toBeNull();
+    expect(screen.getByTestId("assistant-target")).toHaveTextContent("document:DOC-S");
+  }, 20000);
+
+  it("an approved chat edit opens this PRD's newest draft, not another PRD's row (GRPH-3389)", async () => {
+    const hist = [
+      { id: "DOC-A", version: 2, content_hash: H("b"), created_by: "k", current: false, status: "draft", spec_version: "1.1", prd_id: "GRPH-PA", version_state: "draft" },
+      { id: "DOC-B", version: 3, content_hash: H("c"), created_by: "k", current: true, status: "draft", spec_version: "1.2", prd_id: "GRPH-PB", version_state: "draft" },
+      { id: "DOC-A2", version: 4, content_hash: H("d"), created_by: "k", current: false, status: "draft", spec_version: "1.3", prd_id: "GRPH-PA", version_state: "draft" },
+    ];
+    const before = specDoc({
+      id: "DOC-A", status: "draft", prd_id: "GRPH-PA", body: fenceOf("user-flow", "flowchart TD"), history: hist.slice(0, 2) });
+    const after = specDoc({
+      id: "DOC-A", status: "draft", prd_id: "GRPH-PA", body: fenceOf("user-flow", "flowchart TD"), history: hist });
+    mocks.specDocument.mockImplementation(async (_p: string, id: string) => (
+      id === "DOC-A2" ? { ...after, id: "DOC-A2" } : mocks.specDocument.mock.calls.length > 2 ? after : before));
+    show("/prds/documents/DOC-A");
+    await screen.findByTestId("draft-editors");
+    await userEvent.click(screen.getByTestId("draft-pane-chat"));
+    await userEvent.click(screen.getByText("apply"));
+    await waitFor(() => expect(mocks.specDocument).toHaveBeenLastCalledWith("core", "DOC-A2"));
+  }, 20000);
+
+  it("unsaved draft text is not lost to a chat edit: the chat asks to save first (GRPH-3389)", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({
+      status: "draft", prd_id: "GRPH-P9", body: fenceOf("user-flow", "flowchart TD") }));
+    show("/prds/documents/DOC-S");
+    const src = await screen.findByTestId("draft-source");
+    fireEvent.change(src, { target: { value: "changed text" } });
+    await userEvent.click(screen.getByTestId("draft-pane-chat"));
+    expect(screen.getByTestId("draft-chat-unsaved")).toHaveTextContent(/Save the draft first/);
+    expect(screen.queryByTestId("assistant-panel")).toBeNull();
   }, 20000);
 
   it("saving a draft with mixed heading spacing keeps the draft editor open (GRPH-3390)", async () => {
