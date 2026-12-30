@@ -268,14 +268,15 @@ BLOCKER_DEP_REASON = "blocker"
 _BLOCKER_KEY = re.compile(
     r"(?<![\w/.-])([A-Za-z][A-Za-z0-9]{1,3}-[RrPpAaLl]?\d+)(?![\w/.-])"
 )
-_PERSON_OR_DECISION = re.compile(r"\b(?:person|human|decision)\b", re.IGNORECASE)
+#: "owner" covers "the owner" and "the project owner" (GRPH-3410).
+_PERSON_OR_DECISION = re.compile(r"\b(?:person|human|owner|decision)\b", re.IGNORECASE)
 
 #: A request supplies its own verb. Keep the actor and the request in the same
 #: sentence so that a subsequent "Deploy failed" cannot supply a step (GRPH-3352).
 _BLOCKER_REQUEST = re.compile(
-    r"\b(?:person|human)\b(?:\s*/\s*\w+|\s+owner)?\s+(?:to|(?:has|needs)\s+to)\s+"
-    r"|\b(?:person|human)\b[^.!?;\n]*?\b(?:must|should|will|can)\s+"
-    r"|\bplease\s+|\b(?:person|human)\s*:\s*",
+    r"\b(?:person|human|owner)\b(?:\s*/\s*\w+|\s+owner)?\s+(?:to|(?:has|needs)\s+to)\s+"
+    r"|\b(?:person|human|owner)\b[^.!?;\n]*?\b(?:must|should|will|can)\s+"
+    r"|\bplease\s+|\b(?:person|human|owner)\s*:\s*",
     re.IGNORECASE,
 )
 #: A state ("be available"), a placeholder ("do something") or a report
@@ -289,8 +290,10 @@ _BLOCKER_ACTION = re.compile(
 #: A subject followed by a present-tense action and its object, as in
 #: "a person installs 2026.12.88".
 _BLOCKER_ACTOR_ACTION = re.compile(
-    r"\b(?:person|human)\s+(?!is\b|has\b|was\b|needs\b|waits\b|this\b)"
-    r"[a-z]+s\s+[\w`]",
+    r"\b(?:person|human|owner),?\s+(?!is\b|has\b|was\b|needs\b|waits\b|this\b)"
+    r"[a-z]+s\s+[\w`]"
+    # "a decision by <name or role>: <name> reads the spec" (GRPH-3410)
+    r"|\bdecision\s+by\s+[^:.;\n]{1,80}:\s+[\w<>'-]+(?:\s+[\w<>'-]+)?\s+[a-z]+s\s+[\w`]",
     re.IGNORECASE,
 )
 
@@ -299,7 +302,8 @@ _BLOCKER_ACTOR_ACTION = re.compile(
 #: a deadline, whereas "on the approach" supplies the question to settle.
 _BLOCKER_DECISION = re.compile(
     r"\b(?:product|rollout|schema|release|design|deployment|pricing|scope)\s+decision\b"
-    r"|\bdecision\s+(?:between\s+\S+\s+and\s+\S+|"
+    r"|\bdecision\s+(?:by\s+[^:.;\n]{1,80}:\s+(?:whether|which)\s+\w+|"
+    r"between\s+\S+\s+and\s+\S+|"
     r"(?:(?:about|on)\s+)?(?:whether|which)\s+\w+|"
     r"(?:about|on)\s+(?:the|a|an|our)\s+\w+)",
     re.IGNORECASE,
@@ -5959,6 +5963,17 @@ def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,
     # The item's own key is not something it waits on: `record_blocker_dependencies` skips it.
     if any(keys.resolve_item(db, token) not in (None, item.id) for token in named):
         return
+    own = [t for t in named if keys.resolve_item(db, t) == item.id]
+    if own and len(own) == len(named) and not person_wait:
+        raise Refused(
+            409,
+            f"{item.key}: a blocker must name what it waits on, and {item.key} cannot wait on "
+            "itself — name another item key, a person or a decision and the step they take, "
+            "file a typed wait (status=blocked with a wait:* tag), or file a blocking fix "
+            "(create_item kind=fix, blocks=<this item>). Nothing was written.",
+            rule_id=BLOCKER_MUST_NAME_RULE,
+            hint="an item cannot wait on itself",
+        )
     if person_wait:
         raise Refused(
             409,
@@ -5969,6 +5984,7 @@ def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,
             rule_id=BLOCKER_MUST_NAME_RULE,
             hint="say what the person does, not only that a person is needed",
         )
+    named = [t for t in named if keys.resolve_item(db, t) != item.id]
     unknown = f" ({', '.join(named)} resolve to no item)" if named else ""
     raise Refused(
         409,
