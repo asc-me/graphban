@@ -71,6 +71,9 @@ def prd_facts(db: Session, project_id: str, prd_id: str) -> dict:
         # The specs this PRD's approvals relied on and produced (GRPH-3261). A cited
         # idea was never linked, so it is not here: citing is not relying.
         "specs": documents_svc.specs_for_prd(db, prd.id, prd.project_id),
+        # Live drafts this PRD holds now (GRPH-3273). `specs` is only what an approval
+        # recorded, so a draft before approval is not in that list.
+        "drafts": documents_svc.drafts_for_prd(db, prd),
     }
 
 
@@ -144,16 +147,19 @@ def _stack_reader_view(db: Session, project_id: str, doc_id: str) -> dict:
     digest = got.get("content_hash") or content_hash(body)
     history = [{"id": documents_svc.STACK_SLUG, "version": 0, "content_hash": digest,
                 "created_by": "", "current": generated, "status": "generated",
-                "spec_version": ""}]
+                "spec_version": "", "version_state": ""}]
     history.extend({"id": r.id, "version": r.version, "content_hash": r.content_hash,
                     "created_by": r.created_by, "current": (not generated and r.id == got["id"]),
                     "status": r.status,
-                    "spec_version": documents_svc.spec_label(r)} for r in rows)
+                    "spec_version": documents_svc.spec_label(r),
+                    "version_state": documents_svc.reader_version_state(r)} for r in rows)
+    shown = None if generated else next((r for r in rows if r.id == got["id"]), None)
     return {
         "id": got["id"], "kind": documents_svc.SYSTEM_SPEC, "title": got.get("title") or "Stack map",
         "version": got.get("version") or 0,
         "status": "generated" if generated else got.get("status"),
         "spec_version": "" if generated else (got.get("spec_version") or ""),
+        "version_state": "" if generated or shown is None else documents_svc.reader_version_state(shown),
         "prd_id": None, "slug": documents_svc.STACK_SLUG,
         "content_hash": digest, "created_by": got.get("created_by") or "",
         "sections": [{"heading": c.get("heading") or "", "text": c.get("text") or ""}
@@ -203,6 +209,8 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
         # row counter. Other kinds carry their row status and an empty spec number.
         "status": doc.status,
         "spec_version": documents_svc.spec_label(doc) if spec else "",
+        **({"version_state": documents_svc.reader_version_state(doc),
+            "slug": doc.slug} if spec else {}),
         "prd_id": doc.prd_id,
         "content_hash": doc.content_hash, "created_by": doc.created_by,
         **accepted,
@@ -212,7 +220,9 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
         "history": [{"id": r.id, "version": r.version, "content_hash": r.content_hash,
                      "created_by": r.created_by, "current": r.id == newest,
                      "status": r.status,
-                     "spec_version": documents_svc.spec_label(r) if spec else ""}
+                     "spec_version": documents_svc.spec_label(r) if spec else "",
+                     **({"version_state": documents_svc.reader_version_state(r),
+                         "prd_id": r.prd_id} if spec else {})}
                     for r in rows],
         # GRPH-3008: the same `cited_by` list `get_document` returns; null while not built.
         **citations_svc.cited_by_document(db, doc),

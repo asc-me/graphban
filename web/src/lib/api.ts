@@ -1623,6 +1623,12 @@ export const api = {
   specDocument: (projectId: string, docId: string) =>
     request<SpecReferenceDocument>(
       `/specs/documents/${encodeURIComponent(docId)}?project_id=${encodeURIComponent(projectId)}`),
+  /** Accept a system-spec idea as built, as the signed-in person (GRPH-3269). */
+  acceptSpec: (projectId: string, slug: string, commit: string) =>
+    request<unknown>("/specs/accept", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId, slug, commit }),
+    }),
   /** Start a user flow, logic flow or architecture diagram from a mind map branch or a board
    *  section (GRPH-3255). The reply is the new idea, which cites the source document; the
    *  source is read, never written. Same write permission as saving an idea. */
@@ -1638,6 +1644,18 @@ export const api = {
     request<SpecIdeaWrite>("/specs/ideas", {
       method: "PUT",
       body: JSON.stringify({ project_id: projectId, ...body }),
+    }),
+  /** Save a system-spec draft of one PRD as the signed-in person (GRPH-3273). */
+  putDraft: (projectId: string, body: { slug: string; title: string; body: string; prd_id: string; base: string }) =>
+    request<SpecIdeaWrite>("/specs/drafts", {
+      method: "PUT",
+      body: JSON.stringify({ project_id: projectId, ...body }),
+    }),
+  /** Link an idea to a PRD as the signed-in person (GRPH-3273): it becomes a draft. */
+  linkSpec: (projectId: string, slug: string, prdId: string) =>
+    request<SpecIdeaWrite>("/specs/link", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId, slug, prd_id: prdId }),
     }),
   /** The contract on one project link, as `get_contract` returns it. Either end may read it. */
   linkContract: (linkId: string) =>
@@ -2348,6 +2366,16 @@ export interface SpecPrdFacts {
   design_set: SpecDesignSet | null;
   /** The spec versions this PRD's approval produced or relied on (GRPH-3261). */
   specs?: SpecPrdSpec[];
+  /** Newest live draft of each spec this PRD currently holds (GRPH-3273). Empty: none. */
+  drafts?: SpecPrdDraft[];
+}
+
+export interface SpecPrdDraft {
+  id: string;
+  slug: string;
+  title: string;
+  spec_version: string;
+  base: string | null;
 }
 
 export interface SpecPrdSpec {
@@ -2362,6 +2390,11 @@ export interface SpecPrdSpec {
   live: boolean;
   /** State of `version`: approved, live or superseded. Empty when unread. */
   version_state: "approved" | "live" | "superseded" | "";
+  /** Set when the Stack map this PRD cited was not fresh at approval: `stale` (last snapshot
+   *  used) or `none` (no snapshot existed, and `version` is null). */
+  stack_state?: "stale" | "none" | "";
+  /** Document id of the recorded locked version, when the home project can be read. */
+  id?: string | null;
 }
 
 export interface SpecScreen {
@@ -2474,11 +2507,13 @@ export interface SpecReferenceDocument {
   body_state: SpecBodyState;
   body: string | null;
   history: { id: string; version: number; content_hash: string; created_by: string; current: boolean;
-             status?: string; spec_version?: string }[];
+             status?: string; spec_version?: string; version_state?: string; prd_id?: string | null }[];
   /** GRPH-3261: a system spec's lifecycle — `idea`, `draft` or `approved` (locked) — its
    *  `major.minor` number, and the PRD it belongs to. Older servers leave them out. */
   status?: string;
   spec_version?: string;
+  /** GRPH-3273: idea, draft, approved, live or superseded, from the server. */
+  version_state?: string;
   prd_id?: string | null;
   /** GRPH-3008: what cites this document (any version). Null while the citation table is not
    *  built. Older servers leave both out. */
