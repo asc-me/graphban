@@ -207,7 +207,9 @@ def merge(request_id: str, body: RequestMergeIn, db: Session = Depends(get_db), 
 def decline(request_id: str, body: RequestDeclineIn | None = None, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _writable(db, user, request_id)
     req = _action(db, req_svc.decline_request, request_id, reason=(body.reason if body else ""), actor=user)
-    return _out(db, req, _last_action_id(db, req))
+    out = _out(db, req, _last_action_id(db, req))
+    out.notified = getattr(req, "notified", None)
+    return out
 
 
 @router.post("/{request_id}/snooze", response_model=RequestOut)
