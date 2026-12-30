@@ -512,6 +512,7 @@ def _project_sync_flush_pass() -> int:
     """One outbox drain, session included. Runs inside a worker thread (GRPH-535)."""
     from datetime import datetime, timezone
 
+    from app.services import box_push
     from app.services import project_sync_flush as flush
     from app.services import stack_publish
 
@@ -520,6 +521,8 @@ def _project_sync_flush_pass() -> int:
         sent = flush.flush_once(db, now=datetime.now(timezone.utc))
         # The stack report rides the running sync too (GRPH-3193): only the report, never
         # the code graph, specs or digests. It never raises.
+        # The box push (at most hourly) tells the box what the console advertises (GRPH-3407).
+        box_push.push_due(db)
         stack_publish.send_due(db)
         return sent
     finally:

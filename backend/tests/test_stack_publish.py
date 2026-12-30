@@ -293,6 +293,7 @@ def test_every_accepted_state_passes_the_console_validation(db):
 # ---- S2: sent on the normal sync (GRPH-3182) ---------------------------------------------
 
 _CONSOLE = "https://console.example"
+_ALL_SCAN_CAPS = ("scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection")
 
 
 class _FakeConsole:
@@ -303,11 +304,19 @@ class _FakeConsole:
         self.stack = (200, {"ok": True})
         self.sent: list[tuple[str, dict, int]] = []
         self.other: list[str] = []
+        self.boxes: list[dict] = []
+        self.box = (200, {"record": "box_push", "capabilities": list(_ALL_SCAN_CAPS)})
 
     def post(self, url, json=None, content=None, headers=None, timeout=None, **kw):
         import httpx
 
         req = httpx.Request("POST", url)
+        if url.endswith("/api/sync/box-push"):
+            self.boxes.append(json)
+            if isinstance(self.box, Exception):
+                raise self.box
+            code, body = self.box
+            return httpx.Response(code, json=body, request=req)
         if not url.endswith(pub.STACK_PATH):
             self.other.append(url)
             return httpx.Response(200, json={}, request=req)
@@ -491,7 +500,7 @@ def _fresh_receipt():
     box_push.reset_refusal()
 
 
-def _receipt(caps):
+def _receipt(caps, db):
     """Feed the box a box-push receipt listing `caps`, as `push_box_view` does."""
     from app.services import box_push
 
@@ -499,7 +508,7 @@ def _receipt(caps):
         def json(self):
             return {"record": "box_push", "capabilities": list(caps)}
 
-    box_push._read_receipt(R())
+    box_push._read_receipt(R(), db)
 
 
 def _record_repo_categories(db):
@@ -521,7 +530,7 @@ def _repo(doc):
 
 def test_a_box_sends_only_the_category_whose_capability_it_has_seen(db):
     _record_repo_categories(db)
-    _receipt(["scan_secrets"])
+    _receipt(["scan_secrets"], db)
     doc = pub.build_report(db, "core", head_sha="h1")
     repo = _repo(doc)
     assert set(repo) == {"head_sha", "categories"}
@@ -536,7 +545,7 @@ def test_a_box_sends_only_the_category_whose_capability_it_has_seen(db):
 def test_a_box_that_has_seen_no_capability_sends_no_repository_and_is_accepted(
         mapped, console):
     _record_repo_categories(mapped)
-    _receipt(["box_build"])  # a receipt, just not one naming any scan category
+    _receipt(["box_build"], mapped)  # a receipt, just not one naming any scan category
     out = _sync(mapped)
     assert out["core"]["stack"]["status"] == "sent"
     body = next(b for c, b, _ in console.sent if c == "c1")
@@ -551,7 +560,7 @@ def test_each_advertised_category_is_sent_as_it_is_and_one_with_no_record_is_omi
                        "sub_result": "encryption"}])
     _record(db, scanner_id="branch-protection", category="branch_protection", path=".",
             result="not_applicable")
-    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"])
+    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"], db)
     repo = _repo(pub.build_report(db, "core", head_sha="h1"))
     cats = repo["categories"]
     # No secrets record: omitted, never null.
@@ -574,7 +583,7 @@ def test_each_advertised_category_is_sent_as_it_is_and_one_with_no_record_is_omi
 def test_an_unread_config_sub_result_is_sent_as_not_read_never_clean(db):
     _record(db, scanner_id="checkov", category="config", path=".",
             sub_results={"settings": "complete"})
-    _receipt(["scan_config"])
+    _receipt(["scan_config"], db)
     subs = _repo(pub.build_report(db, "core", head_sha="h1"))["categories"]["config"]["sub_results"]
     assert subs["settings"]["state"] == "clean_at_sha"
     assert subs["encryption"]["state"] == "not_read"
@@ -582,7 +591,7 @@ def test_an_unread_config_sub_result_is_sent_as_not_read_never_clean(db):
 
 
 def test_nothing_recorded_for_an_advertised_category_sends_no_repository(db):
-    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"])
+    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"], db)
     doc = pub.build_report(db, "core", head_sha="h1")
     assert doc is not None and "repository" not in doc["health"]
 
@@ -592,7 +601,7 @@ def test_the_new_categories_appear_only_in_health_repository(db):
             result="complete", findings=[{"severity": "high", "summary": "s"}])
     _record_repo_categories(db)
     without = pub.build_report(db, "core", head_sha="h1")
-    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"])
+    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"], db)
     with_ = pub.build_report(db, "core", head_sha="h1")
     assert set(_repo(with_)["categories"]) == set(pub.REPOSITORY_CATEGORIES)
     assert with_["health"]["components"] == without["health"]["components"]
@@ -606,9 +615,9 @@ def test_the_new_categories_appear_only_in_health_repository(db):
 
 def test_a_later_receipt_without_the_capability_stops_sending_it(db):
     _record_repo_categories(db)
-    _receipt(["scan_secrets"])
+    _receipt(["scan_secrets"], db)
     assert "secrets" in _repo(pub.build_report(db, "core", head_sha="h1"))["categories"]
-    _receipt([])
+    _receipt([], db)
     assert "repository" not in pub.build_report(db, "core", head_sha="h1")["health"]
 
 
@@ -651,7 +660,7 @@ def test_the_pushed_body_for_categories_with_findings_has_counts_and_no_finding_
     _record(mapped, scanner_id="branch-protection", category="branch_protection",
             result="complete", findings=[_finding("med")], **common)
     mapped.commit()
-    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"])
+    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"], mapped)
 
     out = _sync(mapped)
     assert out["core"]["stack"]["status"] == "sent"
@@ -864,8 +873,8 @@ def test_unchanged_passes_build_nothing_and_stay_within_five_queries(mapped, con
     assert builds == []
     assert not any("code_edges" in q or "FROM code_nodes" in q and "count(" not in q.lower()
                    for q in statements)
-    # per pass: the link and the mappings once, then at most five queries for each project
-    assert len(statements) <= 100 * (2 + 2 * 5)
+    # per pass: the link, the mappings and the advertised list once, then at most five per project
+    assert len(statements) <= 100 * (3 + 2 * 5)
 
 
 def test_a_new_scan_record_is_sent_after_five_minutes_and_ten_cause_one_build(
@@ -978,3 +987,109 @@ def test_a_normal_hourly_resend_builds_and_sends_once(mapped, console, monkeypat
         _due(mapped, 60 + i * 5 / 60, st)
     assert sorted(builds) == ["core", "side"]
     assert len(console.sent) == 2 * n
+
+
+# ---- GRPH-3407: the running sync learns what the console advertises ----------------------
+
+def _keyed(db):
+    from app.models import SyncLink
+    from app.security import secrets
+
+    link = db.get(SyncLink, "instance")
+    link.api_key_enc = secrets.encrypt("gb_key")
+    db.commit()
+
+
+def _loop(db, minutes, st):
+    from datetime import datetime, timedelta, timezone
+
+    from app.services import box_push
+
+    t0 = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+    now = t0 + timedelta(minutes=minutes)
+    box_push.push_due(db, now)
+    return pub.send_due(db, now, st)
+
+
+def test_a_receipt_read_in_one_session_builds_with_categories_in_another(db):
+    from app.db import SessionLocal
+    from app.services import box_push
+
+    _record_repo_categories(db)
+    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"], db)
+    box_push.reset_refusal()  # the module's in-memory state is gone
+    other = SessionLocal()
+    try:
+        assert box_push.scan_categories_seen(other) == frozenset(pub.REPOSITORY_CATEGORIES)
+        assert "repository" in pub.build_report(other, "core", head_sha="h1")["health"]
+    finally:
+        other.close()
+
+
+def test_the_running_sync_pushes_the_box_then_sends_the_repository(mapped, console):
+    _keyed(mapped)
+    _record_repo_categories(mapped)
+    _loop(mapped, 0, pub._Sent())
+    assert len(console.boxes) == 1
+    assert console.sent and all("repository" in b["health"] for c, b, _ in console.sent if c == "c1")
+    assert console.other == []  # no code graph, spec or digest
+
+
+def test_the_running_sync_pushes_at_most_hourly_and_a_failure_does_not_stop_the_report(
+        mapped, console):
+    import httpx
+
+    _keyed(mapped)
+    st = pub._Sent()
+    console.box = httpx.ConnectError("down")
+    _loop(mapped, 0, st)
+    assert len(console.boxes) == 1 and len(console.sent) == 2
+    _loop(mapped, 30, st)
+    assert len(console.boxes) == 1
+    console.box = (422, {"failures": []})
+    _loop(mapped, 61, st)
+    assert len(console.boxes) == 2 and len(console.sent) >= 2
+    _loop(mapped, 70, st)
+    assert len(console.boxes) == 2
+
+
+def test_the_running_sync_box_push_body_equals_the_manual_one(mapped, console):
+    from app.services import box_push, code_sync
+
+    _keyed(mapped)
+    box_push.push_due(mapped)
+    box_push.reset_refusal()
+    code_sync._push_box_on_sync(mapped, _CONSOLE, "gb_key")
+    assert len(console.boxes) == 2 and console.boxes[0] == console.boxes[1]
+    assert console.other == []
+
+
+def test_a_newly_advertised_category_is_sent_after_the_five_minute_limit(mapped, console):
+    _keyed(mapped)
+    _record_repo_categories(mapped)
+    console.box = (200, {"capabilities": []})
+    st = pub._Sent()
+    _loop(mapped, 0, st)
+    assert all("repository" not in b["health"] for _, b, _ in console.sent)
+    n = len(console.sent)
+    console.box = (200, {"capabilities": ["scan_secrets"]})
+    _loop(mapped, 61, st)  # the box push runs; the new list moves the marker
+    assert len(console.sent) > n
+    assert all("repository" in b["health"] for c, b, _ in console.sent[n:] if c == "c1")
+
+
+def test_a_dropped_category_an_unlink_and_a_new_console_stop_it_being_sent(mapped):
+    from app.services import box_push, code_sync
+
+    for change in ("drop", "unlink", "relink"):
+        _record_repo_categories(mapped)
+        _receipt(["scan_secrets"], mapped)
+        assert box_push.scan_categories_seen(mapped) == {"secrets"}
+        if change == "drop":
+            _receipt([], mapped)
+        elif change == "unlink":
+            code_sync.clear_link(mapped)
+        else:
+            code_sync.set_link(mapped, cloud_url="https://other.example", api_key="k2")
+        assert box_push.scan_categories_seen(mapped) == frozenset()
+        assert "repository" not in pub.build_report(mapped, "core", head_sha="h1")["health"]

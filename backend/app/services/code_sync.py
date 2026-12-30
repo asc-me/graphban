@@ -74,6 +74,7 @@ def set_link(db: Session, *, cloud_url: str, api_key: str, org: str = "") -> Syn
         link.api_key_enc = secrets.encrypt(api_key)
     link.org = org.strip()
     link.linked_at = utcnow()
+    link.scan_categories = ""  # a new link has not been told what its console advertises
     db.commit()
     db.refresh(link)
     _reset_org_cache()
@@ -93,6 +94,7 @@ def clear_link(db: Session) -> None:
         link.api_key_enc = ""
         link.org = ""
         link.linked_at = None
+        link.scan_categories = ""
         db.commit()
     _reset_org_cache()
     from app.services import sync_storage

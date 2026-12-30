@@ -97,7 +97,6 @@ SCAN_CATEGORY_CAPABILITIES = {
     "config": "scan_config",
     "branch_protection": "scan_branch_protection",
 }
-_scan_categories_seen: frozenset[str] = frozenset()
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
@@ -121,8 +120,8 @@ def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
     global _work_summary_seen, _work_summary_v2_seen, _rule_level_seen, _proposal_item_seen
-    global _scan_categories_seen
-    _scan_categories_seen = frozenset()
+    global _last_sync_push
+    _last_sync_push = None
     _rule_level_seen = False
     _proposal_item_seen = False
     _refused_key = None
@@ -450,17 +449,17 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
         return {"pushed": False, "refused": True, "failures": failures}
     resp.raise_for_status()
     _refused_key = None
-    _read_receipt(resp)
+    _read_receipt(resp, db)
     return {"pushed": True, "projects": [p["project"] for p in body["projects"]],
             "idempotency_key": key}
 
 
-def _read_receipt(resp: object) -> None:
+def _read_receipt(resp: object, db: Session | None = None) -> None:
     """Note whether the receipt's `capabilities` names `box_build`, `assignable_self`,
     `work_summary`, `work_summary_v2`, `rule_level`, `proposal_item_id` and each
     `scan_<category>`."""
     global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
-    global _rule_level_seen, _proposal_item_seen, _scan_categories_seen
+    global _rule_level_seen, _proposal_item_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -473,8 +472,23 @@ def _read_receipt(resp: object) -> None:
     _work_summary_v2_seen = listed and WORK_SUMMARY_V2_CAPABILITY in caps
     _rule_level_seen = listed and RULE_LEVEL_CAPABILITY in caps
     _proposal_item_seen = listed and PROPOSAL_ITEM_CAPABILITY in caps
-    _scan_categories_seen = frozenset(
-        cat for cat, cap in SCAN_CATEGORY_CAPABILITIES.items() if listed and cap in caps)
+    if db is not None:
+        _store_scan_categories(db, frozenset(
+            cat for cat, cap in SCAN_CATEGORY_CAPABILITIES.items() if listed and cap in caps))
+
+
+def _store_scan_categories(db: Session, cats: frozenset[str]) -> None:
+    """Keep the advertised categories on the link row (GRPH-3407): every process reads it."""
+    from app.models import SyncLink
+
+    link = db.get(SyncLink, "instance")
+    if link is None:
+        link = SyncLink(id="instance")  # an env link has no row until now
+        db.add(link)
+    value = ",".join(sorted(cats))
+    if link.scan_categories != value or link in db.new:
+        link.scan_categories = value
+        db.commit()
 
 
 def assignable_self_seen() -> bool:
@@ -482,10 +496,42 @@ def assignable_self_seen() -> bool:
     return _assignable_self_seen
 
 
-def scan_categories_seen() -> frozenset[str]:
+def scan_categories_seen(db: Session) -> frozenset[str]:
     """The repository-wide scan categories whose `scan_<category>` capability the latest
-    box-push receipt listed. Until a receipt lists one, the stack report omits it."""
-    return _scan_categories_seen
+    box-push receipt listed, read from the link row. Until a receipt lists one, the stack
+    report omits it."""
+    from app.models import SyncLink
+
+    link = db.get(SyncLink, "instance")  # the identity map answers when it is loaded
+    raw = link.scan_categories if link is not None else ""
+    return frozenset(c for c in raw.split(",") if c in SCAN_CATEGORY_CAPABILITIES)
+
+
+#: The running sync makes the box push at most this often.
+SYNC_PUSH_SECONDS = 3600
+_last_sync_push: datetime | None = None
+
+
+def push_due(db: Session, now: datetime | None = None) -> dict | None:
+    """The box push from the running sync (GRPH-3407): the same body a manual sync sends,
+    at most once an hour, so a linked box learns what its console advertises. Nothing else
+    rides it. Never raises; a refused or failed push is retried an hour on."""
+    global _last_sync_push
+    from app.services import code_sync
+
+    now = now or datetime.now(timezone.utc)
+    if _last_sync_push is not None and now < _last_sync_push + timedelta(seconds=SYNC_PUSH_SECONDS):
+        return None
+    try:
+        creds = code_sync.cloud_credentials(db)
+        if creds is None:
+            return None
+        _last_sync_push = now
+        return push_box_view(db, cloud_url=creds[0], api_key=creds[1])
+    except Exception as e:  # noqa: BLE001 — never stops the stack report
+        db.rollback()
+        logger.warning("box push from the running sync failed: %s", e)
+        return {"pushed": False, "error": f"{type(e).__name__}: {e}"}
 
 
 def proposal_item_seen() -> bool:
