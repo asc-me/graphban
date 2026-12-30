@@ -58,3 +58,34 @@ def test_a_run_key_cannot_open_another_run(client, env):
     r = client.post(f"/api/bench/runs?project_id={out['project_id']}",
                     headers={"X-API-Key": out["api_key"]}, json={**IDENT, "tasks": TASKS})
     assert r.status_code in (401, 403), r.text
+
+
+def _mint(client, auth, *, project_id, scopes):
+    return client.post("/api/api-keys", headers=auth,
+                       json={"name": "bounded", "scopes": scopes, "project_id": project_id}
+                       ).json()["plaintext"]
+
+
+def test_a_key_pinned_to_one_project_cannot_open_a_run_on_another(client, auth, env):
+    """Reach is the asking key's, not the person's. The owner can write both."""
+    other = client.post("/api/projects", json={"name": "BenchOther"}, headers=auth).json()["id"]
+    pinned = _mint(client, auth, project_id=env["proj"], scopes=["read", "write"])
+    refused = _open(client, other, {"X-API-Key": pinned})
+    assert refused.status_code == 404, refused.text
+    home = _open(client, env["proj"], {"X-API-Key": pinned})
+    assert home.status_code == 200, home.text
+
+
+def test_an_unscoped_key_still_opens_on_a_project_its_owner_can_write(client, auth, env):
+    other = client.post("/api/projects", json={"name": "BenchElsewhere"}, headers=auth).json()["id"]
+    r = _open(client, other, env["h"])
+    assert r.status_code == 200, r.text
+
+
+def test_a_write_only_key_mints_a_run_key_without_read(client, auth, env):
+    write_only = _mint(client, auth, project_id=env["proj"], scopes=["write"])
+    r = _open(client, env["proj"], {"X-API-Key": write_only})
+    assert r.status_code == 200, r.text
+    minted = set(_row(r.json()["api_key"]).scopes)
+    assert minted <= {"write"}
+    assert "read" not in minted

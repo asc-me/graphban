@@ -71,13 +71,15 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict, asking_k
 
     owner = (None, None, None)
     if asking_key is not None:
-        # The run's key is bounded by the key that asked: its owner, its scopes, its end.
+        # The run is bounded by the key that asked, not by the person who owns it.
+        # `can_write` on the person lets a key pinned to A open a run on B whenever
+        # that person can write both. `key_writable_ids` is the key's own reach.
         if asking_key.origin == "bench":
             raise AttemptRefused("a bench run's key cannot open another bench run", status=403)
         if "write" not in (asking_key.scopes or []):
             raise AttemptRefused("opening a bench run needs the write scope", status=403)
         from app.security import authz
-        if not authz.can_write(db, asking_key.user_id, project_id):
+        if project_id not in authz.key_writable_ids(db, asking_key):
             raise AttemptRefused("project not found", status=404)
         try:
             owner = fleet_svc._fleet_mint_owner(asking_key)
@@ -164,8 +166,14 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict, asking_k
     # project, so the caller's source-project key cannot register children here. Plaintext is
     # returned once; it is revoked when the run's result is posted and expires in a day anyway.
     from app.security import apikey as apikey_svc
+    # A run key's usual scopes are read and write, cut to what the asking key holds.
+    # A write-only key must not mint one that can also read.
+    scopes = ["read", "write"]
+    if asking_key is not None:
+        held = set(asking_key.scopes or [])
+        scopes = [s for s in scopes if s in held]
     _row, api_key = apikey_svc.generate_api_key(
-        db, user_id, f"bench run {run.id}", scopes=["read", "write"], project_id=scratch.id,
+        db, user_id, f"bench run {run.id}", scopes=scopes, project_id=scratch.id,
         expires_in_days=1, origin="bench", commit=False,
         owner_kind=owner[0] or "person", owner_id=owner[1] or user_id, session_id=owner[2])
     if asking_key is not None:
