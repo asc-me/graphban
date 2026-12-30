@@ -68,7 +68,8 @@ def test_request_puts_a_row_on_receiving_triage_and_alerts_at_request_time(world
     assert row["to"]["title"] == b.title
     assert "title" not in row["from"]  # a pending link shares no far-side title
     assert feed["failed_sources"] == []
-    assert feed["counts"]["requests"] >= 1 and feed["counts"]["all"] >= 1
+    assert row["view"] == "needs_you"  # a link request is a person's to decide (GRPH-3344)
+    assert feed["counts"]["needs_you"] >= 1 and feed["counts"]["all"] >= 1
 
     # The requesting project's Triage does not carry the receiving project's decision.
     assert all(r["id"] != link.id for r in triage_svc.feed(db, "pa")["rows"])
@@ -138,11 +139,11 @@ def test_waiting_and_held_counts_include_pending_links_and_move_on_a_decision(wo
     db, a, b = world
     link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
     triage_svc.forget_held_waiting("pb")
-    page = triage_svc.feed(db, "pb")["counts"]["all"]
+    page = triage_svc.feed(db, "pb")["counts"]["needs_you"]
     assert triage_svc.waiting_count(db, "pb") == page
     assert triage_svc.held_waiting_count(db, "pb") == page
     L.accept_prd_link(db, _b(), link.id)
-    assert triage_svc.held_waiting_count(db, "pb") == triage_svc.feed(db, "pb")["counts"]["all"]
+    assert triage_svc.held_waiting_count(db, "pb") == triage_svc.feed(db, "pb")["counts"]["needs_you"]
 
 
 def _sign_in(client, db, uid, access):

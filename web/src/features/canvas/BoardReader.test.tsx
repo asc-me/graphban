@@ -1,11 +1,13 @@
 /** GRPH-3255 — a freeform board read as notes, named sections and drawing. Notes drag in
- *  the reader (saving positions is GRPH-3256); a section opens to fill the view and can
- *  start a flow. The dispatch test renders `Markdown` itself. */
+ *  the reader; a caller that owns the document text saves the position through `onMove`
+ *  (GRPH-3256). A section opens to fill the view and can start a flow. The dispatch test
+ *  renders `Markdown` itself. */
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { BoardReader } from "@/features/canvas/BoardReader";
+import { moveNote } from "@/lib/canvas";
 import { Markdown, type SketchScene } from "@/lib/markdown";
 
 vi.mock("@/lib/queries", async (importOriginal) => {
@@ -121,6 +123,42 @@ describe("GRPH-3255: a board's sections and notes", () => {
   });
 });
 
+describe("GRPH-3256: a drag writes through when the caller owns the text", () => {
+  const drag = (el: Element) => {
+    fireEvent.pointerDown(el, { clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(el, { clientX: 25, clientY: 4, pointerId: 1 });
+    fireEvent.pointerUp(el, { clientX: 25, clientY: 4, pointerId: 1 });
+  };
+
+  it("onMove receives the note's new position; the text stays the source until the caller writes it", () => {
+    const onMove = vi.fn();
+    const { container } = render(<BoardReader scene={SCENE} onMove={onMove} />);
+    drag(container.querySelector('[data-shape-id="t1"]')!);
+    expect(onMove).toHaveBeenCalledWith("t1", 45, 24);
+    // No reader-local copy: until the caller writes the text and hands back the moved
+    // scene, the drawing stays where the text says.
+    expect(container.querySelector('[data-shape-id="t1"] text')!.getAttribute("x")).toBe("60");
+  });
+
+  it("the moved scene the caller writes back draws the note where it was left", () => {
+    const { container, rerender } = render(<BoardReader scene={SCENE} onMove={vi.fn()} />);
+    drag(container.querySelector('[data-shape-id="t1"]')!);
+    rerender(<BoardReader scene={moveNote(SCENE, "t1", 45, 24)} onMove={vi.fn()} />);
+    const text = container.querySelector('[data-shape-id="t1"] text')!;
+    expect(text.getAttribute("x")).toBe("85"); // 45 + 80/2
+    expect(text.getAttribute("y")).toBe("34"); // 24 + 20/2
+  });
+
+  it("only notes write through; a section, an ellipse and drawing call nothing", () => {
+    const onMove = vi.fn();
+    const { container } = render(<BoardReader scene={SCENE} onMove={onMove} />);
+    drag(container.querySelector('[data-shape-id="sec"]')!);
+    drag(container.querySelector('[data-shape-id="e1"]')!);
+    drag(container.querySelector('[data-shape-id="f1"]')!);
+    expect(onMove).not.toHaveBeenCalled();
+  });
+});
+
 describe("GRPH-3255: the fence reaches the reader", () => {
   it("Markdown draws a read-only sketch fence with the board reader", () => {
     render(<Markdown source={"```sketch\n" + JSON.stringify(SCENE) + "\n```"} />);
@@ -140,4 +178,73 @@ describe("GRPH-3255: the fence reaches the reader", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Onboarding" }));
     expect(screen.getByTestId("start-flow")).toBeTruthy();
   });
+});
+
+describe("GRPH-3256: a reader that cannot save offers no drag; collected moves report the scene", () => {
+  const drag = (el: Element, dx = 25, dy = 4) => {
+    fireEvent.pointerDown(el, { clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(el, { clientX: dx, clientY: dy, pointerId: 1 });
+    fireEvent.pointerUp(el, { clientX: dx, clientY: dy, pointerId: 1 });
+  };
+
+  it("noDrag: a note does not move and nothing is reported", () => {
+    const onMoved = vi.fn();
+    const { container } = render(<BoardReader scene={SCENE} noDrag onMoved={onMoved} />);
+    drag(container.querySelector('[data-shape-id="t1"]')!);
+    expect(container.querySelector('[data-shape-id="t1"] text')!.getAttribute("x")).toBe("60");
+    expect(onMoved).not.toHaveBeenCalled();
+  });
+
+  it("onMoved reports the scene with every reader-local move applied, drag by drag", () => {
+    const onMoved = vi.fn();
+    const { container } = render(<BoardReader scene={SCENE} onMoved={onMoved} />);
+    drag(container.querySelector('[data-shape-id="t1"]')!);
+    expect(onMoved).toHaveBeenCalledTimes(1);
+    expect((onMoved.mock.calls[0][0] as SketchScene).shapes.find((s) => s.id === "t1")).toMatchObject({ x: 45, y: 24 });
+    drag(container.querySelector('[data-shape-id="t2"]')!, 10, 0);
+    expect(onMoved).toHaveBeenCalledTimes(2);
+    const scene = onMoved.mock.calls[1][0] as SketchScene;
+    expect(scene.shapes.find((s) => s.id === "t1")).toMatchObject({ x: 45, y: 24 });
+    expect(scene.shapes.find((s) => s.id === "t2")).toMatchObject({ x: 260, y: 20 });
+    // The drawing keeps the moves reader-locally while the caller collects them.
+    expect(container.querySelector('[data-shape-id="t1"] text')!.getAttribute("x")).toBe("85");
+  });
+
+  it("Markdown boardMoves='off' reaches the board: no drag", () => {
+    const { container } = render(
+      <Markdown source={"```sketch\n" + JSON.stringify(SCENE) + "\n```"} boardMoves="off" />,
+    );
+    drag(container.querySelector('[data-shape-id="t1"]')!);
+    expect(container.querySelector('[data-shape-id="t1"] text')!.getAttribute("x")).toBe("60");
+  });
+
+  it("Markdown boardMoves callback receives the fence's diagram index and moved scene", () => {
+    const onMoved = vi.fn();
+    const source = "```ts\nconst a = 1;\n```\n\n```sketch\n" + JSON.stringify(SCENE) + "\n```";
+    const { container } = render(<Markdown source={source} boardMoves={onMoved} />);
+    drag(container.querySelector('[data-shape-id="t1"]')!);
+    expect(onMoved).toHaveBeenCalledTimes(1);
+    expect(onMoved.mock.calls[0][0]).toBe(0); // the ts fence is not a diagram
+    expect((onMoved.mock.calls[0][1] as SketchScene).shapes.find((s) => s.id === "t1")).toMatchObject({ x: 45, y: 24 });
+  });
+
+  it("two sketch fences report their own diagram indices", () => {
+    const onMoved = vi.fn();
+    const fence = "```sketch\n" + JSON.stringify(SCENE) + "\n```";
+    const { container } = render(<Markdown source={fence + "\n\n" + fence} boardMoves={onMoved} />);
+    const boards = container.querySelectorAll('[data-testid="board-reader"]');
+    drag(boards[1].querySelector('[data-shape-id="t1"]')!);
+    expect(onMoved).toHaveBeenCalledTimes(1);
+    expect(onMoved.mock.calls[0][0]).toBe(1);
+  });
+
+  it("a mermaid fence before the sketch counts toward the diagram index", async () => {
+    const onMoved = vi.fn();
+    const source = "```mermaid\nflowchart LR\n  A[A] --> B[B]\n```\n\n```sketch\n" + JSON.stringify(SCENE) + "\n```";
+    const { container } = render(<Markdown source={source} boardMoves={onMoved} />);
+    await screen.findByTestId("diagram-canvas", {}, { timeout: 15000 });
+    drag(container.querySelector('[data-shape-id="t1"]')!);
+    expect(onMoved).toHaveBeenCalledTimes(1);
+    expect(onMoved.mock.calls[0][0]).toBe(1);
+  }, 20000);
 });

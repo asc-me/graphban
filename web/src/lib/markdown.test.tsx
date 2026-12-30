@@ -23,6 +23,7 @@ import {
   diagramCitationTokens,
   documentCitationTokens,
   extractCitationTokens,
+  proseCitationTokens,
   parseSketch,
   sectionAnchor,
   serialiseSketch,
@@ -1256,6 +1257,25 @@ describe("GRPH-3237 a diagram the canvas cannot read", () => {
     expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
     expect(screen.queryByTestId("diagram-canvas-reason")).toBeNull();
   });
+
+  it("GRPH-3369: says a state diagram's flows and groups are not shown", async () => {
+    const source = [
+      "```mermaid",
+      "stateDiagram-v2",
+      "  [*] --> Ready",
+      "  Ready --> Held: claim",
+      '  %% group live "Live": Ready, Held',
+      '  %% flow "Claim"',
+      "  %%   1. Ready > Held: An agent claims it",
+      "```",
+    ].join("\n");
+    render(<Markdown source={source} />);
+    await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    expect(screen.getByTestId("diagram-canvas-reason").textContent).toBe(
+      "Drawn by Mermaid: flows and groups are not shown for stateDiagram-v2 diagrams.",
+    );
+    expect(screen.queryByTestId("diagram-canvas")).toBeNull();
+  });
 });
 
 describe("GRPH-3238 canvas groups", () => {
@@ -1514,5 +1534,59 @@ describe("GRPH-3303 tables, quotes, deep headings and nested lists", () => {
     expect(container.querySelector("td a[data-citation='@item:GRPH-1']")).not.toBeNull();
     expect(container.querySelector("blockquote a[data-citation='@doc:DOC-7']")).not.toBeNull();
     expect(container.querySelector("li ul li a[data-citation='@code:web/src/App.tsx']")).not.toBeNull();
+  });
+});
+
+describe("GRPH-3264 @spec: citations", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("reads a local and a cross-project spec token, with the sentence's full stop left out", () => {
+    expect(extractCitationTokens("@spec:auth-flow@1.0 and @spec:WA/auth-flow@2.1")).toEqual([
+      "@spec:auth-flow@1.0",
+      "@spec:WA/auth-flow@2.1",
+    ]);
+    expect(proseCitationTokens("Rely on @spec:auth-flow@1.0.")).toEqual(["@spec:auth-flow@1.0"]);
+  });
+
+  it("links a resolved token in prose and in a diagram label to that exact version", async () => {
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    vi.spyOn(api, "resolveDiagramCitations").mockResolvedValue({
+      citations: [
+        { token: "@spec:auth-flow@1.0", status: "resolved", reason: "", spec: { id: "DOC-lock1", project: "GRPH" } },
+        { token: "@spec:WA/auth-flow@2.0", status: "resolved", reason: "", spec: { id: "DOC-web2", project: "WA" } },
+      ],
+    });
+    const { container } = renderDocument(
+      ["Rely on @spec:auth-flow@1.0.", "", citedSketch("Web @spec:WA/auth-flow@2.0")].join("\n"),
+    );
+    const prose = () => container.querySelector('a[data-citation="@spec:auth-flow@1.0"]')!;
+    const drawn = () => container.querySelector('a[data-citation="@spec:WA/auth-flow@2.0"]')!;
+    await waitFor(() => expect(prose().getAttribute("data-citation-state")).toBe("resolved"));
+    await waitFor(() => expect(drawn().getAttribute("data-citation-state")).toBe("resolved"));
+    expect(prose().getAttribute("href")).toBe("/p/GRPH/prds/documents/DOC-lock1");
+    expect(drawn().getAttribute("href")).toBe("/p/WA/prds/documents/DOC-web2");
+  });
+
+  it("draws a missing version as unresolved with its reason, in prose and in a diagram", async () => {
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    vi.spyOn(api, "resolveDiagramCitations").mockResolvedValue({
+      citations: [
+        { token: "@spec:auth-flow@9.9", status: "unresolved", reason: "no such version" },
+        { token: "@spec:WA/auth-flow@1.0", status: "unresolved", reason: "no link to that project" },
+      ],
+    });
+    const { container } = renderDocument(
+      ["Rely on @spec:auth-flow@9.9.", "", citedSketch("Web @spec:WA/auth-flow@1.0")].join("\n"),
+    );
+    const prose = () => container.querySelector('a[data-citation="@spec:auth-flow@9.9"]')!;
+    const drawn = () => container.querySelector('a[data-citation="@spec:WA/auth-flow@1.0"]')!;
+    await waitFor(() => expect(prose().getAttribute("data-citation-state")).toBe("unresolved"));
+    await waitFor(() => expect(drawn().getAttribute("data-citation-state")).toBe("unresolved"));
+    expect(prose().getAttribute("data-reason")).toBe("no such version");
+    expect(drawn().getAttribute("data-reason")).toBe("no link to that project");
+    expect(container.textContent).toContain("unresolved: no such version");
+    expect(container.textContent).toContain("unresolved: no link to that project");
   });
 });

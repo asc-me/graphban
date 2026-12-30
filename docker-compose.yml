@@ -101,6 +101,47 @@ services:
       # How often the leader pulls GitHub check-runs. 0 disables. A head is still
       # polled at most every 60s (GRPH-1822).
       CI_PULL_SECONDS: ${CI_PULL_SECONDS:-60}
+      # Settings the guides and quick start tell a self-hoster to put in `.env`. None was
+      # forwarded before GRPH-3370, so setting one did nothing and said nothing. Each default
+      # is the one in backend/app/config.py, so an unset (or blank) value changes nothing;
+      # tests/test_compose_settings.py holds them equal.
+      SIGNUP_MODE: ${SIGNUP_MODE:-open}
+      ALLOW_PLACEHOLDER_EMAILS: ${ALLOW_PLACEHOLDER_EMAILS:-false}
+      REQUIRE_STRONG_SECRET: ${REQUIRE_STRONG_SECRET:-false}
+      # Empty stores provider keys unencrypted.
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      # The address links in outbound mail point at. Name only: a localhost default here reads
+      # as a service this stack calls, and `gban stackmap` drew it as one.
+      APP_BASE_URL:
+      # Outbound mail. An empty SMTP_HOST sends nothing.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-Graphban <no-reply@graphban.dev>}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+      PUBLIC_SUBMIT_ENABLED: ${PUBLIC_SUBMIT_ENABLED:-true}
+      # No colon in `-`: a blank URL is how upstream feedback is turned off.
+      UPSTREAM_FEEDBACK_URL: ${UPSTREAM_FEEDBACK_URL-https://feedback.asc-me.dev/api/public/requests}
+      UPSTREAM_FEEDBACK_TOKEN: ${UPSTREAM_FEEDBACK_TOKEN:-}
+      MCP_DEFAULT_TOOL_TIERS: ${MCP_DEFAULT_TOOL_TIERS:-}
+      REQUIRED_PREDICATES: ${REQUIRED_PREDICATES:-}
+      PR_COOLDOWN_SECONDS: ${PR_COOLDOWN_SECONDS:-600}
+      # Name only: passed when set, absent when not. A blank number would stop start-up.
+      FLEET_SPEND_CAP:
+      LLM_SPAN_RETENTION_DAYS: ${LLM_SPAN_RETENTION_DAYS:-90}
+      AGENT_CALL_RETENTION_DAYS: ${AGENT_CALL_RETENTION_DAYS:-7}
+      LOG_EXPORT_SECONDS: ${LOG_EXPORT_SECONDS:-60}
+      AUTO_UPDATE_TICK_SECONDS: ${AUTO_UPDATE_TICK_SECONDS:-300}
+      # Where documents are stored; `s3` needs S3_ENDPOINT and S3_BUCKET.
+      SPEC_STORE: ${SPEC_STORE:-local}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_PREFIX: ${S3_PREFIX:-}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-${AWS_ACCESS_KEY_ID:-}}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-${AWS_SECRET_ACCESS_KEY:-}}
     volumes:
       # Drive sync target. Point SYNC_HOST_DIR at a Google Drive Desktop folder to reach Drive.
       - ${SYNC_HOST_DIR:-./sync}:/data/sync

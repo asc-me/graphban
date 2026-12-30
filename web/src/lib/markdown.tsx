@@ -59,7 +59,7 @@ import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
  *  or whose renderer fails to load shows its source and the reason — never a blank
  *  diagram. A node label in either kind, a paragraph, a list item and a heading
  *  may carry `@code:`, `@item:`, `@prd:<id>`, `@prd:<id>#<section>`, `@stack:`
- *  and `@doc:<id>` citations. Each one links to that thing. Text in a code span
+ *  `@doc:<id>` and `@spec:[<project>/]<slug>[@<version>]` citations. Each one links to that thing. Text in a code span
  *  or a non-diagram fence is never read for tokens. A verdict of unresolved is
  *  drawn as unresolved, with its reason (in a diagram, also listed above it) —
  *  never as a resolved link. A document resolves every citation, prose and
@@ -232,13 +232,13 @@ export function serialiseSketch(scene: SketchScene): string {
   return JSON.stringify({ shapes, arrows }, null, 2);
 }
 
-export type CitationKind = "code" | "item" | "prd" | "stack" | "doc";
+export type CitationKind = "code" | "item" | "prd" | "stack" | "doc" | "spec";
 
 export interface CitationToken {
   /** The token as written, including the `@kind:` prefix. */
   raw: string;
   kind: CitationKind;
-  /** Path, item id, PRD id, stack component id, or document id. */
+  /** Path, item id, PRD id, stack component id, document id, or `[<project>/]<slug>[@<version>]` for a spec. */
   target: string;
   /** Heading text after `#`, only for `@prd:`. Absent cites the whole PRD. */
   section?: string;
@@ -251,6 +251,14 @@ export interface CitationVerdict {
   reason?: string;
   /** `idea` when the cited document is a system-spec idea (GRPH-3257). */
   label?: string;
+  /** The locked spec version a `@spec:` token names: its document id and the owning project's tag (GRPH-3264). */
+  spec?: SpecTarget;
+}
+
+/** Where a resolved `@spec:` citation opens: the exact locked document, in the project that owns it. */
+export interface SpecTarget {
+  id: string;
+  project: string;
 }
 
 const UNRESOLVED_REASON: Record<CitationKind, string> = {
@@ -259,6 +267,7 @@ const UNRESOLVED_REASON: Record<CitationKind, string> = {
   prd: "renamed section",
   stack: "removed component",
   doc: "missing document",
+  spec: "missing spec version",
 };
 
 function fallbackReason(token: CitationToken): string {
@@ -267,7 +276,7 @@ function fallbackReason(token: CitationToken): string {
 }
 
 const PRD_ID = "[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*";
-const NEXT_TOKEN = "\\s+@(?:code|item|stack|prd|doc):";
+const NEXT_TOKEN = "\\s+@(?:code|item|stack|prd|doc|spec):";
 
 /**
  * Where a token is read decides where a `@prd:<id>#<section>` heading ends; the
@@ -284,7 +293,7 @@ const NEXT_TOKEN = "\\s+@(?:code|item|stack|prd|doc):";
  */
 export type CitationContext = "label" | "prose";
 
-const SIMPLE_TOKEN = "@(?:code|item|stack|doc):[^\\s\"'`[\\](){}|]+";
+const SIMPLE_TOKEN = "@(?:code|item|stack|doc|spec):[^\\s\"'`[\\](){}|]+";
 const CITATION_SOURCE: Record<CitationContext, string> = {
   label: `${SIMPLE_TOKEN}|@prd:${PRD_ID}(?:#(?:(?!${NEXT_TOKEN})[^"'[\\]|\\n])+)?`,
   prose:
@@ -304,7 +313,7 @@ function matchedRaw(re: RegExp, m: RegExpExecArray): string {
 }
 
 function tokenFromRaw(raw: string): CitationToken | null {
-  const simple = /^@(code|item|stack|doc):(\S+)$/.exec(raw);
+  const simple = /^@(code|item|stack|doc|spec):(\S+)$/.exec(raw);
   if (simple) {
     const target = simple[2];
     if (!target) return null;
@@ -366,7 +375,7 @@ export function sectionAnchor(heading: string): string {
 }
 
 /** App route for a citation. A `/p/:tag/` page keeps the tag; a flat route stays flat. */
-export function citationHref(token: CitationToken, pathname?: string): string {
+export function citationHref(token: CitationToken, pathname?: string, spec?: SpecTarget): string {
   const path = pathname ?? (typeof window === "undefined" ? "/" : window.location.pathname);
   const tag = tagFromPath(path);
   const under = (sub: string) => (tag ? projectPath(tag, sub) : `/${sub}`);
@@ -383,13 +392,19 @@ export function citationHref(token: CitationToken, pathname?: string): string {
       return under(`prds/documents/${encodeURIComponent(token.target)}`);
     case "stack":
       return under(`stack?component=${encodeURIComponent(token.target)}`);
+    case "spec":
+      // The exact locked version, in the project that owns it. Until the check has said
+      // which version that is, the link opens the specs library.
+      return spec
+        ? projectPath(spec.project, `prds/documents/${encodeURIComponent(spec.id)}`)
+        : under("prds");
   }
 }
 
 type DrawnVerdict =
-  | { state: "resolved"; label?: string }
-  | { state: "unresolved"; reason: string; label?: string }
-  | { state: "unchecked"; label?: string };
+  | { state: "resolved"; label?: string; spec?: SpecTarget }
+  | { state: "unresolved"; reason: string; label?: string; spec?: SpecTarget }
+  | { state: "unchecked"; label?: string; spec?: SpecTarget };
 
 function verdictFor(
   token: CitationToken,
@@ -397,7 +412,7 @@ function verdictFor(
 ): DrawnVerdict {
   const found = verdicts?.[token.raw];
   if (!found) return { state: "unchecked" };
-  if (found.resolved) return { state: "resolved", label: found.label };
+  if (found.resolved) return { state: "resolved", label: found.label, spec: found.spec };
   const reason = found.reason?.trim() || fallbackReason(token);
   return { state: "unresolved", reason };
 }
@@ -417,6 +432,7 @@ export interface CitationView {
   reason: string;
   /** `idea` when the cited document is a system-spec idea (GRPH-3257). */
   label?: string;
+  spec?: SpecTarget;
 }
 
 const CITATION_PHRASE: Record<CitationState, string> = {
@@ -712,7 +728,7 @@ function CitationAnchor({
   return (
     <>
       <a
-        href={citationHref(token)}
+        href={citationHref(token, undefined, verdict.spec)}
         data-citation={token.raw}
         data-citation-state={verdict.state}
         data-reason={verdict.state === "unresolved" ? verdict.reason : undefined}
@@ -816,17 +832,17 @@ interface CitationLookup {
 
 const CitationLookupContext = React.createContext<CitationLookup>({});
 
-type ProseVerdict = { state: CitationState | "unchecked"; reason: string; label?: string };
+type ProseVerdict = { state: CitationState | "unchecked"; reason: string; label?: string; spec?: SpecTarget };
 
 function proseVerdict(token: CitationToken, lookup: CitationLookup): ProseVerdict {
   const view = lookup.byToken?.get(token.raw);
   if (view) {
     if (view.state === "unresolved") return { state: "unresolved", reason: view.reason.trim() || fallbackReason(token) };
-    return { state: view.state, reason: "", label: view.label };
+    return { state: view.state, reason: "", label: view.label, spec: view.spec };
   }
   const verdict = verdictFor(token, lookup.citationVerdicts);
   if (verdict.state === "unresolved") return verdict;
-  return { state: verdict.state, reason: "", label: verdict.label };
+  return { state: verdict.state, reason: "", label: verdict.label, spec: verdict.spec };
 }
 
 /** A citation in prose: a link in one of the four states, never drawn as resolved before the check says so. */
@@ -842,7 +858,7 @@ function ProseCitation({ token }: { token: CitationToken }) {
   return (
     <>
       <a
-        href={citationHref(token)}
+        href={citationHref(token, undefined, verdict.spec)}
         data-citation={token.raw}
         data-citation-state={verdict.state}
         data-reason={verdict.state === "unresolved" ? verdict.reason : undefined}
@@ -1257,7 +1273,7 @@ function appendSvgCitation(
   const verdict = verdictFor(token, citationVerdicts);
   const svgParent = el.namespaceURI === SVG_NS;
   const a = svgParent ? doc.createElementNS(SVG_NS, "a") : doc.createElement("a");
-  a.setAttribute("href", citationHref(token));
+  a.setAttribute("href", citationHref(token, undefined, verdict.spec));
   a.setAttribute("data-citation", token.raw);
   a.setAttribute("data-citation-state", verdict.state);
   if (verdict.state === "unresolved") a.setAttribute("data-reason", verdict.reason);
@@ -1867,6 +1883,13 @@ function renderList(block: ListBlock, keyBase: string, nested: boolean): React.R
   );
 }
 
+/** How a read-only sketch board drags (GRPH-3256). Absent: reader-local, as GRPH-3255
+ *  pinned. `"off"`: no drag — a position this reader cannot save is not offered as a move
+ *  that would be silently lost. A callback: drags stay in the reader, and each commit
+ *  reports the fence's moved scene with its diagram index — the order `diagramBlocks`
+ *  counts mermaid and sketch fences — so the caller can collect moves and save once. */
+export type BoardMoves = "off" | ((diagramIndex: number, scene: SketchScene) => void);
+
 function MarkdownBody({
   source,
   citationVerdicts,
@@ -1874,6 +1897,7 @@ function MarkdownBody({
   onChange,
   diagramLocked,
   flowSource,
+  boardMoves,
 }: {
   source: string;
   /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
@@ -1886,14 +1910,17 @@ function MarkdownBody({
   /** The document this body is shown in: a mind map branch or a board section can start a
    *  flow from it (GRPH-3255). Absent: the readers draw without the start control. */
   flowSource?: FlowSource;
+  boardMoves?: BoardMoves;
 }) {
   const nodes: React.ReactNode[] = [];
   let key = 0;
+  let diagramIndex = 0;
 
   for (const block of parseBlocks(source)) {
     if (block.kind === "fence") {
       const { lang, body } = block;
       const thisFence = block.index;
+      const thisDiagram = lang === "mermaid" || lang === "sketch" ? diagramIndex++ : -1;
       // A locked diagram still offers the editor so the refusal is visible on the
       // control the person used. The write is dropped; the body stays the baseline.
       const writeBody = onChange
@@ -1927,7 +1954,14 @@ function MarkdownBody({
         } else {
           const parsed = parseSketch(body);
           place(parsed.ok ? (
-            <BoardReader scene={parsed.scene} flowSource={flowSource} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+            <BoardReader
+              scene={parsed.scene}
+              flowSource={flowSource}
+              citationVerdicts={citationVerdicts}
+              citations={fenceCitations}
+              noDrag={boardMoves === "off"}
+              onMoved={typeof boardMoves === "function" ? (moved) => boardMoves(thisDiagram, moved) : undefined}
+            />
           ) : (
             <SketchUnrendered source={body} reason={parsed.reason} />
           ));
@@ -2053,14 +2087,14 @@ function stateFor(
   if (!row || (row.status !== "resolved" && row.status !== "unresolved")) {
     return { token, state: "could-not-check", reason: "" };
   }
-  if (row.status === "resolved") return { token, state: "resolved", reason: "", label: row.label };
+  if (row.status === "resolved") return { token, state: "resolved", reason: "", label: row.label, spec: row.spec };
   return { token, state: "unresolved", reason: row.reason };
 }
 
 function verdictsFromViews(byToken: ReadonlyMap<string, CitationView>): Record<string, CitationVerdict> | undefined {
   const out: Record<string, CitationVerdict> = {};
   for (const view of byToken.values()) {
-    if (view.state === "resolved") out[view.token] = { resolved: true, label: view.label };
+    if (view.state === "resolved") out[view.token] = { resolved: true, label: view.label, spec: view.spec };
     else if (view.state === "unresolved") out[view.token] = { resolved: false, reason: view.reason };
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -2072,12 +2106,14 @@ function MarkdownResolving({
   onChange,
   diagramLocked,
   flowSource,
+  boardMoves,
 }: {
   source: string;
   tokens: readonly string[];
   onChange?: (next: string) => void;
   diagramLocked?: { prdId: string };
   flowSource?: FlowSource;
+  boardMoves?: BoardMoves;
 }) {
   const { projectId, pending } = useCitationProjectId();
   const query = useDiagramCitations(projectId, tokens);
@@ -2093,6 +2129,7 @@ function MarkdownResolving({
       onChange={onChange}
       diagramLocked={diagramLocked}
       flowSource={flowSource}
+      boardMoves={boardMoves}
     />
   );
 }
@@ -2103,6 +2140,7 @@ export function Markdown({
   onChange,
   diagramLocked,
   flowSource,
+  boardMoves,
 }: {
   source: string;
   /** Keyed by the token as written. When set, the caller already checked; no request is made. */
@@ -2113,6 +2151,8 @@ export function Markdown({
   /** The document this body is shown in (GRPH-3255): mind map branches and board sections
    *  offer to start a flow from it. Absent: the readers draw without the start control. */
   flowSource?: FlowSource;
+  /** How read-only sketch boards drag in this document (GRPH-3256). Absent: reader-local. */
+  boardMoves?: BoardMoves;
 }) {
   const tokens = React.useMemo(() => documentCitationTokens(source), [source]);
   // A caller that already holds verdicts, or a document with nothing to check, draws
@@ -2125,6 +2165,7 @@ export function Markdown({
         onChange={onChange}
         diagramLocked={diagramLocked}
         flowSource={flowSource}
+        boardMoves={boardMoves}
       />
     );
   }
@@ -2135,6 +2176,7 @@ export function Markdown({
       onChange={onChange}
       diagramLocked={diagramLocked}
       flowSource={flowSource}
+      boardMoves={boardMoves}
     />
   );
 }

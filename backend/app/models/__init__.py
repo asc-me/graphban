@@ -1106,6 +1106,17 @@ class Item(Base):
         return items.holder_identity(object_session(self), self)
 
     @property
+    def decision_public(self) -> dict | None:
+        """What GET /api/items returns for a decision wait (GRPH-3347, GRPH-3351): asker
+        identity, this version's ruling and arbiter tries, and live arbiter status.
+        `waits.decision_read` decides."""
+        if not self.decision:
+            return None
+        from app.services import waits
+
+        return waits.decision_read(self)
+
+    @property
     def question_state(self) -> str | None:
         """`checking` | `response_needed` | None (GRPH-P75 D1); `waits.question_state` decides.
         None when detached: serialization must not raise over a field absent on most rows."""
@@ -5734,7 +5745,16 @@ class PrdSpec(Base):
     drafts, in the approval's transaction. `produces` empty is "no change, no version":
     the draft's text was identical to its base, so the PRD is recorded as relying on the
     base and no new major exists. A cited idea is never linked, so it never gets a row.
-    Append-only: a rebaseline that locks the same slug again writes a new row.
+
+    Two kinds of row (GRPH-3263). A lock row (`settled_version` > 0) is append-only: a
+    rebaseline that locks the same slug again writes a new row, and the older ones stay
+    as the settled history. A citation pin (`settled_version` 0, `produces` empty) is a
+    `@spec:` citation in the PRD's body pinned to an exact version; each approval
+    deletes this PRD's pins and writes them again from the body it approved, so a
+    removed citation drops. A cross-project pin (GRPH-3264) relies on a spec in a
+    linked project: `spec_project` names that home project while `project_id` stays the
+    PRD's own. A PRD is (project_id, id): rows are read and rewritten by both, never by
+    `prd_id` alone.
     """
 
     __tablename__ = "prd_specs"
@@ -5743,6 +5763,10 @@ class PrdSpec(Base):
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
     prd_id: Mapped[str] = mapped_column(String, index=True)
     slug: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The spec's home project for a cross-project citation pin (GRPH-3264): the project
+    # that owns the relied-on spec, reached by a live link at approval. Empty: the PRD's
+    # own project (`project_id`). Lock rows are always local, so this is empty on them.
+    spec_project: Mapped[str] = mapped_column(String, default="", server_default="")
     # The approved `major.minor` the draft started from. Empty: no approved base existed.
     relies_on: Mapped[str] = mapped_column(String, default="", server_default="")
     # The `major.minor` the approval locked. Empty: the text was unchanged, no version made.
@@ -6349,6 +6373,9 @@ class Ruling(Base):
     nothing_recorded: Mapped[str] = mapped_column(Text, default="", server_default="")
     agent_id: Mapped[str] = mapped_column(String, default="", server_default="")
     model: Mapped[str] = mapped_column(String, default="", server_default="")
+    # GRPH-3347: the harness (adapter/CLI) the arbiter ran on. Empty = not recorded; the
+    # watcher fills it from what it launched when the child registered without capabilities.
+    harness: Mapped[str] = mapped_column(String, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     # GRPH-3111: chosen at random when recorded; the text is read by nobody until the question
     # is answered. `outcome` is accepted | answered_differently | passed_on once it is.

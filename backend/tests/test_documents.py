@@ -864,6 +864,12 @@ def test_a_draft_the_prd_owns_and_cannot_lock_holds_approval_and_is_named(db, pi
     rows = _history(db, pid, "auth-flow")
     assert [r.status for r in rows] == ["draft", "draft"]
 
+    with pytest.raises(errors.Validation) as held:
+        docs.lock_prd_drafts(db, prd, commit=False)
+    assert "unlink" in (held.value.hint or "").lower()
+    assert "link it again" in (held.value.hint or "").lower()
+    db.rollback()
+
     # Unlinked and linked again, the same PRD approves and the spec locks.
     docs.unlink_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
     assert {(r.status, r.prd_id) for r in _history(db, pid, "auth-flow")} == {("idea", None)}
@@ -1141,8 +1147,8 @@ def test_get_document_stack_strips_a_secret_like_value(db, pid, monkeypatch):
 
     real = stack_svc.topology
 
-    def leaky(session, project_id):
-        body = real(session, project_id)
+    def leaky(session, project_id, **kw):
+        body = real(session, project_id, **kw)
         if body.get("nodes"):
             body["nodes"][0].setdefault("facts", []).append({
                 "key": "note",
@@ -1151,8 +1157,8 @@ def test_get_document_stack_strips_a_secret_like_value(db, pid, monkeypatch):
             })
         return body
 
-    def leaky_label(session, project_id):
-        body = leaky(session, project_id)
+    def leaky_label(session, project_id, **kw):
+        body = leaky(session, project_id, **kw)
         if body.get("nodes"):
             # Markdown lists box labels, so an unscrubbed secret would show there.
             body["nodes"][0]["label"] = "sk-live-abcdefghijklmnopqrstuvwxyz"
@@ -1435,9 +1441,11 @@ def test_two_prds_drafting_from_1_0_first_takes_2_0_second_holds_then_rebases_to
     newest = _history(db, pid, "auth-flow")[-1]
     assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (3, 0)
     assert specs_svc.prd_facts(db, pid, second.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "1.0", "produces": "2.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "1.0",
+         "version": "2.0", "live_version": "3.0", "behind": 1}]
     assert specs_svc.prd_facts(db, pid, third.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "2.0", "produces": "3.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "2.0",
+         "version": "3.0", "live_version": "3.0", "behind": 0}]
 
 
 def test_a_prd_opens_a_draft_from_an_approved_spec_and_a_rebaseline_does_the_same(db, pid):
@@ -1470,7 +1478,8 @@ def test_approval_of_a_draft_identical_to_its_base_makes_no_version_and_records_
     and is recorded as relying on the base. The changed case records what it produced."""
     first, locked = _locked_at_1_0(db, pid)
     assert specs_svc.prd_facts(db, pid, first.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": None, "produces": "1.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": None,
+         "version": "1.0", "live_version": "1.0", "behind": 0}]
     second = prd_svc.create_prd(db, title="No change", project_id=pid, body=BODY)
     same = _save_draft(db, pid, second, "## Flow\nv1", base="1.0")
     assert same["spec_version"] == "1.1" and same["status"] == docs.DRAFT
@@ -1481,7 +1490,8 @@ def test_approval_of_a_draft_identical_to_its_base_makes_no_version_and_records_
     assert len(rows) == count  # no new major version
     assert [r for r in rows if r.status == docs.LOCKED] == [locked]
     assert specs_svc.prd_facts(db, pid, second.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "1.0", "produces": None}]
+        {"project": pid, "slug": "auth-flow", "relation": "relies", "base": None,
+         "version": "1.0", "live_version": "1.0", "behind": 0}]
 
 
 def test_withdrawing_one_prd_keeps_the_other_draft_and_never_reuses_its_number(db, pid):
@@ -1684,7 +1694,8 @@ def test_linking_a_third_prd_takes_only_the_idea_and_the_other_prd_locks_its_own
     assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (2, 0)
     assert newest.prd_id == a.id and newest.content_hash == da["content_hash"]
     assert specs_svc.prd_facts(db, pid, a.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "1.0", "produces": "2.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "1.0",
+         "version": "2.0", "live_version": "2.0", "behind": 0}]
     # C's adopted draft is still based on 1.0, so it holds C naming both versions.
     held = docs.unlockable_drafts(db, c)
     assert len(held) == 1 and "1.0" in held[0] and "2.0" in held[0]
@@ -1781,7 +1792,8 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     draft = _save_draft(db, pid, same, "## Flow\nv1", base="1.0")
     approve(db, same)
     assert prd_svc.get_prd(db, same.id).status == "approved"
-    relies = [{"slug": "auth-flow", "relies_on": "1.0", "produces": None}]
+    relies = [{"project": pid, "slug": "auth-flow", "relation": "relies", "base": None,
+                "version": "1.0", "live_version": "1.0", "behind": 0}]
     assert specs_svc.prd_facts(db, pid, same.id)["specs"] == relies
 
     other = prd_svc.create_prd(db, title="Change", project_id=pid, body=BODY)
@@ -1796,7 +1808,9 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     approve(db, same)
     assert prd_svc.get_prd(db, same.id).status == "approved"
     assert _snap(db, pid) == before  # nothing locked, nothing rewritten
-    assert specs_svc.prd_facts(db, pid, same.id)["specs"] == relies
+    # The pinned reliance stays 1.0; only live_version and behind move (GRPH-3263).
+    assert specs_svc.prd_facts(db, pid, same.id)["specs"] == [
+        {**relies[0], "live_version": "2.0", "behind": 1}]
     kept = next(r for r in _history(db, pid, "auth-flow") if r.id == draft["id"])
     assert kept.status == docs.DRAFT and kept.prd_id == same.id
 
@@ -1810,7 +1824,8 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     newest = _history(db, pid, "auth-flow")[-1]
     assert (newest.spec_major, newest.spec_minor) == (3, 0)
     assert specs_svc.prd_facts(db, pid, same.id)["specs"] == [
-        {"slug": "auth-flow", "relies_on": "2.0", "produces": "3.0"}]
+        {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "2.0",
+         "version": "3.0", "live_version": "3.0", "behind": 0}]
 
 
 def test_a_stale_save_is_refused_when_another_prd_s_draft_is_the_newest_row(db, pid):
@@ -2635,6 +2650,155 @@ def test_a_correction_naming_the_live_base_is_stored_while_a_prd_holds_the_draft
     assert any("auth-flow" in s and "1.0" in s and "2.0" in s for s in held)
 
 
+# ---- GRPH-3338 (PRD-156): a stale idea is never accepted over the live version ----
+
+
+def _stale_idea_over_a_correction(db, pid, slug="auth-flow"):
+    """GRPH-3338's first three steps: 1.0 live, a PRD's draft based on it, a correction
+    accepted as 2.0, then that PRD's stale draft saved again and unlinked — so an idea
+    edited from 1.0 sits above the live 2.0. Returns the PRD, the live correction, the idea.
+    """
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "live\n\n## Rules\nmust hold", slug=slug)
+    _accept(db, pid, slug=slug)  # 1.0, accepted as built
+    prd = prd_svc.create_prd(db, title="Stale drafting", project_id=pid, body=BODY)
+    draft = _save_draft(db, pid, prd, "## Flow\n" + _SPEC_DIAGRAM + "the PRD's change\n\n"
+                        "## Rules\nmust hold", base="1.0", slug=slug)
+    assert draft["spec_version"] == "1.1" and draft["spec_base"] == "1.0"
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "the correction\n\n## Rules\nmust hold",
+          base="1.0", slug=slug)
+    live = _accept(db, pid, slug=slug)
+    assert live["spec_version"] == "2.0" and live["governing"] is True
+    # Saving the stale draft again is allowed, and keeps the base it records: only an
+    # author naming the live version rebases it on purpose.
+    again = _save_draft(db, pid, prd, "## Flow\n" + _SPEC_DIAGRAM + "the PRD's change again\n\n"
+                        "## Rules\nmust hold", base="1.1", slug=slug)
+    assert again["spec_version"] == "1.3" and again["spec_base"] == "1.0"
+    stale = docs.unlink_spec(db, project_id=pid, slug=slug, prd_id=prd.id)
+    assert stale["status"] == docs.IDEA and stale["spec_version"] == "1.3"
+    return prd, live, stale
+
+
+def test_accepting_a_stale_idea_is_refused_and_the_correction_stays_live(db, pid):
+    """Acceptance (GRPH-3338): accepting the idea the four steps leave is refused naming
+    both versions and the way out — it was edited from 1.0 while 2.0 is live. Nothing
+    locks, the correction keeps governing, and no second 2.0 exists. The way out works:
+    a correction based on the live 2.0 accepts at 3.0, and every locked number is unique."""
+    _, live, stale = _stale_idea_over_a_correction(db, pid)
+    before = _snap(db, pid)
+    with pytest.raises(errors.Validation) as ei:
+        _accept(db, pid)
+    message = f"{ei.value} {ei.value.hint}"
+    assert stale["spec_version"] in message and live["spec_version"] in message
+    assert "put_document" in message and "base=" in message
+    db.expire_all()
+    assert _snap(db, pid) == before  # the refusal stored and changed nothing
+    rows = _history(db, pid, "auth-flow")
+    assert [docs.spec_label(r) for r in rows if r.status == docs.LOCKED] == ["1.0", "2.0"]
+    assert next(r for r in rows if r.id == live["id"]).governing is True
+
+    fix = _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "rebased correction\n\n"
+                "## Rules\nmust hold", base="2.0")
+    assert fix["status"] == docs.IDEA and fix["spec_version"] == "2.1"
+    out = _accept(db, pid)
+    assert out["spec_version"] == "3.0" and out["governing"] is True
+    assert out["spec_base"] == "2.0"
+    db.expire_all()
+    labels = [docs.spec_label(r) for r in _history(db, pid, "auth-flow")
+              if r.status == docs.LOCKED]
+    assert labels == ["1.0", "2.0", "3.0"] and len(labels) == len(set(labels))
+
+
+def test_mcp_accept_refuses_a_stale_idea_and_still_accepts_one_from_the_live_version(
+        client, auth, db, pid):
+    """The caller, not just the function: the MCP accept path refuses the stale idea with
+    nothing locked, and an idea based on the live version still accepts through it."""
+    _, live, stale = _stale_idea_over_a_correction(db, pid)
+    h = _write_key(client, auth, "stale-accept")
+    args = {"project_id": pid, "kind": "system_spec", "slug": "auth-flow", "accept": True,
+            "accepted_by": "dev_ren", "commit": ACCEPT_COMMIT}
+    res = _mcp(client, h, "put_document", args)
+    assert _refused(res), res.text
+    assert stale["spec_version"] in res.text and live["spec_version"] in res.text
+    db.expire_all()
+    rows = _history(db, pid, "auth-flow")
+    assert [docs.spec_label(r) for r in rows if r.status == docs.LOCKED] == ["1.0", "2.0"]
+    assert next(r for r in rows if r.id == live["id"]).governing is True
+
+    _idea(db, pid, "## Flow\n" + _SPEC_DIAGRAM + "rebased correction\n\n## Rules\nmust hold",
+          base="2.0")
+    res = _mcp(client, h, "put_document", args, 2)
+    assert not _refused(res), res.text
+    out = res.json()["result"]["structuredContent"]
+    assert out["spec_version"] == "3.0" and out["governing"] is True
+
+
+def _assert_stale_link_holds(db, pid, prd, live, slug):
+    """Linking a stale idea leaves the PRD held, the correction live, locks 1.0 and 2.0."""
+    held = docs.unlockable_drafts(db, prd)
+    assert any(slug in s and "1.0" in s and "2.0" in s for s in held), held
+    with pytest.raises(errors.Validation) as ei:
+        docs.lock_prd_drafts(db, prd, commit=False)
+    message = f"{ei.value} {ei.value.hint}"
+    assert "1.0" in message and "2.0" in message
+    assert "unlink" not in (ei.value.hint or "").lower()
+    assert "link it again" not in (ei.value.hint or "").lower()
+    db.rollback()
+    approve(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status != "approved"
+    db.expire_all()
+    rows = _history(db, pid, slug)
+    assert [docs.spec_label(r) for r in rows if r.status == docs.LOCKED] == ["1.0", "2.0"]
+    assert next(r for r in rows if r.id == live["id"]).governing is True
+
+
+def test_linking_a_stale_idea_holds_approval_until_saved_from_the_live_version(db, pid):
+    """Linking a stale idea records the version it was edited from, so approval stays
+    held and the live correction keeps governing. Three routes: another PRD's link_spec,
+    another PRD's put_draft naming 1.3, and the same PRD linking again. Saving from 2.0
+    then lets approval lock 3.0 with the new text live."""
+    stale_body = ("## Flow\n" + _SPEC_DIAGRAM + "the PRD's change again\n\n"
+                  "## Rules\nmust hold")
+
+    # Route 1: link_spec to another PRD.
+    _, live, stale = _stale_idea_over_a_correction(db, pid, slug="stale-link")
+    other = prd_svc.create_prd(db, title="Takes the stale idea", project_id=pid, body=BODY)
+    adopted = docs.link_spec(db, project_id=pid, slug="stale-link", prd_id=other.id)
+    assert adopted["id"] == stale["id"] and adopted["status"] == docs.DRAFT
+    assert adopted["spec_base"] == "1.0"
+    _assert_stale_link_holds(db, pid, other, live, "stale-link")
+
+    # Route 2: put_draft on another PRD naming the stale idea.
+    _, live, stale = _stale_idea_over_a_correction(db, pid, slug="stale-draft")
+    other = prd_svc.create_prd(db, title="Saves the stale idea", project_id=pid, body=BODY)
+    adopted = _save_draft(
+        db, pid, other, stale_body + "\nedited", base="1.3", slug="stale-draft")
+    assert adopted["spec_version"] == "1.4" and adopted["spec_base"] == "1.0"
+    _assert_stale_link_holds(db, pid, other, live, "stale-draft")
+
+    # Route 3: the same PRD unlinked and links again — the hint that used to lose the hold.
+    original, live, stale = _stale_idea_over_a_correction(db, pid, slug="stale-relink")
+    adopted = docs.link_spec(db, project_id=pid, slug="stale-relink", prd_id=original.id)
+    assert adopted["id"] == stale["id"] and adopted["spec_base"] == "1.0"
+    _assert_stale_link_holds(db, pid, original, live, "stale-relink")
+
+    # The way out: save from the live version, then approval locks 3.0.
+    fresh = _save_draft(
+        db, pid, original,
+        "## Flow\n" + _SPEC_DIAGRAM + "rebased on the correction\n\n## Rules\nmust hold",
+        base="2.0", slug="stale-relink")
+    assert fresh["spec_base"] == "2.0"
+    approve(db, original)
+    assert prd_svc.get_prd(db, original.id).status == "approved"
+    db.expire_all()
+    rows = _history(db, pid, "stale-relink")
+    labels = [docs.spec_label(r) for r in rows if r.status == docs.LOCKED]
+    assert labels == ["1.0", "2.0", "3.0"] and len(labels) == len(set(labels))
+    newest = rows[-1]
+    assert newest.governing is True and newest.prd_id == original.id
+    assert "rebased on the correction" in docs.body_text(newest)
+    assert next(r for r in rows if r.id == live["id"]).governing is False
+
+
 # ---- GRPH-3299: a draft save needs a body; unlink takes none ----
 
 
@@ -3090,3 +3254,155 @@ def test_rest_start_flow_round_trip(client, auth, db, pid):
     db.expire_all()
     current = _history(db, pid, "product-map")[-1]
     assert current.id == idea["id"] and current.content_hash == idea["content_hash"]
+
+
+# ---- GRPH-3278: Stack snapshots ----
+
+
+def _fake_map(monkeypatch, *, live="up", edges=()):
+    from app.services import stack as stack_svc
+
+    doc = {"boxes": [{"id": "api", "label": "API", "kind": "service", "liveness": live},
+                     {"id": "db", "label": "DB", "kind": "database", "liveness": live}],
+           "connections": [{"from": "api", "to": "db", "protocol": "sql", "label": ""}
+                           for _ in edges],
+           "gaps": [], "freshness": "mapped", "commit": "abc123"}
+    monkeypatch.setattr(stack_svc, "export_map", lambda db, project_id, **_k: doc)
+
+
+def test_stack_snapshots_store_one_version_per_architecture(db, pid, monkeypatch):
+    """Unchanged map: one version. Liveness alone: none. New connection: the next."""
+    _fake_map(monkeypatch)
+    first = docs.snapshot_stack(db, pid, created_by=PERSON)
+    again = docs.snapshot_stack(db, pid, created_by=PERSON)
+    assert first["spec_version"] == "1.0" and again["id"] == first["id"]
+    _fake_map(monkeypatch, live="down")
+    assert docs.snapshot_stack(db, pid, created_by=PERSON)["id"] == first["id"]
+    _fake_map(monkeypatch, edges=[1])
+    third = docs.snapshot_stack(db, pid, created_by=PERSON)
+    assert third["spec_version"] == "2.0" and third["id"] != first["id"]
+    stored = list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))
+    assert len(stored) == 2
+
+
+def test_approving_a_prd_that_cites_the_stack_map_takes_a_snapshot(db, pid, monkeypatch):
+    _fake_map(monkeypatch)
+    _baselined(db, pid, title="Cites stack",
+               body=BODY + "\n\nRelies on @spec:stack for the topology.\n")
+    rows = list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))
+    assert [docs.spec_label(r) for r in rows] == ["1.0"]
+    _baselined(db, pid, title="Cites stack again",
+               body=BODY + "\n\nAlso @spec:stack.\n")
+    assert len(list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))) == 1
+
+
+def _stack_rows(db, pid):
+    return list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))
+
+
+def _fleet_write_key(db):
+    from app.models import ApiKey, User
+
+    owner = db.scalars(select(User)).first()
+    row = ApiKey(id="k_stack_snap", user_id=owner.id, project_id=None,
+                 name="stack-snap", prefix="gb_sk_snp1", hashed_key="x",
+                 scopes=["read", "write"], roles=[])
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_a_vendor_agent_coming_online_does_not_store_a_new_stack_version(db, pid):
+    """Real export_map: registering a vendor agent and taking it offline stores no new version."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services import fleet as fleet_svc
+    from app.services import stack as stack_svc
+
+    first = docs.snapshot_stack(db, pid, created_by=PERSON)
+    key = _fleet_write_key(db)
+    agent = fleet_svc.register_agent(
+        db, project_id=pid, api_key=key, label="vendor-snap",
+        capabilities={"vendor": "xai"})
+    db.commit()
+    live = stack_svc.export_map(db, pid)
+    assert any(b.get("id") == "vendor_agents" for b in live["boxes"])
+    assert docs.snapshot_stack(db, pid, created_by=PERSON)["id"] == first["id"]
+    agent.last_seen_at = datetime.now(timezone.utc) - timedelta(days=1)
+    db.commit()
+    gone = stack_svc.export_map(db, pid)
+    assert not any(b.get("id") == "vendor_agents" for b in gone["boxes"])
+    assert docs.snapshot_stack(db, pid, created_by=PERSON)["id"] == first["id"]
+    assert len(_stack_rows(db, pid)) == 1
+
+
+def test_approving_a_prd_still_lands_when_the_stack_map_cannot_be_built(db, pid, monkeypatch):
+    from app.services import stack as stack_svc
+
+    def boom(*_a, **_k):
+        raise RuntimeError("map unreadable")
+
+    monkeypatch.setattr(stack_svc, "export_map", boom)
+    prd = _baselined(db, pid, title="Cites stack unreadably",
+                     body=BODY + "\n\nRelies on @spec:stack.\n")
+    assert prd.status == "approved"
+    assert _stack_rows(db, pid) == []
+    # The session is usable after the failed snapshot.
+    assert docs.snapshot_stack.__name__ == "snapshot_stack"
+    db.flush()
+
+
+def test_snapshot_on_approval_does_not_commit_while_building_the_map(db, pid):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import Item
+    from app.services import fleet as fleet_svc
+    from app.services import items as items_svc
+
+    key = _fleet_write_key(db)
+    agent = fleet_svc.register_agent(
+        db, project_id=pid, api_key=key, label="offline-holder",
+        capabilities={"vendor": "xai"})
+    item = items_svc.create_item(db, title="held by offline", project_id=pid,
+                                 status="in_progress")
+    row = db.get(Item, item.id)
+    past = datetime.now(timezone.utc) - timedelta(days=1)
+    row.claimed_by = agent.id
+    row.claimed_at = past
+    row.status = "in_progress"
+    agent.last_seen_at = past
+    db.commit()
+
+    prd = prd_svc.create_prd(db, title="Cites stack commits", project_id=pid,
+                             body=BODY + "\n\n@spec:stack\n")
+    commits = []
+    real = db.commit
+
+    def counting():
+        commits.append(1)
+        return real()
+
+    db.commit = counting
+    try:
+        docs.snapshot_for_approval(db, prd)
+    finally:
+        db.commit = real
+    assert commits == []
+    db.flush()
+    assert len(_stack_rows(db, pid)) == 1
+    held = db.get(Item, item.id)
+    assert held.claimed_by == agent.id
+
+
+def test_approving_a_prd_that_cites_the_stack_map_by_own_tag_takes_a_snapshot(db, pid, monkeypatch):
+    from app.models import Project
+
+    _fake_map(monkeypatch)
+    tag = db.get(Project, pid).tag
+    _baselined(db, pid, title="Cites stack by tag",
+               body=BODY + f"\n\nRelies on @spec:{tag}/stack.\n")
+    assert [docs.spec_label(r) for r in _stack_rows(db, pid)] == ["1.0"]

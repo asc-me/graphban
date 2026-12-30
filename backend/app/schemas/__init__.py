@@ -4,7 +4,8 @@ from datetime import datetime
 from typing import ClassVar, Literal
 
 from pydantic import (
-    BaseModel, ConfigDict, EmailStr, Field, computed_field, field_validator, model_serializer,
+    AliasChoices, BaseModel, ConfigDict, EmailStr, Field, computed_field, field_validator,
+    model_serializer,
 )
 
 # Imports nothing from `app`, so this cannot cycle back through schemas.
@@ -859,8 +860,11 @@ class ItemOut(ORMModel):
     #: When it last reached `done` (GRPH-1134); null while it is not done. The board's
     #: done-window and auto-hide read this, not `updated_at`, which any edit bumps.
     done_at: datetime | None = None
-    #: A decision wait's `{question, options, answer?}` (GRPH-1137); null on every other item.
-    decision: dict | None = None
+    #: A decision wait's public read (GRPH-1137, GRPH-3347, GRPH-3351): question, asker, this
+    #: version's ruling and arbiter identity, and live arbiter status. Null on every other item.
+    #: Reads `Item.decision_public` so GET /api/items carries the same facts as Triage.
+    decision: dict | None = Field(
+        default=None, validation_alias=AliasChoices("decision_public", "decision"))
     #: Hidden from triage until this time (GRPH-1137).
     snoozed_until: datetime | None = None
     #: `checking` | `response_needed` | null (GRPH-P75 D1), from `waits.question_state` via the
@@ -906,8 +910,27 @@ class ItemOut(ORMModel):
         # subject read as `waits.decision_dict` gives them: no kind is `other` (GRPH-3108).
         if not v:
             return None
+        from app.services import waits as waits_svc
+
         out = {k: v[k] for k in ("question", "options", "subject", "answer") if v.get(k) is not None}
         out["question_kind"] = v.get("question_kind") or "other"
+        # GRPH-3345: the issue and the asking agent's recommendation, only when present.
+        if v.get("issue"):
+            out["issue"] = v["issue"]
+        if isinstance(v.get("asker_recommendation"), dict):
+            out["asker_recommendation"] = dict(v["asker_recommendation"])
+        # GRPH-3347: the asker's identity and what it ran on, the same read the agent surface
+        # gives, so a person and an agent never see two different answers about who asked.
+        out.update(waits_svc.asker_read(v))
+        # GRPH-3347 bounce: a visible recommendation's model and harness ride the item read,
+        # the same `current_for_person` payload Triage already shows. Hidden answer-first
+        # rows stay stubs because that function already hides them.
+        # GRPH-3351: live arbiter status is present only while a child is working.
+        for key in ("question_version", "rulings", "arbiter_tries", "arbiter_left_to_person"):
+            if key in v:
+                out[key] = v[key]
+        if v.get("arbiter_working"):
+            out["arbiter_working"] = v["arbiter_working"]
         return out
 
     @field_validator("touchpoints", "evidence", mode="before")

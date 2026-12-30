@@ -250,7 +250,7 @@ def test_a_blocked_item_reads_taken_blocked(client, key, db):
     planner = _agent(client, key, "planner")
     item = _item(client, key)
     out = _ok(_delegate(client, key, item, planner))
-    _ok(_mcp(client, key, "update_item", {"id": item, "blocker": "waiting on a decision"}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "blocker": "waiting on the rollout decision"}))
     reg = _ok(_mcp(client, key, "register_agent", {"branch": "gb/test", "label": "child", "enrolment_code": out["enrolment_code"]}))
     assert reg["assigned"]["state"] == "taken" and reg["assigned"]["reason"] == "blocked"
 

@@ -237,11 +237,12 @@ def _parser() -> argparse.ArgumentParser:
                              help="refuse rather than run `swamp repo init` here")
 
     stack_cmd = sub.add_parser(
-        "stack", help="map this checkout, post the app topology, or export the current map",
+        "stack", help="map this checkout, post the app topology, export or snapshot the map",
         description=("Reads compose files, Dockerfiles, dependency manifests and "
                      ".env.example, and posts one app-topology record. Env values "
                      "are not stored. --dry-run prints the record and posts nothing. "
-                     "`export` downloads the current map as Markdown or JSON."))
+                     "`export` downloads the current map as Markdown or JSON. "
+                     "`snapshot` saves the current map as the next version."))
     stack_do = stack_cmd.add_subparsers(dest="act")
     stack_map = stack_do.add_parser(
         "map", help="build the record from this repo",
@@ -263,6 +264,12 @@ def _parser() -> argparse.ArgumentParser:
     stack_export.add_argument("--format", dest="export_format", default="markdown",
                               choices=("markdown", "json"),
                               help="markdown (default) or json")
+    stack_do.add_parser(
+        "snapshot", help="save the current Stack map as the next version",
+        description=("Saves the project's current map with "
+                     f"POST {stackmap._SNAPSHOT_PATH}. An unchanged map keeps "
+                     "the newest version. Uses a project-write API key, never "
+                     "the login session."))
 
     code_cmd = sub.add_parser(
         "code", help="build or refresh the code graph from this repo",
@@ -2599,11 +2606,13 @@ def cmd_scan(args) -> int:
 
 def cmd_stack(args) -> int:
     """Build the app-topology record and, unless --dry-run, post it (GRPH-P55 §3).
-    `export` downloads the current map (GRPH-3277)."""
+    `export` downloads the current map (GRPH-3277). `snapshot` saves it (GRPH-3278)."""
     if args.act == "export":
         return cmd_stack_export(args)
+    if args.act == "snapshot":
+        return cmd_stack_snapshot(args)
     if args.act != "map":
-        return _refuse(args, f"`{PROG} stack` has two acts, map and export.",
+        return _refuse(args, f"`{PROG} stack` has three acts, map, export and snapshot.",
                        _step(f"{PROG} stack map", "post this checkout's app map"))
     start = Path(args.repo).expanduser() if args.repo else Path.cwd()
     url = config.resolve(args.server, config.URL_ENV, "url")
@@ -2707,6 +2716,40 @@ def cmd_stack_export(args) -> int:
     except Unreachable as exc:
         return _refuse(args, str(exc), "start the server, then run the same command again")
     out_mod.machine(text, end="" if text.endswith("\n") else "\n")
+    return 0
+
+
+def cmd_stack_snapshot(args) -> int:
+    """Save the current Stack map as the next version (GRPH-3278)."""
+    start = Path.cwd()
+    url = config.resolve(args.server, config.URL_ENV, "url")
+    if not url:
+        return _no_server(args)
+    try:
+        project, how = _writing_project(args, start, url)
+        _project_line(args, project, how)
+    except setup_mod.Unresolved as exc:
+        return _refuse(args, f"`{PROG} stack snapshot` needs a project: {exc}.",
+                       "pass --project or set $" + config.PROJECT_ENV)
+    except (Unreachable, Refused, NoSession) as exc:
+        return _refuse(args, str(exc), "fix what it names, then run the same command again")
+    key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
+    if not key:
+        key = doctor_mod.resolve_supervisor_key(project, start)
+    if not key:
+        return _no_key(args, note=" The login session is not a key and is not sent.")
+    try:
+        saved = stackmap.post_snapshot(url, key, project)
+    except Refused as exc:
+        return _refuse(args, str(exc.detail),
+                       "fix what the server names, then run the same command again",
+                       result=f"{PROG}: the server refused the stack snapshot (HTTP {exc.status}).")
+    except Unreachable as exc:
+        return _refuse(args, str(exc), "start the server, then run the same command again")
+    saved = saved if isinstance(saved, dict) else {}
+    version = saved.get("spec_version") or saved.get("version") or ""
+    out_mod.say(f"{PROG}: saved Stack snapshot {version}".rstrip(), stream=sys.stderr)
+    out_mod.machine(json.dumps(saved, indent=2) + "\n")
     return 0
 
 

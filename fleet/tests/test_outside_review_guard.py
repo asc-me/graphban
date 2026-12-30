@@ -253,6 +253,21 @@ def test_the_token_is_passed_by_name_and_never_on_argv(tmp_path):
 
 
 @posix_only
+def test_the_container_is_told_its_launch_is_already_recorded(tmp_path):
+    """GRPH-3348. The watcher posts the seat's launch and its own machine before it makes
+    the container; the container's `gbfleet up` reads this and does not ask the launch
+    route, which its key cannot reach. A plain value, not a credential: it is on argv."""
+    from gbfleet.seat import LAUNCH_RECORDED_ENV
+
+    argv = _reviewer(tmp_path)
+    assert _container_env(argv, {})[LAUNCH_RECORDED_ENV] == "1"
+    home = tmp_path / "home"
+    home.mkdir()
+    oc.refuse_exposure(argv, home=home, env=oc.docker_client_env(
+        {}, token=SECRET, seat_key=SEAT_KEY), watcher_key=WATCHER_KEY)
+
+
+@posix_only
 def test_the_graphban_key_is_passed_by_name_and_is_never_the_watchers(tmp_path):
     argv = _reviewer(tmp_path)
     assert [argv[j + 1] for j, a in enumerate(argv) if a == "-e"
@@ -996,12 +1011,18 @@ SEAT_KEY_ROUTES = ("/api/mcp", "/api/fleet/observations", "/api/fleet/attempts")
 
 
 @posix_only
+@pytest.mark.parametrize("model", ["", "opus"])
 def test_gbfleet_up_starts_the_reviewer_when_only_the_seat_keys_routes_answer(
-        hub, tmp_path, monkeypatch, scripts, state, capsys):
+        hub, tmp_path, monkeypatch, scripts, state, capsys, model):
     """The container's own `gbfleet up` command, run for real — the parser, the key, the seat
     file, the supervisor, a child process — in a real outside checkout (no remote), against
     a server that answers the three routes a review-seat key reaches and 403 on every other.
-    A child is started, and the wave does not stop on a refused route."""
+    A child is started, and the wave does not stop on a refused route.
+
+    With a named model too (GRPH-3348): `up --model` declares the seat's launch, and the
+    launch route is not one of the three. The watcher on the host recorded the launch and
+    its own machine before it made the container, and says so in the container's
+    environment (`seat.LAUNCH_RECORDED_ENV`), so `up` does not ask."""
     import httpx
 
     from gbfleet import cli, server_compat
@@ -1011,7 +1032,7 @@ def test_gbfleet_up_starts_the_reviewer_when_only_the_seat_keys_routes_answer(
                                                 log=lambda s: None)
     seat = tmp_path / "seat"
     seat.write_text("WORKER-SEAT\n")
-    argv = _reviewer(tmp_path)
+    argv = _reviewer(tmp_path, model=model)
     # The container's paths, as its own mounts map them onto this machine. The container's
     # root is read-only, so a path `up` is given that is under no writable mount is a path it
     # cannot write: the repository and the workspace must both be mounts.

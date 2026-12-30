@@ -494,6 +494,8 @@ export interface DiagramCitation {
   reason: string;
   /** Present when the cited document is a system-spec idea (GRPH-3257). */
   label?: string;
+  /** Present on a resolved `@spec:` token: the locked version's document id and its project's tag (GRPH-3264). */
+  spec?: { id: string; project: string };
 }
 
 /** The whole document's citations, in the order sent. Empty means the document had none. */
@@ -611,8 +613,8 @@ export const api = {
   // registered, DELIBERATELY — it must not be usable to discover who has an account here.
   // So this returns nothing: there is no answer to branch on, and a caller that tried would
   // be reintroducing the oracle the API refuses to be.
-  async requestPasswordReset(email: string): Promise<void> {
-    await request<{ detail: string }>(
+  async requestPasswordReset(email: string): Promise<{ email_configured?: boolean }> {
+    return await request<{ detail: string; email_configured?: boolean }>(
       "/auth/password-reset",
       { method: "POST", body: JSON.stringify({ email }) },
       false,   // no refresh-retry: there is no session to refresh, that is why we are here
@@ -1629,6 +1631,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ project_id: projectId, ...body }),
     }),
+  /** Save a system-spec idea as the signed-in person (GRPH-3256). `base` is the
+   *  `spec_version` the edit was made from; a stale one is refused naming the newer
+   *  version. A changed save is a new row, so the reply's `id` opens what was stored. */
+  putIdea: (projectId: string, body: { slug: string; title: string; body: string; base: string }) =>
+    request<SpecIdeaWrite>("/specs/ideas", {
+      method: "PUT",
+      body: JSON.stringify({ project_id: projectId, ...body }),
+    }),
   /** The contract on one project link, as `get_contract` returns it. Either end may read it. */
   linkContract: (linkId: string) =>
     request<SpecContract>(`/project-links/${encodeURIComponent(linkId)}/contract`),
@@ -2421,6 +2431,8 @@ export interface SpecIdeaWrite {
   governing: boolean;
   version: number;
   content_hash: string;
+  /** The stored row's `major.minor` (GRPH-3261); older servers leave it out. */
+  spec_version?: string;
   chunks: { heading: string; text: string }[];
 }
 

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
 import { diagramBlocks, DiagramTextSlot, replaceDiagramText } from "@/features/prds/DiagramTextEditor";
+import { Markdown, parseSketch } from "@/lib/markdown";
 
 /** GRPH-2707: opening a diagram block in the PRD editor shows its text beside a preview
  *  that redraws as the text changes and shows the parse error in place. */
@@ -180,5 +181,92 @@ describe("an empty diagram fence stays a fence on the first keystroke", () => {
 
     fireEvent.click(screen.getByTestId("diagram-close"));
     expect(screen.getByTestId("doc-source")).toHaveValue("a\n```mermaid\nx\n```\nz");
+  });
+});
+
+/** GRPH-3256: a note dragged on the board writes its position into the sketch text.
+ *  Saving the document and reading it back draws the note where it was left. */
+describe("a board note's drag survives a save and reload (GRPH-3256)", () => {
+  const BOARD = JSON.stringify({
+    shapes: [
+      { id: "sec", kind: "rectangle", x: 0, y: 0, w: 300, h: 200, label: "Ideas", style: {} },
+      { id: "n1", kind: "text", x: 20, y: 20, w: 80, h: 20, label: "Welcome", style: {} },
+      { id: "n2", kind: "text", x: 200, y: 120, w: 80, h: 20, label: "Later", style: {} },
+    ],
+    arrows: [],
+  });
+  const DOC = ["Before the diagram.", "", "```sketch", BOARD, "```", "", "After the diagram."].join("\n");
+
+  function drag(el: Element) {
+    fireEvent.pointerDown(el, { clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(el, { clientX: 25, clientY: 4, pointerId: 1 });
+    fireEvent.pointerUp(el, { clientX: 25, clientY: 4, pointerId: 1 });
+  }
+
+  it("drag, save, reload: the note is where it was left and nothing else moved", async () => {
+    await show(DOC);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Open sketch" }));
+    const editor = screen.getByTestId("diagram-text-editor");
+    const preview = within(editor).getByTestId("diagram-preview");
+    drag(preview.querySelector('[data-shape-id="n1"]')!);
+
+    // The drag wrote the position into the fence text being edited, and only that note.
+    const source = within(editor).getByTestId("diagram-source") as HTMLTextAreaElement;
+    const parsed = parseSketch(source.value);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.scene.shapes.find((s) => s.id === "n1")).toMatchObject({ x: 45, y: 24 });
+    expect(parsed.scene.shapes.find((s) => s.id === "n2")).toMatchObject({ x: 200, y: 120 });
+    expect(parsed.scene.shapes.find((s) => s.id === "sec")).toMatchObject({ x: 0, y: 0 });
+    // The preview redraws from the written text.
+    expect(preview.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("85");
+
+    await user.click(screen.getByTestId("diagram-close"));
+    const doc = screen.getByTestId("prd-source") as HTMLTextAreaElement;
+    expect(doc.value.startsWith("Before the diagram.\n\n```sketch\n")).toBe(true);
+    expect(doc.value.endsWith("\n```\n\nAfter the diagram.")).toBe(true);
+
+    await user.click(screen.getByTestId("prd-save"));
+    expect(mocks.updatePrd).toHaveBeenCalledWith("GRPH-P2", { title: "Diagrams", body: doc.value });
+
+    // Reload: the saved body, read back, draws the note where it was left.
+    cleanup();
+    render(<Markdown source={doc.value} />);
+    const text = screen.getByTestId("board-reader").querySelector('[data-shape-id="n1"] text')!;
+    expect(text.getAttribute("x")).toBe("85"); // 45 + 80/2
+    expect(text.getAttribute("y")).toBe("34"); // 24 + 20/2
+  });
+
+  function LockedHost({ initial, locked, readOnly }: { initial: string; locked?: boolean; readOnly?: boolean }) {
+    const [body, setBody] = useState(initial);
+    return (
+      <div data-testid="held-body" data-body={body}>
+        <MemoryRouter>
+          <DiagramTextSlot
+            body={body}
+            onBody={setBody}
+            diagramLocked={locked ? { prdId: "GRPH-P2" } : undefined}
+            readOnly={readOnly}
+          >
+            <textarea data-testid="doc-source" value={body} readOnly />
+          </DiagramTextSlot>
+        </MemoryRouter>
+      </div>
+    );
+  }
+
+  it("a locked or read-only sketch keeps the drag in the reader; the text is not written", () => {
+    for (const props of [{ locked: true }, { readOnly: true }]) {
+      const { unmount } = render(<LockedHost initial={DOC} {...props} />);
+      fireEvent.click(screen.getByRole("button", { name: "Open sketch" }));
+      const preview = screen.getByTestId("diagram-preview");
+      drag(preview.querySelector('[data-shape-id="n1"]')!);
+      // The reader still shows the drag locally…
+      expect(preview.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("85");
+      // …but the document text is untouched.
+      expect(screen.getByTestId("held-body")).toHaveAttribute("data-body", DOC);
+      unmount();
+    }
   });
 });

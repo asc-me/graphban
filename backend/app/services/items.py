@@ -204,9 +204,10 @@ def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
                allow_chore: bool = False) -> None:
     """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix.
 
-    `allow_chore` is the project-link filing path only (GRPH-2577): a chore filed
-    through a link lands on the linked project's maintenance line. It does not
-    relax the rule for an ordinary create.
+    `allow_chore` is for a chore filed through a project link (GRPH-2577), which
+    lands on the linked project's maintenance line: the filing itself, and a later
+    update that leaves it on that line (GRPH-3359). It does not relax the rule for
+    an ordinary create or for moving a chore onto a line.
     """
     if not line_id:
         return
@@ -268,6 +269,53 @@ _BLOCKER_KEY = re.compile(
     r"(?<![\w/.-])([A-Za-z][A-Za-z0-9]{1,3}-[RrPpAaLl]?\d+)(?![\w/.-])"
 )
 _PERSON_OR_DECISION = re.compile(r"\b(?:person|human|decision)\b", re.IGNORECASE)
+
+#: A request supplies its own verb. Keep the actor and the request in the same
+#: sentence so that a subsequent "Deploy failed" cannot supply a step (GRPH-3352).
+_BLOCKER_REQUEST = re.compile(
+    r"\b(?:person|human)\b(?:\s*/\s*\w+|\s+owner)?\s+(?:to|(?:has|needs)\s+to)\s+"
+    r"|\b(?:person|human)\b[^.!?;\n]*?\b(?:must|should|will|can)\s+"
+    r"|\bplease\s+|\b(?:person|human)\s*:\s*",
+    re.IGNORECASE,
+)
+#: A state ("be available"), a placeholder ("do something") or a report
+#: ("review is pending") does not name an action. A colon needs a target too.
+_BLOCKER_ACTION = re.compile(
+    r"(?!be\b|do\b|wait\b|act\b|help\b)[a-z]+(?:-[a-z]+)*"
+    r"(?:\s+(?!is\b|was\b|has\b|failed\b|pending\b|something\b|anything\b)(?P<target>[\w`])"
+    r"|(?=[,.!?;]|$))",
+    re.IGNORECASE,
+)
+#: A subject followed by a present-tense action and its object, as in
+#: "a person installs 2026.12.88".
+_BLOCKER_ACTOR_ACTION = re.compile(
+    r"\b(?:person|human)\s+(?!is\b|has\b|was\b|needs\b|waits\b|this\b)"
+    r"[a-z]+s\s+[\w`]",
+    re.IGNORECASE,
+)
+
+
+#: A decision can name its subject instead of using a verb. "On Friday" supplies
+#: a deadline, whereas "on the approach" supplies the question to settle.
+_BLOCKER_DECISION = re.compile(
+    r"\b(?:product|rollout|schema|release|design|deployment|pricing|scope)\s+decision\b"
+    r"|\bdecision\s+(?:between\s+\S+\s+and\s+\S+|"
+    r"(?:(?:about|on)\s+)?(?:whether|which)\s+\w+|"
+    r"(?:about|on)\s+(?:the|a|an|our)\s+\w+)",
+    re.IGNORECASE,
+)
+
+
+def _blocker_states_a_step(text: str) -> bool:
+    """A requested action or the subject of a decision, even alongside time or place."""
+    if _BLOCKER_DECISION.search(text) or _BLOCKER_ACTOR_ACTION.search(text):
+        return True
+    for request in _BLOCKER_REQUEST.finditer(text):
+        action = _BLOCKER_ACTION.match(text, request.end())
+        if action and (action.group("target") or ":" not in request.group()):
+            return True
+    return False
+
 
 #: The three exits an agent that finds a defect has. Every fix refusal quotes them.
 FIX_EXITS = (
@@ -756,10 +804,10 @@ def list_items_done_light(db: Session, project_id: str | None = None) -> list[It
 def batched_row_lookups(db: Session, items: list[Item]):
     """Hold what a rendered row looks up, for the length of the render (GRPH-1898).
 
-    A list row renders `prd_id` as the PRD's key and `question_state` from the row's
-    dependency waits. Read a row at a time, each costs statements of its own: a 400-row
-    project measured 135 of them for one page — 80 PRD lookups and 51 link queries — against
-    the 7 a flat read needs.
+    A list row renders `prd_id` as the PRD's key, `question_state` from the row's
+    dependency waits, and a decision wait's ruling identity. Read a row at a time, each
+    costs statements of its own: a 400-row project measured 135 of them for one page —
+    80 PRD lookups and 51 link queries — against the 7 a flat read needs.
 
     Yields the referenced PRDs, and holding them IS the fix rather than a formality: the
     identity map keeps objects weakly, so a PRD nothing else references is collected the
@@ -955,6 +1003,10 @@ def create_item(
     commit: bool = True,
     question: str | None = None,
     options: list[str] | None = None,
+    issue: str | None = None,
+    recommended: str | None = None,
+    recommended_text: str | None = None,
+    recommended_reason: str | None = None,
     kind: str | None = None,
     line_id: str | None = None,
     severity: str = "",
@@ -1114,11 +1166,15 @@ def create_item(
         item.backport = marked_backport_column()
     if question or options or question_kind or subject:
         from app.services.fleet import is_credential
-        from app.services.waits import set_decision
+        from app.services.waits import asker_facts, set_decision
         # GRPH-3109. Who asked, when an agent did: a bare credential (`key:<name>`) is no agent.
         asker = submitted_by if submitted_by and not is_credential(submitted_by) else None
+        # GRPH-3347. Snapshot what the asker ran on, as known at filing; "" when not declared.
+        facts = asker_facts(db, asker)
         set_decision(item, question, options, question_kind=question_kind, subject=subject,
-                     asked_by=asker)
+                     asked_by=asker, asker_model=facts["model"], asker_harness=facts["harness"],
+                     issue=issue, recommended=recommended, recommended_text=recommended_text,
+                     recommended_reason=recommended_reason)
     db.add(item)
     if blocked is not None or waiter is not None:
         from app.models import Link
@@ -4105,10 +4161,16 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         if fields.get("line_id"):
             from app.services import lines as lines_svc
             new_line = lines_svc.resolve_for_item(db, fields["line_id"], item.project_id)
+        # GRPH-3359. A chore filed through a link already sits on the line legally, so an
+        # update that leaves it there is allowed. Putting a chore onto a line is not.
+        stays_linked_chore = bool(
+            item.filed_from_project_id and item.kind == "chore"
+            and item.line_id and new_line == item.line_id)
         check_line(
             new_line or None,
             fields["prd_id"] if fields.get("prd_id") is not None else item.prd_id,
             fields["kind"] if fields.get("kind") is not None else item.kind,
+            allow_chore=stays_linked_chore,
         )
         fields = {**fields, "line_id": new_line or None}
     if fields.get("prd_id") is not None:
@@ -4914,8 +4976,8 @@ def item_dict(item: Item) -> dict:
     if item.decision:
         # The agent's question and options, and the answer once given (GRPH-1137). Present
         # only on a decision wait; `notify` bookkeeping stays server-side. Reply-only.
-        from app.services.waits import decision_dict
-        out["decision"] = decision_dict(item)
+        from app.services.waits import decision_read
+        out["decision"] = decision_read(item)
     if item.resolution:
         # Closed as a duplicate or superseded (GRPH-1671): `{kind, of, reason, by, at}`.
         # Present only when set, like `decision`, so a done item that delivered work and one
@@ -5280,6 +5342,10 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
     from app.services import citations as citations_svc
     # GRPH-3008: what cites this item, from the stored table; null while it is not built.
     out.update(citations_svc.cited_by_item(db, item))
+    # GRPH-3263: a builder handed an item from the PRD is given the base and the
+    # produced version of each spec the PRD changes. Empty: this item has no PRD,
+    # or that PRD's approvals changed no spec.
+    out["specs"] = documents_svc.changed_specs_for_item(db, item)
     return out
 
 
@@ -5846,7 +5912,7 @@ def blocker_names_person_or_decision(text: str) -> bool:
 BLOCKER_MUST_NAME_RULE = "build.blocker_names_what_it_waits_on"
 #: A hold gbfleet writes and lifts itself (`[gbfleet dependency hold]`, `[gbfleet external
 #: check hold]`): released by its writer when the merge or the check lands, so not a stale note.
-_GBFLEET_HOLD = re.compile(r"\[gbfleet [a-z ]+ hold\]")
+_GBFLEET_HOLD = re.compile(r"\[gbfleet(?: [a-z ]+ hold|:no-progress)\]")
 
 
 def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,
@@ -5857,7 +5923,8 @@ def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,
     "Needs the `gban rules import` command ..." gated a drain for hours after the work
     merged. Accepted: empty (a clear), at least one existing item key (each becomes a
     `blocker` dependency link and releases through `release_when_named_blockers_done`), a
-    person or decision named as `blocker_names_person_or_decision` reads it, a typed wait
+    person or decision named as `blocker_names_person_or_decision` reads it AND a step they
+    take (GRPH-3352: "waiting on a person" alone names no next step), a typed wait
     (`wait:*` tag on the item as it will be), a blocking-fix filing, or a gbfleet hold its
     writer lifts (`_GBFLEET_HOLD`). The item's own key does not count. Raised before
     anything is written. Internal writers (decompose, parking, blocking-fix filing) call the
@@ -5866,18 +5933,37 @@ def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,
     text = (blocker or "").strip()
     if not text:
         return
-    if blocker_names_person_or_decision(text) or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX):
+    # A hold gbfleet writes and lifts itself carries its own next step: the writer releases
+    # it when the merge or the check lands. Checked before the person words, because a hold
+    # text may name a person and nothing else.
+    if _GBFLEET_HOLD.search(text) or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX):
         return
-    from app.services.waits import WAIT_TAGS
-    after_tags = tags if tags is not None else (item.tags or [])
-    if any(str(t).lower() in WAIT_TAGS for t in after_tags):
+    # gbfleet's merge and planner holds name the work in their fixed prefixes.
+    if text.startswith(("needs a person: merge did not land",
+                        "planner decision: duplicate or superseded")):
         return
-    if _GBFLEET_HOLD.search(text):
+    person_wait = blocker_names_person_or_decision(text)
+    if person_wait and _blocker_states_a_step(text):
         return
+    if not person_wait:
+        from app.services.waits import WAIT_TAGS
+        after_tags = tags if tags is not None else (item.tags or [])
+        if any(str(t).lower() in WAIT_TAGS for t in after_tags):
+            return
     named = keys_named_in(text)
     # The item's own key is not something it waits on: `record_blocker_dependencies` skips it.
     if any(keys.resolve_item(db, token) not in (None, item.id) for token in named):
         return
+    if person_wait:
+        raise Refused(
+            409,
+            f"{item.key}: a blocker waiting on a person or a decision must say what they do "
+            f"next — {text!r} names no step. Say the step ('a person installs 2026.12.88, "
+            "then the drain continues'), name an item key (e.g. 'needs GRPH-12'), or file a "
+            "typed wait (status=blocked with a wait:* tag). Nothing was written.",
+            rule_id=BLOCKER_MUST_NAME_RULE,
+            hint="say what the person does, not only that a person is needed",
+        )
     unknown = f" ({', '.join(named)} resolve to no item)" if named else ""
     raise Refused(
         409,
@@ -5885,10 +5971,52 @@ def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,
         "cannot be released when that thing lands, so it gates the drain until somebody "
         "clears it by hand. Name an item key (e.g. 'needs GRPH-12'; each becomes a "
         "dependency and the blocker clears when they are all done), name a person or a "
-        "decision, file a typed wait (status=blocked with a wait:* tag), or file a blocking "
-        "fix (create_item kind=fix, blocks=<this item>). Nothing was written.",
+        "decision and the step they take, file a typed wait (status=blocked with a wait:* "
+        "tag), or file a blocking fix (create_item kind=fix, blocks=<this item>). Nothing "
+        "was written.",
         rule_id=BLOCKER_MUST_NAME_RULE,
         hint="if the missing work has no item yet, file it, then name its key",
+    )
+
+
+def refuse_blocked_without_reason(db: Session, item: Item | None, *, status: str | None,
+                                  blocker: str | None = None, tags: list | None = None,
+                                  question: str | None = None) -> None:
+    """Refuse marking a ticket blocked with nothing that says what moves it forward (GRPH-3352).
+
+    Called at the agent and person boundaries (MCP `update_item`/`create_item`, REST
+    PATCH/POST) before anything is written. `item` is the stored row on an update, None on
+    a create. A reason is a blocker text, an unfinished dependency, a `wait:*` tag, or a
+    question filed with `question` (its next step is answering it). A ticket already
+    blocked keeps its status and stays editable: this asks only on the way IN, so legacy
+    rows with no reason are not locked. Internal writers (decompose, parking, blocking-fix
+    filing, gbfleet holds) call the service directly and are not this boundary.
+    """
+    if status != "blocked":
+        return
+    if item is not None and item.status == "blocked":
+        return
+    text = blocker if blocker is not None else (item.blocker if item is not None else "")
+    if (text or "").strip():
+        return
+    after_tags = tags if tags is not None else ((item.tags if item is not None else []) or [])
+    from app.services.waits import WAIT_TAGS
+    if any(str(t).lower() in WAIT_TAGS for t in after_tags):
+        return
+    if (question or "").strip():
+        return
+    if item is not None and unfinished_dependency_ids(db, item):
+        return
+    who = item.key if item is not None else "a new item"
+    raise Refused(
+        409,
+        f"{who}: blocked needs a reason — say what moves it forward. Add a blocker naming "
+        "what it waits on (an item key, e.g. 'needs GRPH-12', or a person and the step they "
+        "take, e.g. 'a person installs 2026.12.88, then the drain continues'), a wait:* tag, "
+        "a dependency on the unfinished work (link_items type=dependency), or a question "
+        "(question + options). Nothing was written.",
+        rule_id=BLOCKER_MUST_NAME_RULE,
+        hint="a ticket waiting on other tickets needs no extra text: link the dependency",
     )
 
 
@@ -6296,7 +6424,7 @@ UNBLOCKED_OPEN_STATUSES = ("backlog", "next")
 #: Moving from `blocked` to one of these settles the old blocker: cleared or refused. `review`
 #: is here and not above (GRPH-3029) because a blocker written on a review row is a person-only
 #: step that holds it; only the one carried over from `blocked` is stale.
-LEAVING_BLOCKED_STATUSES = (*UNBLOCKED_OPEN_STATUSES, "review")
+LEAVING_BLOCKED_STATUSES = (*UNBLOCKED_OPEN_STATUSES, "in_progress", "review")
 
 
 class BlockerDisagrees(ValueError):
@@ -6375,7 +6503,7 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
     Returns the fields to write and the blocker text this call clears, if any.
     Raises `BlockerDisagrees` before anything is written.
 
-    1. Leaving `blocked` for `backlog`/`next`/`review` with the blocker untouched: refused,
+    1. Leaving `blocked` for `backlog`/`next`/`in_progress`/`review` with the blocker untouched: refused,
        naming the blocker, while it waits on an open item or a typed wait.
        Otherwise the blocker clears in the same call and the caller writes a note.
     2. A non-empty blocker on a `backlog`/`next` item: the item becomes `blocked`.
@@ -6397,6 +6525,13 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
                 f"{current!r} still waits on {', '.join(open_waits)}. Clear the "
                 "blocker in the same call (blocker=\"\") or leave it blocked")
         return {**fields, "blocker": ""}, current
+    if (item.status == "in_progress" and asked_status in UNBLOCKED_OPEN_STATUSES
+            and not blocker_given and current):
+        # GRPH-3358: a live blocker on an in_progress task cannot ride along to next/backlog.
+        raise BlockerDisagrees(
+            f"{item.key} cannot move from in_progress to {asked_status} with blocker "
+            f"{current!r} still set. Send status=blocked, or clear the blocker "
+            "(blocker=\"\") in the same call")
     incoming = (fields.get("blocker") or "").strip() if blocker_given else ""
     if (incoming and new_status in ("blocked", *UNBLOCKED_OPEN_STATUSES)
             and _blocker_text_satisfied(db, item, incoming)):

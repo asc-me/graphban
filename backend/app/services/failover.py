@@ -22,10 +22,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from typing import Callable, Generic, TypeVar
 
-from app.providers.base import ChatModel
+from app.providers.base import ChatModel, Extractor
 
 logger = logging.getLogger("graphban.failover")
+
+#: The adapter type a chain walks — a ChatModel or an Extractor. The walk itself is
+#: identical for both; only the method it invokes differs (GRPH-3337).
+M = TypeVar("M")
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -77,23 +82,22 @@ class BothFailed(Exception):
 
 
 @dataclass
-class FailoverChat:
-    """A `ChatModel` that walks a chain when a credential fails retryably (GRPH-3326).
+class _CredentialChain(Generic[M]):
+    """The shared chain walk behind `FailoverChat` and `FailoverExtractor` (GRPH-3337).
 
     The order is the owner's rule: the chosen model, then the deployment default, then the
-    marked fallback. A credential that appears twice in the chain is called once.
-
-    Wrapping the model rather than the resolution is deliberate: failover is a property of the
-    CALL, and resolution has already finished by the time a 429 exists. It also means every
-    existing call site gets failover without knowing about it.
+    marked fallback. A credential that appears twice in the chain is called once. The walk
+    is a property of the CALL, not of the resolution: resolution has already finished by the
+    time a 429 exists. Only the method invoked on each rung differs between capabilities, so
+    the retry/terminal/aggregate logic lives here once rather than being copied per capability.
     """
 
-    primary: ChatModel
+    primary: M
     primary_id: str
-    fallback: ChatModel | None = None
+    fallback: M | None = None
     fallback_id: str = ""
     #: The scope default, tried between the primary and the fallback.
-    default: ChatModel | None = None
+    default: M | None = None
     default_id: str = ""
     #: The credential that produced the last answer. Empty until a call has been made.
     answered_by: str = ""
@@ -102,7 +106,7 @@ class FailoverChat:
     #: Every failure seen, for a caller that wants to report a degraded-but-working state.
     failures: list = field(default_factory=list)
 
-    def _chain(self) -> list[tuple[str, ChatModel]]:
+    def _chain(self) -> list[tuple[str, M]]:
         chain = [(self.primary_id, self.primary)]
         seen = {self.primary_id}
         for cid, model in ((self.default_id, self.default),
@@ -112,18 +116,13 @@ class FailoverChat:
                 seen.add(cid)
         return chain
 
-    def chat(self, *, system: str, context: str, question: str,
-             temperature: float | None = None) -> str:
-        kwargs = {"system": system, "context": context, "question": question}
-        if temperature is not None:
-            kwargs["temperature"] = temperature
-
+    def _run(self, call: Callable[[M], object]):
         self.failed_over = False
         chain = self._chain()
         failed: list[tuple[str, BaseException]] = []
         for position, (cid, model) in enumerate(chain):
             try:
-                answer = model.chat(**kwargs)
+                answer = call(model)
             except Exception as exc:  # noqa: BLE001 — classified immediately below
                 self.failures.append((cid, exc))
                 failed.append((cid, exc))
@@ -145,3 +144,34 @@ class FailoverChat:
             self.answered_by = cid
             self.failed_over = position > 0
             return answer
+
+
+@dataclass
+class FailoverChat(_CredentialChain[ChatModel]):
+    """A `ChatModel` that walks a chain when a credential fails retryably (GRPH-3326).
+
+    Wrapping the model rather than the resolution is deliberate: failover is a property of the
+    CALL, and resolution has already finished by the time a 429 exists. It also means every
+    existing call site gets failover without knowing about it.
+    """
+
+    def chat(self, *, system: str, context: str, question: str,
+             temperature: float | None = None) -> str:
+        kwargs = {"system": system, "context": context, "question": question}
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        return self._run(lambda model: model.chat(**kwargs))
+
+
+@dataclass
+class FailoverExtractor(_CredentialChain[Extractor]):
+    """An `Extractor` that walks the same chain (GRPH-3337).
+
+    Lesson extraction resolves exactly like chat, so it must fail over exactly like chat:
+    a project model that stops answering hands the distil to the deployment default, then to
+    the marked fallback. Without this, a credential still marked valid but timing out made
+    chat move on while extraction failed outright.
+    """
+
+    def extract(self, *, title: str, description: str) -> list[str]:
+        return self._run(lambda model: model.extract(title=title, description=description))

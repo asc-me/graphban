@@ -27,7 +27,14 @@ import {
 } from "@/lib/canvas";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
 import { NODE_TAB_INDEX, useGraphKeyboard } from "@/lib/graph/useGraphKeyboard";
-import { panToShow, useGraphViewport, zoomAbout, type Viewport } from "@/lib/graph/useGraphViewport";
+import {
+  IDENTITY,
+  MAX_ZOOM,
+  panToShow,
+  useGraphViewport,
+  zoomAbout,
+  type Viewport,
+} from "@/lib/graph/useGraphViewport";
 import {
   citationHref,
   splitLabel,
@@ -99,12 +106,135 @@ function colorOf(key: string): string {
   return SHOW_COLORS[n % SHOW_COLORS.length];
 }
 
+/** A box label is drawn at 12 units; below this scale it is under 11 CSS pixels tall. */
+const READABLE_SCALE = 11 / 12;
+const FRAME_MIN_H = 180;
+const FRAME_MAX_H = 640;
+/** The drawing area never takes more than this share of the window's height. */
+const FRAME_MAX_VH = 0.7;
+
+/**
+ * How the laid-out map sits in the measured drawing area. The viewBox has the area's own
+ * shape, so one viewBox unit is `base` CSS pixels both ways and the whole map fits at the
+ * identity view, centred by `padX`/`padY`.
+ */
+interface Framing {
+  /** The drawing area, in CSS pixels. */
+  cw: number;
+  ch: number;
+  /** The viewBox. */
+  vw: number;
+  vh: number;
+  base: number;
+  padX: number;
+  padY: number;
+  /** CSS pixels per layout unit that the canvas opens at. */
+  scale: number;
+}
+
+interface Measured {
+  w: number;
+  h: number;
+  windowH: number;
+}
+
+function frameOf(size: Measured, width: number, height: number, full: boolean): Framing | null {
+  const cw = size.w;
+  const limit = full ? size.h : Math.min(FRAME_MAX_H, Math.round(size.windowH * FRAME_MAX_VH));
+  if (!cw || !limit) return null;
+  const whole = Math.min(cw / width, limit / height);
+  const scale = Math.max(READABLE_SCALE, Math.min(1, whole));
+  const ch = full ? limit : Math.min(limit, Math.max(FRAME_MIN_H, Math.ceil(height * scale)));
+  const base = Math.min(cw / width, ch / height);
+  const vw = cw / base;
+  const vh = ch / base;
+  return { cw, ch, vw, vh, base, padX: (vw - width) / 2, padY: (vh - height) / 2, scale };
+}
+
+/**
+ * The view the canvas opens with: the whole map when it is readable that way, and else the
+ * map's start at a readable size.
+ */
+function openingView(
+  frame: Framing,
+  layout: CanvasLayout,
+  direction: CanvasDiagram["direction"],
+): Viewport {
+  const { cw, ch, base, scale, padX, padY } = frame;
+  if (layout.width * scale <= cw + 1 && layout.height * scale <= ch + 1) return IDENTITY;
+  const horizontal = direction === "LR" || direction === "RL";
+  const reversed = direction === "RL" || direction === "BT";
+  const along = (box: LaidBox) => (horizontal ? box.x : box.y) * (reversed ? -1 : 1);
+  const first = Object.values(layout.boxes).sort((a, b) => along(a) - along(b))[0];
+  // Where the map's own left or top edge lands, in CSS pixels from the area's.
+  const place = (extent: number, size: number, isFlow: boolean, centre: number) => {
+    const room = extent - size * scale;
+    if (room >= 0) return room / 2;
+    if (isFlow) return reversed ? room : 0;
+    // Across the flow, the first box is brought to the middle.
+    return Math.max(room, Math.min(0, extent / 2 - centre * scale));
+  };
+  const left = place(cw, layout.width, horizontal, first ? first.x + first.w / 2 : 0);
+  const top = place(ch, layout.height, !horizontal, first ? first.y + first.h / 2 : 0);
+  return { k: scale / base, x: (left - scale * padX) / base, y: (top - scale * padY) / base };
+}
+
+/** The same picture on screen after the framing changed. */
+function reframe(v: Viewport, from: Framing, to: Framing): Viewport {
+  const ratio = from.base / to.base;
+  const k = v.k * ratio;
+  return {
+    k,
+    x: ratio * (v.x + v.k * from.padX) - k * to.padX,
+    y: ratio * (v.y + v.k * from.padY) - k * to.padY,
+  };
+}
+
+/**
+ * Bring `boxes` into view at a readable size. A view that already shows them readably is
+ * left alone. When they do not fit together, the last one is centred.
+ */
+function showReadably(v: Viewport, boxes: LaidBox[], frame: Framing): Viewport {
+  const { base, padX, padY, vw, vh } = frame;
+  const k = Math.max(v.k, READABLE_SCALE / base);
+  const span = (list: LaidBox[]) => ({
+    left: Math.min(...list.map((b) => b.x)) + padX,
+    top: Math.min(...list.map((b) => b.y)) + padY,
+    right: Math.max(...list.map((b) => b.x + b.w)) + padX,
+    bottom: Math.max(...list.map((b) => b.y + b.h)) + padY,
+  });
+  let at = span(boxes);
+  const seen =
+    at.left * v.k + v.x >= 0 &&
+    at.top * v.k + v.y >= 0 &&
+    at.right * v.k + v.x <= vw &&
+    at.bottom * v.k + v.y <= vh;
+  if (seen && k === v.k) return v;
+  if ((at.right - at.left) * k > vw || (at.bottom - at.top) * k > vh) at = span(boxes.slice(-1));
+  return {
+    k,
+    x: vw / 2 - ((at.left + at.right) / 2) * k,
+    y: vh / 2 - ((at.top + at.bottom) / 2) * k,
+  };
+}
+
+function sameView(a: Viewport, b: Viewport): boolean {
+  return a.k === b.k && a.x === b.x && a.y === b.y;
+}
+
 /** True when the viewport does not hold the whole laid-out map. */
-function onlyPartVisible(viewport: Viewport, width: number, height: number): boolean {
-  const left = (0 - viewport.x) / viewport.k;
-  const top = (0 - viewport.y) / viewport.k;
-  const right = (width - viewport.x) / viewport.k;
-  const bottom = (height - viewport.y) / viewport.k;
+function onlyPartVisible(
+  viewport: Viewport,
+  width: number,
+  height: number,
+  frame: Framing | null,
+): boolean {
+  const padX = frame?.padX ?? 0;
+  const padY = frame?.padY ?? 0;
+  const left = (0 - viewport.x) / viewport.k - padX;
+  const top = (0 - viewport.y) / viewport.k - padY;
+  const right = ((frame?.vw ?? width) - viewport.x) / viewport.k - padX;
+  const bottom = ((frame?.vh ?? height) - viewport.y) / viewport.k - padY;
   const pad = 1;
   return left > pad || top > pad || right < width - pad || bottom < height - pad;
 }
@@ -193,14 +323,16 @@ function ChangeLists({
 function OverviewMap({
   layout,
   viewport,
+  frame,
 }: {
   layout: CanvasLayout;
   viewport: Viewport;
+  frame: Framing | null;
 }) {
-  const left = (0 - viewport.x) / viewport.k;
-  const top = (0 - viewport.y) / viewport.k;
-  const viewW = layout.width / viewport.k;
-  const viewH = layout.height / viewport.k;
+  const left = (0 - viewport.x) / viewport.k - (frame?.padX ?? 0);
+  const top = (0 - viewport.y) / viewport.k - (frame?.padY ?? 0);
+  const viewW = (frame?.vw ?? layout.width) / viewport.k;
+  const viewH = (frame?.vh ?? layout.height) / viewport.k;
   return (
     <svg
       data-testid="canvas-overview"
@@ -301,7 +433,8 @@ function BoxShape({
   fillOpacity?: number;
 }) {
   const outline = outlineOf(shape, laid);
-  const paint = { className, strokeWidth, fill, fillOpacity };
+  // A style, not the attribute: the fill class would win over an attribute.
+  const paint = { className, strokeWidth, style: fill ? { fill } : undefined, fillOpacity };
   if (outline.tag === "rect") {
     return (
       <>
@@ -449,7 +582,46 @@ export function DiagramCanvas({
   const markerId = React.useId().replace(/:/g, "");
   const width = layout?.width ?? 320;
   const height = layout?.height ?? 180;
-  const view = useGraphViewport(width, height, { panAnywhere: true });
+  // The drawing area, measured. Until it has a size the map is drawn at its own viewBox.
+  const [area, setArea] = React.useState<HTMLDivElement | null>(null);
+  const [size, setSize] = React.useState<Measured>({ w: 0, h: 0, windowH: 0 });
+  React.useLayoutEffect(() => {
+    if (!area) return;
+    const measure = () => {
+      const next = { w: area.clientWidth, h: area.clientHeight, windowH: window.innerHeight };
+      setSize((cur) =>
+        cur.w === next.w && cur.h === next.h && cur.windowH === next.windowH ? cur : next,
+      );
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    const watch = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    watch?.observe(area);
+    return () => {
+      window.removeEventListener("resize", measure);
+      watch?.disconnect();
+    };
+  }, [area, full]);
+  const frame = layout ? frameOf(size, width, height, full) : null;
+  const viewW = frame?.vw ?? width;
+  const viewH = frame?.vh ?? height;
+  const maxZoom = frame ? Math.max(MAX_ZOOM, (4 * frame.scale) / frame.base) : MAX_ZOOM;
+  const view = useGraphViewport(viewW, viewH, { panAnywhere: true, maxZoom });
+  // A new text opens afresh, and so does a view the reader has not moved. A view they have
+  // moved stays as it looks, and Fit stays Fit.
+  const framed = React.useRef<{ frame: Framing; opened: Viewport; source: string } | null>(null);
+  React.useLayoutEffect(() => {
+    if (!frame || !layout || !diagram) return;
+    const before = framed.current;
+    const opened = openingView(frame, layout, diagram.direction);
+    const fresh = !before || (source !== before.source && source !== ownWrite.current);
+    view.setViewport((cur) => {
+      if (fresh || sameView(cur, before.opened)) return opened;
+      if (sameView(cur, IDENTITY)) return cur;
+      return reframe(cur, before.frame, frame);
+    });
+    framed.current = { frame, opened, source };
+  }, [layout, frame?.cw, frame?.ch]);
   const tabOrder = React.useMemo(() => (scene ? scene.boxes.map((box) => box.id) : []), [scene]);
   const toggle = React.useCallback((id: string) => {
     setClosed((prev) => {
@@ -483,10 +655,13 @@ export function DiagramCanvas({
   React.useEffect(() => {
     if (!revealId || !layout?.boxes[revealId]) return;
     const box = layout.boxes[revealId];
-    view.fitTo([
-      { x: box.x, y: box.y },
-      { x: box.x + box.w, y: box.y + box.h },
-    ]);
+    if (frame) view.setViewport((current) => showReadably(current, [box], frame));
+    else {
+      view.fitTo([
+        { x: box.x, y: box.y },
+        { x: box.x + box.w, y: box.y + box.h },
+      ]);
+    }
     setRevealId(null);
   }, [revealId, layout, view.fitTo]);
 
@@ -497,7 +672,8 @@ export function DiagramCanvas({
   React.useEffect(() => {
     const box = kb.focusId ? layout?.boxes[kb.focusId] : null;
     if (!moves || !box) return;
-    view.setViewport((current) => panToShow(current, box, width, height));
+    const shown = { ...box, x: box.x + (frame?.padX ?? 0), y: box.y + (frame?.padY ?? 0) };
+    view.setViewport((current) => panToShow(current, shown, viewW, viewH));
     // Only a key press runs this. The box and the layout are read as that press left them.
   }, [moves]);
 
@@ -514,12 +690,17 @@ export function DiagramCanvas({
     if (el instanceof SVGElement) el.focus({ preventScroll: true });
   }, [closed, view.svgRef]);
 
-  if (!diagram || !scene || !layout) return null;
+  // Choosing a flow, or stepping through it, brings the current step to a readable size.
+  React.useEffect(() => {
+    const current = diagram?.flows.find((item) => item.name === flowName)?.steps[stepIndex];
+    if (!current || !diagram || !layout || !frame) return;
+    const ends = [current.from, current.to]
+      .map((id) => layout.boxes[representative(diagram, id, closed) ?? ""])
+      .filter((box): box is LaidBox => Boolean(box));
+    if (ends.length) view.setViewport((v) => showReadably(v, ends, frame));
+    // Only the reader's choice moves the view, not a later resize or edit.
+  }, [flowName, stepIndex]);
 
-  const flow = flowName ? diagram.flows.find((item) => item.name === flowName) ?? null : null;
-  const inFlow = flow ? flowIds(flow) : null;
-  const step = flow?.steps[stepIndex] ?? null;
-  const insideGroup = step ? closedGroupOfStep(diagram, step, closed) : null;
   const neighbors = React.useMemo(() => {
     if (!selected || !scene) return null;
     const near = new Set<string>([selected]);
@@ -529,6 +710,12 @@ export function DiagramCanvas({
     }
     return near;
   }, [selected, scene]);
+  if (!diagram || !scene || !layout) return null;
+
+  const flow = flowName ? diagram.flows.find((item) => item.name === flowName) ?? null : null;
+  const inFlow = flow ? flowIds(flow) : null;
+  const step = flow?.steps[stepIndex] ?? null;
+  const insideGroup = step ? closedGroupOfStep(diagram, step, closed) : null;
   const dimmed = (id: string) =>
     Boolean((inFlow && !drawnInFlow(diagram, id, inFlow)) || (neighbors && !neighbors.has(id)));
   const showWord = (id: string): string | null => {
@@ -579,7 +766,9 @@ export function DiagramCanvas({
   // diagram fits at the view the canvas opens with. `fitTo` would pad it again and shrink it.
   const fitAll = view.reset;
   const zoomBy = (factor: number) => {
-    view.setViewport((current) => zoomAbout(current, factor, width / 2, height / 2));
+    view.setViewport((current) =>
+      zoomAbout(current, factor, viewW / 2, viewH / 2, { max: maxZoom }),
+    );
   };
   const toggleFull = () => {
     const root = rootRef.current;
@@ -590,7 +779,7 @@ export function DiagramCanvas({
     }
     void root.requestFullscreen?.();
   };
-  const showOverview = onlyPartVisible(view.viewport, width, height);
+  const showOverview = onlyPartVisible(view.viewport, width, height, frame);
   // SVG paints in document order. A path drawn after a label paints over it, so a later
   // connection strikes through an earlier label when each connection draws its own line,
   // background and text together. Every line is painted first; labels come after, as one layer.
@@ -886,11 +1075,12 @@ export function DiagramCanvas({
           ) : null}
         </div>
       ) : null}
-      <div className="relative min-h-0 min-w-0 max-w-full flex-1 overflow-hidden">
+      <div ref={setArea} className="relative min-h-0 min-w-0 max-w-full flex-1 overflow-hidden">
       <svg
         ref={view.svgRef}
-        viewBox={`0 0 ${width} ${height}`}
+        viewBox={`0 0 ${viewW} ${viewH}`}
         width="100%"
+        style={frame && !full ? { height: frame.ch } : undefined}
         role="application"
         tabIndex={0}
         aria-label="Diagram canvas"
@@ -912,6 +1102,7 @@ export function DiagramCanvas({
         }}
       >
         <g transform={view.transform}>
+          <g transform={frame ? `translate(${frame.padX},${frame.padY})` : undefined}>
           {scene.boxes
             .filter((box) => box.kind === "group" && !box.closed)
             .map((box) => {
@@ -943,8 +1134,9 @@ export function DiagramCanvas({
                     width={laid.w}
                     height={laid.h}
                     rx={8}
-                    className="fill-surface stroke-line-2"
-                    fill={word ? colorOf(word) : undefined}
+                    className="fill-surface stroke-diagram-outline"
+                    // A style, not the attribute: the fill class would win over an attribute.
+                    style={word ? { fill: colorOf(word) } : undefined}
                     fillOpacity={word ? 0.18 : undefined}
                   />
                   <text
@@ -1096,7 +1288,7 @@ export function DiagramCanvas({
                     className={
                       highlighted || onCurrent || closedGroup || selected === box.id
                         ? "fill-surface-2 stroke-accent"
-                        : "fill-surface stroke-line-2"
+                        : "fill-surface stroke-diagram-outline"
                     }
                     strokeWidth={highlighted || onCurrent || selected === box.id ? 2.5 : 1}
                     fill={word ? colorOf(word) : undefined}
@@ -1145,6 +1337,7 @@ export function DiagramCanvas({
                 </g>
               );
             })}
+          </g>
         </g>
         <defs>
           <marker id={markerId} markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
@@ -1152,7 +1345,7 @@ export function DiagramCanvas({
           </marker>
         </defs>
       </svg>
-      {showOverview ? <OverviewMap layout={layout} viewport={view.viewport} /> : null}
+      {showOverview ? <OverviewMap layout={layout} viewport={view.viewport} frame={frame} /> : null}
       </div>
     </div>
   );

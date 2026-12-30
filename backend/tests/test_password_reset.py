@@ -195,3 +195,24 @@ def test_the_reset_endpoint_is_itself_limited(client, account):
              for _ in range(settings.login_rate_per_min + 5)]
 
     assert 429 in codes, f"no limit fired across {len(codes)} requests: {set(codes)}"
+
+
+def test_request_reports_whether_email_is_configured(client, account, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "smtp_host", "")
+    a = _request(client, account["email"]).json()
+    b = _request(client, "nobody@example.com").json()
+    assert a == b and a["email_configured"] is False
+    monkeypatch.setattr(settings, "smtp_host", "smtp.invalid")
+    monkeypatch.setattr("app.services.password_reset.send_email", lambda *a, **k: True)
+    assert _request(client, account["email"]).json()["email_configured"] is True
+
+
+def test_cli_admin_reset_password(client, account, capsys):
+    from app import cli
+    rc = cli.main(["admin", "reset-password", "--email", account["email"],
+                   "--password", "freshly set password"])
+    assert rc == 0
+    r = client.post("/api/auth/login", json={"email": account["email"],
+                                              "password": "freshly set password"})
+    assert r.status_code == 200, r.text

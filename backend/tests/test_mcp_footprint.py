@@ -24,7 +24,7 @@ from app.services import tool_tiers
 #
 # Raising CEILING is a decision, not a fix. The history below is a series of raises that the
 # docstring itself argues should have been trims.
-CEILING = 21248
+CEILING = 21302
 # 13592 -> 13595 (GRPH-146). `get_code_map` gained `limit`/`offset` so a bounded read is
 # possible at all, and that two-property addition did NOT fit: it cost ~73 tokens against 8 of
 # headroom. It was paid for inside the manifest rather than by raising the ceiling — four
@@ -331,7 +331,14 @@ CEILING = 21248
 # already one line; the clause is as short as the act. The whole bill lands in the opt-in
 # `prd` tier (TIER_TOKENS["prd"] 3919 -> 3959) and CORE_TOKENS does not move. Headroom 1 —
 # the same headroom GRPH-3299 itself landed with on main; the next addition does the arithmetic.
-MEASURED_TOKENS = 21247  # GRPH-3269: +41, put_document gains `accept`, `accepted_by` and `commit`; was 21206. GRPH-3299: +11, put_document says body is required, the no-edit link path (send current text) and that unlink takes no body, paid by trimming its own description; was 21195. GRPH-3293: +17, put_document gains `unlink` and `body` leaves required; was 21178. GRPH-3261: +6, put_document gains `base` (schema and prose) and the system-spec lifecycle description; was 21172. GRPH-3280: get_document gains slug stack, paid by trimming its description; was 21171. GRPH-3257: put_document gains system_spec and slug, paid by trimming its description; was 21177. GRPH-3159: +8, record_scan category enum gains secrets/inventory/config/branch_protection, paid partly by trimming its description; was 21169. GRPH-3156: +1, recommend_ruling gains `purpose_conflict`, paid by trimming its own description; was 21168. GRPH-3113: -5, search_items also matches a question subject; its description trimmed; was 21173. GRPH-3123: +10, report_graphban_issue gains `component` (grph/gbc/gbr) paid partly by trimming its own description and `detail`; was 21163. GRPH-3108: -5, create_item question_kind + subject paid by trimming setup_project; was 21168. P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 21247 -> 21301, and CEILING 21248 -> 21302 with it (GRPH-3263, P156 "Exact versions"):
+# `get_prd` gains `specs` — one outputSchema field and one clause naming the exact spec
+# versions a PRD's approvals relied on and produced, the live version and how many majors
+# behind. Removing the field and the clause measures 21247 again, under the old ceiling,
+# so the raise is the CONTRACT (a builder cannot rely on a version it cannot read), not
+# verbosity. `get_prd` is core — every key working a PRD reads it — so CORE_TOKENS moves
+# 9834 -> 9889 with it; no tier moves. Headroom 1; the next addition does the arithmetic.
+MEASURED_TOKENS = 21291  # GRPH-3345: -10, create_item issue + recommended fields, paid by trimmed descriptions; was 21301. GRPH-3263: +54, get_prd gains `specs` (output field and one clause); was 21247. GRPH-3269: +41, put_document gains `accept`, `accepted_by` and `commit`; was 21206. GRPH-3299: +11, put_document says body is required, the no-edit link path (send current text) and that unlink takes no body, paid by trimming its own description; was 21195. GRPH-3293: +17, put_document gains `unlink` and `body` leaves required; was 21178. GRPH-3261: +6, put_document gains `base` (schema and prose) and the system-spec lifecycle description; was 21172. GRPH-3280: get_document gains slug stack, paid by trimming its description; was 21171. GRPH-3257: put_document gains system_spec and slug, paid by trimming its description; was 21177. GRPH-3159: +8, record_scan category enum gains secrets/inventory/config/branch_protection, paid partly by trimming its description; was 21169. GRPH-3156: +1, recommend_ruling gains `purpose_conflict`, paid by trimming its own description; was 21168. GRPH-3113: -5, search_items also matches a question subject; its description trimmed; was 21173. GRPH-3123: +10, report_graphban_issue gains `component` (grph/gbc/gbr) paid partly by trimming its own description and `detail`; was 21163. GRPH-3108: -5, create_item question_kind + subject paid by trimming setup_project; was 21168. P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

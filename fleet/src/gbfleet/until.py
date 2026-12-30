@@ -96,6 +96,7 @@ from .until_record import (
 from .until_notices import (
     FRUITLESS_BACKOFF_S, FRUITLESS_BACKOFF_MAX_S, SpawnTransient, _TRANSIENT_SIGNS,
     transient_spawn_failure, SlotStall, CapError, Report, _prd_stuck, notify_outcome,
+    notify_spent_account,
     PRUNE_RECHECK_SECONDS, PRUNE_PR_LIMIT, _wave_prs, _prune_wave_slots, _note_slot_stall,
     notify_worktree_unavailable,
     fruitless_path, fruitless_passes, fruitless_backoff, record_pass, no_progress_path,
@@ -149,7 +150,7 @@ from .until_merge import (
 )
 from .pieces import lanes_for as piece_lanes
 from .until_delegate import (
-    CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, block_lane, _effort_of, _fall_back,
+    CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, block_lane, _note_failover, _configured_adapters, _effort_of, _fall_back,
     notify_adapter_dead, notify_model_limited, _records_for, _ENTITLEMENT_LADDER,
     _ENTITLEMENT_USABLE, _aware, _rung_of,
     _adapter_vendors, _refresh_entitlement_registry, _ledger_row_for_record, _budget_spent_row,
@@ -1722,7 +1723,8 @@ def _loop(
         # doing: `review-unsigned` or `spawn_failed` would send the operator to the items.
         if code != 0 and wave.adapters.dead and _live_lane(
                 wave, (adapter, model), launch_factory, adapter=adapter, model=model,
-                tiers=tiers, launch_for=launch_for, launch_factory=launch_factory) is None:
+                tiers=tiers, launch_for=launch_for, launch_factory=launch_factory,
+                policy=policy, matrix=matrix) is None:
             reason = outcome_mod.ADAPTER_DEAD
         if drain is not None and reason != "config":
             # GRPH-2399. A run that stops still asks every scope, so a scope that finished
@@ -1975,10 +1977,13 @@ def _loop(
         return quiet
     rechecked = time.monotonic()
 
+    def _matrix_tier(want: str) -> bool:
+        return bool(want and want not in tiers.lanes and launch_for is not None
+                    and matrix is not None)
+
     def next_candidate(seed: str, want: str):
         """The next matrix winner for `want`, exhausted adapters skipped; None when none is left."""
-        if not (want and want not in tiers.lanes and launch_for is not None
-                and matrix is not None):
+        if not _matrix_tier(want):
             return None
         brief = _item_brief(planner, seed)
         res = matrix.resolve(tier=want, profile=profile, policy=policy,
@@ -2062,6 +2067,32 @@ def _loop(
         except CapError:
             _withdraw_spawn(seed, want or "cheap")
             raise
+
+    def next_lane(seat, factory, chosen):
+        """The next `--tier` lane or `--adapter` that is neither dead nor out of quota
+        (GRPH-3357), in the dead-adapter order; None when none is left. A block parent
+        moves only to another lane at frontier or above."""
+        if seat.block is not None:
+            got = block_lane(chosen, factory, wave=wave, tiers=tiers, launch_for=launch_for,
+                             policy=policy, matrix=matrix)
+        else:
+            got = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
+                             tiers=tiers, launch_for=launch_for,
+                             launch_factory=launch_factory, policy=policy, matrix=matrix)
+        if got is None or got[1][0] in wave.vendor_out or wave.adapters.is_dead(got[1][0]):
+            return None
+        return got
+
+    def _say_spent(seed: str) -> None:
+        """The person's one notice when a spent account stops the run (GRPH-3357)."""
+        waiting = set(getattr(wave, "deferred_to_reset", None) or [])
+        try:
+            got = planner.call("search_items", status="next", fields="full", limit=1000)
+            waiting.update(str(r["id"]) for r in _split(list(got.get("results") or []))[0])
+        except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
+            observe.emit("drain_notice_failed", detail=f"waiting items unread: {exc}")
+        notify_spent_account(planner, wave, None if line else prd, sorted(waiting),
+                             on_notice=on_notice)
 
     def failover(seat, seed, want, factory, chosen):
         """GRPH-1247, GRPH-1372. Spawn; on a vendor limit, take the next record or vendor.
@@ -2268,25 +2299,32 @@ def _loop(
                             _note_left(seed, exc)
                     return "failed"
             nxt = next_candidate(seed, want)
+            if nxt is None and not _matrix_tier(want):
+                # A pinned tier, a review, or no matrix: the operator's other lanes.
+                nxt = next_lane(seat, factory, chosen)
             if nxt is None:
                 wave.reason = "capacity"
                 bucket = getattr(wave, "deferred_to_reset", None)
                 if bucket is None:
                     wave.deferred_to_reset = []
                     bucket = wave.deferred_to_reset
-                if seed not in bucket:
+                if seed and seed not in bucket:
                     bucket.append(seed)
-                raise CapError("capacity", _capacity_detail(wave, str(exc))) from exc
+                if seed:
+                    # Left open, it refuses the next run's delegation until it expires.
+                    _withdraw_spawn(seed, want or "cheap")
+                _say_spent(seed)
+                raise CapError("capacity", _capacity_detail(
+                    wave, str(exc), _configured_adapters(adapter, tiers))) from exc
             # The failed attempt is superseded by the retry, not a second failure.
             del wave.failures[mark[0]:]
             del wave.unredeemed[mark[1]:]
             wave.unused_seats = mark[2]
-            prev = chosen[0]
+            prev = chosen
             factory, chosen = nxt
             seat = replace(seat, declare=matrix_mod.declaration(
                 chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
-            observe.emit("failover", item=seed,
-                         detail=f"{prev} exhausted; continuing on {chosen[0]}")
+            _note_failover(prev, chosen, seed)
 
     # GRPH-2263: why the bench is still closed, logged once per distinct reason this run.
     bench_wait = _BenchWait()
@@ -2968,7 +3006,7 @@ def _loop(
                 # GRPH-2118. Never spawn on an adapter this run called dead.
                 if block is not None:
                     live_lane = block_lane(chosen, factory, wave=wave, tiers=tiers,
-                                           launch_for=launch_for)
+                                           launch_for=launch_for, policy=policy, matrix=matrix)
                     if live_lane is None:
                         # This item cannot be staffed; the run's plain items still can.
                         gone = gone or (f"{chosen[0]} is dead this run and no other lane at "
@@ -2977,7 +3015,8 @@ def _loop(
                 else:
                     live_lane = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
                                            tiers=tiers, launch_for=launch_for,
-                                           launch_factory=launch_factory)
+                                           launch_factory=launch_factory,
+                                           policy=policy, matrix=matrix)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -3061,7 +3100,8 @@ def _loop(
                 # GRPH-2118. Never spawn on an adapter this run called dead.
                 live_lane = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
                                        tiers=tiers, launch_for=launch_for,
-                                       launch_factory=launch_factory)
+                                       launch_factory=launch_factory,
+                                       policy=policy, matrix=matrix)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -3219,7 +3259,8 @@ def _loop(
             # GRPH-2118. A dead review adapter falls back to another configured lane.
             review_lane = _live_lane(wave, (adapter, model), launch_factory, adapter=adapter,
                                      model=model, tiers=tiers, launch_for=launch_for,
-                                     launch_factory=launch_factory)
+                                     launch_factory=launch_factory,
+                                     policy=policy, matrix=matrix)
             if review_lane is None:
                 return _leave(outcome_mod.ADAPTER_DEAD, 1, review=reviews, waits=waits,
                               outside=outside)

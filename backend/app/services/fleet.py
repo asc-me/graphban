@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import NoReturn
 from datetime import datetime, timedelta, timezone
 
@@ -435,15 +435,13 @@ def drain_record(agent: Agent) -> dict | None:
             "stopped": raw.get("stopped") is True}
 
 
-def _scheduled_service(db: Session, project_id: str, prd_id: str | None,
-                       now: datetime) -> bool:
-    """Is a recorded service drain for this PRD between cycles (GRPH-1649)?
+def _scheduled_records(db: Session, project_id: str, now: datetime) -> list[dict]:
+    """Active service-drain records for the project, newest per service name (GRPH-1649).
 
     Per service name only its NEWEST registration counts: a later record supersedes an
     earlier one, so a service whose last word was `stopped` is stopped. A record counts while
     the supervisor was last seen within its own `every` plus the margin — the interval the
-    operator installed, never a constant. A drain scoped to another PRD does not count; an
-    unscoped one drains the whole project and does.
+    operator installed, never a constant.
     """
     rows = db.execute(
         select(Agent).where(Agent.project_id == project_id,
@@ -456,6 +454,7 @@ def _scheduled_service(db: Session, project_id: str, prd_id: str | None,
         if record is None or record["service"] in latest:
             continue
         latest[record["service"]] = (agent, record)
+    active = []
     for agent, record in latest.values():
         if record["stopped"] or agent.state == "quarantined":
             continue
@@ -463,12 +462,65 @@ def _scheduled_service(db: Session, project_id: str, prd_id: str | None,
         window = timedelta(seconds=record["every"] + DRAIN_RESTART_MARGIN_SECONDS)
         if seen is None or now - seen > window:
             continue
+        active.append(record)
+    return active
+
+
+def _scheduled_covers(prd_id: str | None, records: list[dict],
+                      resolved: dict[str, str | None]) -> bool:
+    """Does any active service drain cover this PRD?
+
+    A drain scoped to another PRD does not count; an unscoped one drains the whole project
+    and does. A ticket with no PRD uses the project-wide state.
+    """
+    for record in records:
         scope = record["prd"]
-        if prd_id is not None and scope is not None and scope != prd_id \
-                and keys_svc.resolve_prd(db, scope) != prd_id:
-            continue
-        return True
+        if prd_id is None or scope is None or scope == prd_id:
+            return True
+        if resolved.get(scope) == prd_id:
+            return True
     return False
+
+
+def drain_status_many(db: Session, project_id: str, prd_ids: Iterable[str | None], *,
+                      lease_seconds: int = DEFAULT_LEASE_SECONDS,
+                      now: datetime | None = None) -> dict[str | None, str]:
+    """`drain_status` for every PRD named, from one project agent read and one service read.
+
+    The feed asks about every distinct PRD a Needs-you row holds. Asking `drain_status` once
+    per PRD repeats those two project-wide reads, so the statement count grew with the PRDs
+    (GRPH-3344). A failed read is `unknown` for every named PRD, never `not_live`.
+    """
+    wanted = list(dict.fromkeys(prd_ids))
+    if not wanted:
+        return {}
+    now = now or datetime.now(timezone.utc)
+    try:
+        rows = db.execute(
+            select(Agent, Enrolment.prd_id).join(Enrolment, Agent.enrolment_id == Enrolment.id)
+            .where(Agent.project_id == project_id)).all()
+        live_seats = [
+            seat_prd for agent, seat_prd in rows
+            if presence_state(agent, lease_seconds=lease_seconds, now=now) in (
+                "idle", "working", "reviewing")]
+        records = _scheduled_records(db, project_id, now)
+        resolved = {scope: keys_svc.resolve_prd(db, scope)
+                    for scope in {r["prd"] for r in records if r["prd"]}}
+        out: dict[str | None, str] = {}
+        for prd_id in wanted:
+            if prd_id is None:
+                live = bool(live_seats)
+            else:
+                live = any(seat in (None, prd_id) for seat in live_seats)
+            if live:
+                out[prd_id] = "live"
+            elif _scheduled_covers(prd_id, records, resolved):
+                out[prd_id] = "scheduled"
+            else:
+                out[prd_id] = "not_live"
+        return out
+    except Exception:  # noqa: BLE001 — any failed read is "unknown", by contract
+        return {prd_id: "unknown" for prd_id in wanted}
 
 
 def drain_status(db: Session, project_id: str, prd_id: str | None, *,
@@ -486,22 +538,8 @@ def drain_status(db: Session, project_id: str, prd_id: str | None, *,
     margin, and it will pick the ticket up on its next run. A one-off `until` that exited, a
     finished child, or a service past its window or recorded as stopped is `not_live`.
     """
-    now = now or datetime.now(timezone.utc)
-    try:
-        rows = db.execute(
-            select(Agent, Enrolment.prd_id).join(Enrolment, Agent.enrolment_id == Enrolment.id)
-            .where(Agent.project_id == project_id)).all()
-        for agent, seat_prd in rows:
-            if prd_id is not None and seat_prd not in (None, prd_id):
-                continue
-            if presence_state(agent, lease_seconds=lease_seconds, now=now) in (
-                    "idle", "working", "reviewing"):
-                return "live"
-        if _scheduled_service(db, project_id, prd_id, now):
-            return "scheduled"
-        return "not_live"
-    except Exception:  # noqa: BLE001 — any failed read is "unknown", by contract
-        return "unknown"
+    return drain_status_many(
+        db, project_id, [prd_id], lease_seconds=lease_seconds, now=now)[prd_id]
 
 
 def held_review(db: Session, agent_id: str, *,
@@ -1308,7 +1346,8 @@ def fleet_status(db: Session, project_id: str | None = None, *,
                  minted_by: str | None = None,
                  caller_user_id: str | None = None,
                  collapsed: bool = False,
-                 roster_only: bool = False) -> dict:
+                 roster_only: bool = False,
+                 release_offline: bool = True) -> dict:
     """The roster plus the clock every member must obey.
 
     The intervals travel WITH the roster on purpose: an agent that does not know the
@@ -1339,6 +1378,9 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     worker-sizing poll timed drains out (`roster_unreadable`). The keys are ABSENT, not
     empty: an empty `measured` would read as "nothing measured", which is a different claim
     from "not asked for". Every other view still computes them.
+
+    `release_offline` (GRPH-3278) defaults to the sweep. A Stack snapshot taken inside a
+    PRD approval reads the roster with it off, so drawing the map does not commit.
     """
     from app.services import drains as drains_svc
     from app.services import fleet_matrix
@@ -1350,7 +1392,8 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     # a second call on the same tick finds nothing to release.
     # GRPH-2675: the released ids ride back on the roster so a drain's pass summary can
     # count claims the sweep cleared instead of reading them as ordinary churn.
-    requeued = requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
+    requeued = (requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
+                if release_offline else [])
     # GRPH-2253: the project is read ONCE and held for the whole call. `item.key` in the
     # roster, `measured` and `policy_of` each reach for it, and the Session's identity map
     # holds rows weakly — so whether each of those was a fresh SELECT or a map hit depended on
@@ -8043,7 +8086,9 @@ def consume_enrolment(db: Session, *, code: str, project_id: str, api_key) -> En
 
 
 #: The capability fields a supervisor may record for the child it launches (GRPH-3117).
-LAUNCH_FIELDS = ("vendor", "model", "tier", "effort")
+#: `host` is GRPH-3348: the launching program knows its machine, so the child's registration
+#: carries it even when the child never declares one.
+LAUNCH_FIELDS = ("vendor", "model", "tier", "effort", "host")
 
 
 def _key_minted_seat(db: Session, api_key, seat: Enrolment) -> bool:
@@ -8070,9 +8115,11 @@ def record_seat_launch(db: Session, api_key, *, code: str, launched: dict) -> di
     """Record what the supervisor is about to start on this seat (GRPH-3117).
 
     Kept on the SEAT because no agent row exists yet; `register_agent` lays it over what the
-    child declares. A second record before registration replaces the first: a failover starts
-    the same seat on another model. After registration it is refused, so a run's identity
-    cannot be rewritten once work is attributed to it.
+    child declares. A second record that names a vendor, model, tier or effort replaces the
+    first: a failover starts the same seat on another model. A host-only record, or an empty
+    one, fills in the machine and leaves a model already stored (GRPH-3348). After
+    registration it is refused, so a run's identity cannot be rewritten once work is
+    attributed to it.
 
     An unknown code and somebody else's seat are the same 404: a refusal must not confirm
     that a seat exists.
@@ -8089,9 +8136,18 @@ def record_seat_launch(db: Session, api_key, *, code: str, launched: dict) -> di
         value = str(launched.get(field) or "").strip()
         if value and value.lower() != UNDECLARED:
             kept[field] = value
-    seat.launched = kept or None
+    prior = dict(seat.launched) if isinstance(seat.launched, dict) else {}
+    # A named model replaces the record (failover). Host alone must not: `gbfleet up`
+    # with a literal command posts only the machine, and a model already stored stays.
+    if any(field in kept for field in ("vendor", "model", "tier", "effort")):
+        stored = kept
+    elif "host" in kept:
+        stored = {**prior, "host": kept["host"]}
+    else:
+        stored = prior
+    seat.launched = stored or None
     db.flush()
-    return {"seat_id": seat.id, "launched": kept}
+    return {"seat_id": seat.id, "launched": stored}
 
 
 def list_enrolments(db: Session, project_id: str | None = None,
