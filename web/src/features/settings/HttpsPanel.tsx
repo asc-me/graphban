@@ -9,6 +9,7 @@
  */
 import * as React from "react";
 
+import { BoxAdminOnly, isBoxAdminRefusal } from "@/features/settings/BoxAdminOnly";
 import { Button } from "@/components/ui/button";
 import { useHttpsNames, useHttpsSignin, useHttpsStatus } from "@/lib/queries";
 import type { HttpsStatus, McpSignin } from "@/lib/api";
@@ -73,6 +74,7 @@ const CHIP: Record<Trust, string> = {
 export function HttpsPanel() {
   const { data, error, isLoading, refetch } = useHttpsStatus();
   if (isLoading) return <p className="text-[13px] text-muted">Loading HTTPS settings…</p>;
+  if (isBoxAdminRefusal(error)) return <BoxAdminOnly />;
   if (error || !data) {
     return (
       <div role="alert" className="max-w-2xl space-y-2">

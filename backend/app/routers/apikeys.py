@@ -140,7 +140,7 @@ def create_key(body: ApiKeyCreate, request: Request, db: Session = Depends(get_d
         body.project_id = prd.project_id
     if body.project_id is not None:
         if db.get(Project, body.project_id) is None:
-            raise HTTPException(422, f"unknown project: {body.project_id!r}")
+            raise HTTPException(404, "project not found")
         # A key inherits its power from its owner's memberships; minting one for a
         # project the owner can't read would only produce a dead key.
         authz.require_readable(db, user.id, body.project_id)

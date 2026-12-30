@@ -1355,11 +1355,11 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
 
   it("says the arbiter had no statement of what the app is for when the project had no preamble", async () => {
     const r = { ...ruling, preamble_version: 0, purpose_conflict: "",
-      no_preamble: "The arbiter had no statement of what the app is for: this project has no preamble." };
+      no_preamble: "This project has no stated purpose, so the recommendation wasn't checked against one." };
     m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [r] })]));
     renderTriage();
     const card = await screen.findByTestId("recommendation");
-    expect(within(card).getByTestId("ruling-no-preamble")).toHaveTextContent(/no statement of what the app is for/);
+    expect(within(card).getByTestId("ruling-no-preamble")).toHaveTextContent(/no stated purpose/);
     expect(within(card).queryByTestId("ruling-purpose-conflict")).not.toBeInTheDocument();
   });
 

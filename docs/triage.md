@@ -100,8 +100,10 @@ preamble: the statement of what the app is for that a person writes for the proj
 cannot write it). It uses it as a limit, never as proof: the preamble is not a source, and it
 does not settle anything the PRD leaves open. When the arbiter's recommendation goes against
 the preamble, the recommendation says so in one sentence ("Goes against what the app is for:
-…"). When the project had no preamble, the recommendation says that the arbiter had no
-statement of what the app is for. When there was a preamble and no conflict, nothing is added.
+…"). When the project had no preamble, the recommendation says "This project has no stated
+purpose, so the recommendation wasn't checked against one." A recommendation may cite only its own
+project's PRDs, memory and decisions; a source from another project, a shared or org-wide memory
+shard included, is refused even when the projects are linked. When there was a preamble and no conflict, nothing is added.
 Each recommendation records the preamble version it was made under, so a later edit does not
 change what an earlier one was weighed against. On a question to be answered first, the
 conflict stays hidden with the rest of the recommendation until you answer. Recommendations
