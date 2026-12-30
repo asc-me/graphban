@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.models import AssistantProposedAction, AssistantThread, Item, Prd, utcnow
 from app.providers.toolcall import ToolCall, ToolResult
 from app.security import authz
+from app.services import assistant as asst
 from app.services import assistant_tools as at
 from app.services import diagram_edit
 from app.services import events as events_svc
@@ -44,6 +45,8 @@ def process_call(
 
     `reads` is one turn's record of the draft sections the model read in full. The caller
     keeps one set for the whole turn, so a read and the edit that follows it share it."""
+    if not asst.thread_entity_ok(db, thread):
+        return ToolResult(id=call.id, content="not found", is_error=True), None
     ctx = _ctx(db, thread, user_id, reads=reads)
     kind = at.tool_kind(call.name)
     if kind is None:
@@ -58,9 +61,6 @@ def process_call(
         return ToolResult(id=call.id, content="not authorized to write in this project", is_error=True), None
     # A diagram edit that cannot be drawn is not staged. An empty proposal would read as a
     # change that is not there.
-    missing = _document_missing(db, thread)
-    if missing:
-        return ToolResult(id=call.id, content=missing, is_error=True), None
     if thread.entity_type == "document" and call.name in _DRAFT_WRITES:
         # A draft write is staged with a fingerprint of the text it replaces. It is refused
         # here when the model was not shown that text, and at apply when the text has
@@ -123,9 +123,8 @@ def apply(db: Session, action_id: str, *, user_id: str,
     if action.status != "pending":
         return action, f"already {action.status}"
     thread = db.get(AssistantThread, action.thread_id)
-    missing = _document_missing(db, thread)
-    if missing:
-        return action, missing
+    if thread is None or not asst.thread_entity_ok(db, thread):
+        return action, "not found"
     ctx = _ctx(db, thread, user_id, defer)
 
     prior = _capture_prior(db, ctx, action)  # snapshot BEFORE the change, for revert
@@ -174,9 +173,8 @@ def revert(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropo
     if action.tool not in _REVERTIBLE or not action.prior_value:
         return action, f"{action.tool} is not revertible"
     thread = db.get(AssistantThread, action.thread_id)
-    missing = _document_missing(db, thread)
-    if missing:
-        return action, missing
+    if thread is None or not asst.thread_entity_ok(db, thread):
+        return action, "not found"
     ctx = _ctx(db, thread, user_id, restoring=True)
     if thread.entity_type == "document" and "after_version" in action.prior_value:
         from app.services import diagram_edit
@@ -207,17 +205,6 @@ def revert(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropo
 
 
 # ---- helpers ----
-def _document_missing(db: Session, thread: AssistantThread) -> str | None:
-    """Refuse apply/revert when a document thread's draft is not this project's spec draft."""
-    if thread is None or thread.entity_type != "document":
-        return None
-    from app.services import assistant as asst
-
-    if asst.spec_draft_for(db, thread.project_id, thread.entity_id) is None:
-        return f"spec draft not found: {thread.entity_id}"
-    return None
-
-
 def _thread_actions(db: Session, thread_id: str) -> list[AssistantProposedAction]:
     from sqlalchemy import select
 

@@ -463,6 +463,29 @@ describe("idea board positions (GRPH-3256)", () => {
     expect(reloaded.querySelector('[data-shape-id="n2"] text')!.getAttribute("x")).toBe("240");
   }, 20000);
 
+  it("a draft saved with mixed heading spacing reads back stored and keeps the board open (GRPH-3390)", async () => {
+    const MIXED = ["## Rules", "- Pay once.", "", "## Flow", "", "```sketch", JSON.stringify(SKETCH), "```"].join("\n");
+    let savedBody = "";
+    mocks.putIdea.mockImplementation(async (_pid: string, req: { body: string }) => {
+      savedBody = req.body;
+      return savedRow();
+    });
+    mocks.specDocument.mockImplementation(async (_pid: string, id: string) =>
+      // The server's real reply shape: the exact text as written, body_state stored.
+      id === "DOC-3"
+        ? ideaDoc({ id: "DOC-3", version: 3, spec_version: "0.3", content_hash: H("c"), body_state: "stored", body: savedBody })
+        : ideaDoc({ body: MIXED }));
+    show("/prds/documents/DOC-2");
+    const board = await screen.findByTestId("board-reader");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    await userEvent.click(screen.getByTestId("save-positions"));
+    await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
+    expect(savedBody.startsWith("## Rules\n- Pay once.\n\n## Flow\n\n```sketch")).toBe(true);
+    await waitFor(() => expect(screen.getByTestId("reference-version")).toHaveTextContent("0.3"), { timeout: 5000 });
+    expect(await screen.findByTestId("board-reader")).toBeInTheDocument();
+    expect(screen.queryByText(/do not rebuild the row's hash/)).toBeNull();
+  }, 20000);
+
   it("two drags and one save make one write with the right base, and only the sketch fence changes", async () => {
     mocks.putIdea.mockResolvedValue(savedRow());
     mocks.specDocument.mockResolvedValue(ideaDoc());
@@ -896,6 +919,32 @@ describe("reading one spec (GRPH-3273)", () => {
     await userEvent.click(screen.getByTestId("draft-pane-chat"));
     expect(screen.getByTestId("draft-chat-unsaved")).toHaveTextContent(/Save the draft first/);
     expect(screen.queryByTestId("assistant-panel")).toBeNull();
+  }, 20000);
+
+  it("saving a draft with mixed heading spacing keeps the draft editor open (GRPH-3390)", async () => {
+    const MIXED = ["## Rules", "- Pay once.", "", "## Flow", "", fenceOf("user-flow", "flowchart TD")].join("\n");
+    const SAVED = MIXED + "\n## Notes\ntyped under the heading";
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
+    mocks.specDocument.mockImplementation(async (_pid: string, id: string) =>
+      specDoc({
+        id, status: "draft", spec_version: id === "DOC-S2" ? "1.2" : "1.1", prd_id: "GRPH-P9",
+        body_state: "stored", body: id === "DOC-S2" ? SAVED : MIXED,
+        history: [
+          { id: "DOC-1", version: 1, content_hash: H("a"), created_by: "k", current: false, status: "approved", spec_version: "1.0", version_state: "live", prd_id: "GRPH-P0" },
+          { id, version: id === "DOC-S2" ? 3 : 2, content_hash: H(id === "DOC-S2" ? "c" : "b"), created_by: "k", current: true, status: "draft", spec_version: id === "DOC-S2" ? "1.2" : "1.1", version_state: "draft", prd_id: "GRPH-P9" },
+        ],
+      }));
+    mocks.putDraft.mockResolvedValue({ id: "DOC-S2", slug: "auth-flow", spec_version: "1.2" });
+    show("/prds/documents/DOC-S");
+    const source = await screen.findByTestId("draft-source");
+    expect(source).toHaveValue(MIXED);
+    await userEvent.clear(source);
+    await userEvent.type(source, SAVED);
+    await userEvent.click(screen.getByTestId("save-draft"));
+    await waitFor(() => expect(mocks.putDraft).toHaveBeenCalledTimes(1));
+    expect(mocks.putDraft.mock.calls[0][1].body).toBe(SAVED);
+    expect(await screen.findByTestId("draft-editors")).toBeInTheDocument();
+    expect(screen.queryByText(/do not rebuild the row's hash/)).toBeNull();
   }, 20000);
 
   it("opens this PRD's draft even when another PRD holds a newer row of the spec", async () => {

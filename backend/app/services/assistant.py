@@ -17,7 +17,30 @@ from sqlalchemy.orm import Session
 
 from app.models import AssistantMessage, AssistantThread, Document, Item, Prd, utcnow
 
-ENTITY_TYPES = ("item", "prd", "document")  # document = a system-spec draft
+ENTITY_TYPES = ("item", "prd", "document")  # document = a PRD's spec draft
+# One loader per entity type: returns the entity's project_id, or None when it does not exist.
+# Every type in ENTITY_TYPES must have one (a test fails otherwise), so a new type cannot skip
+# the project check.
+_ENTITY_PROJECT = {
+    "item": lambda db, eid: (lambda e: e.project_id if e else None)(db.get(Item, eid)),
+    "prd": lambda db, eid: (lambda e: e.project_id if e else None)(db.get(Prd, eid)),
+    "document": lambda db, eid: _spec_draft_project(db, eid),
+}
+
+
+def entity_in_project(db: Session, entity_type: str, entity_id: str, project_id: str) -> bool:
+    """True only when the entity exists and belongs to `project_id`."""
+    loader = _ENTITY_PROJECT.get(entity_type)
+    if loader is None:
+        return False
+    owner = loader(db, entity_id)
+    return owner is not None and owner == project_id
+
+
+def thread_entity_ok(db: Session, thread: AssistantThread) -> bool:
+    return entity_in_project(db, thread.entity_type, thread.entity_id, thread.project_id)
+
+
 _CONTEXT_BUDGET = 6000  # chars — a stand-in token budget; trims oversized entity bodies
 _READ_BUDGET = 24000  # chars — the longest draft section read_spec_section returns
 _HEADING = re.compile(r"^##\s+(.*\S)\s*$")
@@ -35,8 +58,8 @@ def create_thread(
 ) -> AssistantThread:
     if entity_type not in ENTITY_TYPES:
         raise ValueError(f"entity_type must be one of {ENTITY_TYPES}: {entity_type!r}")
-    if entity_type == "document" and spec_draft_for(db, project_id, entity_id) is None:
-        raise ValueError(f"spec draft not found: {entity_id}")
+    if not entity_in_project(db, entity_type, entity_id, project_id):
+        raise LookupError("not found")
     thread = AssistantThread(
         id="th_" + uuid.uuid4().hex[:12],
         project_id=project_id,
@@ -129,6 +152,8 @@ def thread_context(db: Session, thread: AssistantThread) -> str:
     """Grounding for the assistant: the thread's entity (PRD body or item detail) plus its
     linked memory, trimmed to a budget. The tool-calling loop prepends this as context;
     AL-175 can extend it with linked code."""
+    if not thread_entity_ok(db, thread):
+        return "(entity not found)"
     if thread.entity_type == "prd":
         prd = db.get(Prd, thread.entity_id)
         if prd is None:
@@ -174,6 +199,16 @@ def _trim(text: str) -> str:
     if len(text) <= _CONTEXT_BUDGET:
         return text
     return text[:_CONTEXT_BUDGET].rstrip() + "\n…(truncated)"
+
+
+def _spec_draft_project(db: Session, doc_id: str) -> str | None:
+    """The project of the PRD spec draft a document thread is about. None when the row is
+    not one (a reference, an idea with no PRD, a locked version), so the thread's project
+    check reads it as not found."""
+    doc = db.get(Document, doc_id)
+    if doc is None or spec_draft_for(db, doc.project_id, doc_id) is None:
+        return None
+    return doc.project_id
 
 
 def spec_draft_for(db: Session, project_id: str, doc_id: str) -> Document | None:
@@ -312,7 +347,8 @@ def replace_section(body: str, heading: str, new_text: str) -> str | None:
     m = _HEADING.match(first.rstrip("\r"))
     if m and m.group(1) == sec.heading:  # the model sent the heading line too
         new = rest.strip("\n")
-    piece = f"## {sec.heading}\n{new.rstrip()}\n"
-    if sec.end < len(body):
-        piece += "\n"
-    return body[:sec.start] + piece + body[sec.end:]
+    # Keep the spacing the section ended with: the blank lines before the next heading,
+    # or the way the text ends. A stored draft reads back exactly as written.
+    old = body[sec.start:sec.end]
+    tail = old[len(old.rstrip()):]
+    return body[:sec.start] + f"## {sec.heading}\n{new.rstrip()}{tail}" + body[sec.end:]

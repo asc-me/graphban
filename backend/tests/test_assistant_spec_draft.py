@@ -279,7 +279,7 @@ def test_a_draft_edit_is_refused_when_its_text_changed_after_it_was_proposed(cli
         _person_saves(db, draft, "## A\none\n\n## B\ntwo, by a person\n")
         action, msg = approval.apply(db, on_a.id, user_id="u1")
         assert action.status == "applied", msg
-        assert _text(db, draft) == "## A\none, by chat\n\n## B\ntwo, by a person"
+        assert _text(db, draft) == "## A\none, by chat\n\n## B\ntwo, by a person\n"
         # A save that changes the section the edit replaces does: the person's text stays.
         turn(_call("update_spec_draft", heading="B", body="two, by chat"))
         (on_b,) = approval.list_pending(db, thread.id)
@@ -558,12 +558,12 @@ def test_a_document_thread_refuses_what_is_not_this_projects_spec_draft(client, 
                                  title="Idea", slug="chat-idea", prd_id=None,
                                  created_by="user:owner")
         for bad in (ref["id"], idea["id"], "DOC-missing"):
-            with pytest.raises(ValueError, match="not found"):
+            with pytest.raises(LookupError, match="not found"):
                 asst.create_thread(db, project_id=pid, entity_type="document", entity_id=bad)
             r = client.post("/api/assistant/threads", headers=auth, json={
                 "project_id": pid, "entity_type": "document", "entity_id": bad})
             assert r.status_code == 404
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(LookupError, match="not found"):
             asst.create_thread(db, project_id="other-project", entity_type="document",
                                entity_id=draft["id"])
         thread = asst.create_thread(db, project_id=pid, entity_type="document",
