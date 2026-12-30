@@ -134,3 +134,23 @@ def test_capture_grill_decisions_still_writes_memory_shards(client, auth, prd):
 
     shards = client.get("/api/memory/candidates?project_id=core", headers=auth).json()
     assert any("only support Postgres" in s["text"] for s in shards), shards
+
+
+# ---- who may answer (GRPH-3361) -----------------------------------------------------
+def test_a_reader_cannot_answer_but_can_read_the_grill(client, auth, prd):
+    """A round records and grades the answer, and approval derives from the grades."""
+    _stream(client, auth, prd)  # a writer is unaffected
+    r = client.post("/api/auth/login",
+                    json={"email": "ops@ascme-labs.com", "password": "graphban"})
+    reader = {"Authorization": f"Bearer {r.json()['access_token']}"}  # core: read
+    before = _state(client, reader, prd)
+    status = client.get(f"/api/prds/{prd}", headers=auth).json()["status"]
+    assert before["turns"], before
+
+    refused = client.post(f"/api/prds/{prd}/grill/stream",
+                          json={"message": "Scope is the local instance.", "history": []},
+                          headers=reader)
+
+    assert refused.status_code == 403, refused.text
+    assert _state(client, auth, prd) == before
+    assert client.get(f"/api/prds/{prd}", headers=auth).json()["status"] == status
