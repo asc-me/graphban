@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import Item, Prd
+from app.models import Document, Item, Prd
 
 _KINDS = frozenset({"rectangle", "ellipse", "diamond", "text", "freehand"})
 _ID = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -47,6 +47,22 @@ class _Fence:
     closed: bool
 
 
+def draft_head(db: Session, doc_id: str) -> Document | None:
+    """The newest draft of the spec line this draft row belongs to (same PRD, same slug).
+    Each approved edit saves a new version row, so a chat opened on an older row still
+    edits the draft on screen's line, never a stale copy."""
+    from sqlalchemy import select
+
+    doc = db.get(Document, doc_id)
+    if doc is None or doc.status != "draft" or not doc.prd_id:
+        return doc
+    newest = db.scalars(select(Document).where(
+        Document.project_id == doc.project_id, Document.kind == doc.kind,
+        Document.slug == doc.slug, Document.prd_id == doc.prd_id,
+        Document.status == "draft").order_by(Document.version.desc())).first()
+    return newest or doc
+
+
 def load_body(db: Session, entity_type: str, entity_id: str) -> str | None:
     """The text a diagram lives in. None means the entity is not there; '' means it is,
     and it has no body. Those are different: an empty body can gain a diagram."""
@@ -56,6 +72,11 @@ def load_body(db: Session, entity_type: str, entity_id: str) -> str | None:
     if entity_type == "item":
         item = db.get(Item, entity_id)
         return None if item is None else (item.description or "")
+    if entity_type == "document":
+        from app.services import documents as docs_svc
+
+        doc = draft_head(db, entity_id)
+        return None if doc is None else docs_svc.body_text(doc)
     return None
 
 
@@ -92,9 +113,26 @@ def plan(body: str, args: dict | None) -> Plan | str:
 def plan_for(db: Session, entity_type: str, entity_id: str, args: dict | None) -> Plan | str:
     text = load_body(db, entity_type, entity_id)
     if text is None:
-        kind = "prd" if entity_type == "prd" else "item"
+        kind = {"prd": "prd", "document": "spec draft"}.get(entity_type, "item")
         return f"{kind} not found: {entity_id}"
     return plan(text, args)
+
+
+def replaced_span(body: str, args: dict | None) -> tuple[int, int] | None:
+    """The characters of `body` a lang/source call would replace: the first closed block
+    of that lang. None when the call converts (a rewrite the server does from the block
+    itself) or adds a block where there is none."""
+    args = args or {}
+    if str(args.get("convert") or "").strip():
+        return None
+    lang = str(args.get("lang") or "").strip().lower()
+    closed = [f for f in _fences(body) if f.lang == lang and f.closed]
+    if not closed:
+        return None
+    lines = body.split("\n")
+    start = sum(len(ln) + 1 for ln in lines[:closed[0].start])
+    end = min(len(body), sum(len(ln) + 1 for ln in lines[:closed[0].end]))
+    return start, end
 
 
 def approved_refusal(db: Session, entity_type: str, entity_id: str) -> str | None:
@@ -104,6 +142,12 @@ def approved_refusal(db: Session, entity_type: str, entity_id: str) -> str | Non
     still must not write the diagram, and the reply names `request_rebaseline` — the
     action that re-opens the grill — rather than editing a draft copy of the baseline.
     """
+    if entity_type == "document":
+        doc = draft_head(db, entity_id)
+        if doc is None or doc.status == "draft":
+            return None
+        return (f"{entity_id} is not a draft ({doc.status}): its text is not edited here, "
+                f"so the change was refused and the document is unchanged.")
     if entity_type != "prd":
         return None
     prd = db.get(Prd, entity_id)
@@ -162,8 +206,10 @@ def mermaid_to_sketch(source: str) -> str:
     raw = (source or "").strip("\n")
     if not raw.strip():
         raise DiagramError("did not render: the Mermaid diagram is empty")
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    if not _FLOW.match(lines[0]):
+    # `%% type:` (and other comments) are not nodes. A tagged flowchart still converts.
+    lines = [ln.strip() for ln in raw.splitlines()
+             if ln.strip() and not ln.strip().startswith("%%")]
+    if not lines or not _FLOW.match(lines[0]):
         raise DiagramError("did not render: the Mermaid diagram is not a flowchart")
     nodes: list[tuple[str, str, str]] = []
     edges: list[tuple[str, str | None, str]] = []
@@ -200,7 +246,13 @@ def mermaid_to_sketch(source: str) -> str:
         if label is not None:
             arrow["label"] = _unesc(label)
         arrows.append(arrow)
-    return json.dumps({"shapes": shapes, "arrows": arrows}, indent=2)
+    scene: dict = {"shapes": shapes, "arrows": arrows}
+    # Keep the type on the sketch so converting back can restore a tag that fits.
+    from app.services.diagrams import read_diagram
+    tag = read_diagram(raw).type_tag
+    if tag:
+        scene["type"] = tag
+    return json.dumps(scene, indent=2)
 
 
 # ---- body surgery ----
@@ -217,6 +269,7 @@ def _convert(body: str, from_lang: str, to_lang: str, fn) -> Plan | str:
         after = fn(fence.inner)
     except DiagramError as e:
         return str(e)
+    after = _keep_type_tag(fence.inner, from_lang, after, to_lang)
     return _planned(body, fence.inner, from_lang, after, to_lang, _splice(body, fence, to_lang, after))
 
 
@@ -225,6 +278,7 @@ def _replace_or_append(body: str, lang: str, inner: str) -> Plan | str:
     if not closed:
         return _planned(body, "", "", inner, lang, _append(body, lang, inner))
     fence = closed[0]
+    inner = _keep_type_tag(fence.inner, lang, inner, lang)
     if fence.inner.strip("\n") == inner:
         return "the diagram is unchanged"
     return _planned(body, fence.inner, lang, inner, lang, _splice(body, fence, lang, inner))
@@ -276,6 +330,37 @@ def _splice(body: str, fence: _Fence, lang: str, inner: str) -> str:
     lines = body.split("\n")
     block = [f"```{lang}", *inner.split("\n"), "```"]
     return "\n".join(lines[:fence.start] + block + lines[fence.end:])
+
+
+def _keep_type_tag(old_inner: str, old_lang: str, new_inner: str, new_lang: str) -> str:
+    """Keep the replaced block's `%% type:` tag when the new source has none and the tag
+    fits the new drawing. An untagged flowchart would otherwise become Freeform, and a
+    spec draft could no longer become a spec (GRPH-3389)."""
+    if new_lang != "mermaid":
+        return new_inner
+    from app.services.diagrams import IDEA_TYPE_TAGS, _classify_block, read_diagram
+
+    old_tag = None
+    if old_lang == "mermaid":
+        old_tag = read_diagram(old_inner).type_tag
+    elif old_lang == "sketch":
+        try:
+            held = json.loads(old_inner).get("type")
+        except (json.JSONDecodeError, AttributeError, TypeError):
+            held = None
+        old_tag = held if isinstance(held, str) and held else None
+    if not old_tag or read_diagram(new_inner).type_tag:
+        return new_inner
+    tagged = f"%% type: {old_tag}\n{new_inner}"
+    _family, got, idea_only, reason = _classify_block("mermaid", tagged)
+    if got != old_tag:
+        return new_inner
+    if not idea_only:
+        return tagged
+    # Mind map and freeform are always ideas; keep the tag when it still fits.
+    if old_tag in IDEA_TYPE_TAGS and "does not fit" not in reason and "no type tag" not in reason:
+        return tagged
+    return new_inner
 
 
 def _append(body: str, lang: str, inner: str) -> str:
