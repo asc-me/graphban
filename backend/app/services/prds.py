@@ -4549,11 +4549,21 @@ def _words(text: str | None) -> str:
 
 def grill_absorb_words(db: Session, prd: Prd) -> str:
     """Words a grill answer may be folded into: the PRD body and the current draft of
-    every spec the PRD changes (GRPH-3266). Settled drafts are history and are not in
-    `grill_specs`, so they do not count. An edit to the draft answers a question the
-    same way an edit to the body does."""
+    every spec the PRD changes (GRPH-3266). Settled drafts are not in `grill_specs`; the
+    version this PRD's approval locked counts, an earlier approval's does not. An edit to
+    the draft answers a question the same way an edit to the body does."""
     parts = [prd.body or ""]
     parts += [spec.get("text") or "" for spec in grill_specs(db, prd)]
+    # The version this PRD's approval locked holds the draft the answer was folded into
+    # (GRPH-3387). Only versions locked since this interrogation's first answer count: an
+    # earlier approval's lock does not absorb a new answer after a rebaseline.
+    from app.services import documents as documents_svc
+
+    first = next((t for t in grill_turns(db, prd.id, since=grill_window(
+        db, prd.id, project_id=prd.project_id), project_id=prd.project_id)
+        if t.role == "user"), None)
+    if first is not None:
+        parts += documents_svc.locked_spec_texts(db, prd, first.created_at)
     return f" {_words(' '.join(parts))} "
 
 

@@ -406,3 +406,25 @@ def test_a_word_for_word_grill_reports_nothing_unfolded(client, auth, db, finer_
     assert out["answers_not_in_body"] == 0 and out["unfolded_answers"] == []
     assert out["body_absorbed"] is True
     assert out["completed_because"].startswith(prd_svc.FOLDED_PREFIX)
+
+
+def test_answer_grill_that_completes_a_grill_with_the_answer_in_the_spec_draft_is_absorbed(
+        client, auth, db, finer_grader):
+    """GRPH-3387: the call that finishes the grill approves the PRD and locks the spec
+    draft; the answer is in that locked version, so it reports `body_absorbed: true`."""
+    from app.services import documents as docs
+
+    key = client.post("/api/api-keys", json={"name": "griller"},
+                      headers=auth).json()["plaintext"]
+    prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
+    docs.put_document(db, project_id="core", kind="system_spec",
+                      body=(f"## Flow\n{FRESH_ANSWERS[0]}\n"
+                            "```mermaid\n%% type: user-flow\nflowchart LR\n  A-->B\n```\n"
+                            "\n## Rules\nmust hold\n"),
+                      title="Flow", slug="flow",
+                      prd_id=prd.id, created_by="user:test")
+    out = _mcp(client, key, "answer_grill", {"prd_id": prd.key, "answer": FRESH_ANSWERS[0]})
+
+    assert out["complete"] is True, out
+    assert out["body_absorbed"] is True, out
+    assert out["unfolded_answers"] == []

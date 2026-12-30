@@ -1054,6 +1054,34 @@ def grill_spec_drafts(db: Session, prd: Prd) -> list[dict]:
     return out
 
 
+def locked_spec_texts(db: Session, prd: Prd, since) -> list[str]:
+    """The text of each spec version this PRD's approval locked at or after `since`.
+
+    The grill reads drafts until approval locks them; the locked version is then where an
+    answer was written down. A version an earlier approval locked is older than `since`
+    (the first answer of this interrogation) and does not count (GRPH-3387).
+    """
+    from datetime import timezone
+
+    def _aware(dt):
+        return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
+
+    if since is None:
+        return []
+    since = _aware(since)
+    out: list[str] = []
+    slugs = sorted({r.slug for r in db.scalars(select(Document).where(
+        Document.project_id == prd.project_id, Document.kind == SYSTEM_SPEC,
+        Document.prd_id == prd.id, Document.status == LOCKED))})
+    for slug in slugs:
+        locks = [r for r in _spec_rows(db, prd.project_id, slug)
+                 if r.status == LOCKED and r.prd_id == prd.id
+                 and _aware(r.created_at) >= since]
+        if locks:
+            out.append(body_text(locks[-1]))
+    return out
+
+
 def _passed_over(
     db: Session, prd: Prd, rows: list[Document], mine: Document, lock: Document | None,
 ) -> Document | None:
