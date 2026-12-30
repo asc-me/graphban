@@ -734,6 +734,105 @@ PRD_KEY_RULE = "keys.prd_limited"
 PRD_KEY_CLAIM_TOOLS = frozenset({"claim_next", "claim_cluster", "next_cluster", "claim_review"})
 
 
+# A PRD-limited key is an allowlist, like the review-seat and arbiter keys: every tool that
+# writes is on exactly one of these two lists, and the test in test_prd_key_allowlist.py
+# fails for a new writing tool on neither. A read-only tool is not listed here.
+PRD_KEY_ALLOWED_WRITES = frozenset({
+    # Its own agent: register, heartbeat and the self-claim tools.
+    "register_agent", "heartbeat", "claim_next", "claim_cluster", "next_cluster",
+    "claim_review", "release_item",
+    # Build, review and finish its own PRD's items (the item bound is in PRD_KEY_ITEM_WRITES).
+    "update_item", "create_item", "bounce", "sign_off", "link_items", "unlink_items",
+    "link_code", "unlink_code", "request_review", "describe_code",
+    # The records its drain needs for them.
+    "delegate", "mint_enrolment", "add_to_drain", "remove_from_drain",
+    "add_memory", "answer_wait", "post_comment", "report_entitlement_event",
+    "extract_lessons", "report_graphban_issue",
+    # Edits only its own PRD (PRD_KEY_PRD_EDITS).
+    "update_prd",
+    # Plan reads the tracker marks as writes.
+    "collision_clusters", "propose_allocation", "get_document", "get_design_set",
+    "search_docs",
+})
+PRD_KEY_REFUSED_WRITES = frozenset({
+    "create_project", "create_prd", "create_line", "close_prd", "decompose_prd",
+    "answer_grill", "request_rebaseline", "submit_verdict", "assign_role", "retire_wave",
+    "bench", "report_utilization", "set_entitlement", "put_preamble", "put_document",
+    "put_contract", "create_project_link", "remove_project_link", "request_prd_link",
+    "decide_prd_link", "propose_rule", "publish_memory", "reject_memory",
+    "review_recommendation", "recommend_ruling", "file_finding", "file_suggested_item",
+    "resolve_finding", "record_scan", "open_design", "put_canvas", "put_set_constraints",
+    "compile_prompts", "confirm_tier",
+})
+#: Tools that name a PRD to edit, and the arg naming it.
+PRD_KEY_PRD_EDITS: dict[str, str] = {"update_prd": "prd_id"}
+
+
+def require_prd_key_tool(db: Session, key: ApiKey, tool: str, writes: bool, args: dict) -> None:
+    """Refuse a PRD-limited key a writing tool that is not on its allowlist, by name."""
+    if not key.prd_id or not writes:
+        return
+    if tool not in PRD_KEY_ALLOWED_WRITES:
+        raise Refused(
+            403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {tool} is not a tool "
+            "that key may call", rule_id=PRD_KEY_RULE,
+            hint="this key builds, reviews and answers for its own PRD only")
+    arg = PRD_KEY_PRD_EDITS.get(tool)
+    if arg is None:
+        return
+    from app.services import keys as keys_svc
+
+    asked = args.get(arg)
+    resolved = (keys_svc.resolve_prd(db, asked) or asked) if isinstance(asked, str) else asked
+    if resolved != key.prd_id:
+        raise Refused(
+            403, f"api key {key.name!r} is limited to PRD {key.prd_id} and cannot {tool} "
+            f"{asked!r}", rule_id=PRD_KEY_RULE, hint="this key edits only its own PRD")
+
+
+def require_prd_key_drain(db: Session, key: ApiKey, drain_ref: str = "",
+                          scope_ref: str = "", project_ids=None) -> None:
+    """Refuse a PRD-limited key a drain route naming another PRD or a drain without its PRD.
+
+    An unlimited key returns at once. A scope must be the key's PRD; a drain must hold it.
+    A route naming neither is refused, so it cannot reach "the" drain by default.
+    """
+    if not key.prd_id:
+        return
+    from app.models import Drain, DrainScope
+    from app.services import drains as drains_svc
+
+    def refuse(what: str):
+        raise Refused(403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {what}",
+                      rule_id=PRD_KEY_RULE,
+                      hint="this key reaches only the drain holding its own PRD")
+
+    scope_ref, drain_ref = (scope_ref or "").strip(), (drain_ref or "").strip()
+    if not scope_ref and not drain_ref:
+        refuse("name its own PRD's drain or scope")
+    if scope_ref:
+        try:
+            kind, target = drains_svc._resolve_scope(db, scope_ref, project_ids)
+        except Exception:
+            refuse(f"scope {scope_ref!r} is not its PRD")
+        if kind != "prd" or target.id != key.prd_id:
+            refuse(f"scope {scope_ref!r} is not its PRD")
+    if drain_ref:
+        prd = db.get(Prd, key.prd_id)
+        drain = drains_svc.find(db, prd.project_id, drain_ref) if prd is not None else None
+        if drain is None:
+            drain = db.get(Drain, drain_ref)
+        held = drain is not None and db.scalar(select(DrainScope.id).where(
+            DrainScope.drain_id == drain.id, DrainScope.prd_id == key.prd_id)) is not None
+        if not held:
+            refuse(f"drain {drain_ref!r} does not hold its PRD")
+
+
+def _read_only_tools() -> frozenset:
+    from app.mcp_server import _READ_ONLY
+    return frozenset(_READ_ONLY)
+
+
 def agent_key_prd(db: Session, agent_id: str | None) -> str:
     """The PRD the key this agent registered on is limited to, or "" for an unlimited key."""
     if not agent_id:
@@ -755,6 +854,7 @@ def require_prd_key_caller(db: Session, key: ApiKey, tool: str, agent_id,
     """
     if not key.prd_id:
         return
+    require_prd_key_tool(db, key, tool, tool not in _read_only_tools(), args or {})
     if isinstance(agent_id, str) and agent_id:
         agent = db.get(Agent, agent_id)
         if agent is None or agent.api_key_id != key.id:

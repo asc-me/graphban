@@ -555,6 +555,8 @@ def post_merger_lease(body: MergerLeaseIn, db: Session = Depends(get_db),
 
     # The project first: a stranger is a 404 whatever else the body says or leaves out.
     pid = _watcher_project(db, key, body.project_id)
+    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
+                                authz.key_writable_ids(db, key))
     if not (body.drain or "").strip() and not (body.scope or "").strip():
         raise HTTPException(422, "name the drain, or the scope the merger runs on")
     try:
@@ -610,6 +612,8 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
+    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
+                                authz.key_writable_ids(db, key))
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -683,6 +687,8 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
+    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
+                                authz.key_writable_ids(db, key))
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -736,6 +742,8 @@ def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
+    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
+                                authz.key_writable_ids(db, key))
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -772,6 +780,8 @@ def post_gitlab_token(body: GithubTokenIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
+    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
+                                authz.key_writable_ids(db, key))
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -813,6 +823,8 @@ def post_drain_cycle(body: DrainCycleIn, db: Session = Depends(get_db),
     from app.services import drains as drains_svc
 
     pid = _watcher_project(db, key, body.project_id)
+    authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
+                                authz.key_writable_ids(db, key))
     try:
         fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
