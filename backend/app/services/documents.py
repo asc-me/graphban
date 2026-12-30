@@ -1245,6 +1245,46 @@ def _owned_draft_slugs(db: Session, prd: Prd) -> list[str]:
             if _own_live_drafts(db, _spec_rows(db, prd.project_id, slug), prd)]
 
 
+def drafts_for_prd(db: Session, prd: Prd) -> list[dict]:
+    """The newest live draft of each spec this PRD currently holds (GRPH-3273).
+
+    `{id, slug, title, spec_version, base}`, newest save only, sorted by slug. Settled
+    drafts are history. Empty: this PRD holds no live draft. This is not `specs_for_prd`,
+    which is the versions an approval recorded.
+    """
+    out: list[dict] = []
+    for slug in _owned_draft_slugs(db, prd):
+        mine = _own_live_drafts(db, _spec_rows(db, prd.project_id, slug), prd)
+        if not mine:
+            continue
+        doc = mine[-1]
+        out.append({"id": doc.id, "slug": slug, "title": doc.title,
+                    "spec_version": spec_label(doc),
+                    "base": doc.spec_base or None})
+    return out
+
+
+def reader_version_state(doc: Document) -> str:
+    """The five reader states: idea, draft, approved, live, superseded. Empty for other kinds."""
+    if doc.kind != SYSTEM_SPEC:
+        return ""
+    if doc.status == IDEA:
+        return "idea"
+    if doc.status == DRAFT:
+        return "draft"
+    return _state_of(doc) or "approved"
+
+
+def spec_document_id(db: Session, project_id: str, slug: str, version: str | None) -> str | None:
+    """The document id of one locked `major.minor` of `slug` in `project_id`, or None."""
+    if not version:
+        return None
+    for row in _spec_rows(db, project_id, slug):
+        if row.status == LOCKED and spec_label(row) == version:
+            return row.id
+    return None
+
+
 def grill_spec_drafts(db: Session, prd: Prd) -> list[dict]:
     """The current draft of every spec this PRD changes, for the grill to read (GRPH-3266).
 

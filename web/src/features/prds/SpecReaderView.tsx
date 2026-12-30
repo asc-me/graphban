@@ -5,6 +5,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from "reac
 
 import { Button } from "@/components/ui/button";
 import type { FlowSource } from "@/features/canvas/StartFlowControl";
+import { AssistantPanel } from "@/features/assistant/AssistantPanel";
 import { useProjectCtx } from "@/features/ProjectContext";
 import {
   api,
@@ -34,6 +35,51 @@ import {
 
 import { DiagramTextSlot, diagramBlocks, replaceDiagramText } from "./DiagramTextEditor";
 import { DIAGRAM_TYPES, HOW_IT_WORKS, drawingFamily, listedType, typeRefusal, withTag } from "./diagramTypes";
+
+const typeLabel = (v: string) => DIAGRAM_TYPES.find((t) => t.value === v)?.label ?? v;
+
+/** Body with every diagram fence except `keep`. Offsets stay valid because later fences go first. */
+export function bodyShowingDiagram(body: string, keep: number): string {
+  const blocks = diagramBlocks(body);
+  if (blocks.length <= 1) return body;
+  let out = body;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    if (i === keep) continue;
+    const b = blocks[i];
+    const open = out.lastIndexOf("```", Math.max(0, b.innerStart - 1));
+    if (open < 0) continue;
+    const closer = out.indexOf("```", b.innerEnd);
+    if (closer < 0) continue;
+    const nl = out.indexOf("\n", closer);
+    const end = nl === -1 ? out.length : nl + 1;
+    out = out.slice(0, open) + out.slice(end);
+  }
+  return out;
+}
+
+/** Diagrams that cannot be a spec: idea-only type, or a tag the drawing does not fit. */
+export function ideaOnlyDiagrams(body: string): { n: number; type: string; reason: string }[] {
+  return diagramBlocks(body).map((b, i) => {
+    const type = listedType(b.text, b.lang);
+    const family = drawingFamily(b.text, b.lang);
+    const misfit = typeRefusal(type, family);
+    const ideaOnly = !HOW_IT_WORKS.some((t) => t.value === type);
+    const reason = misfit || (ideaOnly ? `${typeLabel(type)} can only be an idea` : "");
+    return { n: i + 1, type, reason };
+  }).filter((x) => x.reason);
+}
+
+function mentionsIdea(body: string, idea: { id: string; slug: string }): boolean {
+  if (body.includes(idea.id)) return true;
+  const token = `@doc:${idea.slug}`;
+  let at = 0;
+  while ((at = body.indexOf(token, at)) !== -1) {
+    const next = body[at + token.length] ?? "";
+    if (!/[A-Za-z0-9_-]/.test(next)) return true;
+    at += token.length;
+  }
+  return false;
+}
 
 /**
  * The Spec reader (GRPH-1319 / GRPH-P66). One reader, five documents: a PRD (the editor in
@@ -469,11 +515,13 @@ function TypeMenu({ doc, block, index, total, editable, onChange }: {
 
 export type SpecVersionState = "idea" | "draft" | "approved" | "live" | "superseded";
 
-const typeLabel = (v: string) => DIAGRAM_TYPES.find((t) => t.value === v)?.label ?? v;
-
 /** Which of the five states the version shown is in. A live version is the one the library
  *  names live; an approved version that is not live and sits under a live one is superseded. */
 export function specVersionState(doc: SpecReferenceDocument, lib: SpecLibrary | undefined): SpecVersionState {
+  const named = doc.version_state;
+  if (named === "idea" || named === "draft" || named === "approved" || named === "live" || named === "superseded") {
+    return named;
+  }
   const status = doc.status ?? "idea";
   if (status === "idea" || status === "draft") return status;
   const entry = lib?.specs?.find((s) => s.slug === doc.slug);
@@ -491,8 +539,10 @@ export function DiagramTabs({ body, current, onSelect }: { body: string; current
       {blocks.map((b, i) => (
         <button
           key={b.index}
+          id={`diagram-tab-${i}`}
           role="tab"
           aria-selected={i === current}
+          aria-controls="diagram-tabpanel"
           onClick={() => onSelect(i)}
           data-testid="diagram-tab"
           className={cn("rounded-md px-2 py-1 text-[11.5px]", i === current ? "bg-surface-4 text-fg" : "text-muted hover:text-fg-2")}
@@ -535,8 +585,10 @@ export function VersionCompare({ projectId, history, shownId }: {
 }) {
   const ordered = [...history].reverse();
   const label = (h: SpecReferenceDocument["history"][number]) => h.spec_version || `v${h.version}`;
-  const [fromId, setFromId] = React.useState(ordered[1]?.id ?? ordered[0]?.id ?? "");
-  const [toId, setToId] = React.useState(ordered.find((h) => h.id === shownId)?.id ?? ordered[0]?.id ?? "");
+  const shownAt = history.findIndex((h) => h.id === shownId);
+  const other = shownAt > 0 ? history[shownAt - 1] : history[shownAt + 1];
+  const [fromId, setFromId] = React.useState(other?.id ?? "");
+  const [toId, setToId] = React.useState(history.find((h) => h.id === shownId)?.id ?? history[0]?.id ?? "");
   const [result, setResult] = React.useState<{ a: SpecReferenceDocument; b: SpecReferenceDocument } | null>(null);
   const [err, setErr] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -576,7 +628,7 @@ export function VersionCompare({ projectId, history, shownId }: {
             {ordered.map((h) => <option key={h.id} value={h.id}>{label(h)}</option>)}
           </select>
         </label>
-        <Button size="sm" variant="outline" onClick={compare} disabled={busy || !fromId || !toId} data-testid="compare-run">
+        <Button size="sm" variant="outline" onClick={compare} disabled={busy || !fromId || !toId || fromId === toId} data-testid="compare-run">
           {busy ? "Comparing…" : "Compare"}
         </Button>
       </div>
@@ -584,7 +636,7 @@ export function VersionCompare({ projectId, history, shownId }: {
       {unread && <p className="text-small text-st-blocked" data-testid="compare-unreadable">One of these versions has no readable text, so it cannot be compared.</p>}
       {result && !unread && (
         <>
-          <pre className="max-h-80 overflow-auto rounded border border-line bg-surface/40 p-2 font-mono text-[11px]" data-testid="compare-text-diff">
+          <pre className="max-h-80 overflow-auto rounded border border-line bg-surface/40 p-2 font-mono text-small" data-testid="compare-text-diff">
             {diff.map((d, i) => (
               <div key={i} data-op={d.op} className={d.op === "+" ? "text-st-done" : d.op === "-" ? "text-st-blocked" : "text-muted"}>
                 {d.op} {d.text}
@@ -620,14 +672,16 @@ export function IdeaActions({ doc, projectId, canAct }: { doc: SpecReferenceDocu
   const [commit, setCommit] = React.useState("");
   const [err, setErr] = React.useState("");
   const blocks = doc.body ? diagramBlocks(doc.body) : [];
-  const onlyIdea = blocks
-    .map((b, i) => ({ n: i + 1, type: listedType(b.text, b.lang) }))
-    .filter((x) => !HOW_IT_WORKS.some((t) => t.value === x.type));
+  const onlyIdea = doc.body ? ideaOnlyDiagrams(doc.body) : [];
+  const lib = useSpecLibrary(projectId);
+  const [linking, setLinking] = React.useState(false);
+  const [prdId, setPrdId] = React.useState("");
+  const draftPrds = (lib.data?.prds ?? []).filter((p) => p.status === "draft" || p.status === "review");
   if (onlyIdea.length > 0) {
     return (
       <p className="border-b border-line px-5 py-2 text-small text-muted" data-testid="idea-only-note">
-        This idea cannot be linked to a PRD or accepted as built: {onlyIdea.map((x) => `diagram ${x.n} is ${typeLabel(x.type)}`).join(", ")},
-        and that type can only be an idea. Draw it again as a typed diagram (user flow, auth flow, logic flow, architecture or data model) to make it a spec.
+        This idea cannot be linked to a PRD or accepted as built: {onlyIdea.map((x) => `diagram ${x.n} is ${typeLabel(x.type)} (${x.reason})`).join(", ")}.
+        Draw it again as a typed diagram (user flow, auth flow, logic flow, architecture or data model) to make it a spec.
       </p>
     );
   }
@@ -645,9 +699,33 @@ export function IdeaActions({ doc, projectId, canAct }: { doc: SpecReferenceDocu
     }
   }
 
+  async function link() {
+    setErr("");
+    try {
+      const out = await api.linkSpec(projectId, doc.slug ?? "", prdId);
+      qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
+      qc.invalidateQueries({ queryKey: keys.specDocument(projectId, doc.id) });
+      navigate(`/prds/documents/${out.id}`);
+    } catch (e) {
+      setErr(errText(e));
+    }
+  }
+
   return (
     <div className="flex flex-none flex-wrap items-center gap-2 border-b border-line px-5 py-2 text-small text-muted" data-testid="idea-actions">
-      <Button size="sm" variant="outline" onClick={() => navigate("/prds")} data-testid="idea-link-prd">Link to a PRD</Button>
+      {linking ? (
+        <>
+          <select aria-label="PRD to link" value={prdId} onChange={(e) => setPrdId(e.target.value)}
+            className="rounded border border-control bg-surface-2 px-2 py-0.5 text-small text-fg-2">
+            <option value="">Choose a PRD</option>
+            {draftPrds.map((p) => <option key={p.id} value={p.id}>{p.title || p.id}</option>)}
+          </select>
+          <Button size="sm" onClick={link} disabled={!prdId} data-testid="idea-link-confirm">Link</Button>
+          <Button size="sm" variant="ghost" onClick={() => setLinking(false)}>Cancel</Button>
+        </>
+      ) : (
+        <Button size="sm" variant="outline" onClick={() => setLinking(true)} data-testid="idea-link-prd">Link to a PRD</Button>
+      )}
       {accepting ? (
         <>
           <input aria-label="Commit the idea was written against" value={commit} onChange={(e) => setCommit(e.target.value)}
@@ -671,15 +749,13 @@ const STACK_WORD: Record<string, string> = {
 /** A linked draft that holds an idea-only diagram: the PRD cannot be approved yet. */
 function DraftRow({ projectId, id, slug }: { projectId: string; id: string; slug: string }) {
   const { data: doc } = useSpecDocument(projectId, id);
-  const bad = (doc?.body ? diagramBlocks(doc.body) : [])
-    .map((b, i) => ({ n: i + 1, type: listedType(b.text, b.lang) }))
-    .filter((x) => !HOW_IT_WORKS.some((t) => t.value === x.type));
+  const bad = doc?.body ? ideaOnlyDiagrams(doc.body) : [];
   return (
     <>
       <Link to={`/prds/documents/${encodeURIComponent(id)}`} className="text-accent hover:underline">Open draft</Link>
       {bad.length > 0 && (
         <span className="text-st-blocked" role="alert" data-testid="spec-draft-blocked">
-          This PRD cannot be approved yet: {slug} holds {bad.map((x) => `diagram ${x.n} (${typeLabel(x.type)})`).join(", ")}, which can only be an idea.
+          This PRD cannot be approved yet: {slug} holds {bad.map((x) => `diagram ${x.n} (${typeLabel(x.type)}: ${x.reason})`).join(", ")}.
         </span>
       )}
     </>
@@ -691,35 +767,44 @@ function DraftRow({ projectId, id, slug }: { projectId: string; id: string; slug
 export function PrdSpecsPanel({ projectId, facts, body }: { projectId: string; facts?: SpecPrdFacts; body?: string | null }) {
   const lib = useSpecLibrary(projectId);
   const specs = facts?.specs ?? [];
+  const drafts = facts?.drafts ?? [];
   const libSpecs = lib.data?.specs ?? [];
-  const mentioned = (lib.data?.ideas ?? []).filter((i) => !!body && (body.includes(i.id) || body.includes(`@doc:${i.slug}`)));
+  const mentioned = (lib.data?.ideas ?? []).filter((i) => !!body && mentionsIdea(body, i));
   const rows = (relation: "changes" | "relies") => specs.filter((s) => s.relation === relation);
-  const idOf = (slug: string, version: string | null) => {
-    const e = libSpecs.find((x) => x.slug === slug);
-    if (!e || !version) return null;
-    if (e.live?.spec_version === version) return { id: e.live.id, draft: false };
-    const n = e.newer.find((x) => x.spec_version === version);
-    return n ? { id: n.id, draft: n.status === "draft" } : null;
+  const idOf = (s: (typeof specs)[number]) => {
+    if (s.project !== projectId) return null;
+    if (s.id) return s.id;
+    const e = libSpecs.find((x) => x.slug === s.slug);
+    if (!e || !s.version) return null;
+    if (e.live?.spec_version === s.version) return e.live.id;
+    const n = e.newer.find((x) => x.spec_version === s.version);
+    return n?.id ?? null;
   };
+  const changeCount = rows("changes").length + drafts.length;
   const section = (title: string, tid: string, relation: "changes" | "relies") => (
     <div data-testid={tid}>
-      <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-faint">{title} · {rows(relation).length}</div>
-      {rows(relation).length === 0 ? <p className="text-muted">None.</p> : (
+      <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-faint">{title} · {relation === "changes" ? changeCount : rows(relation).length}</div>
+      {relation === "changes" && drafts.map((d) => (
+        <div key={d.id} className="flex flex-wrap items-center gap-2" data-testid="prd-spec-draft">
+          <span className="font-mono text-meta">{d.slug} {d.spec_version}</span>
+          <DraftRow projectId={projectId} id={d.id} slug={d.slug} />
+        </div>
+      ))}
+      {rows(relation).length === 0 && (relation !== "changes" || drafts.length === 0) ? <p className="text-muted">None.</p> : (
         <ul className="space-y-1">
           {rows(relation).map((s) => {
-            const at = idOf(s.slug, s.version);
+            const at = idOf(s);
             const approved = s.version_state === "approved" || s.version_state === "live" || s.version_state === "superseded";
             return (
-              <li key={`${s.project}:${s.slug}`} className="flex flex-wrap items-center gap-2" data-testid="prd-spec-row">
+              <li key={`${s.project}:${s.slug}:${s.version ?? ""}`} className="flex flex-wrap items-center gap-2" data-testid="prd-spec-row">
                 <span className="font-mono text-meta">{s.slug}{s.version ? ` ${s.version}` : ""}</span>
                 {s.project !== projectId && <span className="text-muted">in {s.project}, read-only here</span>}
                 {s.stack_state && STACK_WORD[s.stack_state] && (
                   <span className="text-muted" data-testid={`spec-stack-${s.stack_state}`}>{STACK_WORD[s.stack_state]}</span>
                 )}
-                {relation === "changes" && at && !approved && <DraftRow projectId={projectId} id={at.id} slug={s.slug} />}
                 {at && approved && (
                   <>
-                    <Link to={`/prds/documents/${encodeURIComponent(at.id)}`} className="text-accent hover:underline">Open</Link>
+                    <Link to={`/prds/documents/${encodeURIComponent(at)}`} className="text-accent hover:underline">Open</Link>
                     <span className="text-muted" data-testid="spec-readonly-note">
                       Read-only: an approved version does not change. Change it with a new PRD that changes this spec, or accept a corrected idea.
                     </span>
@@ -769,10 +854,13 @@ export function ReferenceReaderView() {
   const [saving, setSaving] = React.useState(false);
   const [saveErr, setSaveErr] = React.useState("");
   const [diagramTab, setDiagramTab] = React.useState(0);
+  const [draftBody, setDraftBody] = React.useState("");
+  const [draftPane, setDraftPane] = React.useState<"preview" | "chat">("preview");
   const lib = useSpecLibrary(activeId);
   const canWrite = useCanWriteProject(activeId);
   useOpenAtHeading(!!doc && tab === "preview");
-  React.useEffect(() => { setMoves({}); setSaveErr(""); }, [docId]);
+  React.useEffect(() => { setMoves({}); setSaveErr(""); setDiagramTab(0); setDraftPane("preview"); }, [docId]);
+  React.useEffect(() => { if (doc?.body) setDraftBody(doc.body); }, [doc?.id, doc?.body]);
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
   const spec = doc?.kind === "system_spec";
@@ -788,8 +876,12 @@ export function ReferenceReaderView() {
   // stored gets no drag at all: a move that is silently lost is the defect (GRPH-3256).
   const canSavePositions = spec && state === "idea" && doc.body_state === "stored"
     && !!doc.body && !!doc.slug && newest?.id === doc.id;
+  const canEditDraft = spec && state === "draft" && canWrite === true && doc.body_state === "stored"
+    && !!doc.body && !!doc.slug && !!doc.prd_id && newest?.id === doc.id;
+  const blocks = doc.body ? diagramBlocks(doc.body) : [];
+  const shownTab = Math.min(diagramTab, Math.max(0, blocks.length - 1));
   const boardMoves: BoardMoves = canSavePositions
-    ? (index, scene) => setMoves((prev) => ({ ...prev, [index]: scene }))
+    ? (index, scene) => setMoves((prev) => ({ ...prev, [blocks.length > 1 ? shownTab : index]: scene }))
     : "off";
 
   async function savePositions() {
@@ -811,6 +903,24 @@ export function ReferenceReaderView() {
     } catch (e) {
       // A refused save (a newer version is there) keeps the moves: the person can read
       // the newer version and save again without dragging everything back.
+      setSaveErr(errText(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveDraft() {
+    if (!doc || !doc.slug || !doc.prd_id) return;
+    setSaving(true);
+    setSaveErr("");
+    try {
+      const out = await api.putDraft(activeId, {
+        slug: doc.slug, title: doc.title, body: draftBody, prd_id: doc.prd_id, base: doc.spec_version ?? "",
+      });
+      qc.invalidateQueries({ queryKey: keys.specDocument(activeId, doc.id) });
+      qc.invalidateQueries({ queryKey: keys.specLibrary(activeId) });
+      navigate(`/prds/documents/${out.id}`);
+    } catch (e) {
       setSaveErr(errText(e));
     } finally {
       setSaving(false);
@@ -863,6 +973,11 @@ export function ReferenceReaderView() {
             {saving ? "Saving…" : "Save positions"}
           </Button>
         )}
+        {canEditDraft && (
+          <Button size="sm" onClick={saveDraft} disabled={saving || draftBody === doc.body} data-testid="save-draft">
+            {saving ? "Saving…" : "Save draft"}
+          </Button>
+        )}
       </ReaderHeader>
       <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-2 text-small text-muted">
         <span data-testid="reference-note">
@@ -878,30 +993,63 @@ export function ReferenceReaderView() {
         <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
       </div>
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
-      {spec && doc.body_state === "stored" && doc.body && (
-        <DiagramTabs body={doc.body} current={diagramTab} onSelect={setDiagramTab} />
+      {spec && doc.body_state === "stored" && doc.body && !canEditDraft && (
+        <DiagramTabs body={doc.body} current={shownTab} onSelect={setDiagramTab} />
       )}
       {spec && state === "idea" && doc.body_state === "stored" && (
         <IdeaActions doc={doc} projectId={activeId} canAct={canWrite === true && canSavePositions} />
       )}
-      {spec && doc.body_state === "stored" && doc.body && diagramBlocks(doc.body).map((block, index, all) => (
+      {spec && doc.body_state === "stored" && doc.body && !canEditDraft && blocks.map((block, index, all) => (
         <TypeMenu key={block.index} doc={doc} block={block} index={index} total={all.length}
           editable={canSavePositions} onChange={saveType} />
       ))}
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {tab === "preview" ? (
-          <div className="space-y-6">
-            <ReferenceBody key={doc.id} doc={doc} flowSource={{ projectId: activeId, docId: doc.id }} boardMoves={boardMoves} />
+          canEditDraft ? (
+            <div className="flex min-h-0 flex-1 flex-col" data-testid="draft-editors">
+              <DiagramTextSlot body={draftBody} onBody={setDraftBody} inset>
+                <div className="grid min-h-0 flex-1 grid-cols-2">
+                  <textarea
+                    value={draftBody}
+                    onChange={(e) => setDraftBody(e.target.value)}
+                    spellCheck={false}
+                    aria-label="Draft source"
+                    data-testid="draft-source"
+                    className="min-h-[50vh] resize-none border-r border-control bg-surface/40 p-3 font-mono text-body text-fg-2 outline-none"
+                  />
+                  <div className="min-h-0 overflow-y-auto p-3">
+                    <div className="mb-2 flex gap-1">
+                      <button type="button" data-testid="draft-pane-preview" onClick={() => setDraftPane("preview")}
+                        className={cn("rounded-md px-2 py-1 text-small", draftPane === "preview" ? "bg-surface-4 text-fg" : "text-muted")}>Visual</button>
+                      <button type="button" data-testid="draft-pane-chat" onClick={() => setDraftPane("chat")}
+                        className={cn("rounded-md px-2 py-1 text-small", draftPane === "chat" ? "bg-surface-4 text-fg" : "text-muted")}>Chat</button>
+                    </div>
+                    {draftPane === "preview" ? (
+                      <Markdown source={draftBody} onChange={setDraftBody} />
+                    ) : (
+                      <AssistantPanel entityType="prd" entityId={doc.prd_id!} projectId={activeId} />
+                    )}
+                  </div>
+                </div>
+              </DiagramTextSlot>
+            </div>
+          ) : (
+          <div className="space-y-6" role={spec && blocks.length > 1 ? "tabpanel" : undefined}
+            id={spec && blocks.length > 1 ? "diagram-tabpanel" : undefined}
+            aria-labelledby={spec && blocks.length > 1 ? `diagram-tab-${shownTab}` : undefined}>
+            <ReferenceBody key={doc.id} doc={spec && doc.body && blocks.length > 1 ? { ...doc, body: bodyShowingDiagram(doc.body, shownTab) } : doc}
+              flowSource={{ projectId: activeId, docId: doc.id }} boardMoves={boardMoves} />
             <CitedByList citedBy={doc.cited_by} state={doc.cited_by_state} />
           </div>
+          )
         ) : (
           <div className="space-y-1.5" data-testid="reference-history">
             {spec && doc.history.length > 1 && <VersionCompare projectId={activeId} history={doc.history} shownId={doc.id} />}
             {[...doc.history].reverse().map((h) => (
               <div key={h.id} className="flex items-center gap-2 rounded-[10px] border border-control bg-surface-2 p-2.5" data-testid="reference-history-row">
                 <span className="rounded bg-surface-4 px-1.5 py-0.5 font-mono text-[10px] text-muted-2">{spec && h.spec_version ? h.spec_version : `v${h.version}`}</span>
-                {spec && h.status && (
-                  <span className="font-mono text-[9px] uppercase text-faint" data-testid="spec-history-state">{h.status === "approved" ? "locked" : h.status}</span>
+                {spec && (h.version_state || h.status) && (
+                  <span className="font-mono text-[9px] uppercase text-faint" data-testid="spec-history-state">{h.version_state || (h.status === "approved" ? "approved" : h.status)}</span>
                 )}
                 <HashChip label="hash" hash={h.content_hash} />
                 <span className="font-mono text-[10px] text-faint">{h.created_by}</span>
