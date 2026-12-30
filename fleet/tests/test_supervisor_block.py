@@ -23,7 +23,7 @@ from tests.test_merge_after_sign_off import REPO, _done_item, _Ledger
 # The server's acceptance rule (backend/app/services/items.py, `refuse_unnamed_blocker`),
 # minus the parts that need a database or the item's tags. Copied, not imported: the fleet
 # package does not depend on the backend.
-_PERSON_OR_DECISION = re.compile(r"\b(?:person|human|decision)\b", re.IGNORECASE)
+_PERSON_OR_DECISION = re.compile(r"\b(?:person|human|owner|decision)\b", re.IGNORECASE)
 _GBFLEET_HOLD = re.compile(r"\[gbfleet [a-z ]+ hold\]")
 
 # A merge reason that names no person, decision, hold, or other item.
