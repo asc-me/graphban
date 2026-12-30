@@ -1257,6 +1257,25 @@ describe("GRPH-3237 a diagram the canvas cannot read", () => {
     expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
     expect(screen.queryByTestId("diagram-canvas-reason")).toBeNull();
   });
+
+  it("GRPH-3369: says a state diagram's flows and groups are not shown", async () => {
+    const source = [
+      "```mermaid",
+      "stateDiagram-v2",
+      "  [*] --> Ready",
+      "  Ready --> Held: claim",
+      '  %% group live "Live": Ready, Held',
+      '  %% flow "Claim"',
+      "  %%   1. Ready > Held: An agent claims it",
+      "```",
+    ].join("\n");
+    render(<Markdown source={source} />);
+    await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    expect(screen.getByTestId("diagram-canvas-reason").textContent).toBe(
+      "Drawn by Mermaid: flows and groups are not shown for stateDiagram-v2 diagrams.",
+    );
+    expect(screen.queryByTestId("diagram-canvas")).toBeNull();
+  });
 });
 
 describe("GRPH-3238 canvas groups", () => {
