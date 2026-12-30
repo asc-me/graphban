@@ -161,6 +161,23 @@ it("GRPH-3396: a text proposal shows its diff in a scrolling block before Approv
   expect(within(card).getByTestId("proposal-approve")).toBeTruthy();
 });
 
+it("GRPH-3397: a pending update_spec_draft card shows the section diff before Approve", async () => {
+  loaded.proposed = [
+    {
+      id: "pa-spec",
+      tool: "update_spec_draft",
+      summary: "Change spec draft section: Tokens",
+      status: "pending",
+      text_diff: "--- before\n+++ after\n-Use the teal accent.\n+Use the amber accent.",
+    },
+  ];
+  render(<AssistantPanel entityType="document" entityId="doc-1" projectId="core" />);
+  const diff = await screen.findByTestId("text-diff");
+  expect(diff.textContent).toContain("+Use the amber accent.");
+  const card = diff.parentElement as HTMLElement;
+  expect(within(card).getByTestId("proposal-approve")).toBeTruthy();
+});
+
 it("offers Undo only for a spec draft's text and diagram edits (GRPH-3389)", async () => {
   const user = userEvent.setup();
   // An item or PRD edit has no 'saved again since' check on the server, so no Undo there.
