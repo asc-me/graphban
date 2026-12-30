@@ -7534,7 +7534,10 @@ async def mcp_endpoint(
             # start another child. Other modes still need the local receipt.
             hint = ("run the FULL suite on the named engine and attach a test receipt whose "
                     "detail says so, e.g. 'Postgres full suite: N passed', then send review again")
-            if "waiting for CI" in str(e):
+            if isinstance(e, items_svc.EvidenceCIFailed):
+                hint = ("do not wait: CI has failed at this head. Keep the claim, fix the "
+                        "failure on this branch, push, and send review again")
+            elif "waiting for CI" in str(e):
                 hint = ("keep the claim and wait for suite_green at the named head; do not "
                         "exit. The drain must not start another child while that head has "
                         "no suite_green")
