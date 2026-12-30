@@ -438,6 +438,28 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(strip.getByText(/not reported/)).toBeInTheDocument();
     expect((await roomEl("Core")).getByTestId("room-counts")).toHaveTextContent("1 held");
   });
+  it("the planner strip says held once, and repeats no kind of held (GRPH-3406)", async () => {
+    rooms.rooms[0] = room("core", "Core", board([], {
+      held: [
+        { drain: "w", prd_id: null, reported: true, posted_at: null, items: [
+          { item: "CORE-5", kind: "held", detail: "held: none of its touchpoints is here" },
+          { item: "CORE-6", kind: "held", detail: "no touchpoints" },
+          { item: "CORE-7", kind: "not_offered", detail: "held: gone" },
+          { item: "CORE-8", kind: "held", detail: "" },
+        ] },
+      ],
+    }));
+    renderLive();
+    const rows = (await screen.findAllByTestId("planner-held")).map((r) => r.textContent ?? "");
+    const row = (id: string) => rows.find((t) => t.includes(id)) ?? "";
+    expect(row("CORE-5")).toContain("CORE-5 held: none of its touchpoints is here");
+    expect(row("CORE-5").match(/held/gi)).toHaveLength(1);
+    expect(row("CORE-6")).toContain("CORE-6 held: no touchpoints");
+    expect(row("CORE-6").match(/held/gi)).toHaveLength(1);
+    expect(row("CORE-7")).toContain("held: gone (not_offered)");
+    expect(row("CORE-8")).toContain("CORE-8 held");
+    expect(row("CORE-8").match(/held/gi)).toHaveLength(1);
+  });
   it("All projects draws each readable project's own room once, from one rooms read per project", async () => {
     vi.mocked(api.liveRooms).mockImplementation(async (id: string) => ({
       served_at: "", project_id: id,
