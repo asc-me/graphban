@@ -691,3 +691,42 @@ def test_a_dropped_row_is_adopted_from_an_identical_file(client, auth, tmp_path)
     st = db.get(SyncState, ("alpha", SHARED))
     assert st.file_name == "ALPH-P2 — Alpha doc.md" and st.last_hash
     db.close()
+
+
+# ---- GRPH-3281 (P156): spec files in the store ----
+
+_SPEC_BODY = ("## Flow\n```mermaid\n%% type: user-flow\nflowchart LR\n  A-->B\n```\n"
+              "built\n\n## Rules\nmust hold\n")
+
+
+def test_a_sync_writes_each_approved_spec_version_and_live_md_but_no_idea(client, auth, tmp_path):
+    from app.services import documents as docs
+
+    _project(client, auth)
+    db = SessionLocal()
+    docs.put_document(db, project_id="sync", kind="system_spec", body=_SPEC_BODY,
+                      title="Auth flow", slug="auth-flow", prd_id=None, created_by="user:u1")
+    docs.accept_spec(db, project_id="sync", slug="auth-flow", accepted_by="user:u1",
+                     at_commit="a" * 40, actor="user:u1")
+    # A newer idea is saved after the live version: it is an idea, so it is not written.
+    docs.put_document(db, project_id="sync", kind="system_spec",
+                      body=_SPEC_BODY.replace("built", "changed"), title="Auth flow",
+                      slug="auth-flow", prd_id=None, created_by="user:u1")
+    # A second spec that is only an idea.
+    docs.put_document(db, project_id="sync", kind="system_spec", body=_SPEC_BODY,
+                      title="Other", slug="other", prd_id=None, created_by="user:u1")
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["export_status"] != "failed"
+    names = sorted(p.name for p in (tmp_path / "specs").rglob("*.md"))
+    assert names == ["1.0.md", "live.md"] and not (tmp_path / "specs" / "other").exists()
+    for name in names:
+        text = (tmp_path / "specs" / "auth-flow" / name).read_text()
+        head = text.split("---\n")[1]
+        assert "slug: auth-flow" in head and "version: 1.0" in head
+        assert "state: live" in head and "base:" in head and "prd:" in head
+        assert "built" in text
+    listed = {d["path"] for d in json.loads((tmp_path / "manifest.json").read_text())["documents"]}
+    assert {"specs/auth-flow/1.0.md", "specs/auth-flow/live.md"} <= listed
+    assert not any(p.startswith("specs/other") for p in listed)
+    # A second sync changes nothing and reports nothing a person edited.
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["store_changed"] == []
+    db.close()
