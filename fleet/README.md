@@ -260,11 +260,22 @@ means *you hit your own `--max-children`* and invites raising it.
 from `gbfleet entitlement`, or the adapter's default login when none is registered — is marked
 exhausted in the supervisor's memory, and the same seat is started again as a new process: on
 one other record for that vendor, then, on the vendor's second limit, on the next vendor the
-matrix resolves (ending at local `gbagent` when the profile allows it). Nothing left ends the
-wave `reason: "capacity"` — not `cap`, and no longer `vendor_limit` — with every exhausted
-record, the vendor's words verbatim including the reset time, and `vendors_launched` /
-`vendors_not_launched` in the JSON. The mark is never written to disk, so the next wave may
-spend up to two failed spawns on a vendor relearning it. Both streams are read, and both are printed when it really is a crash — a tail
+matrix resolves (ending at local `gbagent` when the profile allows it).
+
+**A tier pinned with `--tier` fails over too** (GRPH-3357). The matrix does not choose for a
+pinned tier, so the seat moves to your other configured lanes: the `--tier` lanes in tier-name
+order, then `--adapter`, skipping any that is dead or out of quota. Review children move the
+same way. This can land cheap work on a dearer model; a pin is not strict, so do not
+configure a lane you would not want used. A block parent moves only to a lane at `frontier` or
+above. The `failover` log line names the vendor and model left and taken, and a spent vendor
+is not picked again in that run.
+
+Nothing left ends the wave `reason: "capacity"` — not `cap`, and no longer `vendor_limit` —
+with every exhausted record, the vendor's words verbatim including the reset time, any
+configured lane not tried, and `vendors_launched` / `vendors_not_launched` in the JSON. You get
+one notice naming the vendor, its reset text and the waiting items; it is not repeated while
+those are unchanged. The mark is never written to disk, so the next wave may spend up to two
+failed spawns on a vendor relearning it. Both streams are read, and both are printed when it really is a crash — a tail
 of the wrong stream is indistinguishable from a child that said nothing at all. Only `claude`
 carries a measured string today; the base adapter matches nothing on purpose, because a
 matcher that fired on the word "limit" would relabel real crashes as billing problems.
