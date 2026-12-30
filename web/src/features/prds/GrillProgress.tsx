@@ -28,10 +28,20 @@ const OUTCOME_META = {
   unanswered: { icon: CircleDashed, color: "#8b949e", label: "open" },
 } as const;
 
-/** Holds the server raises from the PRD's own content (acceptance list, drain cost, a spec
- *  that cannot lock): no answer in the grill reaches them, only an edit does. */
+/** The three holds `completion` appends because no grill answer can clear them.
+ *  Same containment as `prds._is_acceptance_question`, plus the spec-lock sentence
+ *  from `documents.unlockable_drafts_hold`. A follow-up that only mentions
+ *  acceptance, per-run, `--line` or `--drain` is still answerable (GRPH-3372). */
+const ACCEPTANCE_HOLD =
+  "What is this PRD's acceptance list (an `## Acceptance` section with one list item " +
+  "per clause, each naming the section it accepts)?";
+const DRAIN_COST_HOLD =
+  "Which items does this per-cycle drain work read on a `--prd`, a `--line` and a " +
+  "`--drain` run, and how many calls does each cost per cycle?";
+const SPEC_LOCK_HOLD = "A system spec this PRD owns cannot be locked:";
+
 function needsPrdEdit(q: string): boolean {
-  return /acceptance|per-run|--line|--drain|spec .*cannot be locked/i.test(q);
+  return q.includes(ACCEPTANCE_HOLD) || q.includes(DRAIN_COST_HOLD) || q.includes(SPEC_LOCK_HOLD);
 }
 
 export function GrillProgress({ state, prdId }: { state: GrillState; prdId: string }) {
