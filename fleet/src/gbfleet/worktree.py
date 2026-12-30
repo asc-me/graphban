@@ -1776,20 +1776,6 @@ class Pushed:
     moved_from: str = ""
 
 
-def branch_rev(repo: Path | str, branch: str) -> str:
-    """The revision that names the local branch `branch` and nothing else (GRPH-3339).
-
-    `refs/heads/<branch>` when that branch exists. Git resolves a short name to a tag
-    before a branch, so `gb/x` with a tag `gb/x` reads the tag: a resumed branch was
-    measured at the tag's commit and its work read as absent. Anything that is not a
-    local branch here (a sha, `HEAD`, `origin/x`, a full ref) is returned as given.
-    """
-    name = (branch or "").strip()
-    if name and not name.startswith("refs/") and branch_exists(Path(repo), name):
-        return f"refs/heads/{name}"
-    return branch
-
-
 def commits_beyond_base(repo: Path | str, branch: str, base: str) -> int:
     """How many commits the branch carries that its base does not.
 
@@ -3492,9 +3478,26 @@ def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") 
                          recorded_tip)
     if late.branch:
         return late
-    if commits_beyond_base(repo, head, base) <= 0:
+    if commits_beyond_base(repo, head, _base_rev(repo, base)) <= 0:
         return PriorResume("", refused=late.refused)
     return PriorResume(branch, refused=late.refused)
+
+
+def _base_rev(repo: Path, base: str) -> str:
+    """`base` by its full ref name, when it is a tracking ref or a local branch here.
+
+    GRPH-3339. The base reaches the resume as `origin/main`, and git resolves a short
+    name to a tag first. A tag `origin/main` at the branch's tip made the branch read as
+    holding nothing beyond its base, which is the first-spawn path. A sha, `HEAD` or a
+    full ref is returned as given.
+    """
+    name = (base or "").strip()
+    if not name or name.startswith("refs/"):
+        return base
+    if _git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/{name}",
+            check=False).strip():
+        return f"refs/remotes/{name}"
+    return branch_rev(repo, name)
 
 
 def prior_branch_of(repo: Path | str, row: dict | None, base: str, item: str = "") -> str:
@@ -3518,7 +3521,11 @@ def prior_branch_of(repo: Path | str, row: dict | None, base: str, item: str = "
 
 
 def _fetch_branch(repo: Path, remote: str, branch: str) -> subprocess.CompletedProcess:
-    """Fetch one tracking ref, retrying once if a stale parent blocked the fetch."""
+    """Fetch one tracking ref, retrying once if a stale tracking ref blocked the fetch.
+
+    Raises `ResumeFailed` when the ref in the way cannot be removed without losing
+    commits: see `_clear_ref_collision`.
+    """
     args = ["git", "fetch", "--quiet", remote,
             f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"]
     proc = _bounded_git(args, repo)
@@ -3534,49 +3541,108 @@ def _tracking_ref_appeared(repo: Path, remote: str, branch: str) -> bool:
 
 
 def _ref_collision(low: str) -> bool:
-    """A tracking ref at a parent path blocks the destination's creation (GRPH-3339).
+    """A tracking ref at a conflicting path blocks the destination's creation (GRPH-3339).
 
     `refs/remotes/origin/gb` left over from a deleted branch makes the fetch of `gb/x`
-    fail with this, every pass, until the stale ref is gone. The quiet form is what
-    `--quiet` prints; the lock form is the same failure without it.
+    fail with this, and `refs/remotes/origin/gb/x` does the same to the fetch of `gb`,
+    every pass, until the stale ref is gone. The quiet form is what `--quiet` prints;
+    the lock form is the same failure without it.
     """
     return ("some local refs could not be updated" in low
             or ("cannot lock ref" in low and "exists; cannot create" in low))
 
 
-def _blocking_tracking_ref(repo: Path, remote: str, branch: str) -> str | None:
-    """The ref at a parent path of `refs/remotes/<remote>/<branch>`, when one exists."""
+def _blocking_tracking_refs(repo: Path, remote: str, branch: str) -> list[str]:
+    """The tracking refs git cannot hold beside `refs/remotes/<remote>/<branch>`.
+
+    A ref name cannot be a path inside another ref name. So the blocker is the one ref
+    at a parent path (`origin/gb` for `gb/x`), or every ref beneath the destination
+    (`origin/gb/x`, `origin/gb/y/z` for `gb`). The two cannot both exist.
+    """
+    prefix = f"refs/remotes/{remote}/"
     parts = branch.split("/")
     for i in range(1, len(parts)):
-        parent = f"refs/remotes/{remote}/" + "/".join(parts[:i])
+        parent = prefix + "/".join(parts[:i])
         if _git(repo, "rev-parse", "--verify", "--quiet", parent, check=False).strip():
-            return parent
-    return None
+            return [parent]
+    out = _git(repo, "for-each-ref", "--format=%(refname)", f"{prefix}{branch}/",
+               check=False)
+    return [line.strip() for line in out.splitlines() if line.strip()]
 
 
 def _clear_ref_collision(repo: Path, remote: str, branch: str) -> bool:
-    """Remove the stale tracking ref a fetch collided with. True when it is gone.
+    """Remove the stale tracking refs a fetch collided with. True when the fetch can be retried.
 
-    `git remote prune` is git's own fix and clears a full clone. A single-branch clone's
-    refspec covers only the default branch, so prune does not see the conflicting ref
-    there (GRPH-3339): the blocking parent ref is found by name and deleted. A collision
-    only happens once the fetch resolved the branch's SOURCE on the remote, so a ref at a
-    parent path cannot be a live remote branch (the remote could not carry both it and
-    this branch) — it is stale. The remote is still asked before deleting, so a ref it
-    somehow still carries, or one it cannot be asked about, is left alone: False keeps
-    the failure temporary rather than guessing a deletion.
+    GRPH-3339. The refs in the way are found by name, on either side: the parent of the
+    destination, or the refs beneath it. `git remote prune` is not used. It does not see
+    a ref outside the clone's refspec (a single-branch clone, or a ref fetched by name),
+    and where it does see one it deletes every stale tracking ref of the remote, whatever
+    commits they hold.
+
+    A ref is deleted only when all of this holds:
+    - the remote answers, still carries `branch`, and does not carry the ref's own
+      branch. It cannot carry both names, so a ref it does not carry is stale;
+    - every commit the ref holds is on another ref of this clone or on the remote's
+      `branch`, whose objects are fetched first without writing a ref. A branch renamed
+      on the remote (`gb/x` to `gb`) is the common case: the stale ref's commits are the
+      new branch's own history.
+
+    False leaves the failure temporary: the remote could not be asked, or what it said
+    changed underneath. A ref holding commits found nowhere else is never deleted:
+    `ResumeFailed` names it and says what to do. That is a hold (`fetch_failed`), not
+    "no prior work", because the branch is on the remote and a fresh cut would leave it
+    behind.
     """
-    _bounded_git(["git", "remote", "prune", remote], repo)
-    blocker = _blocking_tracking_ref(repo, remote, branch)
-    if blocker is None:
+    blockers = _blocking_tracking_refs(repo, remote, branch)
+    if not blockers:
         return True
-    name = blocker[len(f"refs/remotes/{remote}/"):]
+    prefix = f"refs/remotes/{remote}/"
+    heads = {ref: f"refs/heads/{ref[len(prefix):]}" for ref in blockers}
+    wanted = f"refs/heads/{branch}"
     probe = _bounded_git(
-        ["git", "ls-remote", "--heads", remote, f"refs/heads/{name}"], repo)
-    if probe.returncode != 0 or probe.stdout.strip():
+        ["git", "ls-remote", "--heads", remote, wanted, *heads.values()], repo)
+    if probe.returncode != 0:
         return False
-    _git(repo, "update-ref", "-d", blocker)
-    return True
+    on_remote: dict[str, str] = {}
+    for line in (probe.stdout or "").splitlines():
+        sha, _, name = line.partition("\t")
+        on_remote[name.strip()] = sha.strip()
+    tip = on_remote.get(wanted, "")
+    if not tip or any(head in on_remote for head in heads.values()):
+        return False
+    # The objects only: `--refmap=` stops a full clone's refspec from also trying the
+    # tracking ref, which is the update that collides.
+    got = _bounded_git(["git", "fetch", "--quiet", "--refmap=", remote, wanted], repo)
+    if got.returncode != 0 or not _commit_sha(repo, tip):
+        return False
+    elsewhere = [f"--exclude={ref}" for ref in blockers]
+    held: dict[str, str] = {}
+    only_here: list[tuple[str, int]] = []
+    for ref in blockers:
+        sha = _commit_sha(repo, ref)
+        counted = _git(repo, "rev-list", "--count", sha, "--not", tip, *elsewhere,
+                       "--all", check=False).strip() if sha else ""
+        if not counted.isdigit():
+            return False
+        held[ref] = sha
+        if int(counted):
+            only_here.append((ref, int(counted)))
+    if only_here:
+        ref, count = only_here[0]
+        more = (f" ({len(only_here) - 1} more such ref(s) under {prefix}{branch}/)"
+                if len(only_here) > 1 else "")
+        raise ResumeFailed(
+            f"{branch} is on {remote} but could not be fetched: {ref} is in the way "
+            f"(git cannot hold both names) and holds {count} commit(s) found on no other "
+            f"ref{more}, so it was not deleted. Keep them with `git branch <new-name> "
+            f"{ref}` and then run `git update-ref -d {ref}`, or run only the second to "
+            f"drop them; not resuming",
+            fetch_failed=True,
+        )
+    for ref, sha in held.items():
+        # Old value: a ref that moved since it was measured is left where it is.
+        _git(repo, "update-ref", "-d", ref, sha, check=False)
+    return not _blocking_tracking_refs(repo, remote, branch)
 
 
 def _fast_forward_from_remote(repo: Path, branch: str, remote: str) -> None:
@@ -3585,7 +3651,10 @@ def _fast_forward_from_remote(repo: Path, branch: str, remote: str) -> None:
     GRPH-3339. A resume used the local branch without looking at the remote, so a branch
     one commit behind started the agent on old work and the later push was rejected.
     Best effort: a fetch that failed leaves the local branch as it is — usable work, not
-    a reason to block on a network blip. A branch with commits the remote lacks (ahead
+    a reason to block on a network blip. A stale tracking ref in the way is not a blip:
+    it is cleared and the fetch retried, and one that holds commits found nowhere else
+    raises `ResumeFailed` naming it, since the local branch behind it would otherwise
+    read as holding no prior work. A branch with commits the remote lacks (ahead
     or diverged) is never moved, and one checked out in a worktree is left to the flow
     that holds it: moving the ref under a checkout is not this function's to do.
 
@@ -3620,7 +3689,8 @@ def _ensure_local_branch(repo: Path, branch: str) -> None:
 
     GRPH-3339. Errors that never clear by themselves are not temporary: an invalid
     branch name is refused with what to fix, and a stale tracking ref that conflicts
-    with the destination is cleared and the fetch retried. The "gone" match reads the
+    with the destination (at a parent path or beneath it) is cleared and the fetch
+    retried, or named when clearing it would lose commits. The "gone" match reads the
     WHOLE stderr — an SSH banner can push the fatal line past any truncation. A local
     branch strictly behind the remote is fast-forwarded before the agent starts; one
     with commits the remote lacks is never reset.

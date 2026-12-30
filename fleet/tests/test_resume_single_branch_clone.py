@@ -54,7 +54,7 @@ def _single_branch_clone(tmp_path: Path, *, branches: tuple[str, ...] = (BRANCH,
     The branches are pushed from a seed repo — another machine's work. The clone's
     configured refspec covers main only, which is the shape the drain on ms-s1-ubt had.
     `single_branch=False` gives a full clone, whose refspec covers every head — the
-    shape where `git remote prune` alone clears a conflicting tracking ref.
+    shape where a plain fetch of one branch also tries to write its tracking ref.
     """
     bare = tmp_path / "remote.git"
     bare.mkdir()
@@ -410,27 +410,22 @@ def test_an_invalid_recorded_branch_name_ends_in_a_fresh_cut(
 def test_a_stale_tracking_ref_conflict_is_cleared_and_the_branch_resumed(
         tmp_path: Path, scripts, state: Path, monkeypatch, single_branch, local_present):
     """A tracking ref at a parent path (`origin/gb`) blocks the fetch of `gb/x`. It never
-    clears by itself, so the item was refused every pass. The stale ref is removed and
-    the fetch retried — in a full clone by `git remote prune`, in a single-branch clone
-    (whose refspec prune does not cover) by name — and the branch resumes at the remote's
-    tip. With a local branch behind, skipping the retry can also make the released item
-    look like it has no prior work and start a fresh branch."""
+    clears by itself, so the item was refused every pass. The stale ref is found by name,
+    removed, and the fetch retried, in both clone shapes, and the branch resumes at the
+    remote's tip. With a local branch behind, skipping the retry can also make the
+    released item look like it has no prior work and start a fresh branch."""
     if single_branch:
         # The clone never fetched gb/x, so the stale parent ref can sit beside nothing.
         repo = _single_branch_clone(tmp_path, branches=("gb/x",))
     else:
-        # A full clone that fetched `gb` long ago; the remote then swapped gb for gb/x,
-        # leaving origin/gb stale and origin/gb/x absent. prune covers it here.
+        # A full clone that fetched `gb` long ago; the remote then renamed gb to gb/x,
+        # leaving origin/gb stale and origin/gb/x absent. The stale ref's commit is the
+        # renamed branch's own, so removing the ref loses nothing.
         repo = _single_branch_clone(tmp_path, branches=("gb",), single_branch=False)
         seed = tmp_path / "seed"
         _git(seed, "push", "-q", "origin", "--delete", "gb")
-        _git(seed, "branch", "-D", "gb")
-        _git(seed, "checkout", "-q", "-b", "gb/x")
-        (seed / "kept.py").write_text("round-1\n")
-        _git(seed, "add", "-A")
-        _git(seed, *_CFG, "commit", "-qm", "round 1")
-        _git(seed, "push", "-q", "-u", "origin", "gb/x")
-        _git(seed, "checkout", "-q", "main")
+        _git(seed, "branch", "-m", "gb", "gb/x")
+        _git(seed, "push", "-q", "origin", "gb/x")
     if local_present:
         _git(repo, "branch", "gb/x", "origin/main")
     if single_branch:
@@ -448,6 +443,200 @@ def test_a_stale_tracking_ref_conflict_is_cleared_and_the_branch_resumed(
     assert _git(repo, "show", "gb/x:kept.py") == "round-1"
     assert _ref_absent(repo, "refs/remotes/origin/gb")
     assert not any(name == "resume_blocked" for name, _ in events), events
+
+
+def _renamed_on_the_remote(tmp_path: Path, *, single_branch: bool = True) -> tuple[Path, str]:
+    """The drain holds `origin/gb/x`; the remote then renamed `gb/x` to `gb` and built on it.
+
+    The reverse of the parent collision: the stale ref sits BENEATH the name being
+    fetched. In the single-branch clone it was fetched by name, so it is outside the
+    clone's refspec and `git remote prune` never sees it. Returns the drain and the
+    remote's tip of `gb`, one commit past the stale ref.
+    """
+    repo = _single_branch_clone(tmp_path, branches=("gb/x",), single_branch=single_branch)
+    if single_branch:
+        _git(repo, "fetch", "-q", "origin", "refs/heads/gb/x:refs/remotes/origin/gb/x")
+    seed = tmp_path / "seed"
+    _git(seed, "push", "-q", "origin", "--delete", "gb/x")
+    _git(seed, "branch", "-m", "gb/x", "gb")
+    tip = _commit_on(seed, "gb", "later.py", "round 2")
+    _git(seed, "push", "-q", "origin", "gb")
+    assert not _ref_absent(repo, "refs/remotes/origin/gb/x")
+    assert _git(repo, "rev-parse", "refs/remotes/origin/gb/x") != tip
+    return repo, tip
+
+
+@pytest.mark.parametrize("local_present", [False, True])
+@pytest.mark.parametrize("single_branch", [True, False])
+def test_a_stale_tracking_ref_beneath_the_branch_is_cleared_and_the_branch_resumed(
+        tmp_path: Path, scripts, state: Path, monkeypatch, single_branch, local_present):
+    """The reverse collision: `origin/gb/x` blocks the fetch of `gb`. Only parent paths
+    were looked at, so the fetch failed on every pass with no local branch, and with a
+    local branch behind the released item read as holding no prior work. The stale ref
+    holds only commits that are in the remote's `gb`, so it is removed and the child
+    starts on `gb` at the remote's tip. Sabotage: look at parent paths only and no child
+    starts (no local branch) or it starts on gb/wave-* (local branch behind)."""
+    repo, tip = _renamed_on_the_remote(tmp_path, single_branch=single_branch)
+    if local_present:
+        _git(repo, "branch", "gb", "origin/main")
+    events = _capture_emit(monkeypatch)
+    result = _run(repo, tmp_path, scripts, state, row=_row("gb", bounce_reason=""))
+    assert result.spawned == 1, result.as_json()
+    child = result.wave.spawned[0]
+    assert child.branch == "gb", [c.branch for c in result.wave.spawned]
+    assert result.wave.resumed == ["gb"]
+    # The tracking ref now exists and holds the remote's tip (the child's push may have
+    # moved it on), and so does the branch the child was started on.
+    _git(repo, "merge-base", "--is-ancestor", tip, "refs/remotes/origin/gb")
+    _git(repo, "merge-base", "--is-ancestor", tip, "refs/heads/gb")
+    assert _git(repo, "show", "refs/heads/gb:later.py") == "round 2"
+    assert _ref_absent(repo, "refs/remotes/origin/gb/x")
+    assert _git(repo, "branch", "--list", "gb/wave-*") == ""
+    assert not any(name == "resume_blocked" for name, _ in events), events
+
+
+@pytest.mark.parametrize("local_present", [False, True])
+def test_the_reverse_collision_resumes_on_the_first_read_and_on_the_next(
+        tmp_path: Path, local_present):
+    """The bounce's own steps: `prior_resume` called twice on the reverse collision. Both
+    raised "some local refs could not be updated" with no local branch, and both returned
+    no branch with one at the base. Both now return the branch, at the remote's tip."""
+    repo, tip = _renamed_on_the_remote(tmp_path)
+    if local_present:
+        _git(repo, "branch", "gb", "origin/main")
+    row = {"id": ITEM, "branch": "gb", "status": "next"}
+    for _ in range(2):
+        assert wt.prior_resume(repo, row, "origin/main").branch == "gb"
+        assert _git(repo, "rev-parse", "refs/heads/gb") == tip
+
+
+def _stale_ref_with_its_own_commits(tmp_path: Path, side: str) -> tuple[Path, str, str]:
+    """A stale tracking ref in the way whose commit is on no other ref and not on the remote.
+
+    `beneath`: the drain holds `origin/gb/x`; the remote deleted `gb/x` and pushed an
+    unrelated `gb`. `parent`: the drain holds `origin/gb`; the remote deleted `gb` and
+    pushed an unrelated `gb/x`. Returns the drain, the branch the item records and the
+    stale ref.
+    """
+    stale_branch, branch = ("gb/x", "gb") if side == "beneath" else ("gb", "gb/x")
+    repo = _single_branch_clone(tmp_path, branches=(stale_branch,))
+    _git(repo, "fetch", "-q", "origin",
+         f"refs/heads/{stale_branch}:refs/remotes/origin/{stale_branch}")
+    seed = tmp_path / "seed"
+    _git(seed, "push", "-q", "origin", "--delete", stale_branch)
+    _git(seed, "branch", "-D", stale_branch)
+    _commit_on(seed, branch, "other.py", "unrelated work", start="main")
+    _git(seed, "push", "-q", "origin", branch)
+    return repo, branch, f"refs/remotes/origin/{stale_branch}"
+
+
+@pytest.mark.parametrize("local_present", [False, True])
+@pytest.mark.parametrize("side", ["beneath", "parent"])
+def test_a_stale_tracking_ref_with_commits_found_nowhere_else_is_a_named_hold(
+        tmp_path: Path, scripts, state: Path, monkeypatch, side, local_present):
+    """The stale ref in the way holds a commit that is on no other ref and not in the
+    remote's branch. Deleting it would lose that commit, so it is kept and the item is
+    held with the ref's name and what to do, with or without a local branch. It is not a
+    fresh cut: the branch is on the remote, and a released item cut from the base would
+    leave it behind. Doing what the hold says (keeping the commits on a branch) lets the
+    next read resume at the remote's tip. Sabotage: skip the "found nowhere else" check
+    and the ref is deleted and a child starts."""
+    repo, branch, stale = _stale_ref_with_its_own_commits(tmp_path, side)
+    held = _git(repo, "rev-parse", stale)
+    tip = _git(tmp_path / "remote.git", "rev-parse", f"refs/heads/{branch}")
+    if local_present:
+        _git(repo, "branch", branch, "origin/main")
+    main = _git(repo, "rev-parse", "origin/main")
+    events = _capture_emit(monkeypatch)
+    result = _run(repo, tmp_path, scripts, state, row=_row(branch, bounce_reason=""))
+    assert result.spawned == 0, result.as_json()
+    assert result.reason == "spawn_failed", result.as_json()
+    assert f"{stale} is in the way" in result.detail, result.detail
+    assert "1 commit(s) found on no other ref" in result.detail
+    assert f"git update-ref -d {stale}" in result.detail
+    blocked = [f for name, f in events if name == "resume_blocked"]
+    assert blocked and all(f"{stale} is in the way" in f["detail"] for f in blocked), events
+    # Nothing was deleted, nothing was cut, and the local branch was not moved.
+    assert _git(repo, "rev-parse", stale) == held
+    assert _git(repo, "branch", "--list", "gb/wave-*") == ""
+    if local_present:
+        assert _git(repo, "rev-parse", f"refs/heads/{branch}") == main
+    else:
+        assert _ref_absent(repo, f"refs/heads/{branch}")
+    with pytest.raises(wt.ResumeFailed) as exc:
+        wt._ensure_local_branch(repo, branch)
+    assert exc.value.fetch_failed is True
+    # The fix the hold names: once the commits are on another ref, the stale one goes.
+    _git(repo, "branch", "kept-work", stale)
+    row = {"id": ITEM, "branch": branch, "status": "next"}
+    assert wt.prior_resume(repo, row, "origin/main").branch == branch
+    assert _git(repo, "rev-parse", f"refs/heads/{branch}") == tip
+    assert _ref_absent(repo, stale)
+    assert _git(repo, "rev-parse", "refs/heads/kept-work") == held
+
+
+def test_clearing_a_collision_leaves_every_other_stale_tracking_ref(tmp_path: Path):
+    """`git remote prune` deleted every stale tracking ref of the remote, whatever it held.
+    Only the refs in the way are removed: `origin/gone/other`, whose branch the remote
+    also deleted, is still there with its commit after the collision is cleared.
+    Sabotage: run `git remote prune` first and `origin/gone/other` is gone."""
+    repo = _single_branch_clone(tmp_path, branches=("gb/x", "gone/other"),
+                                single_branch=False)
+    seed = tmp_path / "seed"
+    other = _git(repo, "rev-parse", "refs/remotes/origin/gone/other")
+    _git(seed, "push", "-q", "origin", "--delete", "gone/other")
+    _git(seed, "push", "-q", "origin", "--delete", "gb/x")
+    _git(seed, "branch", "-m", "gb/x", "gb")
+    _git(seed, "push", "-q", "origin", "gb")
+    tip = _git(tmp_path / "remote.git", "rev-parse", "refs/heads/gb")
+    wt._ensure_local_branch(repo, "gb")
+    assert _git(repo, "rev-parse", "refs/heads/gb") == tip
+    assert _ref_absent(repo, "refs/remotes/origin/gb/x")
+    assert _git(repo, "rev-parse", "refs/remotes/origin/gone/other") == other
+
+
+@pytest.mark.parametrize("failing", ["ls-remote", "objects"])
+def test_a_collision_the_remote_cannot_be_asked_about_deletes_nothing(
+        tmp_path: Path, monkeypatch, failing):
+    """A stale ref is removed only after the remote said its branch is gone and the
+    wanted branch's objects arrived. When either call fails the ref stays, and the
+    failure is temporary, not a named hold and not "gone". Sabotage: delete the refs
+    in the way before the remote has answered and the stale ref is gone after a failed
+    probe. Fetch the objects without `--refmap=` and a full clone never clears."""
+    repo, _tip = _renamed_on_the_remote(tmp_path)
+    held = _git(repo, "rev-parse", "refs/remotes/origin/gb/x")
+    real = wt._bounded_git
+
+    def wrapped(args, cwd):
+        probe = args[:2] == ["git", "ls-remote"]
+        objects = args[:2] == ["git", "fetch"] and "--refmap=" in args
+        if (failing == "ls-remote" and probe) or (failing == "objects" and objects):
+            return subprocess.CompletedProcess(
+                args, 128, "", "fatal: unable to access 'http://gb.invalid/'")
+        return real(args, cwd)
+
+    monkeypatch.setattr(wt, "_bounded_git", wrapped)
+    with pytest.raises(wt.ResumeFailed) as exc:
+        wt._ensure_local_branch(repo, "gb")
+    assert exc.value.fetch_failed is True
+    assert "could not be fetched" in str(exc.value)
+    assert "is in the way" not in str(exc.value)
+    assert _git(repo, "rev-parse", "refs/remotes/origin/gb/x") == held
+    assert _ref_absent(repo, "refs/heads/gb")
+
+
+def test_a_tag_named_like_the_base_does_not_hide_the_branchs_commits(tmp_path: Path):
+    """The base reaches the resume as `origin/main`, and git reads a tag of that name
+    first. With the tag at the branch's tip the branch held "nothing beyond its base" and
+    the released item was cut fresh. The base is read as the tracking ref. Sabotage: pass
+    the short base through and no branch is returned."""
+    repo = _single_branch_clone(tmp_path)
+    tip = _git(tmp_path / "remote.git", "rev-parse", f"refs/heads/{BRANCH}")
+    _git(repo, "fetch", "-q", "origin", f"refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}")
+    _git(repo, "tag", "origin/main", tip)
+    row = {"id": ITEM, "branch": BRANCH, "status": "next"}
+    assert wt.prior_resume(repo, row, "origin/main").branch == BRANCH
+    assert _git(repo, "rev-parse", f"refs/heads/{BRANCH}") == tip
 
 
 def test_an_invalid_recorded_branch_name_on_a_bounce_is_a_named_hold(
