@@ -984,7 +984,7 @@ run until someone applies it.
 | --- | --- | --- | --- |
 | POST | `/api/assistant/threads` | JWT | Open a thread. The provider defaults to the project's active chat provider |
 | GET | `/api/assistant/threads` | JWT | List threads for a project, optionally one entity |
-| GET | `/api/assistant/threads/{id}` | JWT | One thread, including its messages |
+| GET | `/api/assistant/threads/{id}` | JWT | One thread, including its messages. Each proposed write carries its status as it is now (pending, applied, rejected, reverted) |
 | POST | `/api/assistant/threads/{id}/model` | JWT | Pin the provider and model for this thread |
 | POST | `/api/assistant/threads/{id}/message` | JWT (SSE) | Send a message. Streams deltas, tool calls, and any proposed write |
 | GET | `/api/assistant/providers` | JWT | The model picker's catalog for this project |

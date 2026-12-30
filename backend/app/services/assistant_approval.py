@@ -109,6 +109,11 @@ def stage(db: Session, thread: AssistantThread, call: ToolCall) -> AssistantProp
     return action
 
 
+def action_statuses(db: Session, thread_id: str) -> dict[str, str]:
+    """Each proposal's status now (pending | applied | rejected | reverted), by id."""
+    return {a.id: a.status for a in _thread_actions(db, thread_id)}
+
+
 def list_pending(db: Session, thread_id: str) -> list[AssistantProposedAction]:
     return [a for a in _thread_actions(db, thread_id) if a.status == "pending"]
 

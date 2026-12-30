@@ -149,10 +149,15 @@ def get_thread(thread_id: str, db: Session = Depends(get_db), user: User = Depen
         raise HTTPException(404, "thread not found")
     authz.require_readable(db, user.id, t.project_id)
     out = _thread_out(t)
+    # A message keeps the card as it was when the turn ended. The proposal row is what
+    # apply, reject and undo change, so a reloaded card takes its status from the row.
+    now = approval.action_statuses(db, t.id)
     out["messages"] = [
         {"id": m.id, "seq": m.seq, "role": m.role, "content": m.content,
          "tool_calls": m.tool_calls or [], "tool_results": m.tool_results or [],
-         "proposed_actions": m.proposed_actions or []}
+         "proposed_actions": [
+             {**a, "status": now.get(a.get("id"), a.get("status"))} if isinstance(a, dict) else a
+             for a in (m.proposed_actions or [])]}
         for m in t.messages
     ]
     return out

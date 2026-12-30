@@ -399,10 +399,37 @@ def test_the_chat_route_reads_a_section_before_it_changes_it(client, auth, monke
         assert not got["is_error"] and _TAIL in got["content"]
         (proposal,) = [d for e, d in read if e == "proposed_action"]
         assert proposal["tool"] == "update_spec_draft" and proposal["summary"].endswith("the End section")
+        def card(doc_id):
+            """The proposal's card as the page gets it after a reload, found by the draft row."""
+            (listed,) = client.get("/api/assistant/threads", headers=auth, params={
+                "project_id": thread.project_id, "entity_type": "document", "entity_id": doc_id}).json()
+            detail = client.get(f"/api/assistant/threads/{listed['id']}", headers=auth).json()
+            (found,) = [a for m in detail["messages"] for a in m["proposed_actions"] if a["id"] == proposal["id"]]
+            return found
+
+        assert card(draft["id"])["status"] == "pending"
         applied = client.post(f"/api/assistant/actions/{proposal['id']}/apply", headers=auth).json()
         assert applied["status"] == "applied", applied
         db.expire_all()
         assert _text(db, draft) == body.replace(f"## End\n{_TAIL}", "## End\na new end")
+        # The page opens the new version and loads the thread again: the card reads applied.
+        from app.services import diagram_edit
+        new_id = diagram_edit.draft_head(db, draft["id"]).id
+        assert new_id != draft["id"] and card(new_id)["status"] == "applied"
+        # A section sent with its own heading line is not doubled.
+        again = say(thread.id, "rename the start",
+                    wants("update_spec_draft", heading="Start", body="## Start\nopening, once"))
+        (second,) = [d for e, d in again if e == "proposed_action"]
+        assert client.post(f"/api/assistant/actions/{second['id']}/apply", headers=auth).json()["status"] == "applied"
+        db.expire_all()
+        assert _text(db, draft).startswith("## Start\nopening, once\n\n## Fill\n")
+        undone = client.post(f"/api/assistant/actions/{second['id']}/revert", headers=auth).json()
+        assert undone["status"] == "reverted", undone
+        db.expire_all()
+        assert _text(db, draft) == body.replace(f"## End\n{_TAIL}", "## End\na new end")
+        (reloaded,) = [a for m in client.get(f"/api/assistant/threads/{thread.id}", headers=auth).json()["messages"]
+                       for a in m["proposed_actions"] if a["id"] == second["id"]]
+        assert reloaded["status"] == "reverted"
 
         # A new message is a new turn. What the last one read is not in this one's context.
         say(thread.id, "read the middle", wants("read_spec_section", heading="Middle"))
@@ -433,6 +460,21 @@ def test_undo_through_the_route_is_only_for_a_spec_draft(client, auth):
         db.expire_all()
         assert prd_svc.get_prd(db, prd.id).body == "## Tokens\na later edit by a person\n"
         assert db.get(type(pa), pa.id).status == "applied"
+        # The same for an item's description.
+        from app.models import Item
+        item = db.scalars(select(Item).where(Item.project_id == pid)).first()
+        on_item = asst.create_thread(db, project_id=pid, entity_type="item", entity_id=item.id,
+                                     provider="anthropic")
+        approval.executor(db, on_item, user_id="u1")(_call("update_item", description="by chat"))
+        (pi,) = approval.list_pending(db, on_item.id)
+        action, msg = approval.apply(db, pi.id, user_id="u1")
+        assert action.status == "applied", msg
+        item.description = "a later edit by a person"
+        db.commit()
+        r = client.post(f"/api/assistant/actions/{pi.id}/revert", headers=auth)
+        assert r.json()["status"] == "applied" and r.json()["result"].startswith("not undone")
+        db.expire_all()
+        assert db.get(Item, item.id).description == "a later edit by a person"
 
         thread, draft, body = _draft_thread(db, "Undo draft", "chat-undo-route", body=_DRAFT)
         approval.executor(db, thread, user_id="u1")(_call("edit_diagram", lang="mermaid", source=_NEW))

@@ -58,6 +58,9 @@ const newItem: ProposedAction = {
   status: "pending",
 };
 
+/** The cards the thread loads with. null is the default three pending cards. */
+const loaded = vi.hoisted(() => ({ proposed: null as unknown[] | null }));
+
 const calls = vi.hoisted(() => ({
   apply: vi.fn(async (_id: string) => ({ status: "applied", result: "updated" })),
   reject: vi.fn(async (_id: string) => ({ status: "rejected" })),
@@ -82,7 +85,7 @@ vi.mock("@/lib/api", () => ({
       messages: [{
         id: "m1", seq: 1, role: "assistant", content: "Proposed the flowchart.",
         tool_calls: [], tool_results: [],
-        proposed_actions: [change, created, newItem],
+        proposed_actions: loaded.proposed ?? [change, created, newItem],
       }],
     })),
     applyAction: (id: string) => calls.apply(id),
@@ -101,6 +104,7 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup();
+  loaded.proposed = null;
   calls.apply.mockClear();
   calls.reject.mockClear();
   calls.revert.mockClear();
@@ -161,6 +165,21 @@ it("offers Undo only for a spec draft's text and diagram edits (GRPH-3389)", asy
   await user.click(within(item).getByTestId("proposal-approve"));
   expect(await within(item).findByText("applied")).toBeTruthy();
   expect(within(item).queryByTestId("proposal-undo")).toBeNull();
+}, 20000);
+
+it("a reloaded draft thread shows an applied card as applied, with Undo and no Approve (GRPH-3389)", async () => {
+  // An approved draft edit opens the new version, which loads the thread again. The
+  // server sends each card's status as it is now, not as it was when the turn ended.
+  loaded.proposed = [{ ...change, status: "applied" }, created];
+  render(<AssistantPanel entityType="document" entityId="DOC-S2" projectId="core" />);
+  const cards = await screen.findAllByTestId("diagram-proposal");
+  const done = cards[0].parentElement as HTMLElement;
+  expect(within(done).getByText("applied")).toBeTruthy();
+  expect(within(done).getByTestId("proposal-undo")).toBeTruthy();
+  expect(within(done).queryByTestId("proposal-approve")).toBeNull();
+  const open = cards[1].parentElement as HTMLElement;
+  expect(within(open).getByTestId("proposal-approve")).toBeTruthy();
+  expect(within(open).queryByTestId("proposal-undo")).toBeNull();
 }, 20000);
 
 it("shows the server's reason when apply or undo is refused (GRPH-3389)", async () => {
