@@ -223,15 +223,15 @@ def test_a_section_read_in_full_this_turn_can_be_changed(client):
         # Only the section that was read is replaced.
         assert saved == body.replace(f"## End\n{_TAIL}", "## End\na new end")
         assert _MID_END in saved
-        # The read belongs to its turn: the next turn no longer holds that text.
-        later = approval.executor(db, thread, user_id="u1")
-        res = later(_call("update_spec_draft", heading="End", body="blind again"))
-        assert res.is_error and "read_spec_section" in res.content
         # Reading one section does not open another.
-        turn(_call("read_spec_section", heading="End"))
         res = turn(_call("update_spec_draft", heading="Middle", body="blind"))
         assert res.is_error and "not shown in full" in res.content
-        assert _text(db, draft) == saved
+        # The read belongs to its turn: the next turn no longer holds that text.
+        assert _MID_END in turn(_call("read_spec_section", heading="Middle")).content
+        later = approval.executor(db, thread, user_id="u1")
+        res = later(_call("update_spec_draft", heading="Middle", body="blind again"))
+        assert res.is_error and "read_spec_section" in res.content
+        assert approval.list_pending(db, thread.id) == [] and _text(db, draft) == saved
     finally:
         db.close()
 
@@ -341,6 +341,75 @@ def test_a_diagram_the_assistant_was_not_shown_is_not_replaced(client):
         action, msg = approval.apply(db, pa.id, user_id="u1")
         assert action.status == "applied", msg
         assert "HIDDEN_NODE" in _text(db, draft) and "```sketch" in _text(db, draft)
+    finally:
+        db.close()
+
+
+def test_the_chat_route_reads_a_section_before_it_changes_it(client, auth, monkeypatch):
+    """The streamed turn end to end: a section past the cut is refused unread, and is
+    changed once the same turn has read it. The read does not carry to the next message."""
+    import json
+
+    from app.providers.toolcall import ToolTurn
+    from app.routers import assistant as router
+
+    script: list[ToolTurn] = []
+    shown: list[str] = []
+
+    class _Session:
+        def run_turn(self, tools):
+            assert {"read_spec_section", "update_spec_draft", "edit_diagram"} <= {t.name for t in tools}
+            return script.pop(0)
+
+        def add_results(self, results):
+            pass
+
+    class _Chat:
+        def tool_session(self, *, system, context, question):
+            shown.append(context)
+            return _Session()
+
+    monkeypatch.setattr(router.platform_svc, "resolve_chat_for", lambda db, pid, prov: ("openai", _Chat()))
+
+    def say(thread_id, message, *turns):
+        script[:] = [*turns, ToolTurn(text="done", wants_tools=False)]
+        r = client.post(f"/api/assistant/threads/{thread_id}/message", json={"message": message}, headers=auth)
+        events = []
+        for block in r.text.strip().split("\n\n"):
+            lines = dict(line.split(": ", 1) for line in block.splitlines() if ": " in line)
+            events.append((lines.get("event"), json.loads(lines.get("data") or "{}")))
+        return events
+
+    def wants(name, **inp):
+        return ToolTurn(tool_calls=[_call(name, **inp)], wants_tools=True)
+
+    db = SessionLocal()
+    try:
+        thread, draft, body = _draft_thread(db, "Route read", "chat-route-read")
+        blind = say(thread.id, "rewrite the end", wants("update_spec_draft", heading="End", body="blind"))
+        assert _TAIL not in shown[-1] and "Not shown in full: Middle, End." in shown[-1]
+        assert [e for e, _ in blind if e == "proposed_action"] == []
+        (refused,) = [d for e, d in blind if e == "tool_result"]
+        assert refused["is_error"] and "read_spec_section" in refused["content"]
+
+        read = say(thread.id, "read it, then rewrite the end",
+                   wants("read_spec_section", heading="End"),
+                   wants("update_spec_draft", heading="End", body="a new end"))
+        (got,) = [d for e, d in read if e == "tool_result"]
+        assert not got["is_error"] and _TAIL in got["content"]
+        (proposal,) = [d for e, d in read if e == "proposed_action"]
+        assert proposal["tool"] == "update_spec_draft" and proposal["summary"].endswith("the End section")
+        applied = client.post(f"/api/assistant/actions/{proposal['id']}/apply", headers=auth).json()
+        assert applied["status"] == "applied", applied
+        db.expire_all()
+        assert _text(db, draft) == body.replace(f"## End\n{_TAIL}", "## End\na new end")
+
+        # A new message is a new turn. What the last one read is not in this one's context.
+        say(thread.id, "read the middle", wants("read_spec_section", heading="Middle"))
+        after = say(thread.id, "now rewrite it", wants("update_spec_draft", heading="Middle", body="blind"))
+        assert [e for e, _ in after if e == "proposed_action"] == []
+        db.expire_all()
+        assert _MID_END in _text(db, draft)
     finally:
         db.close()
 
