@@ -3877,8 +3877,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     # Refused rather than silently demoted to a `note`. A demotion here would leave the
     # caller believing it had attested something and the item quietly unprovable — the
     # failure would surface much later, at a refusal nobody could explain.
-    evidence = (args.get("evidence") or []) if writes else []
-    if any(
+    evidence = args.get("evidence") or []
+    if writes and any(
             isinstance(e, dict) and e.get("adapter") == items_svc.OWNER_CLOSE_ADAPTER
             for e in evidence):
         # THE CALL (GRPH-1030). A gate-scoped key could otherwise mint `owner.close`
@@ -3892,7 +3892,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     attestations = [
         e for e in evidence
         if isinstance(e, dict) and items_svc.evidence_kind(e) == "attestation"
-    ]
+    ] if writes else []
     if writes and (args.get("head_commit") or attestations):
         if "gate" not in (key.scopes or []):
             # An attestation stays gate-only. A head_commit alone is the builder naming
