@@ -346,6 +346,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "readable.",
          "enforced", _src("app/services/projects.py", "refuse_if_archived"), "code",
          risk="standard"),
+    Rule("stack.snapshot_needs_write", "build", "Saving a Stack snapshot needs project write",
+         "Saving the current Stack map as the next version is done by a signed-in person who "
+         "can write the project, or by a project-write API key. A read-only caller is refused.",
+         "enforced", _src("app/routers/platform.py", "_require_stack_snapshot_write"), "code",
+         risk="standard"),
     Rule("project_links.write_membership", "plan",
          "A project link needs write membership on the target",
          "Creating or removing a link is refused, naming the project, when the person who "

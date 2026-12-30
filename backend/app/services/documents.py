@@ -85,12 +85,14 @@ A draft an approval already settled (it was locked, or it matched its base) is h
 The Stack map is a generated spec with the reserved slug `stack` (GRPH-3280, P156). Nobody
 edits it: `put_document` refuses that slug. `get_document` with slug `stack` returns the
 current Markdown export, including the gap lines an unmapped or stale map states at the top.
+A person or a project-write key saves the current map as the next snapshot (GRPH-3278).
 
 Absence is never reported as clean: an empty default search says drafts were excluded.
 """
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import uuid
 from itertools import zip_longest
@@ -106,6 +108,8 @@ from app.services import handles
 from app.services import prds as prd_svc
 from app.services import spec_alignment
 from app.spec_store import Unreadable
+
+logger = logging.getLogger("graphban.documents")
 
 KINDS = ("preamble", "set_constraints", "design_prompt", "design_review", "canvas", "reference",
          "contract", "system_spec")
@@ -1650,14 +1654,18 @@ def _refuse_stack_slug(slug: str) -> None:
 def stack_identity(exported: dict) -> str:
     """The identity of a Stack map for snapshots (GRPH-3278, P156): its boxes and
     connections only. Liveness, freshness, commit and provenance are left out — a box
-    briefly down is not a change of architecture."""
+    briefly down is not a change of architecture. A box or connection drawn only
+    because something is online now (`drawn_when_online`) is left out too: an agent
+    connecting or leaving is not a change of architecture."""
     import json
 
     boxes = sorted((str(b.get("id") or ""), str(b.get("label") or ""), str(b.get("kind") or ""))
-                   for b in exported.get("boxes") or [])
+                   for b in exported.get("boxes") or []
+                   if not b.get("drawn_when_online"))
     edges = sorted((str(e.get("from") or ""), str(e.get("to") or ""),
                     str(e.get("protocol") or ""), str(e.get("label") or ""))
-                   for e in exported.get("connections") or [])
+                   for e in exported.get("connections") or []
+                   if not e.get("drawn_when_online"))
     return content_hash(json.dumps({"boxes": boxes, "connections": edges}, sort_keys=True))
 
 
@@ -1670,7 +1678,7 @@ def snapshot_stack(db: Session, project_id: str, *, created_by: str,
     """
     from app.services import stack as stack_svc
 
-    exported = stack_svc.export_map(db, project_id)
+    exported = stack_svc.export_map(db, project_id, release_offline=False)
     identity = stack_identity(exported)
     rows = _spec_rows(db, project_id, STACK_SLUG)
     newest = rows[-1] if rows else None
@@ -1696,18 +1704,33 @@ def snapshot_stack(db: Session, project_id: str, *, created_by: str,
     return to_dict(doc)
 
 
+def _cites_local_stack(db: Session, prd: Prd) -> bool:
+    """True when the PRD cites this project's Stack map, including `@spec:<own tag>/stack`.
+
+    `_record_cited_specs` treats a project's own tag as local (GRPH-3264); a snapshot
+    on approval does the same. A citation of another project's map is not this map.
+    """
+    for token in citations_svc.spec_tokens(prd.body):
+        project_tag, slug, _version = citations_svc.parse_spec_token(token)
+        if slug != STACK_SLUG:
+            continue
+        if not project_tag:
+            return True
+        if prd_svc._project_by_tag(db, project_tag) == prd.project_id:
+            return True
+    return False
+
+
 def snapshot_for_approval(db: Session, prd: Prd) -> None:
     """A PRD that cites `@spec:stack` takes a snapshot when it is approved. Does not
     commit. A map that cannot be read leaves the approval alone: citing it pins nothing."""
-    from app.services import stack as stack_svc
-
-    if not any(citations_svc.parse_spec_token(t)[1:2] == (STACK_SLUG,)
-               and not citations_svc.parse_spec_token(t)[0]
-               for t in citations_svc.spec_tokens(prd.body)):
+    if not _cites_local_stack(db, prd):
         return
     try:
-        snapshot_stack(db, prd.project_id, created_by="system", commit=False)
-    except stack_svc.TopologyRefused:
+        with db.begin_nested():
+            snapshot_stack(db, prd.project_id, created_by="system", commit=False)
+    except Exception:  # noqa: BLE001 — approval must land even if the map cannot be built
+        logger.exception("stack snapshot failed during approval of %s", prd.id)
         return
 
 
