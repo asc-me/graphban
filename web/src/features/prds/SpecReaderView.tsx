@@ -690,10 +690,11 @@ export function IdeaActions({ doc, projectId, canAct }: { doc: SpecReferenceDocu
   async function accept() {
     setErr("");
     try {
-      await api.acceptSpec(projectId, doc.slug ?? "", commit.trim());
+      const out = await api.acceptSpec(projectId, doc.slug ?? "", commit.trim());
       qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
       qc.invalidateQueries({ queryKey: keys.specDocument(projectId, doc.id) });
       setAccepting(false);
+      navigate(`/prds/documents/${out.id}`);
     } catch (e) {
       setErr(errText(e));
     }
