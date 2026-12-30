@@ -227,10 +227,10 @@ def test_a_poll_that_blips_keeps_waiting_until_the_approval(world, monkeypatch):
     poll = world._pair_poll
     blips = iter([True, True])
 
-    def flaky(url, device):
+    def flaky(url, device, *, timeout):
         if next(blips, False):
             raise Unreachable("reset by peer")
-        return poll(url, device)
+        return poll(url, device, timeout=timeout)
     monkeypatch.setattr(server_mod, "pair_poll", flaky)
     assert _install() == 0
     assert world.setup_clients == ["R-paired"]
