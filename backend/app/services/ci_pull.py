@@ -64,6 +64,7 @@ from a fresh clock.
 """
 from __future__ import annotations
 
+import json
 import hashlib
 import logging
 import re
@@ -148,9 +149,23 @@ _timing_settled: set[str] = set()
 #: requests (the pull request, then its branch's workflow runs).
 REFUSED_FIRST_SECONDS = 3600.0
 REFUSED_MAX_SECONDS = 86400.0
+#: Answers that mean GitHub will not show this to the token. 410 and 451 are what a deleted or
+#: blocked repository answers (GRPH-3383): left out, such a pull request was asked every gap.
+REFUSED_STATUSES = (403, 404, 410, 451)
 #: Poll key -> its standing refusal. This process only, like the poll clock: a restart asks
 #: each refused pull request once more.
 _refused: dict[str, "_Refusal"] = {}
+#: GRPH-3383. The waits are also stored (`CiPullNote` rows keyed `refusal:<poll key>`), so a
+#: restart, another worker or a new leader keeps them. This process reads them once.
+REFUSAL_KEY_PREFIX = "refusal:"
+#: A stored wait nobody refreshed for this long is dropped when they are loaded.
+REFUSAL_KEEP = timedelta(days=3)
+_hydrated = False
+
+
+def _wall() -> float:
+    """Wall-clock seconds. Waits are stored on this clock; the loop runs on the monotonic one."""
+    return time.time()
 #: Poll key -> when it last read. One stray 404 on a pull request that was just readable is
 #: retried on the poll gap first, not after an hour.
 _read_at: dict[str, float] = {}
@@ -219,6 +234,8 @@ def refusal_clause(commits: list[str], db: Session | None = None, *,
         return "; ".join(dict.fromkeys(
             row.body for row in rows if row.key in pulls and row.body))
     for row in rows:
+        if row.key.startswith(REFUSAL_KEY_PREFIX):
+            continue  # a stored wait, not a sentence about a head (GRPH-3383)
         if row.key.startswith(flow_ci.READ_ERROR_PREFIX):
             continue  # a project's timing-read sentence, never a head's (GRPH-3036)
         sha = row.key.rsplit("@", 1)[-1]
@@ -247,9 +264,9 @@ def _carried_pull_keys(item, evidence=None) -> set[str]:
     return keys
 
 
-def reset_state() -> None:
-    """Forget poll times and the stored sentences. Tests, and a fresh process."""
-    global _backoff_until
+def forget_memory() -> None:
+    """A fresh process: everything this one remembers, but not the stored refusal waits."""
+    global _backoff_until, _hydrated
     with _lock:
         _backoff_until = 0.0
         _next_poll.clear()
@@ -260,6 +277,12 @@ def reset_state() -> None:
         _timing_settled.clear()
         _refused.clear()
         _read_at.clear()
+        _hydrated = False
+
+
+def reset_state() -> None:
+    """Forget poll times and the stored sentences. Tests, and a fresh process."""
+    forget_memory()
     from app.db import SessionLocal
 
     db = SessionLocal()
@@ -793,7 +816,7 @@ def _poll_merges(db: Session, clock: float) -> None:
             continue
         match = _GH_PR.search(fs.waited_pr_url(item) or "")
         if match is None:
-            _forget_refusal(note_key)
+            _forget_refusal(note_key, db)
         else:
             waits.held(note_key, [item], match.group(1), match.group(2))  # drops a stale one
     queue = _merge_queue(waiting, noted, clock)[:MERGE_LOOKS_PER_PASS]
@@ -1582,6 +1605,9 @@ def _fetch_check_runs(owner: str, repo: str, sha: str, token: str) -> _Fetched:
         if status == 404:
             return _Fetched(problem="the box could not read GitHub checks: GitHub answered 404",
                             refused=True)
+        if status in (410, 451):
+            return _Fetched(problem=f"the box could not read GitHub checks: GitHub answered {status}",
+                            refused=True, status=status)
         if status in (403, 429):
             if _rate_limited(status, headers, resp):
                 return _Fetched(
@@ -1962,7 +1988,7 @@ def _missing_checks(owner: str, repo: str, sha: str, token: str,
 
 def _cannot_read(fault: _Fetched) -> bool:
     """A 403 or a 404 that is not a rate limit: this token does not reach that route."""
-    return fault.status in (403, 404) and not fault.backoff
+    return fault.status in REFUSED_STATUSES and not fault.backoff
 
 
 def _pull_numbers(members: list) -> list[str]:
@@ -2064,7 +2090,7 @@ def _lookup_head(owner: str, repo: str, number: str, branch: str, url: str,
             return sha, None
         unshown = False
         refused = f"GET /pulls/{number} answered no head sha"
-    elif fault.stop or fault.backoff or fault.status not in (403, 404):
+    elif fault.stop or fault.backoff or fault.status not in REFUSED_STATUSES:
         # A rejected token or a spent budget is the answer, not a wrong route:
         # Actions would spend the same budget and report nothing it had read.
         return "", fault
@@ -2504,18 +2530,91 @@ def _mark_polled(key: str, clock: float) -> None:
 class _Refusal:
     """One poll key GitHub refused: how long it waits, and what was known when it was asked."""
 
-    def __init__(self, *, wait: float, until: float, known: frozenset, problem: str):
+    def __init__(self, *, wait: float, until: float, known: frozenset, problem: str,
+                 clock: float = 0.0):
+        self.clock = clock  # the pass clock it was set on; `_store` measures the wait from it
         self.wait = wait
         self.until = until
         self.known = known
         self.problem = problem
 
 
-def _forget_refusal(key: str) -> None:
-    """Drop the refusal of `key` and its poll time: it is due now."""
+def _forget_refusal(key: str, db: Session | None = None) -> None:
+    """Drop the refusal of `key` and its poll time: it is due now. With `db`, its stored
+    wait goes too."""
     with _lock:
-        _refused.pop(key, None)
+        had = _refused.pop(key, None) is not None
         _next_poll.pop(key, None)
+    if had and db is not None:
+        _unstore(db, key)
+
+
+def _unstore(db: Session, key: str) -> None:
+    try:
+        db.execute(delete(CiPullNote).where(CiPullNote.key == REFUSAL_KEY_PREFIX + key))
+        db.commit()
+    except Exception:  # noqa: BLE001 — a wait that stays stored only costs one read
+        db.rollback()
+        logger.warning("ci pull could not drop a stored wait", exc_info=True)
+
+
+def _store(db: Session, key: str, refusal: "_Refusal") -> None:
+    """Store the wait: when it ends on the wall clock, how long it was, the digests of what
+    was known, and the sentence. Never a token, and never what a token is made of."""
+    left = max(refusal.until - refusal.clock, 0.0)
+    body = json.dumps({"wait": refusal.wait, "until": _wall() + left,
+                       "known": sorted(refusal.known), "problem": refusal.problem})
+    try:
+        _upsert(db, REFUSAL_KEY_PREFIX + key, body)
+        db.commit()
+    except Exception:  # noqa: BLE001 — the wait still holds in memory
+        db.rollback()
+        logger.warning("ci pull could not store a wait", exc_info=True)
+
+
+def _hydrate(db: Session, clock: float) -> None:
+    """Load the stored waits once per process, onto this process's clock."""
+    global _hydrated
+    with _lock:
+        if _hydrated:
+            return
+        _hydrated = True
+    try:
+        rows = db.execute(select(CiPullNote.key, CiPullNote.body, CiPullNote.updated_at).where(
+            CiPullNote.key.like(f"{REFUSAL_KEY_PREFIX}%"))).all()
+    except Exception:  # noqa: BLE001 — without them this pass asks again, as it used to
+        db.rollback()
+        logger.warning("ci pull could not load stored waits", exc_info=True)
+        return
+    now = _wall()
+    old = utcnow() - REFUSAL_KEEP
+    stale: list[str] = []
+    for note_key, body, at in rows:
+        key = note_key[len(REFUSAL_KEY_PREFIX):]
+        try:
+            data = json.loads(body)
+            wait, until = float(data["wait"]), float(data["until"])
+            known = frozenset(str(k) for k in data["known"])
+            problem = str(data["problem"])
+        except (ValueError, TypeError, KeyError):
+            stale.append(note_key)
+            continue
+        if fs._aware(at) is not None and fs._aware(at) < old:
+            stale.append(note_key)
+            continue
+        ends = clock + (until - now)
+        with _lock:
+            if key in _refused:
+                continue
+            _refused[key] = _Refusal(wait=wait, until=ends, known=known, problem=problem,
+                                     clock=clock)
+            _next_poll[key] = max(_next_poll.get(key, 0.0), ends)
+    if stale:
+        try:
+            db.execute(delete(CiPullNote).where(CiPullNote.key.in_(stale)))
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
 
 
 def _just_linked(item) -> bool:
@@ -2532,6 +2631,7 @@ class _Waits:
         self.db = db
         self.clock = clock
         self._access: dict[tuple[str, str, str], str] = {}
+        _hydrate(db, clock)
 
     def held(self, key: str, items: list, owner: str, repo: str) -> str:
         """Why `key` is not asked about in this pass, or "" when no refusal holds it.
@@ -2543,7 +2643,7 @@ class _Waits:
         if refusal is None:
             return ""
         if not self._facts(items, owner, repo) <= refusal.known:
-            _forget_refusal(key)
+            _forget_refusal(key, self.db)
             return ""
         return refusal.problem if self.clock < refusal.until else ""
 
@@ -2561,9 +2661,11 @@ class _Waits:
             wait = max(gap, 0.0 if soon else REFUSED_FIRST_SECONDS,
                        last.wait * 2 if last is not None else 0.0)
             wait = min(wait, max(gap, REFUSED_MAX_SECONDS))
-            _refused[key] = _Refusal(wait=wait, until=self.clock + wait, known=known,
-                                     problem=problem)
+            refusal = _Refusal(wait=wait, until=self.clock + wait, known=known,
+                               problem=problem, clock=self.clock)
+            _refused[key] = refusal
             _next_poll[key] = self.clock + wait
+        _store(self.db, key, refusal)
 
     def follow(self, key: str, other: str, items: list, owner: str, repo: str) -> None:
         """Hold `key` for exactly as long as `other` is held."""
@@ -2572,15 +2674,19 @@ class _Waits:
             lead = _refused.get(other)
             if lead is None:
                 return
-            _refused[key] = _Refusal(wait=lead.wait, until=lead.until, known=known,
-                                     problem=lead.problem)
+            refusal = _Refusal(wait=lead.wait, until=lead.until, known=known,
+                               problem=lead.problem, clock=lead.clock)
+            _refused[key] = refusal
             _next_poll[key] = lead.until
+        _store(self.db, key, refusal)
 
     def read(self, key: str) -> None:
         """GitHub answered for `key`: the next refusal starts from the first wait."""
         with _lock:
-            _refused.pop(key, None)
+            had = _refused.pop(key, None) is not None
             _read_at[key] = self.clock
+        if had:
+            _unstore(self.db, key)
 
     def _facts(self, items: list, owner: str, repo: str) -> frozenset:
         """What could change GitHub's answer: each item's head, branch and pull requests, and
@@ -2592,7 +2698,7 @@ class _Waits:
             facts.update(("pull", item.id, pull) for pull in _carried_pull_keys(item))
             facts.add(("access", item.id, self._access_of(str(item.project_id or ""),
                                                           owner, repo)))
-        return frozenset(facts)
+        return frozenset(hashlib.sha256(repr(f).encode()).hexdigest()[:16] for f in facts)
 
     def _access_of(self, project_id: str, owner: str, repo: str) -> str:
         """A digest of where the repository's token comes from (`_github_token`), never of a
