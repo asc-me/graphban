@@ -317,9 +317,13 @@ class MetadataDocumentsIn(BaseModel):
     on: bool
 
 
-def _operator(user: User = Depends(get_current_user)) -> User:
+def _operator(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> User:
     if settings.hosted_mode:
         raise HTTPException(404, "MCP sign-in settings are a self-hosted feature")
+    from app.services import code_sync
+
+    if not code_sync.is_box_admin(db, user):
+        raise HTTPException(403, "Only the admin of this box can change its box-wide settings.")
     return user
 
 

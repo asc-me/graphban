@@ -14,15 +14,19 @@ from app.config import settings
 from app.db import get_db
 from app.models import User
 from app.security.deps import get_current_user
-from app.services import mcp_signin, tls_byo, tls_ca, tls_names
+from app.services import code_sync, mcp_signin, tls_byo, tls_ca, tls_names
 
 router = APIRouter(prefix="/https", tags=["https"])
 
+BOX_ADMIN_ONLY = "Only the admin of this box can change its box-wide settings."
 
-def _operator(user: User = Depends(get_current_user)) -> User:
+
+def _operator(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> User:
     if settings.hosted_mode:
         raise HTTPException(404, "the box certificate is a self-hosted feature; a hosted "
                                  "deployment's operator manages its certificates")
+    if not code_sync.is_box_admin(db, user):
+        raise HTTPException(403, BOX_ADMIN_ONLY)
     return user
 
 
@@ -95,6 +99,8 @@ def _status(db: Session) -> dict:
 
 @router.get("")
 def https_status(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    if not settings.hosted_mode and not code_sync.is_box_admin(db, user):
+        raise HTTPException(403, BOX_ADMIN_ONLY)
     return _status(db)
 
 
