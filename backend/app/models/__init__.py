@@ -3113,6 +3113,27 @@ class SpecPublish(Base):
         DateTime(timezone=True), nullable=True)
 
 
+class SpecReview(Base):
+    """A security review of one system spec version at one code commit (GRPH-3470, P165).
+
+    A record, not spec text: an approved version is locked and a review can come later, so
+    recording one never makes a spec version. `sound` and `not_checked` are both required
+    and non-empty — a review never reads as "secure" without saying what it left unread."""
+
+    __tablename__ = "spec_reviews"
+    __table_args__ = (Index("ix_spec_reviews_spec", "project_id", "slug"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(String)
+    slug: Mapped[str] = mapped_column(String)
+    spec_version: Mapped[str] = mapped_column(String)
+    commit: Mapped[str] = mapped_column(String)
+    reviewer: Mapped[str] = mapped_column(String, default="", server_default="")
+    sound: Mapped[list] = mapped_column(JSON)
+    not_checked: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class RemoteSpec(Base):
     """A spec whose home is ANOTHER deployment, as last read from the console (GRPH-1677).
 

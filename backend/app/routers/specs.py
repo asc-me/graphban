@@ -20,6 +20,7 @@ from app.services import design_sets as design_svc
 from app.services import diagram_edit as diagram_svc
 from app.services import documents as docs_svc
 from app.services import prds as prd_svc
+from app.services import spec_reviews as reviews_svc
 from app.services import specs as specs_svc
 
 router = APIRouter(prefix="/specs", tags=["specs"])
@@ -282,3 +283,28 @@ def compile_prompts(set_id: str, body: CompileIn, db: Session = Depends(get_db),
     _call(design_svc.compile_prompts, db, pid, set_id, screen=body.screen,
           actor=f"user:{user.id}")
     return specs_svc.design_set_view(db, pid, set_id)
+
+
+class ReviewIn(BaseModel):
+    project_id: str
+    commit: str
+    sound: list[str] = []
+    not_checked: list[str] = []
+
+
+@router.get("/{slug}/security-review")
+def get_security_review(slug: str, project_id: str, db: Session = Depends(get_db),
+                        user: User = Depends(get_current_user)):
+    """The spec's Security review section (GRPH-3470)."""
+    authz.require_readable(db, user.id, project_id)
+    return _call(reviews_svc.security_review, db, project_id=project_id, slug=slug)
+
+
+@router.post("/{slug}/security-review")
+def record_security_review(slug: str, body: ReviewIn, db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """Record a review. Refused without both a sound list and a not-checked list."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(reviews_svc.record_review, db, project_id=body.project_id, slug=slug,
+                 commit=body.commit, sound=body.sound, not_checked=body.not_checked,
+                 reviewer=f"user:{user.id}")
