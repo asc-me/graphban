@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   putLinkContract: vi.fn(),
   startFlow: vi.fn(),
   putIdea: vi.fn(),
+  myMemberships: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -529,5 +530,37 @@ describe("idea board positions (GRPH-3256)", () => {
     drag(board.querySelector('[data-shape-id="n1"]')!);
     expect(board.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("60");
     expect(mocks.putIdea).not.toHaveBeenCalled();
+  }, 20000);
+});
+
+describe("type menu (GRPH-3272)", () => {
+  const FLOW = ["```mermaid", "flowchart TD", "  %% type: logic-flow", "  A --> B", "```"].join("\n");
+  const spec = (over: Record<string, unknown> = {}) => reference({
+    id: "DOC-S", kind: "system_spec", status: "idea", slug: "auth", spec_version: "0.1", title: "Auth",
+    body: FLOW, sections: [],
+    history: [{ id: "DOC-S", version: 1, content_hash: H("b"), created_by: "key:Dana", current: true }],
+    ...over,
+  });
+
+  it("offers User flow, refuses Data model with a reason, and retags on change", async () => {
+    mocks.specDocument.mockResolvedValue(spec());
+    mocks.putIdea.mockReturnValue(new Promise(() => {}));
+    show("/prds/documents/DOC-S");
+    const menu = await screen.findByTestId("type-menu");
+    const select = within(menu).getByRole("combobox", { name: "Diagram type" });
+    expect(within(select).getByRole("option", { name: "User flow" })).not.toBeDisabled();
+    expect(within(select).getByRole("option", { name: "Data model" })).toBeDisabled();
+    expect(within(menu).getByTestId("type-menu-why")).toHaveTextContent(/Data model cannot be drawn as a flowchart/);
+    await userEvent.selectOptions(select, "user-flow");
+    expect(mocks.putIdea.mock.calls[0][1].body).toContain("%% type: user-flow");
+    expect(mocks.putIdea.mock.calls[0][1].body).not.toContain("logic-flow");
+  }, 20000);
+
+  it("is off on a locked version", async () => {
+    mocks.specDocument.mockResolvedValue(spec({ status: "approved", spec_version: "1.0" }));
+    show("/prds/documents/DOC-S");
+    const menu = await screen.findByTestId("type-menu");
+    expect(within(menu).getByRole("combobox", { name: "Diagram type" })).toBeDisabled();
+    expect(within(menu).getByTestId("type-menu-locked")).toBeInTheDocument();
   }, 20000);
 });
