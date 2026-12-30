@@ -382,26 +382,27 @@ describe("Live board", () => {
     expect(boardEl.queryByText("unrecorded")).not.toBeInTheDocument();
   });
 
-  it("shows offline agents faded and states truncation as N of M", async () => {
+  it("states truncation as N of M online agents, and role chips count online agents only", async () => {
     board = emptyBoard({
       truncated: true,
-      total_agents: 40,
+      online_truncated: true,
+      total_agents: 400,
+      online_agents: 40,
+      by_role: { planner: 300, worker: 100, reviewer: 0, "all-in-one": 0 },
+      online_by_role: { planner: 1, worker: 39, reviewer: 0, "all-in-one": 0 },
       users: [user({
-        online: 0,
-        agents: [agent({ state: "offline", file_state: "offline", label: "gone-one" })],
+        online: 1,
+        agents: [agent({ label: "live-one" })],
       })],
       user_counts: [
-        { user_id: "u_blair", label: "Blair", online: 0, total: 1 },
+        { user_id: "u_blair", label: "Blair", online: 40, total: 400 },
       ],
     });
     renderLive();
-    expect(await screen.findByText(/Showing .* of 40 agents/)).toBeInTheDocument();
-    // An offline agent holding nothing sits behind the stated count (GRPH-708); once shown
-    // it is faded, never hidden (D12).
-    const boardEl = await agentBoard();
-    fireEvent.click(boardEl.getByRole("button", { name: /1 offline agent holding nothing/ }));
-    const gone = boardEl.getByText("gone-one");
-    expect(gone.closest("div[class*='opacity']")).toBeTruthy();
+    expect(await screen.findByText(/Showing 1 of 40 online agents/)).toBeInTheDocument();
+    expect(screen.getByText("39 worker")).toBeInTheDocument();
+    expect(screen.queryByText(/300 planner/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/reviewer/)).not.toBeInTheDocument();
   });
 
   it("shows an offline agent behind the toggle faded, not hidden (D12, GRPH-3408)", async () => {
@@ -465,6 +466,7 @@ describe("Live board", () => {
     board = emptyBoard({
       total_agents: 1,
       by_role: { worker: 1, planner: 0, reviewer: 0, "all-in-one": 0 },
+      online_by_role: { worker: 1, planner: 0, reviewer: 0, "all-in-one": 0 },
       users: [user({
         agents: [agent({
           file_state: "unreserved",

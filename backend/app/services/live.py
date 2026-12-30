@@ -466,6 +466,7 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         a["id"]: {h["stage"] for h in a["holdings"] if h.get("stage")}
         for a in annotated if _is_online(a["state"])})
     by_role_all = _by_role(annotated)
+    online_by_role = _by_role([a for a in annotated if _is_online(a["state"])])
 
     groups: dict = {}
     for a in annotated:
@@ -506,6 +507,8 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         by_role_census = {r: 0 for r in fleet_svc.ROLES}
         by_role_census[fleet_svc.ALL_IN_ONE] = 0
         total_agents = online_agents = 0
+        online_by_role = {r: 0 for r in fleet_svc.ROLES}
+        online_by_role[fleet_svc.ALL_IN_ONE] = 0
         for user_id, role, off, n in census["rows"]:
             user = users.get(user_id) if user_id else None
             meta = _user_meta(user, _handle(user))
@@ -516,10 +519,11 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
                 groups[meta["user_id"]] = g
             g["total"] += n
             total_agents += n
+            role = fleet_svc._resolve_stored_role(role) or fleet_svc.ALL_IN_ONE
             if not off:
                 g["online"] += n
                 online_agents += n
-            role = fleet_svc._resolve_stored_role(role) or fleet_svc.ALL_IN_ONE
+                online_by_role[role] = online_by_role.get(role, 0) + n
             by_role_census[role] = by_role_census.get(role, 0) + n
     for g in groups.values():
         g["agents"] = _sort_agents(g["agents"])
@@ -552,11 +556,13 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
     remaining = cap
     users_out = []
     payload_agents = 0
+    payload_online = 0
     for uid in keep:
         g = groups[uid]
         take = g["agents"][:max(remaining, 0)]
         remaining -= len(take)
         payload_agents += len(take)
+        payload_online += sum(1 for a in take if _is_online(a["state"]))
         users_out.append({
             "user_id": g["user_id"],
             "label": g["label"],
@@ -580,6 +586,10 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         "online_agents": online_agents,
         "unattributed_count": unattributed_count,
         "by_role": by_role_all,
+        # Online agents only; sums to `online_agents`. The Live header's role chips read it.
+        "online_by_role": online_by_role,
+        # True only when the cap left an online agent out of the payload.
+        "online_truncated": sum(groups[uid]["online"] for uid in keep) > payload_online,
         "roles": list(fleet_svc.ROLES),
         "window_seconds": window,
         "retention_days": calls_svc.retention_days(),

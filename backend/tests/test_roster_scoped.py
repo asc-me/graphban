@@ -206,6 +206,10 @@ def _strip_p144(board):
     assert isinstance(board.pop("held"), list)
     # GRPH-3121: items done since the UTC day began; test_live.py covers its values.
     assert set(board.pop("done_today")) == {"count", "since", "timezone"}
+    # GRPH-3405: online-only role counts and the online cap flag; test_live.py covers values.
+    ob = board.pop("online_by_role")
+    assert sum(ob.values()) == board["online_agents"]
+    assert isinstance(board.pop("online_truncated"), bool)
     for u in board["users"]:
         for a in u["agents"]:
             for k in _P144_AGENT:

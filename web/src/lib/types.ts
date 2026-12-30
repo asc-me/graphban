@@ -3650,6 +3650,10 @@ export interface LiveBoard {
   online_agents: number;
   unattributed_count: number;
   by_role: Record<string, number>;
+  /** Online agents only, by role; sums to `online_agents`. Absent on an older server. */
+  online_by_role?: Record<string, number>;
+  /** True only when the agent cap left an online agent out of the payload. */
+  online_truncated?: boolean;
   roles: string[];
   window_seconds: number;
   retention_days: number;

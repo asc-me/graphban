@@ -191,7 +191,10 @@ export function LiveView() {
   const kpis = board ? computeKpis(board, flat) : null;
   const planners = shown.filter(({ agent }) => agent.role === "planner").map(({ agent }) => agent);
 
-  const payloadAgents = board?.users.reduce((n, u) => n + u.agents.length, 0) ?? 0;
+  const onlineListed = online.length;
+  const onlineTotal = user
+    ? (board?.users.reduce((n, u) => n + u.online, 0) ?? 0)
+    : (board?.online_agents ?? 0);
   const censusTotal = board?.user_counts.reduce((n, c) => n + c.total, 0) ?? 0;
 
   function togglePause() {
@@ -213,7 +216,7 @@ export function LiveView() {
               </span>
             )}
             {board ? (
-              <RoleCounts byRole={board.by_role ?? {}} roles={board.roles ?? []} />
+              <RoleCounts byRole={board.online_by_role ?? {}} roles={board.roles ?? []} />
             ) : (
               <div className="h-5 w-24 animate-pulse rounded-md bg-surface-3" aria-hidden />
             )}
@@ -244,12 +247,12 @@ export function LiveView() {
         }
       />
 
-      {board?.truncated && (
+      {view === "agents" && board?.online_truncated && (
         <div
           role="status"
           className="flex-none border-b border-st-review/30 bg-st-review/[0.06] px-5 py-2 font-mono text-small text-st-review"
         >
-          Showing {formatCount(payloadAgents)} of {formatCount(board.total_agents)} agents
+          Showing {formatCount(onlineListed)} of {formatCount(onlineTotal)} online agents
         </div>
       )}
 
