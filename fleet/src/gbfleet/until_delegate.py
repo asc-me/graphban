@@ -111,6 +111,26 @@ def _lane_spent(wave: Wave, name: str) -> bool:
     return wave.adapters.is_dead(name) or name in wave.vendor_out
 
 
+def _policy_allows(policy, harness: str, model: str = "", matrix=None) -> bool:
+    """True when the project's hard policy does not forbid this harness (GRPH-3357).
+
+    `allowed_harnesses` is a name check. `local_only` needs a matrix row for the lane:
+    a matching row that is not local is refused; with no matrix the lane is left as the
+    operator configured it, because locality was not measured.
+    """
+    if policy is None:
+        return True
+    allowed = tuple(getattr(policy, "allowed_harnesses", ()) or ())
+    if allowed and harness not in allowed:
+        return False
+    if getattr(policy, "local_only", False) and matrix is not None:
+        rows = [r for r in matrix.rows
+                if r.harness == harness and (not model or not r.model or r.model == model)]
+        if rows and not any(r.local for r in rows):
+            return False
+    return True
+
+
 def _configured_adapters(adapter: str, tiers: TierTable | None) -> list[str]:
     """The adapters the operator named for this drain: `--tier` lanes, then `--adapter`."""
     lanes = sorted(tiers.lanes.items()) if tiers is not None else []
@@ -118,17 +138,21 @@ def _configured_adapters(adapter: str, tiers: TierTable | None) -> list[str]:
 
 
 def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
-               tiers: TierTable | None, launch_for, launch_factory, model: str = ""):
+               tiers: TierTable | None, launch_for, launch_factory, model: str = "",
+               policy=None, matrix=None):
     """`(factory, chosen)` on a lane this run can still use (GRPH-2118, GRPH-3357).
 
     `chosen` itself when its adapter is neither dead nor out of quota. Otherwise the first
     other configured lane that is neither: the `--tier` lanes in name order, then the run's
     own `--adapter`. A build child and a review child fall back the same way — the other
     tier's adapter is still an adapter the operator configured for this drain, and a worker
-    seat builds and reviews alike.
+    seat builds and reviews alike. A fallback the project's policy forbids is skipped, the
+    same way a spent or dead lane is: the operator's pin does not outrank `allowed_harnesses`
+    or `local_only`.
 
     With no usable lane, a lane that is out of quota but not dead is returned, so the spawn
-    ends `capacity` with the vendor's words. None only when every one is dead.
+    ends `capacity` with the vendor's words. None only when every remaining lane is dead
+    or forbidden.
     """
     if not _lane_spent(wave, chosen[0]):
         return factory, chosen
@@ -145,13 +169,17 @@ def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
         return (launch_for(lane.adapter, lane.model, **lane.launch_kwargs()),
                 (lane.adapter, lane.model, lane.effort))
 
+    def _ok(name, lane) -> bool:
+        picked_model = model if lane is None else lane.model
+        return _policy_allows(policy, name, picked_model, matrix)
+
     for name, lane in others:
-        if not _lane_spent(wave, name):
+        if not _lane_spent(wave, name) and _ok(name, lane):
             return _built(name, lane)
     if not wave.adapters.is_dead(chosen[0]):
         return factory, chosen
     for name, lane in others:
-        if not wave.adapters.is_dead(name):
+        if not wave.adapters.is_dead(name) and _ok(name, lane):
             return _built(name, lane)
     return None
 
@@ -2115,18 +2143,21 @@ def _block_ready(planner: Graphban, item_id: str, details: dict) -> "block_mod.B
     return block_mod.with_bounce(block, details)
 
 
-def block_lane(chosen: tuple, factory, *, wave: Wave, tiers: TierTable | None, launch_for):
+def block_lane(chosen: tuple, factory, *, wave: Wave, tiers: TierTable | None, launch_for,
+               policy=None, matrix=None):
     """`(factory, chosen)` for a block parent whose adapter may be dead, or None.
 
     `_live_lane` falls back to any configured lane. A block parent falls back only to
-    another lane at frontier or above; with none, it is not spawned.
+    another lane at frontier or above; with none, it is not spawned. Policy still filters
+    those lanes (GRPH-3357).
     """
     if not _lane_spent(wave, chosen[0]):
         return factory, chosen
     high = {n: lane for n, lane in (tiers.lanes if tiers is not None else {}).items()
             if n in block_mod.PARENT_TIERS}
     return _live_lane(wave, chosen, factory, adapter="", tiers=TierTable(lanes=high),
-                      launch_for=launch_for, launch_factory=factory)
+                      launch_for=launch_for, launch_factory=factory,
+                      policy=policy, matrix=matrix)
 
 
 def _reach_of(details: dict) -> str:

@@ -1723,7 +1723,8 @@ def _loop(
         # doing: `review-unsigned` or `spawn_failed` would send the operator to the items.
         if code != 0 and wave.adapters.dead and _live_lane(
                 wave, (adapter, model), launch_factory, adapter=adapter, model=model,
-                tiers=tiers, launch_for=launch_for, launch_factory=launch_factory) is None:
+                tiers=tiers, launch_for=launch_for, launch_factory=launch_factory,
+                policy=policy, matrix=matrix) is None:
             reason = outcome_mod.ADAPTER_DEAD
         if drain is not None and reason != "config":
             # GRPH-2399. A run that stops still asks every scope, so a scope that finished
@@ -2072,11 +2073,12 @@ def _loop(
         (GRPH-3357), in the dead-adapter order; None when none is left. A block parent
         moves only to another lane at frontier or above."""
         if seat.block is not None:
-            got = block_lane(chosen, factory, wave=wave, tiers=tiers, launch_for=launch_for)
+            got = block_lane(chosen, factory, wave=wave, tiers=tiers, launch_for=launch_for,
+                             policy=policy, matrix=matrix)
         else:
             got = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
                              tiers=tiers, launch_for=launch_for,
-                             launch_factory=launch_factory)
+                             launch_factory=launch_factory, policy=policy, matrix=matrix)
         if got is None or got[1][0] in wave.vendor_out or wave.adapters.is_dead(got[1][0]):
             return None
         return got
@@ -3004,7 +3006,7 @@ def _loop(
                 # GRPH-2118. Never spawn on an adapter this run called dead.
                 if block is not None:
                     live_lane = block_lane(chosen, factory, wave=wave, tiers=tiers,
-                                           launch_for=launch_for)
+                                           launch_for=launch_for, policy=policy, matrix=matrix)
                     if live_lane is None:
                         # This item cannot be staffed; the run's plain items still can.
                         gone = gone or (f"{chosen[0]} is dead this run and no other lane at "
@@ -3013,7 +3015,8 @@ def _loop(
                 else:
                     live_lane = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
                                            tiers=tiers, launch_for=launch_for,
-                                           launch_factory=launch_factory)
+                                           launch_factory=launch_factory,
+                                           policy=policy, matrix=matrix)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -3097,7 +3100,8 @@ def _loop(
                 # GRPH-2118. Never spawn on an adapter this run called dead.
                 live_lane = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
                                        tiers=tiers, launch_for=launch_for,
-                                       launch_factory=launch_factory)
+                                       launch_factory=launch_factory,
+                                       policy=policy, matrix=matrix)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -3255,7 +3259,8 @@ def _loop(
             # GRPH-2118. A dead review adapter falls back to another configured lane.
             review_lane = _live_lane(wave, (adapter, model), launch_factory, adapter=adapter,
                                      model=model, tiers=tiers, launch_for=launch_for,
-                                     launch_factory=launch_factory)
+                                     launch_factory=launch_factory,
+                                     policy=policy, matrix=matrix)
             if review_lane is None:
                 return _leave(outcome_mod.ADAPTER_DEAD, 1, review=reviews, waits=waits,
                               outside=outside)
