@@ -23,7 +23,7 @@ from app.services import assistant_tools as at
 from app.services import diagram_edit
 from app.services import events as events_svc
 
-_REVERTIBLE = {"update_item", "update_prd", "grill_apply", "edit_diagram"}  # prior_value can be re-applied
+_REVERTIBLE = {"update_item", "update_prd", "grill_apply", "edit_diagram", "update_spec_draft"}  # prior_value can be re-applied
 
 
 def _ctx(db: Session, thread: AssistantThread, user_id: str, defer=None) -> at.ToolContext:
@@ -148,7 +148,7 @@ def revert(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropo
     if action.tool == "grill_apply":
         revert_tool = "update_prd"
     elif action.tool == "edit_diagram":
-        revert_tool = "update_prd" if thread.entity_type == "prd" else "update_item"
+        revert_tool = {"prd": "update_prd", "document": "update_spec_draft"}.get(thread.entity_type, "update_item")
     else:
         revert_tool = action.tool
     result = at.dispatch(ctx, ToolCall(id=action.id, name=revert_tool, input=action.prior_value))
@@ -190,6 +190,12 @@ def _capture_prior(db: Session, ctx: at.ToolContext, action: AssistantProposedAc
         prd = db.get(Prd, ctx.entity_id)
         if prd:
             return {"body": prd.body}
+    elif action.tool == "update_spec_draft" or (action.tool == "edit_diagram" and ctx.entity_type == "document"):
+        from app.services import diagram_edit
+
+        body = diagram_edit.load_body(db, "document", ctx.entity_id)
+        if body is not None:
+            return {"body": body}
     elif action.tool == "edit_diagram":
         if ctx.entity_type == "prd":
             prd = db.get(Prd, ctx.entity_id)
@@ -207,6 +213,8 @@ def _summarize(thread: AssistantThread, call: ToolCall) -> str:
     if call.name == "update_item":
         changes = ", ".join(f"{k}={v!r}" for k, v in args.items())
         return f"Update {thread.entity_id}: {changes}"
+    if call.name == "update_spec_draft":
+        return f"Update spec draft {thread.entity_id}: text"
     if call.name == "update_prd":
         return f"Update PRD {thread.entity_id}: {', '.join(args)}"
     if call.name == "create_item":

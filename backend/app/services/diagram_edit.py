@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import Item, Prd
+from app.models import Document, Item, Prd
 
 _KINDS = frozenset({"rectangle", "ellipse", "diamond", "text", "freehand"})
 _ID = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -47,6 +47,22 @@ class _Fence:
     closed: bool
 
 
+def draft_head(db: Session, doc_id: str) -> Document | None:
+    """The newest draft of the spec line this draft row belongs to (same PRD, same slug).
+    Each approved edit saves a new version row, so a chat opened on an older row still
+    edits the draft on screen's line, never a stale copy."""
+    from sqlalchemy import select
+
+    doc = db.get(Document, doc_id)
+    if doc is None or doc.status != "draft" or not doc.prd_id:
+        return doc
+    newest = db.scalars(select(Document).where(
+        Document.project_id == doc.project_id, Document.kind == doc.kind,
+        Document.slug == doc.slug, Document.prd_id == doc.prd_id,
+        Document.status == "draft").order_by(Document.version.desc())).first()
+    return newest or doc
+
+
 def load_body(db: Session, entity_type: str, entity_id: str) -> str | None:
     """The text a diagram lives in. None means the entity is not there; '' means it is,
     and it has no body. Those are different: an empty body can gain a diagram."""
@@ -56,6 +72,11 @@ def load_body(db: Session, entity_type: str, entity_id: str) -> str | None:
     if entity_type == "item":
         item = db.get(Item, entity_id)
         return None if item is None else (item.description or "")
+    if entity_type == "document":
+        from app.services import documents as docs_svc
+
+        doc = draft_head(db, entity_id)
+        return None if doc is None else docs_svc.body_text(doc)
     return None
 
 
@@ -92,7 +113,7 @@ def plan(body: str, args: dict | None) -> Plan | str:
 def plan_for(db: Session, entity_type: str, entity_id: str, args: dict | None) -> Plan | str:
     text = load_body(db, entity_type, entity_id)
     if text is None:
-        kind = "prd" if entity_type == "prd" else "item"
+        kind = {"prd": "prd", "document": "spec draft"}.get(entity_type, "item")
         return f"{kind} not found: {entity_id}"
     return plan(text, args)
 
@@ -104,6 +125,12 @@ def approved_refusal(db: Session, entity_type: str, entity_id: str) -> str | Non
     still must not write the diagram, and the reply names `request_rebaseline` — the
     action that re-opens the grill — rather than editing a draft copy of the baseline.
     """
+    if entity_type == "document":
+        doc = draft_head(db, entity_id)
+        if doc is None or doc.status == "draft":
+            return None
+        return (f"{entity_id} is not a draft ({doc.status}): its text is not edited here, "
+                f"so the change was refused and the document is unchanged.")
     if entity_type != "prd":
         return None
     prd = db.get(Prd, entity_id)

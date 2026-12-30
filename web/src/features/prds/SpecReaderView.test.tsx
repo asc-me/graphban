@@ -24,6 +24,12 @@ const mocks = vi.hoisted(() => ({
   myMemberships: vi.fn(),
 }));
 
+vi.mock("@/features/assistant/AssistantPanel", () => ({
+  AssistantPanel: (p: { entityType: string; entityId: string }) => (
+    <div data-testid="assistant-target">{p.entityType}:{p.entityId}</div>
+  ),
+}));
+
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
   api: {
@@ -206,6 +212,25 @@ describe("system spec lifecycle (GRPH-3261)", () => {
     expect(screen.getByTestId("spec-lifecycle")).toHaveTextContent("idea");
     expect(screen.getByTestId("reference-version")).toHaveTextContent("0.2");
     expect(screen.getByTestId("reference-note")).toHaveTextContent("Idea. Agents never build from an idea.");
+  });
+
+  it("a draft's chat editor targets the draft document, not the PRD (GRPH-3389)", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({
+      status: "draft", spec_version: "1.1", prd_id: "GRPH-P9",
+      history: [{ id: "DOC-2", version: 2, content_hash: H("b"), created_by: "key:Dana", current: true, status: "draft", spec_version: "1.1" }],
+    }));
+    show("/prds/documents/DOC-2");
+    await screen.findByTestId("reference-reader");
+    await userEvent.click(screen.getByText("chat"));
+    expect(screen.getByTestId("assistant-target")).toHaveTextContent("document:DOC-2");
+    expect(screen.getByTestId("assistant-target")).not.toHaveTextContent("GRPH-P9");
+  });
+
+  it("a locked version offers no chat tab", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({ status: "approved", spec_version: "1.0", prd_id: "GRPH-P9" }));
+    show("/prds/documents/DOC-2");
+    await screen.findByTestId("reference-reader");
+    expect(screen.queryByText("chat")).toBeNull();
   });
 
   it("reads a draft as a draft, names its PRD, and says it locks on approval", async () => {

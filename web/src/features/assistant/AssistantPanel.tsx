@@ -85,11 +85,14 @@ export function AssistantPanel({
   entityId,
   projectId,
   entityTags = [],
+  onApplied,
 }: {
-  entityType: "item" | "prd";
+  entityType: "item" | "prd" | "document";
   entityId: string;
   projectId: string;
   entityTags?: string[];
+  /** Called after the person approves and the write lands (a spec draft saves a new version). */
+  onApplied?: () => void;
 }) {
   const [threadId, setThreadId] = React.useState<string | null>(null);
   const [messages, setMessages] = React.useState<Msg[]>([]);
@@ -132,7 +135,7 @@ export function AssistantPanel({
     return t.id;
   }
 
-  const intents = entityType === "prd"
+  const intents = entityType === "prd" || entityType === "document"
     ? INTENTS.prd
     : entityTags.map((t) => t.toLowerCase()).includes("bug") ? INTENTS.bug : INTENTS.ticket;
 
@@ -168,6 +171,7 @@ export function AssistantPanel({
       && result.includes("request_rebaseline")
       ? result
       : "";
+    if (approve && res.status === "applied") onApplied?.();
     setMessages((m) => m.map((msg, i) => i !== mi ? msg : {
       ...msg,
       proposed: msg.proposed.map((p, j) => j !== pi ? p : {
@@ -211,7 +215,7 @@ export function AssistantPanel({
         {messages.length === 0 && (
           <div className="mt-6 text-center">
             <p className="text-body text-faint">
-              Brainstorm or review this {entityType}. The assistant can propose changes — you approve them.
+              Brainstorm or review this {entityType === "document" ? "spec draft" : entityType}. The assistant can propose changes — you approve them.
             </p>
             <div className="mt-3 flex flex-wrap justify-center gap-1.5">
               {intents.map(([label, prompt]) => (
@@ -278,7 +282,7 @@ export function AssistantPanel({
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
           rows={2}
-          placeholder={`Ask about this ${entityType}, or propose a change…`}
+          placeholder={`Ask about this ${entityType === "document" ? "spec draft" : entityType}, or propose a change…`}
           className="min-h-0 flex-1 resize-none rounded-[10px] border border-control bg-surface-2 px-3 py-2 text-body text-fg-2 outline-none focus:border-control-hover"
         />
         <button

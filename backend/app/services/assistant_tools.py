@@ -36,7 +36,7 @@ class ToolContext:
     db: Session
     user_id: str
     project_id: str
-    entity_type: str  # item | prd
+    entity_type: str  # item | prd | document (a spec draft)
     entity_id: str
     thread_id: str = ""  # set for tools that read the conversation itself (grill_apply)
     # Schedules the model calls a completion triggers; None runs them inline (GRPH-3080).
@@ -91,6 +91,30 @@ def _create_item(ctx: ToolContext, inp: dict) -> str:
     return f"created {item.id}: {item.title}"
 
 
+def _write_draft(ctx: ToolContext, body: str, what: str) -> str:
+    """Save `body` as the next version of the spec draft this thread is about. The PRD
+    body is never touched; a stale or locked draft is refused by put_draft and raises."""
+    from app.services import diagram_edit
+    from app.services import documents as docs_svc
+
+    doc = diagram_edit.draft_head(ctx.db, ctx.entity_id)
+    if doc is None or doc.kind != "system_spec" or not doc.prd_id:
+        raise ValueError(f"spec draft not found: {ctx.entity_id}")
+    if doc.status != docs_svc.DRAFT:
+        raise ValueError(f"{ctx.entity_id} is not a draft; its text is not edited here")
+    out = docs_svc.put_draft(
+        ctx.db, project_id=doc.project_id, body=body, title=doc.title, slug=doc.slug,
+        prd_id=doc.prd_id, created_by=f"user:{ctx.user_id}", base=docs_svc.spec_label(doc))
+    return f"updated {what} in spec draft {out.get('spec_version') or ctx.entity_id}"
+
+
+def _update_spec_draft(ctx: ToolContext, inp: dict) -> str:
+    body = inp.get("body")
+    if not isinstance(body, str):
+        return "body is required"
+    return _write_draft(ctx, body, "the text")
+
+
 def _edit_diagram(ctx: ToolContext, inp: dict) -> str:
     """Write the planned body. A refusal raises so dispatch marks the result an error
     and apply leaves the proposal pending instead of recording a change that did not happen."""
@@ -103,6 +127,8 @@ def _edit_diagram(ctx: ToolContext, inp: dict) -> str:
     planned = diagram_edit.plan_for(ctx.db, ctx.entity_type, ctx.entity_id, inp)
     if isinstance(planned, str):
         raise ValueError(planned)
+    if ctx.entity_type == "document":
+        return _write_draft(ctx, planned.new_body, f"the {planned.after_lang or 'new'} diagram")
     if ctx.entity_type == "prd":
         prd = prd_svc.update_prd(ctx.db, ctx.entity_id, body=planned.new_body)
         if prd is None:
@@ -274,15 +300,20 @@ _TOOLS: dict[str, _Tool] = {
     "edit_diagram": _Tool(
         ToolSpec(
             "edit_diagram",
-            "Propose a diagram change on THIS item or PRD. Nothing is written until the person "
+            "Propose a diagram change on THIS item, PRD or spec draft. Nothing is written until the person "
             "approves. convert=\"sketch_to_mermaid\" turns the first sketch into a flowchart with "
             "one node per shape and one edge per arrow; convert=\"mermaid_to_sketch\" turns the "
             "first flowchart back into a sketch. Or pass lang (\"mermaid\" or \"sketch\") and source "
             "(the block text, fences optional) to replace that block, or to add one when there is none.",
             {"type": "object", "properties": {"convert": _STR, "lang": _STR, "source": _STR}},
         ),
-        "write", _edit_diagram, entity_types=("item", "prd"),
+        "write", _edit_diagram, entity_types=("item", "prd", "document"),
     ),
+    "update_spec_draft": _Tool(
+        ToolSpec("update_spec_draft", "Replace THIS spec draft's text. Nothing is written until the "
+                 "person approves; the PRD body is not changed.",
+                 {"type": "object", "properties": {"body": _STR}, "required": ["body"]}),
+        "write", _update_spec_draft, entity_types=("document",)),
     "add_memory": _Tool(
         ToolSpec("add_memory", "Propose a memory shard (enters review as a candidate).",
                  {"type": "object", "properties": {"text": _STR}, "required": ["text"]}),

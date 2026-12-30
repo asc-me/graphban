@@ -30,6 +30,7 @@ import {
   useSpecPreamble,
 } from "@/lib/queries";
 
+import { AssistantPanel } from "@/features/assistant/AssistantPanel";
 import { DiagramTextSlot, diagramBlocks, replaceDiagramText } from "./DiagramTextEditor";
 import { DIAGRAM_TYPES, drawingFamily, listedType, typeRefusal, withTag } from "./diagramTypes";
 
@@ -170,12 +171,12 @@ function NotFound({ kind, what }: { kind: SpecKind; what: string }) {
   );
 }
 
-type DocTab = "preview" | "history";
+type DocTab = "preview" | "history" | "chat";
 
-function DocTabs({ tab, onTab }: { tab: DocTab; onTab: (t: DocTab) => void }) {
+function DocTabs({ tab, onTab, chat = false }: { tab: DocTab; onTab: (t: DocTab) => void; chat?: boolean }) {
   return (
     <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-surface-2 p-0.5" data-testid="spec-doc-tabs">
-      {(["preview", "history"] as DocTab[]).map((t) => (
+      {((chat ? ["preview", "history", "chat"] : ["preview", "history"]) as DocTab[]).map((t) => (
         <button
           key={t}
           data-tab={t}
@@ -490,6 +491,16 @@ export function ReferenceReaderView() {
     return <NotFound kind="Reference" what={error && !isNotFound(error) ? `Reference document ${docId} could not be read (${errText(error)}); it` : `Reference document ${docId}`} />;
   }
   const newest = doc.history.find((h) => h.current);
+  // A spec draft opens in the chat editor, and the chat edits THIS draft — its target is the
+  // draft document, never the PRD body (GRPH-3389). An approved change saves a new draft
+  // version, so the reader reloads and opens the newest one.
+  const chatOnDraft = spec && state === "draft" && !!doc.prd_id;
+  const draftApplied = async () => {
+    await qc.invalidateQueries({ queryKey: keys.specDocument(activeId, doc.id) });
+    const fresh = await api.specDocument(activeId, doc.id);
+    const head = fresh.history.find((h) => h.current);
+    if (head && head.id !== doc.id) navigate(`/prds/documents/${head.id}`);
+  };
   const specNumber = spec && doc.spec_version ? doc.spec_version : "";
   // A position can be saved only on the newest idea whose stored text is shown. A locked
   // version, a PRD's draft, an older version, a reference document or a body that is not
@@ -578,7 +589,7 @@ export function ReferenceReaderView() {
         {newest && newest.id !== doc.id && (
           <span data-testid="reference-older">This is {specNumber || `v${doc.version}`}. The newest version is {spec && newest.spec_version ? newest.spec_version : `v${newest.version}`}.</span>
         )}
-        <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
+        <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} chat={chatOnDraft} /></div>
       </div>
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
       {spec && doc.body_state === "stored" && doc.body && diagramBlocks(doc.body).map((block, index, all) => (
@@ -586,7 +597,11 @@ export function ReferenceReaderView() {
           editable={canSavePositions} onChange={saveType} />
       ))}
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
-        {tab === "preview" ? (
+        {tab === "chat" && chatOnDraft ? (
+          <div className="h-full min-h-[320px]" data-testid="spec-draft-chat">
+            <AssistantPanel entityType="document" entityId={doc.id} projectId={activeId} onApplied={draftApplied} />
+          </div>
+        ) : tab === "preview" || tab === "chat" ? (
           <div className="space-y-6">
             <ReferenceBody key={doc.id} doc={doc} flowSource={{ projectId: activeId, docId: doc.id }} boardMoves={boardMoves} />
             <CitedByList citedBy={doc.cited_by} state={doc.cited_by_state} />

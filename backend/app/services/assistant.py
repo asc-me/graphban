@@ -12,9 +12,9 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import AssistantMessage, AssistantThread, Item, Prd, utcnow
+from app.models import AssistantMessage, AssistantThread, Document, Item, Prd, utcnow
 
-ENTITY_TYPES = ("item", "prd")
+ENTITY_TYPES = ("item", "prd", "document")  # document = a system-spec draft
 _CONTEXT_BUDGET = 6000  # chars — a stand-in token budget; trims oversized entity bodies
 
 
@@ -122,6 +122,19 @@ def thread_context(db: Session, thread: AssistantThread) -> str:
             return f"(PRD {thread.entity_id} not found)"
         body = _trim(prd.body or "(empty)")
         return f"PRD — {prd.title} ({prd.status}):\n{body}"
+
+    if thread.entity_type == "document":
+        from app.services import documents as docs_svc
+
+        from app.services import diagram_edit
+
+        doc = diagram_edit.draft_head(db, thread.entity_id)
+        if doc is None:
+            return f"(spec draft {thread.entity_id} not found)"
+        label = docs_svc.spec_label(doc) if doc.kind == "system_spec" else f"v{doc.version}"
+        return (f"Spec draft — {doc.title} {label} ({doc.status}, of {doc.prd_id}); "
+                f"edits change THIS draft, never the PRD body:\n"
+                f"{_trim(docs_svc.body_text(doc) or '(empty)')}")
 
     item = db.get(Item, thread.entity_id)
     if item is None:
