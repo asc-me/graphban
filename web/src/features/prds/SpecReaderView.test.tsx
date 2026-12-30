@@ -843,6 +843,32 @@ describe("reading one spec (GRPH-3273)", () => {
     expect(screen.getByTestId("assistant-panel")).toBeInTheDocument();
   }, 20000);
 
+  it("saving a draft with mixed heading spacing keeps the draft editor open (GRPH-3390)", async () => {
+    const MIXED = ["## Rules", "- Pay once.", "", "## Flow", "", fenceOf("user-flow", "flowchart TD")].join("\n");
+    const SAVED = MIXED + "\n## Notes\ntyped under the heading";
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
+    mocks.specDocument.mockImplementation(async (_pid: string, id: string) =>
+      specDoc({
+        id, status: "draft", spec_version: id === "DOC-S2" ? "1.2" : "1.1", prd_id: "GRPH-P9",
+        body_state: "stored", body: id === "DOC-S2" ? SAVED : MIXED,
+        history: [
+          { id: "DOC-1", version: 1, content_hash: H("a"), created_by: "k", current: false, status: "approved", spec_version: "1.0", version_state: "live", prd_id: "GRPH-P0" },
+          { id, version: id === "DOC-S2" ? 3 : 2, content_hash: H(id === "DOC-S2" ? "c" : "b"), created_by: "k", current: true, status: "draft", spec_version: id === "DOC-S2" ? "1.2" : "1.1", version_state: "draft", prd_id: "GRPH-P9" },
+        ],
+      }));
+    mocks.putDraft.mockResolvedValue({ id: "DOC-S2", slug: "auth-flow", spec_version: "1.2" });
+    show("/prds/documents/DOC-S");
+    const source = await screen.findByTestId("draft-source");
+    expect(source).toHaveValue(MIXED);
+    await userEvent.clear(source);
+    await userEvent.type(source, SAVED);
+    await userEvent.click(screen.getByTestId("save-draft"));
+    await waitFor(() => expect(mocks.putDraft).toHaveBeenCalledTimes(1));
+    expect(mocks.putDraft.mock.calls[0][1].body).toBe(SAVED);
+    expect(await screen.findByTestId("draft-editors")).toBeInTheDocument();
+    expect(screen.queryByText(/do not rebuild the row's hash/)).toBeNull();
+  }, 20000);
+
   it("opens this PRD's draft even when another PRD holds a newer row of the spec", async () => {
     mocks.specDocument.mockResolvedValue(specDoc({
       id: "DOC-A", status: "draft", spec_version: "1.1", prd_id: "GRPH-PA",
