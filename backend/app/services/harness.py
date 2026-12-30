@@ -1030,13 +1030,35 @@ def publish_pending(db: Session, item: Item) -> bool:
     """
     if item.status != "review":
         return False
-    row = db.scalar(select(AttemptTelemetry)
-                    .where(AttemptTelemetry.item_id == item.id,
-                           AttemptTelemetry.chosen_source.is_not(None))
-                    .order_by(AttemptTelemetry.id.desc()))
+    row = _latest_launched_attempt(db, item.id)
     if row is None or row.branch_published_at is not None:
         return False
     return not _suite_green_on_branch(item)
+
+
+def _latest_launched_attempt(db: Session, item_id: str) -> AttemptTelemetry | None:
+    """The item's newest supervisor-launched attempt, by when it was launched (GRPH-3412).
+
+    Attempt ids are random strings, so sorting by id says nothing about time. The launch time
+    is the linked delegation's `created_at`; a launch post whose child has not claimed yet has
+    no delegation, so it falls back to the time of its own post (`reported_at`). Ties and rows
+    with no clock at all fall back to id, only so the choice is deterministic.
+    """
+    rows = db.execute(
+        select(AttemptTelemetry, Delegation.created_at)
+        .outerjoin(Delegation, Delegation.id == AttemptTelemetry.delegation_id)
+        .where(AttemptTelemetry.item_id == item_id,
+               AttemptTelemetry.chosen_source.is_not(None))).all()
+    if not rows:
+        return None
+    floor = datetime.min.replace(tzinfo=timezone.utc)
+
+    def key(pair):
+        att, delegated = pair
+        launched = _aware(delegated) or _aware(att.reported_at) or floor
+        return (launched, att.id)
+
+    return max(rows, key=key)[0]
 
 
 def _suite_green_on_branch(item) -> bool:
