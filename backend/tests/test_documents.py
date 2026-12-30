@@ -4480,6 +4480,27 @@ def test_prd_facts_returns_no_id_when_the_linked_project_cannot_be_read(client, 
     assert docs.spec_document_id(db, other, "remote-auth", "1.0") == remote.id
 
 
+@pytest.mark.parametrize("sep", ["\n\n", "\n\n\n", "\n  \n", "\n\t\n\n"])
+def test_a_section_over_the_embed_limit_reads_back_equal_to_the_saved_body(db, pid, sep):
+    """GRPH-3393: a long section is split for search but `body_text` rebuilds the saved text:
+    each heading once, and a long diagram block unbroken."""
+    para = "word " * 300  # 1500 chars; five of them are over embed_max_chars
+    prose = sep.join(f"p{i} {para.strip()}" for i in range(5))
+    sketch = '{"shapes":[' + ",".join('{"id":"s%d"}' % i for i in range(900)) + "]}"
+    # A hard cut at 5000 can land on a run of spaces; those characters must survive.
+    pad = ("x" * 5000) + (" " * 5000) + "y\n\n"
+    assert len(prose) > 5000 and len(sketch) > 5000
+    assert "".join(j + p for j, p in docs._split_pieces(pad[:-2], 5000)) == pad[:-2]
+    body = f"## Big\n{prose}\n\n## Flow\n{pad}```sketch\n{sketch}\n```\n\n## Tail\nshort"
+    saved = docs.put_document(db, project_id=pid, kind="reference", title="Big", body=body, prd_id=None,
+                              created_by=KEY)
+    row = db.scalars(select(Document).where(Document.id == saved["id"])).one()
+    assert len(row.chunks) > 3  # still split for search
+    out = docs.body_text(row)
+    assert out == body
+    assert out.count("## Big") == 1 and out.count("## Flow") == 1
+
+
 _AS_WRITTEN = [
     "## Rules\n- Pay once.\n\n## Flow\n\n" + _SPEC_DIAGRAM + "\n",
     "## Rules\n- Pay once.\n## Flow\ntext\n## Notes\nmore",

@@ -166,33 +166,52 @@ def indexed(db: Session, doc: Document, *, include_design: bool = False) -> bool
     return include_design and spec_alignment.approved(db, doc)
 
 
-def _split_long(text: str, limit: int) -> list[str]:
-    """Pieces of `text` no longer than `limit`, cut on paragraphs (a lone paragraph over the
-    limit is cut hard — the embedder would clamp it to its head anyway)."""
+def _split_pieces(text: str, limit: int) -> list[tuple[str, str]]:
+    """(joiner, piece) pairs: pieces no longer than `limit`, cut on paragraphs (a lone
+    paragraph over the limit is cut hard — the embedder would clamp it to its head anyway).
+    `joiner` is the text actually cut between a piece and the one before it ("" for the first
+    piece and after a hard cut), so `"".join(joiner + piece)` is `text`."""
     if len(text) <= limit:
-        return [text]
-    out: list[str] = []
+        return [("", text)]
+    parts = re.split(r"(\n\s*\n)", text)  # paragraph, separator, paragraph, ...
+    out: list[tuple[str, str]] = []
     cur = ""
-    for para in re.split(r"\n\s*\n", text):
+    cur_join = ""
+    nxt_join = ""  # what separated the next piece from the one before it
+    for k in range(0, len(parts), 2):
+        para = parts[k]
+        sep = parts[k - 1] if k else ""  # what sat before this paragraph
         while len(para) > limit:
             if cur:
-                out.append(cur)
-                cur = ""
-            out.append(para[:limit])
+                out.append((cur_join, cur))
+                cur, nxt_join = "", sep
+                sep = ""
+            out.append((nxt_join, para[:limit]))
+            nxt_join = ""
+            sep = ""
             para = para[limit:]
-        if cur and len(cur) + 2 + len(para) > limit:
-            out.append(cur)
-            cur = ""
-        cur = f"{cur}\n\n{para}" if cur else para
-    if cur.strip():
-        out.append(cur)
-    return [p for p in out if p.strip()]
+        if cur and len(cur) + len(sep) + len(para) > limit:
+            out.append((cur_join, cur))
+            cur, nxt_join = "", sep
+            sep = ""
+        if cur:
+            cur = f"{cur}{sep}{para}"
+        else:
+            cur, cur_join = para, nxt_join
+    if cur:
+        out.append((cur_join, cur))
+    # Keep whitespace-only pieces: a hard cut can land on a run of spaces, and
+    # dropping them would lose those characters from the rebuilt body.
+    return out
 
 
-def extract(body: str) -> list[tuple[str, str]]:
-    """(heading, text) per `## ` section; text before the first heading has heading ''.
+def _split_long(text: str, limit: int) -> list[str]:
+    return [p for _, p in _split_pieces(text, limit)]
 
-    A section longer than the embed input yields several pieces that all cite its heading."""
+
+def _extract_joined(body: str) -> list[tuple[str, str, str | None]]:
+    """(heading, text, joiner) per piece; `joiner` is None for the first piece of a section and
+    the text cut between it and the previous piece for a continuation."""
     from app.config import settings
 
     sections: list[tuple[str, str]] = []
@@ -208,7 +227,31 @@ def extract(body: str) -> list[tuple[str, str]]:
     if "".join(buf).strip():
         sections.append((head, "\n".join(buf).strip()))
     limit = max(1, int(settings.embed_max_chars))
-    return [(h, piece) for h, t in sections for piece in _split_long(t, limit)]
+    return [(h, piece, None if i == 0 else joiner)
+            for h, t in sections for i, (joiner, piece) in enumerate(_split_pieces(t, limit))]
+
+
+def extract(body: str) -> list[tuple[str, str]]:
+    """(heading, text) per `## ` section; text before the first heading has heading ''.
+
+    A section longer than the embed input yields several pieces that all cite its heading."""
+    return [(h, t) for h, t, _ in _extract_joined(body)]
+
+
+# A continuation piece of a long section is marked in `extractor_version` (no schema change):
+# `<version>+j<hex>`, where `<hex>` is the text cut before it ("" after a hard cut). `body_text`
+# joins it to the piece before it, with that text, without repeating the heading.
+_CONT_MARK = "+j"
+
+
+def _cont_joiner(extractor_version: str) -> str | None:
+    rest = extractor_version.removeprefix(EXTRACTOR_VERSION)
+    if not rest.startswith(_CONT_MARK):
+        return None
+    try:
+        return bytes.fromhex(rest[len(_CONT_MARK):]).decode()
+    except ValueError:
+        return None
 
 
 def _vector(text: str) -> list[float] | None:
@@ -269,11 +312,12 @@ def _chunk(doc: Document, body: str) -> None:
                 version=str(doc.version or ""), content_hash=content_hash(text),
                 extractor_version=EXACT_EXTRACTOR_VERSION, governing=True, embedding=None))
         return
-    for i, (heading, text) in enumerate(extract(body) or [("", body or "")]):
+    for i, (heading, text, joiner) in enumerate(_extract_joined(body) or [("", body or "", None)]):
+        mark = "" if joiner is None else _CONT_MARK + joiner.encode().hex()
         doc.chunks.append(DocumentChunk(
             project_id=doc.project_id, kind=doc.kind, ordinal=i, heading=heading, text=text,
             version=str(doc.version or ""), content_hash=content_hash(text),
-            extractor_version=EXTRACTOR_VERSION, governing=True, embedding=None))
+            extractor_version=EXTRACTOR_VERSION + mark, governing=True, embedding=None))
 
 
 def embed_document(db: Session, doc: Document) -> int:
@@ -1884,9 +1928,13 @@ def body_text(doc: Document) -> str:
     chunks = sorted(doc.chunks, key=lambda c: c.ordinal)
     if _exact_row(doc):
         return "".join(f"##{c.text}" if c.heading else c.text for c in chunks)
-    parts = []
+    parts: list[str] = []
     for c in chunks:
         if not (c.governing or doc.kind in _KEPT_TEXT):
+            continue
+        joiner = _cont_joiner(c.extractor_version)
+        if joiner is not None and parts:  # a long section's later piece: no heading again
+            parts[-1] += joiner + c.text
             continue
         parts.append(f"## {c.heading}\n{c.text}" if c.heading else c.text)
     return "\n\n".join(parts)
