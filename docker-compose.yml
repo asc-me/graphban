@@ -111,8 +111,9 @@ services:
       # Empty stores provider keys unencrypted.
       SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
-      # The address links in outbound mail point at.
-      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:5173}
+      # The address links in outbound mail point at. Name only: a localhost default here reads
+      # as a service this stack calls, and `gban stackmap` drew it as one.
+      APP_BASE_URL:
       # Outbound mail. An empty SMTP_HOST sends nothing.
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
