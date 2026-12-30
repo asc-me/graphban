@@ -60,7 +60,7 @@ def _identity(body: dict) -> dict:
     return out
 
 
-def open_run(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
+def open_run(db: Session, *, project_id: str, user_id: str, body: dict, asking_key=None) -> dict:
     """Create the scratch project and one bound seat per task. Source project untouched."""
     from app.models import Agent, BenchRun, Project
     from app.services import delegation as delegation_svc
@@ -69,6 +69,22 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
     from app.services import keys as keys_svc
     from app.services import projects as projects_svc
 
+    owner = (None, None, None)
+    if asking_key is not None:
+        # The run is bounded by the key that asked, not by the person who owns it.
+        # `can_write` on the person lets a key pinned to A open a run on B whenever
+        # that person can write both. `key_writable_ids` is the key's own reach.
+        if asking_key.origin == "bench":
+            raise AttemptRefused("a bench run's key cannot open another bench run", status=403)
+        if "write" not in (asking_key.scopes or []):
+            raise AttemptRefused("opening a bench run needs the write scope", status=403)
+        from app.security import authz
+        if project_id not in authz.key_writable_ids(db, asking_key):
+            raise AttemptRefused("project not found", status=404)
+        try:
+            owner = fleet_svc._fleet_mint_owner(asking_key)
+        except ValueError as e:
+            raise AttemptRefused(str(e), status=403)
     ident = _identity(body)
     tasks = body.get("tasks")
     if not isinstance(tasks, list) or not (1 <= len(tasks) <= MAX_TASKS):
@@ -150,10 +166,22 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
     # project, so the caller's source-project key cannot register children here. Plaintext is
     # returned once; it is revoked when the run's result is posted and expires in a day anyway.
     from app.security import apikey as apikey_svc
+    # A run key's usual scopes are read and write, cut to what the asking key holds.
+    # A write-only key must not mint one that can also read.
+    scopes = ["read", "write"]
+    if asking_key is not None:
+        held = set(asking_key.scopes or [])
+        scopes = [s for s in scopes if s in held]
     _row, api_key = apikey_svc.generate_api_key(
-        db, user_id, f"bench run {run.id}", scopes=["read", "write"], project_id=scratch.id,
+        db, user_id, f"bench run {run.id}", scopes=scopes, project_id=scratch.id,
         expires_in_days=1, origin="bench", commit=False,
-        owner_kind="person", owner_id=user_id)
+        owner_kind=owner[0] or "person", owner_id=owner[1] or user_id, session_id=owner[2])
+    if asking_key is not None:
+        _row.minted_by_key_id = asking_key.id
+        ends = asking_key.expires_at
+        if ends is not None:
+            ends = ends if ends.tzinfo else ends.replace(tzinfo=timezone.utc)
+            _row.expires_at = min(_row.expires_at, ends)
     return {"id": run.id, "project_id": scratch.id, "source_project_id": project_id,
             **ident, "seats": [{k: v for k, v in s.items() if k != "_seat_id"} for s in seats],
             "api_key": api_key}
@@ -931,15 +959,24 @@ def create_request(db: Session, *, project_id: str, user_id: str, mode: str = "q
     return request_dict(req)
 
 
-def read_request(db: Session, project_id: str) -> dict | None:
+def read_request(db: Session, project_id: str, *, persist_lapse: bool = False) -> dict | None:
     """The open request, else the latest one, else None."""
     from app.models import BenchRequest
 
-    _lapse(db, project_id)
+    if persist_lapse:
+        _lapse(db, project_id)
     req = _open_request(db, project_id) or db.scalar(
         select(BenchRequest).where(BenchRequest.project_id == project_id)
         .order_by(BenchRequest.created_at.desc()))
-    return request_dict(req) if req is not None else None
+    if req is None:
+        return None
+    if not persist_lapse:
+        # Show the same effective lease state without locking or dirtying a stored row.
+        now = _now()
+        if _needs_lapse(req, now):
+            db.expunge(req)
+            _lapse_one(req, now)
+    return request_dict(req)
 
 
 def _get(db: Session, project_id: str, request_id: str):

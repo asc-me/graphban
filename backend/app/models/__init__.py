@@ -2927,6 +2927,9 @@ class ApiKey(Base):
     successor_id: Mapped[str | None] = mapped_column(ForeignKey("api_keys.id"), nullable=True)
     # Adoption (GRPH-2722, migration 0301). On a NEW key: the unowned key it replaces; the
     # new key's first successful call supersedes that one. NULL = not an adoption successor.
+    # The key that asked for this one to be minted (a bench run's key). Set, this key is
+    # refused as soon as that key is revoked, expired or gone. NULL = not minted on a key's say.
+    minted_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
     adopts_key_id: Mapped[str | None] = mapped_column(
         ForeignKey("api_keys.id"), nullable=True, index=True)
     # On an OLD (unowned) key: why the last adoption of it failed, and when. NULL = no
