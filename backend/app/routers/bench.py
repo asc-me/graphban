@@ -170,8 +170,11 @@ def read_request(project_id: str | None = None, db: Session = Depends(get_db),
                  principal=Depends(get_user_or_agent_key)):
     """The open request, else the latest, else `{"request": null}`."""
     pid = _read_project(principal, project_id, db)
-    out = bench_svc.read_request(db, pid)
-    db.commit()
+    can_write = (authz.can_write(db, principal.id, pid) if isinstance(principal, User)
+                 else pid in authz.key_writable_ids(db, principal))
+    out = bench_svc.read_request(db, pid, persist_lapse=can_write)
+    if can_write:
+        db.commit()
     return {"request": out}
 
 

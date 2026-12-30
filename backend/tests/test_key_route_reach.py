@@ -13,7 +13,9 @@ from datetime import datetime, timezone
 
 import pytest
 from fastapi.routing import APIRoute
+from sqlalchemy import event
 
+from app.db import engine
 from app.security.deps import get_agent_key, get_user_or_agent_key
 
 KEY_DEPS = {get_agent_key, get_user_or_agent_key}
@@ -28,6 +30,10 @@ NOT_PROJECT_BOUND = {
         "instance-wide telemetry post; takes no project from the request",
     ("POST", "/api/harness/snapshot/fetch"):
         "instance-wide snapshot pull; takes no project from the request",
+    ("POST", "/api/harness/platform/snapshot"):
+        "hosted snapshot of platform aggregates; takes no project from the request",
+    ("POST", "/api/harness/platform/roll"):
+        "hosted roll of platform aggregates; takes no project from the request",
     ("POST", "/api/api-keys/adopt/confirm"):
         "adopts the calling key; takes no project from the request",
     ("GET", "/api/platform/snapshot"):
@@ -70,10 +76,6 @@ CANNOT_REACH = {
         "rules.person_adopts refuses an API key; the route is org-scoped, not project-scoped",
     ("POST", "/api/orgs/{org_id}/rules/custom"):
         "rules.person_adopts refuses an API key; the route is org-scoped, not project-scoped",
-    ("POST", "/api/harness/platform/snapshot"):
-        "hosted-only: self-host answers 404 before any project check",
-    ("POST", "/api/harness/platform/roll"):
-        "hosted-only: self-host answers 404 before any project check",
     ("POST", "/api/platform/contributions"):
         "needs the sync scope; a read key is refused before any project check",
     ("GET", "/api/sync/org-overview"):
@@ -399,12 +401,24 @@ def theirs_ids(client, auth, two_projects):
     }
 
 
-def test_read_only_key_for_another_project_is_refused_everywhere(
-        client, auth, two_projects, theirs_ids):
+@pytest.mark.parametrize("prd_limited", [False, True], ids=["read-only", "prd-limited"])
+def test_key_for_another_project_is_refused_everywhere(
+        client, auth, two_projects, theirs_ids, prd_limited):
     from app.main import app
 
     mine, theirs = two_projects
-    minted = _mint_key(client, auth, mine, ["read"], "ro-other")
+    if prd_limited:
+        prd = client.post("/api/prds", headers=auth, json={
+            "title": "Mine", "project_id": mine, "body": "## Goal\n\nReach.\n",
+        })
+        assert prd.status_code == 201, prd.text
+        response = client.post("/api/api-keys", headers=auth, json={
+            "name": "prd-other", "prd_id": prd.json()["id"], "scopes": ["read", "write"],
+        })
+        assert response.status_code == 201, response.text
+        minted = response.json()
+    else:
+        minted = _mint_key(client, auth, mine, ["read"], "ro-other")
     key = minted["plaintext"]
     ids = dict(theirs_ids)
     ids["project"] = theirs
@@ -446,8 +460,10 @@ def test_read_only_key_for_another_project_is_refused_everywhere(
     assert missing_bound == [], f"NOT_PROJECT_BOUND names routes that are gone: {missing_bound}"
 
 
-def test_read_only_key_on_own_project_cannot_write(client, auth, two_projects, theirs_ids):
+def test_read_only_key_on_own_project_cannot_write(client, auth, two_projects, theirs_ids,
+                                                   monkeypatch):
     """Acceptance clause 1: no write scope means every storing route refuses."""
+    from app.config import settings
     from app.main import app
 
     mine, _theirs = two_projects
@@ -485,13 +501,44 @@ def test_read_only_key_on_own_project_cannot_write(client, auth, two_projects, t
     _bind_wave_cut(minted["id"], ids["enrolment_id"], ids["item"], ids["wave"])
 
     leaks, vacuous, missed = [], [], []
+    read_writes = []
+
+    def record_write(conn, cursor, statement, parameters, context, executemany):
+        if context.isinsert or context.isupdate or context.isdelete:
+            table = context.compiled.statement.table.name
+            # Authentication stamps last_used in its own session.
+            if table == "api_keys" and context.isupdate and "last_used" in context.compiled_parameters[0]:
+                return
+            read_writes.append((method, path, table))
+
     for method, path in _key_routes(app):
         pair = (method, path)
-        if method == "GET" or pair in NOT_PROJECT_BOUND or pair in READ_POSTS:
+        if pair in READ_POSTS:
+            continue
+        if pair == ("POST", "/api/api-keys/adopt/confirm"):
+            # The documented successor key confirms its own adoption on authentication.
             continue
         url, params, body = _request_bits(app, method, path, ids)
-        r = client.request(method, url, params=params or None, json=body,
-                           headers={"X-API-Key": key})
+        if method == "GET":
+            event.listen(engine, "before_cursor_execute", record_write)
+            try:
+                r = client.get(url, params=params or None, headers={"X-API-Key": key})
+            finally:
+                event.remove(engine, "before_cursor_execute", record_write)
+            # A refusal can leave an audit event.
+            if r.status_code in (403, 404) and (method, path, "events") in read_writes:
+                read_writes.remove((method, path, "events"))
+            if path == "/api/platform/snapshot":
+                assert r.status_code == 200, r.text
+                assert r.json()["cells"] == []
+            continue
+        # Only the hosted jobs need this switch. Enabling it for the whole loop
+        # would hide the self-hosted project from its own key at the org gate.
+        with monkeypatch.context() as mode:
+            if path.startswith("/api/harness/platform/"):
+                mode.setattr(settings, "hosted_mode", True)
+            r = client.request(method, url, params=params or None, json=body,
+                               headers={"X-API-Key": key})
         if 200 <= r.status_code < 300:
             leaks.append((method, path, r.status_code, _detail(r)))
             continue
@@ -502,6 +549,7 @@ def test_read_only_key_on_own_project_cannot_write(client, auth, two_projects, t
             continue
         if not _is_reach_refusal(r):
             missed.append((method, path, r.status_code, _detail(r)))
+    assert read_writes == [], f"read-only GET issued a write: {read_writes}"
     assert leaks == [], f"read-only key stored something on its own project: {leaks}"
     assert vacuous == [], f"own-project write routes answered 422: {vacuous}"
     assert missed == [], (
