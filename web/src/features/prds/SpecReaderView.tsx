@@ -1024,7 +1024,7 @@ export function ReferenceReaderView() {
         <TypeMenu key={block.index} doc={doc} block={block} index={index} total={all.length}
           editable={canSavePositions} onChange={saveType} />
       ))}
-      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+      <div className={cn("min-h-0 flex-1 overflow-y-auto p-5", tab === "preview" && canEditDraft && "flex flex-col")}>
         {tab === "preview" ? (
           canEditDraft ? (
             <div className="flex min-h-0 flex-1 flex-col" data-testid="draft-editors">
@@ -1038,8 +1038,8 @@ export function ReferenceReaderView() {
                     data-testid="draft-source"
                     className="min-h-[50vh] resize-none border-r border-control bg-surface/40 p-3 font-mono text-body text-fg-2 outline-none"
                   />
-                  <div className="min-h-0 overflow-y-auto p-3">
-                    <div className="mb-2 flex gap-1">
+                  <div className={cn("flex min-h-0 flex-col p-3", draftPane === "preview" && "overflow-y-auto")}>
+                    <div className="mb-2 flex flex-none gap-1">
                       <button type="button" data-testid="draft-pane-preview" onClick={() => setDraftPane("preview")}
                         className={cn("rounded-md px-2 py-1 text-small", draftPane === "preview" ? "bg-surface-4 text-fg" : "text-muted")}>Visual</button>
                       <button type="button" data-testid="draft-pane-chat" onClick={() => setDraftPane("chat")}
@@ -1048,13 +1048,15 @@ export function ReferenceReaderView() {
                     {draftPane === "preview" ? (
                       <Markdown source={draftBody} onChange={setDraftBody} />
                     ) : (
-                      draftBody !== doc.body ? (
-                        <p className="text-small text-st-blocked" data-testid="draft-chat-unsaved">
-                          You have unsaved changes in this draft. Save the draft first: a chat edit opens a new version and would drop them.
-                        </p>
-                      ) : (
-                        <AssistantPanel entityType="document" entityId={doc.id} projectId={activeId} onApplied={draftApplied} />
-                      )
+                      <div className="flex min-h-0 flex-1 flex-col">
+                        {draftBody !== doc.body ? (
+                          <p className="text-small text-st-blocked" data-testid="draft-chat-unsaved">
+                            You have unsaved changes in this draft. Save the draft first: a chat edit opens a new version and would drop them.
+                          </p>
+                        ) : (
+                          <AssistantPanel entityType="document" entityId={doc.id} projectId={activeId} onApplied={draftApplied} />
+                        )}
+                      </div>
                     )}
                   </div>
                 </div>

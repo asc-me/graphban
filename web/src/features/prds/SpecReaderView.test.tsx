@@ -7,8 +7,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { drawingFamily, listedType, withTag } from "@/features/prds/diagramTypes";
 
-vi.mock("@/features/assistant/AssistantPanel", () => ({ AssistantPanel: () => <div data-testid="assistant-panel">assistant panel</div> }));
-
 /** GRPH-2998: the Spec reader's read-only views of a reference document and of the contract on
  *  a project link. Both draw the body through the shared Markdown component, so a Mermaid
  *  fence becomes a diagram, and a body that has not landed is said as that state. */
@@ -880,6 +878,7 @@ describe("reading one spec (GRPH-3273)", () => {
     mocks.specDocument.mockResolvedValue(specDoc({
       status: "draft", prd_id: "GRPH-P9", body: fenceOf("user-flow", "flowchart TD"),
     }));
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
     show("/prds/documents/DOC-S");
     expect(await screen.findByTestId("draft-editors")).toBeInTheDocument();
     expect(screen.getByTestId("draft-source")).toBeInTheDocument();
@@ -889,6 +888,22 @@ describe("reading one spec (GRPH-3273)", () => {
     // GRPH-3389: one chat, and its target is the draft document, not the PRD.
     expect(screen.queryByTestId("draft-chat-note")).toBeNull();
     expect(screen.getByTestId("assistant-target")).toHaveTextContent("document:DOC-S");
+    expect(screen.getByTestId("assistant-panel")).toBeInTheDocument();
+    // GRPH-3395: the chat cell is a bounded flex column. Overflow on this cell is
+    // what made the whole panel scroll and cut off the message box.
+    const chatCell = screen.getByTestId("draft-pane-chat").parentElement!.parentElement!;
+    expect(chatCell.className).toMatch(/\bflex\b/);
+    expect(chatCell.className).toMatch(/\bmin-h-0\b/);
+    expect(chatCell.className).toMatch(/\bflex-col\b/);
+    expect(chatCell.className).not.toMatch(/overflow-y-auto/);
+    const chatWrap = screen.getByTestId("assistant-panel").parentElement!;
+    expect(chatWrap.className).toMatch(/\bflex\b/);
+    expect(chatWrap.className).toMatch(/\bmin-h-0\b/);
+    expect(chatWrap.className).toMatch(/\bflex-1\b/);
+    expect(chatWrap.className).toMatch(/\bflex-col\b/);
+    const pane = screen.getByTestId("draft-editors").parentElement!;
+    expect(pane.className).toMatch(/\bflex\b/);
+    expect(pane.className).toMatch(/\bflex-col\b/);
   }, 20000);
 
   it("an approved chat edit opens this PRD's newest draft, not another PRD's row (GRPH-3389)", async () => {
