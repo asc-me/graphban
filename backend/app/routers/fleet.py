@@ -614,6 +614,10 @@ def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
     pid = _watcher_project(db, key, body.project_id)
     authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
                                 authz.key_writable_ids(db, key))
+    # A key limited to one PRD leases, takes over, holds and releases that PRD's items only.
+    authz.require_prd_key_items(db, key, body.items, "a cluster lease")
+    for scope in body.scopes:
+        authz.require_prd_key_drain(db, key, "", scope, authz.key_writable_ids(db, key))
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -689,6 +693,8 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
     pid = _watcher_project(db, key, body.project_id)
     authz.require_prd_key_drain(db, key, body.drain or "", getattr(body, "scope", "") or "",
                                 authz.key_writable_ids(db, key))
+    for scope in body.scopes:
+        authz.require_prd_key_drain(db, key, "", scope, authz.key_writable_ids(db, key))
     try:
         agent = fleet_svc.minter_for(db, body.agent_id or "", key)
     except fleet_svc.NotYourAgent as exc:
@@ -1039,6 +1045,10 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
                                     delegation_id=body.delegation_id)
     if target is None or not authz.can_write(db, key.user_id, target.project_id):
         raise HTTPException(404, "no such attempt")
+    if not authz.prd_key_reaches_attempt(db, key, target):
+        # A key limited to one PRD records the attempts of that PRD's seats; any other
+        # address answers as one that does not exist.
+        raise HTTPException(404, "no such attempt")
     if key.review_seat_id and (target.seat is None or target.seat.id != key.review_seat_id):
         # GRPH-3087. A review-seat key records only its own child's attempt; any other
         # address answers as one that does not exist.
@@ -1184,6 +1194,7 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
     that key's seats did not cut is 404, the same answer as an item the key cannot see —
     the refusal must not say which.
     """
+    authz.require_prd_key_items(db, key, [body.item_id], "an observation")
     try:
         out = fleet_svc.record_observation(
             db, key, item_key=body.item_id, kind=body.kind, branch=body.branch,
@@ -1282,6 +1293,8 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     from app.services import keys as keys_svc
     from app.services import push as push_svc
 
+    if body.outcome in (CAP_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES):
+        authz.require_not_prd_key(key, f"a {body.outcome} notice")
     if body.outcome == CAP_OUTCOME:
         return _post_cap_notice(body, db, key)
     if body.outcome == CAPABILITY_OUTCOME:
@@ -1476,6 +1489,7 @@ def post_watcher_report(body: WatcherReportIn, db: Session = Depends(get_db),
     if body.every <= 0:
         raise HTTPException(422, "every is the watcher's interval in seconds, above zero")
     pid = _watcher_project(db, key, body.project_id)
+    authz.require_not_prd_key(key, "a watcher report")
     row = alerts_svc.record_watcher_report(db, pid, watcher, event, body.every)
     return {"project_id": pid, "watcher": watcher, "event": event, "every": row.every_seconds,
             "reported_at": row.reported_at.isoformat()}
@@ -1650,6 +1664,7 @@ def post_unstick(body: UnstickIn, db: Session = Depends(get_db),
         raise HTTPException(422, "drain and reason are required")
     if body.project_id not in authz.key_writable_ids(db, key):
         raise HTTPException(404, "no such project")
+    authz.require_not_prd_key(key, "an unstick seat or alert")
     pid, drain, reason = body.project_id, body.drain.strip(), body.reason.strip()
     wave = fleet_svc.unstick_wave(drain, reason)
     if body.action == "state":
@@ -1678,9 +1693,6 @@ def post_unstick(body: UnstickIn, db: Session = Depends(get_db),
         if body.prd:
             from app.models import Prd
 
-            # A key limited to one PRD raises a stuck alert on that PRD only. The drain here
-            # is a service name on the watcher's host, which no drain record resolves.
-            authz.require_prd_key_drain(db, key, "", body.prd, [pid])
             sid = keys_svc.resolve_prd_in(db, body.prd, pid)
             prd = db.get(Prd, (pid, sid)) if sid else None
             prd_id = prd.id if prd is not None else None

@@ -818,6 +818,12 @@ def unreported_qwen_attempts(db: Session, api_key, since: datetime) -> list[dict
                AttemptTelemetry.enrolment_id.is_not(None),
                AttemptTelemetry.project_id == key_project)
     )
+    key_prd = getattr(api_key, "prd_id", None)
+    if key_prd:
+        # A key limited to one PRD lists the gaps of that PRD's seats only: they are the
+        # only attempts it may back-fill.
+        stmt = stmt.where(AttemptTelemetry.enrolment_id.in_(
+            select(Enrolment.id).where(Enrolment.prd_id == key_prd)))
     grouped: dict[str, list[tuple[AttemptTelemetry, str]]] = {}
     for row, worktree in db.execute(stmt).all():
         grouped.setdefault(row.id, []).append((row, worktree or ""))

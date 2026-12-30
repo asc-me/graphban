@@ -6,8 +6,10 @@ here. Refusals sit next to a control showing the key's own PRD still works.
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import select
 
 from app import mcp_server
+from app.models import Item
 from app.security import authz
 from tests.test_api_key_prd_scope import (  # noqa: F401  (fixtures)
     _agent, _err, _item, _mcp, _mint, _ok, db, drain, mine, other_proj, owner_key, proj, theirs,
@@ -128,7 +130,8 @@ def two_drains(client, auth, db, proj):
     minted = _mint(client, auth, prd_id=own)
     assert minted.status_code == 201, minted.text
     limited = minted.json()["plaintext"]
-    return {"proj": proj, "own": own, "other": other, "limited": limited,
+    return {"proj": proj, "own": own, "other": other, "limited": limited, "planner": planner,
+            "planner_key": planner_key,
             "limited_hdr": {"X-API-Key": limited}, "planner_hdr": {"X-API-Key": planner_key},
             "agent": _agent(client, limited, "w")}
 
@@ -227,11 +230,185 @@ def test_a_prd_key_posts_no_line_notice(client, auth, db, two_drains):
     assert ok.status_code == 200, ok.text
 
 
-def test_a_stuck_alert_names_its_own_prd_only(client, db, two_drains):
+
+def _leases(db):
+    from app.models.drain import DrainLease
+
+    db.expire_all()
+    return sorted(db.scalars(select(DrainLease.item_key)).all())
+
+
+def test_a_cluster_lease_takes_its_own_prds_items_only(client, db, two_drains):
     d = two_drains
-    body = {"project_id": d["proj"], "action": "alert", "drain": "unit-a", "reason": "idle"}
-    _refused(client.post("/api/fleet/unstick", json={**body, "prd": d["other"]},
+    outside = _item(client, d["planner_key"], "outside", ["x.py"], prd_id=d["other"])
+    inside = _item(client, d["planner_key"], "inside", ["y.py"], prd_id=d["own"])
+    base = {"drain": "own", "agent_id": d["agent"], "host": "h"}
+
+    def lease(**body):
+        return client.post("/api/fleet/cluster-lease", json={**base, **body},
+                           headers=d["limited_hdr"])
+
+    _refused(lease(items=[outside]))
+    # Refused whole: its own item beside a foreign one is not leased either.
+    _refused(lease(items=[inside, outside]))
+    _refused(lease(items=[outside], takeover=True))
+    _refused(lease(items=[outside], release=True))
+    _refused(lease(items=[outside], hold=True, reason="its branch moved"))
+    # Naming another PRD as the scope it seats is refused too.
+    _refused(lease(items=[inside], scopes=[d["other"]]))
+    assert _leases(db) == []
+    from app.services import keys as keys_svc
+
+    db.expire_all()
+    assert db.get(Item, keys_svc.resolve_item(db, outside)).status == "next"
+    # control: its own PRD's item is leased, with and without its own scope named
+    got = lease(items=[inside])
+    assert got.status_code == 200 and got.json()["granted"] is True, got.text
+    got = lease(items=[inside], scopes=[d["own"]])
+    assert got.status_code == 200 and got.json()["granted"] is True, got.text
+    assert _leases(db) == [inside]
+
+
+def test_a_host_declaration_keeps_no_foreign_lease_and_seats_no_foreign_scope(
+        client, db, two_drains):
+    d = two_drains
+    outside = _item(client, d["planner_key"], "outside", ["x.py"], prd_id=d["other"])
+    base = {"drain": "own", "agent_id": d["agent"], "host": "h"}
+    _refused(client.post("/api/fleet/drain-host", json={**base, "scopes": [d["other"]]},
                          headers=d["limited_hdr"]))
-    ok = client.post("/api/fleet/unstick", json={**body, "prd": d["own"]},
-                     headers=d["limited_hdr"])
+    # `keep` renews only a lease this agent holds, and it can hold none on a foreign item.
+    got = client.post("/api/fleet/drain-host", headers=d["limited_hdr"], json={
+        **base, "keep": [{"item": outside, "branch": "b", "head": "a" * 40}]})
+    assert got.status_code == 200, got.text
+    assert _leases(db) == []
+    # control: its own scope is declared
+    own = client.post("/api/fleet/drain-host", json={**base, "scopes": [d["own"]]},
+                      headers=d["limited_hdr"])
+    assert own.status_code == 200, own.text
+
+
+def _seat_row(db, proj, eid, **fields):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import Enrolment
+
+    row = Enrolment(id=eid, project_id=proj, code_hash=eid, role="worker",
+                    expires_at=datetime.now(timezone.utc) + timedelta(hours=1), **fields)
+    db.add(row)
+    db.commit()
+    return row.id
+
+
+def _stored_prd(db, ref):
+    from app.services import keys as keys_svc
+
+    return keys_svc.resolve_prd(db, ref)
+
+
+def test_an_attempt_is_recorded_for_its_own_prds_seats_only(client, db, two_drains):
+    from app.services import keys as keys_svc
+
+    d = two_drains
+    inside = _item(client, d["planner_key"], "inside", ["y.py"], prd_id=d["own"])
+    outside = _item(client, d["planner_key"], "outside", ["x.py"], prd_id=d["other"])
+    theirs_seat = _seat_row(db, d["proj"], "enr-other", prd_id=_stored_prd(db, d["other"]))
+    theirs_item_seat = _seat_row(db, d["proj"], "enr-other-item",
+                                 item_id=keys_svc.resolve_item(db, outside))
+    unscoped = _seat_row(db, d["proj"], "enr-unscoped")
+    mine_seat = _seat_row(db, d["proj"], "enr-own", prd_id=_stored_prd(db, d["own"]))
+    mine_item_seat = _seat_row(db, d["proj"], "enr-own-item",
+                               item_id=keys_svc.resolve_item(db, inside))
+
+    def post(seat, hdr):
+        return client.post("/api/fleet/attempts", headers=hdr,
+                           json={"enrolment_id": seat, "binary_version": "1.0"})
+
+    for seat in (theirs_seat, theirs_item_seat, unscoped):
+        got = post(seat, d["limited_hdr"])
+        assert got.status_code == 404, (seat, got.text)
+    from app.models import AttemptTelemetry
+
+    assert db.query(AttemptTelemetry).count() == 0
+    # control: its own PRD's seats are recorded, and an unlimited key records the other PRD's
+    for seat in (mine_seat, mine_item_seat):
+        got = post(seat, d["limited_hdr"])
+        assert got.status_code in (200, 202), (seat, got.text)
+    got = post(theirs_seat, d["planner_hdr"])
+    assert got.status_code in (200, 202), got.text
+
+
+def test_the_qwen_gaps_listed_are_its_own_prds_seats(client, db, two_drains):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import AttemptTelemetry
+
+    d = two_drains
+    now = datetime.now(timezone.utc)
+    for eid, prd in (("enr-own", d["own"]), ("enr-other", d["other"])):
+        _seat_row(db, d["proj"], eid, prd_id=_stored_prd(db, prd))
+        db.add(AttemptTelemetry(id=f"at-{eid}", project_id=d["proj"], enrolment_id=eid,
+                                adapter_launched="qwen-code", reported_at=now,
+                                wall_seconds=10))
+    db.commit()
+    params = {"since": (now - timedelta(days=1)).isoformat()}
+
+    def listed(hdr):
+        got = client.get("/api/fleet/qwen-unreported", params=params, headers=hdr)
+        assert got.status_code == 200, got.text
+        return sorted(r["enrolment_id"] for r in got.json()["attempts"])
+
+    assert listed(d["limited_hdr"]) == ["enr-own"]
+    # control: an unlimited key of the project lists both
+    assert listed(d["planner_hdr"]) == ["enr-other", "enr-own"]
+
+
+def test_an_observation_about_another_prds_item_is_refused(client, db, two_drains):
+    d = two_drains
+    outside = _item(client, d["planner_key"], "outside", ["x.py"], prd_id=d["other"])
+    inside = _item(client, d["planner_key"], "inside", ["y.py"], prd_id=d["own"])
+
+    def post(item):
+        return client.post("/api/fleet/observations", headers=d["limited_hdr"], json={
+            "item_id": item, "kind": "base", "branch": "b", "base": "a" * 40})
+
+    _refused(post(outside))
+    # control: its own PRD's item is not refused by the PRD limit
+    assert "limited to PRD" not in post(inside).text
+
+
+def test_a_prd_key_writes_no_watcher_record(client, db, two_drains):
+    """A watcher cannot run on one PRD's drain, so its records are not that drain's to write,
+    whichever PRD the notice names."""
+    from app.models import Alert, Enrolment
+
+    d = two_drains
+    proj = d["proj"]
+    notices = [
+        {"outcome": "watcher_started", "watcher": "w", "condition": d["other"]},
+        {"outcome": "watcher_started", "watcher": "w", "condition": d["own"]},
+        {"outcome": "watcher_idle", "watcher": "w", "condition": d["other"]},
+        {"outcome": "watcher_stuck", "watcher": "w", "condition": d["other"]},
+        {"outcome": "cap", "watcher": "w", "condition": "cap:10", "text": "at its cap"},
+        {"outcome": "refused", "watcher": "w", "prd": d["other"], "text": "refused"},
+    ]
+    for body in notices:
+        _refused(client.post("/api/fleet/drain-notices", json=body, headers=d["limited_hdr"]))
+    _refused(client.post("/api/fleet/watchers/report", headers=d["limited_hdr"],
+                         json={"watcher": "w", "event": "stuck", "every": 60}))
+    unstick = {"project_id": proj, "drain": "unit-a", "reason": "idle"}
+    for action, extra in (("state", {}), ("clear", {}), ("mint", {"agent_id": d["agent"]}),
+                          ("alert", {"prd": d["other"]}), ("alert", {"prd": d["own"]})):
+        _refused(client.post("/api/fleet/unstick", json={**unstick, "action": action, **extra},
+                             headers=d["limited_hdr"]))
+    db.expire_all()
+    assert db.query(Alert).count() == 0
+    assert db.query(Enrolment).count() == 0
+    # control: an unlimited key of the same project posts the notice, the report and the alert
+    ok = client.post("/api/fleet/drain-notices", json=notices[0], headers=d["planner_hdr"])
+    assert ok.status_code == 200, ok.text
+    ok = client.post("/api/fleet/watchers/report", headers=d["planner_hdr"],
+                     json={"watcher": "w", "event": "stuck", "every": 60})
+    assert ok.status_code == 200, ok.text
+    ok = client.post("/api/fleet/unstick", headers=d["planner_hdr"],
+                     json={**unstick, "action": "alert", "prd": d["other"]})
     assert ok.status_code == 200, ok.text

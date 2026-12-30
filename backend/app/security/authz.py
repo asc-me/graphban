@@ -836,6 +836,58 @@ def require_prd_key_drain(db: Session, key: ApiKey, drain_ref: str = "",
             refuse(f"drain {drain_ref!r} does not hold its PRD")
 
 
+def require_prd_key_items(db: Session, key: ApiKey, refs, what: str) -> None:
+    """Refuse a PRD-limited key a drain route naming an item outside its PRD.
+
+    An unlimited key returns at once. A ref that names no item is the route's to answer, the
+    way it answers any unknown item.
+    """
+    if not key.prd_id:
+        return
+    from app.services import keys as keys_svc
+
+    for ref in refs or ():
+        ref = str(ref or "").strip()
+        if not ref:
+            continue
+        item = db.get(Item, keys_svc.resolve_item(db, ref) or ref)
+        if item is not None and item.prd_id != key.prd_id:
+            raise Refused(
+                403, f"api key {key.name!r} is limited to PRD {key.prd_id}; item {ref!r} is "
+                f"outside it, so {what} is refused", rule_id=PRD_KEY_RULE,
+                hint="this key writes only its own PRD's items")
+
+
+def prd_key_reaches_attempt(db: Session, key: ApiKey, target) -> bool:
+    """Whether an attempt's seat or delegation is inside a PRD-limited key's PRD.
+
+    True for an unlimited key. A seat is inside when it was minted for that PRD or is bound
+    to one of its items; a delegation when its item is one.
+    """
+    if not key.prd_id:
+        return True
+    seat, delegation = target.seat, target.delegation
+    if seat is not None and seat.prd_id == key.prd_id:
+        return True
+    item_id = (seat.item_id if seat is not None else None) or (
+        delegation.item_id if delegation is not None else None)
+    item = db.get(Item, item_id) if item_id else None
+    return item is not None and item.prd_id == key.prd_id
+
+
+def require_not_prd_key(key: ApiKey, what: str) -> None:
+    """Refuse a PRD-limited key a standing watcher's record.
+
+    A watcher starts work across a project and cannot run on one PRD's drain, so none of its
+    notices, reports or unstick seats is a record that PRD's drain needs.
+    """
+    if key.prd_id:
+        raise Refused(
+            403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {what} is a standing "
+            "watcher's record, which that key does not write", rule_id=PRD_KEY_RULE,
+            hint="run the watcher on a key that is not limited to one PRD")
+
+
 def _read_only_tools() -> frozenset:
     from app.mcp_server import _READ_ONLY
     return frozenset(_READ_ONLY)
