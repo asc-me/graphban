@@ -77,6 +77,31 @@ def test_lapsed_lease_returns_to_queued(client, env):
     assert _claim(client, env, "drain2").status_code == 200
 
 
+def test_read_only_key_sees_lapsed_lease_without_requeuing_it(client, env):
+    rid = _create(client, env).json()["id"]
+    assert _claim(client, env).status_code == 200
+    expired = _now() - timedelta(minutes=1)
+    with SessionLocal() as db:
+        db.get(BenchRequest, rid).lease_expires_at = expired
+        db.commit()
+
+    key = client.post("/api/api-keys", headers=env["auth"], json={
+        "name": "reader", "project_id": env["proj"], "scopes": ["read"],
+    }).json()["plaintext"]
+    response = client.get(_url(env), headers={"X-API-Key": key})
+    assert response.status_code == 200
+    request = response.json()["request"]
+    assert request["id"] == rid
+    assert request["status"] == "queued"
+    assert request["claimed_by"] is None
+    with SessionLocal() as db:
+        stored = db.get(BenchRequest, rid)
+        assert stored.status == "running"
+        assert stored.claimed_by == env["seats"]["drain1"]
+        assert stored.lease_expires_at is not None
+    assert _claim(client, env, "drain2").status_code == 200
+
+
 def test_progress_per_pair_then_done(client, env):
     rid = _create(client, env).json()["id"]
     _claim(client, env)

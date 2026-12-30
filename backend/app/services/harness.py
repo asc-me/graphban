@@ -3168,9 +3168,9 @@ def snapshot_floors(db: Session) -> dict:
             "top_org_share": round(top, 3), "reason": reason}
 
 
-def publish_snapshot(db: Session) -> dict:
-    """Nightly capability_snapshot: the served aggregate, n as a band, no identifier."""
-    from app.models import CapabilitySnapshot, PlatformRollup
+def _snapshot_payload(db: Session) -> dict:
+    """The served aggregate, n as a band, no identifier."""
+    from app.models import PlatformRollup
 
     rows = db.scalars(select(PlatformRollup)).all()
     cells = []
@@ -3186,15 +3186,22 @@ def publish_snapshot(db: Session) -> dict:
             "size_band": row.size_band, "week": row.week,
             "rate": served["rate"], "n": served["n"],
         })
-    stamp = _now().date().isoformat()
-    existing, _ = single_row.get_or_insert(db, CapabilitySnapshot, {"snapshot_at": stamp})
-    savings_out = savings_aggregate(db)
-    existing.payload = {"snapshot_at": stamp, "cells": cells, "savings": savings_out}
-    existing.cell_count = len(cells)
+    return {"snapshot_at": _now().date().isoformat(), "cells": cells,
+            "cell_count": len(cells), "savings": savings_aggregate(db)}
+
+
+def publish_snapshot(db: Session) -> dict:
+    """Store the nightly capability snapshot."""
+    from app.models import CapabilitySnapshot
+
+    snapshot = _snapshot_payload(db)
+    existing, _ = single_row.get_or_insert(
+        db, CapabilitySnapshot, {"snapshot_at": snapshot["snapshot_at"]})
+    existing.payload = {k: v for k, v in snapshot.items() if k != "cell_count"}
+    existing.cell_count = snapshot["cell_count"]
     existing.published_at = _now()
     db.flush()
-    return {"snapshot_at": stamp, "cells": cells, "cell_count": len(cells),
-            "savings": savings_out}
+    return snapshot
 
 
 def latest_snapshot_at(db: Session) -> str | None:
@@ -3215,8 +3222,7 @@ def served_snapshot(db: Session) -> dict:
     snap = db.scalars(select(CapabilitySnapshot).order_by(
         CapabilitySnapshot.snapshot_at.desc())).first()
     if snap is None:
-        published = publish_snapshot(db)
-        return published
+        return _snapshot_payload(db)
     payload = snap.payload if isinstance(snap.payload, dict) else {}
     return {"snapshot_at": snap.snapshot_at,
             "cells": list(payload.get("cells") or []),

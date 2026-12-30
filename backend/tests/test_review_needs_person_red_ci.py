@@ -14,7 +14,7 @@ from app.services import fleet as fleet_svc
 from app.services import items as items_svc
 from tests.test_claim_review_not_yet import HEAD, _park, _ready
 from tests.test_delegation import (  # noqa: F401 — fixtures
-    _mcp, _ok, _stored, db, key, proj)
+    _agent, _mcp, _ok, _stored, db, key, proj)
 
 RUN = "https://github.com/o/r/actions/runs/46197397810"
 JOBS = "backend-sqlite failed; backend-postgres (2) failed; backend-postgres (4) failed"
@@ -22,7 +22,10 @@ JOBS = "backend-sqlite failed; backend-postgres (2) failed; backend-postgres (4)
 
 def _post(client, key, item, *, passed: bool, commit: str = HEAD,
           detail: str = JOBS) -> None:
-    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [{
+    # The shared key has registered agents, so a gate write must name one (GRPH-3419).
+    who = _agent(client, key, "attest", role_hint="worker",
+                 capabilities={"vendor": "test", "instance": "attest"})
+    _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": who, "evidence": [{
         "kind": "attestation", "adapter": "github-actions", "commit": commit,
         "run_ref": RUN, "branch": "gb/p95",
         "predicates": [{"name": items_svc.CI_PREDICATE, "passed": passed,
