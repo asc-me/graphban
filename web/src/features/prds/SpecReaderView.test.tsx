@@ -763,6 +763,44 @@ describe("reading one spec (GRPH-3273)", () => {
     expect(screen.queryByText("Accept as built")).not.toBeInTheDocument();
   }, 20000);
 
+  it("opens the accepted version after Accept as built, labelled live (GRPH-3391)", async () => {
+    const idea = specDoc({ body: fenceOf("user-flow", "flowchart TD") });
+    const live = specDoc({
+      id: "DOC-LIVE", status: "approved", spec_version: "1.0", version_state: "live",
+      body: fenceOf("user-flow", "flowchart TD"),
+      history: [
+        { id: "DOC-S", version: 1, content_hash: H("b"), created_by: "key:Dana", current: false, status: "idea", spec_version: "0.1" },
+        { id: "DOC-LIVE", version: 2, content_hash: H("c"), created_by: "key:Dana", current: true, status: "approved", spec_version: "1.0", version_state: "live" },
+      ],
+    });
+    mocks.specDocument.mockImplementation(async (_p: string, id: string) => (id === "DOC-LIVE" ? live : idea));
+    mocks.acceptSpec.mockResolvedValue({ id: "DOC-LIVE", slug: "auth", status: "approved", spec_version: "1.0" });
+    show("/prds/documents/DOC-S");
+    await userEvent.click(await screen.findByTestId("idea-accept"));
+    await userEvent.type(screen.getByLabelText("Commit the idea was written against"), "abc1234");
+    await userEvent.click(screen.getByTestId("idea-accept-confirm"));
+    await waitFor(() => expect(mocks.acceptSpec).toHaveBeenCalledWith("core", "auth", "abc1234"));
+    await waitFor(() => expect(mocks.specDocument).toHaveBeenCalledWith("core", "DOC-LIVE"));
+    expect(await screen.findByTestId("spec-version-state")).toHaveTextContent("live");
+    expect(screen.getByTestId("reference-version")).toHaveTextContent("1.0");
+    expect(screen.getByTestId("spec-reader-kind")).toHaveTextContent("Spec");
+    expect(screen.queryByTestId("idea-actions")).not.toBeInTheDocument();
+  }, 20000);
+
+  it("a refused accept stays on the idea and shows the server's reason (GRPH-3391)", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({ body: fenceOf("user-flow", "flowchart TD") }));
+    mocks.acceptSpec.mockRejectedValue(new Error(JSON.stringify({ detail: "auth is unchanged from 1.0" })));
+    show("/prds/documents/DOC-S");
+    await userEvent.click(await screen.findByTestId("idea-accept"));
+    await userEvent.type(screen.getByLabelText("Commit the idea was written against"), "abc1234");
+    await userEvent.click(screen.getByTestId("idea-accept-confirm"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("auth is unchanged from 1.0");
+    expect(screen.getByTestId("spec-reader-kind")).toHaveTextContent("Idea");
+    expect(screen.getByTestId("reference-version")).toHaveTextContent("0.1");
+    expect(screen.getByTestId("reference-note")).toHaveTextContent("Idea. Agents never build from an idea.");
+    expect(mocks.specDocument).not.toHaveBeenCalledWith("core", "DOC-LIVE");
+  }, 20000);
+
   function panel(facts: unknown, body = "") {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
