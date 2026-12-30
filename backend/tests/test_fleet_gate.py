@@ -56,7 +56,7 @@ def _mint(client, auth, scopes, proj):
 
 
 def _attest():
-    return {"kind": "attestation", "adapter": "ci", "commit": SHA,
+    return {"kind": "attestation", "adapter": "reviewer", "commit": SHA,
             "predicates": [{"name": "suite_green", "passed": True, "detail": "ok"}]}
 
 
@@ -137,7 +137,7 @@ def test_registered_agent_may_attest_another_clients_work(client, plain_key, gat
         f"{(out.get('structuredContent') or {}).get('error')}")
 
 
-def test_unidentified_gate_caller_may_attest_either(client, plain_key, gate_key):
+def test_unidentified_gate_caller_may_attest_either(client, auth, proj, plain_key, gate_key):
     """A `gate`-scoped key with no registered agent attests → accepted.  An adapter
     key (CI, a sync bridge) carries no agent identity, so the comparison has nothing
     to compare and the write proceeds exactly as today.
@@ -153,7 +153,8 @@ def test_unidentified_gate_caller_may_attest_either(client, plain_key, gate_key)
     _ok(client, gate_key, "update_item",
         {"id": item_id, "status": "review", "agent_id": builder["agent_id"]})
 
-    out = _rpc(client, gate_key, "update_item",
+    adapter_key = _mint(client, auth, ["read", "write", "gate"], proj)
+    out = _rpc(client, adapter_key, "update_item",
                {"id": item_id, "evidence": [_attest()]})
 
     assert not out.get("isError"), (
