@@ -7,6 +7,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { McpToolsView } from "@/features/mcp/McpToolsView";
+import { BoxAdminOnly, isBoxAdminRefusal } from "@/features/settings/BoxAdminOnly";
 import { MachinesPanel } from "@/features/settings/MachinesPanel";
 import { CredentialsPanel } from "@/features/settings/CredentialsPanel";
 import { HttpsPanel } from "@/features/settings/HttpsPanel";
@@ -320,6 +321,7 @@ export function InstallationsSection() {
   const rows: InstallationView[] = data
     ? [...Object.values(data.shelves).flat(), ...data.other]
     : [];
+  if (isBoxAdminRefusal(error)) return <BoxAdminOnly />;
   return (
     <Section
       title="Installations"
