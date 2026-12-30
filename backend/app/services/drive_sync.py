@@ -335,6 +335,8 @@ MANIFEST = "manifest.json"
 PREAMBLE_FILE = "preamble.md"
 REFERENCES_SUBDIR = "references"
 CONTRACTS_SUBDIR = "contracts"
+SPECS_SUBDIR = "specs"
+SPEC_STATES = ("approved", "live", "superseded")
 
 
 def _file_title(title: str) -> str:
@@ -359,7 +361,8 @@ def documents_to_store(db: Session, project_id: str) -> list[tuple]:
     out: list[tuple] = []
     rows = list(db.scalars(select(Document).where(
         Document.project_id == project_id,
-        Document.kind.in_(("preamble", doc_svc.REFERENCE, doc_svc.CONTRACT)),
+        Document.kind.in_(("preamble", doc_svc.REFERENCE, doc_svc.CONTRACT,
+                           doc_svc.SYSTEM_SPEC)),
     ).order_by(Document.version, Document.id)))
     preamble = [r for r in rows if r.kind == "preamble" and r.governing
                 and r.set_id == "" and r.screen == ""]
@@ -382,17 +385,38 @@ def documents_to_store(db: Session, project_id: str) -> list[tuple]:
     for r in rows:
         if r.kind == doc_svc.CONTRACT and r.governing and r.set_id in owned:
             out.append((r, f"{CONTRACTS_SUBDIR}/{r.set_id}.md"))
+    # Spec files (GRPH-3281, P156): every approved version, and the live one again as
+    # `live.md`. A draft or an idea is never written.
+    for r in rows:
+        if r.kind == doc_svc.SYSTEM_SPEC and r.status == doc_svc.LOCKED and r.slug:
+            out.append((r, f"{SPECS_SUBDIR}/{r.slug}/{doc_svc.spec_label(r)}.md"))
+            if r.spec_state == "live":
+                out.append((r, f"{SPECS_SUBDIR}/{r.slug}/live.md"))
     return out
 
 
 STORE_CHANGED = "changed in the store, not imported"
 
 
-def render_document(doc) -> str:
+def render_document(doc, state: str | None = None) -> str:
     """An export-only document as a stored file: front matter naming its id, kind and version,
-    then the body. Nothing in this block is ever read back into the ledger."""
+    then the body. Nothing in this block is ever read back into the ledger.
+
+    A spec version starts with its slug, version, state, base and the PRD that produced it
+    (GRPH-3281). `state` overrides the row's state, so an older file of the same version can
+    be recognised after it went from approved to live or superseded."""
     from app.services import documents as doc_svc
 
+    if doc.kind == doc_svc.SYSTEM_SPEC:
+        return ("---\n"
+                f"graphban_id: {doc.id}\n"
+                f"kind: {doc.kind}\n"
+                f"slug: {doc.slug}\n"
+                f"version: {doc_svc.spec_label(doc)}\n"
+                f"state: {state or doc.spec_state or 'approved'}\n"
+                f"base: {_yaml_str(doc.spec_base or '')}\n"
+                f"prd: {_yaml_str(doc.prd_id or '')}\n"
+                "---\n") + doc_svc.body_text(doc)
     return ("---\n"
             f"graphban_id: {doc.id}\n"
             f"kind: {doc.kind}\n"
@@ -413,13 +437,16 @@ def _ours(db: Session, project_id: str, doc, text: str) -> bool:
     rows = list(db.scalars(select(Document).where(
         Document.project_id == project_id, Document.kind == doc.kind,
         Document.set_id == doc.set_id, Document.screen == doc.screen)))
+    if doc.kind == doc_svc.SYSTEM_SPEC:
+        rows = [r for r in rows if r.slug == doc.slug]
     if doc.kind == doc_svc.REFERENCE:
         rows = [r for r in rows if r.title == doc.title]
     named = parse_front_matter_id(text)
     if named:
         rows = [r for r in rows if r.id == named]
     for r in rows:
-        if have == content_hash(render_document(r).encode("utf-8")):
+        states = SPEC_STATES if r.kind == doc_svc.SYSTEM_SPEC else (None,)
+        if any(have == content_hash(render_document(r, st).encode("utf-8")) for st in states):
             return True
         if not named and have == content_hash(doc_svc.body_text(r).encode("utf-8")):
             return True

@@ -691,3 +691,94 @@ def test_a_dropped_row_is_adopted_from_an_identical_file(client, auth, tmp_path)
     st = db.get(SyncState, ("alpha", SHARED))
     assert st.file_name == "ALPH-P2 — Alpha doc.md" and st.last_hash
     db.close()
+
+
+# ---- GRPH-3281 (P156): spec files in the store ----
+
+_SPEC_BODY = ("## Flow\n```mermaid\n%% type: user-flow\nflowchart LR\n  A-->B\n```\n"
+              "built\n\n## Rules\nmust hold\n")
+
+
+def _spec_head(path):
+    return path.read_text().split("---\n")[1]
+
+
+def test_a_sync_writes_each_approved_spec_version_and_live_md_but_no_idea(client, auth, tmp_path):
+    from app.services import documents as docs
+    from app.services import items as items_svc
+    from tests import attest
+    from tests.prd_approve import approve
+
+    _project(client, auth)
+    db = SessionLocal()
+    docs.put_document(db, project_id="sync", kind="system_spec", body=_SPEC_BODY,
+                      title="Auth flow", slug="auth-flow", prd_id=None, created_by="user:u1")
+    docs.accept_spec(db, project_id="sync", slug="auth-flow", accepted_by="user:u1",
+                     at_commit="a" * 40, actor="user:u1")
+    # A newer idea is saved after the live version: it is an idea, so it is not written.
+    docs.put_document(db, project_id="sync", kind="system_spec",
+                      body=_SPEC_BODY.replace("built", "changed"), title="Auth flow",
+                      slug="auth-flow", prd_id=None, created_by="user:u1")
+    # A second spec that is only an idea.
+    docs.put_document(db, project_id="sync", kind="system_spec", body=_SPEC_BODY,
+                      title="Other", slug="other", prd_id=None, created_by="user:u1")
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["export_status"] != "failed"
+    names = sorted(p.name for p in (tmp_path / "specs").rglob("*.md"))
+    assert names == ["1.0.md", "live.md"] and not (tmp_path / "specs" / "other").exists()
+    for name in names:
+        text = (tmp_path / "specs" / "auth-flow" / name).read_text()
+        head = text.split("---\n")[1]
+        assert "slug: auth-flow" in head and "version: 1.0" in head
+        assert "state: live" in head and "base:" in head and "prd:" in head
+        assert "built" in text
+    listed = {d["path"] for d in json.loads((tmp_path / "manifest.json").read_text())["documents"]}
+    assert {"specs/auth-flow/1.0.md", "specs/auth-flow/live.md"} <= listed
+    assert not any(p.startswith("specs/other") for p in listed)
+    # A second sync changes nothing and reports nothing a person edited.
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["store_changed"] == []
+
+    # A PRD's draft of auth-flow is not written: no 1.1.md.
+    prd = prd_svc.create_prd(db, title="Next change", project_id="sync",
+                             body="# Next change\n\n## Goals\n- ship\n")
+    docs.put_document(db, project_id="sync", kind="system_spec",
+                      body=_SPEC_BODY.replace("built", "second"), title="Auth flow",
+                      slug="auth-flow", prd_id=prd.id, created_by="user:u1", base="1.0")
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["export_status"] != "failed"
+    spec_dir = tmp_path / "specs" / "auth-flow"
+    assert not (spec_dir / "1.1.md").exists()
+    assert sorted(p.name for p in spec_dir.glob("*.md")) == ["1.0.md", "live.md"]
+
+    # Approving the PRD writes 2.0 as approved; live.md still holds 1.0.
+    approve(db, prd)
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["export_status"] != "failed"
+    head_20 = _spec_head(spec_dir / "2.0.md")
+    assert "state: approved" in head_20 and 'base: "1.0"' in head_20
+    assert prd.id in head_20
+    live_head = _spec_head(spec_dir / "live.md")
+    assert "version: 1.0" in live_head and "state: live" in live_head
+    assert "built" in (spec_dir / "live.md").read_text()
+    listed = {d["path"] for d in json.loads((tmp_path / "manifest.json").read_text())["documents"]}
+    assert {"specs/auth-flow/1.0.md", "specs/auth-flow/2.0.md",
+            "specs/auth-flow/live.md"} <= listed
+
+    # Completing the PRD's items makes 2.0 live: 1.0.md is superseded, live.md is 2.0,
+    # and the rewrite of files this box wrote is not reported as a person's edit.
+    item = items_svc.create_item(db, title="ship it", project_id="sync", prd_id=prd.id)
+    attest.complete(db, item.id)
+    rep = drive_sync.sync(db, "sync", root_dir=tmp_path)
+    assert "state: superseded" in _spec_head(spec_dir / "1.0.md")
+    live_text = (spec_dir / "live.md").read_text()
+    live_head = _spec_head(spec_dir / "live.md")
+    assert "version: 2.0" in live_head and "state: live" in live_head
+    assert "second" in live_text
+    assert rep["store_changed"] == []
+
+    # A person's edit of live.md is reported and kept, not imported.
+    edited = live_text.replace("second", "a person's edit")
+    assert edited != live_text
+    (spec_dir / "live.md").write_text(edited)
+    rep = drive_sync.sync(db, "sync", root_dir=tmp_path)
+    assert (spec_dir / "live.md").read_text() == edited
+    assert [(c["path"], c["state"]) for c in rep["store_changed"]] == [
+        ("specs/auth-flow/live.md", "changed in the store, not imported")]
+    db.close()
