@@ -1863,3 +1863,25 @@ def test_the_working_limit_is_the_watchers_arbiter_limit():
     from gbfleet import watcher
 
     assert rulings.WORKING_SECONDS == watcher.ARBITER_LIMIT
+
+
+def test_a_recommendation_refuses_a_source_from_another_project_and_an_answer_does_not(db):
+    """A recommendation citing a memory shard or decision in another or no project is refused, naming it; the question's own project is accepted."""
+    from app.models import Project
+
+    db.add(Project(id="other", name="other", tag="OTH"))
+    db.flush()
+    db.add(MemoryShard(id="m_far", project_id="other", text="elsewhere", status="published"))
+    db.add(MemoryShard(id="m_org", project_id=None, text="shared", status="published"))
+    db.commit()
+    own = _shard(db)
+    _, wait = _pair(db)
+    for ref in ("m_far", "m_org"):
+        with pytest.raises(rulings.SourceRefused, match=ref):
+            rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                              sources=[{"kind": "memory", "ref": ref, "quote": "q"}])
+    # An answer's source check is unchanged: it still resolves a shard from anywhere.
+    assert waits._resolve_source(db, {"kind": "memory", "ref": "m_far", "quote": "q"})["ref"] == "m_far"
+    r = rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                          sources=[{"kind": "memory", "ref": own, "quote": "q"}])["ruling"]
+    assert r["sources"][0]["ref"] == own

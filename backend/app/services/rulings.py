@@ -51,7 +51,7 @@ NOTHING_RECORDED = ("Nothing recorded decides this question: this recommendation
 PREAMBLE_CAP = 6000
 
 #: What the person reads on a recommendation made when the project had no preamble.
-NO_PREAMBLE = "The arbiter had no statement of what the app is for: this project has no preamble."
+NO_PREAMBLE = "This project has no stated purpose, so the recommendation wasn't checked against one."
 
 
 class RulingRefused(ValueError):
@@ -338,6 +338,31 @@ def preamble_for_arbiter(db: Session, project_id: str | None) -> dict | None:
     return out
 
 
+def _own_project_source(db: Session, project_id: str, src: dict) -> None:
+    """Refuse a source that belongs to another project (GRPH-3430), linked or not. A shared or
+    org-wide memory shard is another project's source here too. Only `recommend` checks this;
+    an answer to a question resolves sources as before."""
+    from app.models import MemoryShard, Prd
+    from app.services import keys
+
+    kind, ref = src["kind"], src["ref"]
+    owner: str | None = None
+    if kind == "prd":
+        prd = db.get(Prd, keys.resolve_prd(db, ref) or ref)
+        owner = prd.project_id if prd is not None else None
+    elif kind == "memory":
+        shard = db.get(MemoryShard, ref)
+        owner = shard.project_id if shard is not None else None
+    elif kind == "decision":
+        other = db.get(Item, keys.resolve_item(db, ref) or ref)
+        owner = other.project_id if other is not None else None
+    else:
+        return
+    if owner != project_id:
+        raise SourceRefused(f"source {kind} {ref!r} belongs to another project; a "
+                            "recommendation rests only on its own project's record")
+
+
 def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
               option: str | None = None, text: str | None = None, reason: str | None = None,
               would_change: str | None = None, sources: list | None = None,
@@ -384,9 +409,11 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
             raise SourceRefused("a standard is not a source: send it in `standards`, never "
                                 "`sources`; it decides nothing recorded")
         try:
-            resolved.append(waits_svc._resolve_source(db, src))
+            one = waits_svc._resolve_source(db, src)
         except ValueError as e:
             raise SourceRefused(str(e).replace("an agent answer", "a source")) from e
+        _own_project_source(db, wait.project_id, one)
+        resolved.append(one)
     if kind == "recommend" and not resolved:
         if not nothing_recorded:
             raise SourceRefused(
