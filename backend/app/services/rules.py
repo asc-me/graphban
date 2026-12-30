@@ -477,6 +477,18 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "member; while it is off a ruling-wanted watcher starts no child (GRPH-3110).",
          "enforced", _src("app/routers/projects.py", "_arbiter_person"), "code",
          risk="standard"),
+    Rule("settings.arbiter_person_only", "build",
+         "The server's arbiter setting is changed by a signed-in person",
+         "PUT /api/settings/arbiter refuses an API key by name; nothing changes (GRPH-3424).",
+         "enforced", _src("app/routers/settings.py", "put_arbiter_setting"), "code",
+         risk="standard"),
+    Rule("settings.arbiter_needs_box_admin", "build",
+         "The server's arbiter setting is changed by a server admin",
+         "PUT /api/settings/arbiter refuses a signed-in person who is not a server admin (the "
+         "check behind full sync); nothing changes and each admin change writes an audit event "
+         "(GRPH-3424).",
+         "enforced", _src("app/routers/settings.py", "put_arbiter_setting"), "code",
+         risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "

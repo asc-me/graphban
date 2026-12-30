@@ -755,8 +755,8 @@ def rotate_gitlab_token(installation_id: str, body: GitLabRotateIn,
 
 # ---- the arbiter: one setting for the server (GRPH-3424, GRPH-P163) ----
 
-ARBITER_KEY_RULE = "settings.arbiter_person_only"
-ARBITER_ADMIN_RULE = "settings.arbiter_needs_box_admin"
+ARBITER_SETTING_PERSON_RULE = "settings.arbiter_person_only"
+ARBITER_SETTING_ADMIN_RULE = "settings.arbiter_needs_box_admin"
 
 
 class ArbiterSettingIn(BaseModel):
@@ -791,12 +791,12 @@ def put_arbiter_setting(
         authorization.lower().startswith("bearer ") else ""
     if x_api_key or (bearer and is_api_key(bearer)):
         raise Refused(403, "changing the server's arbiter setting is a person's act: an API key "
-                      "cannot do it", rule_id=ARBITER_KEY_RULE,
+                      "cannot do it", rule_id=ARBITER_SETTING_PERSON_RULE,
                       hint="a server admin does it from the settings page")
     user = get_current_user(request=request, authorization=authorization, db=db)
     if not code_sync.is_box_admin(db, user):
         raise Refused(403, "only a server admin can change the arbiter setting",
-                      rule_id=ARBITER_ADMIN_RULE,
+                      rule_id=ARBITER_SETTING_ADMIN_RULE,
                       hint="ask the server's operator, or an owner/admin of one of their projects")
     if body.on is None and body.model is None and body.max_running is None:
         raise HTTPException(422, "send `on`, `model`, `max_running` or any of them")
