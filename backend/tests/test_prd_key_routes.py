@@ -1,10 +1,12 @@
 """The fleet routes a PRD-limited key may call, walked from one table (GRPH-3422).
 
 `authz.PRD_KEY_FLEET_ROUTES` lists every route of routers/fleet.py an API key can
-authenticate, and classifies every field each takes. These tests read the router and the
-request models, so a new key route, or a new field on a listed one, fails here until it is
-classified. Then they walk the table: a foreign id in each listed field is refused and
-stores nothing, and the key's own request on every listed route is still let through.
+authenticate, and classifies every field each takes. These tests read the app's routes the
+way test_key_route_reach.py does, and the request models, so a new key route, or a new field
+on a listed one, fails here until it is classified. Then they walk the table: a foreign id
+in each listed field is refused and stores nothing, and the key's own request on every
+listed route is still let through. With the table emptied, every key route refuses the
+limited key, which is how a route that takes a key around the check fails here.
 """
 from __future__ import annotations
 
@@ -27,14 +29,19 @@ from app.services import keys as keys_svc
 from tests.test_api_key_prd_scope import (  # noqa: F401  (fixtures)
     _item, db, other_proj, proj,
 )
+from tests.test_key_route_reach import _key_routes
 from tests.test_prd_key_allowlist import (  # noqa: F401  (fixtures)
     _person_seat, _stored_prd, two_drains,
 )
 
 TABLE = authz.PRD_KEY_FLEET_ROUTES
+#: The fleet router's own key dependencies. Each resolves the key and then runs the one
+#: check, `fleet_router._prd_key_gate`; a route of this router takes a key through one of
+#: them and no other way.
+GATED = {fleet_router._fleet_key, fleet_router._fleet_user_or_key, fleet_router._mint_caller}
 #: The dependencies that let an API key in. A route with one of these, or with no session
 #: check at all, is a key route.
-KEY_DEPENDENCIES = {get_agent_key, get_user_or_agent_key, fleet_router._mint_caller}
+KEY_DEPENDENCIES = {get_agent_key, get_user_or_agent_key} | GATED
 
 
 def _routes():
@@ -55,22 +62,63 @@ def _takes_a_key(route) -> bool:
     return bool(calls & KEY_DEPENDENCIES) or get_current_user not in calls
 
 
+def _app_key_routes() -> set:
+    """The fleet router's routes among the app's key routes, as test_key_route_reach.py
+    finds them: by reading what each handler and dependency calls, so a handler that
+    resolves a key by hand is a key route too."""
+    from app.main import app
+
+    own = {(method, "/api" + route.path) for method, route in _routes()}
+    return {(method, path.removeprefix("/api")) for method, path in _key_routes(app)
+            if (method, path) in own}
+
+
+def _fleet_key_routes() -> set:
+    return _app_key_routes() | {(method, route.path) for method, route in _routes()
+                                if _takes_a_key(route)}
+
+
+def _outside_the_gate(dependant) -> set:
+    """The key resolvers a route reaches without passing through a gated dependency."""
+    found = set()
+    for dep in dependant.dependencies:
+        if dep.call in GATED:
+            continue
+        if dep.call in (get_agent_key, get_user_or_agent_key):
+            found.add(dep.call.__name__)
+        found |= _outside_the_gate(dep)
+    return found
+
+
 # ---- the table lists every key route, and classifies every field ------------------------------
 
 def test_every_key_route_of_the_fleet_router_is_in_the_table():
-    key_routes = {(method, route.path) for method, route in _routes() if _takes_a_key(route)}
-    assert key_routes, "the fleet router has no key route: the walk found nothing"
+    from_app = _app_key_routes()
+    assert from_app, "the app's key-route inventory found no fleet route"
+    key_routes = _fleet_key_routes()
     unlisted = key_routes - set(TABLE)
     assert not unlisted, (
         "a fleet route takes an API key and is not in authz.PRD_KEY_FLEET_ROUTES; list it "
         f"with every field classified: {sorted(unlisted)}")
     stale = set(TABLE) - key_routes
     assert not stale, f"listed, but not a key route of the fleet router: {sorted(stale)}"
+    assert from_app == set(TABLE), (
+        "the app's key-route inventory and the table disagree: "
+        f"{sorted(from_app ^ set(TABLE))}")
 
 
-def test_the_gate_stands_in_front_of_every_fleet_route():
-    for method, route in _routes():
-        assert fleet_router._prd_key_gate in _calls(route.dependant), (method, route.path)
+def test_every_key_route_takes_its_key_through_the_gate():
+    """The declared half: a key route's resolver sits under one of the gated dependencies.
+    The half that is run is `test_with_no_table_every_key_route_refuses_a_prd_key`."""
+    by_path = {(method, route.path): route for method, route in _routes()}
+    for where in sorted(_fleet_key_routes()):
+        route = by_path[where]
+        assert _calls(route.dependant) & GATED, (
+            f"{where} takes an API key and none of the fleet router's gated dependencies")
+        loose = _outside_the_gate(route.dependant)
+        assert not loose, (
+            f"{where} reaches {sorted(loose)} without the PRD check; take the key with "
+            "Depends(_fleet_key) or Depends(_fleet_user_or_key)")
 
 
 def _leaves(annotation, prefix: str) -> list[str]:
@@ -415,22 +463,43 @@ def test_the_gate_reads_the_key_from_either_header(client, auth, db, two_drains,
     assert not _changed(before, _snapshot(db))
 
 
-def test_a_fleet_route_outside_the_table_is_refused_to_a_prd_key(client, db, two_drains):
-    """A route that is not listed takes no API key at all, and a PRD-limited key is refused
-    by name before the route's own credential check: the table is the whole of its reach."""
+def test_with_no_table_every_key_route_refuses_a_prd_key(client, db, two_drains, monkeypatch):
+    """The check is in front of every key route, and a route it does not list is refused:
+    with the table emptied, each one answers the limited key 403 by name and stores
+    nothing, while an unlimited key of the project is not refused by it."""
     d = two_drains
+    monkeypatch.setattr(authz, "PRD_KEY_FLEET_ROUTES", {})
+    before = _snapshot(db)
+    checked = 0
+    for method, path in sorted(_fleet_key_routes()):
+        assert "{" not in path, f"a path parameter this test does not fill: {path}"
+        limited = client.request(method, "/api" + path, headers=d["limited_hdr"], json={})
+        assert limited.status_code == 403, (method, path, limited.status_code, limited.text[:200])
+        assert limited.json().get("rule_id") == authz.PRD_KEY_RULE, (method, path, limited.text)
+        assert "is not a route that key may call" in limited.text, (method, path, limited.text)
+        plain = client.request(method, "/api" + path, headers=d["planner_hdr"], json={})
+        assert "limited to PRD" not in plain.text, (method, path, plain.text[:200])
+        checked += 1
+    assert checked == len(TABLE)
+    assert not _changed(before, _snapshot(db))
+
+
+def test_a_fleet_route_outside_the_table_takes_no_key(client, db, two_drains):
+    """A route that is not listed is a person's: no API key authenticates there, limited to
+    a PRD or not, so the table is the whole of a PRD-limited key's reach on this router."""
+    d = two_drains
+    listed = _fleet_key_routes()
     checked = 0
     for method, route in _routes():
-        if (method, route.path) in TABLE:
+        if (method, route.path) in listed:
             continue
         path = "/api" + route.path.replace("{seat_id}", "x").replace("{agent_id}", "x") \
             .replace("{drain}", "x")
         assert "{" not in path, f"a path parameter this test does not fill: {route.path}"
-        plain = client.request(method, path, headers=d["planner_hdr"], json={})
-        assert plain.status_code == 401, (method, path, plain.status_code, plain.text[:200])
-        limited = client.request(method, path, headers=d["limited_hdr"], json={})
-        assert limited.status_code == 403 and "limited to PRD" in limited.text, (
-            method, path, limited.status_code, limited.text[:200])
+        for hdr in (d["planner_hdr"], d["limited_hdr"],
+                    {"Authorization": f"Bearer {d['limited']}"}):
+            reply = client.request(method, path, headers=hdr, json={})
+            assert reply.status_code == 401, (method, path, reply.status_code, reply.text[:200])
         checked += 1
     assert checked, "every fleet route is in the table: nothing was checked"
 

@@ -804,10 +804,12 @@ def require_prd_key_tool(db: Session, key: ApiKey, tool: str, writes: bool, args
 # Every route in routers/fleet.py that an API key can authenticate is listed here, and every
 # query and body field it takes is classified: under `ids` with the kind of record it names,
 # or under `plain` when it names none. `require_prd_key_route` is the one check in front of
-# all of them (the fleet router's gate calls it before any handler runs): it resolves every
-# named id and refuses the whole request when one is outside the key's PRD or names nothing.
-# A route that is not listed is refused to a PRD-limited key, and test_prd_key_routes.py fails
-# for a key route or a field that is not classified here.
+# all of them: the fleet router takes a key only through its own key dependencies, and each
+# calls it once the key is resolved and before any handler runs. It resolves every named id
+# and refuses the whole request when one is outside the key's PRD or names nothing. A key
+# route that is not listed is refused to a PRD-limited key; the router's other routes take a
+# session and no key. test_prd_key_routes.py fails for a key route or a field that is not
+# classified here, and for a key route that takes its key around the check.
 #
 # A field is written `body:<path>` or `query:<name>`; `[]` steps into a list, `.` into an
 # object, so `body:held[].item` is the `item` of every row of `held`. The kinds:

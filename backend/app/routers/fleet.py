@@ -51,31 +51,17 @@ async def _request_body(request: Request) -> bytes:
     return await request.body()
 
 
-def _prd_key_gate(
-    request: Request,
-    raw_body: bytes = Depends(_request_body),
-    authorization: str | None = Header(default=None),
-    x_api_key: str | None = Header(default=None),
-    db: Session = Depends(get_db),
-) -> None:
-    """In front of every route of this router: a key limited to one PRD reaches only the
-    routes, and names only the ids, that `authz.PRD_KEY_FLEET_ROUTES` lists for its PRD.
+def _prd_key_gate(request: Request, raw_body: bytes, key: ApiKey, db: Session) -> None:
+    """The one check in front of every route of this router that an API key can
+    authenticate: a key limited to one PRD reaches only the routes, and names only the ids,
+    that `authz.PRD_KEY_FLEET_ROUTES` lists for its PRD.
 
-    A session, an unlimited key and a key that does not verify pass through; the route's own
-    credential check answers those. A request that presents a PRD-limited key is held to it
-    even when it also carries a session. The body is the JSON the handler's model is built
-    from, so the ids judged here are the ids the handler acts on.
+    It runs inside the three dependencies below, which are the only way a route of this
+    router takes a key, so it has refused before any handler runs. An unlimited key passes
+    through. The body is the JSON the handler's model is built from, so the ids judged here
+    are the ids the handler acts on.
     """
-    from app.security.apikey import _find_by_plaintext, verify_api_key
-
-    raw = _presented_api_key(authorization, x_api_key)
-    if not raw:
-        return
-    row = _find_by_plaintext(db, raw)
-    if row is None or not row.prd_id:
-        return
-    key = verify_api_key(db, raw)
-    if key is None or not key.prd_id:
+    if not key.prd_id:
         return
     try:
         body = json.loads(raw_body) if raw_body else None
@@ -89,7 +75,30 @@ def _prd_key_gate(
                                 query=request.query_params, body=body)
 
 
-router = APIRouter(prefix=_PREFIX, tags=["fleet"], dependencies=[Depends(_prd_key_gate)])
+def _fleet_key(
+    request: Request,
+    raw_body: bytes = Depends(_request_body),
+    key: ApiKey = Depends(get_agent_key),
+    db: Session = Depends(get_db),
+) -> ApiKey:
+    """The API key of a route of this router. `get_agent_key`, then the PRD check."""
+    _prd_key_gate(request, raw_body, key, db)
+    return key
+
+
+def _fleet_user_or_key(
+    request: Request,
+    raw_body: bytes = Depends(_request_body),
+    who: User | ApiKey = Depends(get_user_or_agent_key),
+    db: Session = Depends(get_db),
+) -> User | ApiKey:
+    """A session or an API key, for a read both make. A key gets the PRD check."""
+    if isinstance(who, ApiKey):
+        _prd_key_gate(request, raw_body, who, db)
+    return who
+
+
+router = APIRouter(prefix=_PREFIX, tags=["fleet"])
 
 
 @router.get("")
@@ -189,15 +198,18 @@ def fleet_presence(project_id: str | None = None, db: Session = Depends(get_db),
 
 def _mint_caller(
     request: Request,
+    raw_body: bytes = Depends(_request_body),
     db: Session = Depends(get_db),
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
 ) -> User | ApiKey:
     """JWT session or API key. `get_user_or_agent_key` drops `request`, so a session
-    mint would lose `session_id` and write an ownerless key."""
+    mint would lose `session_id` and write an ownerless key. A key gets the PRD check."""
     if _presented_api_key(authorization, x_api_key):
-        return get_agent_key(request=request, authorization=authorization,
-                             x_api_key=x_api_key, db=db)
+        key = get_agent_key(request=request, authorization=authorization,
+                            x_api_key=x_api_key, db=db)
+        _prd_key_gate(request, raw_body, key, db)
+        return key
     return get_current_user(request=request, authorization=authorization, db=db)
 
 
@@ -596,7 +608,7 @@ class MergerLeaseIn(BaseModel):
 
 @router.post("/merger-lease")
 def post_merger_lease(body: MergerLeaseIn, db: Session = Depends(get_db),
-                      key: ApiKey = Depends(get_agent_key)):
+                      key: ApiKey = Depends(_fleet_key)):
     """Elect the drain's one merger: grant, renew or release, by one conditional write.
 
     Authenticated by the key, like `/unstick`: it is the supervisor's coordination with the
@@ -653,7 +665,7 @@ class ClusterLeaseIn(BaseModel):
 
 @router.post("/cluster-lease")
 def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
-                       key: ApiKey = Depends(get_agent_key)):
+                       key: ApiKey = Depends(_fleet_key)):
     """Grant a cluster to one host only, or hold a lapsed one for a person.
 
     Authenticated by the key, like `/merger-lease`: the supervisor's coordination with the
@@ -731,7 +743,7 @@ class DrainHostIn(BaseModel):
 
 @router.post("/drain-host")
 def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
-                    key: ApiKey = Depends(get_agent_key)):
+                    key: ApiKey = Depends(_fleet_key)):
     """Declare this host on its drain and renew the cluster leases it still builds."""
     from app.services import drains as drains_svc
 
@@ -775,7 +787,7 @@ class GithubTokenIn(BaseModel):
 
 @router.post("/github-token")
 def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
-                      key: ApiKey = Depends(get_agent_key)):
+                      key: ApiKey = Depends(_fleet_key)):
     """Mint one repository-scoped installation token for this drain host.
 
     Authenticated by the drain credential, like `/drain-host`: the supervisor's coordination
@@ -814,7 +826,7 @@ def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
 
 @router.post("/gitlab-token")
 def post_gitlab_token(body: GithubTokenIn, db: Session = Depends(get_db),
-                      key: ApiKey = Depends(get_agent_key)):
+                      key: ApiKey = Depends(_fleet_key)):
     """The installation holder's GitLab token for this drain host's repository (GRPH-2862).
 
     Same credential and body as `/github-token`. A repository on no GitLab host, no GitLab
@@ -861,7 +873,7 @@ class DrainCycleIn(BaseModel):
 
 @router.post("/drain-cycle")
 def post_drain_cycle(body: DrainCycleIn, db: Session = Depends(get_db),
-                     key: ApiKey = Depends(get_agent_key)):
+                     key: ApiKey = Depends(_fleet_key)):
     """Record a finished cycle: the versions it ran, and whether it stalled."""
     from app.services import drains as drains_svc
 
@@ -883,7 +895,7 @@ def post_drain_cycle(body: DrainCycleIn, db: Session = Depends(get_db),
 
 @router.get("/drain-cycles")
 def get_drain_cycles(project_id: str | None = None, db: Session = Depends(get_db),
-                     who=Depends(get_user_or_agent_key)):
+                     who=Depends(_fleet_user_or_key)):
     """Finished cycles on this project's drains. `governed` is true because this looked.
 
     An empty list means nothing has been recorded. That is not a clean cycle.
@@ -934,7 +946,7 @@ class TierMapIn(BaseModel):
 
 @router.get("/tier-map")
 def read_tier_map(project_id: str, db: Session = Depends(get_db),
-                  who=Depends(get_user_or_agent_key)):
+                  who=Depends(_fleet_user_or_key)):
     """The harness × tier map: packaged model, stored override, what the fleet will run.
 
     Its own route rather than only a key on `/fleet` because the panel saves and re-reads the
@@ -1059,7 +1071,7 @@ class AttemptIn(BaseModel):
 
 @router.post("/attempts")
 def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
-                 key: ApiKey = Depends(get_agent_key)):
+                 key: ApiKey = Depends(_fleet_key)):
     """What only the supervisor knows, posted twice per child (PRD-38 D3).
 
     **Authenticated by the key, not by a session**, because the caller is a supervisor process
@@ -1120,7 +1132,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
 
 @router.get("/spend-limits")
 def get_spend_limits(project_id: str | None = None, db: Session = Depends(get_db),
-                     who=Depends(get_user_or_agent_key)):
+                     who=Depends(_fleet_user_or_key)):
     """The deployment and org ceilings a standing watcher reads once a cycle (GRPH-2746).
 
     The same two numbers a drain's spend block is bound by (`project_spend_limits`). Null is
@@ -1150,7 +1162,7 @@ def get_spend_limits(project_id: str | None = None, db: Session = Depends(get_db
 
 @router.get("/watcher-attempts")
 def get_watcher_attempts(since: datetime, wave_prefix: str, db: Session = Depends(get_db),
-                         key: ApiKey = Depends(get_agent_key)):
+                         key: ApiKey = Depends(_fleet_key)):
     """The attempt records of children ONE standing watcher started, since `since`
     (GRPH-2288). The watcher's 24-hour spend window is read from here.
 
@@ -1170,7 +1182,7 @@ def get_watcher_attempts(since: datetime, wave_prefix: str, db: Session = Depend
 
 @router.get("/qwen-unreported")
 def get_qwen_unreported(since: datetime, db: Session = Depends(get_db),
-                        key: ApiKey = Depends(get_agent_key)):
+                        key: ApiKey = Depends(_fleet_key)):
     """qwen-code attempts on this key's project whose token counts are still null,
     reported at or after `since` (GRPH-2715).
 
@@ -1216,7 +1228,7 @@ class ObservationIn(BaseModel):
 
 @router.post("/observations")
 def post_observation(body: ObservationIn, db: Session = Depends(get_db),
-                     key: ApiKey = Depends(get_agent_key)):
+                     key: ApiKey = Depends(_fleet_key)):
     """A base, a draft PR, a salvage, a withheld proposal, or a lease keep-alive.
 
     **Authenticated by the key, not by a session**, same as `POST /attempts`. A credential
@@ -1253,7 +1265,7 @@ class SeatLaunchIn(BaseModel):
 
 @router.post("/seat-launches")
 def post_seat_launch(body: SeatLaunchIn, db: Session = Depends(get_db),
-                     key: ApiKey = Depends(get_agent_key)):
+                     key: ApiKey = Depends(_fleet_key)):
     """The vendor, model, tier and host `gbfleet` launches on a seat, before its child registers.
 
     Authenticated by the key, like `/attempts`, and only the key of the seat's minter: any
@@ -1312,7 +1324,7 @@ class DrainNoticeIn(BaseModel):
 
 @router.post("/drain-notices")
 def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
-                      key: ApiKey = Depends(get_agent_key)):
+                      key: ApiKey = Depends(_fleet_key)):
     """The drain's `drained` / `stalled` / `working` notice, as an alert for the PRD owner.
 
     Authenticated by the key, like `/attempts`. The project is the PRD record's own: a PRD that
@@ -1462,7 +1474,7 @@ def put_watcher_pause(body: WatcherPauseIn, db: Session = Depends(get_db),
 
 @router.get("/watchers/paused")
 def get_paused_watchers(project_id: str | None = None, db: Session = Depends(get_db),
-                        actor=Depends(get_user_or_agent_key)):
+                        actor=Depends(_fleet_user_or_key)):
     """The watcher tags paused in a project. A watcher reads this each cycle (its key's
     projects); the box UI reads it for one project."""
     from app.services import alerts as alerts_svc
@@ -1501,7 +1513,7 @@ class WatcherReportIn(BaseModel):
 
 @router.post("/watchers/report")
 def post_watcher_report(body: WatcherReportIn, db: Session = Depends(get_db),
-                        key: ApiKey = Depends(get_agent_key)):
+                        key: ApiKey = Depends(_fleet_key)):
     """A watcher says it ran a cycle. Home reads the stuck watcher's latest one: older than its
     own interval plus the restart margin and the stalled-drains count is unknown, never 0."""
     from app.services import alerts as alerts_svc
@@ -1622,7 +1634,7 @@ def _post_refused_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
 
 @router.get("/drain-notices/latest")
 def get_latest_cap_notice(watcher: str, db: Session = Depends(get_db),
-                          key: ApiKey = Depends(get_agent_key)):
+                          key: ApiKey = Depends(_fleet_key)):
     """A watcher's own latest cap notice and whether it has made a start since (GRPH-2289).
 
     The watcher keeps no memory of its own: before posting a cap notice it reads this, and
@@ -1667,7 +1679,7 @@ UNSTICK_ACTIONS = ("state", "mint", "alert", "clear")
 
 @router.post("/unstick")
 def post_unstick(body: UnstickIn, db: Session = Depends(get_db),
-                 key: ApiKey = Depends(get_agent_key)):
+                 key: ApiKey = Depends(_fleet_key)):
     """The server as a stuck watcher's memory: its seat and its alert per drain and reason.
 
     Authenticated by the key, like `/drain-notices`. A project this key cannot write answers
@@ -1745,7 +1757,7 @@ class ModelInventoryIn(BaseModel):
 
 @router.post("/model-inventory")
 def post_model_inventory(body: ModelInventoryIn, db: Session = Depends(get_db),
-                         key: ApiKey = Depends(get_agent_key)):
+                         key: ApiKey = Depends(_fleet_key)):
     """Fleet reports what a harness offers. Authenticated by the key, like `/attempts`."""
     if body.project_id not in authz.key_writable_ids(db, key):
         raise HTTPException(404, "no such project")

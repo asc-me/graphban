@@ -922,9 +922,24 @@ def _detail(response) -> str:
     return str(detail)
 
 
+def _is_prd_limit_refusal(response) -> bool:
+    """The fleet routes refuse a key limited to one PRD an id outside that PRD, and a route
+    that is not its drain's, before the route's own project check (GRPH-3422). The other
+    project's rows are all outside its PRD, so for that key this is the reach refusal."""
+    if response.status_code != 403:
+        return False
+    try:
+        payload = response.json()
+    except Exception:
+        return False
+    return isinstance(payload, dict) and payload.get("rule_id") == authz.PRD_KEY_RULE
+
+
 def _is_reach_refusal(response) -> bool:
     if response.status_code not in (403, 404):
         return False
+    if _is_prd_limit_refusal(response):
+        return True
     text = _detail(response).lower()
     return any(marker in text for marker in REACH_MARKERS)
 
