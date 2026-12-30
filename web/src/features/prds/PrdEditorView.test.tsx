@@ -282,7 +282,7 @@ describe("Fill gaps failure (GRPH-3372)", () => {
 describe("PRD page asks whether a closed PRD's spec versions are live (GRPH-3388)", () => {
   const spec = (over: Record<string, unknown> = {}) => ({
     project: "core", slug: "auth-flow", relation: "changes", base: null, version: "1.0",
-    live_version: "1.0", behind: 0, live: false, ...over,
+    live_version: "1.0", behind: 0, live: false, version_state: "approved", ...over,
   });
   function setup(opts: { deferred?: boolean; specs?: unknown[] } = {}) {
     const deferred = opts.deferred ?? true;
@@ -307,7 +307,7 @@ describe("PRD page asks whether a closed PRD's spec versions are live (GRPH-3388
     // After the answer the server reports the version live.
     mocks.specPrd.mockResolvedValue({
       prd_id: "GRPH-P103", status: "closed", version: "v1.0", content_hash: "h", baseline_hash: "b",
-      baseline_version: "v1.0", design_set: null, specs: [spec({ live: true })],
+      baseline_version: "v1.0", design_set: null, specs: [spec({ live: true, version_state: "live" })],
     });
     await userEvent.setup().click(within(row).getByRole("button", { name: "Mark live" }));
     expect(mocks.answerSpecLive).toHaveBeenCalledWith("GRPH-P103", { "auth-flow@1.0": true });
@@ -330,11 +330,23 @@ describe("PRD page asks whether a closed PRD's spec versions are live (GRPH-3388
   });
 
   it("does not ask about a version already live or superseded", async () => {
-    setup({ specs: [spec({ live: true }), spec({ slug: "old", version: "1.0", live_version: "2.0" })] });
+    setup({ specs: [spec({ live: true, version_state: "live" }), spec({ slug: "old", version: "1.0", live_version: "2.0", version_state: "superseded" })] });
     await show("closed");
     await waitFor(() => expect(mocks.closeReport).toHaveBeenCalled());
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByTestId("spec-live")).toBeNull();
+  });
+
+  it("asks about 2.0 while 1.0 is still live, and posts that version", async () => {
+    setup({ specs: [spec({
+      base: "1.0", version: "2.0", live_version: "1.0", behind: 0, live: true, version_state: "approved",
+    })] });
+    mocks.answerSpecLive.mockResolvedValue([]);
+    await show("closed");
+    const row = await screen.findByTestId("spec-live-row");
+    expect(row).toHaveTextContent("auth-flow@2.0");
+    await userEvent.setup().click(within(row).getByRole("button", { name: "Mark live" }));
+    expect(mocks.answerSpecLive).toHaveBeenCalledWith("GRPH-P103", { "auth-flow@2.0": true });
   });
 
   it("shows a refusal in words beside the question", async () => {

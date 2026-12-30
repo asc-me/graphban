@@ -65,7 +65,8 @@ citation drops and `_settled_through` still sees how far each approval settled.
 `specs_for_prd` reports every version the latest approval relied on, plus the version
 the PRD produced, with the live version and how many majors behind it the pinned one
 is; those move when a later version locks, while the pinned versions move only through
-a rebaseline.
+a rebaseline. Each row also carries `version_state`: `approved`, `live` or `superseded`
+for the recorded `version` itself, empty when that version cannot be read.
 A cited idea is never linked, so citing neither locks it nor records reliance.
 
 A PRD can rely on a spec in another project reached by a live link (GRPH-3264), cited
@@ -1522,23 +1523,29 @@ def _spec_entry(db: Session, r: PrdSpec) -> dict:
     # recorded version stays, `live_version` is null and the pin is not shown as current.
     reachable = (home == r.project_id
                  or prd_svc._live_link(db, r.project_id, home))
-    lock, is_live = (live_or_newest(_spec_rows(db, home, r.slug)) if reachable
-                     else (None, False))
+    rows = _spec_rows(db, home, r.slug) if reachable else []
+    lock, is_live = live_or_newest(rows) if reachable else (None, False)
     live = spec_label(lock) if lock is not None else None
     version = r.produces or r.relies_on or None
     behind = (max(0, _version_key(live)[0] - _version_key(version)[0])
               if live is not None and version is not None else 0)
+    # `live` is whether `live_version` is live. The page that asks "is this version
+    # live?" needs the state of `version` itself (GRPH-3388): a later approved 2.0
+    # sits beside a live 1.0, so `live` is true while 2.0 is still only approved.
+    recorded = next((d for d in rows if d.status == LOCKED and spec_label(d) == version),
+                    None) if version else None
+    version_state = _state_of(recorded) if recorded is not None else ""
     return {"project": home, "slug": r.slug,
             "relation": "changes" if r.produces else "relies",
             "base": (r.relies_on or None) if r.produces else None,
             "version": version, "live_version": live, "behind": behind,
-            "live": is_live,
+            "live": is_live, "version_state": version_state,
             **({"stack_state": r.stack_state} if r.stack_state else {})}
 
 
 def specs_for_prd(db: Session, prd_id: str, project_id: str) -> list[dict]:
     """The exact spec versions this PRD's latest approval recorded (GRPH-3261, GRPH-3263):
-    `{project, slug, relation, base, version, live_version, behind}`.
+    `{project, slug, relation, base, version, live_version, behind, live, version_state}`.
 
     `relation` is `changes` when the approval produced a version — `base` the version it
     started from (null when no approved base existed), `version` the one produced — and
@@ -1547,8 +1554,12 @@ def specs_for_prd(db: Session, prd_id: str, project_id: str) -> list[dict]:
     rebaseline still reports the version the PRD produced; citation pins are those of
     the latest approval only. `live_version` is the spec's newest locked version NOW
     (null when none is locked), and `behind` how many major versions the recorded one
-    is behind it: a flag that never blocks a build, a review or a merge. A later lock
-    moves only those two; the recorded `base`/`version` move only through a rebaseline.
+    is behind it: a flag that never blocks a build, a review or a merge. `live` is
+    whether that `live_version` is live, not whether `version` is. `version_state` is
+    `_state_of` the recorded version: `approved`, `live` or `superseded`, empty when
+    the home project cannot be read. A later lock moves `live_version`, `behind` and
+    `live`; going live also moves `version_state`. The recorded `base`/`version` move
+    only through a rebaseline.
     A cited idea was never linked, so it is not listed: citing is not relying. Empty:
     no approval of this PRD recorded a spec.
 

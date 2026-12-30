@@ -2358,8 +2358,10 @@ export interface SpecPrdSpec {
   version: string | null;
   live_version: string | null;
   behind: number;
-  /** Whether the spec's newest locked version is live. */
+  /** Whether `live_version` is live. This is not the state of `version`. */
   live: boolean;
+  /** State of `version`: approved, live or superseded. Empty when unread. */
+  version_state: "approved" | "live" | "superseded" | "";
 }
 
 export interface SpecScreen {

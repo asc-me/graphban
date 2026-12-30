@@ -429,7 +429,7 @@ function SpecLivePanel({ prdId, projectId, facts, onAnswered }: {
   const deferred = !!report?.closed?.dispositions?.some((d) => d.disposition === "deferred");
   if (!deferred) return null;
   const waiting = (facts?.specs ?? []).filter(
-    (s) => s.relation === "changes" && s.version && !s.live && s.live_version === s.version);
+    (s) => s.relation === "changes" && s.version && s.version_state === "approved");
   if (!waiting.length) return null;
 
   async function markLive(key: string) {
@@ -455,7 +455,7 @@ function SpecLivePanel({ prdId, projectId, facts, onAnswered }: {
           const key = `${s.slug}@${s.version}`;
           return (
             <li key={key} className="flex flex-wrap items-center gap-2" data-testid="spec-live-row">
-              <span className="font-mono text-[11px]">{key}</span>
+              <span className="font-mono text-meta">{key}</span>
               <span className="text-muted">approved, not live</span>
               {canWrite && (
                 <Button size="sm" variant="outline" disabled={busy === key} onClick={() => markLive(key)}>
