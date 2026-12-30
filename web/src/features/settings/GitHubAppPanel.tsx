@@ -12,6 +12,7 @@
  */
 import * as React from "react";
 
+import { BoxAdminOnly, isBoxAdminRefusal } from "@/features/settings/BoxAdminOnly";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import {
@@ -48,6 +49,7 @@ export function permissionLine(key: string, level: string): string {
 export function GitHubAppPanel() {
   const { data, error, isLoading, refetch } = useGitHubApp();
   if (isLoading) return <p className="text-[13px] text-muted">Loading GitHub settings…</p>;
+  if (isBoxAdminRefusal(error)) return <BoxAdminOnly />;
   if (error || !data) {
     return (
       <div role="alert" className="max-w-2xl space-y-2">

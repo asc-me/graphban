@@ -3155,13 +3155,24 @@ def _item_dict(item) -> dict:
     return items_svc.item_dict(item)
 
 
+def _out_of_reach(db, key, project_id: str, missing: str, refusal: str, *,
+                  missing_hint: str | None = None, refusal_hint: str | None = None):
+    """A record outside the key's reach answers exactly as a missing one does, so a lookup
+    by id cannot tell the two apart. Someone who can already read the record (the key's
+    own person is a member of its project) is told what is missing: nothing is hidden."""
+    if key is not None and key.user_id and authz.can_read(db, key.user_id, project_id):
+        raise authz.Forbidden(refusal, hint=refusal_hint)
+    raise errors.NotFound(missing, hint=missing_hint)
+
+
 def _readable_prd(db, prd_id: str, readable, *, key=None, tool: str = "get_prd"):
     prd = prd_svc.get_prd(db, prd_id, project_ids=readable)
     if prd is None:
         raise errors.NotFound(f"prd not found: {prd_id}")
     if prd.project_id not in readable:
         if key is None or authz.through_link(db, key, tool, prd.project_id) != "read":
-            raise authz.Forbidden(f"prd {prd_id!r} is outside this key's project scope")
+            _out_of_reach(db, key, prd.project_id, f"prd not found: {prd_id}",
+                          f"prd {prd_id!r} is outside this key's project scope")
     return prd
 
 
@@ -3187,14 +3198,15 @@ def _key_user_id(db, key: ApiKey) -> str | None:
     return key.user_id if key.user_id and db.get(User, key.user_id) is not None else None
 
 
-def _writable_prd(db, prd_id: str, allowed):
+def _writable_prd(db, prd_id: str, allowed, key=None):
     """Scope-gated like every other write tool. Checked BEFORE the service call, so a key
     without write scope cannot learn whether a PRD exists by reading the error."""
     prd = prd_svc.get_prd(db, prd_id, project_ids=allowed)
     if prd is None:
         raise errors.NotFound(f"prd not found: {prd_id}")
     if prd.project_id not in allowed:
-        raise authz.Forbidden(f"prd {prd_id!r} is outside this key's write scope")
+        _out_of_reach(db, key, prd.project_id, f"prd not found: {prd_id}",
+                      f"prd {prd_id!r} is outside this key's write scope")
     return prd
 
 
@@ -3549,11 +3561,12 @@ def _scoped_item(db: Session, item_id: str, scope_ids: list[str], *,
         if (reached == "read_filed" and tool == "get_item_details"
                 and item.filed_from_project_id == key.project_id):
             return item
-    raise authz.Forbidden(
+    _out_of_reach(
+        db, key, item.project_id, f"item not found: {item_id}",
         f"item {item_id!r} is outside this key's project scope",
-        hint=(authz.missing_link_hint(db, key, tool, item.project_id)
-              if key is not None and tool else None),
-    )
+        missing_hint="use search_items to find a valid id",
+        refusal_hint=(authz.missing_link_hint(db, key, tool, item.project_id)
+                      if key is not None and tool else None))
 
 
 def _unregistered_planner_call(tool: str, project_id: str) -> errors.Validation:
@@ -4856,7 +4869,7 @@ def tool_add_memory(call: ToolCall) -> Any:
     if cached is not None:
         return _shard_dict(cached)
     if args.get("item_id"):
-        _scoped_item(db, args["item_id"], allowed)
+        _scoped_item(db, args["item_id"], allowed, key=key)
     quotas.enforce_shard_quota(db, quotas.org_id_for_project(db, pid))
     # Agent-written memory enters as a CANDIDATE — it reaches the trusted
     # retrieval path only after a human publishes it (AL-49).
@@ -5339,7 +5352,7 @@ def tool_set_entitlement(call: ToolCall) -> Any:
 
 def tool_delegate(call: ToolCall) -> Any:
     db, args, key, session_id, readable = call.db, call.args, call.key, call.session_id, call.readable
-    item = _scoped_item(db, args["id"], readable)
+    item = _scoped_item(db, args["id"], readable, key=key)
     me = _agent_for_call(db, key, args, session_id)
     if not me:
         raise _unregistered_planner_call("delegate", item.project_id)
@@ -5658,7 +5671,7 @@ def tool_sign_off(call: ToolCall) -> Any:
 
 def tool_bounce(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    _scoped_item(db, args["id"], allowed)
+    _scoped_item(db, args["id"], allowed, key=key)
     agent = fleet_svc.caller_identity(args.get("agent_id"), key)
     try:
         item = fleet_svc.bounce(
@@ -5780,7 +5793,7 @@ def tool_mint_enrolment(call: ToolCall) -> Any:
     project_id = pid
     item = None
     if item_key:
-        item = _scoped_item(db, item_key, readable)
+        item = _scoped_item(db, item_key, readable, key=key)
         item_id = item.id
         project_id = item.project_id
     # GRPH-1039. Checked for EVERY mint, not only the bound one, and after the project is
@@ -5931,7 +5944,7 @@ def tool_heartbeat(call: ToolCall) -> Any:
         return {"agent_id": live.id, "state": live.state,
                 "heartbeat_interval_seconds": fleet_svc.heartbeat_interval_seconds(),
                 "presence_ttl_seconds": fleet_svc.presence_ttl_seconds()}
-    _scoped_item(db, args["id"], allowed)  # raises the precise error first
+    _scoped_item(db, args["id"], allowed, key=key)  # raises the precise error first
     # One call keeps BOTH alive (PRD-17 D1). An agent that heartbeats its item lease but
     # not its presence would be declared dead while visibly working — and the roster
     # would then be reporting the opposite of what is happening.
@@ -5954,7 +5967,7 @@ def tool_heartbeat(call: ToolCall) -> Any:
 
 def tool_release_item(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    _scoped_item(db, args["id"], allowed)
+    _scoped_item(db, args["id"], allowed, key=key)
     agent = fleet_svc.caller_identity(args.get("agent_id"), key)
     item = items_svc.release_item(db, args["id"], agent,
                                   to_status=args.get("to_status", "next"),
@@ -6043,7 +6056,7 @@ def tool_file_suggested_item(call: ToolCall) -> Any:
 
 def tool_answer_wait(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    _scoped_item(db, args["wait"], allowed)
+    _scoped_item(db, args["wait"], allowed, key=key)
     agent = fleet_svc.caller_identity(args.get("agent_id"), key)
     user = db.get(User, key.user_id) if key.user_id else None
     try:
@@ -6061,7 +6074,7 @@ def tool_recommend_ruling(call: ToolCall) -> Any:
     from app.services import rulings as rulings_svc
 
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    _scoped_item(db, args["wait"], allowed)
+    _scoped_item(db, args["wait"], allowed, key=key)
     agent = fleet_svc.caller_identity(args.get("agent_id"), key)
     try:
         return rulings_svc.recommend(
@@ -6087,7 +6100,8 @@ def tool_recommend_ruling(call: ToolCall) -> Any:
 
 def tool_extract_lessons(call: ToolCall) -> Any:
     db, args, defer, allowed = call.db, call.args, call.defer, call.allowed
-    _scoped_item(db, args["id"], allowed)
+    key = call.key
+    _scoped_item(db, args["id"], allowed, key=key)
     item_id = args["id"]
 
     def _run_extract() -> None:
@@ -6121,7 +6135,8 @@ def tool_prd_coverage(call: ToolCall) -> Any:
         raise errors.NotFound(f"prd not found: {args['prd_id']}")
     if prd.project_id not in readable:
         if authz.through_link(db, key, name, prd.project_id) != "read":
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+            _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's project scope")
     return prd_svc.coverage(db, prd)
 
 
@@ -6135,7 +6150,8 @@ def tool_decompose_prd(call: ToolCall) -> Any:
         # A live link does not admit this write. through_link names the tool;
         # no row keeps today's sentence.
         authz.through_link(db, key, name, prd.project_id)
-        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+        _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's project scope")
     # GRPH-2377. Answered inside the client's timeout, or `pending` with a job: the
     # same call sent again resumes it.
     from app.services import decompose as decompose_svc
@@ -6214,10 +6230,11 @@ def tool_get_prd(call: ToolCall) -> Any:
         back_read = reached == "read_filed" and authz.linked_prd_editor(
             db, key.project_id or "", prd) is not None
         if reached != "read" and not back_read:
-            raise authz.Forbidden(
+            _out_of_reach(
+                db, key, prd.project_id, f"prd not found: {args['prd_id']}",
                 f"prd {args['prd_id']!r} is outside this key's project scope",
-                hint=(authz.missing_link_hint(db, key, name, prd.project_id)
-                      if reached == "read_filed" else None))
+                refusal_hint=(authz.missing_link_hint(db, key, name, prd.project_id)
+                              if reached == "read_filed" else None))
     return {
         "id": prd.key,
         "project_id": prd.project_id,
@@ -6266,7 +6283,8 @@ def tool_update_prd(call: ToolCall) -> Any:
         # GRPH-2914. A live link admits the row; which PRD, which field and until when is
         # `linked_prd_write`, before any write.
         if authz.through_link(db, key, name, prd.project_id) != "edit":
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+            _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's project scope")
         withdrawing = authz.linked_prd_write(db, key, prd, args) == "withdraw"
         projects_svc.refuse_if_archived(db, prd.project_id, "update_prd")
         linked_edit = any(args.get(f) is not None for f in ("title", "body"))
@@ -6335,7 +6353,8 @@ def tool_answer_grill(call: ToolCall) -> Any:
         raise errors.NotFound(f"prd not found: {args['prd_id']}")
     if prd.project_id not in allowed:
         authz.through_link(db, key, name, prd.project_id)
-        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's write scope")
+        _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's write scope")
     answer = (args.get("answer") or "").strip()
     if not answer:
         raise errors.Validation("answer is empty; relay what the author actually said")
@@ -6405,7 +6424,8 @@ def tool_grill_prd(call: ToolCall) -> Any:
     if prd is None:
         raise errors.NotFound(f"prd not found: {args['prd_id']}")
     if prd.project_id not in readable:
-        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+        _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's project scope")
     # Not `ai_command_detail`. That call sends the body to `_COMMANDS["grill"]`
     # and never reads the transcript, so a settled grill was asked a fresh list
     # (GRPH-1123). This is the stream's prompt, and it still writes nothing.
@@ -6471,7 +6491,7 @@ def tool_prd_acceptance(call: ToolCall) -> Any:
 
 def tool_request_rebaseline(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    prd = _writable_prd(db, args["prd_id"], allowed)
+    prd = _writable_prd(db, args["prd_id"], allowed, key)
     try:
         prd_svc.request_rebaseline(
             db, prd, reason_type=args["reason_type"], reason=args["reason"],
@@ -6486,7 +6506,7 @@ def tool_request_rebaseline(call: ToolCall) -> Any:
 
 def tool_submit_verdict(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    prd = _writable_prd(db, args["prd_id"], allowed)
+    prd = _writable_prd(db, args["prd_id"], allowed, key)
     try:
         v = prd_svc.record_verdict(
             db, prd, outcome=args["outcome"], citations=args["citations"],
@@ -6503,7 +6523,7 @@ def tool_submit_verdict(call: ToolCall) -> Any:
 
 def tool_close_prd(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    prd = _writable_prd(db, args["prd_id"], allowed)
+    prd = _writable_prd(db, args["prd_id"], allowed, key)
     try:
         out = dict(prd_svc.close_prd(
             db, prd, dispositions=args["dispositions"], verdict=args.get("verdict", ""),
