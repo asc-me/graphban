@@ -316,6 +316,14 @@ export interface RoomParty {
   model: string;
 }
 
+/** The face colour a ticket's kind gives its holder (GRPH-3403): `fix` is the bug colour,
+ *  `feature` the feature colour; a `chore` or no kind is neutral, never the model's colour. */
+export function ticketFaceFill(kind: string | null): { issueType?: "bug" | "feature"; color?: string } {
+  if (kind === "fix") return { issueType: "bug" };
+  if (kind === "feature") return { issueType: "feature" };
+  return { color: "var(--color-faint)" };
+}
+
 /** The trailing number of a key (`CORE-12` → 12), for a server that does not send `number`. */
 function keyNumber(id: string): number | null {
   const m = /(\d+)$/.exec(id);
