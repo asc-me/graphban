@@ -3447,3 +3447,26 @@ def test_a_refreshed_map_carries_no_stack_mark(db, pid, monkeypatch):
                      body=BODY + "\n\nRelies on @spec:stack.\n")
     entry = [s for s in docs.specs_for_prd(db, prd.id, pid) if s["slug"] == "stack"]
     assert entry and "stack_state" not in entry[0]
+
+
+def _stack_entry_after_break(db, pid, monkeypatch, cite):
+    _fake_map(monkeypatch)
+    _baselined(db, pid, title="Cites stack first",
+               body=BODY + "\n\nRelies on @spec:stack.\n")
+    _break_stack_map(monkeypatch)
+    prd = _baselined(db, pid, title="Cites stack by " + cite.replace("@", "_"),
+                     body=BODY + "\n\nRelies on " + cite + ".\n")
+    return [s for s in docs.specs_for_prd(db, prd.id, pid) if s["slug"] == "stack"]
+
+
+def test_an_exact_stack_version_is_the_snapshot_asked_for_and_is_not_marked(db, pid, monkeypatch):
+    entry = _stack_entry_after_break(db, pid, monkeypatch, "@spec:stack@1.0")
+    assert len(entry) == 1 and entry[0]["version"] == "1.0"
+    assert "stack_state" not in entry[0]
+
+
+def test_both_stack_citations_are_marked_in_either_order(db, pid, monkeypatch):
+    for n, cite in enumerate(("@spec:stack@1.0 and @spec:stack", "@spec:stack and @spec:stack@1.0")):
+        entry = _stack_entry_after_break(db, pid, monkeypatch, cite + " " * n)
+        assert len(entry) == 1, entry
+        assert entry[0]["version"] == "1.0" and entry[0]["stack_state"] == "stale"

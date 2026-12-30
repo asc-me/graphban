@@ -1227,7 +1227,12 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]],
         PrdSpec.project_id == prd.project_id, PrdSpec.prd_id == prd.id,
         PrdSpec.settled_version == 0, PrdSpec.produces == ""))
     seen: set[tuple[str, str, str]] = set()
-    for token in citations_svc.spec_tokens(prd.body):
+    # Versionless citations first: when a body cites `@spec:stack@1.0` and `@spec:stack`
+    # and both resolve to 1.0, the versionless one carries the stale mark whichever came
+    # first (the sort is stable, so every other order is unchanged).
+    tokens = sorted(citations_svc.spec_tokens(prd.body),
+                    key=lambda t: bool(citations_svc.parse_spec_token(t)[2]))
+    for token in tokens:
         project_tag, slug, version = citations_svc.parse_spec_token(token)
         home = prd.project_id
         if project_tag:
@@ -1241,7 +1246,10 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]],
         rows = _spec_rows(db, home, slug)
         # The map could not be refreshed at this approval (GRPH-3279): a local Stack
         # citation is marked, not refused.
-        mark = stack_state if (slug == STACK_SLUG and home == prd.project_id) else ""
+        # An exact version (`@spec:stack@1.0`) is the snapshot the author asked for, so
+        # only the versionless citation, which falls back to the last snapshot, is marked.
+        mark = (stack_state if (slug == STACK_SLUG and home == prd.project_id and not version)
+                else "")
         if version:
             if not any(r.status == LOCKED and spec_label(r) == version for r in rows):
                 continue
