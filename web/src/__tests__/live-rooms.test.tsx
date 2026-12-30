@@ -140,6 +140,14 @@ describe("Live rooms (GRPH-2937)", () => {
     delete (window as { matchMedia?: unknown }).matchMedia;
   });
 
+  it("never shows the Showing N of M agents bar on the rooms view", async () => {
+    rooms.rooms[0] = room("core", "Core",
+      board([agent("a1", [holding("CORE-1", "build")])], { truncated: true, online_truncated: true, total_agents: 500 }));
+    renderLive();
+    await roomEl("Core");
+    expect(screen.queryByText(/Showing .* agents/)).not.toBeInTheDocument();
+  });
+
   it("renders two rooms with two projects in the filter, each with seven stages", async () => {
     renderLive();
     const core = await roomEl("Core");
