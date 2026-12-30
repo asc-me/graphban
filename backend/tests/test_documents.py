@@ -3582,9 +3582,9 @@ def test_an_edit_to_the_current_spec_draft_absorbs_a_grill_answer(db, pid):
     assert prd_svc.unfolded_answers(db, prd) == []
 
 
-def test_a_settled_spec_draft_does_not_absorb_a_grill_answer(db, pid):
-    """Settled drafts are history: once approval locks the draft that held the sentence,
-    absorption and unfolded_answers report it missing again unless the body holds it."""
+def test_the_spec_version_an_approval_locked_still_absorbs_a_grill_answer(db, pid):
+    """GRPH-3387: the answer was folded into the draft; approval locks that draft and the
+    locked version is where it is written down, so it stays absorbed."""
     prd = prd_svc.create_prd(db, title="Changes auth", project_id=pid, body=BODY)
     _save_draft(db, pid, prd, "## Flow\nDRAFT-ONE")
     _record_answer(db, prd, _DRAFT_ANSWER)
@@ -3595,6 +3595,22 @@ def test_a_settled_spec_draft_does_not_absorb_a_grill_answer(db, pid):
     approve(db, prd)
     db.refresh(prd)
     assert prd_svc.grill_specs(db, prd) == []
+    # The approval helper records its own filler answer; only ours is under test.
+    assert not any(_DRAFT_ANSWER in u["missing_sentences"]
+                   for u in prd_svc.unfolded_answers(db, prd))
+    assert not any(t.text == _DRAFT_ANSWER and t.seq in prd_svc.grill_absorption(
+        db, prd.id)["behind_seqs"] for t in prd_svc.grill_turns(db, prd.id))
+
+
+def test_text_only_in_a_version_an_earlier_approval_locked_does_not_absorb_a_new_answer(db, pid):
+    """After a rebaseline the version the earlier approval locked is history: it does not
+    absorb an answer recorded in the new interrogation."""
+    prd = prd_svc.create_prd(db, title="Changes auth", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd, f"## Flow\n{_DRAFT_ANSWER}")
+    approve(db, prd)
+    prd_svc.request_rebaseline(db, prd, reason_type="learning",
+                               reason="x", requested_by=PERSON)
+    _record_answer(db, prd, _DRAFT_ANSWER)
     missing = prd_svc.unfolded_answers(db, prd)
     assert any(_DRAFT_ANSWER in u["missing_sentences"] for u in missing)
     assert prd_svc.grill_absorption(db, prd.id)["absorbed"] is False
