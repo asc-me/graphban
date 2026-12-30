@@ -6163,6 +6163,10 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     db.refresh(item)
     from app.services import observations as observations_svc
     observations_svc.on_bounce(db, item)
+    if unmerged:
+        # GRPH-3268. A done item leaving `done` flags the live versions its PRD produced.
+        from app.services import documents as documents_svc
+        documents_svc.on_item_status(db, item, "done")
     if not unmerged:
         # GRPH-3051. The review requesting changes, one thread per finding naming a file and
         # line. Posted after the bounce is committed; a failed post is recorded and retried.

@@ -7,7 +7,7 @@ from app import errors
 from app.mcp_server import LIVE_TOOL_COUNT, TOOLS
 from sqlalchemy import select
 
-from app.models import Document
+from app.models import Document, Item
 from app.services import documents as docs
 from app.services import prds as prd_svc
 from app.services import specs as specs_svc
@@ -1457,10 +1457,10 @@ def test_two_prds_drafting_from_1_0_first_takes_2_0_second_holds_then_rebases_to
     assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (3, 0)
     assert specs_svc.prd_facts(db, pid, second.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "1.0",
-         "version": "2.0", "live_version": "3.0", "behind": 1}]
+         "version": "2.0", "live_version": "3.0", "behind": 1, "live": False}]
     assert specs_svc.prd_facts(db, pid, third.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "2.0",
-         "version": "3.0", "live_version": "3.0", "behind": 0}]
+         "version": "3.0", "live_version": "3.0", "behind": 0, "live": False}]
 
 
 def test_a_prd_opens_a_draft_from_an_approved_spec_and_a_rebaseline_does_the_same(db, pid):
@@ -1494,7 +1494,7 @@ def test_approval_of_a_draft_identical_to_its_base_makes_no_version_and_records_
     first, locked = _locked_at_1_0(db, pid)
     assert specs_svc.prd_facts(db, pid, first.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": None,
-         "version": "1.0", "live_version": "1.0", "behind": 0}]
+         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False}]
     second = prd_svc.create_prd(db, title="No change", project_id=pid, body=BODY)
     same = _save_draft(db, pid, second, "## Flow\nv1", base="1.0")
     assert same["spec_version"] == "1.1" and same["status"] == docs.DRAFT
@@ -1506,7 +1506,7 @@ def test_approval_of_a_draft_identical_to_its_base_makes_no_version_and_records_
     assert [r for r in rows if r.status == docs.LOCKED] == [locked]
     assert specs_svc.prd_facts(db, pid, second.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "relies", "base": None,
-         "version": "1.0", "live_version": "1.0", "behind": 0}]
+         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False}]
 
 
 def test_withdrawing_one_prd_keeps_the_other_draft_and_never_reuses_its_number(db, pid):
@@ -1710,7 +1710,7 @@ def test_linking_a_third_prd_takes_only_the_idea_and_the_other_prd_locks_its_own
     assert newest.prd_id == a.id and newest.content_hash == da["content_hash"]
     assert specs_svc.prd_facts(db, pid, a.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "1.0",
-         "version": "2.0", "live_version": "2.0", "behind": 0}]
+         "version": "2.0", "live_version": "2.0", "behind": 0, "live": False}]
     # C's adopted draft is still based on 1.0, so it holds C naming both versions.
     held = docs.unlockable_drafts(db, c)
     assert len(held) == 1 and "1.0" in held[0] and "2.0" in held[0]
@@ -1808,7 +1808,7 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     approve(db, same)
     assert prd_svc.get_prd(db, same.id).status == "approved"
     relies = [{"project": pid, "slug": "auth-flow", "relation": "relies", "base": None,
-                "version": "1.0", "live_version": "1.0", "behind": 0}]
+                "version": "1.0", "live_version": "1.0", "behind": 0, "live": False}]
     assert specs_svc.prd_facts(db, pid, same.id)["specs"] == relies
 
     other = prd_svc.create_prd(db, title="Change", project_id=pid, body=BODY)
@@ -1840,7 +1840,7 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     assert (newest.spec_major, newest.spec_minor) == (3, 0)
     assert specs_svc.prd_facts(db, pid, same.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "2.0",
-         "version": "3.0", "live_version": "3.0", "behind": 0}]
+         "version": "3.0", "live_version": "3.0", "behind": 0, "live": False}]
 
 
 def test_a_stale_save_is_refused_when_another_prd_s_draft_is_the_newest_row(db, pid):
@@ -3836,3 +3836,90 @@ def test_reopening_an_item_flags_the_live_version_and_finishing_it_clears_the_fl
     attest.complete(db, item.id)
     assert _state(db, pid, "auth-flow", "1.0") == ("live", "")
 
+
+
+def test_two_reopened_items_keep_the_flag_until_both_are_done(db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    a, b = _open_item(db, pid, prd, "a"), _open_item(db, pid, prd, "b")
+    attest.complete(db, a.id)
+    attest.complete(db, b.id)
+    items_svc.update_item(db, a.id, status="in_progress")
+    items_svc.update_item(db, b.id, status="in_progress")
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", f"{a.key},{b.key}")
+    attest.complete(db, b.id)
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", a.key)
+    attest.complete(db, a.id)
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", "")
+
+
+def test_no_version_named_reads_the_live_one_not_a_newer_approved_one(db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    attest.complete(db, _open_item(db, pid, prd, "one").id)           # 1.0 live
+    prd2 = prd_svc.create_prd(db, title="Next", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd2, "## Flow\nnext", base="1.0")
+    approve(db, prd2)                                                   # 2.0 approved
+    _open_item(db, pid, prd2, "open")
+    rows = docs._spec_rows(db, pid, "auth-flow")
+    hit, is_live = docs.live_or_newest(rows)
+    assert docs.spec_label(hit) == "1.0" and is_live
+    entry = next(e for e in docs.specs_for_prd(db, prd2.id, pid))
+    assert entry["live_version"] == "1.0" and entry["live"] is True
+
+
+def test_with_nothing_live_the_newest_approved_is_read_marked_not_live(db, pid):
+    _prd_with_drafts(db, pid, "auth-flow")
+    hit, is_live = docs.live_or_newest(docs._spec_rows(db, pid, "auth-flow"))
+    assert docs.spec_label(hit) == "1.0" and is_live is False
+
+
+def test_bouncing_a_done_item_flags_the_live_version(db, pid):
+    from app.services import fleet as fleet_svc
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    item = _open_item(db, pid, prd, "only")
+    attest.complete(db, item.id)
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", "")
+    row = db.get(Item, item.id)
+    row.evidence = items_svc.append_evidence(row.evidence, [{
+        "kind": "url", "detail": "draft PR opened by gbfleet for gb/x", "url": "https://x/1"}])
+    db.commit()
+    fleet_svc.bounce(db, item_id=item.id, agent_id="rev", reason="merge failed")
+    assert _state(db, pid, "auth-flow", "1.0") == ("live", item.key)
+
+
+def _defer_every_section(db, prd):
+    return [{"section": s, "disposition": "deferred", "reason": "later"}
+            for s in prd_svc.dropped_intent(db, prd)]
+
+
+def test_close_over_http_answers_whether_the_version_is_live(client, auth, db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    _open_item(db, pid, prd, "one")
+    res = client.post(f"/api/prds/{prd.id}/close", headers=auth, json={
+        "dispositions": _defer_every_section(db, prd), "spec_live": {"auth-flow@1.0": True}})
+    assert res.status_code == 200, res.text
+    assert _state(db, pid, "auth-flow", "1.0")[0] == "live"
+
+
+def test_a_person_answers_later_and_an_unknown_name_is_refused(client, auth, db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    _open_item(db, pid, prd, "one")
+    res = client.post(f"/api/prds/{prd.id}/close", headers=auth,
+                      json={"dispositions": _defer_every_section(db, prd)})
+    assert res.status_code == 200, res.text
+    assert _state(db, pid, "auth-flow", "1.0")[0] == ""
+    bad = client.post(f"/api/prds/{prd.id}/spec-live", headers=auth,
+                      json={"answers": {"auth-flow@9.0": True}})
+    assert bad.status_code == 422 and _state(db, pid, "auth-flow", "1.0")[0] == ""
+    ok = client.post(f"/api/prds/{prd.id}/spec-live", headers=auth,
+                     json={"answers": {"auth-flow@1.0": True}})
+    assert ok.status_code == 200, ok.text
+    assert _state(db, pid, "auth-flow", "1.0")[0] == "live"
+
+
+def test_an_unknown_name_at_close_leaves_the_prd_open(client, auth, db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    res = client.post(f"/api/prds/{prd.id}/close", headers=auth, json={
+        "dispositions": _defer_every_section(db, prd), "spec_live": {"auth-flow@9.0": True}})
+    assert res.status_code == 409
+    db.refresh(prd)
+    assert prd.status == "approved" and prd.close_record is None

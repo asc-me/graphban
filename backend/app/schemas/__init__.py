@@ -2012,6 +2012,13 @@ class RebaselineIn(BaseModel):
     reason: str  # the requester's own words, never a paraphrase
 
 
+class SpecLiveIn(BaseModel):
+    """A person's answer, after a PRD closed with deferred work, to whether each version it
+    produced is live (GRPH-3268): `slug@major.minor` -> bool."""
+
+    answers: dict[str, bool]
+
+
 class CloseIn(BaseModel):
     """Closing a PRD (GRPH-244). One entry per baselined section with nothing delivered:
     `{section, disposition: promoted|deferred, promote_to: item|prd, reason, title}`.
@@ -2019,6 +2026,9 @@ class CloseIn(BaseModel):
 
     dispositions: list[dict] = []
     verdict: str = ""
+    # Per version the PRD produced, `slug@major.minor` -> whether it is live (GRPH-3268).
+    # Asked of the person closing with deferred work; unanswered, the version stays approved.
+    spec_live: dict[str, bool] = {}
     # A judge that WAS configured and did not answer blocks the close (GRPH-311); one that
     # was never configured does not. Liveness is an input, not something probed here.
     judge_reachable: bool = True

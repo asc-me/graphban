@@ -5,6 +5,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app import errors
 from app.errors import Refused
 from app.models import User
 from app.providers import iter_reply, llm_meter
@@ -22,6 +23,7 @@ from app.schemas import (
     PrdLinkIn,
     PrdRequestLinkIn,
     CloseIn,
+    SpecLiveIn,
     PromoteIn,
     PrdDetailOut,
     PrdOut,
@@ -346,10 +348,27 @@ def prd_close(prd_id: str, payload: CloseIn, db: Session = Depends(get_db),
     try:
         return prd_svc.close_prd(db, prd, dispositions=payload.dispositions,
                                  closed_by=f"user:{user.id}", created_by=user.id, verdict=payload.verdict,
-                                 judge_reachable=payload.judge_reachable)
+                                 judge_reachable=payload.judge_reachable,
+                                 spec_live=payload.spec_live or None)
     except (prd_svc.CloseRefused, prd_svc.PrdClosed) as e:
         raise HTTPException(409, str(e))
     except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@router.post("/{prd_id}/spec-live")
+def prd_spec_live(prd_id: str, payload: SpecLiveIn, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    """A person answers whether each spec version a closed PRD produced is live (GRPH-3268).
+    A person's session only: an agent credential does not resolve here."""
+    _require_writable_prd(db, user, prd_id)
+    prd = _visible_prd(db, user, prd_id)
+    if prd is None:
+        raise HTTPException(404, "prd not found")
+    from app.services import documents as documents_svc
+    try:
+        return documents_svc.answer_live(db, prd, payload.answers)
+    except errors.Validation as e:
         raise HTTPException(422, str(e))
 
 

@@ -3517,12 +3517,20 @@ def close_prd(
     that each commit, and a close recorded against a disposition that does not exist would
     be far worse than a promoted item somebody has to look at.
     """
+    from app.services.documents import check_live_answers as documents_svc_check
+
     ready = close_readiness(db, prd, judge_reachable=judge_reachable)
     if not ready["can_close"]:
         raise CloseRefused(ready["blocked_on"])
     if prd.close_record is not None:
         raise CloseRefused(f"{prd.key} is already closed; post-close work is a new PRD")
 
+    if spec_live:
+        # Before anything commits: an unknown name leaves the PRD open (GRPH-3268).
+        try:
+            documents_svc_check(db, prd, spec_live)
+        except errors.Validation as e:
+            raise CloseRefused(str(e))
     outstanding = set(dropped_intent(db, prd))
     named = [str(d.get("section") or "").strip() for d in dispositions]
     if len(named) != len(set(named)):
@@ -16679,7 +16687,8 @@ def _resolve_spec(db: Session, project_id: str, ref: str) -> tuple[str, str, str
         if hit is None:
             return "unresolved", "no such version", "", {}
     else:
-        hit = documents_svc._newest_lock(rows)
+        # No version named reads the live one, else the newest approved (GRPH-3268).
+        hit, _live = documents_svc.live_or_newest(rows)
         if hit is None:
             return "unresolved", "no locked version", "", {}
     owner = db.get(Project, target)

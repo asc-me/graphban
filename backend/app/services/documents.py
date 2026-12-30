@@ -615,6 +615,32 @@ def _go_live(rows: list[Document], doc: Document) -> bool:
     return True
 
 
+def _flag_keys(doc: Document) -> list[str]:
+    """The reopened items a live version is flagged for, oldest first. The flag holds until
+    every one of them is done again: one slot would lose an open item to the next."""
+    return [k for k in (doc.spec_flag or "").split(",") if k]
+
+
+def live_or_newest(rows: list[Document]) -> tuple[Document | None, bool]:
+    """The version a reader gets with no version named (GRPH-3268): the live one; failing
+    that the newest approved, marked not live. `(None, False)` when nothing is locked."""
+    live = next((r for r in reversed(rows) if r.status == LOCKED and r.spec_state == "live"),
+                None)
+    if live is not None:
+        return live, True
+    return _newest_lock(rows), False
+
+
+def check_live_answers(db: Session, prd: Prd, answers: dict[str, bool]) -> None:
+    """Refuse an answer naming a version the PRD did not produce, before anything commits."""
+    docs = {f"{d.slug}@{spec_label(d)}" for d in _produced(db, prd)}
+    unknown = sorted(k for k in answers if k not in docs)
+    if unknown:
+        raise errors.Validation(
+            f"{', '.join(unknown)} is not a version {prd.id} produced",
+            hint="produced: " + (", ".join(sorted(docs)) or "none"))
+
+
 def _produced(db: Session, prd: Prd) -> list[Document]:
     """The locked versions this PRD's latest approval produced, one per slug."""
     out = []
@@ -651,22 +677,23 @@ def on_item_status(db: Session, item, prev_status: str) -> None:
     changed = False
     if item.status != "done":
         for d in docs:
-            if d.spec_state == "live" and d.spec_flag != item.key:
-                d.spec_flag, changed = item.key, True
+            keys = _flag_keys(d)
+            if d.spec_state == "live" and item.key not in keys:
+                d.spec_flag, changed = ",".join(keys + [item.key]), True
     else:
         for d in docs:
-            if d.spec_flag and d.spec_flag == item.key:
-                d.spec_flag, changed = "", True
+            keys = _flag_keys(d)
+            if keys and item.key in keys:
+                d.spec_flag, changed = ",".join(k for k in keys if k != item.key), True
         items = list(db.scalars(select(Item.status).where(
             Item.project_id == prd.project_id, Item.prd_id == prd.id)))
         deferred = any(x.get("disposition") == "deferred"
                        for x in ((prd.close_record or {}).get("dispositions") or []))
         if items and all(s == "done" for s in items) and not deferred:
             for d in docs:
-                if _go_live(_spec_rows(db, d.project_id, d.slug), d):
-                    changed = True
-                else:
-                    changed = changed or d.spec_state == "superseded"
+                before = d.spec_state
+                _go_live(_spec_rows(db, d.project_id, d.slug), d)
+                changed = changed or d.spec_state != before
     if changed:
         db.commit()
 
@@ -675,12 +702,8 @@ def answer_live(db: Session, prd: Prd, answers: dict[str, bool]) -> list[dict]:
     """The person closing a PRD with deferred work says, per version it produced
     (`slug@major.minor`), whether it is live (GRPH-3268). Until answered it stays approved.
     A version named that the PRD did not produce is refused."""
+    check_live_answers(db, prd, answers)
     docs = {f"{d.slug}@{spec_label(d)}": d for d in _produced(db, prd)}
-    unknown = [k for k in answers if k not in docs]
-    if unknown:
-        raise errors.Validation(
-            f"{', '.join(unknown)} is not a version {prd.id} produced",
-            hint="produced: " + (", ".join(docs) or "none"))
     for key, live in answers.items():
         if live:
             _go_live(_spec_rows(db, docs[key].project_id, docs[key].slug), docs[key])
@@ -1478,7 +1501,8 @@ def _spec_entry(db: Session, r: PrdSpec) -> dict:
     # recorded version stays, `live_version` is null and the pin is not shown as current.
     reachable = (home == r.project_id
                  or prd_svc._live_link(db, r.project_id, home))
-    lock = _newest_lock(_spec_rows(db, home, r.slug)) if reachable else None
+    lock, is_live = (live_or_newest(_spec_rows(db, home, r.slug)) if reachable
+                     else (None, False))
     live = spec_label(lock) if lock is not None else None
     version = r.produces or r.relies_on or None
     behind = (max(0, _version_key(live)[0] - _version_key(version)[0])
@@ -1487,6 +1511,7 @@ def _spec_entry(db: Session, r: PrdSpec) -> dict:
             "relation": "changes" if r.produces else "relies",
             "base": (r.relies_on or None) if r.produces else None,
             "version": version, "live_version": live, "behind": behind,
+            "live": is_live,
             **({"stack_state": r.stack_state} if r.stack_state else {})}
 
 
