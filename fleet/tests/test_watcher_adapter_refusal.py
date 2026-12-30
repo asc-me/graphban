@@ -5,6 +5,11 @@ import pytest
 
 from gbfleet import cli, watcher
 
+@pytest.fixture(autouse=True)
+def _key(monkeypatch):
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+
+
 BASE = ["until", "--server", "http://x", "--project", "p"]
 
 
