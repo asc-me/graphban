@@ -1,5 +1,8 @@
-"""An attestation from a key with registered agents names the agent making it (GRPH-3419)."""
+"""Fleet-wave keys and keys with registered agents must name the attesting agent (GRPH-3419)."""
 import pytest
+
+from app.db import SessionLocal
+from app.models import ApiKey
 
 SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
 
@@ -57,6 +60,20 @@ def setup(client, auth):
 def test_key_with_agents_must_pass_agent_id(setup):
     client, _, _, gate, _, item = setup
     err = _err(client, gate, "update_item", {"id": item, "evidence": [_attest()]})
+    assert "agent_id" in (err["message"] + str(err.get("hint", "")))
+
+
+def test_fleet_wave_requires_agent_id_before_registration(setup):
+    client, auth, proj, _, _, item = setup
+    # Give the wave key gate scope so the request reaches the authorship check.
+    key = client.post("/api/api-keys", headers=auth, json={
+        "name": "wave", "scopes": ["read", "write", "gate"], "project_id": proj,
+    }).json()
+    with SessionLocal() as db:
+        db.get(ApiKey, key["id"]).fleet_wave = "w1"
+        db.commit()
+
+    err = _err(client, key["plaintext"], "update_item", {"id": item, "evidence": [_attest()]})
     assert "agent_id" in (err["message"] + str(err.get("hint", "")))
 
 

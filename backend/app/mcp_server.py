@@ -324,7 +324,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 # ADVERTISED, and it was not — so the role gate on `status: done` was unreachable through the published schema. A worker wrote `done` on the acceptance walk by simply not sending what it had no way to know it should.
-                "agent_id": {"type": "string", "description": "You. Required to move past review when a fleet runs."},
+                "agent_id": {"type": "string", "description": "Required past fleet review or to attest as an agent."},
                 "id": {"type": "string"},
                 "status": {"type": "string", "enum": _STATUS_ENUM},
                 "title": {"type": "string"},
@@ -3911,12 +3911,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # this decides whether the identified caller may attest THIS item.  Keyed on the
             # same `built_by` column `claim_review` (fleet.py:1311) and `sign_off` (fleet.py:1420)
             # already use — the self-review ban was never held up by the role, it was held up
-            # by authorship.  An adapter key (CI, a sync bridge) carries no agent identity, so
-            # `_agent_for_call` returns None, the comparison has nothing to compare, and the
-            # write proceeds exactly as today.
-            # A key that registered agents (or a fleet-wave key) must say WHICH agent is
-            # attesting, so the authorship check below always has someone to compare. Only
-            # a key with no agents behind it (CI, a sync bridge) attests anonymously.
+            # by authorship. A fleet-wave key needs attribution even before its first
+            # registration. A standalone adapter key can attest without an agent.
             if (key.fleet_wave or "").strip() or (
                     db.query(Agent.id).filter(Agent.api_key_id == key.id).first()
                     is not None):
@@ -3929,8 +3925,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                         or _agent_for_call(db, key, args, session_id) != _named_id):
                     raise errors.Refused(
                         403,
-                        f"api key {key.name!r} is used by registered agents, so an "
-                        "`attestation` must name the agent making it",
+                        f"api key {key.name!r} requires an `attestation` to name "
+                        "an agent registered on this key",
                         rule_id="review.role_gated_tools",
                         hint="pass `agent_id` with the attestation",
                     )
@@ -3939,10 +3935,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                        for e in (args.get("evidence") or [])):
                     raise errors.Refused(
                         403,
-                        f"api key {key.name!r} is used by registered agents and cannot "
-                        "store an attestation under the `ci` adapter name",
+                        f"api key {key.name!r} cannot store an attestation under the `ci` adapter name",
                         rule_id="review.role_gated_tools",
-                        hint="attest under your own adapter name; `ci` is for the CI key",
+                        hint="use your own adapter name. `ci` is reserved for keys outside a fleet wave "
+                             "with no registered agents",
                     )
             _author = _agent_for_call(db, key, args, session_id)
             if _author:
