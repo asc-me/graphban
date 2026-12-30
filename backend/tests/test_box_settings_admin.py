@@ -9,11 +9,20 @@ EXEMPT = {
     ("GET", "/settings/key-idle"): "any person reads how long their own keys live",
     ("GET", "/settings/github-app/callback"): "top-level redirect from GitHub, carries a state",
     ("GET", "/https"): "gated inline: box admin on a self-host, any signed-in person when hosted",
+    # The MCP sign-in flow itself is the person's own; only metadata-documents is box-wide.
+    ("GET", "/.well-known/oauth-protected-resource"): "MCP OAuth discovery",
+    ("GET", "/.well-known/oauth-protected-resource/api/mcp"): "MCP OAuth discovery",
+    ("GET", "/.well-known/oauth-authorization-server"): "MCP OAuth discovery",
+    ("GET", "/.well-known/openid-configuration"): "MCP OAuth discovery",
+    ("POST", "/api/oauth/register"): "person's own MCP client registration",
+    ("POST", "/api/oauth/token"): "person's own MCP token exchange",
+    ("GET", "/api/oauth/authorize"): "person's own MCP authorization redirect",
+    ("POST", "/api/oauth/authorize/request"): "person's own MCP authorization details",
+    ("POST", "/api/oauth/authorize"): "person's own MCP authorization approval",
+    ("POST", "/api/oauth/authorize/deny"): "person's own MCP authorization denial",
+    ("GET", "/api/oauth/connections"): "person's own MCP connections",
+    ("DELETE", "/api/oauth/connections/{connection_id}"): "person's own MCP connection revoke",
 }
-# The MCP sign-in flow itself (discovery, register, token, authorize, connections) is the
-# person's own; only the metadata-documents setting is box-wide.
-OAUTH_FLOW = "/api/oauth/"
-OAUTH_BOX_WIDE = "/api/oauth/metadata-documents"
 
 
 def _routers():
@@ -39,8 +48,6 @@ def test_every_route_on_the_box_routers_is_gated_or_listed():
         for route in router.routes:
             for method in route.methods - {"HEAD", "OPTIONS"}:
                 if (method, route.path) in EXEMPT:
-                    continue
-                if router is oauth.router and not route.path.startswith(OAUTH_BOX_WIDE):
                     continue
                 if not _gated(route):
                     missing.append((method, route.path))

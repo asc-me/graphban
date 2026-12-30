@@ -121,6 +121,23 @@ describe("InstallationsSection — Linear held by another deployment (GRPH-2882)
   });
 });
 
+describe("InstallationsSection — box admin (GRPH-3414)", () => {
+  const forbidden = () => Object.assign(new Error("Only the admin of this box can change its box-wide settings."), { status: 403 });
+
+  it("shows a non-admin the plain box-admin message, not a broken form or Pull catalog", async () => {
+    installationsSpy.mockRejectedValueOnce(forbidden());
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <InstallationsSection />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent("Only the box admin can change these settings");
+    expect(screen.queryByText(/Could not read the installations/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Pull catalog" })).toBeNull();
+  });
+});
+
 describe("OriginAppInstallForm (GRPH-2867)", () => {
   const empty: InstallationsPage = {
     catalog: { state: "known", reason: null, revision: 1, pulled_at: null, failed_at: null },
