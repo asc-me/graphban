@@ -161,33 +161,40 @@ def indexed(db: Session, doc: Document, *, include_design: bool = False) -> bool
     return include_design and spec_alignment.approved(db, doc)
 
 
-def _split_long(text: str, limit: int) -> list[str]:
-    """Pieces of `text` no longer than `limit`, cut on paragraphs (a lone paragraph over the
-    limit is cut hard — the embedder would clamp it to its head anyway)."""
+def _split_pieces(text: str, limit: int) -> list[tuple[str, str]]:
+    """(joiner, piece) pairs: pieces no longer than `limit`, cut on paragraphs (a lone
+    paragraph over the limit is cut hard — the embedder would clamp it to its head anyway).
+    `joiner` is what was cut between a piece and the one before it ("" for the first piece and
+    after a hard cut, "\n\n" after a paragraph cut), so the pieces rejoin to `text`."""
     if len(text) <= limit:
-        return [text]
-    out: list[str] = []
+        return [("", text)]
+    out: list[tuple[str, str]] = []
     cur = ""
+    cur_join = ""
+    nxt_join = ""  # what separated the next piece from the one before it
     for para in re.split(r"\n\s*\n", text):
         while len(para) > limit:
             if cur:
-                out.append(cur)
-                cur = ""
-            out.append(para[:limit])
+                out.append((cur_join, cur))
+                cur, nxt_join = "", "\n\n"
+            out.append((nxt_join, para[:limit]))
+            nxt_join = ""
             para = para[limit:]
         if cur and len(cur) + 2 + len(para) > limit:
-            out.append(cur)
-            cur = ""
-        cur = f"{cur}\n\n{para}" if cur else para
+            out.append((cur_join, cur))
+            cur, nxt_join = "", "\n\n"
+        if cur:
+            cur = f"{cur}\n\n{para}"
+        else:
+            cur, cur_join = para, nxt_join
     if cur.strip():
-        out.append(cur)
-    return [p for p in out if p.strip()]
+        out.append((cur_join, cur))
+    return [(j, p) for j, p in out if p.strip()]
 
 
-def extract(body: str) -> list[tuple[str, str]]:
-    """(heading, text) per `## ` section; text before the first heading has heading ''.
-
-    A section longer than the embed input yields several pieces that all cite its heading."""
+def _extract_joined(body: str) -> list[tuple[str, str, str | None]]:
+    """(heading, text, joiner) per piece; `joiner` is None for the first piece of a section and
+    the text cut between it and the previous piece for a continuation."""
     from app.config import settings
 
     sections: list[tuple[str, str]] = []
@@ -203,7 +210,21 @@ def extract(body: str) -> list[tuple[str, str]]:
     if "".join(buf).strip():
         sections.append((head, "\n".join(buf).strip()))
     limit = max(1, int(settings.embed_max_chars))
-    return [(h, piece) for h, t in sections for piece in _split_long(t, limit)]
+    return [(h, piece, None if i == 0 else joiner)
+            for h, t in sections for i, (joiner, piece) in enumerate(_split_pieces(t, limit))]
+
+
+def extract(body: str) -> list[tuple[str, str]]:
+    """(heading, text) per `## ` section; text before the first heading has heading ''.
+
+    A section longer than the embed input yields several pieces that all cite its heading."""
+    return [(h, t) for h, t, _ in _extract_joined(body)]
+
+
+# A continuation piece of a long section is marked in `extractor_version` (no schema change):
+# `<version>+cont` after a paragraph cut, `<version>+cut` after a hard cut. `body_text` joins it
+# to the piece before it without repeating the heading.
+_CONT_JOINERS = {"+cont": "\n\n", "+cut": ""}
 
 
 def _vector(text: str) -> list[float] | None:
@@ -228,11 +249,12 @@ def _embeddable(db: Session, chunk: DocumentChunk, doc: Document | None) -> bool
 def _chunk(doc: Document, body: str) -> None:
     """Store the row's extracted text. No vector here: a write is not an acceptance, and
     `embed_document` runs when a prompt or review becomes governing."""
-    for i, (heading, text) in enumerate(extract(body) or [("", body or "")]):
+    for i, (heading, text, joiner) in enumerate(_extract_joined(body) or [("", body or "", None)]):
+        mark = "" if joiner is None else ("+cont" if joiner else "+cut")
         doc.chunks.append(DocumentChunk(
             project_id=doc.project_id, kind=doc.kind, ordinal=i, heading=heading, text=text,
             version=str(doc.version or ""), content_hash=content_hash(text),
-            extractor_version=EXTRACTOR_VERSION, governing=True, embedding=None))
+            extractor_version=EXTRACTOR_VERSION + mark, governing=True, embedding=None))
 
 
 def embed_document(db: Session, doc: Document) -> int:
@@ -1840,9 +1862,13 @@ def body_text(doc: Document) -> str:
     the text before the first `##`, which for a contract that names no section
     is the whole body.
     """
-    parts = []
+    parts: list[str] = []
     for c in sorted(doc.chunks, key=lambda c: c.ordinal):
         if not (c.governing or doc.kind in _KEPT_TEXT):
+            continue
+        joiner = _CONT_JOINERS.get(c.extractor_version.removeprefix(EXTRACTOR_VERSION))
+        if joiner is not None and parts:  # a long section's later piece: no heading again
+            parts[-1] += joiner + c.text
             continue
         parts.append(f"## {c.heading}\n{c.text}" if c.heading else c.text)
     return "\n\n".join(parts)
