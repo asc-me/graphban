@@ -4370,3 +4370,31 @@ def test_library_lists_a_draft_only_slug_as_a_spec_not_an_idea(client, auth, db,
     assert row["newer"] == [{"id": draft["id"], "spec_version": draft["spec_version"],
                              "status": "draft"}]
     assert "auth-flow" not in {i["slug"] for i in out["ideas"]}
+
+
+_AS_WRITTEN = [
+    "## Rules\n- Pay once.\n\n## Flow\n\n" + _SPEC_DIAGRAM + "\n",
+    "## Rules\n- Pay once.\n## Flow\ntext\n## Notes\nmore",
+    "# Title\n\nintro\n\n## Rules\n\n- Pay once.\n\n### Detail\n\nnested\n\n## Flow\n\nx",
+    "## Rules\n\n- Pay once.\n\n\n## Flow\n\nx\n\n",
+]
+
+
+@pytest.mark.parametrize("body", _AS_WRITTEN)
+def test_a_spec_with_odd_heading_spacing_reads_back_as_written_and_locks_as_written(
+        client, auth, db, pid, body):
+    """GRPH-3390: ideas and drafts read back `stored` with the exact text, and the locked
+    version after accepting reads back the same."""
+    res = client.put("/api/specs/ideas", headers=auth, json={
+        "project_id": pid, "slug": "odd-idea", "title": "Odd", "body": body})
+    assert res.status_code == 200, res.text
+    ids = [res.json()["id"]]
+    prd = prd_svc.create_prd(db, title="Owns odd draft", project_id=pid, body=BODY)
+    draft = docs.put_document(db, project_id=pid, kind="system_spec", body=body, title="Odd",
+                              slug="odd-draft", prd_id=prd.id, created_by=PERSON)
+    ids.append(draft["id"])
+    for doc_id in ids:
+        db.expire_all()
+        view = specs_svc.reference_view(db, pid, doc_id)
+        assert view["body_state"] == "stored" and view["body"] == body
+        assert docs.body_text(db.get(Document, doc_id)) == body

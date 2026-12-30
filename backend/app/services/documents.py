@@ -145,6 +145,9 @@ _KEPT_TEXT = (REFERENCE, SYSTEM_SPEC)
 BLOB_STATUSES = ("none", "pending", "stored")
 # Bumped when chunking changes. Stored on every chunk; re-extraction is explicit.
 EXTRACTOR_VERSION = "1"
+# GRPH-3390: a kept-text row (reference, system spec) stores each section's text exactly as
+# written, heading line's line ending included, so `body_text` rebuilds the saved text.
+EXACT_EXTRACTOR_VERSION = "2"
 # A vector match below this cosine is a weak neighbour, not a hit: a chunk whose text holds
 # every query term ranks ahead of it (GRPH-3001).
 SIMILARITY_FLOOR = 0.3
@@ -225,9 +228,36 @@ def _embeddable(db: Session, chunk: DocumentChunk, doc: Document | None) -> bool
     return doc.kind in DESIGN_DOCS and spec_alignment.approved(db, doc)
 
 
+def extract_exact(body: str) -> list[tuple[str, str]]:
+    """(heading, text) per `## ` section with nothing dropped: the text is every character
+    after the heading's `## <heading>` up to the next heading line, and `heading == ""` is the
+    text before the first one. Joining `## {h}{t}` (or `t`) over the pieces gives `body`."""
+    out: list[tuple[str, str]] = []
+    head, buf = "", []
+    for line in (body or "").splitlines(keepends=True):
+        bare = line.rstrip("\r\n")
+        m = re.match(r"^##\s+(.*\S)\s*$", bare)
+        if m and bare == f"## {m.group(1)}":
+            if head or buf:
+                out.append((head, "".join(buf)))
+            head, buf = m.group(1), [line[len(bare):]]
+        else:
+            buf.append(line)
+    if head or buf:
+        out.append((head, "".join(buf)))
+    return out
+
+
 def _chunk(doc: Document, body: str) -> None:
     """Store the row's extracted text. No vector here: a write is not an acceptance, and
     `embed_document` runs when a prompt or review becomes governing."""
+    if doc.kind in _KEPT_TEXT:
+        for i, (heading, text) in enumerate(extract_exact(body) or [("", body or "")]):
+            doc.chunks.append(DocumentChunk(
+                project_id=doc.project_id, kind=doc.kind, ordinal=i, heading=heading, text=text,
+                version=str(doc.version or ""), content_hash=content_hash(text),
+                extractor_version=EXACT_EXTRACTOR_VERSION, governing=True, embedding=None))
+        return
     for i, (heading, text) in enumerate(extract(body) or [("", body or "")]):
         doc.chunks.append(DocumentChunk(
             project_id=doc.project_id, kind=doc.kind, ordinal=i, heading=heading, text=text,
@@ -1800,8 +1830,12 @@ def body_text(doc: Document) -> str:
     the text before the first `##`, which for a contract that names no section
     is the whole body.
     """
+    chunks = sorted(doc.chunks, key=lambda c: c.ordinal)
+    if doc.kind in _KEPT_TEXT and chunks and all(
+            c.extractor_version == EXACT_EXTRACTOR_VERSION for c in chunks):
+        return "".join(f"## {c.heading}{c.text}" if c.heading else c.text for c in chunks)
     parts = []
-    for c in sorted(doc.chunks, key=lambda c: c.ordinal):
+    for c in chunks:
         if not (c.governing or doc.kind in _KEPT_TEXT):
             continue
         parts.append(f"## {c.heading}\n{c.text}" if c.heading else c.text)

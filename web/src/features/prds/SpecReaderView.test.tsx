@@ -448,6 +448,29 @@ describe("idea board positions (GRPH-3256)", () => {
     expect(reloaded.querySelector('[data-shape-id="n2"] text')!.getAttribute("x")).toBe("240");
   }, 20000);
 
+  it("a draft saved with mixed heading spacing reads back stored and keeps the board open (GRPH-3390)", async () => {
+    const MIXED = ["## Rules", "- Pay once.", "", "## Flow", "", "```sketch", JSON.stringify(SKETCH), "```"].join("\n");
+    let savedBody = "";
+    mocks.putIdea.mockImplementation(async (_pid: string, req: { body: string }) => {
+      savedBody = req.body;
+      return savedRow();
+    });
+    mocks.specDocument.mockImplementation(async (_pid: string, id: string) =>
+      // The server's real reply shape: the exact text as written, body_state stored.
+      id === "DOC-3"
+        ? ideaDoc({ id: "DOC-3", version: 3, spec_version: "0.3", content_hash: H("c"), body_state: "stored", body: savedBody })
+        : ideaDoc({ body: MIXED }));
+    show("/prds/documents/DOC-2");
+    const board = await screen.findByTestId("board-reader");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    await userEvent.click(screen.getByTestId("save-positions"));
+    await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
+    expect(savedBody.startsWith("## Rules\n- Pay once.\n\n## Flow\n\n```sketch")).toBe(true);
+    await waitFor(() => expect(screen.getByTestId("reference-version")).toHaveTextContent("0.3"), { timeout: 5000 });
+    expect(await screen.findByTestId("board-reader")).toBeInTheDocument();
+    expect(screen.queryByText(/do not rebuild the row's hash/)).toBeNull();
+  }, 20000);
+
   it("two drags and one save make one write with the right base, and only the sketch fence changes", async () => {
     mocks.putIdea.mockResolvedValue(savedRow());
     mocks.specDocument.mockResolvedValue(ideaDoc());
