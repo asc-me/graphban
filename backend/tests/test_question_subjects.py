@@ -34,7 +34,7 @@ def _mcp(client, key, tool, args):
 
 
 def _ask(client, key, **extra):
-    args = {"title": "when to cut", "question": "When do we cut the next Beta?",
+    args = {"title": "when to cut", "issue": "an issue", "question": "When do we cut the next Beta?",
             "status": "blocked", **extra}
     return _mcp(client, key, "create_item", args)
 
@@ -135,7 +135,7 @@ def test_no_kind_and_no_subject_behaves_as_today_and_reads_other(client, auth, d
     assert "subject_answered_before" not in sc
     item = db.get(items_svc.Item, sc["id"]) or items_svc.get_item(db, sc["id"])
     # Stored exactly as before kinds existed.
-    assert item.decision == {"question": "When do we cut the next Beta?", "options": []}
+    assert item.decision == {"question": "When do we cut the next Beta?", "options": [], "issue": "an issue"}
     # Two questions with no subject never refuse each other.
     assert not _ask(client, key).get("isError")
 
@@ -147,13 +147,13 @@ def test_a_subject_needs_a_question(db):
 
 def test_rest_files_kind_and_subject_and_refuses_a_second_open_one(client, auth):
     made = client.post("/api/items", headers=auth, json={
-        "title": "pick", "project_id": "core", "status": "blocked", "question": "Which?",
+        "title": "pick", "project_id": "core", "status": "blocked", "issue": "an issue", "question": "Which?",
         "question_kind": "priority", "subject": "rest-subject"})
     assert made.status_code == 201, made.text
     assert made.json()["decision"]["question_kind"] == "priority"
     assert made.json()["decision"]["subject"] == "rest-subject"
     again = client.post("/api/items", headers=auth, json={
-        "title": "pick", "project_id": "core", "question": "Which now?",
+        "title": "pick", "project_id": "core", "issue": "an issue", "question": "Which now?",
         "subject": "rest-subject"})
     assert again.status_code == 409, again.text
     assert made.json()["id"] in again.text

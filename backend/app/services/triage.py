@@ -433,6 +433,11 @@ def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
                     # GRPH-3347: who asked and what they ran on, the same read the item gives, so
                     # the row can say "not recorded" rather than leave the asker blank.
                     row["decision"].update(waits_svc.asker_read(item.decision or {}))
+                    # GRPH-3345: the issue and the asker's own recommendation, when filed.
+                    d3345 = waits_svc.decision_dict(item) or {}
+                    for k3345 in ("issue", "asker_recommendation"):
+                        if k3345 in d3345:
+                            row["decision"][k3345] = d3345[k3345]
                     # GRPH-3111: this version's recommendation (a bare stub while it is to be
                     # answered first), the arbiter's tries and why it left the question to a
                     # person.

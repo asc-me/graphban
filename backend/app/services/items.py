@@ -1003,6 +1003,10 @@ def create_item(
     commit: bool = True,
     question: str | None = None,
     options: list[str] | None = None,
+    issue: str | None = None,
+    recommended: str | None = None,
+    recommended_text: str | None = None,
+    recommended_reason: str | None = None,
     kind: str | None = None,
     line_id: str | None = None,
     severity: str = "",
@@ -1168,7 +1172,9 @@ def create_item(
         # GRPH-3347. Snapshot what the asker ran on, as known at filing; "" when not declared.
         facts = asker_facts(db, asker)
         set_decision(item, question, options, question_kind=question_kind, subject=subject,
-                     asked_by=asker, asker_model=facts["model"], asker_harness=facts["harness"])
+                     asked_by=asker, asker_model=facts["model"], asker_harness=facts["harness"],
+                     issue=issue, recommended=recommended, recommended_text=recommended_text,
+                     recommended_reason=recommended_reason)
     db.add(item)
     if blocked is not None or waiter is not None:
         from app.models import Link
