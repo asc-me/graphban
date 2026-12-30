@@ -4573,6 +4573,90 @@ def test_search_docs_ranks_a_live_hit_ahead_of_an_idea_of_the_same_spec(db, pid)
     assert live_at < idea_at
 
 
+def _spec_hits(db, pid, slug, **kwargs):
+    hits = docs.search_docs(db, pid, "zebrafish", top_k=50, **kwargs)["results"]
+    return [h for h in hits if h.get("kind") == "system_spec" and h.get("slug") == slug]
+
+
+def test_search_docs_never_calls_a_current_idea_or_open_draft_superseded(db, pid):
+    """One idea that nothing replaced and one open PRD draft: asking for history returns
+    neither, with no kinds and with kinds='prd' (the second bounce probe)."""
+    _idea(db, pid, _crowd_body("lone idea"), slug="lone-idea", raw=True)
+    prd = prd_svc.create_prd(db, title="Open change", project_id=pid, body=BODY)
+    draft = docs.put_document(
+        db, project_id=pid, kind="system_spec", body=_crowd_body("open draft"),
+        title="Open draft", slug="open-draft", prd_id=prd.id, created_by=PERSON)
+    assert draft["spec_version"] == "0.1"
+    for kwargs in ({}, {"kinds": "prd"}, {"kinds": "prd,draft"}, {"include_drafts": True}):
+        for slug in ("lone-idea", "open-draft"):
+            assert _spec_hits(db, pid, slug, status="superseded", **kwargs) == [], (kwargs, slug)
+    # without include_drafts no status lets an idea's or a draft's text in
+    for status in ("idea", "draft", "idea,draft,superseded"):
+        for kwargs in ({}, {"kinds": "prd"}):
+            hits = docs.search_docs(db, pid, "zebrafish", status=status, **kwargs)["results"]
+            assert not any("zebrafish" in h["text"] for h in hits), (status, kwargs)
+    # with it each keeps its own label, also when history is asked for alongside
+    for status in (None, "idea,draft,superseded"):
+        idea = _spec_hits(db, pid, "lone-idea", include_drafts=True, status=status)
+        assert idea and {h["status"] for h in idea} == {"idea"}, status
+        mine = _spec_hits(db, pid, "open-draft", kinds="prd,draft", status=status)
+        assert mine and {h["status"] for h in mine} == {"draft"}, status
+    # a row stored under another reference to the PRD is still that PRD's open draft
+    _history(db, pid, "open-draft")[-1].prd_id = prd.id.lower()
+    db.commit()
+    mine = _spec_hits(db, pid, "open-draft", kinds="prd,draft", status="draft,superseded")
+    assert mine and {h["status"] for h in mine} == {"draft"}
+
+
+def test_search_docs_history_is_replaced_locks_and_with_drafts_older_saves(db, pid):
+    """An accepted 1.0 replaced by 2.0 comes back as superseded for kinds='prd',
+    status='superseded'. Older idea saves are history only with include_drafts."""
+    _five_saves_then_two_accepts(db, pid)
+    later = _idea(db, pid, _crowd_body("later idea"), slug="crowd-flow", raw=True, base="2.0")
+    for kwargs in ({"kinds": "prd"}, {}):
+        old = _spec_hits(db, pid, "crowd-flow", status="superseded", **kwargs)
+        assert old and {(h["status"], h["version"]) for h in old} == {("superseded", "1.0")}, kwargs
+    both = _spec_hits(db, pid, "crowd-flow", kinds="prd", status="live,superseded")
+    assert {(h["status"], h["version"]) for h in both} == {("live", "2.0"), ("superseded", "1.0")}
+    old = _spec_hits(db, pid, "crowd-flow", kinds="prd,draft", status="superseded")
+    assert {h["status"] for h in old} == {"superseded"}
+    versions = {h["version"] for h in old}
+    assert {"1.0", "0.1", "0.5", "1.1"} <= versions           # the lock and the old saves
+    assert "2.0" not in versions and later["id"] not in {h["document_id"] for h in old}
+    assert later["spec_version"] == "2.1"
+
+
+def test_search_docs_keeps_an_approved_version_that_is_not_live_out_of_history(db, pid):
+    """Approved and waiting on its items is a current state: `approved`, never superseded."""
+    _prd_with_drafts(db, pid, "auth-flow")                               # 1.0 approved, not live
+    for kwargs in ({}, {"kinds": "prd"}):
+        hits = docs.search_docs(db, pid, "change", top_k=50, status="superseded", **kwargs)
+        assert not [h for h in hits["results"] if h.get("kind") == "system_spec"], kwargs
+    # with include_drafts the draft that approval settled is history; the 1.0 it made is not
+    hits = docs.search_docs(db, pid, "change", top_k=50, status="superseded",
+                            include_drafts=True)["results"]
+    assert {h["version"] for h in hits if h.get("kind") == "system_spec"} == {"0.1"}
+    hits = docs.search_docs(db, pid, "change", top_k=50, include_drafts=True)["results"]
+    spec = [h for h in hits if h.get("kind") == "system_spec"]
+    assert spec and {(h["status"], h["version"]) for h in spec} == {("approved", "1.0")}
+
+
+def test_mcp_search_docs_history_holds_no_current_idea_or_draft(client, auth, db, pid):
+    """The tool itself: status='superseded' returns the replaced 1.0 and no current row."""
+    _five_saves_then_two_accepts(db, pid)
+    _idea(db, pid, _crowd_body("lone idea"), slug="lone-idea", raw=True)
+    key = client.post("/api/api-keys", json={"name": "spec-search"}, headers=auth).json()["plaintext"]
+    for n, extra in enumerate(({}, {"kinds": "prd"}), 1):
+        out = _mcp(client, {"X-API-Key": key}, "search_docs", {
+            "query": "zebrafish", "project_id": pid, "status": "superseded", "top_k": 50,
+            **extra}, n)
+        assert "error" not in out.json(), out.text
+        spec = [h for h in out.json()["result"]["structuredContent"]["results"]
+                if h.get("kind") == "system_spec"]
+        assert {(h["slug"], h["status"], h["version"]) for h in spec} == {
+            ("crowd-flow", "superseded", "1.0")}, extra
+
+
 def test_get_document_by_slug_carries_alignment_and_cited_by(db, pid):
     idea = _idea(db, pid, _crowd_body("slug read"), slug="crowd-flow", raw=True)
     by_id = docs.get_document(db, pid, idea["id"])

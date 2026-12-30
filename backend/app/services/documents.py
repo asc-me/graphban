@@ -2289,34 +2289,40 @@ def _spec_search_keep(
 ) -> dict[str, str]:
     """Which rows of one spec slug search may return, mapped to the status the hit carries.
 
-    Live always. With `include_drafts`: the newest idea, and only while it is not already
-    locked; the newest live draft of each PRD; the newest approved version that is not
-    live. Older idea saves, settled drafts and superseded locks are history: they come
-    back only when `history` is true (`status` names `superseded`), labelled superseded.
+    A spec's current rows are worked out first, whatever the flags are: the live version,
+    each approved version that is not live yet, the newest idea that no lock has taken,
+    and the newest live draft of each PRD. A current row carries its own state and is
+    never called superseded. Live is always returned; the others only with
+    `include_drafts`.
+
+    Every other row is history, returned only when `history` is true (`status` names
+    `superseded`) and labelled superseded: without `include_drafts` only locked versions
+    that a later one replaced, with it older idea saves and older or settled drafts too.
     """
-    keep: dict[str, str] = {}
-    live = next((r for r in rows if r.status == LOCKED and r.spec_state == "live"), None)
-    if live is not None:
-        keep[live.id] = "live"
-    if include_drafts:
-        ideas = _idea_rows(rows)
-        if ideas:
-            keep[ideas[-1].id] = "idea"
-        for prd_id in {r.prd_id for r in rows if r.status == DRAFT and r.prd_id}:
-            prd = db.get(Prd, prd_id)
-            if prd is None:
-                continue
-            mine = _own_live_drafts(db, rows, prd)
-            if mine:
-                keep[mine[-1].id] = "draft"
-        approved = [r for r in rows if r.status == LOCKED
-                    and (_state_of(r) or "approved") == "approved"]
-        if approved:
-            newest = max(approved, key=lambda r: _version_key(spec_label(r)))
-            keep.setdefault(newest.id, "approved")
+    current: dict[str, str] = {}
+    for r in rows:
+        if r.status == LOCKED and _state_of(r) in ("live", "approved"):
+            current[r.id] = _state_of(r)
+    ideas = _idea_rows(rows)
+    if ideas:
+        current[ideas[-1].id] = "idea"
+    for ref in sorted({r.prd_id for r in rows if r.status == DRAFT and r.prd_id}):
+        # A draft can be stored under another reference to its PRD (its number, another
+        # casing). It is still that PRD's draft, so resolve the PRD before reading how
+        # far its approvals settled; a reference that names no PRD has settled nothing.
+        prd = db.get(Prd, ref) or prd_svc.get_prd(db, ref, project_ids=[rows[0].project_id])
+        if prd is not None and prd.project_id != rows[0].project_id:
+            prd = None
+        settled = _settled_through(db, rows, prd) if prd is not None else 0
+        mine = [r for r in rows
+                if r.status == DRAFT and r.prd_id == ref and r.version > settled]
+        if mine:
+            current[mine[-1].id] = "draft"
+    keep = {doc_id: st for doc_id, st in current.items() if st == "live" or include_drafts}
     if history:
         for r in rows:
-            keep.setdefault(r.id, "superseded")
+            if r.id not in current and (r.status == LOCKED or include_drafts):
+                keep[r.id] = "superseded"
     return keep
 
 
