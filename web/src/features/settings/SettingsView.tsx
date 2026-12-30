@@ -1084,6 +1084,9 @@ function ProjectPanel() {
   const [form, setForm] = React.useState<Partial<Project>>({});
   const [theme, setTheme] = React.useState<ProjectThemeValue | null>(null);
   const [saved, setSaved] = React.useState(false);
+  const savedTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Cancel the "Saved" reset on unmount so it cannot fire after teardown.
+  React.useEffect(() => () => { if (savedTimer.current) clearTimeout(savedTimer.current); }, []);
   const [still] = React.useState(prefersReducedMotion);
   React.useEffect(() => {
     if (active) {
@@ -1100,7 +1103,8 @@ function ProjectPanel() {
     const patch = theme ? themePatch(active!, theme) : {};
     await update.mutateAsync({ id: active!.id, body: { ...form, ...patch } });
     setSaved(true);
-    setTimeout(() => setSaved(false), 1500);
+    if (savedTimer.current) clearTimeout(savedTimer.current);
+    savedTimer.current = setTimeout(() => setSaved(false), 1500);
   }
 
   const flags: { key: keyof Project; label: string; hint?: string; disabled?: boolean }[] = [

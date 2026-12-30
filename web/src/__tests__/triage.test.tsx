@@ -5,6 +5,8 @@ import { MemoryRouter, useNavigate } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
+import { actionsFor } from "@/features/triage/actions";
+import { TriageDetail } from "@/features/triage/TriageDetail";
 import { TriageView } from "@/features/triage/TriageView";
 import type { Project, TriageAnsweredRow, TriageFeed, TriageFeedRow, TriagePrdLinkRow } from "@/lib/types";
 
@@ -1759,5 +1761,140 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     m.projectTriage.mockResolvedValue(feed([bug]));
     renderTriage();
     expect(await screen.findByText("Nothing is waiting on this.")).toBeInTheDocument();
+  });
+});
+
+describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
+  const ruling = {
+    id: 7, kind: "recommend" as const, question_version: "v1", answer_first: false, hidden: false,
+    outcome: "" as const, option: "Postgres", reason: "one store to run",
+    would_change: "a cache-only workload", model: "opus",
+    sources: [{ kind: "memory", ref: "m_store", quote: "postgres everywhere" }],
+  };
+  const question = (extra: Record<string, unknown> = {}): TriageFeedRow =>
+    ({ ...blocker, id: "GRPH-920", view: "needs_you", group: "questions",
+      question_state: "response_needed", issue: "The store is undecided.",
+      next_step: "You choose an answer", work: "feature", prd: { id: "PRD-7", title: "Store" },
+      outpost: "mac-1", agent: { id: "core-A1", vendor: "anthropic", model: "opus" },
+      holds_up: [{ id: "GRPH-412", title: "Build the store", status: "blocked" }],
+      decision: { question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+        issue: "Two stores exist.", asker_recommendation: { option: "SQLite", reason: "cheaper to run" },
+        rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null }, ...extra }) as TriageFeedRow;
+
+  it("when they differ, each card has its Accept (r and t) and the page says they differ", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    const asker = await screen.findByTestId("asker-recommendation");
+    expect(asker).toHaveTextContent("SQLite");
+    expect(asker).toHaveTextContent("cheaper to run");
+    expect(within(asker).getByTestId("recommendations-differ"))
+      .toHaveTextContent("The arbiter and the asking agent recommend different answers.");
+    expect(within(asker).getByRole("button", { name: /Accept the asking agent's answer/ })).toBeInTheDocument();
+    const arbiter = screen.getByTestId("recommendation");
+    expect(within(arbiter).getByRole("button", { name: /Accept recommendation/ })).toBeInTheDocument();
+    expect(screen.queryByTestId("asker-agrees")).toBeNull();
+  });
+
+  it("when they agree, the page shows one card with one Accept", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      issue: "Two stores exist.", asker_recommendation: { option: "Postgres", reason: "one store to run here too" },
+      rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null } })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(screen.queryByTestId("asker-recommendation")).toBeNull();
+    expect(within(card).getByTestId("asker-agrees")).toHaveTextContent("The asking agent agrees: one store to run here too");
+    expect(screen.getAllByRole("button", { name: /Accept/ })).toHaveLength(1);
+    expect(within(card).getByRole("button", { name: /Accept recommendation/ })).toBeInTheDocument();
+  });
+
+  it("Accept on the combined card records the arbiter's recommendation", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      issue: "Two stores exist.", asker_recommendation: { option: "Postgres", reason: "same pick" },
+      rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null } })]));
+    renderTriage();
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    await waitFor(() => expect(m.acceptRuling).toHaveBeenCalledWith("GRPH-920", 7, "v1"));
+  });
+
+  it("t records the asking agent's different option through answerBlocker", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    await screen.findByTestId("asker-recommendation");
+    await userEvent.setup().keyboard("t");
+    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "SQLite"));
+    expect(m.acceptRuling).not.toHaveBeenCalled();
+  });
+
+  it("t records the asking agent's own text through answerBlockerText", async () => {
+    m.projectTriage.mockResolvedValue(feed([question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      issue: "Two stores exist.", asker_recommendation: { text: "neither, use a file", reason: "tiny" },
+      rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null } })]));
+    renderTriage();
+    await screen.findByRole("button", { name: /Accept the asking agent's answer/ });
+    await userEvent.setup().keyboard("t");
+    await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-920", "neither, use a file"));
+  });
+
+  it("a held-back ruling does not reveal whether the two agree", async () => {
+    const hidden = { ...ruling, answer_first: true, hidden: true, option: undefined, reason: undefined,
+      would_change: undefined, sources: undefined, model: undefined };
+    m.projectTriage.mockResolvedValue(feed([question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      issue: "Two stores exist.", asker_recommendation: { option: "Postgres", reason: "same pick" },
+      rulings: [hidden], arbiter_tries: [], arbiter_left_to_person: null } })]));
+    renderTriage();
+    expect(await screen.findByTestId("asker-recommendation")).toHaveTextContent("Postgres");
+    expect(screen.getByTestId("ruling-hidden")).toBeInTheDocument();
+    expect(screen.queryByTestId("asker-agrees")).toBeNull();
+    expect(screen.queryByTestId("recommendations-differ")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Accept the asking agent's answer/ })).not.toBeInTheDocument();
+  });
+
+  it("marks each chosen option with whose it is", async () => {
+    m.projectTriage.mockResolvedValue(feed([question()]));
+    renderTriage();
+    const options = await screen.findByTestId("answer-options");
+    const arbiter = within(options).getByTestId("recommended-option");
+    const asker = within(options).getByTestId("asker-option");
+    expect(arbiter).toHaveTextContent("Arbiter's answer");
+    expect(arbiter.closest("button")).toHaveTextContent("Postgres");
+    expect(asker).toHaveTextContent("Asking agent's answer");
+    expect(asker.closest("button")).toHaveTextContent("SQLite");
+  });
+
+  it("if agreement arrives while the ticket is open, both cards stay and only one Accept is offered", async () => {
+    const open = question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      issue: "Two stores exist.", asker_recommendation: { option: "Postgres", reason: "same pick" },
+      rulings: [], arbiter_tries: [], arbiter_left_to_person: null } });
+    const agreed = question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      issue: "Two stores exist.", asker_recommendation: { option: "Postgres", reason: "same pick" },
+      rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null } });
+    const onAction = vi.fn();
+    const view = render(
+      <MemoryRouter>
+        <TriageDetail row={open} actions={actionsFor(open, "prj_core")} onAction={onAction} onAnswerText={vi.fn()} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("asker-recommendation")).toBeInTheDocument();
+    expect(screen.queryByTestId("recommendation")).toBeNull();
+    view.rerender(
+      <MemoryRouter>
+        <TriageDetail row={agreed} actions={actionsFor(agreed, "prj_core")} onAction={onAction} onAnswerText={vi.fn()} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("asker-recommendation")).toBeInTheDocument();
+    expect(screen.getByTestId("recommendation")).toBeInTheDocument();
+    expect(screen.queryByTestId("asker-agrees")).toBeNull();
+    // The arbiter's Accept arrives when its answer has played out (GRPH-3353).
+    await screen.findByRole("button", { name: /Accept recommendation/ }, { timeout: 3000 });
+    expect(screen.getAllByRole("button", { name: /Accept/ })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: /Accept recommendation/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Accept the asking agent's answer/ })).toBeNull();
   });
 });

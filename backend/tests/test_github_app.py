@@ -146,15 +146,16 @@ def test_the_manifest_asks_for_no_webhook(client, auth):
     assert not body.get("default_events")
 
 
-def test_the_manifest_carries_exactly_the_five_permissions(client, auth):
+def test_the_manifest_carries_exactly_the_six_permissions(client, auth):
     """THE CALL, not the constant. A route that builds its own manifest without
     `default_permissions` would leave GitHub creating an App with none."""
     body = _start(client, auth)["manifest"]
     assert body["default_permissions"] == {
         "contents": "write", "pull_requests": "write", "checks": "read",
-        "actions": "read", "metadata": "read",
+        "actions": "read", "statuses": "read", "metadata": "read",
     }
     assert github_app.PERMISSIONS == body["default_permissions"]
+    assert body["default_permissions"]["statuses"] == "read"  # GRPH-3382
 
 
 def test_the_callback_stores_the_app_id_and_the_key_on_the_box(client, auth, db, monkeypatch, pem):
@@ -447,6 +448,26 @@ def test_an_installed_repository_is_reachable_with_its_installation(client, auth
     row = _by_id(out, "p_reach_a")
     assert row["state"] == "reachable"
     assert row["installation_id"] == "4242"
+
+
+def test_an_app_connected_before_statuses_was_asked_for_is_named_with_what_to_approve(
+        client, auth, db, monkeypatch, pem):
+    """GRPH-3382: the installation's own permissions say what it lacks; the page says what to
+    approve. An installation that holds everything names nothing."""
+    _connect(client, auth, db, monkeypatch, pem)
+    _project(db, "p_reach_a", "RCHA", "github.com/acme/app")
+    old = {k: v for k, v in github_app.PERMISSIONS.items() if k != "statuses"}
+    monkeypatch.setattr(github_app.httpx, "get",
+                        lambda url, **kw: _resp(200, {"id": 4242, "permissions": old}))
+    row = _by_id(client.post(f"{BASE}/reach", headers=auth).json(), "p_reach_a")
+    assert row["state"] == "reachable"
+    assert row["missing_permissions"] == ["statuses"]
+    assert "Commit statuses: Read" in row["detail"]
+    monkeypatch.setattr(
+        github_app.httpx, "get",
+        lambda url, **kw: _resp(200, {"id": 4242, "permissions": dict(github_app.PERMISSIONS)}))
+    row = _by_id(client.post(f"{BASE}/reach", headers=auth).json(), "p_reach_a")
+    assert row["missing_permissions"] == [] and row["detail"] == ""
 
 
 def test_the_answer_survives_the_read_that_follows(client, auth, db, monkeypatch, pem):

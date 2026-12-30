@@ -204,9 +204,10 @@ def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
                allow_chore: bool = False) -> None:
     """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix.
 
-    `allow_chore` is the project-link filing path only (GRPH-2577): a chore filed
-    through a link lands on the linked project's maintenance line. It does not
-    relax the rule for an ordinary create.
+    `allow_chore` is for a chore filed through a project link (GRPH-2577), which
+    lands on the linked project's maintenance line: the filing itself, and a later
+    update that leaves it on that line (GRPH-3359). It does not relax the rule for
+    an ordinary create or for moving a chore onto a line.
     """
     if not line_id:
         return
@@ -1002,6 +1003,10 @@ def create_item(
     commit: bool = True,
     question: str | None = None,
     options: list[str] | None = None,
+    issue: str | None = None,
+    recommended: str | None = None,
+    recommended_text: str | None = None,
+    recommended_reason: str | None = None,
     kind: str | None = None,
     line_id: str | None = None,
     severity: str = "",
@@ -1167,7 +1172,9 @@ def create_item(
         # GRPH-3347. Snapshot what the asker ran on, as known at filing; "" when not declared.
         facts = asker_facts(db, asker)
         set_decision(item, question, options, question_kind=question_kind, subject=subject,
-                     asked_by=asker, asker_model=facts["model"], asker_harness=facts["harness"])
+                     asked_by=asker, asker_model=facts["model"], asker_harness=facts["harness"],
+                     issue=issue, recommended=recommended, recommended_text=recommended_text,
+                     recommended_reason=recommended_reason)
     db.add(item)
     if blocked is not None or waiter is not None:
         from app.models import Link
@@ -4154,10 +4161,16 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         if fields.get("line_id"):
             from app.services import lines as lines_svc
             new_line = lines_svc.resolve_for_item(db, fields["line_id"], item.project_id)
+        # GRPH-3359. A chore filed through a link already sits on the line legally, so an
+        # update that leaves it there is allowed. Putting a chore onto a line is not.
+        stays_linked_chore = bool(
+            item.filed_from_project_id and item.kind == "chore"
+            and item.line_id and new_line == item.line_id)
         check_line(
             new_line or None,
             fields["prd_id"] if fields.get("prd_id") is not None else item.prd_id,
             fields["kind"] if fields.get("kind") is not None else item.kind,
+            allow_chore=stays_linked_chore,
         )
         fields = {**fields, "line_id": new_line or None}
     if fields.get("prd_id") is not None:
@@ -6411,7 +6424,7 @@ UNBLOCKED_OPEN_STATUSES = ("backlog", "next")
 #: Moving from `blocked` to one of these settles the old blocker: cleared or refused. `review`
 #: is here and not above (GRPH-3029) because a blocker written on a review row is a person-only
 #: step that holds it; only the one carried over from `blocked` is stale.
-LEAVING_BLOCKED_STATUSES = (*UNBLOCKED_OPEN_STATUSES, "review")
+LEAVING_BLOCKED_STATUSES = (*UNBLOCKED_OPEN_STATUSES, "in_progress", "review")
 
 
 class BlockerDisagrees(ValueError):
@@ -6490,7 +6503,7 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
     Returns the fields to write and the blocker text this call clears, if any.
     Raises `BlockerDisagrees` before anything is written.
 
-    1. Leaving `blocked` for `backlog`/`next`/`review` with the blocker untouched: refused,
+    1. Leaving `blocked` for `backlog`/`next`/`in_progress`/`review` with the blocker untouched: refused,
        naming the blocker, while it waits on an open item or a typed wait.
        Otherwise the blocker clears in the same call and the caller writes a note.
     2. A non-empty blocker on a `backlog`/`next` item: the item becomes `blocked`.
@@ -6512,6 +6525,13 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
                 f"{current!r} still waits on {', '.join(open_waits)}. Clear the "
                 "blocker in the same call (blocker=\"\") or leave it blocked")
         return {**fields, "blocker": ""}, current
+    if (item.status == "in_progress" and asked_status in UNBLOCKED_OPEN_STATUSES
+            and not blocker_given and current):
+        # GRPH-3358: a live blocker on an in_progress task cannot ride along to next/backlog.
+        raise BlockerDisagrees(
+            f"{item.key} cannot move from in_progress to {asked_status} with blocker "
+            f"{current!r} still set. Send status=blocked, or clear the blocker "
+            "(blocker=\"\") in the same call")
     incoming = (fields.get("blocker") or "").strip() if blocker_given else ""
     if (incoming and new_status in ("blocked", *UNBLOCKED_OPEN_STATUSES)
             and _blocker_text_satisfied(db, item, incoming)):

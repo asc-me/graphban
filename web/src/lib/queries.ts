@@ -5,6 +5,7 @@ import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeReque
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
+import type { TriageFeed } from "./types";
 
 export const keys = {
   me: ["me"] as const,
@@ -2493,6 +2494,29 @@ export function useTriageFeed(projectId: string) {
     queryKey: ["triage-feed", projectId],
     queryFn: () => api.projectTriage(projectId),
     enabled: !!projectId,
+  });
+}
+
+/** A second read of the feed, only while the open question waits on the arbiter (GRPH-3353). The
+ *  page takes the open ticket's `decision` from it, so the queue itself still never shifts.
+ *  Generation 0 starts from the feed fetched on this visit. A cached or later opening
+ *  gets a new generation with no seed, so the opening read starts after selection. */
+export function useTriageWatch(
+  projectId: string, intervalMs: number | false,
+  seed: { data: TriageFeed | undefined; updatedAt: number },
+  generation = 0,
+) {
+  // Generations restart on each visit. A previous visit's watch must never settle this one.
+  const visit = React.useId();
+  return useQuery({
+    queryKey: ["triage-watch", projectId, visit, generation],
+    queryFn: () => api.projectTriage(projectId),
+    enabled: !!projectId && intervalMs !== false,
+    refetchInterval: intervalMs,
+    ...(generation === 0
+      ? { initialData: () => seed.data, initialDataUpdatedAt: () => seed.updatedAt }
+      : {}),
+    staleTime: Infinity,
   });
 }
 

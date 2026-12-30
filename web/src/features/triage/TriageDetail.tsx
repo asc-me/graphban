@@ -10,8 +10,9 @@ import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
 import type { TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageRuling } from "@/lib/types";
 
 import { DrainNote } from "./DrainNote";
+import { TriageBot, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
 
-import { acceptableRuling, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
+import { acceptableRuling, askerAnswer, askerDiffers, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
 
 /** `c` in the queue asks the open question's answer box to show itself. */
 export const OPEN_ANSWER_EVENT = "triage-open-answer";
@@ -20,13 +21,15 @@ const OPEN_QUESTION =
   "The agent asked an open question, so there are no options. Type the answer it should work from.";
 
 function AnswerOptions({
-  options, onAction, onText, recommendedOption,
+  options, onAction, onText, recommendedOption, askerOption,
 }: {
   options: TriageAction[];
   onAction: (a: TriageAction) => void;
   onText: (text: string) => void;
   /** The option the arbiter recommends, marked with text (GRPH-3343). Undefined when held back. */
   recommendedOption?: string;
+  /** The asking agent's option, marked with text (GRPH-3345). */
+  askerOption?: string;
 }) {
   const noOptions = options.length === 0;
   const [open, setOpen] = useState(noOptions);
@@ -61,6 +64,11 @@ function AnswerOptions({
       {recommendedOption && a.label === recommendedOption && (
         <span data-testid="recommended-option" className="shrink-0 rounded border border-purple/40 px-1.5 py-px font-mono text-micro text-purple">
           Arbiter's answer
+        </span>
+      )}
+      {askerOption && a.label === askerOption && (
+        <span data-testid="asker-option" className="shrink-0 rounded border border-accent/40 px-1.5 py-px font-mono text-micro text-accent">
+          Asking agent's answer
         </span>
       )}
     </button>
@@ -206,12 +214,14 @@ function faceVendor(harness?: string, vendor?: string): string {
 
 /** Asked by: the agent's bot, name, and model in its harness. No recorded model means no bot.
  *  A harness or vendor the feed did not record is said, not omitted or filled from the other. */
-function AskedBy({ row }: { row: TriageFeedRow }) {
+function AskedBy({ row, leaving }: { row: TriageFeedRow; leaving?: LeaveMode }) {
   const agent = row.agent;
   if (agent && recorded(agent.model)) {
     return (
       <span className="flex flex-wrap items-center gap-1.5" data-face-vendor={faceVendor(agent.harness, agent.vendor)}>
-        <ThemedAgentFace size={14} vendor={faceVendor(agent.harness, agent.vendor)} model={agent.model} name={agent.id} />
+        <TriageBot hop move={askerMove(leaving)}>
+          <ThemedAgentFace size={14} vendor={faceVendor(agent.harness, agent.vendor)} model={agent.model} name={agent.id} />
+        </TriageBot>
         <span className="break-words">{agent.id} · {modelInHarness(agent.model, agent.harness, agent.vendor)}</span>
       </span>
     );
@@ -226,13 +236,13 @@ function AskedBy({ row }: { row: TriageFeedRow }) {
 }
 
 /** The context fields the approved design names, in order; a missing fact says so. */
-function ContextFields({ row }: { row: TriageFeedRow }) {
+function ContextFields({ row, leaving }: { row: TriageFeedRow; leaving?: LeaveMode }) {
   return (
     <dl className="mt-4 grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2" data-testid="context-fields">
       <Field label="Type of work">{WORK_WORD_DETAIL[row.work ?? ""] ?? "Not recorded"}</Field>
       <Field label="Part of">{partOfCopy(row)}</Field>
       <Field label="Affects"><Affects row={row} /></Field>
-      <Field label="Asked by"><AskedBy row={row} /></Field>
+      <Field label="Asked by"><AskedBy row={row} leaving={leaving} /></Field>
       <Field label="Outpost">{row.outpost ?? "Not recorded"}</Field>
     </dl>
   );
@@ -301,19 +311,57 @@ export function TriageDetail({
   onAction,
   onAnswerText,
   onOpenRow,
+  leaving,
+  onPlaying,
 }: {
   row: TriageFeedRow;
   actions: TriageAction[];
   onAction: (a: TriageAction) => void;
   onAnswerText?: (text: string) => void;
   onOpenRow?: (id: string) => void;
+  /** Set while the open ticket's answer is being acted out (GRPH-3353). */
+  leaving?: LeaveMode;
+  /** The row whose recommendation is still being typed out, so its Accept key waits too. */
+  onPlaying?: (id: string | null) => void;
 }) {
   const optionActions = actions.filter((a) => a.option);
   const acceptAction = actions.find((a) => a.acceptsRuling);
+  const askerAction = actions.find((a) => a.acceptsAsker);
   // Snooze and escalate sit last (the approved design); the rest move the row forward.
   const tailActions = actions.filter((a) => !a.option && (a.key === "s" || a.key === "e"));
-  const moveActions = actions.filter((a) => !a.option && !a.acceptsRuling && a.key !== "s" && a.key !== "e");
+  const moveActions = actions.filter((a) => !a.option && !a.acceptsRuling && !a.acceptsAsker && a.key !== "s" && a.key !== "e");
   const rec = acceptableRuling(row);
+  // Combined card only when this ticket opened with the two already agreeing. If agreement
+  // arrives while it is open, both cards stay and only the arbiter's Accept remains (GRPH-3345).
+  const agreeNow = row.kind === "blocker" && !!askerAnswer(row) && !!rec && !askerDiffers(row);
+  const openedAgreeing = useRef<{ id: string; value: boolean } | null>(null);
+  if (openedAgreeing.current?.id !== row.id) {
+    openedAgreeing.current = { id: row.id, value: agreeNow };
+  }
+  const combinedAgree = agreeNow && openedAgreeing.current.value;
+  // A recommendation plays out only if this ticket was opened before it was there (GRPH-3353).
+  const decision = row.kind === "blocker" ? row.decision : undefined;
+  const openedWaiting = useRef<{ id: string; value: boolean } | null>(null);
+  if (openedWaiting.current?.id !== row.id) {
+    openedWaiting.current = {
+      id: row.id, value: !!decision && !decision.rulings?.length && !decision.arbiter_left_to_person,
+    };
+  }
+  const watched = openedWaiting.current.value;
+  const answerText = rec ? (rec.option || rec.text || "") : "";
+  const played = usePlayout(rec ? `${answerText}\n${rec.reason ?? ""}` : "", watched);
+  const playing = !!rec && !played.done;
+  useEffect(() => {
+    onPlaying?.(playing ? row.id : null);
+  }, [playing, row.id, onPlaying]);
+  const working = decision?.arbiter_working;
+  // One announcement per change: the status, then the finished answer, never the typing.
+  let announce = "";
+  if (watched) {
+    if (working) announce = working.phase === "writing" ? "The arbiter is writing" : "The arbiter is looking";
+    else if (rec && played.done) announce = `The arbiter recommends: ${answerText}. ${rec.reason ?? ""}`;
+    else if (decision?.arbiter_left_to_person) announce = "The arbiter left this to you";
+  }
   const word = stateWord(row);
   const provenance =
     row.kind === "blocker" ? `claimed by ${row.owner ?? "nobody"}`
@@ -343,7 +391,7 @@ export function TriageDetail({
       {provenance && <div className="mt-1 font-mono text-meta text-faint-2">{provenance}</div>}
 
       {/* 2. The context fields the design names. */}
-      <ContextFields row={row} />
+      <ContextFields row={row} leaving={leaving} />
 
       {/* 3. The issue. */}
       <Label>THE ISSUE</Label>
@@ -380,9 +428,19 @@ export function TriageDetail({
               An agent is still checking the PRD, published memory and earlier decisions. You can answer now. If you do, the agent stops checking.
             </p>
           )}
-          <Recommendation decision={row.decision} acceptAction={acceptAction} onAction={onAction} />
+          {row.decision.issue && (
+            <p data-testid="issue" className="mt-1.5 break-words text-body text-fg-2">{row.decision.issue}</p>
+          )}
+          <AskerCard row={row} askerAction={askerAction} onAction={onAction} collapseAgree={combinedAgree}
+            holdHeight={watched} leaving={leaving} />
+          <Recommendation decision={row.decision} acceptAction={playing ? undefined : acceptAction} onAction={onAction}
+            agreedWith={combinedAgree ? row.decision.asker_recommendation : undefined}
+            holdHeight={watched} typed={playing ? played.shown : undefined} leaving={leaving}
+            asker={combinedAgree ? row.agent : undefined} />
+          <div key={`live-${row.id}`} aria-live="polite" className="sr-only" data-testid="arbiter-live">{announce}</div>
           {onAnswerText && (
-            <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} recommendedOption={rec?.option} />
+            <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} recommendedOption={playing ? undefined : rec?.option}
+              askerOption={row.decision.asker_recommendation?.option} />
           )}
         </>
       )}
@@ -600,46 +658,140 @@ function RulingCard({ r }: { r: TriageRuling }) {
 /** The arbiter's own section above the options (GRPH-3343, was GRPH-3111): the answer, why, what
  *  would change it, its sources and its own Accept — or that one exists and is held back, or the
  *  arbiter declined / left it to the person. The full RulingCard content stays reachable. */
-function Recommendation({ decision, acceptAction, onAction }: {
+function AskerCard({ row, askerAction, onAction, collapseAgree, holdHeight, leaving }: {
+  row: TriageFeedRow;
+  askerAction?: TriageAction;
+  onAction: (a: TriageAction) => void;
+  /** Ticket opened with the two already agreeing: the arbiter's card carries the asker's reason. */
+  collapseAgree: boolean;
+  /** The arbiter may still arrive: room is kept for what that adds, so nothing below moves. */
+  holdHeight?: boolean;
+  leaving?: LeaveMode;
+}) {
+  if (row.kind !== "blocker") return null;
+  const rec = row.decision?.asker_recommendation;
+  const answer = askerAnswer(row);
+  if (!rec || !answer) return null;
+  const differs = askerDiffers(row);
+  // Combined card only when the ticket opened already agreeing. Agreement that arrives
+  // while it is open keeps this card and drops only the asker's Accept (GRPH-3345).
+  if (collapseAgree) return null;
+  return (
+    <div data-testid="asker-recommendation" className="mt-3 break-words rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2.5">
+      <div className="flex items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-accent">
+        {row.agent && recorded(row.agent.model) && (
+          <TriageBot hop move={askerMove(leaving)}>
+            <ThemedAgentFace size={12} vendor={faceVendor(row.agent.harness, row.agent.vendor)} model={row.agent.model} />
+          </TriageBot>
+        )}
+        The asking agent recommends
+      </div>
+      <div className="mt-1 text-body text-fg">{answer}</div>
+      <p className="mt-1 text-small text-fg-2">{rec.reason}</p>
+      <div className={holdHeight ? "min-h-[5.5rem]" : undefined}>
+      {differs && (
+        <p data-testid="recommendations-differ" className="mt-1 text-small text-st-blocked">
+          The arbiter and the asking agent recommend different answers.
+        </p>
+      )}
+      {differs && askerAction && (
+        <button
+          onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
+          onClick={() => onAction(askerAction)}
+          className="mt-2 flex min-h-8 items-center gap-2 rounded-md border border-accent bg-accent px-3 py-1 text-small font-semibold text-bg"
+        >
+          <kbd className="rounded bg-black/15 px-1 font-mono text-micro">{askerAction.key.toUpperCase()}</kbd>
+          {askerAction.label}
+        </button>
+      )}
+      </div>
+    </div>
+  );
+}
+
+function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeight, typed, leaving, asker }: {
   decision: NonNullable<TriageBlockerRow["decision"]>;
+  /** The asking agent's recommendation when it names the same answer as the arbiter's (GRPH-3345). */
+  agreedWith?: { reason: string };
   acceptAction?: TriageAction;
   onAction?: (a: TriageAction) => void;
+  /** The card was, or may be, seen looking: one height until the answer is in (GRPH-3353). */
+  holdHeight?: boolean;
+  /** The part of the answer typed out so far; undefined shows the saved card whole. */
+  typed?: string;
+  leaving?: LeaveMode;
+  asker?: TriageFeedRow["agent"];
 }) {
   const rulings = decision.rulings ?? [];
   const tries = decision.arbiter_tries ?? [];
+  const working = decision.arbiter_working;
   // Said only when both models are known and equal: the server sends `same_model` false for a blank one.
   const same = [...tries].reverse().find((t) => t.same_model);
-  if (!rulings.length && !decision.arbiter_left_to_person && !same) return null;
+  if (!rulings.length && !decision.arbiter_left_to_person && !same && !working) return null;
   const shown = rulings.filter((r) => !r.hidden);
   const recommends = shown.some((r) => r.kind === "recommend");
   // The arbiter's bot from its recorded model; no recorded model means no bot, not a default one.
   // The face takes a recorded harness, else a recorded vendor. An empty pair is named in the card.
-  const arbiter = shown.find((r) => recorded(r.model));
+  const arbiter = shown.find((r) => recorded(r.model)) ?? (working && recorded(working.model) ? working : undefined);
   const arbiterModel = arbiter ? recorded(arbiter.model) : "";
+  const arbiterVendor = arbiter ? faceVendor(arbiter.harness, "vendor" in arbiter ? arbiter.vendor : "") : "";
+  const busyWord = !working || rulings.length ? "" : working.phase === "writing" ? "The arbiter is writing" : "The arbiter is looking";
+  const [typedAnswer = "", ...typedReason] = (typed ?? "").split("\n");
   return (
-    <div data-testid="recommendation" className="mt-3 break-words rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5">
+    <div data-testid="recommendation"
+      className={`mt-3 flex flex-col break-words rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5 ${holdHeight ? "h-64" : ""}`}>
       <div
-        className="flex flex-wrap items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-purple"
-        data-face-vendor={arbiterModel ? faceVendor(arbiter?.harness, arbiter?.vendor) : ""}
+        className="flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-purple"
+        data-face-vendor={arbiterModel ? arbiterVendor : ""}
       >
         {arbiterModel && (
-          <ThemedAgentFace size={12} vendor={faceVendor(arbiter?.harness, arbiter?.vendor)} model={arbiterModel} />
+          <TriageBot hop bob={!!busyWord && working?.phase === "looking"} move={arbiterMove(leaving)}>
+            <ThemedAgentFace size={12} vendor={arbiterVendor} model={arbiterModel} />
+          </TriageBot>
         )}
-        {recommends ? "The arbiter recommends" : "The arbiter"}
+        {asker && recorded(asker.model) && (
+          <TriageBot hop move={askerMove(leaving)}>
+            <ThemedAgentFace size={12} vendor={faceVendor(asker.harness, asker.vendor)} model={asker.model} />
+          </TriageBot>
+        )}
+        <span data-testid="arbiter-heading">{busyWord || (recommends ? "The arbiter recommends" : "The arbiter")}</span>
+        {busyWord && working?.phase === "writing" && (
+          <span aria-hidden data-testid="writing-dots">
+            {[0, 1, 2].map((i) => <span key={i} className="triage-dot" style={{ animationDelay: `${i * 0.2}s` }}>.</span>)}
+          </span>
+        )}
       </div>
-      {rulings.map((r) => r.hidden ? (
-        <p key={r.id} data-testid="ruling-hidden" className="mt-1 text-small text-fg-2">
-          An agent has recommended an answer. Give yours first; the recommendation is shown after you answer.
-        </p>
-      ) : <RulingCard key={r.id} r={r} />)}
-      {!rulings.length && decision.arbiter_left_to_person && (
-        <p data-testid="left-to-person" className="mt-1 text-small text-muted">{decision.arbiter_left_to_person.reason}</p>
-      )}
-      {same && (
-        <p data-testid="same-model" className="mt-1 text-small text-st-blocked">
-          The arbiter and the agent that asked used the same model ({same.model}), so they may share blind spots.
-        </p>
-      )}
+      <div className={holdHeight ? "min-h-0 flex-1 overflow-y-auto" : undefined}>
+        {busyWord && (
+          <div aria-hidden data-testid="arbiter-placeholder" className="mt-2 space-y-2">
+            <div className="triage-shimmer h-3 w-3/4 rounded bg-purple/20" />
+            <div className="triage-shimmer h-3 w-1/2 rounded bg-purple/20" />
+          </div>
+        )}
+        {typed !== undefined ? (
+          <div aria-hidden data-testid="arbiter-typing" className="mt-1">
+            <div className="text-body text-fg">{typedAnswer}{!typedReason.length && <span className="triage-caret">▍</span>}</div>
+            <p className="mt-1 text-small text-fg-2">{typedReason.join("\n")}{!!typedReason.length && <span className="triage-caret">▍</span>}</p>
+          </div>
+        ) : rulings.map((r) => r.hidden ? (
+          <p key={r.id} data-testid="ruling-hidden" className="mt-1 text-small text-fg-2">
+            An agent has recommended an answer. Give yours first; the recommendation is shown after you answer.
+          </p>
+        ) : <RulingCard key={r.id} r={r} />)}
+        {!rulings.length && decision.arbiter_left_to_person && (
+          <p data-testid="left-to-person" className="mt-1 text-small text-muted">{decision.arbiter_left_to_person.reason}</p>
+        )}
+        {agreedWith && typed === undefined && (
+          <p data-testid="asker-agrees" className="mt-1 text-small text-fg-2">
+            The asking agent agrees: {agreedWith.reason}
+          </p>
+        )}
+        {same && (
+          <p data-testid="same-model" className="mt-1 text-small text-st-blocked">
+            The arbiter and the agent that asked used the same model ({same.model}), so they may share blind spots.
+          </p>
+        )}
+      </div>
       {acceptAction && onAction && (
         <button
           // Even without a primary action, Enter on a focused button triggers a native click.
@@ -647,7 +799,7 @@ function Recommendation({ decision, acceptAction, onAction }: {
             if (e.key === "Enter") e.preventDefault();
           }}
           onClick={() => onAction(acceptAction)}
-          className="mt-2 flex min-h-8 items-center gap-2 rounded-md border border-accent bg-accent px-3 py-1 text-small font-semibold text-bg"
+          className="mt-2 flex min-h-8 shrink-0 items-center gap-2 self-start rounded-md border border-accent bg-accent px-3 py-1 text-small font-semibold text-bg"
         >
           <kbd className="rounded bg-black/15 px-1 font-mono text-micro">{acceptAction.key.toUpperCase()}</kbd>
           {acceptAction.label}

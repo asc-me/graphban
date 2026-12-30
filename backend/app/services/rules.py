@@ -234,6 +234,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "projects, sets it.",
          "enforced", _src("app/routers/platform.py", "_refuse_channel_change"), "code",
          scope="org", risk="standard"),
+    Rule("release.install_needs_box_admin", "build", "Installing an update needs a box admin",
+         "On a self-hosted box, starting an install or changing auto-update is the box's call. A "
+         "signed-in member who is not a box admin is refused before anything runs.",
+         "enforced", _src("app/routers/platform.py", "_refuse_install_unless_box_admin"), "code",
+         scope="org", risk="standard"),
     Rule("github_app.hosted_operator", "build", "A hosted box's GitHub App is the operator's",
          "The App belongs to the box's org and its private key is a box secret. On a hosted "
          "box the operator connects it; the callback that receives the App's id and key is "
@@ -345,6 +350,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "and its custom and adopted rules stop holding and recording. Its history stays "
          "readable.",
          "enforced", _src("app/services/projects.py", "refuse_if_archived"), "code",
+         risk="standard"),
+    Rule("stack.snapshot_needs_write", "build", "Saving a Stack snapshot needs project write",
+         "Saving the current Stack map as the next version is done by a signed-in person who "
+         "can write the project, or by a project-write API key. A read-only caller is refused.",
+         "enforced", _src("app/routers/platform.py", "_require_stack_snapshot_write"), "code",
          risk="standard"),
     Rule("project_links.write_membership", "plan",
          "A project link needs write membership on the target",
@@ -526,6 +536,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "there is refused, naming the open one so the asker depends on it. The same subject "
          "in another project is a separate question.",
          "enforced", _src("app/services/items.py", "SubjectOpen"), "code", risk="standard"),
+    Rule("decision.question_names_issue", "build", "A new question names its issue",
+         "When an agent files a question through MCP create_item, it says what the issue is, and a "
+         "recommendation from the asker carries a reason and one of the options or its own text; "
+         "otherwise it is refused saying what to add. REST POST /api/items does not take `issue`.",
+         "enforced", _src("app/mcp_server.py", "tool_create_item"), "code", risk="standard"),
     Rule("decision.subject_names_project", "build", "A question with a subject names its project",
          "A key that can see several projects names the project when it files a question with "
          "a subject.",

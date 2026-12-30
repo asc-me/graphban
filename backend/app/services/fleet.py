@@ -1346,7 +1346,8 @@ def fleet_status(db: Session, project_id: str | None = None, *,
                  minted_by: str | None = None,
                  caller_user_id: str | None = None,
                  collapsed: bool = False,
-                 roster_only: bool = False) -> dict:
+                 roster_only: bool = False,
+                 release_offline: bool = True) -> dict:
     """The roster plus the clock every member must obey.
 
     The intervals travel WITH the roster on purpose: an agent that does not know the
@@ -1377,6 +1378,9 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     worker-sizing poll timed drains out (`roster_unreadable`). The keys are ABSENT, not
     empty: an empty `measured` would read as "nothing measured", which is a different claim
     from "not asked for". Every other view still computes them.
+
+    `release_offline` (GRPH-3278) defaults to the sweep. A Stack snapshot taken inside a
+    PRD approval reads the roster with it off, so drawing the map does not commit.
     """
     from app.services import drains as drains_svc
     from app.services import fleet_matrix
@@ -1388,7 +1392,8 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     # a second call on the same tick finds nothing to release.
     # GRPH-2675: the released ids ride back on the roster so a drain's pass summary can
     # count claims the sweep cleared instead of reading them as ordinary churn.
-    requeued = requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
+    requeued = (requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
+                if release_offline else [])
     # GRPH-2253: the project is read ONCE and held for the whole call. `item.key` in the
     # roster, `measured` and `policy_of` each reach for it, and the Session's identity map
     # holds rows weakly — so whether each of those was a fresh SELECT or a map hit depended on

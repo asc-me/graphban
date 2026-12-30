@@ -109,7 +109,7 @@ A decision that should outlive the item: `add_memory`, scope `global`. Read the 
 
 One question. The question, your recommendation, and one line on why the sources do not decide it.
 
-File it first, or reuse the open question on that subject (see Same subject): `create_item` with `question`, `options`, `subject`, and `question_kind` when one fits. Then hand it over with `answer_wait(needs_person=true)` and ask the person in chat in the same turn, with a link to the question. Asking never waits for the arbiter: the person is asked at once, and the arbiter adds its thoughts when they are ready. `needs_person=true` records no answer.
+File it first, or reuse the open question on that subject (see Same subject): `create_item` with `question`, `issue` (one or two sentences: what the issue is; a question without it is refused), `options`, `recommended` (one of the options) or `recommended_text`, `recommended_reason` (why you would choose it), `subject`, and `question_kind` when one fits. The recommendation is yours as the asker; the arbiter's is separate. Then hand it over with `answer_wait(needs_person=true)` and ask the person in chat in the same turn, with a link to the question. Asking never waits for the arbiter: the person is asked at once, and the arbiter adds its thoughts when they are ready. `needs_person=true` records no answer.
 
 When the user answers, record it on the question: `answer_wait` with their words and `source` kind `session`, so that other sessions read it instead of asking again. An answer kept only in this session is lost to them. The recommendation alone is not the answer.
 

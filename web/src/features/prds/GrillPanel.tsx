@@ -4,12 +4,24 @@ import * as React from "react";
 
 import { Markdown } from "@/lib/markdown";
 import { api } from "@/lib/api";
-import { keys } from "@/lib/queries";
+import { keys, useGrillState } from "@/lib/queries";
 import type { GrillMessage } from "@/lib/types";
+
+import { useCanWriteProject } from "./SpecReaderView";
 
 /** AL-67: interactive grill. The agent interrogates the PRD; answers accumulate;
  *  "Apply to PRD" folds the decisions into the editor body for review + save. */
-export function GrillPanel({ prdId, onApply }: { prdId: string; onApply: (body: string) => void }) {
+export function GrillPanel({
+  prdId,
+  projectId,
+  onApply,
+}: {
+  prdId: string;
+  projectId: string;
+  onApply: (body: string) => void;
+}) {
+  // A round records and grades an answer, so only a writer starts one (GRPH-3361).
+  const canWrite = useCanWriteProject(projectId);
   const [messages, setMessages] = React.useState<GrillMessage[]>([]);
   const [draft, setDraft] = React.useState("");
   const [streaming, setStreaming] = React.useState(false);
@@ -49,12 +61,12 @@ export function GrillPanel({ prdId, onApply }: { prdId: string; onApply: (body: 
 
   // Kick off the opening questions once.
   React.useEffect(() => {
-    if (!started.current) {
+    if (canWrite && !started.current) {
       started.current = true;
       void runTurn("");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [canWrite]);
 
   React.useEffect(() => {
     scrollRef.current?.scrollTo?.({ top: scrollRef.current.scrollHeight });
@@ -82,6 +94,9 @@ export function GrillPanel({ prdId, onApply }: { prdId: string; onApply: (body: 
   }
 
   const hasAnswers = messages.some((m) => m.role === "user");
+
+  if (canWrite === null) return <div className="text-body text-muted">Loading…</div>;
+  if (!canWrite) return <RecordedGrill prdId={prdId} />;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -133,6 +148,27 @@ export function GrillPanel({ prdId, onApply }: { prdId: string; onApply: (body: 
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** What a reader gets: the conversation the server holds, with nothing that starts a round. */
+function RecordedGrill({ prdId }: { prdId: string }) {
+  const { data, isError } = useGrillState(prdId);
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+        {data?.turns.map((t) => (
+          <Bubble key={t.seq} msg={{ role: t.role === "agent" ? "agent" : "user", text: t.text }} streaming={false} />
+        ))}
+        {data && data.turns.length === 0 && (
+          <p className="text-body text-muted">No grill conversation has been recorded yet.</p>
+        )}
+        {isError && <p className="text-body text-st-blocked">The grill conversation could not be loaded.</p>}
+      </div>
+      <p className="flex-none pt-2 text-small text-muted">
+        You have read-only access to this project, so you cannot answer this grill.
+      </p>
     </div>
   );
 }

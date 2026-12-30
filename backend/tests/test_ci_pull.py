@@ -1840,6 +1840,7 @@ def test_a_box_that_holds_the_app_mints_a_repository_scoped_token_and_reuses_it(
     assert posts[0]["url"] == "https://api.github.com/app/installations/777/access_tokens"
     assert posts[0]["json"]["repositories"] == ["graphban"]
     assert set(posts[0]["json"]["permissions"].values()) == {"read"}
+    assert posts[0]["json"]["permissions"]["statuses"] == "read"  # GRPH-3382
     checks = [c for c in calls if "/check-runs" in c["url"]]
     assert [c["headers"]["Authorization"] for c in checks] == ["Bearer ghs_box_1"]
     db.refresh(first)

@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import Event, Link, Membership, Prd, ProjectLink
+from app.models import Event, Item, Link, Membership, Prd, ProjectLink
+from app.services import items as items_svc
 from app.services import keys
 
 TEAL = "The contract says the teal gate holds."
@@ -1012,3 +1013,68 @@ def test_the_reach_hint_says_a_fix_files_in_either_direction(client, auth):
     })
     assert code == "unauthorized", text
     assert "A fix can be filed in either direction" in text
+
+
+def _placement(rendered):
+    """(kind, rendered line, rendered prd) as stored: the REST item carries no `line_id`."""
+    with SessionLocal() as s:
+        item = s.get(Item, keys.resolve_item(s, rendered))
+        out = items_svc.item_dict(item)
+        return out["kind"], out["line_id"], out["prd_id"]
+
+
+def test_a_linked_chore_on_the_line_takes_updates(client, auth):
+    """GRPH-3359. The update path held a linked chore to the ordinary create rule."""
+    w = world(client, auth, source="Chore Edit Source", target="Chore Edit Target")
+    filed = _file(client, w, title="Sweep the gate", kind="chore")
+    gate = client.post("/api/items", json={
+        "title": "The gate", "project_id": w.target, "kind": "feature",
+    }, headers=auth).json()
+    for change in (
+        {"evidence": [{"kind": "note", "detail": "looked at it"}]},
+        {"status": "blocked", "blocker": f"waiting on {gate['id']}"},
+        {"status": "next", "blocker": ""},
+        {"line_id": w.line_id},
+    ):
+        out = client.patch(f"/api/items/{filed['id']}", json=change, headers=auth)
+        assert out.status_code == 200, (change, out.text)
+        assert _placement(filed["id"]) == ("chore", w.line_id, None), change
+    row = _row(client, auth, filed["id"])
+    assert any(e.get("detail") == "looked at it" for e in row["evidence"])
+
+    prd_id = _prd(client, auth, w.target)
+    moved = client.patch(f"/api/items/{filed['id']}",
+                         json={"line_id": "", "prd_id": prd_id}, headers=auth)
+    assert moved.status_code == 200, moved.text
+    assert _placement(filed["id"]) == ("chore", None, prd_id)
+
+
+def test_a_chore_or_feature_still_cannot_be_moved_onto_a_line(client, auth):
+    w = world(client, auth, source="Chore Move Source", target="Chore Move Target")
+    for kind in ("chore", "feature"):
+        plain = client.post("/api/items", json={
+            "title": f"Ordinary {kind}", "project_id": w.target, "kind": kind,
+        }, headers=auth).json()
+        out = client.patch(f"/api/items/{plain['id']}", json={"line_id": w.line_id},
+                           headers=auth)
+        assert out.status_code != 200, out.text
+        assert f"only a fix can carry line_id (kind is '{kind}')" in out.text
+
+    # A linked chore does not turn into a feature that keeps the line.
+    filed = _file(client, w, title="Sweep the gate", kind="chore")
+    out = client.patch(f"/api/items/{filed['id']}", json={"kind": "feature"}, headers=auth)
+    assert out.status_code != 200, out.text
+    assert "only a fix can carry line_id (kind is 'feature')" in out.text
+
+    # Nor does a fix on the line turn into a chore, filed through a link or not.
+    linked_fix = _file(client, w, **_fix("Linked fix", "backend/app/services/items.py"))
+    plain_fix = client.post("/api/items", json={
+        "title": "Ordinary fix", "project_id": w.target, "kind": "fix",
+        "line_id": w.line_id, "description": "Broke.\n\n## Acceptance\n- it holds\n",
+        "touchpoints": ["backend/app/services/items.py"],
+    }, headers=auth)
+    assert plain_fix.status_code == 201, plain_fix.text
+    for fix in (linked_fix, plain_fix.json()):
+        out = client.patch(f"/api/items/{fix['id']}", json={"kind": "chore"}, headers=auth)
+        assert out.status_code != 200, out.text
+        assert "only a fix can carry line_id (kind is 'chore')" in out.text

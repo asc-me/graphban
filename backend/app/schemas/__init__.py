@@ -914,6 +914,11 @@ class ItemOut(ORMModel):
 
         out = {k: v[k] for k in ("question", "options", "subject", "answer") if v.get(k) is not None}
         out["question_kind"] = v.get("question_kind") or "other"
+        # GRPH-3345: the issue and the asking agent's recommendation, only when present.
+        if v.get("issue"):
+            out["issue"] = v["issue"]
+        if isinstance(v.get("asker_recommendation"), dict):
+            out["asker_recommendation"] = dict(v["asker_recommendation"])
         # GRPH-3347: the asker's identity and what it ran on, the same read the agent surface
         # gives, so a person and an agent never see two different answers about who asked.
         out.update(waits_svc.asker_read(v))

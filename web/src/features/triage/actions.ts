@@ -16,6 +16,8 @@ export interface TriageAction {
   answers?: boolean;
   /** The arbiter recommendation's own Accept: drawn in its section, never the general toolbar (GRPH-3343). */
   acceptsRuling?: boolean;
+  /** The asking agent's own Accept, drawn on its card when its answer differs from the arbiter's (GRPH-3345). */
+  acceptsAsker?: boolean;
   /** Override, Merge and a PRD-link decision: the actions Undo does not reverse cleanly ask first. */
   confirm?: string;
   /** The confirm dialog also asks for a reason, required, and passes it to `run`. */
@@ -208,6 +210,22 @@ export function acceptableRuling(row: TriageFeedRow) {
   return row.decision?.rulings?.find((r) => r.kind === "recommend" && !r.hidden && !r.out_of_date);
 }
 
+/** The asking agent's answer on a question (GRPH-3345): its option, else its own text, else none. */
+export function askerAnswer(row: TriageFeedRow): string | undefined {
+  if (row.kind !== "blocker") return undefined;
+  const r = row.decision?.asker_recommendation;
+  return r ? (r.option || r.text || undefined) : undefined;
+}
+
+/** True when the arbiter's shown recommendation and the asking agent's differ. A held-back
+ *  recommendation is not shown, so it says nothing about whether they agree. */
+export function askerDiffers(row: TriageFeedRow): boolean {
+  const mine = askerAnswer(row);
+  const arb = acceptableRuling(row);
+  if (!mine || !arb) return false;
+  return (arb.option || arb.text || "").trim() !== mine.trim();
+}
+
 /**
  * `line` is the project's maintenance line: `undefined` while it loads, `null` when there is none,
  * `"unread"` when the read failed. A bug request lands on it and is never offered a PRD (GRPH-1700).
@@ -274,7 +292,18 @@ export function actionsFor(
         run: answerRun(row, (who) => `Accepted the recommendation — ${who} resumed`,
           () => api.acceptRuling(row.id, rec.id, row.decision?.question_version)),
       }] : [];
-      return [...accept, ...options, escalate, snooze];
+      // GRPH-3345. The asking agent's different answer is its own Accept (T): it records the
+      // person's answer, and the arbiter's recommendation settles as answered differently.
+      const mine = askerAnswer(row);
+      const askerRec = row.decision.asker_recommendation;
+      const acceptAsker: TriageAction[] = mine && askerDiffers(row) ? [{
+        key: "t", label: "Accept the asking agent's answer", answers: true, acceptsAsker: true,
+        run: answerRun(row, (who) => `Accepted the asking agent's answer — ${who} resumed`,
+          (same) => askerRec?.option
+            ? (same === undefined ? api.answerBlocker(row.id, mine) : api.answerBlocker(row.id, mine, same))
+            : (same === undefined ? api.answerBlockerText(row.id, mine) : api.answerBlockerText(row.id, mine, same))),
+      }] : [];
+      return [...accept, ...acceptAsker, ...options, escalate, snooze];
     }
     return [
       {

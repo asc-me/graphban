@@ -306,7 +306,7 @@ export function PrdEditorView() {
               {grill && <GrillProgress state={grill} prdId={id} />}
               <ApprovalEval prdId={id} grillComplete={!!grill?.complete} />
               <div className="min-h-0 flex-1">
-                <GrillPanel prdId={id} onApply={(b) => { setBody(b); setRightTab("preview"); }} />
+                <GrillPanel prdId={id} projectId={prd.project_id} onApply={(b) => { setBody(b); setRightTab("preview"); }} />
               </div>
             </div>
           ) : rightTab === "coverage" ? (
@@ -684,13 +684,17 @@ export function CoveragePanel({ prdId, projectId, onDecomposed }: { prdId: strin
   // know WHICH items in this section are still prototype-first.
   const { data: items = [] } = useItems(projectId);
 
+  const [fillErr, setFillErr] = React.useState("");
   async function fillGaps() {
     setBusy(true);
+    setFillErr("");
     try {
       await api.decomposePrd(prdId, true);
       await qc.invalidateQueries({ queryKey: ["prd-coverage", prdId] });
       qc.invalidateQueries({ queryKey: keys.items });
       onDecomposed();
+    } catch (e) {
+      setFillErr(String((e as Error).message || e));
     } finally {
       setBusy(false);
     }
@@ -738,6 +742,11 @@ export function CoveragePanel({ prdId, projectId, onDecomposed }: { prdId: strin
             <ListChecks size={13} />
             {busy ? "Creating…" : `Fill ${cov.gaps.length} gap${cov.gaps.length > 1 ? "s" : ""}`}
           </Button>
+        )}
+        {fillErr && (
+          <div role="alert" data-testid="fill-gaps-error" className="max-w-[16rem] text-right font-mono text-[10.5px] text-st-review">
+            {fillErr}
+          </div>
         )}
         {cov.gaps.length > 0 && cov.status !== "approved" && (
           <div className="max-w-[16rem] text-right font-mono text-[10.5px] text-faint">

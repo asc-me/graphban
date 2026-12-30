@@ -461,6 +461,8 @@ export interface UpdateCheck {
   via: "" | "compose" | "native";
   hosted: boolean;
   note: string;
+  /** This caller may start an install: a self-host box admin. Absent is not true. */
+  can_install?: boolean;
   /** Why the feed gave no answer (status code, timeout). Empty when it answered. */
   feed_error?: string;
   /** Will the installed rule pack load on `latest`? Null: no pack installed or no newer release.
@@ -540,6 +542,8 @@ export interface AutoUpdateWindow {
 export interface AutoUpdateStatus {
   available: boolean;
   unavailable_reason: string;
+  /** This caller may change auto-update: a self-host box admin. Absent is not true. */
+  can_install?: boolean;
   enabled: boolean;
   timezone: string;
   /** False until a PATCH has written `timezone` (GRPH-1302); "UTC" can be a real choice. */
@@ -1528,6 +1532,13 @@ export interface TriageArbiterTry {
   ended: string;
 }
 
+/** The asking agent's recommendation (GRPH-3345): one option or its own text, with a reason. */
+export interface AskerRecommendation {
+  option?: string;
+  text?: string;
+  reason: string;
+}
+
 export interface TriageBlockerRow extends TriageFeedBase {
   kind: "blocker";
   owner: string | null;
@@ -1536,11 +1547,17 @@ export interface TriageBlockerRow extends TriageFeedBase {
   decision?: {
     question: string;
     options: string[];
+    /** GRPH-3345. What the issue is, as the asking agent wrote it; absent on older questions. */
+    issue?: string;
+    /** GRPH-3345. The asking agent's own pick (an option or its text) and why; absent when none was filed. */
+    asker_recommendation?: AskerRecommendation;
     /** Present on a feed from a server with the arbiter (GRPH-3111): only the current version's. */
     question_version?: string;
     rulings?: TriageRuling[];
     arbiter_tries?: TriageArbiterTry[];
     arbiter_left_to_person?: { reason: string } | null;
+    /** GRPH-3351. Present only while an arbiter is recorded as working on this version. */
+    arbiter_working?: { phase: "looking" | "writing"; model: string; harness: string } | null;
   };
   question_state?: QuestionState;
   /** Handed to a person but no one with access could be alerted (P75 D6). */
@@ -2321,6 +2338,8 @@ export interface GrillState {
   outstanding: string[];
   deferred: string[];
   complete: boolean;
+  /** What still holds approval besides the four areas, in the server's words. */
+  outstanding_questions?: string[];
   /** FALSE means the outcomes above were not judged against the newest answer — the
    *  grader could not be asked. Without it, a dead grader and a thin answer look the
    *  same to whoever is answering (GRPH-485). */

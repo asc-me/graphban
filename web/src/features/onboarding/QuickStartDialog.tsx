@@ -291,6 +291,7 @@ export function QuickStartDialog({
           )}
           {screen === "project" && (
             <ProjectStep
+              hosted={hosted}
               projectId={projectId}
               projectName={project?.name ?? ""}
               projectTag={project?.tag ?? ""}
@@ -897,7 +898,7 @@ const WHERE_CHANGES: [string, string, string][] = [
   [
     "Safety check (①)",
     "Quiet; loopback-only boxes aren't exposed, and any warnings collapse into one line.",
-    "Active; JWT_SECRET, SIGNUP_MODE=invite_only, SECRET_ENCRYPTION_KEY and REQUIRE_STRONG_SECRET become main-path warnings, and TRUSTED_HOPS/HTTPS go under Advanced.",
+    "Active; JWT_SECRET, SIGNUP_MODE, SECRET_ENCRYPTION_KEY and REQUIRE_STRONG_SECRET become main-path warnings, and TRUSTED_HOPS/HTTPS go under Advanced.",
   ],
   [
     "Ollama URL (②)",
@@ -1047,6 +1048,7 @@ function WhereStep({
 // ── ① Project ──────────────────────────────────────────────────────────────────────────
 
 function ProjectStep({
+  hosted,
   projectId,
   projectName,
   projectTag,
@@ -1060,6 +1062,7 @@ function ProjectStep({
   onFinishLater,
   first,
 }: {
+  hosted: boolean;
   projectId: string;
   projectName: string;
   projectTag: string;
@@ -1082,7 +1085,7 @@ function ProjectStep({
   const [repo, setRepo] = React.useState(repoUrl);
   const posture = useInstancePosture();
   // An unreadable posture (403, offline) is hidden, never drawn as "all clear".
-  const view = postureView(posture.isSuccess ? posture.data : null, where);
+  const view = postureView(posture.isSuccess ? posture.data : null, where, hosted);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const tagField = useTagField(name);
@@ -1359,11 +1362,17 @@ function ModelStep({
   const choice: ModelChoice = picked ?? initial;
   // A local_harness credential's key IS the bridge token; only asked for when the server lacks it.
   const [bridgeToken, setBridgeToken] = React.useState("");
-  const [ollamaUrl, setOllamaUrl] = React.useState(where === "this_computer" ? "http://host.docker.internal:11434" : "");
+  const ollamaDefault = where === "this_computer" ? "http://host.docker.internal:11434" : "";
+  const [ollamaUrl, setOllamaUrl] = React.useState(ollamaDefault);
   const [claudeKey, setClaudeKey] = React.useState("");
   const [result, setResult] = React.useState<{ status: SetupStatus; text: string } | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
+  // Test call, Probe and Next each store a credential and point the project at it. Remember
+  // every value this visit stored, by provider, and which one the project is on now, so Next
+  // can put the project back on the visible provider without inserting another row.
+  const saved = React.useRef({ anthropic: new Map<string, string>(), ollama: new Map<string, string>() });
+  const activeId = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     const first: ModelChoice[] = defaultChoice ? [DEFAULT_CHOICE] : [];
@@ -1387,13 +1396,25 @@ function ModelStep({
     ]);
   }
 
-  /** Save the credential, point this project at it, and report what the server answered. */
-  async function save(kind: "ollama" | "anthropic", body: { base_url?: string; api_key?: string }) {
+  /** Test and Probe store a fresh credential. Next can reuse a matching one. */
+  async function save(kind: "ollama" | "anthropic", value: string, action: "test" | "next"): Promise<boolean> {
+    const existing = action === "next" ? saved.current[kind].get(value) : undefined;
+    if (existing && existing === activeId.current) return true;
+
     setBusy(true);
     setError("");
-    setResult({ status: "pending", text: kind === "ollama" ? "Probing…" : "Testing…" });
+    setResult({ status: "pending", text: existing ? "Selecting model…" : kind === "ollama" ? "Probing…" : "Testing…" });
     try {
+      if (existing) {
+        await api.setProjectCredential(projectId, { credential_id: existing });
+        activeId.current = existing;
+        await refreshModel();
+        return true;
+      }
+      const body = kind === "anthropic" ? { api_key: value } : { base_url: value };
       const created = await saveModelCredential(projectId, kind, body);
+      saved.current[kind].set(value, created.id);
+      activeId.current = created.id;
       await refreshModel();
       if (created.state === "valid") {
         setResult({ status: "done", text: "Answered. Saved and set for this project." });
@@ -1408,9 +1429,11 @@ function ModelStep({
           text: "Unknown — the server could not reach it yet. Saved; Graphban keeps retrying.",
         });
       }
+      return true;
     } catch (e) {
       setResult(null);
       setError(errText(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -1418,6 +1441,23 @@ function ModelStep({
 
   async function next() {
     setError("");
+    // A key or address typed but not yet saved must not be dropped by Next.
+    if (choice === "claude" && claudeKey.trim()) {
+      if (await save("anthropic", claudeKey.trim(), "next")) onDone();
+      return;
+    }
+    if (choice === "ollama" && ollamaUrl.trim()) {
+      const address = normalizeAddress(ollamaUrl);
+      // The prefilled address is nobody's input, and the box shows it even when Ollama answers
+      // this project from another address. So Next leaves it alone in that one case: untouched,
+      // not stored on this visit, and Ollama already answering. Otherwise the person picked
+      // Ollama at the address shown, and Next stores it or reselects the one Probe stored.
+      const keep = ollamaUrl === ollamaDefault && !saved.current.ollama.has(address) && servingChoice === "ollama";
+      if (!keep) {
+        if (await save("ollama", address, "next")) onDone();
+        return;
+      }
+    }
     if (harnessName(choice) && choice !== servingHarness) {
       const picked = harnesses.find((h) => h.id === choice);
       if (!picked || picked.disabled) {
@@ -1429,6 +1469,8 @@ function ModelStep({
         return;
       }
       setBusy(true);
+      // The project moves to the harness; a failure part-way leaves it unknown.
+      activeId.current = null;
       try {
         await storeLocalHarness(projectId, choice, harnessOffer.data, bridgeToken);
         await refreshModel();
@@ -1450,6 +1492,7 @@ function ModelStep({
         return;
       }
     } else if (choice === DEFAULT_CHOICE && (offline || picked === DEFAULT_CHOICE)) {
+      activeId.current = null;
       try {
         await confirm.mutateAsync({ projectId, body: { decision: "model", use_default: true } });
         await qc.invalidateQueries({ queryKey: ["credentials", projectId] });
@@ -1481,7 +1524,7 @@ function ModelStep({
           {chat.source === "fallback" && " (fallback)"}
         </p>
       )}
-      <fieldset className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+      <fieldset disabled={busy} className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
         <legend className="sr-only">Model</legend>
         {defaultChoice && (
           <Choice
@@ -1614,6 +1657,7 @@ function ModelStep({
           <div className="flex gap-2">
             <Input
               id="qs-ollama-url"
+              disabled={busy}
               value={ollamaUrl}
               onChange={(e) => {
                 setOllamaUrl(e.target.value);
@@ -1625,7 +1669,7 @@ function ModelStep({
               variant="outline"
               type="button"
               disabled={!ollamaUrl.trim() || busy || !projectId}
-              onClick={() => save("ollama", { base_url: normalizeAddress(ollamaUrl) })}
+              onClick={() => save("ollama", normalizeAddress(ollamaUrl), "test")}
             >
               Probe
             </Button>
@@ -1642,6 +1686,7 @@ function ModelStep({
           <div className="flex gap-2">
             <Input
               id="qs-claude-key"
+              disabled={busy}
               type="password"
               autoComplete="off"
               value={claudeKey}
@@ -1654,7 +1699,7 @@ function ModelStep({
               variant="outline"
               type="button"
               disabled={!claudeKey.trim() || busy || !projectId}
-              onClick={() => save("anthropic", { api_key: claudeKey.trim() })}
+              onClick={() => save("anthropic", claudeKey.trim(), "test")}
             >
               Test call
             </Button>
