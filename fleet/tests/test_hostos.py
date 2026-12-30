@@ -906,19 +906,33 @@ def test_process_parents_is_empty_on_windows(monkeypatch):
 # --- the marker and the program name (GRPH-3294) ------------------------------------
 
 
+# A child that says so once its interpreter is running. On macOS `Popen` can return
+# before the kernel has finished the exec, and until then `process_env_marker`
+# answers None, "could not look" (GRPH-3374). Waiting for the line orders the read
+# after the exec, without a sleep or a time budget.
+_READY_THEN_SLEEP = "import time; print(flush=True); time.sleep(30)"
+
+
+def _ready_child(argv: list[str], **popen_kwargs) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **popen_kwargs
+    )
+    if not proc.stdout.readline():
+        proc.kill()
+        proc.wait(timeout=5)
+        raise AssertionError("the child exited before it was ready")
+    return proc
+
+
 @posix_only
 def test_process_env_marker_reads_the_marker_and_separates_absent_from_unreadable():
     marker = "hostos-test-marker-0123456789"
-    marked = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"],
+    marked = _ready_child(
+        [sys.executable, "-c", _READY_THEN_SLEEP],
         env={**os.environ, hostos.CHILD_MARKER_ENV: marker},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     unmarked_env = {k: v for k, v in os.environ.items() if k != hostos.CHILD_MARKER_ENV}
-    plain = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"],
-        env=unmarked_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    plain = _ready_child([sys.executable, "-c", _READY_THEN_SLEEP], env=unmarked_env)
     try:
         assert hostos.process_env_marker(marked.pid) == marker
         # Readable and carries no marker: "" — distinct from None, "could not look".
@@ -929,22 +943,23 @@ def test_process_env_marker_reads_the_marker_and_separates_absent_from_unreadabl
         for proc in (marked, plain):
             proc.kill()
             proc.wait(timeout=5)
+            proc.stdout.close()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
 def test_process_env_marker_counts_empty_arguments_before_the_environment():
     marker = "a" * 32
     token = f"{hostos.CHILD_MARKER_ENV}={marker}"
-    proc = subprocess.Popen(
-        ["", "-c", "import time; time.sleep(30)", "", token],
+    proc = _ready_child(
+        ["", "-c", _READY_THEN_SLEEP, "", token],
         executable=sys.executable, env={"EXAMPLE": f"text {token}"},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
         assert hostos.process_env_marker(proc.pid) == ""
     finally:
         proc.kill()
         proc.wait(timeout=5)
+        proc.stdout.close()
 
 
 @posix_only

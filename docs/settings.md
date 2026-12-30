@@ -16,7 +16,10 @@ current CA download — never a private key (GRPH-1636); Log export is where the
 
 `/settings/deployment/updates`. **Check for updates** refetches
 `GET /api/platform/update-check`. **Install** is on the self-host page and is
-enabled when `apply` is true and a newer cut is advertised. Compose apply is a
+enabled when `apply` is true, a newer cut is advertised, and `can_install` is
+true (the caller is a box admin). A signed-in member who is not a box admin
+sees Install and the auto-update controls disabled, with a hint naming
+`release.install_needs_box_admin`, instead of a button that fails. Compose apply is a
 **host helper** (`scripts/graphban_compose_host.py`) that runs
 `scripts/deploy.sh --local` — the API container does not get a Docker socket.
 Native apply fetches the GitHub Release tarball and starts

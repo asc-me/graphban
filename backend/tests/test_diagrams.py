@@ -135,7 +135,9 @@ def test_comment_line_problems_are_named_by_body_line():
         "  %% group g3: A, Q",
         "```",
     ])
-    probs = [(p["block"], p["line"], p["reason"]) for p in diagram_problems(body)]
+    # The state diagram's lines are also reported as not shown (GRPH-3369), tested below.
+    probs = [(p["block"], p["line"], p["reason"]) for p in diagram_problems(body)
+             if "is not shown" not in p["reason"]]
     assert probs == [
         (1, 7, 'step 1 goes from "a" to "c", which are not connected'),
         (1, 8, 'step 2 names "zz", which does not exist'),
@@ -1213,6 +1215,25 @@ def test_diagram_problems_reports_a_malformed_section_line_with_its_line_number(
         "```",
     ])
     assert diagram_problems(ok) == []
+
+
+def test_diagram_problems_reports_flow_and_group_lines_no_view_will_show():
+    lines = [
+        "stateDiagram-v2",
+        "  Ready --> Held: claim",
+        '  %% group live "Live": Ready, Held',
+        '  %% flow "Claim"',
+        "  %%   1. Ready > Held: An agent claims it",
+    ]
+    why = "is not shown: only a flowchart or graph shows flows and groups, not stateDiagram-v2"
+    body = "\n".join(["```mermaid", *lines, "```"])
+    assert diagram_problems(body) == [
+        {"block": 1, "lang": "mermaid", "line": 4, "reason": f'group "live" {why}'},
+        {"block": 1, "lang": "mermaid", "line": 5, "reason": f'flow "Claim" {why}'},
+        {"block": 1, "lang": "mermaid", "line": 6, "reason": f'step 1 of flow "Claim" {why}'},
+    ]
+    flowchart = ["flowchart LR", "  Ready --> Held", *lines[2:]]
+    assert diagram_problems("\n".join(["```mermaid", *flowchart, "```"])) == []
 
 
 def test_a_quoted_connection_label_reads_the_same_as_an_unquoted_one():

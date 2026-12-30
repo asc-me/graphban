@@ -28,8 +28,9 @@ viewers ignore:
 
 A step names two boxes and must follow a connection that exists, in either direction.
 A step kind, in brackets after the number, is one of `STEP_KINDS`. A `%% group` names a
-group and its members, for a type with no `subgraph`. A `%% lane` is read the same way
-and marks the group a lane: the canvas draws it as one role's band in a logic flow. A
+group and its members, without a `subgraph`. Only a flowchart shows flows, groups and
+lanes; on any other type `diagram_problems` reports each such line. A `%% lane` is read the
+same way and marks the group a lane: the canvas draws it as one role's band in a logic flow. A
 `%% section "Name"` names a stretch of a sequence diagram; it sits at the top level,
 not inside `alt`, `opt` or `loop`. A bad line is reported by `diagram_problems` with
 its line number in the body; it never refuses the write.
@@ -700,6 +701,18 @@ def _contains_itself(d: DiagramText, gid: str) -> bool:
     return False
 
 
+def _unshown_lines(d: DiagramText) -> list[dict]:
+    """The flow, step, group and lane lines of a drawing no view shows them on (GRPH-3369).
+    Only a flowchart reaches the canvas; every other type is a plain picture."""
+    if _drawing_family(d.type) == "flowchart":
+        return []
+    why = f"is not shown: only a flowchart or graph shows flows and groups, not {d.type}"
+    named = [(f.line, f'flow "{f.name}"') for f in d.flows]
+    named += [(s.line, f'step {s.number} of flow "{f.name}"') for f in d.flows for s in f.steps]
+    named += [(g.line, f'{"lane" if g.lane else "group"} "{g.id}"') for g in d.groups.values()]
+    return [{"line": line, "reason": f"{what} {why}"} for line, what in named]
+
+
 def diagram_problems(body: str | None) -> list[dict]:
     """One `{block, lang, reason}` per diagram block that cannot be drawn, in body order,
     then one `{block, lang, reason, line}` per bad `%%` line of a block that can, where
@@ -722,7 +735,8 @@ def diagram_problems(body: str | None) -> list[dict]:
         else:
             reason = _mermaid_problem(fence.inner)
             if reason is None:
-                for p in read_diagram(fence.inner).problems:
+                d = read_diagram(fence.inner)
+                for p in sorted(d.problems + _unshown_lines(d), key=lambda p: p["line"]):
                     out.append({"block": position, "lang": fence.lang, "reason": p["reason"],
                                 "line": fence.start + 1 + p["line"]})
         if reason:
