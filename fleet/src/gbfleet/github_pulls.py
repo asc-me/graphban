@@ -17,6 +17,9 @@ A read is reused within one cycle: `github_budget.begin_cycle` drops the reuse, 
 through `propose._gh` drops it (the PR it changed must not read stale), and an entry is
 never older than `REUSE_S` even in a process that never starts a cycle.
 
+Past that reuse a read is conditional (GRPH-3384): it sends the last ETag, and a 304, which
+GitHub does not charge, answers with the body `github_etags` kept.
+
 `run(*args, timeout=...)` is `propose._gh`, so the GRPH-2633 gate, the rate event and the
 call count apply to these reads as to any other `gh` call.
 """
@@ -30,6 +33,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from . import github_budget, github_etags
+
 #: The longest one read is reused, for a process that never calls `begin_cycle`.
 REUSE_S = 20.0
 #: What one branch lookup lists. A branch name is reused rarely; 30 covers it.
@@ -37,7 +42,7 @@ HEAD_PAGE = 30
 
 Run = Callable[..., subprocess.CompletedProcess]
 
-_reuse: dict[tuple[str, str], tuple[float, subprocess.CompletedProcess]] = {}
+_reuse: dict[tuple[str, str, str], tuple[float, subprocess.CompletedProcess]] = {}
 #: Tests replace this.
 _clock = time.monotonic
 
@@ -66,17 +71,82 @@ def _repo_key(repo: Path | str) -> str:
         return str(repo)
 
 
+def _is_pull(row) -> bool:
+    return (isinstance(row, dict) and type(row.get("number")) is int
+            and isinstance(row.get("head"), dict))
+
+
+def _is_answer(data, endpoint: str) -> bool:
+    """Whether `data` is the JSON that endpoint returns, as far as its readers look."""
+    parts = endpoint.split("?", 1)[0].rstrip("/").split("/")
+    last = parts[-1]
+    if last == "pulls":  # the collection is a list; every other read here is an object
+        return isinstance(data, list) and all(_is_pull(row) for row in data)
+    if not isinstance(data, dict):
+        return False
+    if parts[-2:-1] == ["pulls"]:
+        return _is_pull(data) and str(data["number"]) == last
+    for name, key in (("check-runs", "check_runs"), ("status", "statuses"),
+                      ("runs", "workflow_runs")):
+        if last == name:
+            return isinstance(data.get(key), list)
+    if parts[-2:-1] == ["commits"]:
+        return isinstance(data.get("commit"), dict)
+    return True
+
+
+def _conditional_body(stored, endpoint: str) -> str | None:
+    """The stored body worth an `If-None-Match`, or None.
+
+    A 304 is answered with this body and is not fetched again, so it has to already be
+    the JSON that endpoint returns. '{' kept beside a live ETag is not one: sending the
+    tag would come back 304 and the caller would report a bad payload instead of reading.
+    The same holds for `{}` under `pulls/7`, or pull 8 under it. An ETag that cannot be
+    a header is not sent either."""
+    if not (isinstance(stored, dict) and github_etags.usable_etag(stored.get("etag"))
+            and isinstance(stored.get("body"), str) and stored["body"]):
+        return None
+    try:
+        data = json.loads(stored["body"])
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return stored["body"] if _is_answer(data, endpoint) else None
+
+
 def _get(repo: Path | str, endpoint: str, run: Run, timeout: float) -> subprocess.CompletedProcess:
     """One REST GET, reused within the cycle. Only an answer is reused: a failure is
-    asked again, and a rate limit is already held off by the gate in `run`."""
-    key = (_repo_key(repo), endpoint)
+    asked again, and a rate limit is already held off by the gate in `run`.
+
+    A read that is not reused always asks GitHub, with the stored ETag when the stored
+    body is the JSON that endpoint returns. Anything else is a full read."""
+    key = (github_etags.identity(), _repo_key(repo), endpoint)
     hit = _reuse.get(key)
     now = _clock()
     if hit is not None and now - hit[0] <= REUSE_S:
         return hit[1]
-    done = run(repo, "api", endpoint, timeout=timeout)
-    if done.returncode == 0:
-        _reuse[key] = (now, done)
+    stored = github_etags.load(repo, endpoint)
+    body = _conditional_body(stored, endpoint)
+    argv = ["api", "--include", "--method", "GET"]
+    if body is not None:
+        argv.extend(["-H", f"If-None-Match: {stored['etag']}"])
+    done = run(repo, *argv, endpoint, timeout=timeout)
+    stdout = github_budget._clean(done.stdout or "")
+    status, headers, body_text, bare = github_budget._split_http(stdout)
+    if body is not None and github_budget._not_modified(status, done):
+        done = subprocess.CompletedProcess(done.args, 0, body, "")
+    elif done.returncode == 0:
+        etag = headers.get("etag", "")
+        done = subprocess.CompletedProcess(
+            done.args, 0, stdout if bare else body_text, done.stderr)
+        kept = github_etags.without_tokens(done.stdout) if etag else ""
+        if kept and _json(done) is not None:
+            github_etags.save(repo, endpoint, {"etag": etag, "body": kept})
+        else:
+            github_etags.drop(repo, endpoint)
+    else:
+        # The headers were for the gate in `run`; callers quote the last line of the body.
+        return subprocess.CompletedProcess(done.args, done.returncode, body_text, done.stderr)
+    _reuse[key] = (now, done)
     return done
 
 

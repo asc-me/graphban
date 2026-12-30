@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 import sys
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -1033,15 +1034,18 @@ def scripts(tmp_path: Path) -> dict[str, Path]:
 
 
 @pytest.fixture(autouse=True)
-def _quiet_github_budget(monkeypatch):
+def _quiet_github_budget(monkeypatch, tmp_path_factory):
     """No test asks `gh api rate_limit`, and no auth or listing cache leaks across tests.
 
     An unread snapshot is None. A cycle that did not read the limit must not log a
     spend of zero (GRPH-2635).
     """
-    from gbfleet import github_budget
+    from gbfleet import github_budget, github_etags
 
     github_budget.reset()
+    # GRPH-3384: stored GitHub answers go to a temp tree, never the real `~/.graphban`.
+    store = tmp_path_factory.getbasetemp() / "github-reads" / uuid.uuid4().hex
+    monkeypatch.setattr(github_etags, "root", lambda: store)
     monkeypatch.setattr(github_budget, "snapshot", lambda _repo: None)
     yield
     github_budget.reset()

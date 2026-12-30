@@ -532,7 +532,11 @@ def test_wave_prs_is_gated_and_records_its_own_limit(monkeypatch, tmp_path: Path
     github_rate._budget.identity = "octocat"
     github_rate.note(_limited(kind="rest"), now=NOW)
 
-    def boom(*_a, **_k):
+    real = subprocess.run
+
+    def boom(argv, *a, **k):
+        if argv[0] == "git":  # the stored listing is keyed by the remote (GRPH-3384)
+            return real(argv, *a, **k)
         raise AssertionError("the prune listing called GitHub while the REST budget is held")
 
     monkeypatch.setattr(until_notices.subprocess, "run", boom)
