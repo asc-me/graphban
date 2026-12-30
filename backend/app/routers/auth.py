@@ -2,7 +2,7 @@ import uuid
 from typing import Literal
 
 import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
@@ -44,6 +44,25 @@ def _guard_login_rate(request: Request, email: str) -> None:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "too many login attempts; try again shortly")
 
 
+#: Checked against when the email is unknown, so a miss costs the same bcrypt work as a hit.
+_DUMMY_HASH: str | None = None
+
+
+def _dummy_hash() -> str:
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_password("not-a-real-password")
+    return _DUMMY_HASH
+
+
+def _guard_register_rate(request: Request) -> None:
+    """Registration attempts are limited per source IP, as login attempts are."""
+    ip = client_ip(request)
+    if not ratelimit.allow(f"register:ip:{ip}", settings.login_rate_per_min * 3):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                            "too many registration attempts; try again shortly")
+
+
 def _pair(user: User, session_id: str | None = None) -> TokenOut:
     """The token pair for one sign-in. `session_id` rides both tokens as `sid` (GRPH-P137);
     None is a legacy issuance with no session row, which keeps validating on `tv` alone."""
@@ -68,7 +87,9 @@ def _token_sid(authorization: str | None) -> str | None:
 def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     _guard_login_rate(request, body.email)
     user = db.scalar(select(User).where(User.email == body.email))
-    if user is None or not verify_password(body.password, user.password_hash):
+    # Exactly one hash check, whether or not the email exists.
+    ok = verify_password(body.password, user.password_hash if user is not None else _dummy_hash())
+    if user is None or not ok:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
     # A machine id makes this a CLI sign-in naming that machine; the web form sends none.
     ses = sessions_svc.start(db, user,
@@ -78,7 +99,8 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
 
 
 @router.post("/register", response_model=TokenOut, status_code=201)
-def register(body: RegisterIn, db: Session = Depends(get_db)):
+def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
+    _guard_register_rate(request)
     # A valid org invite is its own authorization to sign up: it lets a user through
     # even when open self-serve registration is closed (invite-only hosted beta),
     # because someone already vouched for this specific email (AL-74b). We validate
@@ -273,7 +295,7 @@ def _guard_reset_rate(request: Request, email: str) -> None:
 
 @router.post("/password-reset", status_code=202)
 def request_password_reset(body: PasswordResetRequestIn, request: Request,
-                           db: Session = Depends(get_db)):
+                           background: BackgroundTasks, db: Session = Depends(get_db)):
     """Ask for a reset link (GRPH-359). Always 202, always the same body.
 
     202 rather than 200: the request has been accepted and a mail may be on its way. It is
@@ -284,7 +306,8 @@ def request_password_reset(body: PasswordResetRequestIn, request: Request,
     """
     _guard_reset_rate(request, body.email)
     reset_svc.request_reset(db, email=body.email, base_url=settings.app_base_url,
-                            ip=client_ip(request))
+                            ip=client_ip(request),
+                            deliver=lambda *a: background.add_task(reset_svc.deliver_reset_mail, *a))
     # The token is deliberately NOT returned. `request_reset` hands it back for tests; a route
     # that echoed it would make the reset link readable by whoever could call the endpoint,
     # which is everyone.
