@@ -405,3 +405,135 @@ def test_a_pr_that_becomes_readable_is_read_when_its_wait_ends(db, monkeypatch):
     assert items_svc.CI_PREDICATE in items_svc.attested_predicates(item.evidence, commit=sha)
     assert db.get(CiPullNote, ci_pull._pull_key("gone", "p74-walk", "1")) is None
     assert not ci_pull._refused
+
+
+# ---- the waits survive a restart (GRPH-3383) -------------------------------------------
+
+def _restart():
+    """A fresh process over the same database: memory gone, stored waits kept."""
+    ci_pull.forget_memory()
+
+
+@pytest.fixture()
+def wall(monkeypatch):
+    """The wall clock, moved by the test, in step with the pass clock."""
+    now = {"t": 1_000_000.0}
+    monkeypatch.setattr(ci_pull, "_wall", lambda: now["t"])
+    return now
+
+
+def test_a_restart_asks_no_pr_whose_wait_has_not_ended(db, monkeypatch, wall):
+    """Sabotage: make `_hydrate` return at once and the count after the restart is 2."""
+    for n in range(2):
+        _headless(db, n + 1, branch=f"gb/old-{n}")
+    calls = _refusing(monkeypatch, pulls=404, listing=404)
+    ci_pull.run_once(db, now=0)
+    asked = len(calls)
+    assert asked == 4
+    _restart()
+    wall["t"] += 1800
+    ci_pull.run_once(db, now=5)          # a new process has its own, unrelated clock
+    ci_pull.run_once(db, now=65)
+    assert len(calls) == asked
+    wall["t"] += 1800 + 60               # the hour is over
+    _restart()
+    ci_pull.run_once(db, now=130)
+    assert len(calls) > asked
+
+
+def test_the_doubling_continues_across_a_restart(db, monkeypatch, wall):
+    _headless(db)
+    calls = _refusing(monkeypatch, pulls=404, listing=404)
+    ci_pull.run_once(db, now=0)
+    wall["t"] += HOUR
+    _restart()
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 4
+    wall["t"] += 2 * HOUR - 60
+    _restart()
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 4               # the second wait is two hours, not one
+    wall["t"] += 60
+    ci_pull.run_once(db, now=1)
+    assert len(calls) == 4               # the same process, only one second on its clock
+    _restart()
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 6
+
+
+def test_new_evidence_ends_a_stored_wait_after_a_restart(db, monkeypatch, wall):
+    item = _headless(db)
+    calls = _refusing(monkeypatch, pulls=404, listing=404)
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 2
+    items_svc.update_item(db, item.id, github_url="https://github.com/gone/p74-walk/pull/9")
+    _restart()
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 4
+    stored = [r.key for r in db.query(CiPullNote).all() if r.key.startswith("refusal:")]
+    assert "refusal:" + ci_pull._pull_key("gone", "p74-walk", "9") in stored
+
+
+def test_a_changed_token_ends_a_stored_wait_after_a_restart(db, monkeypatch, wall):
+    _headless(db)
+    calls = _refusing(monkeypatch, pulls=404, listing=404)
+    ci_pull.run_once(db, now=0)
+    monkeypatch.setattr(settings, "github_token", "another-token", raising=False)
+    _restart()
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 4
+
+
+def test_a_new_leader_honours_the_stored_waits(db, monkeypatch, wall):
+    """Another process refused; this one has never run a pass and only reads the database."""
+    _headless(db)
+    calls = _refusing(monkeypatch, pulls=404, listing=404)
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 2
+    _restart()                           # the leader changed
+    for now in (100, 200, 300):
+        ci_pull.run_once(db, now=now)
+    assert len(calls) == 2
+
+
+def test_nothing_that_could_be_a_token_is_stored(db, monkeypatch, wall):
+    monkeypatch.setattr(settings, "github_token", "ghp_secretsecretsecret", raising=False)
+    _headless(db)
+    _refusing(monkeypatch, pulls=404, listing=404)
+    ci_pull.run_once(db, now=0)
+    rows = [r for r in db.query(CiPullNote).all() if r.key.startswith("refusal:")]
+    assert rows
+    for row in rows:
+        assert "secretsecret" not in row.body and "ghp_" not in row.body
+        assert "test-token" not in row.body
+
+
+def test_a_query_on_the_pull_url_is_not_stored_with_the_wait(db, monkeypatch):
+    """A recorded URL may carry `?access_token=`. `_lookup_head` used to put that raw URL in
+    the sentence `_store` writes, so the wait held something that could be used as a token."""
+    item = _headless(db)
+    item.github_url = "https://github.com/gone/p74-walk/pull/1?access_token=demo_value_only"
+    db.commit()
+    calls = _refusing(monkeypatch, pulls=404, listing=None)
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 2
+    rows = [r for r in db.query(CiPullNote).all() if r.key.startswith("refusal:")]
+    assert rows
+    for row in rows:
+        assert "demo_value_only" not in row.body
+        assert "access_token" not in row.body
+        assert "?" not in row.body
+
+
+@pytest.mark.parametrize("pulls, listing", [(404, 410), (410, 410), (404, 451), (451, 451)])
+def test_a_deleted_repository_is_asked_less_often_each_time(db, monkeypatch, pulls, listing):
+    """A deleted or blocked repository that answers 410 or 451. Before those statuses counted
+    as a refusal, the PR and its runs listing were asked on every poll gap and the wait never
+    grew — one possible cause of the p74-walk short waits. Sabotage: take 410 and 451 out of
+    `REFUSED_STATUSES`."""
+    _headless(db)
+    calls = _refusing(monkeypatch, pulls=pulls, listing=listing)
+    asked = _asked_at(db, calls, 0, 6 * DAY, step=600)
+    waits = [b - a for a, b in zip(asked, asked[1:])]
+    assert waits[:5] == [HOUR, 2 * HOUR, 4 * HOUR, 8 * HOUR, 16 * HOUR]
+    assert set(waits[5:]) == {DAY}
