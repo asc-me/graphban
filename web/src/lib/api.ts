@@ -2507,7 +2507,7 @@ export interface SpecReferenceDocument {
   body_state: SpecBodyState;
   body: string | null;
   history: { id: string; version: number; content_hash: string; created_by: string; current: boolean;
-             status?: string; spec_version?: string; version_state?: string }[];
+             status?: string; spec_version?: string; version_state?: string; prd_id?: string | null }[];
   /** GRPH-3261: a system spec's lifecycle — `idea`, `draft` or `approved` (locked) — its
    *  `major.minor` number, and the PRD it belongs to. Older servers leave them out. */
   status?: string;

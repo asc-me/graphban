@@ -19,6 +19,7 @@ from app.security.deps import get_current_user
 from app.services import design_sets as design_svc
 from app.services import diagram_edit as diagram_svc
 from app.services import documents as docs_svc
+from app.services import prds as prd_svc
 from app.services import specs as specs_svc
 
 router = APIRouter(prefix="/specs", tags=["specs"])
@@ -84,7 +85,11 @@ def prd_facts(prd_id: str, project_id: str, db: Session = Depends(get_db),
     # Document ids for the versions an approval recorded, so the editor can open a
     # superseded version and never looks a linked project's slug up in this library.
     facts["specs"] = [
-        {**s, "id": docs_svc.spec_document_id(db, s["project"], s["slug"], s.get("version"))}
+        {**s, "id": (
+            docs_svc.spec_document_id(db, s["project"], s["slug"], s.get("version"))
+            if s["project"] == project_id or prd_svc._live_link(db, project_id, s["project"])
+            else None
+        )}
         for s in facts.get("specs") or []
     ]
     return facts

@@ -209,7 +209,8 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
         # row counter. Other kinds carry their row status and an empty spec number.
         "status": doc.status,
         "spec_version": documents_svc.spec_label(doc) if spec else "",
-        "version_state": documents_svc.reader_version_state(doc) if spec else "",
+        **({"version_state": documents_svc.reader_version_state(doc),
+            "slug": doc.slug} if spec else {}),
         "prd_id": doc.prd_id,
         "content_hash": doc.content_hash, "created_by": doc.created_by,
         **accepted,
@@ -220,7 +221,8 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
                      "created_by": r.created_by, "current": r.id == newest,
                      "status": r.status,
                      "spec_version": documents_svc.spec_label(r) if spec else "",
-                     "version_state": documents_svc.reader_version_state(r) if spec else ""}
+                     **({"version_state": documents_svc.reader_version_state(r),
+                         "prd_id": r.prd_id} if spec else {})}
                     for r in rows],
         # GRPH-3008: the same `cited_by` list `get_document` returns; null while not built.
         **citations_svc.cited_by_document(db, doc),

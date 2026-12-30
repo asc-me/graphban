@@ -816,7 +816,22 @@ describe("reading one spec (GRPH-3273)", () => {
     expect(screen.getByTestId("diagram-open-bar")).toBeInTheDocument();
     expect(screen.getByTestId("diagram-block")).toBeInTheDocument();
     await userEvent.click(screen.getByTestId("draft-pane-chat"));
+    expect(screen.getByTestId("draft-chat-note")).toHaveTextContent(/cannot change this spec draft/);
     expect(screen.getByTestId("assistant-panel")).toBeInTheDocument();
+  }, 20000);
+
+  it("opens this PRD's draft even when another PRD holds a newer row of the spec", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({
+      id: "DOC-A", status: "draft", spec_version: "1.1", prd_id: "GRPH-PA",
+      body: fenceOf("user-flow", "flowchart TD"),
+      history: [
+        { id: "DOC-1", version: 1, content_hash: H("a"), created_by: "k", current: false, status: "approved", spec_version: "1.0", version_state: "live", prd_id: "GRPH-P0" },
+        { id: "DOC-A", version: 2, content_hash: H("b"), created_by: "k", current: false, status: "draft", spec_version: "1.1", version_state: "draft", prd_id: "GRPH-PA" },
+        { id: "DOC-B", version: 3, content_hash: H("c"), created_by: "k", current: true, status: "draft", spec_version: "1.2", version_state: "draft", prd_id: "GRPH-PB" },
+      ],
+    }));
+    show("/prds/documents/DOC-A");
+    expect(await screen.findByTestId("draft-editors")).toBeInTheDocument();
   }, 20000);
 
   it("does not offer Link to a PRD when the tag does not fit the drawing", async () => {

@@ -705,6 +705,7 @@ export function IdeaActions({ doc, projectId, canAct }: { doc: SpecReferenceDocu
       const out = await api.linkSpec(projectId, doc.slug ?? "", prdId);
       qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
       qc.invalidateQueries({ queryKey: keys.specDocument(projectId, doc.id) });
+      qc.invalidateQueries({ queryKey: keys.specPrd(projectId, prdId) });
       navigate(`/prds/documents/${out.id}`);
     } catch (e) {
       setErr(errText(e));
@@ -870,6 +871,12 @@ export function ReferenceReaderView() {
     return <NotFound kind="Reference" what={error && !isNotFound(error) ? `Reference document ${docId} could not be read (${errText(error)}); it` : `Reference document ${docId}`} />;
   }
   const newest = doc.history.find((h) => h.current);
+  // Two PRDs can draft one locked spec. `current` is the newest row of the whole spec,
+  // so this PRD's own newest draft is the one that may be edited.
+  const newestOfThisPrd = doc.prd_id
+    ? [...doc.history].reverse().find((h) => h.prd_id === doc.prd_id
+      && (h.version_state === "draft" || h.status === "draft"))
+    : undefined;
   const specNumber = spec && doc.spec_version ? doc.spec_version : "";
   // A position can be saved only on the newest idea whose stored text is shown. A locked
   // version, a PRD's draft, an older version, a reference document or a body that is not
@@ -877,7 +884,8 @@ export function ReferenceReaderView() {
   const canSavePositions = spec && state === "idea" && doc.body_state === "stored"
     && !!doc.body && !!doc.slug && newest?.id === doc.id;
   const canEditDraft = spec && state === "draft" && canWrite === true && doc.body_state === "stored"
-    && !!doc.body && !!doc.slug && !!doc.prd_id && newest?.id === doc.id;
+    && !!doc.body && !!doc.slug && !!doc.prd_id
+    && (newestOfThisPrd ? newestOfThisPrd.id === doc.id : newest?.id === doc.id);
   const blocks = doc.body ? diagramBlocks(doc.body) : [];
   const shownTab = Math.min(diagramTab, Math.max(0, blocks.length - 1));
   const boardMoves: BoardMoves = canSavePositions
@@ -919,6 +927,7 @@ export function ReferenceReaderView() {
       });
       qc.invalidateQueries({ queryKey: keys.specDocument(activeId, doc.id) });
       qc.invalidateQueries({ queryKey: keys.specLibrary(activeId) });
+      if (doc.prd_id) qc.invalidateQueries({ queryKey: keys.specPrd(activeId, doc.prd_id) });
       navigate(`/prds/documents/${out.id}`);
     } catch (e) {
       setSaveErr(errText(e));
@@ -1022,12 +1031,17 @@ export function ReferenceReaderView() {
                       <button type="button" data-testid="draft-pane-preview" onClick={() => setDraftPane("preview")}
                         className={cn("rounded-md px-2 py-1 text-small", draftPane === "preview" ? "bg-surface-4 text-fg" : "text-muted")}>Visual</button>
                       <button type="button" data-testid="draft-pane-chat" onClick={() => setDraftPane("chat")}
-                        className={cn("rounded-md px-2 py-1 text-small", draftPane === "chat" ? "bg-surface-4 text-fg" : "text-muted")}>Chat</button>
+                        className={cn("rounded-md px-2 py-1 text-small", draftPane === "chat" ? "bg-surface-4 text-fg" : "text-muted")}>PRD chat</button>
                     </div>
                     {draftPane === "preview" ? (
                       <Markdown source={draftBody} onChange={setDraftBody} />
                     ) : (
-                      <AssistantPanel entityType="prd" entityId={doc.prd_id!} projectId={activeId} />
+                      <div>
+                        <p className="mb-2 text-small text-muted" data-testid="draft-chat-note">
+                          This is the PRD's assistant. It cannot change this spec draft.
+                        </p>
+                        <AssistantPanel entityType="prd" entityId={doc.prd_id!} projectId={activeId} />
+                      </div>
                     )}
                   </div>
                 </div>
