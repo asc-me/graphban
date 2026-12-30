@@ -60,6 +60,24 @@ def test_key_with_agents_must_pass_agent_id(setup):
     assert "agent_id" in (err["message"] + str(err.get("hint", "")))
 
 
+def test_bogus_agent_id_is_refused(setup):
+    client, _, _, gate, _, item = setup
+    err = _err(client, gate, "update_item",
+               {"id": item, "evidence": [_attest()], "agent_id": "GRPH-NOPE1"})
+    assert "agent_id" in (err["message"] + str(err.get("hint", "")))
+
+
+def test_foreign_agent_id_is_refused(setup):
+    client, auth, proj, gate, _, item = setup
+    other_key = _mint(client, auth, ["read", "write", "gate"], proj)
+    foreign = _ok(client, other_key, "register_agent",
+                  {"branch": "gb/t", "label": "f", "role_hint": "worker",
+                   "capabilities": {"vendor": "t", "instance": "f"}})["agent_id"]
+    err = _err(client, gate, "update_item",
+               {"id": item, "evidence": [_attest()], "agent_id": foreign})
+    assert "agent_id" in (err["message"] + str(err.get("hint", "")))
+
+
 def test_key_with_agents_cannot_store_ci_adapter(setup):
     client, _, _, gate, other, item = setup
     err = _err(client, gate, "update_item",

@@ -3921,7 +3921,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                     db.query(Agent.id).filter(Agent.api_key_id == key.id).first()
                     is not None):
                 _named = args.get("agent_id")
-                if not (isinstance(_named, str) and _named.strip()):
+                _named_id = _named.strip() if isinstance(_named, str) else ""
+                # `_agent_for_call` ignores an id that is not on this key and falls
+                # back to the session (or None). A made-up or foreign id would then
+                # skip the built_by comparison. Require the named id to resolve.
+                if (not _named_id
+                        or _agent_for_call(db, key, args, session_id) != _named_id):
                     raise errors.Refused(
                         403,
                         f"api key {key.name!r} is used by registered agents, so an "
