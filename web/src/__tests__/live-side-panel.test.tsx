@@ -193,4 +193,34 @@ describe("Live side panel (GRPH-2941)", () => {
     await screen.findByText("Core asks");
     expect(chat.queryByTestId("chat-outside-badge")).not.toBeInTheDocument();
   });
+
+  it("with 3,000 notices at most 5 rows render, repeats collapse, and people stay above", async () => {
+    const notice = (i: number): AlertRow => ({
+      ...needsPerson(`n${i}`, "core", i % 2 ? "watcher w started work" : "watcher w finished (idle)"),
+      kind: "watcher_notice",
+      created_at: `2026-12-25T12:${String(i % 60).padStart(2, "0")}:00Z`,
+    });
+    alerts = [needsPerson("p1", "core", "Pick one"), ...Array.from({ length: 3000 }, (_, i) => notice(i))];
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    const notices = within(await list.findByRole("region", { name: "Notices" }));
+    expect(notices.getByTestId("notices-total")).toHaveTextContent("3000");
+    expect(notices.getAllByTestId("live-alert").length).toBeLessThanOrEqual(5);
+    expect(notices.getAllByTestId("live-alert")).toHaveLength(2);
+    expect(notices.getAllByTestId("notice-count")[0]).toHaveTextContent("×1500");
+    expect(within(list.getByRole("region", { name: "Needs a person" })).getAllByTestId("live-alert")).toHaveLength(1);
+  });
+
+  it("distinct notices beyond 5 sit behind a bounded, scrolling control", async () => {
+    alerts = Array.from({ length: 8 }, (_, i) => ({
+      ...needsPerson(`d${i}`, "core", `drain ${i} stalled`), kind: "drain_stalled" as const,
+    }));
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    const notices = within(await list.findByRole("region", { name: "Notices" }));
+    expect(notices.getAllByTestId("live-alert")).toHaveLength(5);
+    fireEvent.click(notices.getByRole("button", { name: "Show 3 more" }));
+    expect(notices.getAllByTestId("live-alert")).toHaveLength(8);
+    expect(notices.getByTestId("notices-rest").className).toContain("overflow-y-auto");
+  });
 });

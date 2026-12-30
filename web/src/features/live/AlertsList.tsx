@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import type { AlertRow, LiveRoom } from "@/lib/types";
 
 import { type RoomTicket, roomTickets } from "./liveUtils";
@@ -24,6 +26,50 @@ export function outsideNeedsPerson(
   return alerts.filter(
     (a) => !inFilter.has(a.project) && a.kind === "response_needed",
   ).length;
+}
+
+/** Notices shown before the rest are folded behind a control (GRPH-3401). */
+export const NOTICE_LIMIT = 5;
+
+interface NoticeGroup {
+  newest: AlertRow;
+  count: number;
+}
+
+/** Repeats of one kind from one project and one drain or watcher (same run, PRD and title)
+ *  collapse to their newest notice and a count. Newest group first. */
+export function groupNotices(notices: AlertRow[]): NoticeGroup[] {
+  const at = (a: AlertRow) => a.created_at ?? "";
+  const groups = new Map<string, NoticeGroup>();
+  for (const a of notices) {
+    const key = [a.project, a.kind, a.run_id ?? "", a.prd_id ?? "", a.title ?? a.question].join("\u0000");
+    const g = groups.get(key);
+    if (!g) groups.set(key, { newest: a, count: 1 });
+    else {
+      g.count += 1;
+      if (at(a) > at(g.newest)) g.newest = a;
+    }
+  }
+  return [...groups.values()].sort((x, y) => at(y.newest).localeCompare(at(x.newest)));
+}
+
+function NoticeRow({ g, name }: { g: NoticeGroup; name?: string }) {
+  const a = g.newest;
+  return (
+    <li
+      data-testid="live-alert"
+      data-project={a.project}
+      data-kind={a.kind}
+      className="text-[11.5px]"
+    >
+      <span className="text-muted">{NOTICE_WORD[a.kind] ?? a.kind}</span>{" "}
+      <span className="text-faint">{name}</span>{" "}
+      <span className="text-fg-2">{a.title || a.question}</span>
+      {g.count > 1 && (
+        <span data-testid="notice-count" className="text-faint"> ×{g.count}</span>
+      )}
+    </li>
+  );
 }
 
 interface HeldQuestion {
@@ -98,11 +144,14 @@ export function AlertsList({
   alerts: AlertRow[];
   onTicket: (id: string) => void;
 }) {
+  const [showRest, setShowRest] = useState(false);
   const names = new Map(rooms.map((r) => [r.project_id, r.name]));
   const mine = alerts.filter((a) => names.has(a.project));
   const outside = outsideNeedsPerson(rooms, alerts);
   const personAlerts = mine.filter((a) => a.kind === "response_needed");
   const notices = mine.filter((a) => a.kind !== "response_needed");
+  const groups = groupNotices(notices);
+  const rest = groups.slice(NOTICE_LIMIT);
   // A ticket an alert already names is that alert's row, not a second one.
   const named = new Set(
     personAlerts.flatMap((a) => [a.ticket, a.wait].filter(Boolean) as string[]),
@@ -189,24 +238,39 @@ export function AlertsList({
           </section>
           {notices.length > 0 && (
             <section aria-label="Notices" className="mt-2">
-              <h3 className="text-small font-medium text-muted">Notices</h3>
+              <h3 className="text-small font-medium text-muted">
+                Notices{" "}
+                <span data-testid="notices-total" className="text-faint">
+                  {notices.length}
+                </span>
+              </h3>
               <ul className="mt-1 space-y-1">
-                {notices.map((a) => (
-                  <li
-                    key={a.id}
-                    data-testid="live-alert"
-                    data-project={a.project}
-                    data-kind={a.kind}
-                    className="text-[11.5px]"
-                  >
-                    <span className="text-muted">
-                      {NOTICE_WORD[a.kind] ?? a.kind}
-                    </span>{" "}
-                    <span className="text-faint">{names.get(a.project)}</span>{" "}
-                    <span className="text-fg-2">{a.title || a.question}</span>
-                  </li>
+                {groups.slice(0, NOTICE_LIMIT).map((g) => (
+                  <NoticeRow key={g.newest.id} g={g} name={names.get(g.newest.project)} />
                 ))}
               </ul>
+              {rest.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    aria-expanded={showRest}
+                    onClick={() => setShowRest((v) => !v)}
+                    className="mt-1 text-small text-fg-2 underline decoration-dotted hover:text-fg"
+                  >
+                    {showRest ? "Hide" : `Show ${rest.length} more`}
+                  </button>
+                  {showRest && (
+                    <ul
+                      data-testid="notices-rest"
+                      className="mt-1 max-h-48 space-y-1 overflow-y-auto"
+                    >
+                      {rest.map((g) => (
+                        <NoticeRow key={g.newest.id} g={g} name={names.get(g.newest.project)} />
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
             </section>
           )}
         </>
