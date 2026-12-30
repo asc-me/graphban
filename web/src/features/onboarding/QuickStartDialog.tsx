@@ -1362,7 +1362,8 @@ function ModelStep({
   const choice: ModelChoice = picked ?? initial;
   // A local_harness credential's key IS the bridge token; only asked for when the server lacks it.
   const [bridgeToken, setBridgeToken] = React.useState("");
-  const [ollamaUrl, setOllamaUrl] = React.useState(where === "this_computer" ? "http://host.docker.internal:11434" : "");
+  const ollamaDefault = where === "this_computer" ? "http://host.docker.internal:11434" : "";
+  const [ollamaUrl, setOllamaUrl] = React.useState(ollamaDefault);
   const [claudeKey, setClaudeKey] = React.useState("");
   const [result, setResult] = React.useState<{ status: SetupStatus; text: string } | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -1391,7 +1392,7 @@ function ModelStep({
   }
 
   /** Save the credential, point this project at it, and report what the server answered. */
-  async function save(kind: "ollama" | "anthropic", body: { base_url?: string; api_key?: string }) {
+  async function save(kind: "ollama" | "anthropic", body: { base_url?: string; api_key?: string }): Promise<boolean> {
     setBusy(true);
     setError("");
     setResult({ status: "pending", text: kind === "ollama" ? "Probing…" : "Testing…" });
@@ -1411,9 +1412,11 @@ function ModelStep({
           text: "Unknown — the server could not reach it yet. Saved; Graphban keeps retrying.",
         });
       }
+      return true;
     } catch (e) {
       setResult(null);
       setError(errText(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -1421,6 +1424,17 @@ function ModelStep({
 
   async function next() {
     setError("");
+    // A key or address typed but not yet saved must not be dropped by Next.
+    if (choice === "claude" && claudeKey.trim()) {
+      if (!(await save("anthropic", { api_key: claudeKey.trim() }))) return;
+      onDone();
+      return;
+    }
+    if (choice === "ollama" && ollamaUrl.trim() && ollamaUrl !== ollamaDefault) {
+      if (!(await save("ollama", { base_url: normalizeAddress(ollamaUrl) }))) return;
+      onDone();
+      return;
+    }
     if (harnessName(choice) && choice !== servingHarness) {
       const picked = harnesses.find((h) => h.id === choice);
       if (!picked || picked.disabled) {
