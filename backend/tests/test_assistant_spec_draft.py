@@ -428,7 +428,8 @@ def test_undo_through_the_route_is_only_for_a_spec_draft(client, auth):
         # Someone edits the PRD afterwards. Undo would write the old body over that edit.
         prd_svc.update_prd(db, prd.id, body="## Tokens\na later edit by a person\n")
         r = client.post(f"/api/assistant/actions/{pa.id}/revert", headers=auth)
-        assert r.status_code == 409 and "spec draft" in r.json()["detail"]
+        assert r.status_code == 200 and r.json()["status"] == "applied"
+        assert r.json()["result"].startswith("not undone") and "spec draft" in r.json()["result"]
         db.expire_all()
         assert prd_svc.get_prd(db, prd.id).body == "## Tokens\na later edit by a person\n"
         assert db.get(type(pa), pa.id).status == "applied"

@@ -309,7 +309,8 @@ def revert_action(action_id: str, db: Session = Depends(get_db), user: User = De
     # old text over anyone's later edit.
     thread = asst_svc.get_thread(db, action.thread_id)
     if thread is None or thread.entity_type != "document":
-        raise HTTPException(409, "undo is for a chat edit of a spec draft; "
-                                 "an item or PRD change is not undone here")
+        return {"status": action.status,
+                "result": "not undone: undo is for a chat edit of a spec draft. An item or PRD "
+                          "change is not undone here, because that would drop any edit made since."}
     action, result = approval.revert(db, action_id, user_id=user.id)
     return {"status": action.status if action else "not_found", "result": result}
