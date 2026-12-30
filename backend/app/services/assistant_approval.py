@@ -109,6 +109,13 @@ def apply(db: Session, action_id: str, *, user_id: str,
     if result.is_error:
         return action, result.content  # leave pending so it can be retried/rejected
 
+    if prior is not None and thread.entity_type == "document":
+        # The draft version this write made. Undo must not drop a later save (GRPH-3389).
+        from app.services import diagram_edit
+
+        head = diagram_edit.draft_head(db, thread.entity_id)
+        if head is not None:
+            prior = {**prior, "after_version": head.version}
     action.prior_value = prior
     action.status = "applied"
     action.decided_at = utcnow()
@@ -144,6 +151,13 @@ def revert(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropo
         return action, f"{action.tool} is not revertible"
     thread = db.get(AssistantThread, action.thread_id)
     ctx = _ctx(db, thread, user_id)
+    if thread.entity_type == "document" and "after_version" in action.prior_value:
+        from app.services import diagram_edit
+
+        head = diagram_edit.draft_head(db, thread.entity_id)
+        if head is None or head.version != action.prior_value["after_version"]:
+            return action, ("not undone: the draft was saved again after this change, and undoing "
+                            "would drop that later save. Edit the newest version instead.")
     # grill_apply and edit_diagram rewrote the body; undo them with a plain field restore.
     if action.tool == "grill_apply":
         revert_tool = "update_prd"

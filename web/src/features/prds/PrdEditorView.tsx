@@ -33,7 +33,7 @@ import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
 import { TargetActivity } from "@/features/activity/TargetActivity";
-import { CitedByList, DesignSetSummary, HashChip, LinkedItemsList, PrdReferenceDocuments, ReaderHeader, errText } from "./SpecReaderView";
+import { CitedByList, DesignSetSummary, HashChip, LinkedItemsList, PrdReferenceDocuments, PrdSpecsPanel, ReaderHeader, errText } from "./SpecReaderView";
 import { diagramFenceSignature, DiagramTextSlot } from "./DiagramTextEditor";
 import { RenumberNotice } from "./RenumberNotice";
 
@@ -201,6 +201,7 @@ export function PrdEditorView() {
       </ReaderHeader>
 
       <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
+      <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />
       {closed && <SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} />}
       {diagramLocked && <RebaselineAction prdId={id} onDone={refresh} />}
       <RenumberNotice

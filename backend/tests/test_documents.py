@@ -1600,6 +1600,10 @@ def test_reference_view_carries_the_spec_lifecycle_state_and_number(db, pid):
     view = specs_svc.reference_view(db, pid, draft["id"])
     assert view["status"] == docs.DRAFT and view["spec_version"] == "1.1"
     assert view["prd_id"] == later.id
+    assert view["version_state"] == "draft"
+    locked_view = specs_svc.reference_view(db, pid, locked.id)
+    assert locked_view["version_state"] in ("approved", "live")
+    assert all("version_state" in h for h in locked_view["history"])
 
 
 def test_reapproval_after_rebaseline_without_relinking_leaves_the_locked_spec_alone(db, pid):
@@ -4370,3 +4374,106 @@ def test_library_lists_a_draft_only_slug_as_a_spec_not_an_idea(client, auth, db,
     assert row["newer"] == [{"id": draft["id"], "spec_version": draft["spec_version"],
                              "status": "draft"}]
     assert "auth-flow" not in {i["slug"] for i in out["ideas"]}
+
+
+def test_prd_facts_lists_a_live_draft_before_approval(client, auth, db, pid):
+    """GRPH-3273: a saved draft is on GET /specs/prds/{id} as `drafts`. `specs` stays
+    the approval record, so it is empty until the PRD is approved."""
+    prd = prd_svc.create_prd(db, title="Draft holder", project_id=pid, body=BODY)
+    draft = _save_draft(db, pid, prd, "## Flow\nv1")
+    facts = client.get(f"/api/specs/prds/{prd.id}", params={"project_id": pid}, headers=auth)
+    assert facts.status_code == 200, facts.text
+    out = facts.json()
+    assert out["specs"] == []
+    assert len(out["drafts"]) == 1
+    row = out["drafts"][0]
+    assert row["id"] == draft["id"] and row["slug"] == "auth-flow"
+    assert row["spec_version"] == draft["spec_version"]
+
+
+def test_prd_facts_names_the_document_id_of_a_recorded_version(client, auth, db, pid):
+    """A superseded version is in neither library `live` nor `newer`; the facts carry its id."""
+    first, locked = _locked_at_1_0(db, pid)
+    second = prd_svc.create_prd(db, title="Next", project_id=pid, body=BODY)
+    _save_draft(db, pid, second, "## Flow\nv2", base="1.0")
+    approve(db, second)
+    rest = client.get(f"/api/specs/prds/{first.id}", params={"project_id": pid}, headers=auth).json()
+    row = rest["specs"][0]
+    assert row["version"] == "1.0" and row["id"] == locked.id
+    view = client.get(f"/api/specs/documents/{locked.id}", params={"project_id": pid}, headers=auth).json()
+    assert view["version_state"] in ("approved", "live", "superseded")
+
+
+def test_rest_link_and_draft_save_as_the_person(client, auth, db, pid):
+    """POST /specs/link turns an idea into a draft; PUT /specs/drafts saves the next version."""
+    idea = _idea(db, pid, "## Flow\nv1")
+    prd = prd_svc.create_prd(db, title="Link it", project_id=pid, body=BODY)
+    linked = client.post("/api/specs/link", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "prd_id": prd.id})
+    assert linked.status_code == 200, linked.text
+    assert linked.json()["status"] == docs.DRAFT and linked.json()["prd_id"] == prd.id
+    saved = client.put("/api/specs/drafts", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "title": "Auth flow",
+        "body": _lockable("## Flow\nv2"), "prd_id": prd.id, "base": idea["spec_version"]})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["status"] == docs.DRAFT
+    extra = client.post("/api/specs/link", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "prd_id": prd.id, "body": "no"})
+    assert extra.status_code == 422
+
+
+def test_document_read_carries_slug_prd_id_version_state_and_spec_version(client, auth, db, pid):
+    """The page's draft editors, link and accept all need `slug` on the document read."""
+    idea = _idea(db, pid, "## Flow\nv1")
+    idea_view = client.get(f"/api/specs/documents/{idea['id']}",
+                           params={"project_id": pid}, headers=auth)
+    assert idea_view.status_code == 200, idea_view.text
+    got = idea_view.json()
+    assert got["slug"] == "auth-flow" and got["prd_id"] is None
+    assert got["version_state"] == "idea" and got["spec_version"] == idea["spec_version"]
+    prd = prd_svc.create_prd(db, title="Draft holder", project_id=pid, body=BODY)
+    draft = _save_draft(db, pid, prd, "## Flow\nv2")
+    draft_view = client.get(f"/api/specs/documents/{draft['id']}",
+                            params={"project_id": pid}, headers=auth).json()
+    assert draft_view["slug"] == "auth-flow" and draft_view["prd_id"] == prd.id
+    assert draft_view["version_state"] == "draft"
+    assert draft_view["spec_version"] == draft["spec_version"]
+    assert all("prd_id" in h and "version_state" in h for h in draft_view["history"])
+
+
+def test_a_prds_own_draft_is_named_when_another_prd_holds_a_newer_row(db, pid):
+    """PRD A holds 1.1 and PRD B holds 1.2 on locked 1.0. A's 1.1 is still A's draft."""
+    _locked_at_1_0(db, pid)
+    a = prd_svc.create_prd(db, title="Change A", project_id=pid, body=BODY)
+    b = prd_svc.create_prd(db, title="Change B", project_id=pid, body=BODY)
+    da = _save_draft(db, pid, a, "## Flow\nAAA", base="1.0")
+    db_ = _save_draft(db, pid, b, "## Flow\nBBB", base="1.0")
+    assert da["spec_version"] == "1.1" and db_["spec_version"] == "1.2"
+    view = specs_svc.reference_view(db, pid, da["id"])
+    mine = [h for h in view["history"] if h.get("prd_id") == a.id and h["status"] == docs.DRAFT]
+    assert mine[-1]["id"] == da["id"]
+    assert view["history"][-1]["id"] == db_["id"]
+
+
+def test_prd_facts_returns_no_id_when_the_linked_project_cannot_be_read(client, auth, db, pid):
+    """A gone link must not look the other project's locked row up and return its id."""
+    from app.models import PrdSpec, Project
+
+    other = "gone-home"
+    db.add(Project(id=other, name="Gone home", tag="GONE",
+                   org_id=db.get(Project, pid).org_id))
+    db.commit()
+    _idea(db, other, "## Flow\nv1", slug="remote-auth")
+    remote_prd = prd_svc.create_prd(db, title="Remote lock", project_id=other, body=BODY)
+    docs.link_spec(db, project_id=other, slug="remote-auth", prd_id=remote_prd.id)
+    approve(db, remote_prd)
+    remote = _history(db, other, "remote-auth")[-1]
+    local = prd_svc.create_prd(db, title="Relies remotely", project_id=pid, body=BODY)
+    db.add(PrdSpec(id="pin-gone-link", project_id=pid, prd_id=local.id, slug="remote-auth",
+                   relies_on="1.0", produces="", settled_version=0, spec_project=other))
+    db.commit()
+    facts = client.get(f"/api/specs/prds/{local.id}", params={"project_id": pid}, headers=auth)
+    assert facts.status_code == 200, facts.text
+    row = next(s for s in facts.json()["specs"] if s["slug"] == "remote-auth")
+    assert row["project"] == other and row["id"] is None
+    assert docs.spec_document_id(db, other, "remote-auth", "1.0") == remote.id

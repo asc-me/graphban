@@ -3,8 +3,9 @@
 `GET /library` is the Specs list (GRPH-1318). The other routes are the Spec reader
 (GRPH-1319), with `GET /documents/{doc_id}` its read of a reference document (GRPH-2998). Reads come from `services/specs.py`. Writes go to the services that own each
 record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
-`design_sets.compile_prompts`, `documents.put_idea`, `documents.unlink_spec`,
-`documents.accept_spec` and `diagram_edit.start_flow`.
+`design_sets.compile_prompts`, `documents.put_idea`, `documents.put_document` (drafts),
+`documents.link_spec`, `documents.unlink_spec`, `documents.accept_spec` and
+`diagram_edit.start_flow`.
 """
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -18,6 +19,7 @@ from app.security.deps import get_current_user
 from app.services import design_sets as design_svc
 from app.services import diagram_edit as diagram_svc
 from app.services import documents as docs_svc
+from app.services import prds as prd_svc
 from app.services import specs as specs_svc
 
 router = APIRouter(prefix="/specs", tags=["specs"])
@@ -79,7 +81,18 @@ def search(project_id: str, q: str, kinds: str | None = None, status: str | None
 def prd_facts(prd_id: str, project_id: str, db: Session = Depends(get_db),
               user: User = Depends(get_current_user)):
     authz.require_readable(db, user.id, project_id, "prd")
-    return _call(specs_svc.prd_facts, db, project_id, prd_id)
+    facts = _call(specs_svc.prd_facts, db, project_id, prd_id)
+    # Document ids for the versions an approval recorded, so the editor can open a
+    # superseded version and never looks a linked project's slug up in this library.
+    facts["specs"] = [
+        {**s, "id": (
+            docs_svc.spec_document_id(db, s["project"], s["slug"], s.get("version"))
+            if s["project"] == project_id or prd_svc._live_link(db, project_id, s["project"])
+            else None
+        )}
+        for s in facts.get("specs") or []
+    ]
+    return facts
 
 
 @router.get("/preamble")
@@ -123,6 +136,43 @@ def put_idea(body: IdeaIn, db: Session = Depends(get_db),
     return _call(docs_svc.put_document, db, project_id=body.project_id, kind="system_spec",
                  body=body.body, prd_id=None, title=body.title, slug=body.slug,
                  base=body.base, created_by=f"user:{user.id}", create=body.create)
+
+
+class DraftIn(BaseModel):
+    project_id: str
+    slug: str
+    title: str
+    body: str
+    prd_id: str
+    base: str = ""
+
+
+@router.put("/drafts")
+def put_draft(body: DraftIn, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """Save a system-spec draft of one PRD as the signed-in person (GRPH-3273). Same
+    write as `put_document` with a `prd_id`. `base` is the `major.minor` edited from."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(docs_svc.put_document, db, project_id=body.project_id, kind="system_spec",
+                 body=body.body, prd_id=body.prd_id, title=body.title, slug=body.slug,
+                 base=body.base, created_by=f"user:{user.id}")
+
+
+class LinkIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str
+    slug: str
+    prd_id: str
+
+
+@router.post("/link")
+def link_spec(body: LinkIn, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """Link an idea to a PRD as the signed-in person (GRPH-3273): it becomes a draft
+    and keeps text, number and history. Same write permission as saving an idea."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(docs_svc.link_spec, db, project_id=body.project_id, slug=body.slug,
+                 prd_id=body.prd_id, created_by=f"user:{user.id}")
 
 
 class StartFlowIn(BaseModel):

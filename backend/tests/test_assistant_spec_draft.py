@@ -54,3 +54,29 @@ def test_update_prd_is_not_offered_on_a_draft_thread(client):
     names = {t.name for t in at.available_tools(ctx)}
     assert "edit_diagram" in names and "update_spec_draft" in names
     assert "update_prd" not in names
+
+
+def test_undo_refuses_when_the_draft_was_saved_again_after_the_edit(client):
+    db = SessionLocal()
+    try:
+        pid = db.scalars(select(Project.id)).first()
+        prd = prd_svc.create_prd(db, title="Chat undo", project_id=pid, body=BODY)
+        draft = docs.put_document(db, project_id=pid, kind="system_spec", body=_DRAFT,
+                                  title="Flow", slug="chat-undo", prd_id=prd.id,
+                                  created_by="user:owner")
+        thread = asst.create_thread(db, project_id=pid, entity_type="document",
+                                    entity_id=draft["id"], provider="anthropic")
+        approval.executor(db, thread, user_id="u1")(
+            ToolCall(id="c1", name="edit_diagram", input={"lang": "mermaid", "source": _NEW}))
+        (pa,) = approval.list_pending(db, thread.id)
+        approval.apply(db, pa.id, user_id="u1")
+        from app.services import diagram_edit
+        head = diagram_edit.draft_head(db, draft["id"])
+        later = _DRAFT.replace("A-->B", "A-->B\n  B-->D")
+        docs.put_draft(db, project_id=pid, body=later, title="Flow", slug="chat-undo",
+                       prd_id=prd.id, created_by="user:owner", base=docs.spec_label(head))
+        action, msg = approval.revert(db, pa.id, user_id="u1")
+        assert action.status == "applied" and "saved again" in msg
+        assert "B-->D" in docs.body_text(diagram_edit.draft_head(db, draft["id"]))
+    finally:
+        db.close()
