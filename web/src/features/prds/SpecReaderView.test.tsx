@@ -871,6 +871,7 @@ describe("reading one spec (GRPH-3273)", () => {
     mocks.specDocument.mockResolvedValue(specDoc({
       status: "draft", prd_id: "GRPH-P9", body: fenceOf("user-flow", "flowchart TD"),
     }));
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
     show("/prds/documents/DOC-S");
     expect(await screen.findByTestId("draft-editors")).toBeInTheDocument();
     expect(screen.getByTestId("draft-source")).toBeInTheDocument();
@@ -879,6 +880,21 @@ describe("reading one spec (GRPH-3273)", () => {
     await userEvent.click(screen.getByTestId("draft-pane-chat"));
     expect(screen.getByTestId("draft-chat-note")).toHaveTextContent(/cannot change this spec draft/);
     expect(screen.getByTestId("assistant-panel")).toBeInTheDocument();
+    // GRPH-3395: the chat cell is a bounded flex column. Overflow on this cell is
+    // what made the whole panel scroll and cut off the message box.
+    const chatCell = screen.getByTestId("draft-pane-chat").parentElement!.parentElement!;
+    expect(chatCell.className).toMatch(/\bflex\b/);
+    expect(chatCell.className).toMatch(/\bmin-h-0\b/);
+    expect(chatCell.className).toMatch(/\bflex-col\b/);
+    expect(chatCell.className).not.toMatch(/overflow-y-auto/);
+    const chatWrap = screen.getByTestId("draft-chat-note").parentElement!;
+    expect(chatWrap.className).toMatch(/\bflex\b/);
+    expect(chatWrap.className).toMatch(/\bmin-h-0\b/);
+    expect(chatWrap.className).toMatch(/\bflex-1\b/);
+    expect(chatWrap.className).toMatch(/\bflex-col\b/);
+    const pane = screen.getByTestId("draft-editors").parentElement!;
+    expect(pane.className).toMatch(/\bflex\b/);
+    expect(pane.className).toMatch(/\bflex-col\b/);
   }, 20000);
 
   it("saving a draft with mixed heading spacing keeps the draft editor open (GRPH-3390)", async () => {
