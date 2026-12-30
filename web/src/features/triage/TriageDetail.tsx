@@ -322,6 +322,14 @@ export function TriageDetail({
   const tailActions = actions.filter((a) => !a.option && (a.key === "s" || a.key === "e"));
   const moveActions = actions.filter((a) => !a.option && !a.acceptsRuling && !a.acceptsAsker && a.key !== "s" && a.key !== "e");
   const rec = acceptableRuling(row);
+  // Combined card only when this ticket opened with the two already agreeing. If agreement
+  // arrives while it is open, both cards stay and only the arbiter's Accept remains (GRPH-3345).
+  const agreeNow = row.kind === "blocker" && !!askerAnswer(row) && !!rec && !askerDiffers(row);
+  const openedAgreeing = useRef<{ id: string; value: boolean } | null>(null);
+  if (openedAgreeing.current?.id !== row.id) {
+    openedAgreeing.current = { id: row.id, value: agreeNow };
+  }
+  const combinedAgree = agreeNow && openedAgreeing.current.value;
   const word = stateWord(row);
   const provenance =
     row.kind === "blocker" ? `claimed by ${row.owner ?? "nobody"}`
@@ -391,9 +399,9 @@ export function TriageDetail({
           {row.decision.issue && (
             <p data-testid="issue" className="mt-1.5 break-words text-body text-fg-2">{row.decision.issue}</p>
           )}
-          <AskerCard row={row} askerAction={askerAction} onAction={onAction} />
+          <AskerCard row={row} askerAction={askerAction} onAction={onAction} collapseAgree={combinedAgree} />
           <Recommendation decision={row.decision} acceptAction={acceptAction} onAction={onAction}
-            agreedWith={!askerDiffers(row) && acceptableRuling(row) && askerAnswer(row) ? row.decision.asker_recommendation : undefined} />
+            agreedWith={combinedAgree ? row.decision.asker_recommendation : undefined} />
           {onAnswerText && (
             <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} recommendedOption={rec?.option}
               askerOption={row.decision.asker_recommendation?.option} />
@@ -614,19 +622,21 @@ function RulingCard({ r }: { r: TriageRuling }) {
 /** The arbiter's own section above the options (GRPH-3343, was GRPH-3111): the answer, why, what
  *  would change it, its sources and its own Accept — or that one exists and is held back, or the
  *  arbiter declined / left it to the person. The full RulingCard content stays reachable. */
-function AskerCard({ row, askerAction, onAction }: {
+function AskerCard({ row, askerAction, onAction, collapseAgree }: {
   row: TriageFeedRow;
   askerAction?: TriageAction;
   onAction: (a: TriageAction) => void;
+  /** Ticket opened with the two already agreeing: the arbiter's card carries the asker's reason. */
+  collapseAgree: boolean;
 }) {
   if (row.kind !== "blocker") return null;
   const rec = row.decision?.asker_recommendation;
   const answer = askerAnswer(row);
   if (!rec || !answer) return null;
   const differs = askerDiffers(row);
-  const agrees = !differs && !!acceptableRuling(row);
-  // When both agree the arbiter's card carries the asker's reason: one card, one Accept.
-  if (agrees) return null;
+  // Combined card only when the ticket opened already agreeing. Agreement that arrives
+  // while it is open keeps this card and drops only the asker's Accept (GRPH-3345).
+  if (collapseAgree) return null;
   return (
     <div data-testid="asker-recommendation" className="mt-3 break-words rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2.5">
       <div className="font-mono text-micro uppercase tracking-[0.07em] text-accent">The asking agent recommends</div>
