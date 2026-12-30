@@ -202,7 +202,7 @@ def note_result(done) -> None:
     if done is None or getattr(done, "returncode", 0) == 0:
         return
     stdout = _clean(getattr(done, "stdout", "") or "")
-    if _not_modified(_split_http(stdout)[0], done, stdout):
+    if _not_modified(_split_http(stdout)[0], done):
         _free += 1
         return
     text = f"{getattr(done, 'stderr', '') or ''}\n{getattr(done, 'stdout', '') or ''}"
@@ -478,12 +478,22 @@ def _rate_line(text: str) -> str:
     return ""
 
 
-def _not_modified(status: int, done, stdout: str) -> bool:
-    if status == 304:
-        return True
-    err = (getattr(done, "stderr", "") or "").lower()
-    head = stdout[:180].lower()
-    return "http 304" in err or "http 304" in head
+#: `gh api` on a 304 with no `--include` envelope to read: `gh: HTTP 304` on stderr.
+_GH_304 = re.compile(r"\bHTTP 304\b")
+
+
+def _not_modified(status: int, done) -> bool:
+    """Whether GitHub answered 304.
+
+    The status line `_split_http` parsed decides when there is one. A 200 whose body
+    mentions "HTTP 304" (a PR titled "Fix HTTP 304 handling") is a 200: reading the body
+    for the words answered a changed head with the stored one (GRPH-3384 bounce at
+    f668fca84232). With no status line, only a failed `gh` saying so on stderr counts."""
+    if status:
+        return status == 304
+    if getattr(done, "returncode", 1) == 0:
+        return False
+    return bool(_GH_304.search(_clean(getattr(done, "stderr", "") or "")))
 
 
 class _Page:
@@ -507,7 +517,7 @@ def _fetch(repo, kind: str, page: int, etag: str | None, run, timeout: float) ->
     stdout = _clean(getattr(done, "stdout", "") or "")
     stderr = _clean(getattr(done, "stderr", "") or "")
     status, headers, body, bare = _split_http(stdout)
-    if _not_modified(status, done, stdout):
+    if _not_modified(status, done):
         got.not_modified = True
         return got
     if getattr(done, "returncode", 1) != 0:

@@ -30,7 +30,8 @@ Skip `_conditional_body` or `_usable_listing` and a stored body of '{' or a list
 limit of "oops" errors or stays conditional instead of a full read. Drop the `_usable_rows`
 check in `_usable_listing` and a stored row of `1` raises AttributeError in the page-1
 shortcut. Drop the hash comparison in `github_etags.load` and an edited file is answered
-from on a 304.
+from on a 304. Search the answer's body for "HTTP 304" in `github_budget._not_modified`
+and a PR titled "Fix HTTP 304 handling" keeps its old head, in a read, a listing and a merge.
 """
 from __future__ import annotations
 
@@ -410,14 +411,20 @@ def test_unchanged_prs_are_not_charged_again_over_three_passes(monkeypatch, tmp_
     assert seen[0] == seen[1] == seen[2]
 
 
-@pytest.mark.parametrize("change", ["head", "checks", "merge_state"])
+#: A 200 whose body says this near its start was taken for a 304 (bounce at f668fca84232).
+SAYS_304 = "Fix HTTP 304 handling"
+
+
+@pytest.mark.parametrize("change", ["head", "head_titled_304", "checks", "merge_state"])
 def test_a_change_is_seen_on_the_next_read(monkeypatch, tmp_path: Path, change):
     repo = _checkout(tmp_path / "a")
     gh = EtagGh([7])
     monkeypatch.setattr(subprocess, "run", gh)
     before = _read(repo, 7)
-    if change == "head":
+    if change.startswith("head"):
         gh.pull(7)["head"]["sha"] = _sha(8)
+        if change == "head_titled_304":
+            gh.pull(7)["title"] = SAYS_304
     elif change == "checks":
         gh.conclusion = "failure"
     else:
@@ -426,6 +433,7 @@ def test_a_change_is_seen_on_the_next_read(monkeypatch, tmp_path: Path, change):
     after = _read(repo, 7)
     assert after != before
     assert {"head": after["headRefOid"] == _sha(8),
+            "head_titled_304": after["headRefOid"] == _sha(8),
             "checks": after["statusCheckRollup"][0]["conclusion"] == "FAILURE",
             "merge_state": after["mergeStateStatus"] == "DIRTY"}[change]
 
@@ -717,6 +725,47 @@ def test_one_changed_pr_of_800_charges_one_page(monkeypatch, tmp_path: Path, res
     assert sorted(r["number"] for r in rows) == list(range(1, 801))
 
 
+@pytest.mark.parametrize("envelope", [True, False])
+def test_a_changed_listing_that_says_304_is_not_a_304(tmp_path: Path, envelope):
+    """The first row of a fresh page 1 is titled "Fix HTTP 304 handling". That is a 200,
+    with the `--include` envelope or as bare JSON: the new rows are the answer."""
+    repo = _checkout(tmp_path / "a")
+    gh = ListingGh(5)
+
+    def run(argv, timeout=120.0):
+        done = gh(argv, timeout=timeout)
+        if envelope or done.returncode != 0:
+            return done
+        return subprocess.CompletedProcess(argv, 0, done.stdout.split("\n\n", 1)[1], "")
+
+    def titles():
+        rows, line = github_budget.listing(repo, "all", "number,title", 5, run=run)
+        assert rows is not None and line == ""
+        return {r["number"]: r["title"] for r in rows}
+
+    assert titles()[1] == "GRPH-1: work"
+    gh.touch(1, 1, title=SAYS_304)
+    assert titles()[1] == SAYS_304
+
+
+@pytest.mark.parametrize("status, returncode, stderr, want", [
+    (304, 1, "gh: HTTP 304", True),
+    (304, 1, "", True),
+    (0, 1, "gh: HTTP 304", True),     # no envelope to read: gh's own line
+    (200, 0, "", False),
+    (200, 0, "gh: HTTP 304", False),  # the status line that was parsed decides
+    (200, 1, "gh: HTTP 304", False),
+    (0, 0, "", False),                # bare JSON, whatever it says
+    (0, 0, "gh: HTTP 304", False),
+    (0, 1, "gh: Not Found (HTTP 404)", False),
+    (0, 1, "gh: HTTP 3040", False),
+])
+def test_a_304_is_the_status_github_gave(status, returncode, stderr, want):
+    done = subprocess.CompletedProcess(["gh"], returncode, json.dumps([{"title": SAYS_304}]),
+                                       stderr)
+    assert github_budget._not_modified(status, done) is want
+
+
 def test_more_changes_than_a_page_holds_are_read_in_full(tmp_path: Path):
     repo = _checkout(tmp_path / "a")
     gh = ListingGh(300)
@@ -740,12 +789,15 @@ def test_an_open_pr_closed_on_a_later_page_leaves_the_listing(tmp_path: Path):
     assert 1 not in {r["number"] for r in _listing(repo, gh, "open")}
 
 
-def test_a_merge_asks_github_for_the_head_right_before_it(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("title", ["", SAYS_304])
+def test_a_merge_asks_github_for_the_head_right_before_it(monkeypatch, tmp_path: Path, title):
     repo = _checkout(tmp_path / "a")
     gh = EtagGh([7])
     monkeypatch.setattr(subprocess, "run", gh)
     assert propose.view(repo, "7")[0]["headRefOid"] == _sha(7)
     gh.pull(7)["head"]["sha"] = "8" * 40  # pushed within the reuse window
+    if title:
+        gh.pull(7)["title"] = title
     got = propose.merge(repo, "GRPH-7", "7", reviewed=_sha(7), green={_sha(7)})
     assert not got.ok and "8" * 12 in got.reason, got.reason
     assert not any(c[1:3] == ["pr", "merge"] for c in gh.calls)

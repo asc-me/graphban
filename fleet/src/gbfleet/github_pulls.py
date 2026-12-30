@@ -132,7 +132,7 @@ def _get(repo: Path | str, endpoint: str, run: Run, timeout: float) -> subproces
     done = run(repo, *argv, endpoint, timeout=timeout)
     stdout = github_budget._clean(done.stdout or "")
     status, headers, body_text, bare = github_budget._split_http(stdout)
-    if body is not None and github_budget._not_modified(status, done, stdout):
+    if body is not None and github_budget._not_modified(status, done):
         done = subprocess.CompletedProcess(done.args, 0, body, "")
     elif done.returncode == 0:
         etag = headers.get("etag", "")
