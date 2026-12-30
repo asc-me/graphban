@@ -1213,3 +1213,22 @@ def test_diagram_problems_reports_a_malformed_section_line_with_its_line_number(
         "```",
     ])
     assert diagram_problems(ok) == []
+
+
+def test_diagram_problems_reports_flow_and_group_lines_no_view_will_show():
+    lines = [
+        "stateDiagram-v2",
+        "  Ready --> Held: claim",
+        '  %% group live "Live": Ready, Held',
+        '  %% flow "Claim"',
+        "  %%   1. Ready > Held: An agent claims it",
+    ]
+    why = "is not shown: only a flowchart or graph shows flows and groups, not stateDiagram-v2"
+    body = "\n".join(["```mermaid", *lines, "```"])
+    assert diagram_problems(body) == [
+        {"block": 1, "lang": "mermaid", "line": 4, "reason": f'group "live" {why}'},
+        {"block": 1, "lang": "mermaid", "line": 5, "reason": f'flow "Claim" {why}'},
+        {"block": 1, "lang": "mermaid", "line": 6, "reason": f'step 1 of flow "Claim" {why}'},
+    ]
+    flowchart = ["flowchart LR", "  Ready --> Held", *lines[2:]]
+    assert diagram_problems("\n".join(["```mermaid", *flowchart, "```"])) == []
