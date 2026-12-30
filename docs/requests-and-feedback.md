@@ -13,11 +13,11 @@ The **Requests** view is a linear queue of incoming feature/bug/enhancement/feed
 | `type` | `bug` · `feature` · `enhancement` · `feedback` (each has a fixed color) |
 | `title`, `by` | Submitter handle |
 | `votes` | Upvote count |
-| `status` | `new` · `triaging` · `linked` |
+| `status` | `new` · `merged` · `declined` · `snoozed` (`linked` and `triaging` are legacy) |
 | `linked_to` | Item id when linked to a tracker item |
 
 **Use it:** filter by type via the chips, **upvote** with the vote button (optimistic), and
-**link** a request to a tracker item via the link dialog (which sets status to `linked`).
+**link** a request to a tracker item via the link dialog.
 
 ## Public embeddable feedback form
 

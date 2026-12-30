@@ -133,7 +133,7 @@ cloning anything (there is no offline install). macOS and Linux only. It:
    unit on Linux or a launchd LaunchAgent on macOS, on an owner-only socket in
    `~/.graphban/server/apply`;
 8. prints the sign-up URL and tries to open a browser (no browser, e.g. over SSH, is normal),
-   then waits up to 15 minutes for the pairing code it prints to be approved;
+   then waits up to 10 minutes for the pairing code it prints to be approved;
 9. runs the harness bridge step against the new server and sends the machine report, and
    prints the version, directories, bind address and ports, update-helper state and each
    harness;
