@@ -288,6 +288,28 @@ def _through_reverse(db: Session, back, home: str, target: str, tool: str,
     )
 
 
+_LINK_HOME_TOOLS = LINKED_READ_TOOLS | LINKED_FILING_TOOLS | frozenset(
+    {"update_item", "update_prd"})
+
+
+def _require_home_access(db: Session, key: ApiKey, home: str, target: str,
+                         tool: str) -> None:
+    """A link gives reach only while the key's person still has access to `home`.
+
+    Read needs read access; filing or editing needs write access. Checked at the
+    time of the call. Access to the target is not checked here.
+    """
+    reading = tool in LINKED_READ_TOOLS
+    ok = (can_read if reading else can_write)(db, key.user_id, home)
+    if not ok:
+        raise Refused(
+            403,
+            f"a link from {home} to {target} is not used: the key's person no "
+            f"longer has {'read' if reading else 'write'} access to {home}",
+            rule_id=LINK_REACH_RULE,
+        )
+
+
 def through_link(db: Session, key: ApiKey, tool: str,
                  target_project_id: str | None, *,
                  kind: str | None = None) -> str | None:
@@ -313,8 +335,12 @@ def through_link(db: Session, key: ApiKey, tool: str,
     from app.services import project_links as project_links_svc
 
     row = project_links_svc.find(db, home, target)
+    back = None
     if row is None or row.removed_at is not None:
         back = project_links_svc.find(db, target, home)
+    if (row is not None or back is not None) and tool in _LINK_HOME_TOOLS:
+        _require_home_access(db, key, home, target, tool)
+    if row is None or row.removed_at is not None:
         if back is not None and (row is None or back.removed_at is None):
             return _through_reverse(db, back, home, target, tool, kind)
     if row is None:
