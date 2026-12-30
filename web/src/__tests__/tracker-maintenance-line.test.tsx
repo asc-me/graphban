@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { configure, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Outlet, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,9 +10,11 @@ import { putRefusalText } from "@/features/tracker/UnscopedFixes";
 import { api } from "@/lib/api";
 import type { ItemDetail } from "@/lib/types";
 
-// GRPH-3375: a loaded CI host runs these slower than the 5s default.
-vi.setConfig({ testTimeout: 30_000 });
-configure({ asyncUtilTimeout: 10_000 });
+// GRPH-3375, CI 52663853556: findByRole gave up at 1s while the tracker was still
+// the loading skeleton ("Maintenance filter, 1 item on the line"). The wait is that
+// landing, so this query has its own bound and the test outlasts it (GRPH-1536).
+const CHIP_LANDED = { timeout: 10_000 };
+const LOADED_CASE = { timeout: 20_000 };
 
 /** GRPH-1744: the maintenance line as the design draws it. */
 
@@ -92,13 +94,17 @@ beforeEach(() => {
 const maintChip = () => screen.findByRole("button", { name: /^Maintenance filter/ });
 
 describe("the Maintenance chip", () => {
-  it("comes after Response Needed and counts the items on the line", async () => {
+  it("comes after Response Needed and counts the items on the line", LOADED_CASE, async () => {
     served = [
       item({ id: "AL-1", title: "Plain feature" }),
       item({ id: "AL-2", title: "Line fix", kind: "fix", line_id: "AL-L" }),
     ];
     renderTracker();
-    const chip = await screen.findByRole("button", { name: "Maintenance filter, 1 item on the line" });
+    const chip = await screen.findByRole(
+      "button",
+      { name: "Maintenance filter, 1 item on the line" },
+      CHIP_LANDED,
+    );
     const rn = screen.getByRole("button", { name: /^Response Needed/ });
     expect(rn.compareDocumentPosition(chip) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(chip).toHaveTextContent(/Maintenance\s*1/);

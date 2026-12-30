@@ -5,7 +5,7 @@
  * then the selection. Pan and hover keep running while the read does.
  */
 
-import { configure, act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,9 +15,9 @@ import { SLOW_AFTER_MS, useCanvasPath } from "@/features/code/canvas/overlay";
 import type { ClusterLayout } from "@/lib/graph/bigLayout";
 import type { CodeMap, CodeNode, CodePath } from "@/lib/types";
 
-// GRPH-3375: a loaded CI host runs these slower than the 5s default.
-vi.setConfig({ testTimeout: 30_000 });
-configure({ asyncUtilTimeout: 10_000 });
+// GRPH-3375, CI 52663853556: this one case hit vitest's 5s budget on a loaded host.
+// The wait is the interaction, so the bound stays on the test (GRPH-1536).
+const LOADED_CASE = { timeout: 20_000 };
 
 const codeAnalysis = vi.hoisted(() => vi.fn());
 const hit = vi.hoisted(() => vi.fn(() => "mod/n1.py" as string | null));
@@ -359,7 +359,7 @@ describe("Path from here on the canvas view", () => {
     return user;
   }
 
-  it("arms, then a target click pends, and Esc peels one layer at a time", async () => {
+  it("arms, then a target click pends, and Esc peels one layer at a time", LOADED_CASE, async () => {
     await open();
     expect(screen.getByTestId("path-banner")).toHaveTextContent("Pick a target · Esc to cancel");
     expect(screen.getByTestId("code-graph-canvas").className).toMatch(/cursor-crosshair/);

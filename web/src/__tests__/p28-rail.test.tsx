@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { configure, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -13,9 +13,10 @@ import { ProjectProvider } from "@/features/ProjectContext";
 import { SettingsView } from "@/features/settings/SettingsView";
 import { api } from "@/lib/api";
 
-// GRPH-3375: a loaded CI host runs these slower than the 5s default.
-vi.setConfig({ testTimeout: 30_000 });
-configure({ asyncUtilTimeout: 10_000 });
+// GRPH-3375, CI 52663853556: three cases hit vitest's 5s budget on a loaded host.
+// One of them already waits 10s for the Triage badge, which the 5s default kills.
+// The bound stays on those tests (GRPH-1536), not the file.
+const LOADED_CASE = { timeout: 20_000 };
 
 const project = {
   id: "core", tag: "CORE", name: "Core", accent: "#c6f24e", visibility: "private",
@@ -90,7 +91,7 @@ function wrap(ui: ReactNode, path = "/tracker") {
 }
 
 describe("P28 self-host rail", () => {
-  it("shows Plan children on /tracker, a top-level Dashboard, and no MCP Tools", async () => {
+  it("shows Plan children on /tracker, a top-level Dashboard, and no MCP Tools", LOADED_CASE, async () => {
     wrap(<LeftNav />);
     expect(await screen.findByText("Tracker")).toBeInTheDocument();
     expect(screen.getByText("Plan")).toBeInTheDocument();
@@ -113,7 +114,7 @@ describe("P28 self-host rail", () => {
     await waitFor(() => expect(screen.getByRole("link", { name: /^Triage/ }).querySelector("[data-badge]")).toHaveTextContent(/^9$/), { timeout: 10_000 });
   });
 
-  it("folds Build out inline, and Plan up, without leaving the current page", async () => {
+  it("folds Build out inline, and Plan up, without leaving the current page", LOADED_CASE, async () => {
     const user = userEvent.setup();
     wrap(<LeftNav />, "/tracker");
     await screen.findByText("Tracker");
@@ -189,7 +190,7 @@ describe("P28 self-host rail", () => {
 });
 
 describe("GRPH-940 hosted rail uses Plan / Build / Observe", () => {
-  it("opens Plan on /p/CORE/tracker and shows Admin and Feedback Kit", async () => {
+  it("opens Plan on /p/CORE/tracker and shows Admin and Feedback Kit", LOADED_CASE, async () => {
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     expect(await screen.findByText("Tracker")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Plan" })).toHaveAttribute("aria-expanded", "true");
