@@ -51,6 +51,13 @@ const created: ProposedAction = {
   diff: "--- before\n+++ after\n+```sketch\n",
 };
 
+const newItem: ProposedAction = {
+  id: "pa-item",
+  tool: "create_item",
+  summary: "Create item: Follow up",
+  status: "pending",
+};
+
 const calls = vi.hoisted(() => ({
   apply: vi.fn(async (_id: string) => ({ status: "applied", result: "updated" })),
   reject: vi.fn(async (_id: string) => ({ status: "rejected" })),
@@ -75,7 +82,7 @@ vi.mock("@/lib/api", () => ({
       messages: [{
         id: "m1", seq: 1, role: "assistant", content: "Proposed the flowchart.",
         tool_calls: [], tool_results: [],
-        proposed_actions: [change, created],
+        proposed_actions: [change, created, newItem],
       }],
     })),
     applyAction: (id: string) => calls.apply(id),
@@ -130,6 +137,30 @@ it("shows the diagram before and after, the text diff, and approve or reject", a
   await user.click(within(added).getByTestId("proposal-reject"));
   expect(calls.reject).toHaveBeenCalledWith("pa-create");
   expect(within(added).getByText("rejected")).toBeTruthy();
+}, 20000);
+
+it("offers Undo only for a spec draft's text and diagram edits (GRPH-3389)", async () => {
+  const user = userEvent.setup();
+  // An item or PRD edit has no 'saved again since' check on the server, so no Undo there.
+  const prd = render(<AssistantPanel entityType="prd" entityId="PRD-9" projectId="core" />);
+  let cards = await screen.findAllByTestId("diagram-proposal");
+  let changed = cards[0].parentElement as HTMLElement;
+  await user.click(within(changed).getByTestId("proposal-approve"));
+  expect(await within(changed).findByText("applied")).toBeTruthy();
+  expect(screen.queryByTestId("proposal-undo")).toBeNull();
+  prd.unmount();
+
+  render(<AssistantPanel entityType="document" entityId="DOC-S" projectId="core" />);
+  cards = await screen.findAllByTestId("diagram-proposal");
+  changed = cards[0].parentElement as HTMLElement;
+  await user.click(within(changed).getByTestId("proposal-approve"));
+  expect(await within(changed).findByText("applied")).toBeTruthy();
+  expect(within(changed).getByTestId("proposal-undo")).toBeTruthy();
+  // A write that cannot be put back (a created item, a memory) has no Undo on a draft either.
+  const item = (await screen.findByText("Create item: Follow up")).parentElement as HTMLElement;
+  await user.click(within(item).getByTestId("proposal-approve"));
+  expect(await within(item).findByText("applied")).toBeTruthy();
+  expect(within(item).queryByTestId("proposal-undo")).toBeNull();
 }, 20000);
 
 it("shows the server's reason when apply or undo is refused (GRPH-3389)", async () => {

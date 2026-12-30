@@ -91,51 +91,306 @@ _FLOW_NODES = (
 )
 
 
+_MID_END = "UNIQUE_END_OF_THE_SECTION_THAT_STRADDLES_THE_CUT"
+
+
 def _long_draft(db, pid, prd_id, slug):
-    body = "## Start\n" + ("section text " * 500) + f"\n## End\n{_TAIL}\n"
-    assert len(body) > asst._CONTEXT_BUDGET
-    return docs.put_document(db, project_id=pid, kind="system_spec", body=body,
-                             title="Long", slug=slug, prd_id=prd_id, created_by="user:owner"), body
+    """Start and Fill are shown whole, Middle starts before the context cut and ends after
+    it, and End lies wholly past it. Each section is short enough to be stored as one piece."""
+    body = ("## Start\nshort opening\n\n"
+            "## Fill\n" + ("fill text " * 290).strip() + "\n\n"
+            "## Middle\n" + ("section text " * 320).strip() + f"\n{_MID_END}\n\n"
+            f"## End\n{_TAIL}")
+    cut = asst._CONTEXT_BUDGET
+    assert body.index("## Middle") < cut < body.index(_MID_END) < body.index("## End")
+    draft = docs.put_document(db, project_id=pid, kind="system_spec", body=body,
+                              title="Long", slug=slug, prd_id=prd_id, created_by="user:owner")
+    assert docs.body_text(db.get(Document, draft["id"])) == body
+    return draft, body
+
+
+def _draft_thread(db, title, slug, body=None):
+    pid = db.scalars(select(Project.id)).first()
+    prd = prd_svc.create_prd(db, title=title, project_id=pid, body=BODY)
+    if body is None:
+        draft, body = _long_draft(db, pid, prd.id, slug)
+    else:
+        draft = docs.put_document(db, project_id=pid, kind="system_spec", body=body, title=title,
+                                  slug=slug, prd_id=prd.id, created_by="user:owner")
+    thread = asst.create_thread(db, project_id=pid, entity_type="document",
+                                entity_id=draft["id"], provider="anthropic")
+    return thread, draft, _text(db, draft)
+
+
+def _text(db, draft):
+    from app.services import diagram_edit
+    return docs.body_text(diagram_edit.draft_head(db, draft["id"]))
+
+
+def _person_saves(db, draft, body):
+    """A person saves the draft in the editor: a new version of the same line."""
+    from app.services import diagram_edit
+    head = diagram_edit.draft_head(db, draft["id"])
+    docs.put_draft(db, project_id=head.project_id, body=body, title=head.title, slug=head.slug,
+                   prd_id=head.prd_id, created_by="user:owner", base=docs.spec_label(head))
+
+
+def _call(name, **inp):
+    return ToolCall(id="c-" + name, name=name, input=inp)
 
 
 def test_a_long_draft_keeps_text_the_assistant_was_not_shown(client):
     db = SessionLocal()
     try:
-        pid = db.scalars(select(Project.id)).first()
-        prd = prd_svc.create_prd(db, title="Long chat", project_id=pid, body=BODY)
-        draft, body = _long_draft(db, pid, prd.id, "chat-long")
-        thread = asst.create_thread(db, project_id=pid, entity_type="document",
-                                    entity_id=draft["id"], provider="anthropic")
+        thread, draft, body = _draft_thread(db, "Long chat", "chat-long")
         ctx = asst.thread_context(db, thread)
-        assert "(truncated)" in ctx and _TAIL not in ctx
-        # A whole-text rewrite of what was shown must not land: the unseen tail stays.
-        approval.executor(db, thread, user_id="u1")(
-            ToolCall(id="c1", name="update_spec_draft",
-                     input={"body": "## Start\nrewritten without the tail\n"}))
-        (pa,) = approval.list_pending(db, thread.id)
+        assert "(truncated)" in ctx and _TAIL not in ctx and _MID_END not in ctx
+        # The context names what may be changed as shown, and what must be read first.
+        assert "Shown in full above: Start, Fill." in ctx
+        assert "Not shown in full: Middle, End." in ctx
+        # A whole-text rewrite of what was shown is not staged: the unseen end stays.
+        turn = approval.executor(db, thread, user_id="u1")
+        res = turn(_call("update_spec_draft", body="## Start\nrewritten without the end\n"))
+        assert res.is_error and "whole-text" in res.content
+        assert approval.list_pending(db, thread.id) == []
+        # Apply refuses it too, should one reach it some other way.
+        pa = approval.stage(db, thread, _call("update_spec_draft", body="## Start\nrewritten\n"))
         action, msg = approval.apply(db, pa.id, user_id="u1")
         assert action.status == "pending" and "whole-text" in msg
-        from app.services import diagram_edit
-        assert _TAIL in docs.body_text(diagram_edit.draft_head(db, draft["id"]))
-        # Editing one heading keeps the unseen tail.
-        approval.executor(db, thread, user_id="u1")(
-            ToolCall(id="c2", name="update_spec_draft",
-                     input={"heading": "Start", "body": "changed start"}))
-        pending = [a for a in approval.list_pending(db, thread.id) if a.id != pa.id]
-        assert pending
-        applied, _ = approval.apply(db, pending[0].id, user_id="u1")
-        assert applied.status == "applied"
-        saved = docs.body_text(diagram_edit.draft_head(db, draft["id"]))
-        assert "changed start" in saved and _TAIL in saved
-        assert body != saved
+        assert _text(db, draft) == body
+        approval.reject(db, pa.id)
+        # A section shown in full is changed, and everything else is kept.
+        res = turn(_call("update_spec_draft", heading="Start", body="changed start"))
+        assert not res.is_error, res.content
+        (pa,) = approval.list_pending(db, thread.id)
+        assert pa.summary.endswith("the Start section")
+        applied, msg = approval.apply(db, pa.id, user_id="u1")
+        assert applied.status == "applied", msg
+        saved = _text(db, draft)
+        assert "changed start" in saved and "short opening" not in saved
+        assert _MID_END in saved and _TAIL in saved
+        assert saved.replace("changed start", "short opening") == body
         # Undo puts back the captured full text. The long-draft guard is for a
         # truncated rewrite, and must not make that restore impossible.
         action, msg = approval.revert(db, applied.id, user_id="u1")
         assert action.status == "reverted", msg
-        restored = docs.body_text(diagram_edit.draft_head(db, draft["id"]))
-        assert _TAIL in restored and "changed start" not in restored
+        assert _text(db, draft) == body
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("heading,unseen", [("End", _TAIL), ("Middle", _MID_END)],
+                         ids=["heading_past_the_cut", "section_straddling_the_cut"])
+def test_a_section_the_assistant_was_not_shown_in_full_keeps_its_unseen_text(client, heading, unseen):
+    db = SessionLocal()
+    try:
+        thread, draft, body = _draft_thread(db, f"Unseen {heading}", f"chat-unseen-{heading.lower()}")
+        assert unseen not in asst.thread_context(db, thread)
+        turn = approval.executor(db, thread, user_id="u1")
+        res = turn(_call("update_spec_draft", heading=heading, body="rewritten blind"))
+        assert res.is_error and "not shown in full" in res.content
+        assert "read_spec_section" in res.content
+        # The fingerprint is the server's. One the model sends does not stand in for a read.
+        sec = asst.find_section(body, heading)
+        forged = asst.mark(body[sec.start:sec.end])
+        res = turn(_call("update_spec_draft", heading=heading, body="rewritten blind", seen=forged))
+        assert res.is_error and "not shown in full" in res.content
+        assert approval.list_pending(db, thread.id) == []
+        # Apply refuses on its own, for a proposal that was staged without the check.
+        pa = approval.stage(db, thread, _call("update_spec_draft", heading=heading, body="rewritten blind"))
+        action, msg = approval.apply(db, pa.id, user_id="u1")
+        assert action.status == "pending" and "not shown in full" in msg
+        saved = _text(db, draft)
+        assert saved == body and unseen in saved
+    finally:
+        db.close()
+
+
+def test_a_section_read_in_full_this_turn_can_be_changed(client):
+    db = SessionLocal()
+    try:
+        thread, draft, body = _draft_thread(db, "Read then edit", "chat-read")
+        turn = approval.executor(db, thread, user_id="u1")
+        read = turn(_call("read_spec_section", heading="End"))
+        assert not read.is_error and read.content == f"## End\n{_TAIL}"
+        assert approval.list_pending(db, thread.id) == []  # a read stages nothing
+        res = turn(_call("update_spec_draft", heading="End", body="a new end"))
+        assert not res.is_error, res.content
+        (pa,) = approval.list_pending(db, thread.id)
+        applied, msg = approval.apply(db, pa.id, user_id="u1")
+        assert applied.status == "applied", msg
+        saved = _text(db, draft)
+        # Only the section that was read is replaced.
+        assert saved == body.replace(f"## End\n{_TAIL}", "## End\na new end")
+        assert _MID_END in saved
+        # The read belongs to its turn: the next turn no longer holds that text.
+        later = approval.executor(db, thread, user_id="u1")
+        res = later(_call("update_spec_draft", heading="End", body="blind again"))
+        assert res.is_error and "read_spec_section" in res.content
+        # Reading one section does not open another.
+        turn(_call("read_spec_section", heading="End"))
+        res = turn(_call("update_spec_draft", heading="Middle", body="blind"))
+        assert res.is_error and "not shown in full" in res.content
+        assert _text(db, draft) == saved
+    finally:
+        db.close()
+
+
+def test_a_section_that_cannot_be_named_or_read_is_not_changed(client, monkeypatch):
+    db = SessionLocal()
+    try:
+        thread, draft, body = _draft_thread(db, "Huge section", "chat-huge")
+        monkeypatch.setattr(asst, "_READ_BUDGET", 1000)  # Middle is longer than a read returns
+        turn = approval.executor(db, thread, user_id="u1")
+        read = turn(_call("read_spec_section", heading="Middle"))
+        assert read.is_error and "more than can be read" in read.content
+        res = turn(_call("update_spec_draft", heading="Middle", body="blind"))
+        assert res.is_error and "too long to read here" in res.content
+        res = turn(_call("update_spec_draft", heading="Nowhere", body="x"))
+        assert res.is_error and "no section headed" in res.content
+        res = turn(_call("update_spec_draft", heading="Start"))
+        assert res.is_error and "body is required" in res.content
+        assert approval.list_pending(db, thread.id) == [] and _text(db, draft) == body
+
+        twice = "## Notes\nfirst\n\n## Notes\nsecond\n"
+        thread, draft, body = _draft_thread(db, "Same heading", "chat-twice", body=twice)
+        turn = approval.executor(db, thread, user_id="u1")
+        res = turn(_call("update_spec_draft", heading="Notes", body="which one"))
+        assert res.is_error and "2 sections are headed" in res.content
+        assert approval.list_pending(db, thread.id) == [] and _text(db, draft) == body
+        # A `## ` line inside a code block is not a heading, so it ends no section.
+        fenced = "## Code\n```text\n## not a heading\n```\nafter the block\n\n## Next\nkept\n"
+        assert [s.heading for s in asst.sections(fenced)] == ["Code", "Next"]
+        assert asst.replace_section(fenced, "Code", "## Code\nnew") == "## Code\nnew\n\n## Next\nkept\n"
+        assert asst.find_section(fenced, "## Next").heading == "Next"
+    finally:
+        db.close()
+
+
+def test_a_draft_edit_is_refused_when_its_text_changed_after_it_was_proposed(client):
+    db = SessionLocal()
+    try:
+        first = "## A\none\n\n## B\ntwo\n"
+        thread, draft, _ = _draft_thread(db, "Changed since", "chat-since", body=first)
+        turn = approval.executor(db, thread, user_id="u1")
+        turn(_call("update_spec_draft", heading="A", body="one, by chat"))
+        (on_a,) = approval.list_pending(db, thread.id)
+        # A save that changes ANOTHER section does not stop the edit, and is kept.
+        _person_saves(db, draft, "## A\none\n\n## B\ntwo, by a person\n")
+        action, msg = approval.apply(db, on_a.id, user_id="u1")
+        assert action.status == "applied", msg
+        assert _text(db, draft) == "## A\none, by chat\n\n## B\ntwo, by a person"
+        # A save that changes the section the edit replaces does: the person's text stays.
+        turn(_call("update_spec_draft", heading="B", body="two, by chat"))
+        (on_b,) = approval.list_pending(db, thread.id)
+        _person_saves(db, draft, "## A\none, by chat\n\n## B\nthree, by a person\n")
+        action, msg = approval.apply(db, on_b.id, user_id="u1")
+        assert action.status == "pending" and "changed after this was proposed" in msg
+        assert "three, by a person" in _text(db, draft)
+        approval.reject(db, on_b.id)
+        # The same for a whole-text rewrite of a short draft.
+        turn(_call("update_spec_draft", body="## A\nall new\n"))
+        (whole,) = approval.list_pending(db, thread.id)
+        _person_saves(db, draft, "## A\none, by chat\n\n## B\nfour, by a person\n")
+        action, msg = approval.apply(db, whole.id, user_id="u1")
+        assert action.status == "pending" and "changed after this was proposed" in msg
+        assert "four, by a person" in _text(db, draft)
+        approval.reject(db, whole.id)
+        # And for a diagram: the card showed a drawing that is no longer the one in the draft.
+        thread, draft, _ = _draft_thread(db, "Diagram since", "chat-since-diagram", body=_DRAFT)
+        approval.executor(db, thread, user_id="u1")(_call("edit_diagram", lang="mermaid", source=_NEW))
+        (pa,) = approval.list_pending(db, thread.id)
+        _person_saves(db, draft, _DRAFT.replace("A-->B", "A-->B\n  B-->PERSON"))
+        action, msg = approval.apply(db, pa.id, user_id="u1")
+        assert action.status == "pending" and "changed after this was proposed" in msg
+        assert "B-->PERSON" in _text(db, draft)
+    finally:
+        db.close()
+
+
+def test_a_diagram_the_assistant_was_not_shown_is_not_replaced(client):
+    db = SessionLocal()
+    try:
+        long = ("## Start\nshort\n\n## Pad\n" + ("pad " * 900) + "\n\n## More\n" + ("pad " * 900) + "\n\n"
+                "## Flow\n```mermaid\n%% type: user-flow\nflowchart LR\n"
+                "  A[Start]\n  B[End]\n  H[HIDDEN_NODE]\n  A-->B\n  B-->H\n```\n")
+        thread, draft, body = _draft_thread(db, "Hidden diagram", "chat-hidden", body=long)
+        assert body.index("```mermaid") > asst._CONTEXT_BUDGET
+        assert "HIDDEN_NODE" not in asst.thread_context(db, thread)
+        turn = approval.executor(db, thread, user_id="u1")
+        res = turn(_call("edit_diagram", lang="mermaid", source=_NEW))
+        assert res.is_error and "not shown in full" in res.content and "'Flow'" in res.content
+        assert approval.list_pending(db, thread.id) == []
+        pa = approval.stage(db, thread, _call("edit_diagram", lang="mermaid", source=_NEW))
+        action, msg = approval.apply(db, pa.id, user_id="u1")
+        assert action.status == "pending" and "not shown in full" in msg
+        assert _text(db, draft) == body
+        approval.reject(db, pa.id)
+        # After its section is read, the drawing can be replaced.
+        read = turn(_call("read_spec_section", heading="Flow"))
+        assert "HIDDEN_NODE" in read.content
+        res = turn(_call("edit_diagram", lang="mermaid", source=_NEW))
+        assert not res.is_error, res.content
+        (pa,) = approval.list_pending(db, thread.id)
+        approval.reject(db, pa.id)
+        # A convert is made by the server from the block itself, so nothing unseen is dropped.
+        fresh = approval.executor(db, thread, user_id="u1")
+        res = fresh(_call("edit_diagram", convert="mermaid_to_sketch"))
+        assert not res.is_error, res.content
+        (pa,) = approval.list_pending(db, thread.id)
+        action, msg = approval.apply(db, pa.id, user_id="u1")
+        assert action.status == "applied", msg
+        assert "HIDDEN_NODE" in _text(db, draft) and "```sketch" in _text(db, draft)
+    finally:
+        db.close()
+
+
+def test_undo_through_the_route_is_only_for_a_spec_draft(client, auth):
+    db = SessionLocal()
+    try:
+        pid = db.scalars(select(Project.id)).first()
+        prd = prd_svc.create_prd(db, title="Undo scope", project_id=pid, body=BODY)
+        on_prd = asst.create_thread(db, project_id=pid, entity_type="prd", entity_id=prd.id,
+                                    provider="anthropic")
+        approval.executor(db, on_prd, user_id="u1")(_call("update_prd", body="## Tokens\nby chat\n"))
+        (pa,) = approval.list_pending(db, on_prd.id)
+        action, msg = approval.apply(db, pa.id, user_id="u1")
+        assert action.status == "applied", msg
+        # Someone edits the PRD afterwards. Undo would write the old body over that edit.
+        prd_svc.update_prd(db, prd.id, body="## Tokens\na later edit by a person\n")
+        r = client.post(f"/api/assistant/actions/{pa.id}/revert", headers=auth)
+        assert r.status_code == 409 and "spec draft" in r.json()["detail"]
+        db.expire_all()
+        assert prd_svc.get_prd(db, prd.id).body == "## Tokens\na later edit by a person\n"
+        assert db.get(type(pa), pa.id).status == "applied"
+
+        thread, draft, body = _draft_thread(db, "Undo draft", "chat-undo-route", body=_DRAFT)
+        approval.executor(db, thread, user_id="u1")(_call("edit_diagram", lang="mermaid", source=_NEW))
+        (pa,) = approval.list_pending(db, thread.id)
+        approval.apply(db, pa.id, user_id="u1")
+        assert "B-->C" in _text(db, draft)
+        r = client.post(f"/api/assistant/actions/{pa.id}/revert", headers=auth)
+        assert r.status_code == 200 and r.json()["status"] == "reverted", r.text
+        db.expire_all()
+        assert _text(db, draft) == body
+    finally:
+        db.close()
+
+
+def test_a_sketch_that_carries_a_type_is_still_a_drawable_scene(client):
+    """mermaid_to_sketch writes the diagram's type into the scene. The scene rules the
+    renderer uses read `shapes` and `arrows` only, so the extra key changes nothing."""
+    import json
+
+    from app.services import diagram_edit
+    sketch = diagram_edit.mermaid_to_sketch("%% type: user-flow\nflowchart LR\n  A[Start]\n  B[End]\n  A-->B")
+    scene = json.loads(sketch)
+    assert scene["type"] == "user-flow"
+    parsed = diagram_edit._parse_sketch(sketch)
+    assert [s["label"] for s in parsed["shapes"]] == ["Start", "End"] and set(parsed) == {"shapes", "arrows"}
+    assert diagrams.diagram_problems(f"```sketch\n{sketch}\n```\n") == []
+    back = diagram_edit.sketch_to_mermaid(sketch)
+    assert "Start" in back and "End" in back
 
 
 def test_an_untagged_chat_edit_keeps_the_user_flow_tag(client):

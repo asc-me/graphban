@@ -7,8 +7,10 @@ flow (AL-177) build on this — here we only store the conversation and assemble
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
+from dataclasses import dataclass
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -17,6 +19,7 @@ from app.models import AssistantMessage, AssistantThread, Document, Item, Prd, u
 
 ENTITY_TYPES = ("item", "prd", "document")  # document = a system-spec draft
 _CONTEXT_BUDGET = 6000  # chars — a stand-in token budget; trims oversized entity bodies
+_READ_BUDGET = 24000  # chars — the longest draft section read_spec_section returns
 _HEADING = re.compile(r"^##\s+(.*\S)\s*$")
 
 
@@ -141,14 +144,7 @@ def thread_context(db: Session, thread: AssistantThread) -> str:
             return f"(spec draft {thread.entity_id} not found)"
         label = docs_svc.spec_label(doc) if doc.kind == "system_spec" else f"v{doc.version}"
         text = docs_svc.body_text(doc) or "(empty)"
-        extra = ""
-        if len(text) > _CONTEXT_BUDGET:
-            heads = section_headings(text)
-            named = ", ".join(heads) if heads else "(no ## headings)"
-            extra = ("\nThe draft is longer than this context, so the end was not shown. "
-                     "Do not replace the whole text: that would drop what you were not shown. "
-                     "Call update_spec_draft with heading set to one of: "
-                     f"{named} and body set to that section only.")
+        extra = draft_edit_note(text)
         return (f"Spec draft — {doc.title} {label} ({doc.status}, of {doc.prd_id}); "
                 f"edits change THIS draft, never the PRD body:\n"
                 f"{_trim(text)}{extra}")
@@ -211,36 +207,112 @@ def draft_line_ids(db: Session, project_id: str, doc_id: str) -> list[str]:
     return ids or [doc_id]
 
 
-def section_headings(body: str) -> list[str]:
-    """`##` headings in body order, for a truncated draft the assistant may still edit."""
-    out: list[str] = []
-    for line in (body or "").splitlines():
-        m = _HEADING.match(line)
-        if m:
-            out.append(m.group(1))
+@dataclass(frozen=True)
+class Section:
+    """One `## heading` section of a draft: the heading line up to the next `##` line."""
+    heading: str
+    start: int  # character offset of the heading line
+    end: int    # offset of the next `##` heading line, or the end of the text
+
+
+def sections(body: str) -> list[Section]:
+    """`##` sections in body order. A `## ` line inside a ``` block is not a heading."""
+    out: list[Section] = []
+    pos = 0
+    fenced = False
+    text = body or ""
+    for line in text.splitlines(keepends=True):
+        if line.startswith("```"):
+            fenced = not fenced
+        elif not fenced:
+            m = _HEADING.match(line.rstrip("\r\n"))
+            if m:
+                if out:
+                    out[-1] = Section(out[-1].heading, out[-1].start, pos)
+                out.append(Section(m.group(1), pos, len(text)))
+        pos += len(line)
     return out
 
 
-def replace_section(body: str, heading: str, new_text: str) -> str | None:
-    """Replace one `## heading` section. None when that heading is not in the body.
-    Text outside the section, including an unseen tail, is kept."""
-    want = (heading or "").strip()
+def section_headings(body: str) -> list[str]:
+    """`##` headings in body order."""
+    return [s.heading for s in sections(body)]
+
+
+def find_section(body: str, heading: str) -> Section | str:
+    """The one section with this heading, or the reason there is not exactly one."""
+    want = re.sub(r"^#+\s*", "", (heading or "").strip())  # "## End" names End
     if not want:
+        return "heading is required"
+    found = [s for s in sections(body) if s.heading == want]
+    if not found:
+        return f"no section headed {want!r} in this draft"
+    if len(found) > 1:
+        return (f"{len(found)} sections are headed {want!r}, so the heading does not say "
+                f"which one to change. The person can edit them in the draft editor.")
+    return found[0]
+
+
+def mark(text: str) -> str:
+    """A short fingerprint of text the assistant was shown. An edit is applied only while
+    the text it replaces still has the fingerprint it had when it was shown."""
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:16]
+
+
+def span_seen(text: str, start: int, end: int, reads: set[str] | None = None) -> bool:
+    """Whether the assistant was shown all of text[start:end].
+
+    thread_context shows the first `_CONTEXT_BUDGET` characters. Past that, a span counts
+    as shown only when it lies inside a section read in full this turn (read_spec_section
+    records that section's `mark` in `reads`).
+    """
+    if len(text) <= _CONTEXT_BUDGET or end <= _CONTEXT_BUDGET:
+        return True
+    for s in sections(text):
+        if s.start <= start and end <= s.end and mark(text[s.start:s.end]) in (reads or ()):
+            return True
+    return False
+
+
+def draft_edit_note(text: str) -> str:
+    """What a long draft's context says about the text that was cut. '' for a draft shown whole."""
+    if len(text) <= _CONTEXT_BUDGET:
+        return ""
+    secs = sections(text)
+    names = [s.heading for s in secs]
+    shown = [s.heading for s in secs if s.end <= _CONTEXT_BUDGET and names.count(s.heading) == 1]
+    cut = [s.heading for s in secs if s.end > _CONTEXT_BUDGET and names.count(s.heading) == 1]
+    note = ("\nThe draft is longer than this context, so the rest was not shown. Do not replace "
+            "the whole text: that would drop what you were not shown. Change one section at a "
+            "time: call update_spec_draft with heading and body set to that section only.")
+    if shown:
+        note += f" Shown in full above: {', '.join(shown)}."
+    if cut:
+        note += (f" Not shown in full: {', '.join(cut)}. Call read_spec_section with the heading "
+                 "before you change one of those, or a diagram inside it; a change to a section "
+                 "you have not read is refused.")
+    twice = sorted({n for n in names if names.count(n) > 1})
+    if twice:
+        note += (f" More than one section is headed {', '.join(twice)}; a heading that does not "
+                 "name one section cannot be changed here.")
+    if not shown and not cut:
+        note += (" This draft has no ## section that can be named, so its text cannot be changed "
+                 "here. The person can edit it in the draft editor.")
+    return note
+
+
+def replace_section(body: str, heading: str, new_text: str) -> str | None:
+    """Replace the one `## heading` section. None when there is not exactly one.
+    Text outside the section is kept."""
+    sec = find_section(body, heading)
+    if isinstance(sec, str):
         return None
-    lines = (body or "").splitlines(keepends=True)
-    start = None
-    end = len(lines)
-    for i, line in enumerate(lines):
-        m = _HEADING.match(line.rstrip("\r\n"))
-        if m and start is None and m.group(1) == want:
-            start = i
-            continue
-        if start is not None and m:
-            end = i
-            break
-    if start is None:
-        return None
-    piece = f"## {want}\n{(new_text or '').rstrip()}\n"
-    if end < len(lines):
+    new = (new_text or "").strip("\n")
+    first, _, rest = new.partition("\n")
+    m = _HEADING.match(first.rstrip("\r"))
+    if m and m.group(1) == sec.heading:  # the model sent the heading line too
+        new = rest.strip("\n")
+    piece = f"## {sec.heading}\n{new.rstrip()}\n"
+    if sec.end < len(body):
         piece += "\n"
-    return "".join(lines[:start]) + piece + "".join(lines[end:])
+    return body[:sec.start] + piece + body[sec.end:]

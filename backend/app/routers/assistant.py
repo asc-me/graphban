@@ -227,6 +227,7 @@ def send_message(thread_id: str, body: MessageIn, db: Session = Depends(get_db),
                 "No AI model is active — replies use the offline stub. Pick a model above or configure one in Settings."}))
 
         final_text, calls, results_log, proposals = "", [], [], []
+        reads: set[str] = set()  # the draft sections read in full this turn
         try:
             for _ in range(MAX_ITERS):
                 turn = yield from _run_turn(session, tools)  # text streams token-level here
@@ -244,7 +245,7 @@ def send_message(thread_id: str, body: MessageIn, db: Session = Depends(get_db),
                 for call in turn.tool_calls:
                     yield _sse("tool_call", json.dumps({"id": call.id, "name": call.name, "input": call.input}))
                     calls.append({"id": call.id, "name": call.name, "input": call.input})
-                    result, action = approval.process_call(db, thread, user.id, call)
+                    result, action = approval.process_call(db, thread, user.id, call, reads)
                     fed_back.append(result)
                     if action is not None:  # a staged write awaiting approval
                         ev = {"id": action.id, "tool": action.tool, "summary": action.summary,
@@ -302,6 +303,13 @@ def reject_action(action_id: str, db: Session = Depends(get_db), user: User = De
 
 @router.post("/actions/{action_id}/revert")
 def revert_action(action_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    _action_or_404(db, user, action_id)
+    action = _action_or_404(db, user, action_id)
+    # Undo is the draft chat's: a draft undo is refused when the draft was saved again
+    # since. An item or PRD edit has no such check, so undoing one here would write the
+    # old text over anyone's later edit.
+    thread = asst_svc.get_thread(db, action.thread_id)
+    if thread is None or thread.entity_type != "document":
+        raise HTTPException(409, "undo is for a chat edit of a spec draft; "
+                                 "an item or PRD change is not undone here")
     action, result = approval.revert(db, action_id, user_id=user.id)
     return {"status": action.status if action else "not_found", "result": result}

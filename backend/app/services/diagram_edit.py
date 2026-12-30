@@ -118,6 +118,23 @@ def plan_for(db: Session, entity_type: str, entity_id: str, args: dict | None) -
     return plan(text, args)
 
 
+def replaced_span(body: str, args: dict | None) -> tuple[int, int] | None:
+    """The characters of `body` a lang/source call would replace: the first closed block
+    of that lang. None when the call converts (a rewrite the server does from the block
+    itself) or adds a block where there is none."""
+    args = args or {}
+    if str(args.get("convert") or "").strip():
+        return None
+    lang = str(args.get("lang") or "").strip().lower()
+    closed = [f for f in _fences(body) if f.lang == lang and f.closed]
+    if not closed:
+        return None
+    lines = body.split("\n")
+    start = sum(len(ln) + 1 for ln in lines[:closed[0].start])
+    end = min(len(body), sum(len(ln) + 1 for ln in lines[:closed[0].end]))
+    return start, end
+
+
 def approved_refusal(db: Session, entity_type: str, entity_id: str) -> str | None:
     """Why a diagram on this entity must not change. None means it is not an approved PRD.
 

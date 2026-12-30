@@ -24,22 +24,27 @@ from app.services import diagram_edit
 from app.services import events as events_svc
 
 _REVERTIBLE = {"update_item", "update_prd", "grill_apply", "edit_diagram", "update_spec_draft"}  # prior_value can be re-applied
+_DRAFT_WRITES = ("update_spec_draft", "edit_diagram")  # the writes that change a spec draft's text
 
 
 def _ctx(db: Session, thread: AssistantThread, user_id: str, defer=None,
-         restoring: bool = False) -> at.ToolContext:
+         restoring: bool = False, reads: set[str] | None = None) -> at.ToolContext:
     return at.ToolContext(db=db, user_id=user_id, project_id=thread.project_id,
                           entity_type=thread.entity_type, entity_id=thread.entity_id,
-                          thread_id=thread.id, defer=defer, restoring=restoring)
+                          thread_id=thread.id, defer=defer, restoring=restoring, reads=reads)
 
 
 def process_call(
-    db: Session, thread: AssistantThread, user_id: str, call: ToolCall
+    db: Session, thread: AssistantThread, user_id: str, call: ToolCall,
+    reads: set[str] | None = None,
 ) -> tuple[ToolResult, AssistantProposedAction | None]:
     """Route one tool call for the assistant loop: reads execute immediately; writes stage
     a pending proposal. Returns (result-fed-back-to-model, proposed action or None). The
-    SSE surface uses the returned action to emit a `proposed_action` event."""
-    ctx = _ctx(db, thread, user_id)
+    SSE surface uses the returned action to emit a `proposed_action` event.
+
+    `reads` is one turn's record of the draft sections the model read in full. The caller
+    keeps one set for the whole turn, so a read and the edit that follows it share it."""
+    ctx = _ctx(db, thread, user_id, reads=reads)
     kind = at.tool_kind(call.name)
     if kind is None:
         return ToolResult(id=call.id, content=f"unknown tool: {call.name}", is_error=True), None
@@ -56,7 +61,17 @@ def process_call(
     missing = _document_missing(db, thread)
     if missing:
         return ToolResult(id=call.id, content=missing, is_error=True), None
-    if call.name == "edit_diagram":
+    if thread.entity_type == "document" and call.name in _DRAFT_WRITES:
+        # A draft write is staged with a fingerprint of the text it replaces. It is refused
+        # here when the model was not shown that text, and at apply when the text has
+        # changed since. `seen` is the server's: one sent by the model is dropped.
+        args = {k: v for k, v in (call.input or {}).items() if k != "seen"}
+        try:
+            args["seen"] = at.draft_edit_seen(ctx, call.name, args)
+        except ValueError as e:
+            return ToolResult(id=call.id, content=str(e), is_error=True), None
+        call = ToolCall(id=call.id, name=call.name, input=args)
+    elif call.name == "edit_diagram":
         problem = diagram_edit.refusal(db, thread.entity_type, thread.entity_id, call.input or {})
         if problem:
             return ToolResult(id=call.id, content=problem, is_error=True), None
@@ -67,8 +82,10 @@ def process_call(
 def executor(db: Session, thread: AssistantThread, user_id: str):
     """The `execute` callback for run_tool_loop (non-streaming callers): reads execute,
     writes stage. SSE callers use process_call directly to surface proposals."""
+    reads: set[str] = set()  # one loop is one turn
+
     def execute(call: ToolCall) -> ToolResult:
-        return process_call(db, thread, user_id, call)[0]
+        return process_call(db, thread, user_id, call, reads)[0]
 
     return execute
 
@@ -249,7 +266,9 @@ def _summarize(thread: AssistantThread, call: ToolCall) -> str:
         changes = ", ".join(f"{k}={v!r}" for k, v in args.items())
         return f"Update {thread.entity_id}: {changes}"
     if call.name == "update_spec_draft":
-        return f"Update spec draft {thread.entity_id}: text"
+        heading = args.get("heading")
+        part = f"the {heading.strip()} section" if isinstance(heading, str) and heading.strip() else "the whole text"
+        return f"Update spec draft {thread.entity_id}: {part}"
     if call.name == "update_prd":
         return f"Update PRD {thread.entity_id}: {', '.join(args)}"
     if call.name == "create_item":

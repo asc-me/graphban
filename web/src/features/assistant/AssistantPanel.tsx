@@ -38,6 +38,15 @@ function fence(lang: string, source: string): string {
 
 /** A diagram proposal is an approve/reject card with the drawing before, the drawing after,
  *  and the text diff. A missing field is said, not drawn as a blank diagram. */
+/** The chat writes that change a spec draft's text. Only these can be undone, and only on
+ *  a spec draft: the server refuses a draft undo when the draft was saved again since. An
+ *  item or PRD edit has no such check, so its card has no Undo (GRPH-3389). */
+const DRAFT_WRITES = new Set(["update_spec_draft", "edit_diagram"]);
+
+function canUndo(entityType: "item" | "prd" | "document", a: ProposedAction): boolean {
+  return entityType === "document" && a.status === "applied" && DRAFT_WRITES.has(a.tool);
+}
+
 function isDiagramProposal(a: ProposedAction): boolean {
   return a.tool === "edit_diagram" || a.before !== undefined || a.after !== undefined || a.diff !== undefined;
 }
@@ -283,7 +292,7 @@ export function AssistantPanel({
                   ) : (
                     <div className="mt-1.5 flex items-center gap-2">
                       <div className="font-mono text-[10px] uppercase tracking-wide text-faint">{a.status}</div>
-                      {a.status === "applied" && (
+                      {canUndo(entityType, a) && (
                         <button onClick={() => undo(mi, pi)} data-testid="proposal-undo"
                           className="rounded-lg border border-control px-2 py-1 text-[11.5px] text-muted hover:text-ink">
                           Undo

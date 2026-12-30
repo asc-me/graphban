@@ -990,7 +990,7 @@ run until someone applies it.
 | GET | `/api/assistant/providers` | JWT | The model picker's catalog for this project |
 | POST | `/api/assistant/actions/{id}/apply` | JWT (write) | Execute one staged write and record the prior value |
 | POST | `/api/assistant/actions/{id}/reject` | JWT (write) | Discard a staged write. Nothing was mutated |
-| POST | `/api/assistant/actions/{id}/revert` | JWT (write) | Undo an applied write by restoring the captured prior value |
+| POST | `/api/assistant/actions/{id}/revert` | JWT (write) | Undo an applied chat edit of a spec draft by restoring the text from before it. Refused when the draft was saved again since. 409 for an item or PRD thread |
 
 ## Organizations (hosted only)
 
