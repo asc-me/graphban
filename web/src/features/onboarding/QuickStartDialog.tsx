@@ -1368,6 +1368,9 @@ function ModelStep({
   const [result, setResult] = React.useState<{ status: SetupStatus; text: string } | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
+  // saveModelCredential inserts a row on every call. Remember the input that already
+  // stored so Next does not insert it again; an edit no longer matches.
+  const savedInput = React.useRef<{ claude: string; ollama: string }>({ claude: "", ollama: "" });
 
   React.useEffect(() => {
     const first: ModelChoice[] = defaultChoice ? [DEFAULT_CHOICE] : [];
@@ -1398,6 +1401,8 @@ function ModelStep({
     setResult({ status: "pending", text: kind === "ollama" ? "Probing…" : "Testing…" });
     try {
       const created = await saveModelCredential(projectId, kind, body);
+      if (kind === "anthropic") savedInput.current.claude = body.api_key ?? "";
+      else savedInput.current.ollama = body.base_url ?? "";
       await refreshModel();
       if (created.state === "valid") {
         setResult({ status: "done", text: "Answered. Saved and set for this project." });
@@ -1425,13 +1430,20 @@ function ModelStep({
   async function next() {
     setError("");
     // A key or address typed but not yet saved must not be dropped by Next.
+    // Test call and Probe already stored this input; saving it again inserts another row.
     if (choice === "claude" && claudeKey.trim()) {
-      if (!(await save("anthropic", { api_key: claudeKey.trim() }))) return;
+      const key = claudeKey.trim();
+      if (savedInput.current.claude !== key) {
+        if (!(await save("anthropic", { api_key: key }))) return;
+      }
       onDone();
       return;
     }
     if (choice === "ollama" && ollamaUrl.trim() && ollamaUrl !== ollamaDefault) {
-      if (!(await save("ollama", { base_url: normalizeAddress(ollamaUrl) }))) return;
+      const url = normalizeAddress(ollamaUrl);
+      if (savedInput.current.ollama !== url) {
+        if (!(await save("ollama", { base_url: url }))) return;
+      }
       onDone();
       return;
     }

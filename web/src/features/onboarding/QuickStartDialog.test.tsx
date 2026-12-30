@@ -890,6 +890,90 @@ describe("step ① posture check (GRPH-1365)", () => {
       );
     });
 
+    it("GRPH-3366: Test call then Next stores the key once", async () => {
+      srv.posture = GOOD;
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.createCredential).mockClear();
+      await toClaudeCard();
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText("Anthropic API key"), "sk-ant-typed");
+      await user.click(screen.getByRole("button", { name: "Test call" }));
+      expect(await screen.findByText(/Answered\. Saved and set/)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await waitFor(() => expect(screen.queryByLabelText("Anthropic API key")).not.toBeInTheDocument());
+      expect(api.createCredential).toHaveBeenCalledTimes(1);
+      expect(api.createCredential).toHaveBeenCalledWith("core", expect.objectContaining({ api_key: "sk-ant-typed" }));
+    });
+
+    it("GRPH-3366: an edit after Test call is what Next stores", async () => {
+      srv.posture = GOOD;
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.createCredential).mockClear();
+      await toClaudeCard();
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText("Anthropic API key"), "sk-ant-typed");
+      await user.click(screen.getByRole("button", { name: "Test call" }));
+      expect(await screen.findByText(/Answered\. Saved and set/)).toBeInTheDocument();
+      await user.type(screen.getByLabelText("Anthropic API key"), "-v2");
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await waitFor(() => expect(screen.queryByLabelText("Anthropic API key")).not.toBeInTheDocument());
+      expect(api.createCredential).toHaveBeenCalledTimes(2);
+      expect(api.createCredential).toHaveBeenLastCalledWith(
+        "core",
+        expect.objectContaining({ api_key: "sk-ant-typed-v2" }),
+      );
+    });
+
+    async function toOllamaCard() {
+      const user = await toProjectStep();
+      await user.click(screen.getByRole("checkbox", { name: /workspace I want agents/ }));
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await screen.findByRole("heading", { name: "Pick a model" });
+      await user.click(screen.getByRole("radio", { name: /Ollama/ }));
+      await screen.findByLabelText("Ollama URL");
+      return user;
+    }
+
+    it("GRPH-3366: Probe then Next stores a custom Ollama URL once", async () => {
+      srv.posture = GOOD;
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.createCredential).mockClear();
+      const user = await toOllamaCard();
+      const url = screen.getByLabelText("Ollama URL");
+      await user.clear(url);
+      await user.type(url, "http://gpu-box:11434");
+      await user.click(screen.getByRole("button", { name: "Probe" }));
+      expect(await screen.findByText(/Answered\. Saved and set/)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await waitFor(() => expect(screen.queryByLabelText("Ollama URL")).not.toBeInTheDocument());
+      expect(api.createCredential).toHaveBeenCalledTimes(1);
+      expect(api.createCredential).toHaveBeenCalledWith(
+        "core",
+        expect.objectContaining({ kind: "ollama", base_url: "http://gpu-box:11434" }),
+      );
+    });
+
+    it("GRPH-3366: an edit after Probe is what Next stores", async () => {
+      srv.posture = GOOD;
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.createCredential).mockClear();
+      const user = await toOllamaCard();
+      const url = screen.getByLabelText("Ollama URL");
+      await user.clear(url);
+      await user.type(url, "http://gpu-box:11434");
+      await user.click(screen.getByRole("button", { name: "Probe" }));
+      expect(await screen.findByText(/Answered\. Saved and set/)).toBeInTheDocument();
+      await user.clear(screen.getByLabelText("Ollama URL"));
+      await user.type(screen.getByLabelText("Ollama URL"), "http://other-box:11434");
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await waitFor(() => expect(screen.queryByLabelText("Ollama URL")).not.toBeInTheDocument());
+      expect(api.createCredential).toHaveBeenCalledTimes(2);
+      expect(api.createCredential).toHaveBeenLastCalledWith(
+        "core",
+        expect.objectContaining({ kind: "ollama", base_url: "http://other-box:11434" }),
+      );
+    });
+
     it("warns when the key is unset", async () => {
       srv.posture = { ...GOOD, secret_encryption_key_set: false };
       await toClaudeCard();
