@@ -69,7 +69,8 @@ export const test = base.extend({
     console.log(
       `[harness page] ${testInfo.titlePath.join(" › ")}\n` +
         (lines.length
-          ? lines.map((line) => `  ${line}`).join("\n")
+          ? // Every line indented: gbfleet reads the block up to the first that is not (GRPH-3380).
+            lines.map((line) => `  ${line.replace(/\n/g, "\n    ")}`).join("\n")
           : "  no console errors, failed requests or unanswered requests"),
     );
   },
