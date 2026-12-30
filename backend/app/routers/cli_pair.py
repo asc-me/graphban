@@ -55,6 +55,9 @@ def token(body: RedeemIn, request: Request, db: Session = Depends(get_db)):
     _guard(request, "token")
     try:
         user = svc.redeem(db, device_code=body.device_code)
+    except svc.PairingSignedOut:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "your sign-ins were ended after you approved this pairing; pair again")
     except svc.InvalidPair:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "this sign-in code is invalid or has expired")
     if user is None:
