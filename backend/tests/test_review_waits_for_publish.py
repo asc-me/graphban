@@ -330,3 +330,50 @@ def test_a_failed_or_commitless_suite_green_does_not_release(client, key, db, pr
     assert hsvc.publish_pending(db, stored) is True
     _with_ci(db, item, _ci(stored.branch, commit=""))
     assert hsvc.publish_pending(db, stored) is True
+
+
+# --- GRPH-3412: "latest attempt" is by launch time, never by the random id ---------------
+
+def _attempts(client, key, db, *, older_published: bool, newer_published: bool,
+              older_id: str, newer_id: str, delegated: bool = True) -> str:
+    """An item in review with two launched attempts whose ids sort the opposite way to time."""
+    from datetime import timedelta as td
+    from app.models import Delegation
+
+    item = _in_review(client, key, db, supervised=False)
+    stored = db.get(Item, item)
+    who = _agent(client, key, "deleg")
+    now = datetime.now(timezone.utc)
+    for aid, age, published in ((older_id, 10, older_published), (newer_id, 1, newer_published)):
+        did = None
+        if delegated:
+            did = f"dg_{aid}"
+            db.add(Delegation(id=did, project_id=stored.project_id, item_id=item,
+                              delegated_by=who, lane="backend", requested_tier="cheap",
+                              created_at=now - td(hours=age)))
+            db.flush()
+        db.add(AttemptTelemetry(
+            id=aid, item_id=item, project_id=stored.project_id, delegation_id=did,
+            chosen_source="matrix", chosen_winner="gbagent:x",
+            reported_at=now - td(hours=age),
+            branch_published_at=now if published else None))
+    db.commit()
+    return item
+
+
+@pytest.mark.parametrize("delegated", [True, False])
+def test_a_published_newest_attempt_is_not_withheld_despite_a_higher_older_id(
+        client, key, db, delegated):
+    """Sabotage: restore `.order_by(AttemptTelemetry.id.desc())` and this fails."""
+    item = _attempts(client, key, db, older_published=False, newer_published=True,
+                     older_id="at_ffff", newer_id="at_0000", delegated=delegated)
+    assert hsvc.publish_pending(db, db.get(Item, item)) is False
+
+
+@pytest.mark.parametrize("delegated", [True, False])
+def test_an_unpublished_newest_attempt_is_withheld_despite_a_higher_older_id(
+        client, key, db, delegated):
+    """The other direction: an older published attempt must not hide a newer unpushed one."""
+    item = _attempts(client, key, db, older_published=True, newer_published=False,
+                     older_id="at_ffff", newer_id="at_0000", delegated=delegated)
+    assert hsvc.publish_pending(db, db.get(Item, item)) is True
