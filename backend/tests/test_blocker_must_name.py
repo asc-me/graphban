@@ -408,3 +408,38 @@ def test_a_gbfleet_hold_can_mark_blocked(client, auth, key, db):
     db.expire_all()
     row = db.get(Item, it["id"])
     assert row.status == "blocked" and row.blocker == text
+
+
+# --- GRPH-3410: a named person or the owner, and a decision with its owner ---
+
+_OWNER_STEPS = [
+    "Waiting on a decision by Dana, the project owner: whether to accept the auth spec as built.",
+    "Dana, the project owner, reads the auth spec and, if it is right, chooses \"Accept as built\".",
+    "Waiting on a decision by Dana, the project owner: Dana reads the auth spec and chooses "
+    "\"Accept as built\" on its page.",
+    "the owner reads the spec and chooses Accept as built",
+]
+
+
+@pytest.mark.parametrize("text", _OWNER_STEPS)
+def test_a_named_owner_step_is_accepted(client, key, auth, db, text):
+    it = _item(client, auth)
+    _ok(_mcp(client, key, "update_item", {"id": it["id"], "blocker": text}))
+    assert _blocker(db, it["id"]) == text
+
+
+@pytest.mark.parametrize("text", ["Waiting on the project owner", "waiting on a decision"])
+def test_an_owner_or_decision_with_no_step_is_still_refused(client, key, auth, db, text):
+    it = _item(client, auth)
+    e = _err(_mcp(client, key, "update_item", {"id": it["id"], "blocker": text}))
+    assert e["code"] == "conflict"
+    assert _blocker(db, it["id"]) == ""
+
+
+def test_only_its_own_key_says_it_cannot_wait_on_itself(client, key, auth, db):
+    it = _item(client, auth)
+    e = _err(_mcp(client, key, "update_item",
+                  {"id": it["id"], "blocker": f"needs {_key(db, it)} to land"}))
+    assert "cannot wait on itself" in e["message"]
+    assert "resolve to no item" not in e["message"]
+

@@ -2421,7 +2421,7 @@ _BLOCKER_KEY = re.compile(
 #: (`tagging.KIND_LETTER`), and an item's key has none, so `get_item_details` can only answer
 #: `not_found` for these. `PRD-10` is not one: `PRD` is also a legal project tag.
 _NOT_AN_ITEM_KEY = re.compile(r"-[RPAL]\d+\Z", re.IGNORECASE)
-_PERSON_OR_DECISION = re.compile(r"\b(?:person|human|decision)\b", re.IGNORECASE)
+_PERSON_OR_DECISION = re.compile(r"\b(?:person|human|owner|decision)\b", re.IGNORECASE)
 _BLOCKING_FIX_SUFFIX = ": blocking fix filed on this item"
 _WAIT_TAGS = frozenset({
     "wait:merge", "wait:decision", "wait:secret", "wait:access", "wait:deploy",

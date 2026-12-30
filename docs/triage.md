@@ -6,9 +6,14 @@ would collide with. Open it from the nav under Triage. It reasons over the curre
 ## Views and filters
 
 The page opens on **Needs you** — the rows a person can act on now: questions handed to a
-person, `wait:` tickets naming a person's step (merge, secret, access, deploy), untriaged
-requests, collisions and PRD link requests. A ticket blocked on other work, or with only a
-written reason, is not yours to act on: it is in **Waiting on other work**. A blocked ticket
+person, `wait:` tickets naming a person's step (merge, secret, access, deploy), blocked
+tickets with no unfinished dependency whose blocker names a person, a human or the owner
+(the next step is the blocker's own text), untriaged requests, collisions and PRD link
+requests. A blocker that only says "you", "your", "owner" or "people" stays in Waiting on
+other work. A ticket blocked on other work is in **Waiting on other work**; one with only a
+written reason that names neither a ticket nor a person is there too, showing that reason.
+A question nothing waits on, with no PRD or line of its own, is an **Other question** even
+while a drain runs. A blocked ticket
 with no recorded blocker, wait tag or unfinished dependency is in **No reason recorded**.
 **All** lists every row, including the answered decisions of the last day (receipts, counted
 in no view). Each view shows its count.

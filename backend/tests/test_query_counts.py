@@ -802,10 +802,25 @@ def test_dashboard_and_live_reads_are_flat_in_rows(client, auth, db, read):
            "shards": f"/api/memory/shards?project_id={proj}&limit=20",
            "rooms": f"/api/live/rooms?project_id={proj}"}[read]
     _grow_box(db, proj, 30)
+    # Triage names a collision only between tickets that can run now (GRPH-3400), and the
+    # small box has none of its own: seed one so both reads build the same collision row.
+    from app.models import Item
+    db.execute(Item.__table__.insert(), [
+        dict(id=f"{proj}-C{k}", project_id=proj, number=9000 + k, title=f"clash {k}",
+             status="next", touchpoints=["app/clash/x.py"], tags=[], evidence=[])
+        for k in range(2)])
+    db.commit()
     small, _ = _selects(db, client, auth, url)
     _grow_box(db, proj, 120, start=30)
     big, body = _selects(db, client, auth, url)
     assert len(big) == len(small), (len(small), len(big), big)
+    if read == "rooms":
+        # GRPH-3404: the unheld tickets are in the read the count was taken over, listed
+        # and capped, with their true totals beside them.
+        room = next(r for r in body["rooms"] if r["project_id"] == proj)
+        assert room["unheld"]["tickets"], "the fixture must reach the unheld read"
+        assert sum(t["total"] for t in room["unheld"]["totals"].values()) > len(
+            room["unheld"]["tickets"]) or len(room["unheld"]["tickets"]) > 1
     if read == "alerts":
         mine = [a for a in body["alerts"] if a["project"] == proj]
         assert len(mine) == 150, "the fixture must reach every alert"
