@@ -237,7 +237,8 @@ export function AutoUpdateSettings({ progressError = "", progress = null, via, c
   if (isError || !data || !draft) {
     return <p className="mt-4 text-[13px] text-fg-2">Could not read the auto-update settings.</p>;
   }
-  const locked = !data.available;
+  const callerMayChange = data.can_install === true;
+  const locked = !data.available || !callerMayChange;
   const failed = data.last_auto_install_outcome === "failed";
 
   async function onSave() {
@@ -328,7 +329,11 @@ export function AutoUpdateSettings({ progressError = "", progress = null, via, c
         <p className="mt-1 text-[12px] text-fg-2">Skipped: {data.last_auto_install_error}</p>
       ) : null}
       {locked ? (
-        <p className="text-[12px] text-muted">Auto-update is unavailable: {data.unavailable_reason}.</p>
+        <p className="text-[12px] text-muted">
+          {!callerMayChange && data.available
+            ? "Auto-update is unavailable: only a box admin can change auto-update (release.install_needs_box_admin)."
+            : `Auto-update is unavailable: ${data.unavailable_reason}.`}
+        </p>
       ) : null}
       {data.enabled ? (
         <dl className="mt-3 space-y-0.5 text-[12px] text-fg-2">

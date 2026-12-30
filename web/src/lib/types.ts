@@ -461,6 +461,8 @@ export interface UpdateCheck {
   via: "" | "compose" | "native";
   hosted: boolean;
   note: string;
+  /** This caller may start an install: a self-host box admin. Absent is not true. */
+  can_install?: boolean;
   /** Why the feed gave no answer (status code, timeout). Empty when it answered. */
   feed_error?: string;
   /** Will the installed rule pack load on `latest`? Null: no pack installed or no newer release.
@@ -540,6 +542,8 @@ export interface AutoUpdateWindow {
 export interface AutoUpdateStatus {
   available: boolean;
   unavailable_reason: string;
+  /** This caller may change auto-update: a self-host box admin. Absent is not true. */
+  can_install?: boolean;
   enabled: boolean;
   timezone: string;
   /** False until a PATCH has written `timezone` (GRPH-1302); "UTC" can be a real choice. */
