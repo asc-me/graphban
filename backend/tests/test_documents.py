@@ -1147,8 +1147,8 @@ def test_get_document_stack_strips_a_secret_like_value(db, pid, monkeypatch):
 
     real = stack_svc.topology
 
-    def leaky(session, project_id):
-        body = real(session, project_id)
+    def leaky(session, project_id, **kw):
+        body = real(session, project_id, **kw)
         if body.get("nodes"):
             body["nodes"][0].setdefault("facts", []).append({
                 "key": "note",
@@ -1157,8 +1157,8 @@ def test_get_document_stack_strips_a_secret_like_value(db, pid, monkeypatch):
             })
         return body
 
-    def leaky_label(session, project_id):
-        body = leaky(session, project_id)
+    def leaky_label(session, project_id, **kw):
+        body = leaky(session, project_id, **kw)
         if body.get("nodes"):
             # Markdown lists box labels, so an unscrubbed secret would show there.
             body["nodes"][0]["label"] = "sk-live-abcdefghijklmnopqrstuvwxyz"
@@ -3254,3 +3254,155 @@ def test_rest_start_flow_round_trip(client, auth, db, pid):
     db.expire_all()
     current = _history(db, pid, "product-map")[-1]
     assert current.id == idea["id"] and current.content_hash == idea["content_hash"]
+
+
+# ---- GRPH-3278: Stack snapshots ----
+
+
+def _fake_map(monkeypatch, *, live="up", edges=()):
+    from app.services import stack as stack_svc
+
+    doc = {"boxes": [{"id": "api", "label": "API", "kind": "service", "liveness": live},
+                     {"id": "db", "label": "DB", "kind": "database", "liveness": live}],
+           "connections": [{"from": "api", "to": "db", "protocol": "sql", "label": ""}
+                           for _ in edges],
+           "gaps": [], "freshness": "mapped", "commit": "abc123"}
+    monkeypatch.setattr(stack_svc, "export_map", lambda db, project_id, **_k: doc)
+
+
+def test_stack_snapshots_store_one_version_per_architecture(db, pid, monkeypatch):
+    """Unchanged map: one version. Liveness alone: none. New connection: the next."""
+    _fake_map(monkeypatch)
+    first = docs.snapshot_stack(db, pid, created_by=PERSON)
+    again = docs.snapshot_stack(db, pid, created_by=PERSON)
+    assert first["spec_version"] == "1.0" and again["id"] == first["id"]
+    _fake_map(monkeypatch, live="down")
+    assert docs.snapshot_stack(db, pid, created_by=PERSON)["id"] == first["id"]
+    _fake_map(monkeypatch, edges=[1])
+    third = docs.snapshot_stack(db, pid, created_by=PERSON)
+    assert third["spec_version"] == "2.0" and third["id"] != first["id"]
+    stored = list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))
+    assert len(stored) == 2
+
+
+def test_approving_a_prd_that_cites_the_stack_map_takes_a_snapshot(db, pid, monkeypatch):
+    _fake_map(monkeypatch)
+    _baselined(db, pid, title="Cites stack",
+               body=BODY + "\n\nRelies on @spec:stack for the topology.\n")
+    rows = list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))
+    assert [docs.spec_label(r) for r in rows] == ["1.0"]
+    _baselined(db, pid, title="Cites stack again",
+               body=BODY + "\n\nAlso @spec:stack.\n")
+    assert len(list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))) == 1
+
+
+def _stack_rows(db, pid):
+    return list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))
+
+
+def _fleet_write_key(db):
+    from app.models import ApiKey, User
+
+    owner = db.scalars(select(User)).first()
+    row = ApiKey(id="k_stack_snap", user_id=owner.id, project_id=None,
+                 name="stack-snap", prefix="gb_sk_snp1", hashed_key="x",
+                 scopes=["read", "write"], roles=[])
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_a_vendor_agent_coming_online_does_not_store_a_new_stack_version(db, pid):
+    """Real export_map: registering a vendor agent and taking it offline stores no new version."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services import fleet as fleet_svc
+    from app.services import stack as stack_svc
+
+    first = docs.snapshot_stack(db, pid, created_by=PERSON)
+    key = _fleet_write_key(db)
+    agent = fleet_svc.register_agent(
+        db, project_id=pid, api_key=key, label="vendor-snap",
+        capabilities={"vendor": "xai"})
+    db.commit()
+    live = stack_svc.export_map(db, pid)
+    assert any(b.get("id") == "vendor_agents" for b in live["boxes"])
+    assert docs.snapshot_stack(db, pid, created_by=PERSON)["id"] == first["id"]
+    agent.last_seen_at = datetime.now(timezone.utc) - timedelta(days=1)
+    db.commit()
+    gone = stack_svc.export_map(db, pid)
+    assert not any(b.get("id") == "vendor_agents" for b in gone["boxes"])
+    assert docs.snapshot_stack(db, pid, created_by=PERSON)["id"] == first["id"]
+    assert len(_stack_rows(db, pid)) == 1
+
+
+def test_approving_a_prd_still_lands_when_the_stack_map_cannot_be_built(db, pid, monkeypatch):
+    from app.services import stack as stack_svc
+
+    def boom(*_a, **_k):
+        raise RuntimeError("map unreadable")
+
+    monkeypatch.setattr(stack_svc, "export_map", boom)
+    prd = _baselined(db, pid, title="Cites stack unreadably",
+                     body=BODY + "\n\nRelies on @spec:stack.\n")
+    assert prd.status == "approved"
+    assert _stack_rows(db, pid) == []
+    # The session is usable after the failed snapshot.
+    assert docs.snapshot_stack.__name__ == "snapshot_stack"
+    db.flush()
+
+
+def test_snapshot_on_approval_does_not_commit_while_building_the_map(db, pid):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import Item
+    from app.services import fleet as fleet_svc
+    from app.services import items as items_svc
+
+    key = _fleet_write_key(db)
+    agent = fleet_svc.register_agent(
+        db, project_id=pid, api_key=key, label="offline-holder",
+        capabilities={"vendor": "xai"})
+    item = items_svc.create_item(db, title="held by offline", project_id=pid,
+                                 status="in_progress")
+    row = db.get(Item, item.id)
+    past = datetime.now(timezone.utc) - timedelta(days=1)
+    row.claimed_by = agent.id
+    row.claimed_at = past
+    row.status = "in_progress"
+    agent.last_seen_at = past
+    db.commit()
+
+    prd = prd_svc.create_prd(db, title="Cites stack commits", project_id=pid,
+                             body=BODY + "\n\n@spec:stack\n")
+    commits = []
+    real = db.commit
+
+    def counting():
+        commits.append(1)
+        return real()
+
+    db.commit = counting
+    try:
+        docs.snapshot_for_approval(db, prd)
+    finally:
+        db.commit = real
+    assert commits == []
+    db.flush()
+    assert len(_stack_rows(db, pid)) == 1
+    held = db.get(Item, item.id)
+    assert held.claimed_by == agent.id
+
+
+def test_approving_a_prd_that_cites_the_stack_map_by_own_tag_takes_a_snapshot(db, pid, monkeypatch):
+    from app.models import Project
+
+    _fake_map(monkeypatch)
+    tag = db.get(Project, pid).tag
+    _baselined(db, pid, title="Cites stack by tag",
+               body=BODY + f"\n\nRelies on @spec:{tag}/stack.\n")
+    assert [docs.spec_label(r) for r in _stack_rows(db, pid)] == ["1.0"]
