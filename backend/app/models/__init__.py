@@ -5775,6 +5775,10 @@ class PrdSpec(Base):
     # locked row it wrote, or the draft that matched its base. The PRD's drafts at or
     # below it are history, never a live draft again. 0: not recorded.
     settled_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # A Stack map pin whose snapshot could not be taken at approval (GRPH-3279): "stale"
+    # is the last snapshot, used because the map could not be refreshed; "none" is that no
+    # snapshot existed. Empty on every other row.
+    stack_state: Mapped[str] = mapped_column(String, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
