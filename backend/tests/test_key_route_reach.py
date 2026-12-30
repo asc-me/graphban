@@ -3,12 +3,20 @@
 Every route that accepts an API key is called with a read-only key made for one project,
 aimed at another project. Each call carries a body the route's schema accepts and path ids
 that exist in the other project, so a 422 or a missing-row 404 cannot stand in for the
-reach check. None may answer 2xx unless listed in `NOT_PROJECT_BOUND`. A route whose
-refusal happens before the reach check is listed in `CANNOT_REACH` with the reason.
+reach check. None may answer 2xx unless listed in `NOT_PROJECT_BOUND`, and a listed one
+may not name anything of the other project. A route whose refusal happens before the
+reach check is listed in `CANNOT_REACH` with the reason.
 A new route that takes a key and forgets the check fails here until it is fixed or listed.
+
+One body per route does not cover a route that picks what it does from a body field.
+`POST /api/fleet/observations` is that route: every `kind` it dispatches on is sent
+(`_observation_kinds`), the read among them (`seats`) included, and a new `kind` fails
+here until it is sent too.
 """
 from __future__ import annotations
 
+import inspect
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -111,6 +119,64 @@ REACH_MARKERS = (
     "write access on the project",
     "write access on the project is required",
 )
+
+
+#: `kind` values of `POST /api/fleet/observations` that read and store nothing. Each is
+#: sent once naming the other project's row and once naming a row nobody made, and the
+#: two answers must be the same: a 200 that explains the other project's row is a read of it.
+OBSERVATION_READS = {
+    "seats": (lambda ids: {"seats": [ids["enrolment"]]},
+              lambda ids: {"seats": ["WORKER-NOSUCH"]}),
+}
+
+#: `kind` values the route handles outside `OBSERVATION_KINDS`, that store.
+OBSERVATION_EXTRA_WRITES = ("lease", "pieces")
+
+
+def _observation_kinds():
+    """Every `kind` `record_observation` dispatches on, read from its source.
+
+    A `kind` added to the service and not to the lists above fails the inventory.
+    """
+    from app.services import fleet as fleet_svc
+
+    source = inspect.getsource(fleet_svc.record_observation)
+    named = set(re.findall(r'kind\s*(?:==|!=)\s*"(\w+)"', source))
+    for group in re.findall(r'kind\s+in\s+\(([^)]*)\)', source):
+        named |= set(re.findall(r'"(\w+)"', group))
+    return sorted(named | set(fleet_svc.OBSERVATION_KINDS))
+
+
+def _observation_answers(client, key, ids, *, reads=True):
+    """Send every observation `kind` about `ids`. Returns (leaks, missed, unlisted)."""
+    from app.services import fleet as fleet_svc
+
+    url, headers = "/api/fleet/observations", {"X-API-Key": key}
+    leaks, missed = [], []
+    known = (set(fleet_svc.OBSERVATION_KINDS) | set(OBSERVATION_EXTRA_WRITES)
+             | set(OBSERVATION_READS))
+    unlisted = sorted(set(_observation_kinds()) - known)
+    for kind in sorted(known - set(OBSERVATION_READS)):
+        r = client.post(url, headers=headers, json={
+            "kind": kind, "item_id": ids["item"], "branch": "gb/reach", "base": "abcdef1",
+            "url": "https://example.com/pr/1", "commit": "abcdef1", "reason": "reach",
+            "agent_id": "reach-agent", "outcome": "committed",
+            "rule_id": "build.generated_files", "pieces": []})
+        if 200 <= r.status_code < 300:
+            leaks.append(("POST", f"{url} kind={kind}", r.status_code, _detail(r)))
+        elif not _is_reach_refusal(r):
+            missed.append(("POST", f"{url} kind={kind}", r.status_code, _detail(r)))
+    for kind, (theirs, nobody) in sorted(OBSERVATION_READS.items()) if reads else ():
+        got = client.post(url, headers=headers, json={"kind": kind, **theirs(ids)})
+        blank = client.post(url, headers=headers, json={"kind": kind, **nobody(ids)})
+        if (got.status_code, got.text) != (blank.status_code, blank.text):
+            leaks.append(("POST", f"{url} kind={kind}", got.status_code, _detail(got)))
+    return leaks, missed, unlisted
+
+
+def _canaries(ids):
+    """Strings that only the other project's rows carry."""
+    return [str(ids[name]) for name in ("project", "item", "prd", "enrolment_id")]
 
 
 def _uses_key(dep) -> bool:
@@ -351,7 +417,9 @@ def _bind_wave_cut(key_id, seat_id, item_id, wave):
 @pytest.fixture()
 def two_projects(client, auth):
     a = client.post("/api/projects", json={"name": "Mine"}, headers=auth).json()["id"]
-    b = client.post("/api/projects", json={"name": "Theirs"}, headers=auth).json()["id"]
+    # Named so its id is a canary no instance-wide answer carries by accident.
+    b = client.post("/api/projects", json={"name": "Reach Theirs"},
+                    headers=auth).json()["id"]
     return a, b
 
 
@@ -431,6 +499,10 @@ def test_key_for_another_project_is_refused_everywhere(
         r = client.request(method, url, params=params or None, json=body,
                            headers={"X-API-Key": key})
         if pair in NOT_PROJECT_BOUND:
+            # It may answer, but not about the other project.
+            named = [c for c in _canaries(ids) if c in r.text]
+            if 200 <= r.status_code < 300 and named:
+                leaks.append((method, path, r.status_code, f"names {named}"))
             continue
         if 200 <= r.status_code < 300:
             leaks.append((method, path, r.status_code, _detail(r)))
@@ -443,6 +515,12 @@ def test_key_for_another_project_is_refused_everywhere(
             continue
         if not _is_reach_refusal(r):
             missed.append((method, path, r.status_code, _detail(r)))
+    kind_leaks, kind_missed, unlisted = _observation_answers(client, key, ids)
+    leaks += kind_leaks
+    missed += kind_missed
+    assert unlisted == [], (
+        "POST /api/fleet/observations dispatches on a kind this inventory does not send; "
+        f"add it to OBSERVATION_READS or OBSERVATION_EXTRA_WRITES: {unlisted}")
     listed = set(CANNOT_REACH)
     routes = set(_key_routes(app))
     stale = sorted(listed - routes)
@@ -549,6 +627,10 @@ def test_read_only_key_on_own_project_cannot_write(client, auth, two_projects, t
             continue
         if not _is_reach_refusal(r):
             missed.append((method, path, r.status_code, _detail(r)))
+    # Every storing `kind` of the observations route, not only the one body above.
+    kind_leaks, kind_missed, _unlisted = _observation_answers(client, key, ids, reads=False)
+    leaks += kind_leaks
+    missed += kind_missed
     assert read_writes == [], f"read-only GET issued a write: {read_writes}"
     assert leaks == [], f"read-only key stored something on its own project: {leaks}"
     assert vacuous == [], f"own-project write routes answered 422: {vacuous}"
@@ -586,7 +668,10 @@ def test_write_key_for_another_project_is_refused_on_writes(
             continue
         if not _is_reach_refusal(r):
             missed.append((method, path, r.status_code, _detail(r)))
-    assert leaks == [], f"write key for A stored on B: {leaks}"
+    kind_leaks, kind_missed, _unlisted = _observation_answers(client, key, ids)
+    leaks += kind_leaks
+    missed += kind_missed
+    assert leaks == [], f"write key for A stored on B, or read it: {leaks}"
     assert vacuous == [], f"write-key cross-project writes answered 422: {vacuous}"
     assert missed == [], (
         "write-key cross-project writes refused for a reason other than reach: "
