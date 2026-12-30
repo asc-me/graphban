@@ -579,7 +579,8 @@ def test_a_graphql_hold_does_not_stop_the_rest_pr_probe(monkeypatch, tmp_path: P
                         lambda argv, **_k: calls.append(list(argv))
                         or subprocess.CompletedProcess(argv, 0, "[]", ""))
     assert wt_mod.gh_can_read_prs(tmp_path) is True
-    assert calls == [["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"]]
+    assert [c for c in calls if c[0] == "gh"] == [
+        ["gh", "api", "--include", "repos/{owner}/{repo}/pulls?per_page=1"]]
 
 
 def test_a_probe_that_dies_on_the_limit_records_it(monkeypatch, tmp_path: Path):
@@ -628,7 +629,8 @@ def test_capability_cache_does_not_reprobe_github_while_held(monkeypatch, tmp_pa
     monkeypatch.setattr(github_rate, "wall_now", lambda: LATER)
     moments[0] = 100.0
     assert "gh" in cache.current()
-    assert calls == [["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"]]
+    assert [c for c in calls if c[0] == "gh"] == [
+        ["gh", "api", "--include", "repos/{owner}/{repo}/pulls?per_page=1"]]
 
 
 def test_the_loop_posts_the_notice_and_run_binds_the_budget():

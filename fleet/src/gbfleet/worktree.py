@@ -4587,27 +4587,49 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
         # GRPH-2874. No token from the holder: this host cannot read PRs as it, and does
         # not read them as the person.
         return False
+    from . import github_budget, github_etags
+    # GRPH-3409. An unchanged answer is a 304, which GitHub does not charge. The stored
+    # ETag is kept per login and repo; with no known login nothing is stored or sent.
+    endpoint = "repos/{owner}/{repo}/pulls?per_page=1"
+    stored = github_etags.load(repo, "probe:pulls") if github_etags.identity() else None
+    etag = stored.get("etag") if isinstance(stored, dict) else None
+    extra = ["-H", f"If-None-Match: {etag}"] if github_etags.usable_etag(etag) else []
     try:
         done = subprocess.run(
-            ["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"],
+            ["gh", "api", "--include", *extra, endpoint],
             cwd=str(repo), capture_output=True, text=True, timeout=timeout,
             env=github_token.env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    from . import github_budget
     github_rate.note(done, repo=repo)
-    github_budget.note_call(("api", "repos/{owner}/{repo}/pulls?per_page=1"))
+    github_budget.note_call(("api", endpoint))
     github_budget.note_result(done)
-    if done.returncode == 0:
+    status, headers, body, bare = github_budget._split_http(done.stdout or "")
+    if github_budget._not_modified(status, done):
         return True
-    text = f"{done.stderr or ''}\n{done.stdout or ''}"
+    if done.returncode == 0:
+        new_etag = headers.get("etag", "")
+        if github_etags.usable_etag(new_etag) and github_etags.identity():
+            github_etags.save(repo, "probe:pulls", {"etag": new_etag})
+        return True
+    # `--include` puts the status line and headers on stdout. Match only stderr and
+    # the body: a header such as `X-Ratelimit-Remaining: 4403` contains "403", and
+    # reading that as a refusal dropped a working `gh` on a transient 5xx (GRPH-3409).
+    said = body if not bare else (done.stdout or "")
+    text = f"{done.stderr or ''}\n{said}"
     if gh_not_authenticated(text):
         return False
     low = text.lower()
     if "rate limit" in low:
         # GRPH-3143. GitHub answers a spent allowance with a 403. That is not the 403 of a
         # repo this login may not read, and reading it as one dropped a working `gh`.
+        return None
+    if status in (403, 404):
+        return False
+    if status:
+        # 401 stays unread, as it was before `--include`. Any other parsed status
+        # (a 5xx, a timeout GitHub named) is a call that could not be made.
         return None
     if any(mark in low for mark in ("403", "404", "forbidden", "not found")):
         return False
