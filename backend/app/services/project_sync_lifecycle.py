@@ -327,6 +327,31 @@ def holders_on(mapping: SyncProject | None) -> bool:
             and mapping.reported_sync == EFFECTIVE_FULL)
 
 
+def details_may_go_out(mapping: SyncProject | None) -> bool:
+    """May host names, recommendations and arbiter status go to the console (GRPH-3438)?
+
+    True only when the project's sharing setting is on AND ``holders_on`` is true, so
+    sharing never widens what full sync allows.
+    """
+    return mapping is not None and bool(mapping.share_details) and holders_on(mapping)
+
+
+def set_share_details(db: Session, project_id: str, share: bool, *,
+                      user: User, now: datetime | None = None) -> dict:
+    """Turn detail sharing on or off. Box admin; same audit columns as a level change.
+    The sync level is not touched."""
+    _require_admin(db, user, "change detail sharing for")
+    mapping = db.get(SyncProject, project_id)
+    if mapping is None:
+        raise ValueError("a local-only project has no detail sharing to set")
+    mapping.share_details = bool(share)
+    _audit(mapping, user, _now(now))
+    enabled_by, enabled_at = mapping.enabled_by, mapping.enabled_at
+    db.commit()
+    return {"project_id": project_id, "share_details": mapping.share_details,
+            "enabled_by": enabled_by, "enabled_at": enabled_at}
+
+
 def held_parent_hash(db: Session, prd_id: str, project_id: str | None = None) -> str | None:
     """The console's protocol-2 version of ``prd_id``: the ``parent_hash`` a push sends.
 

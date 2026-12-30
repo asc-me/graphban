@@ -459,6 +459,7 @@ def _mapping_view(db: Session, local: list[dict] | None = None) -> list[dict]:
             # No default of false: a mapping this read did not measure is null.
             "backlog_full": extra.get("backlog_full"),
             "held_by": extra.get("held_by"),
+            "share_details": extra.get("share_details", False),
         })
     return out
 
@@ -517,6 +518,7 @@ def put_project_sync(project_id: str, body: ProjectSyncIn, background: Backgroun
             cloud_permission=body.cloud_permission, create_in_org=body.create_in_org,
             purge=body.purge, user=user, cloud_project_id=body.cloud_project_id,
             cloud_project_tag=body.cloud_project_tag, defer=background.add_task,
+            share_details=body.share_details,
         )
     except project_admin.TagTaken as e:
         return JSONResponse(

@@ -192,12 +192,21 @@ box is inside a console `Retry-After` (a 429, a timeout, or a 5xx). A 429
 records `last_push_result: unknown` and does not park the row.
 
 `PUT /api/sync/projects/{id}` body is `{sync_level?, cloud_permission?,
-create_in_org?, purge?, cloud_project_id?, cloud_project_tag?}`. `sync_level` is
+create_in_org?, purge?, cloud_project_id?, cloud_project_tag?, share_details?}`. `sync_level` is
 `sync`, `digests`, or `local`. `create_in_org` with no stored cloud id calls the
 console register. A `409` answers `{detail: tag_taken, owner_label}` and stores
 no mapping. A project that is already mapped keeps its mapping: create-in-org
 syncs to the cloud project it has, and a refusal changes nothing. `purge`
 defaults to true when leaving `sync`.
+
+`share_details` (GRPH-3438) is one yes/no per synced project: may this box share
+host names, recommendations and arbiter status with the console? Off for every
+row, existing and new. Only a signed-in box admin changes it (an API key or a
+project owner who is not a box admin gets 403 and nothing changes); the change
+records `enabled_by` / `enabled_at`. It adds to full sync and never changes the
+sync level. `project_sync_lifecycle.details_may_go_out(mapping)` is the one test
+senders call: true only when `share_details` is on AND `holders_on` is true.
+The project list returns `share_details` on every `local` and `mapping` row.
 
 `cloud_project_id` (with `sync_level` `sync` or `digests`, never with
 `create_in_org`) maps this one project to an existing cloud project. No other

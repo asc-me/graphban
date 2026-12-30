@@ -1474,6 +1474,8 @@ class ProjectSyncIn(BaseModel):
     #: no other project's mapping, unlike ``PUT /api/sync/projects``.
     cloud_project_id: str | None = None
     cloud_project_tag: str = ""
+    #: Share host names, recommendations and arbiter status with the console (GRPH-3438).
+    share_details: bool | None = None
 
 
 class SyncBudgetIn(BaseModel):
