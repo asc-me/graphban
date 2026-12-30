@@ -1690,7 +1690,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_document",
-        "description": "Document by id; slug stack current map, stack@1.0 a snapshot.",
+        "description": "Document by id; slug stack map, stack@1.0 snapshot, or spec slug[@1.0].",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "string"}, "slug": {"type": "string"}},
