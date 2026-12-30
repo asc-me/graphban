@@ -28,6 +28,22 @@ const OUTCOME_META = {
   unanswered: { icon: CircleDashed, color: "#8b949e", label: "open" },
 } as const;
 
+/** The three holds `completion` appends because no grill answer can clear them.
+ *  Same containment as `prds._is_acceptance_question`, plus the spec-lock sentence
+ *  from `documents.unlockable_drafts_hold`. A follow-up that only mentions
+ *  acceptance, per-run, `--line` or `--drain` is still answerable (GRPH-3372). */
+const ACCEPTANCE_HOLD =
+  "What is this PRD's acceptance list (an `## Acceptance` section with one list item " +
+  "per clause, each naming the section it accepts)?";
+const DRAIN_COST_HOLD =
+  "Which items does this per-cycle drain work read on a `--prd`, a `--line` and a " +
+  "`--drain` run, and how many calls does each cost per cycle?";
+const SPEC_LOCK_HOLD = "A system spec this PRD owns cannot be locked:";
+
+function needsPrdEdit(q: string): boolean {
+  return q.includes(ACCEPTANCE_HOLD) || q.includes(DRAIN_COST_HOLD) || q.includes(SPEC_LOCK_HOLD);
+}
+
 export function GrillProgress({ state, prdId }: { state: GrillState; prdId: string }) {
   const names = Object.keys(state.dimensions);
   const defer = useGrillDefer(prdId);
@@ -107,10 +123,31 @@ export function GrillProgress({ state, prdId }: { state: GrillState; prdId: stri
           )}
         </p>
       ) : (
+        <>
+        {state.outstanding.length === 0 && (state.outstanding_questions ?? []).length > 0 && (
+          <div data-testid="grill-holds" className="mt-2.5 rounded-[9px] border border-line-2 bg-surface-3/40 px-2.5 py-2">
+            <p className="mb-1 text-small font-medium text-fg-2">
+              Every area is settled, but approval is still held by:
+            </p>
+            <ul className="flex flex-col gap-1.5">
+              {(state.outstanding_questions ?? []).map((q) => (
+                <li key={q} className="text-small leading-snug text-fg-2">
+                  {q}
+                  {needsPrdEdit(q) && (
+                    <span className="ml-1 font-mono text-[10px] uppercase text-[#e0b34a]">
+                      edit the PRD — another answer will not clear this
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <p className="mt-2.5 text-small leading-snug text-faint">
           Approval is earned, not picked — Approved unlocks when every question has an
           answer the eval accepts.
         </p>
+        </>
       )}
     </div>
   );

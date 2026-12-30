@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   prdRenumbers: vi.fn(),
   specLibrary: vi.fn(),
   updatePrd: vi.fn(),
+  decomposePrd: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -41,6 +42,7 @@ vi.mock("@/lib/api", () => ({
     prdRenumbers: mocks.prdRenumbers,
     specLibrary: mocks.specLibrary,
     updatePrd: mocks.updatePrd,
+    decomposePrd: mocks.decomposePrd,
   },
 }));
 
@@ -254,5 +256,16 @@ describe("what cites this PRD (GRPH-3008)", () => {
     expect(mocks.updatePrd).toHaveBeenCalled();
     expect(notice).toHaveTextContent("Saved.");
     expect(within(notice).getByTestId("broken-citation")).toHaveTextContent("GRPH-P9 cites @prd:GRPH-P103#S1");
+  });
+});
+
+describe("Fill gaps failure (GRPH-3372)", () => {
+  it("shows the server's reason when the fill is refused", async () => {
+    await show("approved");
+    mocks.prdCoverage.mockResolvedValue({ ...coverage(), status: "approved", gaps: ["S3"] });
+    mocks.decomposePrd.mockRejectedValue(new Error("section S3 has no acceptance"));
+    await openTab("Coverage");
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Fill 1 gap/ }));
+    expect(await screen.findByTestId("fill-gaps-error")).toHaveTextContent("section S3 has no acceptance");
   });
 });
