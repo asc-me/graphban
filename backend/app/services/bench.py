@@ -60,7 +60,7 @@ def _identity(body: dict) -> dict:
     return out
 
 
-def open_run(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
+def open_run(db: Session, *, project_id: str, user_id: str, body: dict, asking_key=None) -> dict:
     """Create the scratch project and one bound seat per task. Source project untouched."""
     from app.models import Agent, BenchRun, Project
     from app.services import delegation as delegation_svc
@@ -69,6 +69,20 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
     from app.services import keys as keys_svc
     from app.services import projects as projects_svc
 
+    owner = (None, None, None)
+    if asking_key is not None:
+        # The run's key is bounded by the key that asked: its owner, its scopes, its end.
+        if asking_key.origin == "bench":
+            raise AttemptRefused("a bench run's key cannot open another bench run", status=403)
+        if "write" not in (asking_key.scopes or []):
+            raise AttemptRefused("opening a bench run needs the write scope", status=403)
+        from app.security import authz
+        if not authz.can_write(db, asking_key.user_id, project_id):
+            raise AttemptRefused("project not found", status=404)
+        try:
+            owner = fleet_svc._fleet_mint_owner(asking_key)
+        except ValueError as e:
+            raise AttemptRefused(str(e), status=403)
     ident = _identity(body)
     tasks = body.get("tasks")
     if not isinstance(tasks, list) or not (1 <= len(tasks) <= MAX_TASKS):
@@ -153,7 +167,13 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
     _row, api_key = apikey_svc.generate_api_key(
         db, user_id, f"bench run {run.id}", scopes=["read", "write"], project_id=scratch.id,
         expires_in_days=1, origin="bench", commit=False,
-        owner_kind="person", owner_id=user_id)
+        owner_kind=owner[0] or "person", owner_id=owner[1] or user_id, session_id=owner[2])
+    if asking_key is not None:
+        _row.minted_by_key_id = asking_key.id
+        ends = asking_key.expires_at
+        if ends is not None:
+            ends = ends if ends.tzinfo else ends.replace(tzinfo=timezone.utc)
+            _row.expires_at = min(_row.expires_at, ends)
     return {"id": run.id, "project_id": scratch.id, "source_project_id": project_id,
             **ident, "seats": [{k: v for k, v in s.items() if k != "_seat_id"} for s in seats],
             "api_key": api_key}

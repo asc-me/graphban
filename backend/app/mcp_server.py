@@ -5845,7 +5845,7 @@ def tool_bench(call: ToolCall) -> Any:
     try:
         if args.get("action") == "open_run":
             return bench_svc.open_run(db, project_id=pid, user_id=key.user_id,
-                                      body=args.get("body") or {})
+                                      body=args.get("body") or {}, asking_key=key)
         if args.get("action") == "post_result":
             return bench_svc.post_result(db, project_id=pid, body=args.get("body") or {})
         if args.get("action") == "get_suite":
