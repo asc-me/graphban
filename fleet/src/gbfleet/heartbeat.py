@@ -718,6 +718,7 @@ class DrainLeases:
         landed_branches: list[str] = []
         own_branches: list[tuple[str, str]] = []
         behind_branches: list[tuple[str, str]] = []
+        notes = []
         for branch, head, host, lapsed_at in branches:
             moved = self.moved(branch, head)
             if moved is None:
@@ -760,9 +761,13 @@ class DrainLeases:
                 reason = (f"host {host}'s branch {branch} moved after its cluster lease lapsed "
                           f"at {lapsed_at} (last reported {head or 'no commit'}); look at that "
                           "branch before this work is built again")
-                # The branch goes with the ask: the server holds only the items whose lease
-                # names it, not the whole cluster (GRPH-2677).
+                # Even a single requested row can carry a sibling's branch (GRPH-3452).
+                # Only an explicit ownership verdict lets us continue past this move.
                 held = self._ask(items, hold=True, reason=reason, branch=branch)
+                if (held and held.get("unowned") is True and held.get("held") is False
+                        and not held.get("held_by") and not held.get("blocked")):
+                    notes.append(f"the moved branch {branch} belongs to another item")
+                    continue
                 if held is not None and held.get("held"):
                     observe.emit("cluster_held_for_person", item=seed,
                                  detail=f"{seed}: held for a person: {reason}")
@@ -770,7 +775,6 @@ class DrainLeases:
         took = self._ask(items, takeover=True)
         if took is not None and took.get("granted"):
             self.held[seed] = items
-            notes = []
             if landed_branches:
                 notes.append(f"the moved branch {', '.join(landed_branches)} already landed "
                              "(PR merged, identical tree)")
@@ -829,7 +833,7 @@ class DrainLeases:
         if capabilities is not None and (push_absent or "push" in capabilities):
             self.note_capabilities(capabilities)
         running = [c for c in live if getattr(c, "running", False)]
-        rows: list[dict] = []
+        by_item: dict[str, dict] = {}
         dropped = False
         for seed in list(self.held):
             child = owners.get(seed)
@@ -840,11 +844,21 @@ class DrainLeases:
                 dropped = True
                 continue
             head = _worktree_head(child)
-            for item in self.held[seed]:
-                row = {"item": item, "branch": getattr(child, "branch", None) or None}
-                if head:
-                    row["head"] = head
-                rows.append(row)
+            held = self.held[seed]
+            for item in held:
+                # GRPH-3452. The child builds `seed` on its branch; the rest of the cluster is
+                # only kept from other hosts. A row naming the branch says "this item's work is
+                # on it", and a lapsed one is checked, or held for a person, on that word. So
+                # only the seated item's row carries the branch and head.
+                if item == seed or seed not in held:
+                    row = {"item": item, "branch": getattr(child, "branch", None) or None}
+                    if head:
+                        row["head"] = head
+                    by_item[item] = row
+                else:
+                    # Two seeds can hold one cluster. The seat's own row is the one posted.
+                    by_item.setdefault(item, {"item": item, "branch": None})
+        rows = list(by_item.values())
         # GRPH-2612. The page reads the posted summary. Open elapsed changes every cycle,
         # so the throttle key names items and path counts, not the seconds.
         posted = reservation_waits
