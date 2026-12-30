@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.models import AssistantProposedAction, AssistantThread, Item, Prd, utcnow
 from app.providers.toolcall import ToolCall, ToolResult
 from app.security import authz
+from app.services import assistant as asst
 from app.services import assistant_tools as at
 from app.services import diagram_edit
 from app.services import events as events_svc
@@ -38,6 +39,8 @@ def process_call(
     """Route one tool call for the assistant loop: reads execute immediately; writes stage
     a pending proposal. Returns (result-fed-back-to-model, proposed action or None). The
     SSE surface uses the returned action to emit a `proposed_action` event."""
+    if not asst.thread_entity_ok(db, thread):
+        return ToolResult(id=call.id, content="not found", is_error=True), None
     ctx = _ctx(db, thread, user_id)
     kind = at.tool_kind(call.name)
     if kind is None:
@@ -102,6 +105,8 @@ def apply(db: Session, action_id: str, *, user_id: str,
     if action.status != "pending":
         return action, f"already {action.status}"
     thread = db.get(AssistantThread, action.thread_id)
+    if thread is None or not asst.thread_entity_ok(db, thread):
+        return action, "not found"
     ctx = _ctx(db, thread, user_id, defer)
 
     prior = _capture_prior(db, ctx, action)  # snapshot BEFORE the change, for revert
@@ -143,6 +148,8 @@ def revert(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropo
     if action.tool not in _REVERTIBLE or not action.prior_value:
         return action, f"{action.tool} is not revertible"
     thread = db.get(AssistantThread, action.thread_id)
+    if thread is None or not asst.thread_entity_ok(db, thread):
+        return action, "not found"
     ctx = _ctx(db, thread, user_id)
     # grill_apply and edit_diagram rewrote the body; undo them with a plain field restore.
     if action.tool == "grill_apply":

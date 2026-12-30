@@ -15,6 +15,28 @@ from sqlalchemy.orm import Session
 from app.models import AssistantMessage, AssistantThread, Item, Prd, utcnow
 
 ENTITY_TYPES = ("item", "prd")
+# One loader per entity type: returns the entity's project_id, or None when it does not exist.
+# Every type in ENTITY_TYPES must have one (a test fails otherwise), so a new type cannot skip
+# the project check.
+_ENTITY_PROJECT = {
+    "item": lambda db, eid: (lambda e: e.project_id if e else None)(db.get(Item, eid)),
+    "prd": lambda db, eid: (lambda e: e.project_id if e else None)(db.get(Prd, eid)),
+}
+
+
+def entity_in_project(db: Session, entity_type: str, entity_id: str, project_id: str) -> bool:
+    """True only when the entity exists and belongs to `project_id`."""
+    loader = _ENTITY_PROJECT.get(entity_type)
+    if loader is None:
+        return False
+    owner = loader(db, entity_id)
+    return owner is not None and owner == project_id
+
+
+def thread_entity_ok(db: Session, thread: AssistantThread) -> bool:
+    return entity_in_project(db, thread.entity_type, thread.entity_id, thread.project_id)
+
+
 _CONTEXT_BUDGET = 6000  # chars — a stand-in token budget; trims oversized entity bodies
 
 
@@ -30,6 +52,8 @@ def create_thread(
 ) -> AssistantThread:
     if entity_type not in ENTITY_TYPES:
         raise ValueError(f"entity_type must be one of {ENTITY_TYPES}: {entity_type!r}")
+    if not entity_in_project(db, entity_type, entity_id, project_id):
+        raise LookupError("not found")
     thread = AssistantThread(
         id="th_" + uuid.uuid4().hex[:12],
         project_id=project_id,
@@ -116,6 +140,8 @@ def thread_context(db: Session, thread: AssistantThread) -> str:
     """Grounding for the assistant: the thread's entity (PRD body or item detail) plus its
     linked memory, trimmed to a budget. The tool-calling loop prepends this as context;
     AL-175 can extend it with linked code."""
+    if not thread_entity_ok(db, thread):
+        return "(entity not found)"
     if thread.entity_type == "prd":
         prd = db.get(Prd, thread.entity_id)
         if prd is None:

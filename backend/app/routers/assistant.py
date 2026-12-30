@@ -127,6 +127,8 @@ def create_thread(body: ThreadCreateIn, db: Session = Depends(get_db), user: Use
     try:
         t = asst_svc.create_thread(db, project_id=body.project_id, entity_type=body.entity_type,
                                    entity_id=body.entity_id, provider=provider, title=body.title)
+    except LookupError:
+        raise HTTPException(404, "not found")
     except ValueError as e:
         raise HTTPException(422, str(e))
     return _thread_out(t)
@@ -191,6 +193,8 @@ def send_message(thread_id: str, body: MessageIn, db: Session = Depends(get_db),
     if thread is None:
         raise HTTPException(404, "thread not found")
     authz.require_readable(db, user.id, thread.project_id)
+    if not asst_svc.thread_entity_ok(db, thread):
+        raise HTTPException(404, "not found")
 
     asst_svc.add_message(db, thread.id, role="user", content=body.message)
     db.refresh(thread)  # pick up the just-added message for context
@@ -278,6 +282,9 @@ def _action_or_404(db: Session, user: User, action_id: str) -> AssistantProposed
     if action is None:
         raise HTTPException(404, "proposed action not found")
     authz.require_writable(db, user.id, action.project_id, "item")
+    thread = asst_svc.get_thread(db, action.thread_id)
+    if thread is None or not asst_svc.thread_entity_ok(db, thread):
+        raise HTTPException(404, "proposed action not found")
     return action
 
 
