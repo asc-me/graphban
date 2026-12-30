@@ -1457,10 +1457,10 @@ def test_two_prds_drafting_from_1_0_first_takes_2_0_second_holds_then_rebases_to
     assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (3, 0)
     assert specs_svc.prd_facts(db, pid, second.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "1.0",
-         "version": "2.0", "live_version": "3.0", "behind": 1, "live": False}]
+         "version": "2.0", "live_version": "3.0", "behind": 1, "live": False, "version_state": "approved"}]
     assert specs_svc.prd_facts(db, pid, third.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "2.0",
-         "version": "3.0", "live_version": "3.0", "behind": 0, "live": False}]
+         "version": "3.0", "live_version": "3.0", "behind": 0, "live": False, "version_state": "approved"}]
 
 
 def test_a_prd_opens_a_draft_from_an_approved_spec_and_a_rebaseline_does_the_same(db, pid):
@@ -1494,7 +1494,7 @@ def test_approval_of_a_draft_identical_to_its_base_makes_no_version_and_records_
     first, locked = _locked_at_1_0(db, pid)
     assert specs_svc.prd_facts(db, pid, first.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": None,
-         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False}]
+         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False, "version_state": "approved"}]
     second = prd_svc.create_prd(db, title="No change", project_id=pid, body=BODY)
     same = _save_draft(db, pid, second, "## Flow\nv1", base="1.0")
     assert same["spec_version"] == "1.1" and same["status"] == docs.DRAFT
@@ -1506,7 +1506,7 @@ def test_approval_of_a_draft_identical_to_its_base_makes_no_version_and_records_
     assert [r for r in rows if r.status == docs.LOCKED] == [locked]
     assert specs_svc.prd_facts(db, pid, second.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "relies", "base": None,
-         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False}]
+         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False, "version_state": "approved"}]
 
 
 def test_withdrawing_one_prd_keeps_the_other_draft_and_never_reuses_its_number(db, pid):
@@ -1710,7 +1710,7 @@ def test_linking_a_third_prd_takes_only_the_idea_and_the_other_prd_locks_its_own
     assert newest.prd_id == a.id and newest.content_hash == da["content_hash"]
     assert specs_svc.prd_facts(db, pid, a.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "1.0",
-         "version": "2.0", "live_version": "2.0", "behind": 0, "live": False}]
+         "version": "2.0", "live_version": "2.0", "behind": 0, "live": False, "version_state": "approved"}]
     # C's adopted draft is still based on 1.0, so it holds C naming both versions.
     held = docs.unlockable_drafts(db, c)
     assert len(held) == 1 and "1.0" in held[0] and "2.0" in held[0]
@@ -1808,7 +1808,7 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     approve(db, same)
     assert prd_svc.get_prd(db, same.id).status == "approved"
     relies = [{"project": pid, "slug": "auth-flow", "relation": "relies", "base": None,
-                "version": "1.0", "live_version": "1.0", "behind": 0, "live": False}]
+                "version": "1.0", "live_version": "1.0", "behind": 0, "live": False, "version_state": "approved"}]
     assert specs_svc.prd_facts(db, pid, same.id)["specs"] == relies
 
     other = prd_svc.create_prd(db, title="Change", project_id=pid, body=BODY)
@@ -1840,7 +1840,7 @@ def test_a_no_change_approval_settles_its_draft_so_a_later_rebaseline_reapproves
     assert (newest.spec_major, newest.spec_minor) == (3, 0)
     assert specs_svc.prd_facts(db, pid, same.id)["specs"] == [
         {"project": pid, "slug": "auth-flow", "relation": "changes", "base": "2.0",
-         "version": "3.0", "live_version": "3.0", "behind": 0, "live": False}]
+         "version": "3.0", "live_version": "3.0", "behind": 0, "live": False, "version_state": "approved"}]
 
 
 def test_a_stale_save_is_refused_when_another_prd_s_draft_is_the_newest_row(db, pid):
@@ -3850,6 +3850,33 @@ def test_two_reopened_items_keep_the_flag_until_both_are_done(db, pid):
     assert _state(db, pid, "auth-flow", "1.0") == ("live", a.key)
     attest.complete(db, a.id)
     assert _state(db, pid, "auth-flow", "1.0") == ("live", "")
+
+
+def test_specs_for_prd_reports_the_produced_version_state(db, pid):
+    """GRPH-3388: `live` is whether `live_version` is live. `version_state` is the
+    state of the version this PRD recorded, so a later approved 2.0 is `approved`
+    while 1.0 is still live, then `live` when it goes live and 1.0 is `superseded`."""
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    first = next(e for e in docs.specs_for_prd(db, prd.id, pid) if e["slug"] == "auth-flow")
+    assert first["version"] == "1.0" and first["version_state"] == "approved"
+    attest.complete(db, _open_item(db, pid, prd, "one").id)
+    first = next(e for e in docs.specs_for_prd(db, prd.id, pid) if e["slug"] == "auth-flow")
+    assert first["version_state"] == "live" and first["live"] is True
+
+    prd2 = prd_svc.create_prd(db, title="Next", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd2, "## Flow\nnext", base="1.0")
+    approve(db, prd2)
+    second = next(e for e in docs.specs_for_prd(db, prd2.id, pid) if e["slug"] == "auth-flow")
+    assert second["version"] == "2.0" and second["live_version"] == "1.0"
+    assert second["live"] is True and second["version_state"] == "approved"
+    first = next(e for e in docs.specs_for_prd(db, prd.id, pid) if e["slug"] == "auth-flow")
+    assert first["version_state"] == "live"
+
+    attest.complete(db, _open_item(db, pid, prd2, "two").id)
+    second = next(e for e in docs.specs_for_prd(db, prd2.id, pid) if e["slug"] == "auth-flow")
+    first = next(e for e in docs.specs_for_prd(db, prd.id, pid) if e["slug"] == "auth-flow")
+    assert second["version_state"] == "live"
+    assert first["version_state"] == "superseded"
 
 
 def test_no_version_named_reads_the_live_one_not_a_newer_approved_one(db, pid):

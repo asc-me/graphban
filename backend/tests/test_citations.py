@@ -550,14 +550,14 @@ def test_approval_records_exact_versions_and_a_later_lock_moves_only_live_and_be
     before = _specs_by_slug(client, mcp_key, reader.id)
     assert before == {
         "auth-flow": {"project": "core", "slug": "auth-flow", "relation": "relies",
-                      "base": None, "version": "1.0", "live_version": "1.0", "behind": 0, "live": False},
+                      "base": None, "version": "1.0", "live_version": "1.0", "behind": 0, "live": False, "version_state": "approved"},
         "billing-flow": {"project": "core", "slug": "billing-flow", "relation": "changes",
-                         "base": None, "version": "1.0", "live_version": "1.0", "behind": 0, "live": False},
+                         "base": None, "version": "1.0", "live_version": "1.0", "behind": 0, "live": False, "version_state": "approved"},
     }
 
     _lock_spec(db, "auth-flow", "## Flow\nv2", base="1.0")
     after = _specs_by_slug(client, mcp_key, reader.id)
-    assert after["auth-flow"] == {**before["auth-flow"], "live_version": "2.0", "behind": 1, "live": False}
+    assert after["auth-flow"] == {**before["auth-flow"], "live_version": "2.0", "behind": 1, "live": False, "version_state": "approved"}
     assert after["billing-flow"] == before["billing-flow"]
 
 
@@ -575,11 +575,11 @@ def test_a_versionless_citation_pins_the_live_version_at_approval(client, mcp_ke
     approve(db, reader)
     before = _specs_by_slug(client, mcp_key, reader.id)["auth-flow"]
     assert before == {"project": "core", "slug": "auth-flow", "relation": "relies",
-                      "base": None, "version": "2.0", "live_version": "2.0", "behind": 0, "live": False}
+                      "base": None, "version": "2.0", "live_version": "2.0", "behind": 0, "live": False, "version_state": "approved"}
 
     _lock_spec(db, "auth-flow", "## Flow\nv3", base="2.0")
     after = _specs_by_slug(client, mcp_key, reader.id)["auth-flow"]
-    assert after == {**before, "live_version": "3.0", "behind": 1, "live": False}
+    assert after == {**before, "live_version": "3.0", "behind": 1, "live": False, "version_state": "approved"}
 
 
 def test_an_idea_or_unknown_version_pins_nothing_and_a_changed_spec_keeps_its_row(
@@ -604,7 +604,7 @@ def test_an_idea_or_unknown_version_pins_nothing_and_a_changed_spec_keeps_its_ro
     approve(db, reader)
     assert _specs_by_slug(client, mcp_key, reader.id) == {
         "auth-flow": {"project": "core", "slug": "auth-flow", "relation": "changes",
-                      "base": "1.0", "version": "2.0", "live_version": "2.0", "behind": 0, "live": False},
+                      "base": "1.0", "version": "2.0", "live_version": "2.0", "behind": 0, "live": False, "version_state": "approved"},
     }
 
 
@@ -721,7 +721,7 @@ def test_an_items_brief_carries_the_base_and_produced_version(client, mcp_key, d
     assert details["brief"]["specs"] == want
     assert details["specs"] == [{
         "project": "core", "slug": "auth-flow", "relation": "changes",
-        "base": "1.0", "version": "2.0", "live_version": "2.0", "behind": 0, "live": False}]
+        "base": "1.0", "version": "2.0", "live_version": "2.0", "behind": 0, "live": False, "version_state": "approved"}]
     assert "auth-flow 1.0 -> 2.0" in details["brief"]["text"]
 
 
@@ -786,16 +786,16 @@ def test_two_projects_sharing_a_stored_prd_id_keep_and_read_only_their_own_specs
     documents_svc.lock_prd_drafts(db, theirs)
     want_theirs = [
         {"project": web, "slug": "billing-flow", "relation": "changes", "base": None,
-         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False},
+         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False, "version_state": "approved"},
         {"project": web, "slug": "auth-flow", "relation": "relies", "base": None,
-         "version": "2.0", "live_version": "2.0", "behind": 0, "live": False},
+         "version": "2.0", "live_version": "2.0", "behind": 0, "live": False, "version_state": "approved"},
     ]
     assert documents_svc.specs_for_prd(db, SHARED, web) == want_theirs
     assert documents_svc.specs_for_prd(db, SHARED, "core") == []
 
     # Core approves, twice: each approval rewrites core's pins and nobody else's.
     want_ours = [{"project": "core", "slug": "auth-flow", "relation": "relies", "base": None,
-                  "version": "1.0", "live_version": "1.0", "behind": 0, "live": False}]
+                  "version": "1.0", "live_version": "1.0", "behind": 0, "live": False, "version_state": "approved"}]
     for _ in range(2):
         documents_svc.lock_prd_drafts(db, ours)
         assert documents_svc.specs_for_prd(db, SHARED, web) == want_theirs
@@ -876,9 +876,9 @@ def test_a_prd_that_changes_a_spec_and_cites_an_older_version_returns_both(
     approve(db, changer)
     want = [
         {"project": "core", "slug": "auth-flow", "relation": "changes", "base": "2.0",
-         "version": "3.0", "live_version": "3.0", "behind": 0, "live": False},
+         "version": "3.0", "live_version": "3.0", "behind": 0, "live": False, "version_state": "approved"},
         {"project": "core", "slug": "auth-flow", "relation": "relies", "base": None,
-         "version": "1.0", "live_version": "3.0", "behind": 2, "live": False},
+         "version": "1.0", "live_version": "3.0", "behind": 2, "live": False, "version_state": "approved"},
     ]
     assert _specs_list(client, mcp_key, changer.id) == want
     # Only 1.0 is stored as a pin: the change row already names 2.0 and 3.0.
@@ -960,7 +960,7 @@ def test_a_prd_relies_on_a_spec_in_a_linked_project(client, mcp_key, db):
     approve(db, reader)
     assert _specs_list(client, mcp_key, reader.id) == [
         {"project": "web", "slug": "auth-flow", "relation": "relies", "base": None,
-         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False}]
+         "version": "1.0", "live_version": "1.0", "behind": 0, "live": False, "version_state": "approved"}]
     # The citation itself resolves through the live link.
     rows = prds_svc.resolve_diagram_citations(db, "core", ["@spec:WA/auth-flow@1.0"])["citations"]
     assert rows[0]["status"] == "resolved", rows
@@ -969,7 +969,7 @@ def test_a_prd_relies_on_a_spec_in_a_linked_project(client, mcp_key, db):
     _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v2", base="1.0")
     assert _specs_list(client, mcp_key, reader.id) == [
         {"project": "web", "slug": "auth-flow", "relation": "relies", "base": None,
-         "version": "1.0", "live_version": "2.0", "behind": 1, "live": False}]
+         "version": "1.0", "live_version": "2.0", "behind": 1, "live": False, "version_state": "approved"}]
 
 
 def test_a_prd_cannot_own_a_draft_of_another_projects_spec(db):
@@ -1053,4 +1053,4 @@ def test_a_pin_whose_link_was_removed_keeps_its_version_and_reads_no_live_versio
     _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v2", base="1.0")
     assert _specs_list(client, mcp_key, reader.id) == [
         {"project": "web", "slug": "auth-flow", "relation": "relies", "base": None,
-         "version": "1.0", "live_version": None, "behind": 0, "live": False}]
+         "version": "1.0", "live_version": None, "behind": 0, "live": False, "version_state": ""}]
