@@ -26,9 +26,11 @@ was, and leaving issued tokens valid keeps whoever has them signed in.
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 import uuid
 from datetime import timedelta, timezone
+from typing import Callable
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -42,6 +44,8 @@ from app.services.email import send_email
 #: survive a user reading mail on another device. The invite TTL is measured in days for the
 #: opposite reason — an invite is an offer, and nobody is locked out while it sits unread.
 RESET_TTL_MINUTES = 30
+
+logger = logging.getLogger("graphban.password_reset")
 
 
 class InvalidReset(Exception):
@@ -68,7 +72,19 @@ def _aware(dt):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def request_reset(db: Session, *, email: str, base_url: str, ip: str = "") -> str | None:
+def deliver_reset_mail(to: str, subject: str, text: str) -> None:
+    """Send the reset mail. A failure is logged WITHOUT the message body, which holds the link."""
+    try:
+        sent = send_email(to, subject, text)
+    except Exception as exc:  # noqa: BLE001 — a mail failure must never surface to the caller
+        logger.error("password reset mail failed (%s)", type(exc).__name__)
+        return
+    if not sent:
+        logger.error("password reset mail was not delivered")
+
+
+def request_reset(db: Session, *, email: str, base_url: str, ip: str = "",
+                  deliver: Callable[[str, str, str], None] | None = None) -> str | None:
     """Mint a link and email it, or do nothing. Returns the token FOR TESTS ONLY.
 
     Returning the token is a deliberate compromise and worth naming: the alternative is a test
@@ -101,7 +117,7 @@ def request_reset(db: Session, *, email: str, base_url: str, ip: str = "") -> st
     db.commit()
 
     link = f"{base_url.rstrip('/')}/reset-password?token={token}"
-    send_email(
+    (deliver or deliver_reset_mail)(
         user.email,
         "Reset your Graphban password",
         f"Someone asked to reset the password for this account.\n\n{link}\n\n"
