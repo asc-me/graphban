@@ -227,6 +227,62 @@ describe("waiting on the arbiter", () => {
     const rows = within(screen.getByRole("listbox")).getAllByRole("option");
     expect(rows[0]).toHaveTextContent("GRPH-920");
   }, 10_000);
+
+  it("drops looking, and its answer controls, when a fresh read no longer has the question", async () => {
+    m.projectTriage.mockResolvedValueOnce(feed([looking])).mockResolvedValue(feed([]));
+    renderView();
+    await screen.findByTestId("arbiter-placeholder");
+    await waitFor(() => expect(m.projectTriage).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    await waitFor(() => expect(screen.queryByTestId("arbiter-placeholder")).toBeNull());
+    expect(screen.queryByRole("button", { name: /Postgres/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /SQLite/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Accept recommendation/ })).toBeNull();
+  }, 10_000);
+
+  it("opens a ticket whose answer was already saved without replaying looking", async () => {
+    const stale = question({ arbiter_working: { phase: "looking", model: "opus", harness: "claude" } }, "GRPH-921");
+    const saved = question({ rulings: [ruling] }, "GRPH-921");
+    m.projectTriage.mockResolvedValueOnce(feed([answered, stale])).mockResolvedValue(feed([answered, saved]));
+    renderView();
+    await screen.findByRole("button", { name: /Accept recommendation/ });
+    fireEvent.click(within(screen.getByRole("listbox")).getAllByRole("option")[1]);
+    expect(selectedRow()).toHaveTextContent("GRPH-921");
+    // The listed row still says looking. That read is from before the open, so it is not shown.
+    expect(screen.queryByTestId("arbiter-placeholder")).toBeNull();
+    expect(screen.queryByTestId("arbiter-typing")).toBeNull();
+    await screen.findByRole("button", { name: /Accept recommendation/ });
+    expect(screen.queryByTestId("arbiter-typing")).toBeNull();
+    // Opened with the answer already saved: the card is the whole answer, not the held playout height.
+    expect(screen.getByTestId("recommendation").className).not.toContain("h-64");
+    expect(screen.getByTestId("arbiter-heading")).toHaveTextContent("The arbiter recommends");
+    expect(screen.getByText("It is what the project already runs.")).toBeInTheDocument();
+  });
+
+  it("drops looking when the fresh row no longer carries a blocker decision", async () => {
+    const plain = { ...looking, decision: undefined } as TriageFeedRow;
+    m.projectTriage.mockResolvedValueOnce(feed([looking])).mockResolvedValue(feed([plain]));
+    renderView();
+    await screen.findByTestId("arbiter-placeholder");
+    await waitFor(() => expect(screen.queryByTestId("arbiter-placeholder")).toBeNull(), { timeout: 5000 });
+    expect(screen.queryByRole("button", { name: /Postgres/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /SQLite/ })).toBeNull();
+  }, 10_000);
+
+  it("plays out an answer that arrives after the ticket was opened on looking", async () => {
+    const stale = question({ arbiter_working: { phase: "looking", model: "opus", harness: "claude" } }, "GRPH-921");
+    const saved = question({ rulings: [ruling] }, "GRPH-921");
+    m.projectTriage
+      .mockResolvedValueOnce(feed([answered, stale]))
+      .mockResolvedValueOnce(feed([answered, stale]))
+      .mockResolvedValue(feed([answered, saved]));
+    renderView();
+    await screen.findByRole("button", { name: /Accept recommendation/ });
+    fireEvent.click(within(screen.getByRole("listbox")).getAllByRole("option")[1]);
+    await screen.findByTestId("arbiter-placeholder");
+    await screen.findByTestId("arbiter-typing", {}, { timeout: 8000 });
+    expect(accept()).toBeNull();
+    await screen.findByRole("button", { name: /Accept recommendation/ }, { timeout: 5000 });
+  }, 15_000);
 });
 
 describe("styles", () => {

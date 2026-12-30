@@ -54,6 +54,37 @@ const KIND_DOT: Record<string, string> = {
 };
 const kindText = (r: TriageFeedRow) => KIND_TEXT[r.kind] ?? "text-muted";
 const kindDot = (r: TriageFeedRow) => KIND_DOT[r.kind] ?? "bg-faint-2";
+
+/** A question the arbiter has not finished and has not handed back. */
+function questionUnresolved(row: TriageFeedRow | null | undefined): boolean {
+  const d = row?.kind === "blocker" ? row.decision : undefined;
+  return !!d && !d.rulings?.length && !d.arbiter_left_to_person;
+}
+
+function watchSettled(q: { isSuccess: boolean; isError: boolean; isFetching: boolean }): boolean {
+  return q.isSuccess || (q.isError && !q.isFetching);
+}
+
+/** The open ticket's decision from a newer read of the feed. The queue itself is left as listed.
+ *  A successful read that omits the row, or no longer carries a blocker decision, drops the old
+ *  one — keeping it would keep reporting the arbiter's previous status and leave its answer
+ *  controls live. A failed read stays on the listed decision: unread, not none. */
+function overlayDecision(
+  listed: TriageFeedRow | null,
+  watch: { isSuccess: boolean; dataUpdatedAt: number; data?: { rows: TriageFeedRow[] } },
+  feedUpdatedAt: number,
+  decisionPending: boolean,
+  openedLater: boolean,
+): TriageFeedRow | null {
+  if (!listed) return listed;
+  if (decisionPending && listed.kind === "blocker") return { ...listed, decision: undefined };
+  if (listed.kind !== "blocker" || !listed.decision) return listed;
+  if (!watch.isSuccess || (watch.dataUpdatedAt <= feedUpdatedAt && !openedLater)) return listed;
+  const fresh = watch.data?.rows.find((r) => r.id === listed.id);
+  if (fresh?.kind === "blocker" && fresh.decision) return { ...listed, decision: fresh.decision };
+  return { ...listed, decision: undefined };
+}
+
 const kindWord = (r: TriageFeedRow) =>
   r.kind === "prd_link" ? "PRD link" : r.kind[0].toUpperCase() + r.kind.slice(1);
 
@@ -198,27 +229,54 @@ export function TriageView() {
     && !(feedQ.data.rows).some((r) => r.id === linked || ((r.kind === "blocker" || r.kind === "answered") && r.blocks?.id === linked));
   // A linked key that is not in the feed selects nothing: never a different row (GRPH-1606).
   const listed = shown.find((r) => r.id === resolvedSel) ?? (linkMissing ? null : (shown[0] ?? null));
-  // While the open question waits on the arbiter, re-read it: often while it works (GRPH-3353).
+  // The ticket the page opens on takes the feed just read. A later open of a question that
+  // is still unanswered re-reads before that row is shown: the feed is not polled, so the
+  // listed decision can still say the arbiter is looking after the answer was saved. That
+  // re-read is the initial one (the whole answer, no playout). A read that arrives after
+  // it, while the ticket stays open, is the arrival that plays out (GRPH-3353).
+  const shownId = listed?.id ?? null;
+  const [openGate, setOpenGate] = useState<{ id: string | null; pending: boolean; gen: number }>(
+    { id: null, pending: false, gen: 0 },
+  );
+  if (shownId !== openGate.id) {
+    const first = openGate.id === null;
+    const unresolved = questionUnresolved(listed);
+    setOpenGate({
+      id: shownId,
+      pending: !first && unresolved,
+      gen: first || !unresolved ? openGate.gen : openGate.gen + 1,
+    });
+  }
+  const listedDecision = listed?.kind === "blocker" ? listed.decision : undefined;
+  const decisionPending = openGate.pending && questionUnresolved(listed) && openGate.id === shownId;
+  // While the open question waits, re-read it: often while the arbiter works. A pending open
+  // uses its own interval on this render, so the read is not left until the steady watch arms.
   const [watchEvery, setWatchEvery] = useState<number | false>(false);
-  const watchQ = useTriageWatch(projectId, watchEvery, { data: feedQ.data, updatedAt: feedQ.dataUpdatedAt });
-  const sel = useMemo(() => {
-    if (listed?.kind !== "blocker" || !listed.decision || watchQ.dataUpdatedAt <= feedQ.dataUpdatedAt) return listed;
-    const fresh = watchQ.data?.rows.find((r) => r.id === listed.id);
-    // Only the decision: the rest of the row, and the queue, stay as they were read.
-    return fresh?.kind === "blocker" && fresh.decision ? { ...listed, decision: fresh.decision } : listed;
-  }, [listed, watchQ.data, watchQ.dataUpdatedAt, feedQ.dataUpdatedAt]);
-  const waitingOn = sel?.kind === "blocker" && sel.decision
+  const openInterval = !decisionPending ? false : listedDecision?.arbiter_working ? 2000 : 10_000;
+  const watchQ = useTriageWatch(
+    projectId, openInterval || watchEvery, { data: feedQ.data, updatedAt: feedQ.dataUpdatedAt }, openGate.gen,
+  );
+  if (shownId === openGate.id && openGate.pending && (!questionUnresolved(listed) || watchSettled(watchQ))) {
+    setOpenGate((g) => (g.pending && g.id === shownId ? { ...g, pending: false } : g));
+  }
+  const sel = useMemo(
+    () => overlayDecision(listed, watchQ, feedQ.dataUpdatedAt, decisionPending, openGate.gen > 0),
+    [listed, watchQ.isSuccess, watchQ.data, watchQ.dataUpdatedAt, feedQ.dataUpdatedAt, decisionPending, openGate.gen],
+  );
+  const waitingOn = !decisionPending && sel?.kind === "blocker" && sel.decision
     && !sel.decision.rulings?.length && !sel.decision.arbiter_left_to_person ? sel.decision : null;
-  const nextWatch = !waitingOn ? false : waitingOn.arbiter_working ? 2000 : 10_000;
+  const nextWatch = decisionPending
+    ? openInterval
+    : (!waitingOn ? false : waitingOn.arbiter_working ? 2000 : 10_000);
   useEffect(() => { setWatchEvery(nextWatch); }, [nextWatch]);
   // The create-the-line notice belongs to the row it was raised on.
   const selRowId = sel?.id ?? null;
   useEffect(() => { setNotice(null); setAsking(null); }, [selRowId]);
   const actions = useMemo(
-    () => (sel ? actionsFor(sel, projectId, line) : [])
+    () => (decisionPending || !sel ? [] : actionsFor(sel, projectId, line))
       // Accept waits for the typed-out answer to finish, the key as well as the button.
       .filter((a) => !(a.acceptsRuling && playing === sel?.id)),
-    [sel, projectId, line, playing],
+    [decisionPending, sel, projectId, line, playing],
   );
 
   // An answer or an undo moves the agreement numbers too; a closed panel has no
@@ -688,10 +746,14 @@ export function TriageView() {
 
         {sel && (
           <div className="max-h-full min-h-0 overflow-y-auto overflow-x-hidden rounded-[13px] border border-line bg-surface">
-            <TriageDetail row={sel} actions={actions} onAction={trigger}
-              leaving={leaving[sel.id]?.mode} onPlaying={setPlaying}
-              onAnswerText={(t) => void run(answerTextAction(sel, t))}
-              onOpenRow={(id) => { setTab("all"); setFilters(NO_FILTERS); setSelId(id); }} />
+            {decisionPending ? (
+              <p data-testid="decision-refresh" className="px-4 py-5 text-small text-muted">Reading this question…</p>
+            ) : (
+              <TriageDetail row={sel} actions={actions} onAction={trigger}
+                leaving={leaving[sel.id]?.mode} onPlaying={setPlaying}
+                onAnswerText={(t) => void run(answerTextAction(sel, t))}
+                onOpenRow={(id) => { setTab("all"); setFilters(NO_FILTERS); setSelId(id); }} />
+            )}
           </div>
         )}
       </div>
