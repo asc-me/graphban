@@ -2368,7 +2368,9 @@ def _scope_rebaseline_decisions(db: Session, prd: Prd, graded: dict,
     scope = rebaseline_scope(db, prd)
     if not scope or not answer_turns:
         return graded
-    body_words = f" {_words(prd.body)} "
+    # Folded means written down: the body or a current spec draft (GRPH-3266).
+    # Scope still reads the PRD sections the correction touches.
+    body_words = grill_absorb_words(db, prd)
     if not all(answer_in_body(t.text, body_words) for t in answer_turns):
         return graded
     bodies = section_bodies(prd.body or "")
@@ -2429,7 +2431,7 @@ def _close_folded_decisions(db: Session, prd: Prd, graded: dict,
                    else (graded.get(other) or {}).get("outcome", existing.get(other)))
         if outcome not in ("resolved", "deferred"):
             return graded
-    body_words = f" {_words(prd.body)} "
+    body_words = grill_absorb_words(db, prd)
     if not all(answer_in_body(t.text, body_words) for t in answer_turns):
         return graded
     if unanswered_round_questions(db, prd.id):
@@ -4537,6 +4539,16 @@ def _words(text: str | None) -> str:
     return " ".join(_WORD.findall((text or "").lower()))
 
 
+def grill_absorb_words(db: Session, prd: Prd) -> str:
+    """Words a grill answer may be folded into: the PRD body and the current draft of
+    every spec the PRD changes (GRPH-3266). Settled drafts are history and are not in
+    `grill_specs`, so they do not count. An edit to the draft answers a question the
+    same way an edit to the body does."""
+    parts = [prd.body or ""]
+    parts += [spec.get("text") or "" for spec in grill_specs(db, prd)]
+    return f" {_words(' '.join(parts))} "
+
+
 def answer_in_body(answer: str | None, body_words: str) -> bool:
     """Whether every sentence of `answer` appears, word for word, in the body (GRPH-1516).
 
@@ -4565,7 +4577,8 @@ def missing_sentences(answer: str | None, body_words: str) -> list[str]:
 
 def unfolded_answers(db: Session, prd: Prd) -> list[dict]:
     """This interrogation's answers that fail `answer_in_body`, numbered as the grader
-    numbers them, each with the sentences the body is missing (GRPH-2802).
+    numbers them, each with the sentences the body and current spec drafts are missing
+    (GRPH-2802, GRPH-3266).
 
     These are what hold the folded-answers exit (GRPH-2245) and the rebaseline exit
     (GRPH-2131) shut. `grill_absorption` only orders edits against answers, so a body
@@ -4575,7 +4588,7 @@ def unfolded_answers(db: Session, prd: Prd) -> list[dict]:
                                project_id=prd.project_id)
         if t.role == "user" and (t.text or "").strip()
     ]
-    body_words = f" {_words(prd.body)} "
+    body_words = grill_absorb_words(db, prd)
     out = []
     for n, t in enumerate(turns, 1):
         missing = missing_sentences(t.text, body_words)
@@ -4626,8 +4639,9 @@ def grill_absorption(db: Session, prd_id: str, *, project_id: str | None = None)
     # failed every real fold: the section says `**Wire path** is \`/v1/systemone\`` where the
     # answer said "Wire path is /v1/systemone", or restates the answer's two sentences in
     # two places. So case, whitespace, punctuation and markdown marks are ignored, and each
-    # sentence of the answer has to appear in the body on its own.
-    body_words = f" {_words(prd.body)} "
+    # sentence of the answer has to appear in the body or a current spec draft on its own
+    # (GRPH-3266). Settled drafts do not count.
+    body_words = grill_absorb_words(db, prd)
 
     def _in_body(t):
         return answer_in_body(getattr(t, "text", None), body_words)
