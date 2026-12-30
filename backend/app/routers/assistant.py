@@ -259,6 +259,10 @@ def send_message(thread_id: str, body: MessageIn, db: Session = Depends(get_db),
                                 ev.update(card)
                             else:
                                 ev["diff"] = card
+                        else:
+                            text_diff = approval.text_diff_for(db, thread, action)
+                            if text_diff is not None:
+                                ev["text_diff"] = text_diff
                         proposals.append(ev)
                         yield _sse("proposed_action", json.dumps(ev))
                     else:

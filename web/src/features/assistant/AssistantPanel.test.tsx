@@ -51,6 +51,14 @@ const created: ProposedAction = {
   diff: "--- before\n+++ after\n+```sketch\n",
 };
 
+const textProposal: ProposedAction = {
+  id: "pa-text",
+  tool: "update_prd",
+  summary: "Update PRD PRD-9: body",
+  status: "pending",
+  text_diff: "--- before\n+++ after\n-old line\n+new line",
+};
+
 const calls = vi.hoisted(() => ({
   apply: vi.fn(async (_id: string) => ({ status: "applied", result: "updated" })),
   reject: vi.fn(async (_id: string) => ({ status: "rejected" })),
@@ -74,7 +82,7 @@ vi.mock("@/lib/api", () => ({
       messages: [{
         id: "m1", seq: 1, role: "assistant", content: "Proposed the flowchart.",
         tool_calls: [], tool_results: [],
-        proposed_actions: [change, created],
+        proposed_actions: [change, created, textProposal],
       }],
     })),
     applyAction: (id: string) => calls.apply(id),
@@ -126,3 +134,12 @@ it("shows the diagram before and after, the text diff, and approve or reject", a
   expect(calls.reject).toHaveBeenCalledWith("pa-create");
   expect(within(added).getByText("rejected")).toBeTruthy();
 }, 20000);
+
+it("GRPH-3396: a text proposal shows its diff in a scrolling block before Approve", async () => {
+  render(<AssistantPanel entityType="prd" entityId="PRD-9" projectId="core" />);
+  const diff = await screen.findByTestId("text-diff");
+  expect(diff.textContent).toContain("+new line");
+  expect(diff.className).toContain("overflow-auto");
+  const card = diff.parentElement as HTMLElement;
+  expect(within(card).getByTestId("proposal-approve")).toBeTruthy();
+});

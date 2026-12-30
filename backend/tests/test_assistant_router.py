@@ -203,3 +203,42 @@ def test_providers_and_set_model(client, auth):
     updated = client.post(f"/api/assistant/threads/{t['id']}/model",
                           json={"provider": "openai", "model": "gpt-4o-mini"}, headers=auth).json()
     assert updated["provider"] == "openai" and updated["model"] == "gpt-4o-mini"
+
+
+def test_update_prd_card_carries_a_text_diff_that_survives_reload(client, auth, monkeypatch):
+    """GRPH-3396: the person sees the proposed text before Approve, and again after a reload."""
+    from app.routers import assistant as router
+
+    new_body = "## Brand new section\n" + "line\n" * 5000  # long enough to be cut
+
+    class _FakeSession:
+        def __init__(self):
+            self.n = 0
+
+        def run_turn(self, tools):
+            self.n += 1
+            if self.n == 1:
+                return ToolTurn(tool_calls=[ToolCall(id="c1", name="update_prd",
+                                                     input={"body": new_body})], wants_tools=True)
+            return ToolTurn(text="Proposed.", wants_tools=False)
+
+        def add_results(self, results):
+            pass
+
+    class _FakeChat:
+        def tool_session(self, *, system, context, question):
+            return _FakeSession()
+
+    monkeypatch.setattr(router.platform_svc, "resolve_chat_for",
+                        lambda db, pid, prov: ("openai", _FakeChat()))
+    t = _new_thread(client, auth, "prd", "PRD-1")
+    r = client.post(f"/api/assistant/threads/{t['id']}/message",
+                    json={"message": "rewrite it"}, headers=auth)
+    action = json.loads(next(d for e, d in _events(r.text) if e == "proposed_action"))
+    assert action["status"] == "pending"
+    assert "+## Brand new section" in action["text_diff"]
+    assert "diff cut at" in action["text_diff"]
+
+    reloaded = client.get(f"/api/assistant/threads/{t['id']}", headers=auth).json()
+    stored = [a for m in reloaded["messages"] for a in m["proposed_actions"]]
+    assert stored[0]["text_diff"] == action["text_diff"]
