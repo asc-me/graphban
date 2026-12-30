@@ -3254,3 +3254,46 @@ def test_rest_start_flow_round_trip(client, auth, db, pid):
     db.expire_all()
     current = _history(db, pid, "product-map")[-1]
     assert current.id == idea["id"] and current.content_hash == idea["content_hash"]
+
+
+# ---- GRPH-3278: Stack snapshots ----
+
+
+def _fake_map(monkeypatch, *, live="up", edges=()):
+    from app.services import stack as stack_svc
+
+    doc = {"boxes": [{"id": "api", "label": "API", "kind": "service", "liveness": live},
+                     {"id": "db", "label": "DB", "kind": "database", "liveness": live}],
+           "connections": [{"from": "api", "to": "db", "protocol": "sql", "label": ""}
+                           for _ in edges],
+           "gaps": [], "freshness": "mapped", "commit": "abc123"}
+    monkeypatch.setattr(stack_svc, "export_map", lambda db, project_id: doc)
+
+
+def test_stack_snapshots_store_one_version_per_architecture(db, pid, monkeypatch):
+    """Unchanged map: one version. Liveness alone: none. New connection: the next."""
+    _fake_map(monkeypatch)
+    first = docs.snapshot_stack(db, pid, created_by=PERSON)
+    again = docs.snapshot_stack(db, pid, created_by=PERSON)
+    assert first["spec_version"] == "1.0" and again["id"] == first["id"]
+    _fake_map(monkeypatch, live="down")
+    assert docs.snapshot_stack(db, pid, created_by=PERSON)["id"] == first["id"]
+    _fake_map(monkeypatch, edges=[1])
+    third = docs.snapshot_stack(db, pid, created_by=PERSON)
+    assert third["spec_version"] == "2.0" and third["id"] != first["id"]
+    stored = list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))
+    assert len(stored) == 2
+
+
+def test_approving_a_prd_that_cites_the_stack_map_takes_a_snapshot(db, pid, monkeypatch):
+    _fake_map(monkeypatch)
+    _baselined(db, pid, title="Cites stack",
+               body=BODY + "\n\nRelies on @spec:stack for the topology.\n")
+    rows = list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))
+    assert [docs.spec_label(r) for r in rows] == ["1.0"]
+    _baselined(db, pid, title="Cites stack again",
+               body=BODY + "\n\nAlso @spec:stack.\n")
+    assert len(list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))) == 1

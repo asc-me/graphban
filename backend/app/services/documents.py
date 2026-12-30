@@ -1145,6 +1145,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     bad = unlockable_drafts(db, prd)
     if bad:
         raise errors.Validation("; ".join(bad), hint=_lock_hold_hint(db, prd))
+    snapshot_for_approval(db, prd)
     locked = []
     # slug -> the versions this approval's own row already names (base and produced).
     acted: dict[str, set[str]] = {}
@@ -1644,6 +1645,70 @@ def _refuse_stack_slug(slug: str) -> None:
         raise errors.Validation(
             "the slug 'stack' is reserved for the generated Stack map",
             hint="nobody edits the Stack map; read it with get_document slug=stack")
+
+
+def stack_identity(exported: dict) -> str:
+    """The identity of a Stack map for snapshots (GRPH-3278, P156): its boxes and
+    connections only. Liveness, freshness, commit and provenance are left out — a box
+    briefly down is not a change of architecture."""
+    import json
+
+    boxes = sorted((str(b.get("id") or ""), str(b.get("label") or ""), str(b.get("kind") or ""))
+                   for b in exported.get("boxes") or [])
+    edges = sorted((str(e.get("from") or ""), str(e.get("to") or ""),
+                    str(e.get("protocol") or ""), str(e.get("label") or ""))
+                   for e in exported.get("connections") or [])
+    return content_hash(json.dumps({"boxes": boxes, "connections": edges}, sort_keys=True))
+
+
+def snapshot_stack(db: Session, project_id: str, *, created_by: str,
+                   commit: bool = True) -> dict:
+    """Save the current Stack map as the next version (1.0, 2.0, ...).
+
+    A map with the same boxes and connections as the newest snapshot is that snapshot:
+    nothing is stored and it is returned as it is. Liveness is not compared.
+    """
+    from app.services import stack as stack_svc
+
+    exported = stack_svc.export_map(db, project_id)
+    identity = stack_identity(exported)
+    rows = _spec_rows(db, project_id, STACK_SLUG)
+    newest = rows[-1] if rows else None
+    if newest is not None and newest.spec_text_hash == identity:
+        return to_dict(newest)
+    body = stack_svc.export_markdown(exported)
+    major = (newest.spec_major if newest is not None else 0) + 1
+    for row in rows:
+        row.governing = False
+        for c in row.chunks:
+            c.governing = False
+    doc = Document(
+        id=new_id(), project_id=project_id, kind=SYSTEM_SPEC, title="Stack map",
+        slug=STACK_SLUG, screen=STACK_SLUG, prd_id=None,
+        version=(newest.version + 1) if newest is not None else 1,
+        spec_major=major, spec_minor=0, spec_base="", status=LOCKED,
+        content_hash=content_hash(body), spec_text_hash=identity,
+        governing=True, created_by=created_by)
+    _chunk(doc, body)
+    db.add(doc)
+    citations_svc.record_document(db, doc)
+    _settle(db, commit)
+    return to_dict(doc)
+
+
+def snapshot_for_approval(db: Session, prd: Prd) -> None:
+    """A PRD that cites `@spec:stack` takes a snapshot when it is approved. Does not
+    commit. A map that cannot be read leaves the approval alone: citing it pins nothing."""
+    from app.services import stack as stack_svc
+
+    if not any(citations_svc.parse_spec_token(t)[1:2] == (STACK_SLUG,)
+               and not citations_svc.parse_spec_token(t)[0]
+               for t in citations_svc.spec_tokens(prd.body)):
+        return
+    try:
+        snapshot_stack(db, prd.project_id, created_by="system", commit=False)
+    except stack_svc.TopologyRefused:
+        return
 
 
 def _generated_stack(db: Session, project_id: str) -> dict:
