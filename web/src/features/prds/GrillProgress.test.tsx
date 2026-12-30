@@ -27,10 +27,22 @@ function show(held: string[]) {
 }
 afterEach(cleanup);
 
+// The sentences `completion` actually appends (`prds.ACCEPTANCE_QUESTION`,
+// `prds.DRAIN_COST_QUESTION` plus its section suffix, `documents.unlockable_drafts_hold`).
+const ACCEPTANCE_HOLD =
+  "What is this PRD's acceptance list (an `## Acceptance` section with one list item " +
+  "per clause, each naming the section it accepts)?";
+const DRAIN_COST_HOLD =
+  "Which items does this per-cycle drain work read on a `--prd`, a `--line` and a " +
+  "`--drain` run, and how many calls does each cost per cycle? " +
+  "State it in **Goals**: a `--line` or `--drain` run has no single PRD, " +
+  "so say what bounds the items read there.";
+const SPEC_LOCK_HOLD = "A system spec this PRD owns cannot be locked: spec auth-flow is a stale draft";
+
 describe("GrillProgress holds", () => {
   it("lists a PRD-edit hold in the server's words and says it needs an edit", () => {
-    show(["The PRD has no acceptance list."]);
-    expect(screen.getByTestId("grill-holds")).toHaveTextContent("The PRD has no acceptance list.");
+    show([ACCEPTANCE_HOLD]);
+    expect(screen.getByTestId("grill-holds")).toHaveTextContent(ACCEPTANCE_HOLD);
     expect(screen.getByText(/edit the PRD/i)).toBeInTheDocument();
   });
   it("lists a follow-up question without the edit note", () => {
@@ -38,8 +50,24 @@ describe("GrillProgress holds", () => {
     expect(screen.getByTestId("grill-holds")).toHaveTextContent("Who may cancel a run?");
     expect(screen.queryByText(/edit the PRD/i)).toBeNull();
   });
+  it("does not treat a mention of acceptance as a hold only an edit can clear", () => {
+    show(["What acceptance criteria apply to cancellation?"]);
+    expect(screen.getByTestId("grill-holds")).toHaveTextContent(
+      "What acceptance criteria apply to cancellation?",
+    );
+    expect(screen.queryByText(/edit the PRD/i)).toBeNull();
+  });
+  it("does not treat a mention of a run mode or per-run as a cost hold", () => {
+    show(["Who pays for a per-run `--line` or `--drain` pass?"]);
+    expect(screen.getByTestId("grill-holds")).toHaveTextContent(
+      "Who pays for a per-run `--line` or `--drain` pass?",
+    );
+    expect(screen.queryByText(/edit the PRD/i)).toBeNull();
+  });
   it("lists a cost hold and a spec hold", () => {
-    show(["State it in **Goals**: a `--line` or `--drain` run has no single PRD", "A system spec this PRD owns cannot be locked: x"]);
+    show([DRAIN_COST_HOLD, SPEC_LOCK_HOLD]);
+    expect(screen.getByTestId("grill-holds")).toHaveTextContent(DRAIN_COST_HOLD);
+    expect(screen.getByTestId("grill-holds")).toHaveTextContent(SPEC_LOCK_HOLD);
     expect(screen.getAllByText(/edit the PRD/i)).toHaveLength(2);
   });
 });
