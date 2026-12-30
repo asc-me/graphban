@@ -117,7 +117,7 @@ def test_question_over_mcp_without_agent_id_links_the_held_claim(client, auth, p
     sid, _me, work_id = _holding_agent(client, key, proj)
 
     out = _tool(client, key, "create_item",
-                {"title": "which?", "question": "a or b?", "options": ["a", "b"]}, sid=sid)
+                {"title": "which?", "issue": "an issue", "question": "a or b?", "options": ["a", "b"]}, sid=sid)
 
     assert out["wait_link"]["linked"] is True
     assert out["status"] == "blocked"
@@ -137,7 +137,7 @@ def test_wait_decision_tag_alone_links_too(client, auth, proj, db):
 
 def test_question_with_no_claim_over_mcp_says_nothing_was_linked(client, auth, proj, db):
     key = _key(client, auth, proj)
-    out = _tool(client, key, "create_item", {"title": "q", "question": "which?"})
+    out = _tool(client, key, "create_item", {"title": "q", "issue": "an issue", "question": "which?"})
     assert out["wait_link"]["linked"] is False
     assert "no ticket was linked" in out["wait_link"]["note"]
     assert out["status"] == "backlog"
@@ -151,7 +151,7 @@ def test_another_credentials_agent_id_blocks_nothing(client, auth, proj, db):
     other = _key(client, auth, proj, "other")
 
     out = _tool(client, other, "create_item",
-                {"title": "q", "question": "which?", "agent_id": victim})
+                {"title": "q", "issue": "an issue", "question": "which?", "agent_id": victim})
 
     assert out["wait_link"]["linked"] is False
     held = db.get(Item, work_id)
