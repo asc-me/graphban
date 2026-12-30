@@ -1,18 +1,24 @@
 import { readFileSync } from "node:fs";
 import { Agent, createServer, request as httpRequest } from "node:http";
-import type { AddressInfo, Socket } from "node:net";
+import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { fetchHeaders } from "./harness-test";
 
+function freeCount(agent: Agent): number {
+  return Object.values(agent.freeSockets).flat().length;
+}
+
 /**
  * GRPH-3379. Playwright's `route.fetch` keeps a Node keep-alive socket. Vite's HTTP server
- * destroys an idle one after `keepAliveTimeout` (5s), and the next read is `read ECONNRESET`
- * — the line both layout runs printed before the page stayed blank. Destroying the idle
- * socket here is that timeout, without waiting 5s for it. `fetchHeaders` sets
- * `connection: close`, so the agent has no socket left to reuse.
+ * destroys an idle one after `keepAliveTimeout` (5s). The next module then reused that
+ * socket and the layout runs printed `read ECONNRESET` before the page stayed blank.
+ * Destroying the idle socket and reading the next request is a race: the same reuse can
+ * hang up, reset, or — once the close has been processed — open a new socket and succeed.
+ * CI at 2b80150ac3ff took the last of those. `fetchHeaders` sets `connection: close`, so
+ * the agent has no socket left to reuse, and that is what this file asserts.
  */
 describe("harness route.fetch", () => {
   it("drops a keep-alive the browser sent", () => {
@@ -28,25 +34,21 @@ describe("harness route.fetch", () => {
     expect(source).toContain("headers: fetchHeaders(route.request().headers())");
   });
 
-  it("a reused socket the server closed is read ECONNRESET; connection close is not reused", async () => {
+  it("keep-alive leaves a socket to reuse; connection close does not", async () => {
     const server = createServer((_req, res) => {
       res.end("ok");
-    });
-    let sock: Socket | undefined;
-    server.on("connection", (next) => {
-      sock = next;
     });
     await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
     const port = (server.address() as AddressInfo).port;
 
     const get = (agent: Agent, headers?: Record<string, string>) =>
-      new Promise<{ ok: boolean; message?: string; reused: boolean; shouldKeepAlive: boolean }>((done) => {
+      new Promise<{ ok: boolean; reused: boolean; shouldKeepAlive: boolean }>((done) => {
         const req = httpRequest({ host: "127.0.0.1", port, path: "/", agent, headers }, (res) => {
           res.resume();
           res.on("end", () => done({ ok: true, reused: req.reusedSocket, shouldKeepAlive: req.shouldKeepAlive }));
         });
-        req.on("error", (err) =>
-          done({ ok: false, message: err.message, reused: req.reusedSocket, shouldKeepAlive: req.shouldKeepAlive }),
+        req.on("error", () =>
+          done({ ok: false, reused: req.reusedSocket, shouldKeepAlive: req.shouldKeepAlive }),
         );
         req.end();
       });
@@ -54,16 +56,18 @@ describe("harness route.fetch", () => {
     const kept = new Agent({ keepAlive: true });
     const closed = new Agent({ keepAlive: true });
     try {
-      await get(kept);
-      sock!.destroy();
-      const reset = await get(kept);
-      expect(reset).toMatchObject({ ok: false, message: "read ECONNRESET", reused: true });
+      const firstKeep = await get(kept);
+      expect(firstKeep).toMatchObject({ ok: true, shouldKeepAlive: true, reused: false });
+      expect(freeCount(kept)).toBe(1);
+      const secondKeep = await get(kept);
+      expect(secondKeep).toMatchObject({ ok: true, reused: true });
 
-      const first = await get(closed, fetchHeaders({ connection: "keep-alive" }));
-      expect(first).toMatchObject({ ok: true, shouldKeepAlive: false, reused: false });
-      sock!.destroy();
-      const second = await get(closed, fetchHeaders({ connection: "keep-alive" }));
-      expect(second).toMatchObject({ ok: true, reused: false });
+      const firstClose = await get(closed, fetchHeaders({ connection: "keep-alive" }));
+      expect(firstClose).toMatchObject({ ok: true, shouldKeepAlive: false, reused: false });
+      expect(freeCount(closed)).toBe(0);
+      const secondClose = await get(closed, fetchHeaders({ connection: "keep-alive" }));
+      expect(secondClose).toMatchObject({ ok: true, reused: false });
+      expect(freeCount(closed)).toBe(0);
     } finally {
       kept.destroy();
       closed.destroy();
