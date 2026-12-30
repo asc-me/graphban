@@ -22,6 +22,7 @@ import { CardGridSkeleton, FETCH_FAILED, PlannerError } from "@/components/plann
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/cn";
+import { BoxAdminOnly, isBoxAdminRefusal } from "@/features/settings/BoxAdminOnly";
 import { errorDetail } from "@/lib/errors";
 import {
   useLogExport,
@@ -213,7 +214,7 @@ const selectClass =
   "h-9 w-full rounded-[9px] border border-control bg-surface-2 px-3 text-[13px] text-fg outline-none disabled:cursor-not-allowed";
 
 export function LogExportPanel() {
-  const { data, isError, isPending, refetch } = useLogExport();
+  const { data, error, isError, isPending, refetch } = useLogExport();
 
   if (isPending && !data) {
     // The shared skeleton rather than a hand-rolled pulse: the panel is a stack of cards, and
@@ -225,6 +226,7 @@ export function LogExportPanel() {
       </div>
     );
   }
+  if (isBoxAdminRefusal(error)) return <BoxAdminOnly />;
   if (isError && !data) {
     // NOT a panel showing "off". A failed read has no idea whether export is running, and the
     // reassuring default is the wrong one.
