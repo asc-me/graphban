@@ -37,7 +37,7 @@ color used consistently across the app:
 
 ## Using it
 
-- **Advance status** — click the status dot on a row (or in the detail panel) and pick a new
+- **Advance status** — click the status dot on a row (or in the detail panel) to move it to the next
   state. **Done** on an unattested item opens **Close as merged** (project owner, merge
   commit) instead of PATCHing `done`, which would 409 (GRPH-1030). Typed `wait:` tags and
   items that already carry a valid attestation still PATCH. Closing as merged triggers

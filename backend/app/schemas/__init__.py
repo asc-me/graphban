@@ -1197,6 +1197,7 @@ class RequestAcceptOut(BaseModel):
     request: RequestOut
     item: ItemOut
     action_id: str | None = None  # pass to /undo
+    notified: bool | None = None  # decline only: True when a message was sent to the submitter
 
 
 class RequestOut(ORMModel):

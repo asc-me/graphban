@@ -13,8 +13,8 @@ Milestones are grouped into three phases with fixed metadata:
 | **Post-MVP** | Q3 2026 | `#7ca2ff` |
 | **Later** | exploring | `#a78bfa` |
 
-Each phase shows an `x / y shipped` count and a progress bar computed from its milestones'
-`done` flags. Each milestone has a title, a tag, and a done state (a green check).
+The page shows PRDs in lanes (Now, Next, Later, Shipped), placed from PRD state. A Milestones
+band shows the milestone phases when any exist, each with a title, a tag, and a done state.
 
 ## Public roadmap
 

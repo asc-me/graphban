@@ -379,7 +379,7 @@ export function actionsFor(
       key: "d", label: "Decline",
       run: async () => {
         const r = await api.declineRequest(row.id);
-        return { result: "Declined — submitter notified", undo: undoBy(r.action_id) };
+        return { result: r.notified ? "Declined — submitter notified" : "Declined", undo: undoBy(r.action_id) };
       },
     },
     {
