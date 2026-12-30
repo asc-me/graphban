@@ -144,12 +144,13 @@ _FORWARDS = "Compose forwards these from `.env` to the `api` service:"
 
 
 def _compose_api_forwarded() -> set[str]:
-    """Names the compose `api` service takes from the environment: `NAME: ${NAME...}`."""
+    """Names the compose `api` service takes from the environment: `NAME: ${NAME...}`, or
+    `NAME:` alone (passed through only when set)."""
     text = (_ROOT / "docker-compose.yml").read_text()
     api = text[text.index("\n  api:"):text.index("\n  web:")]
     env = api[api.index("environment:"):api.index("volumes:")]
     return {k for k, v in re.findall(r"^\s+([A-Z0-9_]+):\s*\$\{([A-Z0-9_]+)", env, re.M)
-            if k == v}
+            if k == v} | set(re.findall(r"^\s+([A-Z0-9_]+):[ \t]*$", env.split("\n", 1)[1], re.M))
 
 
 def _documented_forwarded() -> list[str]:

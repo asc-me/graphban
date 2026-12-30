@@ -185,6 +185,17 @@ a cut reaches that page.
 
 After the install, the page reads **current** and names the running CalVer.
 
+**A compose box: lines already in `.env` may start to apply.** Earlier releases did not pass
+`SIGNUP_MODE`, `SECRET_ENCRYPTION_KEY`, `REQUIRE_STRONG_SECRET`, `APP_BASE_URL`,
+`ALLOW_PLACEHOLDER_EMAILS` or the `SMTP_*` settings to the API (the full list is in
+[configuration.md](configuration.md)). Read `.env` before you upgrade:
+
+- `SECRET_ENCRYPTION_KEY`: keys saved before this are still stored unencrypted until you save
+  them again. Keys saved after it need this value to be read back, so keep it.
+- `REQUIRE_STRONG_SECRET=true`: the API now refuses to start on a weak `JWT_SECRET`.
+- `SMTP_HOST`: the API now sends mail.
+- `SIGNUP_MODE` must be `open`, `invite_only` or `closed`, or the API does not start.
+
 ### Back up before Install
 
 The new release migrates the database when it starts, so the backup is a database dump taken
