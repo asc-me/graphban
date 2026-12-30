@@ -1634,7 +1634,7 @@ export const api = {
   /** Save a system-spec idea as the signed-in person (GRPH-3256). `base` is the
    *  `spec_version` the edit was made from; a stale one is refused naming the newer
    *  version. A changed save is a new row, so the reply's `id` opens what was stored. */
-  putIdea: (projectId: string, body: { slug: string; title: string; body: string; base: string }) =>
+  putIdea: (projectId: string, body: { slug: string; title: string; body: string; base: string; create?: boolean }) =>
     request<SpecIdeaWrite>("/specs/ideas", {
       method: "PUT",
       body: JSON.stringify({ project_id: projectId, ...body }),

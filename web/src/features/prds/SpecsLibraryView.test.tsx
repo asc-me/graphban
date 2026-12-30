@@ -11,6 +11,8 @@ import type { SpecLibrary, SpecLibraryPrd } from "@/lib/api";
 
 const mocks = vi.hoisted(() => ({
   specLibrary: vi.fn(),
+  myMemberships: vi.fn(),
+  putIdea: vi.fn(),
   syncStorage: vi.fn(),
 }));
 
@@ -291,5 +293,29 @@ describe("Specs PRD status filter (GRPH-3002)", () => {
 
     await user.click(chip("All"));
     expect(rowIds()).toEqual(["GRPH-P110", "GRPH-P9", "GRPH-P101"]);
+  });
+});
+
+describe("New diagram (GRPH-3272)", () => {
+  it("offers the seven types in two groups and tags the new diagram with the chosen one", async () => {
+    mocks.specLibrary.mockResolvedValue(library());
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
+    mocks.putIdea.mockResolvedValue({ id: "DOC-new" });
+    show();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("tab", { name: "Diagrams" }));
+    await user.click(await screen.findByRole("button", { name: "New diagram" }));
+    const dialog = screen.getByTestId("new-diagram");
+    expect(within(dialog).getByText("Describing how something works")).toBeInTheDocument();
+    expect(within(dialog).getByText("Thinking something through")).toBeInTheDocument();
+    expect(within(dialog).getAllByRole("radio")).toHaveLength(7);
+    await user.click(within(dialog).getByRole("radio", { name: "Data model" }));
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+    expect(mocks.putIdea).toHaveBeenCalledTimes(1);
+    const sent = mocks.putIdea.mock.calls[0][1];
+    expect(sent.body).toContain("%% type: data-model");
+    expect(sent.base).toBe("");
+    expect(sent.create).toBe(true);
+    expect(await screen.findByTestId("where")).toHaveTextContent("/prds/documents/DOC-new");
   });
 });

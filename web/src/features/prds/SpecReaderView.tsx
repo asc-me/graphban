@@ -30,7 +30,8 @@ import {
   useSpecPreamble,
 } from "@/lib/queries";
 
-import { DiagramTextSlot, replaceDiagramText } from "./DiagramTextEditor";
+import { DiagramTextSlot, diagramBlocks, replaceDiagramText } from "./DiagramTextEditor";
+import { DIAGRAM_TYPES, drawingFamily, listedType, typeRefusal, withTag } from "./diagramTypes";
 
 /**
  * The Spec reader (GRPH-1319 / GRPH-P66). One reader, five documents: a PRD (the editor in
@@ -426,6 +427,42 @@ export function ReferenceBody({ doc, flowSource, boardMoves }: { doc: SpecRefere
   return <BodyView state={doc.body_state} body={doc.body} absent="No text has been written for this reference document." flowSource={flowSource} boardMoves={boardMoves} />;
 }
 
+/** The type menu on one diagram (GRPH-3272): changes that block's `%% type:` tag. A type the
+ *  drawing does not fit is shown, cannot be chosen, and says why. Off when the version is locked. */
+function TypeMenu({ doc, block, index, total, editable, onChange }: {
+  doc: SpecReferenceDocument; block: { text: string; lang: string }; index: number; total: number;
+  editable: boolean; onChange: (index: number, t: string) => void;
+}) {
+  const family = drawingFamily(block.text, block.lang);
+  const current = listedType(block.text, block.lang);
+  const locked = doc.status === "approved";
+  const why = DIAGRAM_TYPES.map((t) => ({ t, reason: typeRefusal(t.value, family) })).filter((x) => x.reason);
+  const n = index + 1;
+  return (
+    <div className="flex flex-wrap items-start gap-3 border-b border-line px-5 py-2 text-small text-muted" data-testid="type-menu">
+      <label className="flex items-center gap-2">
+        {total > 1 ? `Type of diagram ${n}` : "Type"}
+        <select
+          aria-label={total > 1 ? `Diagram type ${n}` : "Diagram type"}
+          value={current}
+          disabled={!editable}
+          onChange={(e) => onChange(index, e.target.value)}
+          className="rounded border border-control bg-surface-2 px-2 py-1 text-fg"
+        >
+          {DIAGRAM_TYPES.map((t) => (
+            <option key={t.value} value={t.value} disabled={!!typeRefusal(t.value, family) && t.value !== current}>{t.label}</option>
+          ))}
+        </select>
+      </label>
+      {locked && <span data-testid="type-menu-locked">Locked. The type cannot change on a locked version.</span>}
+      {!locked && !editable && <span>The type changes on the newest idea only.</span>}
+      <ul className="space-y-0.5" data-testid="type-menu-why">
+        {why.map(({ t, reason }) => <li key={t.value}>{reason}</li>)}
+      </ul>
+    </div>
+  );
+}
+
 /** One reference document, read-only (GRPH-2998). The History tab lists every version of the
  *  title; opening one shows that version at its own id. A system spec also says its lifecycle
  *  (GRPH-3261): idea, draft or locked, with its `major.minor` number instead of the row
@@ -488,6 +525,29 @@ export function ReferenceReaderView() {
     }
   }
 
+  async function saveType(index: number, type: string) {
+    if (!doc || !doc.slug || !doc.body) return;
+    setSaveErr("");
+    try {
+      // Unsaved board positions go in the same write: opening the new version would
+      // otherwise clear `moves` and drop the drag with no word (GRPH-3272 bounce).
+      let body = doc.body;
+      for (const [i, scene] of Object.entries(moves)) {
+        body = replaceDiagramText(body, Number(i), serialiseSketch(scene));
+      }
+      const block = diagramBlocks(body)[index];
+      if (!block) return;
+      body = replaceDiagramText(body, index, withTag(block.text, type));
+      const out = await api.putIdea(activeId, { slug: doc.slug, title: doc.title, body, base: doc.spec_version ?? "" });
+      qc.invalidateQueries({ queryKey: keys.specDocument(activeId, doc.id) });
+      qc.invalidateQueries({ queryKey: keys.specLibrary(activeId) });
+      setMoves({});
+      navigate(`/prds/documents/${out.id}`);
+    } catch (e) {
+      setSaveErr(errText(e));
+    }
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="reference-reader">
       <ReaderHeader kind={spec ? (state === "idea" ? "Idea" : "Spec") : "Reference"}>
@@ -521,6 +581,10 @@ export function ReferenceReaderView() {
         <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
       </div>
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
+      {spec && doc.body_state === "stored" && doc.body && diagramBlocks(doc.body).map((block, index, all) => (
+        <TypeMenu key={block.index} doc={doc} block={block} index={index} total={all.length}
+          editable={canSavePositions} onChange={saveType} />
+      ))}
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {tab === "preview" ? (
           <div className="space-y-6">

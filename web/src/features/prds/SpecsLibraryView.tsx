@@ -17,7 +17,11 @@ import type {
   SyncReport,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { useSpecLibrary, useSyncStorage } from "@/lib/queries";
+import { api } from "@/lib/api";
+import { keys, useSpecLibrary, useSyncStorage } from "@/lib/queries";
+import { useQueryClient } from "@tanstack/react-query";
+
+import { HOW_IT_WORKS, THINKING, newDiagramBody, slugOf } from "./diagramTypes";
 
 import type { ConflictRecordState } from "./ConflictRecordView";
 import { PRD_STATUS_ORDER, prdStatusMeta } from "./meta";
@@ -299,7 +303,7 @@ function LibraryBody({
   const { activeId } = useProjectCtx();
   const canWrite = useCanWriteProject(activeId);
   const q = filter.trim();
-  if (tab === "diagrams") return <DiagramsPanel data={data} q={q} />;
+  if (tab === "diagrams") return <DiagramsPanel data={data} q={q} canWrite={!!canWrite} />;
   const preambleHit = data.preamble != null && hit(q, data.preamble.title, [data.preamble.id]);
   const showPreambleAbsence = data.preamble == null && !q;
   const prds = sortPrds(
@@ -459,7 +463,7 @@ function LibraryBody({
 
 /** The Diagrams tab (GRPH-3271): system specs with their live and newer versions, then ideas
  *  under their own heading, narrowed by a row of type filters with a count each. */
-function DiagramsPanel({ data, q }: { data: SpecLibrary; q: string }) {
+function DiagramsPanel({ data, q, canWrite }: { data: SpecLibrary; q: string; canWrite: boolean }) {
   const [type, setType] = React.useState("all");
   const allSpecs = data.specs ?? [];
   const allIdeas = data.ideas ?? [];
@@ -487,6 +491,7 @@ function DiagramsPanel({ data, q }: { data: SpecLibrary; q: string }) {
   );
   return (
     <div className="space-y-5 p-4" data-testid="diagrams-tab">
+      {canWrite && <NewDiagram />}
       <div className="space-y-1.5" role="group" aria-label="Filter diagrams by type">
         <div className="flex flex-wrap items-center gap-1.5">
           {chip("all")}
@@ -996,5 +1001,62 @@ function OpenButton({ onClick, children }: { onClick: () => void; children: Reac
     <Button type="button" size="sm" className="mt-4" data-testid="spec-open" onClick={onClick}>
       {children}
     </Button>
+  );
+}
+
+/** "New diagram" (GRPH-3272): asks what the diagram is for, in two groups, then saves a new
+ *  idea whose text carries the chosen type tag and opens it. */
+function NewDiagram() {
+  const { activeId } = useProjectCtx();
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const [open, setOpen] = React.useState(false);
+  const [title, setTitle] = React.useState("");
+  const [type, setType] = React.useState("user-flow");
+  const [busy, setBusy] = React.useState(false);
+  const [err, setErr] = React.useState("");
+  async function create() {
+    if (!activeId) return;
+    const name = title.trim() || "New diagram";
+    setBusy(true);
+    setErr("");
+    try {
+      const out = await api.putIdea(activeId, { slug: slugOf(name), title: name, body: newDiagramBody(type, name), base: "", create: true });
+      qc.invalidateQueries({ queryKey: keys.specLibrary(activeId) });
+      navigate(`/prds/documents/${out.id}`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (!open) {
+    return <Button size="sm" onClick={() => setOpen(true)}>New diagram</Button>;
+  }
+  const group = (label: string, types: { value: string; label: string }[]) => (
+    <fieldset className="space-y-1">
+      <legend className="text-small text-muted">{label}</legend>
+      {types.map((t) => (
+        <label key={t.value} className="flex items-center gap-2 text-body">
+          <input type="radio" name="diagram-type" value={t.value} checked={type === t.value} onChange={() => setType(t.value)} />
+          {t.label}
+        </label>
+      ))}
+    </fieldset>
+  );
+  return (
+    <div className="space-y-3 rounded-[10px] border border-control bg-surface-2 p-3" data-testid="new-diagram">
+      <p className="text-body">What is this diagram for?</p>
+      <Input aria-label="Diagram title" placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
+      <div className="grid gap-3 sm:grid-cols-2">
+        {group("Describing how something works", HOW_IT_WORKS)}
+        {group("Thinking something through", THINKING)}
+      </div>
+      {err && <p className="text-small text-st-blocked" data-testid="spec-error">{err}</p>}
+      <div className="flex gap-2">
+        <Button size="sm" onClick={create} disabled={busy}>{busy ? "Creating…" : "Create"}</Button>
+        <Button size="sm" variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
+      </div>
+    </div>
   );
 }
