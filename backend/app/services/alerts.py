@@ -848,6 +848,29 @@ def impact_of(drain: str, blocks_ticket: bool) -> str:
     return "blocks" if blocks_ticket else "question"
 
 
+def wait_holder(wait: Item | None, ticket: Item | None) -> Item | None:
+    """The work a wait is about: the wait itself when it has a PRD or line, else the asking ticket.
+
+    Triage and the bell both pick the holder this way, so a question with no PRD of its own
+    still ranks against the drain of the ticket it holds up (GRPH-3399)."""
+    if wait is None:
+        return None
+    if wait.prd_id or wait.line_id:
+        return wait
+    return ticket
+
+
+def drain_for_rank(holder: Item | None, drain_of) -> str:
+    """The drain read Triage and the bell rank by (GRPH-3399).
+
+    A holder with no PRD and no line holds up no drain: `drain_status(None)` answers from
+    any live agent in the project, so an unfiled question would rank as `drain_waiting`
+    while any drain runs. An `unknown` read claims nothing (`impact_of`)."""
+    if holder is None or not (holder.prd_id or holder.line_id):
+        return "unknown"
+    return drain_of(holder.prd_id)
+
+
 def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dict:
     """One alert as the bell renders it. `lookup` carries a list's shared reads; without it
     this row's own are made here."""
@@ -905,13 +928,14 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
         }
     wait = seen.wait(row)
     ticket = seen.askers.get(wait.id) if wait is not None else None
-    holder = wait if wait is not None and wait.prd_id else ticket
+    holder = wait_holder(wait, ticket)
     prd_key = holder.prd_key if holder is not None and holder.prd_id else None
     # Derived impact (GRPH-1607), never a stored priority: a live drain waiting on this PRD, else
     # a ticket blocked on the wait, else a plain question. An `unknown` drain read claims nothing.
     drain = "unknown"
     if wait is not None:
-        drain = seen.drain(wait.project_id, holder.prd_id if holder is not None else None)
+        drain = drain_for_rank(
+            holder, lambda prd_id: seen.drain(wait.project_id, prd_id))
     impact = impact_of(drain, ticket is not None)
     project = seen.projects.get(row.project_id)
     return {

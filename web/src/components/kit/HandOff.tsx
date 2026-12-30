@@ -1,6 +1,7 @@
 import { cn } from "@/lib/cn";
+
+import { ThemedAgentFace } from "./BotThemePanel";
 import {
-  faceColor,
   modelFamily,
   modelVendor,
   UNDECLARED,
@@ -50,7 +51,6 @@ function Face({
 }) {
   const vendor = modelVendor(party.vendor, party.model);
   const family = modelFamily(party.vendor, party.model);
-  const color = faceColor(party.vendor, party.model);
   const who = party.name ? `${party.name} — ` : "";
   return (
     <span
@@ -59,13 +59,7 @@ function Face({
       title={`${role === "builder" ? "Builder" : "Reviewer"}: ${who}${vendor} · ${family}`}
       className="inline-flex items-center gap-1"
     >
-      <span
-        aria-hidden="true"
-        className="grid h-4 w-4 place-items-center rounded-full text-[9px] font-semibold uppercase text-bg"
-        style={{ backgroundColor: color }}
-      >
-        {family === UNDECLARED ? "?" : family.slice(0, 1)}
-      </span>
+      <ThemedAgentFace vendor={party.vendor} model={party.model} size={16} />
       <span className="text-fg">{family}</span>
     </span>
   );

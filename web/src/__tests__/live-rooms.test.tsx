@@ -438,6 +438,28 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(strip.getByText(/not reported/)).toBeInTheDocument();
     expect((await roomEl("Core")).getByTestId("room-counts")).toHaveTextContent("1 held");
   });
+  it("the planner strip says held once, and repeats no kind of held (GRPH-3406)", async () => {
+    rooms.rooms[0] = room("core", "Core", board([], {
+      held: [
+        { drain: "w", prd_id: null, reported: true, posted_at: null, items: [
+          { item: "CORE-5", kind: "held", detail: "held: none of its touchpoints is here" },
+          { item: "CORE-6", kind: "held", detail: "no touchpoints" },
+          { item: "CORE-7", kind: "not_offered", detail: "held: gone" },
+          { item: "CORE-8", kind: "held", detail: "" },
+        ] },
+      ],
+    }));
+    renderLive();
+    const rows = (await screen.findAllByTestId("planner-held")).map((r) => r.textContent ?? "");
+    const row = (id: string) => rows.find((t) => t.includes(id)) ?? "";
+    expect(row("CORE-5")).toContain("CORE-5 held: none of its touchpoints is here");
+    expect(row("CORE-5").match(/held/gi)).toHaveLength(1);
+    expect(row("CORE-6")).toContain("CORE-6 held: no touchpoints");
+    expect(row("CORE-6").match(/held/gi)).toHaveLength(1);
+    expect(row("CORE-7")).toContain("held: gone (not_offered)");
+    expect(row("CORE-8")).toContain("CORE-8 held");
+    expect(row("CORE-8").match(/held/gi)).toHaveLength(1);
+  });
   it("All projects draws each readable project's own room once, from one rooms read per project", async () => {
     vi.mocked(api.liveRooms).mockImplementation(async (id: string) => ({
       served_at: "", project_id: id,
@@ -660,6 +682,43 @@ describe("Live rooms (GRPH-2937)", () => {
       vi.mocked(api.liveRooms).mockImplementation(async (id: string) => roomsOf(id));
       await poll();
       await waitFor(() => expect(screen.queryByTestId("rooms-not-updating")).toBeNull());
+    });
+  });
+  describe("Bot theme on Live", () => {
+    beforeEach(() => window.localStorage.clear());
+    afterEach(() => window.localStorage.clear());
+
+    const shapes = (el: HTMLElement) =>
+      within(el).getAllByTestId("agent-face").map((f) => f.getAttribute("data-shape"));
+
+    it("the header button opens and closes the panel; a vendor's new shape and Reset reach the room faces", async () => {
+      rooms.rooms[0] = room("core", "Core", board([
+        agent("r1", [holding("CORE-2", "review", { status: "review", hold: "review" })],
+          { vendor: "openai", model: "gpt-5" }),
+        agent("b1", [holding("CORE-2", "review", { status: "review", hold: "build" })]),
+      ]));
+      renderLive();
+      const core0 = await roomEl("Core");
+      const core = () => core0;
+      const review = stageCell(core0, "review");
+      // Default: Anthropic square (chip + builder), OpenAI circle (reviewer).
+      expect(shapes(review)).toEqual(["square", "square", "circle"]);
+
+      const btn = screen.getByRole("button", { name: "Bot theme" });
+      expect(btn).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("bot-theme-panel")).toBeNull();
+      fireEvent.click(btn);
+      expect(btn).toHaveAttribute("aria-expanded", "true");
+      fireEvent.change(screen.getByLabelText("Anthropic shape"), { target: { value: "star" } });
+      fireEvent.change(screen.getByLabelText("OpenAI shape"), { target: { value: "diamond" } });
+      await waitFor(() => expect(shapes(stageCell(core(), "review"))).toEqual(["star", "star", "diamond"]));
+
+      fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+      await waitFor(() => expect(shapes(stageCell(core(), "review"))).toEqual(["square", "square", "circle"]));
+
+      fireEvent.click(btn);
+      expect(btn).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("bot-theme-panel")).toBeNull();
     });
   });
 });

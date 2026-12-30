@@ -404,6 +404,24 @@ describe("Live board", () => {
     expect(gone.closest("div[class*='opacity']")).toBeTruthy();
   });
 
+  it("shows an offline agent behind the toggle faded, not hidden (D12, GRPH-3408)", async () => {
+    board = emptyBoard({
+      total_agents: 1,
+      users: [user({
+        online: 0,
+        agents: [agent({ state: "offline", file_state: "offline", label: "faded-one" })],
+      })],
+      user_counts: [{ user_id: "u_blair", label: "Blair", online: 0, total: 1 }],
+    });
+    renderLive();
+    const boardEl = await agentBoard();
+    expect(boardEl.queryByText("faded-one")).not.toBeInTheDocument();
+    fireEvent.click(boardEl.getByRole("button", { name: /1 offline agent holding nothing/ }));
+    const row = boardEl.getByText("faded-one");
+    expect(row).toBeVisible();
+    expect(row.closest("div[class*='opacity']")).not.toBeNull();
+  });
+
   it("renders a recorded PR URL and keeps Unattributed as a first-class group", async () => {
     board = emptyBoard({
       total_agents: 2,

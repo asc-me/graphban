@@ -1,6 +1,7 @@
 import { cn } from "@/lib/cn";
 
-import { AgentFace, type AgentFaceProps } from "./AgentFace";
+import type { AgentFaceProps } from "./AgentFace";
+import { ThemedAgentFace } from "./BotThemePanel";
 
 /**
  * Ticket Chip (PRD-144, Kit components): face, ticket id, release letter, CRIT, bounce count,
@@ -27,7 +28,7 @@ export function TicketChip({ face, id, release, crit, bounces, box, className }:
         className,
       )}
     >
-      {face && <AgentFace size={14} {...face} />}
+      {face && <ThemedAgentFace size={14} {...face} />}
       {id && (
         <span data-testid="ticket-chip-id" className="font-mono text-fg">
           {id}
