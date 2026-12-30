@@ -72,6 +72,21 @@ refused `gh` by default: it reaches outside the worktree with the credentials of
 started the wave. Absent `gh` is a `skipped` outcome on the wave summary, never a failure,
 and the summary says what to install.
 
+**Unchanged PRs cost nothing to re-read (GRPH-3384).** The drain's REST reads send the last
+ETag (`If-None-Match`), and a 304, which GitHub does not charge, is answered from the stored
+body. A stored body is never used without asking. The answers are kept under
+`~/.graphban/github-reads` (`GRAPHBAN_HOME`), owner-only and at most 64 MB, so a restart and
+the other drains of that repository on the host use them; they are keyed by GitHub identity
+and repository, and hold no token. Deleting the directory costs one full read. When page 1 of
+the closed or all-state PR listing changed and still reaches a PR already known, later pages
+are not read; the open listing asks every page, conditionally. A merge asks for the PR again
+right before merging. The cycle log gives `calls_charged` and `calls_free`.
+
+`pulls/N` is free less often than the check and status reads (2 of 4 PRs in one sample). A
+likely cause, not verified: its body embeds the whole repository object twice, which changes
+with other activity in the repository. GitHub's ETags may also differ between tokens, so
+expect one full read after an App token is replaced.
+
 **The drain wants gh 2.97.0 or later.** It reads a red check's Actions log with
 `gh api .../actions/jobs/<id>/logs --allow-escape-sequences`; from 2.97.0 gh refuses a log
 carrying pytest colour without that flag (GHSA-3m3g-3wcr-px46). An older gh — Ubuntu packages
