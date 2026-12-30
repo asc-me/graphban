@@ -109,7 +109,7 @@ def _question(client, key, worker, text="Which store?"):
                 "description": "Work.\n\n## Acceptance\n- it works\n"})["id"]
     _ok(client, key, "update_item", {"id": item, "agent_id": worker, "status": "in_progress"})
     wait = _ok(client, key, "create_item",
-               {"title": text, "agent_id": worker, "question": text,
+               {"title": text, "agent_id": worker, "issue": "an issue", "question": text,
                 "options": ["redis", "postgres"]})["id"]
     return item, wait
 
@@ -344,7 +344,7 @@ def test_an_asker_that_holds_nothing_cannot_recommend(client, bound, watcher_key
     """A planner files a question while holding no item: it is still the asker."""
     wait = _ok(client, watcher_key, "create_item",
                {"title": "Which region?", "agent_id": fleet["planner"],
-                "question": "Which region?", "options": ["eu", "us"]})["id"]
+                "issue": "an issue", "question": "Which region?", "options": ["eu", "us"]})["id"]
     assert db.get(Item, wait).decision.get("asked_by") == fleet["planner"]
     err = _error(client, watcher_key, "recommend_ruling",
                  {"wait": wait, "agent_id": fleet["planner"], "option": "eu",
@@ -362,7 +362,7 @@ def test_an_asker_that_holds_nothing_cannot_recommend(client, bound, watcher_key
 
 def test_a_bare_key_is_not_recorded_as_the_asker(client, watcher_key, db):
     wait = _ok(client, watcher_key, "create_item",
-               {"title": "Which tz?", "question": "Which tz?", "options": ["utc", "local"]})["id"]
+               {"title": "Which tz?", "issue": "an issue", "question": "Which tz?", "options": ["utc", "local"]})["id"]
     assert "asked_by" not in (db.get(Item, wait).decision or {})
 
 

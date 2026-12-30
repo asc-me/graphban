@@ -146,11 +146,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_context",
         "description": (
-            "Orient yourself: the project this key writes to, your scopes, project and tool counts, "
-            "and gitops (base branch, push-to-base, naming, reviewer bar). Unset gitops fields are "
-            "unmeasured — not 'use main' and not 'no requirements'. gitops.control says whether this "
-            "box is linked (linked_set | linked_unset | linked_unreachable); unreachable is not unset. "
-            "Call this first."
+            "Orient yourself: the project this key writes to, your scopes, counts, and gitops "
+            "(base branch, push-to-base, naming, reviewer bar). Unset gitops fields are "
+            "unmeasured, not 'use main'. gitops.control: linked_set | linked_unset | "
+            "linked_unreachable; unreachable is not unset. Call this first."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -284,6 +283,12 @@ TOOLS: list[dict[str, Any]] = [
                 "found_during": {"type": "string"},
                 "question": {"type": "string", "description": "Asks a human."},
                 "options": {"type": "array", "items": {"type": "string"}},
+                # GRPH-3345. A new question says what the issue is (required, refused otherwise)
+                # and may carry the asker's own pick: one option or text, with its reason.
+                "issue": {"type": "string"},
+                "recommended": {"type": "string"},
+                "recommended_text": {"type": "string"},
+                "recommended_reason": {"type": "string"},
                 # GRPH-3108. Unsent kind = other; an unknown one is refused, listing the
                 # kinds (a string, not an enum: the refusal carries the list). One open
                 # question per subject per project.
@@ -733,8 +738,8 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "agent_id": {"type": "string", "description": "Who is claiming; defaults to this API key's name."},
-                "lease_seconds": {"type": "integer", "description": "Lease length; a claim with no heartbeat within this window is reclaimable (default 600)."},
-                "wait_seconds": {"type": "integer", "description": "Block up to N s (max 60) instead of returning empty; a directive wakes it early."},
+                "lease_seconds": {"type": "integer", "description": "Lease seconds; no heartbeat in that window frees the claim (default 600)."},
+                "wait_seconds": {"type": "integer", "description": "Block up to N s (max 60) rather than return empty."},
                 "skip": {"type": "array", "items": {"type": "string"}, "description": "Ids to pass over."},
             },
         },
@@ -929,7 +934,7 @@ TOOLS: list[dict[str, Any]] = [
                 "agent_id": {"type": "string"},
                 "max_items": {"type": "integer"},
                 "lease_seconds": {"type": "integer"},
-                "wait_seconds": {"type": "integer", "description": "Block up to N s (max 60) instead of returning empty; a directive wakes it early."},
+                "wait_seconds": {"type": "integer", "description": "Block up to N s (max 60) rather than return empty."},
             },
         },
     },
@@ -943,7 +948,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {"agent_id": {"type": "string"},
-                "wait_seconds": {"type": "integer", "description": "Block up to N s (max 60) instead of returning empty; a directive wakes it early."},
+                "wait_seconds": {"type": "integer", "description": "Block up to N s (max 60) rather than return empty."},
                 "skip": {"type": "array", "items": {"type": "string"}, "description": "Ids to pass over."},
             },
         },
@@ -4055,7 +4060,7 @@ _REVIEW_SEAT_CONTEXT = ("project_id", "project_name", "repo_url", "key_project_i
 #: recommended option must match one exactly.
 _ARBITER_MATERIAL_KEYS = frozenset({
     "title", "description", "question", "text", "detail", "blocker", "summary", "body",
-    "reason", "claim", "mutation", "note", "bounce_reason", "answer"})
+    "reason", "claim", "mutation", "note", "bounce_reason", "answer", "issue"})
 
 
 def _as_arbiter_material(value: Any, under: str | None = None) -> Any:
@@ -4063,8 +4068,14 @@ def _as_arbiter_material(value: Any, under: str | None = None) -> Any:
     from app.services import outside_review
 
     if isinstance(value, dict):
-        return {k: (v if k == "options" else _as_arbiter_material(v, k))
-                for k, v in value.items()}
+        out = {k: (v if k == "options" else _as_arbiter_material(v, k))
+               for k, v in value.items()}
+        if isinstance(value.get("asker_recommendation"), dict):
+            # GRPH-3345. The asking agent's pick is its opinion, read beside the question; it is
+            # not a source and does not settle anything.
+            out["asker_recommendation_note"] = (
+                "the asking agent's opinion, not a source: weigh it, do not cite it")
+        return out
     if isinstance(value, list):
         return [_as_arbiter_material(v, under) for v in value]
     if isinstance(value, str) and value and under in _ARBITER_MATERIAL_KEYS:
@@ -4419,6 +4430,14 @@ def tool_create_item(call: ToolCall) -> Any:
             f"{len(set(call.readable))} projects and the call sent no project_id",
             rule_id="decision.subject_names_project",
             hint=f"send project_id, one of: {', '.join(sorted(set(call.readable)))}")
+    if (args.get("question") or "").strip():
+        # GRPH-3345. A new question names its issue; refused before any write.
+        try:
+            waits_svc.check_asker_fields(
+                args.get("issue"), args.get("options"), args.get("recommended"),
+                args.get("recommended_text"), args.get("recommended_reason"))
+        except ValueError as e:
+            raise errors.Refused(422, str(e), rule_id="decision.question_names_issue") from e
     caller = _agent_for_call(db, key, args, session_id) if is_wait else None
     projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
     if args.get("status") == "blocked":
@@ -4481,6 +4500,10 @@ def tool_create_item(call: ToolCall) -> Any:
             prd_section=args.get("prd_section", ""),
             question=args.get("question"),
             options=args.get("options"),
+            issue=args.get("issue"),
+            recommended=args.get("recommended"),
+            recommended_text=args.get("recommended_text"),
+            recommended_reason=args.get("recommended_reason"),
             question_kind=args.get("question_kind"),
             subject=args.get("subject"),
             line_id=args.get("line_id"),

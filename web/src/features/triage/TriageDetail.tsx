@@ -11,7 +11,7 @@ import type { TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkR
 
 import { DrainNote } from "./DrainNote";
 
-import { acceptableRuling, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
+import { acceptableRuling, askerAnswer, askerDiffers, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
 
 /** `c` in the queue asks the open question's answer box to show itself. */
 export const OPEN_ANSWER_EVENT = "triage-open-answer";
@@ -20,13 +20,15 @@ const OPEN_QUESTION =
   "The agent asked an open question, so there are no options. Type the answer it should work from.";
 
 function AnswerOptions({
-  options, onAction, onText, recommendedOption,
+  options, onAction, onText, recommendedOption, askerOption,
 }: {
   options: TriageAction[];
   onAction: (a: TriageAction) => void;
   onText: (text: string) => void;
   /** The option the arbiter recommends, marked with text (GRPH-3343). Undefined when held back. */
   recommendedOption?: string;
+  /** The asking agent's option, marked with text (GRPH-3345). */
+  askerOption?: string;
 }) {
   const noOptions = options.length === 0;
   const [open, setOpen] = useState(noOptions);
@@ -61,6 +63,11 @@ function AnswerOptions({
       {recommendedOption && a.label === recommendedOption && (
         <span data-testid="recommended-option" className="shrink-0 rounded border border-purple/40 px-1.5 py-px font-mono text-micro text-purple">
           Arbiter's answer
+        </span>
+      )}
+      {askerOption && a.label === askerOption && (
+        <span data-testid="asker-option" className="shrink-0 rounded border border-accent/40 px-1.5 py-px font-mono text-micro text-accent">
+          Asking agent's answer
         </span>
       )}
     </button>
@@ -310,9 +317,10 @@ export function TriageDetail({
 }) {
   const optionActions = actions.filter((a) => a.option);
   const acceptAction = actions.find((a) => a.acceptsRuling);
+  const askerAction = actions.find((a) => a.acceptsAsker);
   // Snooze and escalate sit last (the approved design); the rest move the row forward.
   const tailActions = actions.filter((a) => !a.option && (a.key === "s" || a.key === "e"));
-  const moveActions = actions.filter((a) => !a.option && !a.acceptsRuling && a.key !== "s" && a.key !== "e");
+  const moveActions = actions.filter((a) => !a.option && !a.acceptsRuling && !a.acceptsAsker && a.key !== "s" && a.key !== "e");
   const rec = acceptableRuling(row);
   const word = stateWord(row);
   const provenance =
@@ -380,9 +388,15 @@ export function TriageDetail({
               An agent is still checking the PRD, published memory and earlier decisions. You can answer now. If you do, the agent stops checking.
             </p>
           )}
-          <Recommendation decision={row.decision} acceptAction={acceptAction} onAction={onAction} />
+          {row.decision.issue && (
+            <p data-testid="issue" className="mt-1.5 break-words text-body text-fg-2">{row.decision.issue}</p>
+          )}
+          <AskerCard row={row} askerAction={askerAction} onAction={onAction} />
+          <Recommendation decision={row.decision} acceptAction={acceptAction} onAction={onAction}
+            agreedWith={!askerDiffers(row) && acceptableRuling(row) && askerAnswer(row) ? row.decision.asker_recommendation : undefined} />
           {onAnswerText && (
-            <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} recommendedOption={rec?.option} />
+            <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} recommendedOption={rec?.option}
+              askerOption={row.decision.asker_recommendation?.option} />
           )}
         </>
       )}
@@ -600,8 +614,47 @@ function RulingCard({ r }: { r: TriageRuling }) {
 /** The arbiter's own section above the options (GRPH-3343, was GRPH-3111): the answer, why, what
  *  would change it, its sources and its own Accept — or that one exists and is held back, or the
  *  arbiter declined / left it to the person. The full RulingCard content stays reachable. */
-function Recommendation({ decision, acceptAction, onAction }: {
+function AskerCard({ row, askerAction, onAction }: {
+  row: TriageFeedRow;
+  askerAction?: TriageAction;
+  onAction: (a: TriageAction) => void;
+}) {
+  if (row.kind !== "blocker") return null;
+  const rec = row.decision?.asker_recommendation;
+  const answer = askerAnswer(row);
+  if (!rec || !answer) return null;
+  const differs = askerDiffers(row);
+  const agrees = !differs && !!acceptableRuling(row);
+  // When both agree the arbiter's card carries the asker's reason: one card, one Accept.
+  if (agrees) return null;
+  return (
+    <div data-testid="asker-recommendation" className="mt-3 break-words rounded-lg border border-accent/30 bg-accent/[0.06] px-3 py-2.5">
+      <div className="font-mono text-micro uppercase tracking-[0.07em] text-accent">The asking agent recommends</div>
+      <div className="mt-1 text-body text-fg">{answer}</div>
+      <p className="mt-1 text-small text-fg-2">{rec.reason}</p>
+      {differs && (
+        <p data-testid="recommendations-differ" className="mt-1 text-small text-st-blocked">
+          The arbiter and the asking agent recommend different answers.
+        </p>
+      )}
+      {differs && askerAction && (
+        <button
+          onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
+          onClick={() => onAction(askerAction)}
+          className="mt-2 flex min-h-8 items-center gap-2 rounded-md border border-accent bg-accent px-3 py-1 text-small font-semibold text-bg"
+        >
+          <kbd className="rounded bg-black/15 px-1 font-mono text-micro">{askerAction.key.toUpperCase()}</kbd>
+          {askerAction.label}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function Recommendation({ decision, acceptAction, onAction, agreedWith }: {
   decision: NonNullable<TriageBlockerRow["decision"]>;
+  /** The asking agent's recommendation when it names the same answer as the arbiter's (GRPH-3345). */
+  agreedWith?: { reason: string };
   acceptAction?: TriageAction;
   onAction?: (a: TriageAction) => void;
 }) {
@@ -634,6 +687,11 @@ function Recommendation({ decision, acceptAction, onAction }: {
       ) : <RulingCard key={r.id} r={r} />)}
       {!rulings.length && decision.arbiter_left_to_person && (
         <p data-testid="left-to-person" className="mt-1 text-small text-muted">{decision.arbiter_left_to_person.reason}</p>
+      )}
+      {agreedWith && (
+        <p data-testid="asker-agrees" className="mt-1 text-small text-fg-2">
+          The asking agent agrees: {agreedWith.reason}
+        </p>
       )}
       {same && (
         <p data-testid="same-model" className="mt-1 text-small text-st-blocked">

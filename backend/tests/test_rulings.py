@@ -389,7 +389,7 @@ def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db
                   "capabilities": {"vendor": "anthropic", "model": "opus"}})[
         "structuredContent"]["agent_id"]
     wait_id = _rpc(client, watcher_key, "create_item", {
-        "title": "Which store?", "agent_id": asker, "question": "Which store?",
+        "title": "Which store?", "agent_id": asker, "issue": "an issue", "question": "Which store?",
         "options": ["redis", "postgres"]})["structuredContent"]["id"]
     from app.models import Item
     wait = db.get(Item, wait_id) or db.query(Item).filter(Item.key == wait_id).one()
@@ -1206,7 +1206,7 @@ def test_a_question_filed_by_a_registered_agent_snapshots_its_model_and_harness(
         "label": "asker", "capabilities": {"vendor": "anthropic", "model": "opus",
                                            "harness": "claude"}})["structuredContent"]["agent_id"]
     wait_id = _rpc(client, key, "create_item", {
-        "title": "Which store?", "agent_id": asker, "question": "Which store?",
+        "title": "Which store?", "agent_id": asker, "issue": "an issue", "question": "Which store?",
         "options": ["redis", "postgres"]})["structuredContent"]["id"]
     wait = db.get(Item, wait_id)
     d = waits.decision_dict(wait)
@@ -1224,7 +1224,7 @@ def test_an_asker_that_declared_no_harness_reads_not_recorded(client, auth, db):
         "label": "asker", "capabilities": {"vendor": "anthropic", "model": "opus"}})[
         "structuredContent"]["agent_id"]
     wait_id = _rpc(client, key, "create_item", {
-        "title": "q", "agent_id": asker, "question": "Which?"})["structuredContent"]["id"]
+        "title": "q", "agent_id": asker, "issue": "an issue", "question": "Which?"})["structuredContent"]["id"]
     d = waits.decision_dict(db.get(Item, wait_id))
     assert (d["asked_by"], d["asker_model"], d["asker_harness"]) == (asker, "opus", None)
     assert d["asker_note"] == "the asker's harness was not recorded"

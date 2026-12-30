@@ -1528,6 +1528,13 @@ export interface TriageArbiterTry {
   ended: string;
 }
 
+/** The asking agent's recommendation (GRPH-3345): one option or its own text, with a reason. */
+export interface AskerRecommendation {
+  option?: string;
+  text?: string;
+  reason: string;
+}
+
 export interface TriageBlockerRow extends TriageFeedBase {
   kind: "blocker";
   owner: string | null;
@@ -1536,6 +1543,10 @@ export interface TriageBlockerRow extends TriageFeedBase {
   decision?: {
     question: string;
     options: string[];
+    /** GRPH-3345. What the issue is, as the asking agent wrote it; absent on older questions. */
+    issue?: string;
+    /** GRPH-3345. The asking agent's own pick (an option or its text) and why; absent when none was filed. */
+    asker_recommendation?: AskerRecommendation;
     /** Present on a feed from a server with the arbiter (GRPH-3111): only the current version's. */
     question_version?: string;
     rulings?: TriageRuling[];
