@@ -1,6 +1,6 @@
 import type { TicketStatusState } from "@/components/kit/TicketStatus";
 import { LIVE_STAGES } from "@/lib/types";
-import type { FleetOverview, LiveAgent, LiveBoard, LiveDelegationRow, LiveFeedRow, LiveFileKind, LiveFileState, LiveStage, LiveUser } from "@/lib/types";
+import type { LiveUnheld, FleetOverview, LiveAgent, LiveBoard, LiveDelegationRow, LiveFeedRow, LiveFileKind, LiveFileState, LiveStage, LiveUser } from "@/lib/types";
 
 /** Same mapping as Fleet: role colour is the status that role produces. */
 export const ROLE_TONE: Record<string, string> = {
@@ -288,6 +288,8 @@ export interface RoomTicket {
   title: string;
   status: string;
   stage: LiveStage | null;
+  /** False for a ticket no agent holds (GRPH-3404): no holder, no face. */
+  held: boolean;
   holderId: string;
   holderLabel: string;
   vendor: string;
@@ -347,7 +349,7 @@ function recordedBuilder(h: LiveAgent["holdings"][number]): RoomParty | null {
  *  Hand-off. A ticket only a reviewer holds on this board takes its builder from the item's
  *  record (GRPH-3119) — a fleet builder exits once it hands off — and has none only when
  *  the item records none. */
-export function roomTickets(board: LiveBoard): RoomTicket[] {
+export function roomTickets(board: LiveBoard, unheld?: LiveUnheld | null): RoomTicket[] {
   const seen = new Map<string, RoomTicket>();
   for (const u of board.users) {
     for (const a of u.agents) {
@@ -378,6 +380,7 @@ export function roomTickets(board: LiveBoard): RoomTicket[] {
           title: h.title,
           status: h.status,
           stage: h.stage ?? null,
+          held: true,
           holderId: a.id,
           holderLabel: a.label,
           vendor: party.vendor,
@@ -397,7 +400,47 @@ export function roomTickets(board: LiveBoard): RoomTicket[] {
       }
     }
   }
+  // GRPH-3404: tickets nobody holds. A held ticket is never also drawn unheld.
+  for (const u of unheld?.tickets ?? []) {
+    if (seen.has(u.id)) continue;
+    seen.set(u.id, {
+      id: u.id,
+      title: u.title,
+      status: u.status,
+      stage: u.stage ?? null,
+      held: false,
+      holderId: "",
+      holderLabel: "",
+      vendor: "undeclared",
+      model: "undeclared",
+      builder: null,
+      reviewer: null,
+      bounces: 0,
+      escalated: false,
+      blocked: !!u.blocked,
+      questionState: u.question_state ?? null,
+      sortOrder: u.sort_order ?? null,
+      number: u.number ?? keyNumber(u.id),
+      prd: u.prd ?? null,
+      line: u.line ?? null,
+      kind: u.kind ?? null,
+    });
+  }
   return [...seen.values()];
+}
+
+/** Unheld tickets at a stage that the cap left out of the list: `total` less backlog (never
+ *  listed) less what is listed. 0 from a server that sends no totals. */
+export function unheldMore(unheld: LiveUnheld | null | undefined, stage: LiveStage): number {
+  const t = unheld?.totals?.[stage];
+  if (!t) return 0;
+  const listed = (unheld?.tickets ?? []).filter((x) => x.stage === stage).length;
+  return Math.max(0, t.total - t.backlog - listed);
+}
+
+/** Backlog tickets at a stage: counted, never listed. */
+export function unheldBacklog(unheld: LiveUnheld | null | undefined, stage: LiveStage): number {
+  return unheld?.totals?.[stage]?.backlog ?? 0;
 }
 
 /** Tracker order: `sort_order`, then number. A ticket with no stored order sorts last. */

@@ -81,7 +81,7 @@ describe("Live stage schema", () => {
     const router = readFileSync(resolve(backend, "app/routers/live.py"), "utf8");
     expect(router).toContain('@router.get("/rooms")');
     const svc = readFileSync(resolve(backend, "app/services/live.py"), "utf8");
-    const room: Record<keyof LiveRoom, true> = { project_id: true, name: true, direction: true, board: true };
+    const room: Record<keyof LiveRoom, true> = { project_id: true, name: true, direction: true, board: true, unheld: true };
     for (const k of Object.keys(room)) expect(svc).toContain(`"${k}": `);
     const read: Record<keyof LiveRooms, true> = { served_at: true, project_id: true, rooms: true };
     for (const k of Object.keys(read)) expect(svc).toContain(`"${k}": `);

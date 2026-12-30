@@ -14,6 +14,10 @@
   or focus an agent to narrow the stream. Calls that named no agent are counted on the credential.
 - **Delegations**: what a planner handed to children: open, claimed (by whom, declared model),
   expired (a spawn that died before registering), or superseded. A tier mismatch is stated.
+- **Rooms and waiting tickets**: a room draws held tickets and also the ones nobody holds
+  (waiting for a builder, a reviewer or a person), with their status and no agent face. Each
+  stage lists up to a cap and says "+N more" past it; backlog is counted, not listed. The number
+  above each stage is agents working there, not tickets, so it can be 0 while tickets wait.
 - **Tickets in motion** (lanes over the last ten minutes) and the **planner desk** (open
   allocations and anything waiting on a colliding area).
 
