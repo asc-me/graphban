@@ -77,6 +77,11 @@
   --color-control: #626c75;
   --color-control-hover: #6e7780;
 
+  /* The outline of a shape on the diagram canvas. The outline is what says which kind a shape
+     is, so it holds ≥3:1 against the canvas, a group's frame and the "Show" tints behind it
+     (1.4.11, GRPH-3368). A hairline token here drew it at 1.15:1. */
+  --color-diagram-outline: #8b949e;
+
   --color-fg: #e6e9ec;
   --color-fg-2: #dfe3e7;
   --color-muted: #8b949e;
