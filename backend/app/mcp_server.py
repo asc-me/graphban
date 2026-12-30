@@ -3922,17 +3922,21 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                     is not None):
                 _named = args.get("agent_id")
                 if not (isinstance(_named, str) and _named.strip()):
-                    raise authz.Forbidden(
+                    raise errors.Refused(
+                        403,
                         f"api key {key.name!r} is used by registered agents, so an "
                         "`attestation` must name the agent making it",
+                        rule_id="review.role_gated_tools",
                         hint="pass `agent_id` with the attestation",
                     )
                 if any(isinstance(e, dict) and e.get("kind") == "attestation"
                        and str(e.get("adapter") or "").strip().lower() == "ci"
                        for e in (args.get("evidence") or [])):
-                    raise authz.Forbidden(
+                    raise errors.Refused(
+                        403,
                         f"api key {key.name!r} is used by registered agents and cannot "
                         "store an attestation under the `ci` adapter name",
+                        rule_id="review.role_gated_tools",
                         hint="attest under your own adapter name; `ci` is for the CI key",
                     )
             _author = _agent_for_call(db, key, args, session_id)
