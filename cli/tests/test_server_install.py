@@ -74,7 +74,7 @@ class World:
         m.setattr(server_mod, "_sleep", self._sleep)
         m.setattr(server_mod, "_clock", lambda: self.now)
         m.setattr(server_mod, "pair_start", lambda url: {
-            "device_code": "dev-1", "user_code": "ABCD-1234", "interval": 1, "expires_in": 900})
+            "device_code": "dev-1", "user_code": "ABCD-1234", "interval": 1, "expires_in": 600})
         m.setattr(server_mod, "pair_poll", self._pair_poll)
         m.setattr(server_mod, "authenticated", self._authenticated)
         m.setattr(setup_mod, "run", self._setup_run)
@@ -142,7 +142,7 @@ class World:
         self.opened.append(url)
         return self.browser
 
-    def _pair_poll(self, url, device):
+    def _pair_poll(self, url, device, *, timeout=None):
         self.polls += 1
         if self.polls < self.approve_after:
             return {"status": "pending"}
@@ -448,16 +448,41 @@ def test_env_file_kept_but_volume_gone_stops_and_explains(world, capsys):
 
 
 @POSIX
-def test_pairing_that_never_arrives_leaves_the_server_up_and_says_how_to_resume(world, capsys):
+@pytest.mark.parametrize("lifetime, browser_delay", [(600, 0), (120, 2)])
+def test_pairing_that_never_arrives_leaves_the_server_up_and_says_how_to_resume(
+        world, capsys, monkeypatch, lifetime, browser_delay):
     world.approve_after = 10 ** 9
     world.browser = False
+    requested = None
+
+    def start(url):
+        nonlocal requested
+        requested = world.now
+        world.now += 1
+        return {"device_code": "dev-1", "user_code": "ABCD-1234", "interval": 3,
+                "expires_in": lifetime}
+
+    def open_browser(url):
+        world.now += browser_delay
+        return world._open(url)
+
+    def poll(url, device, *, timeout):
+        remaining = requested + lifetime - world.now
+        assert 0 < timeout <= remaining
+        world.now += 0.1
+        return world._pair_poll(url, device, timeout=timeout)
+
+    monkeypatch.setattr(server_mod, "pair_start", start)
+    monkeypatch.setattr(server_mod, "_open_browser", open_browser)
+    monkeypatch.setattr(server_mod, "pair_poll", poll)
     assert _install() == 1
     err = capsys.readouterr().err
+    assert f"waiting up to {lifetime // 60} minutes" in err
     assert "http://localhost:8080" in err and "over SSH that is normal" in err
     assert "server is up, this machine is not set up yet" in err
     assert "re-run `gban server install` to continue" in err
     assert world.deploys() and world.setup_clients == []
-    assert world.now >= server_mod.PAIR_TIMEOUT
+    assert world.now - requested == lifetime
 
 
 @POSIX

@@ -1223,6 +1223,7 @@ class RequestOut(ORMModel):
     snoozed_until: datetime | None = None
     merged_into: str | None = None  # rendered key of the merge target (filled by the router)
     action_id: str | None = None  # the triage action just taken, for undo
+    notified: bool | None = None  # decline only: True when a message was sent to the submitter
 
     # Rows created before these columns existed can hold NULL; coerce to the default.
     @field_validator("meta", mode="before")

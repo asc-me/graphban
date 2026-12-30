@@ -133,7 +133,7 @@ cloning anything (there is no offline install). macOS and Linux only. It:
    unit on Linux or a launchd LaunchAgent on macOS, on an owner-only socket in
    `~/.graphban/server/apply`;
 8. prints the sign-up URL and tries to open a browser (no browser, e.g. over SSH, is normal),
-   then waits up to 15 minutes for the pairing code it prints to be approved;
+   then waits up to 10 minutes for the pairing code it prints to be approved;
 9. runs the harness bridge step against the new server and sends the machine report, and
    prints the version, directories, bind address and ports, update-helper state and each
    harness;
@@ -190,7 +190,7 @@ alone takes a checkout from nothing set up to adopted, asking before each thing 
 1. **Server.** With no `--server` and no stored URL it uses the server `gban server install`
    set up on this computer; with none it says so and asks `Install a Graphban server on this
    computer now? [y/N]`. A yes runs `gban server install` in-process — its own sign-up URL,
-   its own 15-minute wait for pairing, its own failure modes — and skips that install's
+   its own 10-minute wait for pairing, its own failure modes — and skips that install's
    hand-off to adopt, so the two never recurse. An install that does not finish stops the adopt
    with the install's message and nothing written (no manifest, no repo file, no home entry);
    `gban adopt` again resumes the install at its unfinished step. A no installs nothing and
