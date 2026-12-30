@@ -718,6 +718,7 @@ class DrainLeases:
         landed_branches: list[str] = []
         own_branches: list[tuple[str, str]] = []
         behind_branches: list[tuple[str, str]] = []
+        notes = []
         for branch, head, host, lapsed_at in branches:
             moved = self.moved(branch, head)
             if moved is None:
@@ -760,11 +761,13 @@ class DrainLeases:
                 reason = (f"host {host}'s branch {branch} moved after its cluster lease lapsed "
                           f"at {lapsed_at} (last reported {head or 'no commit'}); look at that "
                           "branch before this work is built again")
-                # The branch goes with the ask. One row naming it is its owner (GRPH-2677).
-                # Several rows name it when keep stamped the seated child's branch onto the
-                # cluster; the server then holds only the item whose own work it is
-                # (GRPH-3452).
+                # Even a single requested row can carry a sibling's branch (GRPH-3452).
+                # Only an explicit ownership verdict lets us continue past this move.
                 held = self._ask(items, hold=True, reason=reason, branch=branch)
+                if (held and held.get("unowned") is True and held.get("held") is False
+                        and not held.get("held_by") and not held.get("blocked")):
+                    notes.append(f"the moved branch {branch} belongs to another item")
+                    continue
                 if held is not None and held.get("held"):
                     observe.emit("cluster_held_for_person", item=seed,
                                  detail=f"{seed}: held for a person: {reason}")
@@ -772,7 +775,6 @@ class DrainLeases:
         took = self._ask(items, takeover=True)
         if took is not None and took.get("granted"):
             self.held[seed] = items
-            notes = []
             if landed_branches:
                 notes.append(f"the moved branch {', '.join(landed_branches)} already landed "
                              "(PR merged, identical tree)")

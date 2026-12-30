@@ -161,6 +161,27 @@ def test_a_lapsed_lease_whose_branch_moved_is_held_for_a_person():
     assert leases.held == {}
 
 
+def test_a_moved_branch_belonging_to_a_sibling_allows_takeover():
+    """Only the other item owns the moved branch. The server declines the hold for this
+    item, so the host can take it after checking the rest of the cluster."""
+    server = _Server([LAPSED, {"held": False, "blocked": [], "held_by": [], "unowned": True},
+                      {"granted": True}])
+    leases = _leases(server, tip=lambda branch: (True, "b" * 40))
+    assert leases.acquire("GRPH-1", ["GRPH-1"]) is True
+    assert server.asks[1]["hold"] is True and server.asks[1]["branch"] == "gb/wave-9"
+    assert server.asks[2]["takeover"] is True
+    assert leases.held == {"GRPH-1": ["GRPH-1"]}
+
+
+def test_a_refused_hold_without_an_ownership_verdict_does_not_allow_takeover():
+    for reply in (None, {"held": False, "blocked": [], "held_by": []},
+                  {"held": False, "held_by": [{"item": "GRPH-1"}]}):
+        server = _Server([LAPSED, reply])
+        leases = _leases(server, tip=lambda branch: (True, "b" * 40))
+        assert leases.acquire("GRPH-1", ["GRPH-1"]) is False
+        assert len(server.asks) == 2 and leases.held == {}
+
+
 def test_an_unread_remote_takes_no_lapsed_lease():
     server = _Server([LAPSED])
     leases = _leases(server, tip=lambda branch: (False, None))

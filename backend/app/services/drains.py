@@ -1191,43 +1191,34 @@ def _refuse_outside_scopes(db: Session, drain: Drain, *, host: str, agent_id: st
         f"this host seats only {allowed}; {', '.join(outside)} is outside those scopes")
 
 
-def _known_commits(db: Session, item_id: str) -> list[str]:
+def _supervisor_branch(entry: dict) -> str:
+    """The branch in a supervisor receipt precedes any quoted reason or commit."""
+    detail = str(entry.get("detail") or "")
+    if detail.startswith("gbfleet:"):
+        quoted = detail.split("`", 2)
+        if len(quoted) == 3:
+            return quoted[1]
+    return str(entry.get("branch") or "")
+
+
+def _known_commits(item: Item, branch: str) -> list[str]:
     """The heads gbfleet recorded on the item that owns a lapsed lease's branch (GRPH-2990).
 
     Every note that names a head counts, not only `gbfleet: committed` (GRPH-3059): a build
     outcome, a trunk merge and a rebase name one too, and an item's first commit may be on
     the build outcome alone. The base a branch was cut from is not a head. The supervisor
-    writes them all about the item's own branch, so a branch tip among these is the item's own known work — the lease lapsed while
-    its child kept building — not somebody else's push. The caller takes such a cluster over
-    from that tip instead of holding it for a person; a tip the ledger does not know holds."""
+    writes them about the item's own branch. The caller takes a cluster over from such a
+    tip instead of holding it for a person."""
     from app.services import items as items_svc
 
-    item = db.get(Item, item_id)
-    if item is None:
-        return []
-    seen: list[str] = []
-    for sha in (*items_svc.committed_commits(item.evidence),
-                *items_svc.recorded_heads(item.evidence),
-                *(sha for _i, _branch, sha in items_svc.branch_heads(item.evidence))):
-        if sha not in seen:
-            seen.append(sha)
-    return seen
-
-
-def _branch_known_commits(db: Session, branch: str, item_id: str) -> list[str]:
-    """Commits recorded on every item whose lease row names `branch`, plus `item_id`'s own.
-
-    The supervisor renews each item of a cluster with the seated child's branch, so an item
-    that was only in the cluster names a branch whose commits are recorded on another item.
-    A tip recorded on any of them is the branch's own known work, not a stranger's."""
-    owners = [item_id, *(i for i in db.scalars(
-        select(DrainLease.item_id).where(DrainLease.branch == branch)).all() if i != item_id)]
-    seen: list[str] = []
-    for owner in owners:
-        for sha in _known_commits(db, owner):
-            if sha not in seen:
-                seen.append(sha)
-    return seen
+    # Older head notes omit the branch. Only consider those on the identified owner.
+    evidence = [entry for entry in item.evidence or [] if isinstance(entry, dict)
+                and _supervisor_branch(entry) in ("", branch)]
+    return list(dict.fromkeys([
+        *items_svc.committed_commits(evidence),
+        *items_svc.recorded_heads(evidence),
+        *(sha for _, name, sha in items_svc.branch_heads(evidence) if name == branch),
+    ]))
 
 
 def _item_owns_branch(item: Item, branch: str) -> bool:
@@ -1237,15 +1228,22 @@ def _item_owns_branch(item: Item, branch: str) -> bool:
     naming the branch is not ownership. The item's own `branch` is, and so is a supervisor
     note that names this branch on this item — a commit, a cut, or a merge of main.
     """
-    if (item.branch or "").strip() == branch:
-        return True
-    token = f"`{branch}`"
-    for entry in item.evidence or []:
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("branch") == branch or token in str(entry.get("detail") or ""):
-            return True
-    return False
+    if (item.branch or "").strip():
+        return item.branch.strip() == branch
+    return any(_supervisor_branch(entry) == branch for entry in item.evidence or []
+               if isinstance(entry, dict))
+
+
+def _branch_owners(db: Session, lease: DrainLease) -> dict[str, Item]:
+    """Look beyond the ask, within the original holder's drain (GRPH-3452).
+
+    A host can ask for just one sibling. Its lease stamp identifies the seat, and the
+    item's branch or supervisor evidence identifies whose work that seat was building.
+    """
+    items = db.scalars(select(Item).join(DrainLease, DrainLease.item_id == Item.id).where(
+        DrainLease.drain_id == lease.drain_id, DrainLease.agent_id == lease.agent_id,
+        DrainLease.branch == lease.branch))
+    return {item.id: item for item in items if _item_owns_branch(item, lease.branch)}
 
 
 def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
@@ -1295,6 +1293,7 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
         select(DrainLease).where(DrainLease.item_id.in_(ids))).all()}
     held_by: list[dict] = []
     lapsed: list[dict] = []
+    known_by_branch: dict[tuple[str, str, str], list[str]] = {}
     for item_id, key in wanted:
         row = rows.get(item_id)
         if row is None:
@@ -1304,10 +1303,15 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
         if _live(row.expires_at, now):
             held_by.append(_lease_holder(row, now))
         elif row.branch and not takeover:
+            seat = (row.drain_id, row.agent_id, row.branch)
+            if seat not in known_by_branch:
+                owners = _branch_owners(db, row)
+                known_by_branch[seat] = list(dict.fromkeys(
+                    sha for owner in owners.values() for sha in _known_commits(owner, row.branch)))
             lapsed.append({"item": key, "host": row.host, "agent_id": row.agent_id,
                            "branch": row.branch, "head": row.head,
                            "lapsed_at": _aware(row.expires_at).isoformat(),
-                           "known_commits": _branch_known_commits(db, row.branch, item_id)})
+                           "known_commits": known_by_branch[seat]})
     refused = {"drain": drain.name, "drain_id": drain.id, "granted": False,
                "held_by": held_by, "lapsed": lapsed, "items": [k for _, k in wanted],
                "expires_at": None}
@@ -1362,12 +1366,11 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     the person clearing the blocker frees the cluster with nothing left behind. Refused, with
     nothing written, while any of the items is leased live: that host is still building.
 
-    `branch` names the moved branch (GRPH-2677): a single lease row naming it owns that
-    branch and is held. Several rows naming it do not (GRPH-3452) — `keep` stamps the seated
-    child's branch onto the whole cluster — so only the items whose own work the branch is
-    are held. The rest stay unblocked, and their rows stay for the normal takeover check.
-    When none of the sharers record the branch as their own, the stamp is the only signal
-    and each named row is still held: an owner the ledger cannot see is not a passenger.
+    `branch` names the moved branch (GRPH-2677). `keep` stamps the seated child's branch
+    onto the whole cluster, so even a single requested row can name a sibling's branch
+    (GRPH-3452). Hold only the requested owners. When the ledger has no ownership
+    evidence, retain the original hold for a row with no branch of its own. Return
+    `unowned` when the named rows belong to siblings so the caller can finish its checks.
     No row naming it means nothing is held. Empty keeps the whole-cluster hold an older
     caller sends.
     """
@@ -1382,29 +1385,42 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     if not text:
         raise DrainRefused("say why the cluster is held for a person")
     rows = list(db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all())
+    seats: dict[tuple[str, str], dict[str, Item]] = {}
     if branch:
         named = [r for r in rows if r.branch == branch]
-        if len(named) > 1:
-            # At least one sharer records the branch as its own work: the others were
-            # stamped by keep and do not own the move (GRPH-3452).
-            recorded = []
-            for row in named:
-                item = db.get(Item, row.item_id)
-                if item is not None and _item_owns_branch(item, branch):
-                    recorded.append(row)
-            if recorded:
-                named = recorded
-        owned = {r.item_id for r in named}
+        owned = set()
+        for row in named:
+            seat = (row.drain_id, row.agent_id)
+            if seat not in seats:
+                seats[seat] = _branch_owners(db, row)
+            owners = seats[seat]
+            if row.item_id in owners:
+                owned.add(row.item_id)
+            elif not owners and not (db.get(Item, row.item_id).branch or "").strip():
+                owned.add(row.item_id)
         wanted = [(item_id, key) for item_id, key in wanted if item_id in owned]
         ids = [item_id for item_id, _ in wanted]
         rows = [r for r in rows if r.item_id in owned]
         if not wanted:
-            return {"drain": drain.name, "held": False, "blocked": [], "held_by": []}
+            reply = {"drain": drain.name, "held": False, "blocked": [], "held_by": []}
+            if named:
+                reply["unowned"] = True
+            return reply
     live = [r for r in rows if _live(r.expires_at, now)]
     if live:
         return {"drain": drain.name, "held": False, "blocked": [],
                 "held_by": [{"item": r.item_key, "host": r.host, "agent_id": r.agent_id}
                             for r in live]}
+    # Once the owner's row goes, an anonymous sibling's stamp would look like its
+    # own branch on the next ask. Retire only the lapsed stamps of this same seat.
+    for (drain_id, holder), owners in seats.items():
+        if not owners.keys() & set(ids):
+            continue
+        db.execute(update(DrainLease).where(
+            DrainLease.drain_id == drain_id, DrainLease.agent_id == holder,
+            DrainLease.branch == branch, DrainLease.expires_at <= now,
+            DrainLease.item_id.not_in(owners)).values(branch=None, head=None)
+            .execution_options(synchronize_session=False))
     db.execute(delete(DrainLease).where(DrainLease.item_id.in_(ids))
                .execution_options(synchronize_session=False))
     db.commit()
