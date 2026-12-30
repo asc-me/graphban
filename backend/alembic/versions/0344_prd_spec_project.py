@@ -6,16 +6,16 @@ A PRD can rely on a spec in a project reached by a live link, cited
 version and behind flag from the home project. Empty on every existing row and on every
 local pin and lock row: the spec lives in the PRD's own project (`project_id`).
 
-Revision ID: 0343
-Revises: 0342
+Revision ID: 0344
+Revises: 0343
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0343"
-down_revision: Union[str, None] = "0342"
+revision: str = "0344"
+down_revision: Union[str, None] = "0343"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
