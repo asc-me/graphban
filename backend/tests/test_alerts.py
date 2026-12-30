@@ -203,8 +203,12 @@ def test_alert_hidden_and_unreadable_after_access_lost(client, auth, db):
 
 def test_alert_dict_carries_title_tag_and_derived_impact(db):
     from app.services import fleet as fleet_svc
+    from app.services import prds as prds_svc
 
-    _, wait = _pair(db)
+    prd = prds_svc.create_prd(db, project_id="core", title="Store", body="## A\n\nx\n")
+    ticket, wait = _pair(db)
+    ticket.prd_id = prd.id
+    db.commit()
     ticket_free = items_svc.create_item(db, project_id="core", title="loose q", status="blocked",
                                         question="Anything?", options=["a", "b"])
     rows = alerts_svc.write_for_wait(db, wait, ["u1"]) + alerts_svc.write_for_wait(db, ticket_free, ["u1"])
@@ -213,11 +217,13 @@ def test_alert_dict_carries_title_tag_and_derived_impact(db):
     assert blocked["impact"] == "blocks" and blocked["ticket"]
     assert loose["title"] == "loose q" and loose["ticket"] is None
     assert loose["impact"] == "question"
-    # a live drain wins; an unknown read claims nothing
+    # a live drain wins for a holder on a PRD; an unfiled question with nothing waiting
+    # is not drain_waiting even while drain_status(None) would say live (GRPH-3399).
     orig = fleet_svc.drain_status
     try:
         fleet_svc.drain_status = lambda *a, **k: "live"
         assert alerts_svc.alert_dict(db, rows[0])["impact"] == "drain_waiting"
+        assert alerts_svc.alert_dict(db, rows[1])["impact"] == "question"
         fleet_svc.drain_status = lambda *a, **k: "unknown"
         assert alerts_svc.alert_dict(db, rows[1])["impact"] == "question"
     finally:

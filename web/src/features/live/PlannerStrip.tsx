@@ -1,6 +1,6 @@
 import type { LiveRoom } from "@/lib/types";
 
-import { dispatches, heldRows } from "./liveUtils";
+import { dispatches, heldLabel, heldRows } from "./liveUtils";
 
 /** The planner strip above the rooms (GRPH-2937): dispatches from delegation records, and
  *  the tickets each drain held back with its reason. A drain that sent no held set reads
@@ -44,8 +44,10 @@ export function PlannerStrip({ rooms }: { rooms: LiveRoom[] }) {
                     </>
                   ) : (
                     <>
-                      <span className="font-mono text-fg">{h.item}</span> held: {h.detail || h.kind}{" "}
-                      <span className="text-faint">({h.kind})</span>
+                      <span className="font-mono text-fg">{h.item}</span> {heldLabel(h.kind, h.detail).text}
+                      {heldLabel(h.kind, h.detail).kind && (
+                        <span className="text-faint"> ({heldLabel(h.kind, h.detail).kind})</span>
+                      )}
                     </>
                   )}{" "}
                   <span className="text-faint">{h.project}</span>

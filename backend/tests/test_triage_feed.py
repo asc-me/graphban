@@ -55,7 +55,7 @@ def test_all_kinds_needs_you_first_with_view_counts(client, auth, db, triage_pro
                               touchpoints=["app/routers/x.py"])
     b = items_svc.create_item(db, project_id=pid, title="Edit router too", status="next",
                               touchpoints=["app/routers/x.py"])
-    blocked = _blocked(db, "Needs a call", reason="waiting on a person in legal", project=pid)
+    blocked = _blocked(db, "Needs a call", reason="waiting on legal sign-off", project=pid)
     f = _feed(client, auth, pid)
     kinds = [r["kind"] for r in f["rows"]]
     assert {"bug", "feature", "collision", "blocker"} <= set(kinds)
@@ -68,9 +68,10 @@ def test_all_kinds_needs_you_first_with_view_counts(client, auth, db, triage_pro
     assert c["all"] == len(f["rows"])
     assert all(r["view"] == "needs_you" for r in f["rows"][:c["needs_you"]])
     blocker = next(r for r in f["rows"] if r["id"] == blocked.key)
-    assert blocker["reason"] == "waiting on a person in legal"
+    assert blocker["reason"] == "waiting on legal sign-off"
     assert blocker["view"] == "waiting"
-    assert blocker["next_step"] == "Not recorded"  # a written reason is not a next step
+    assert blocker["next_step"] == "waiting on legal sign-off"  # the blocker's own text
+    assert blocker["rank_reason"] != "waiting on other work"
     col = next(r for r in f["rows"] if r["kind"] == "collision"
                and {a.key, b.key} <= {m["id"] for m in r["members"]})
     assert col["risk"] == "serialize"
@@ -992,7 +993,7 @@ def test_next_step_names_the_last_unfinished_ticket_and_survives_a_loop(client, 
     rows = {r["id"]: r for r in _feed(client, auth)["rows"]}
     assert rows[t1.key]["next_step"] == f"Waiting on {t3.key}, which is also blocked"
     assert rows[t2.key]["next_step"] == f"Waiting on {t3.key}, which is also blocked"
-    assert rows[t3.key]["next_step"] == "Not recorded"
+    assert rows[t3.key]["next_step"] == "x"  # the blocker text, not "Not recorded"
     # A loop, written straight to the model: the page still answers, naming one of the two.
     l1 = _blocked(db, "l1")
     l2 = _blocked(db, "l2")
@@ -1100,6 +1101,79 @@ def test_an_answered_decision_is_a_receipt_in_no_view(client, auth, db):
         assert f["counts"][v] == sum(r["view"] == v for r in f["rows"])
 
 
+def test_a_person_step_written_in_words_is_needs_you_unless_it_has_a_dependency(
+        client, auth, db, triage_project):
+    from app.services import links as links_svc
+
+    pid = triage_project
+    walk = _blocked(db, "walk", reason="waiting on the owner to walk it", project=pid)
+    human = _blocked(db, "human", reason="x", project=pid, tags=["wait:human"])
+    dep = _blocked(db, "dep", reason="other", project=pid)
+    mixed = _blocked(db, "mixed", reason="Needs a person: re-walk it", project=pid)
+    links_svc.create_link(db, a=mixed.id, b=dep.id, type_="dependency", project_id=pid)
+    rows = {r["id"]: r for r in _feed(client, auth, pid)["rows"]}
+    assert rows[walk.key]["view"] == "needs_you"
+    assert rows[walk.key]["next_step"] == "waiting on the owner to walk it"
+    assert rows[human.key]["view"] == "needs_you"
+    assert rows[mixed.key]["view"] == "waiting"
+
+
+def test_bare_you_or_owner_in_a_blocker_is_not_a_person_step(client, auth, db, triage_project):
+    pid = triage_project
+    ci = _blocked(db, "ci", reason="waiting on CI before you can merge", project=pid)
+    code = _blocked(db, "codeowner", reason="code owner review in the other repo", project=pid)
+    rows = {r["id"]: r for r in _feed(client, auth, pid)["rows"]}
+    assert rows[ci.key]["view"] == "waiting"
+    assert rows[ci.key]["next_step"] == "waiting on CI before you can merge"
+    assert rows[code.key]["view"] == "waiting"
+    assert rows[code.key]["next_step"] == "code owner review in the other repo"
+
+
+def test_unfiled_question_and_prd_holder_rank_the_same_on_triage_and_the_bell(
+        client, auth, db, triage_project):
+    """GRPH-3399: while a drain is live, an unfiled question nothing waits on is not
+    drain_waiting; a question with no PRD that holds up a ticket on a live PRD still is.
+    Triage and the bell agree in both cases."""
+    from app.models import Agent, Enrolment, utcnow
+    from app.services import alerts as alerts_svc
+    from app.services import items as items_svc
+    from app.services import links as links_svc
+    from app.services import prds as prds_svc
+
+    pid = triage_project
+    prd = prds_svc.create_prd(db, project_id=pid, title="Live", body="## A\n\nx\n")
+    db.add(Enrolment(id="enr-3399-live", project_id=pid, code_hash="x", role="worker",
+                     prd_id=prd.id, expires_at=utcnow() + timedelta(hours=1)))
+    db.flush()
+    db.add(Agent(id=f"{pid}-A3399", project_id=pid, number=3399, enrolment_id="enr-3399-live",
+                 state="working", last_seen_at=utcnow()))
+    db.commit()
+
+    loose = _handed_question(db, project=pid, title="unfiled nothing waits?")
+    ticket = items_svc.create_item(db, project_id=pid, title="on the live prd",
+                                   status="in_progress", prd_id=prd.id)
+    held = _handed_question(db, project=pid, title="unfiled holds up prd work?")
+    links_svc.create_link(db, a=ticket.id, b=held.id, type_="dependency", project_id=pid)
+    items_svc.update_item(db, ticket.id, status="blocked")
+
+    rows = {r["id"]: r for r in _feed(client, auth, pid)["rows"]}
+    loose_alert, = alerts_svc.write_for_wait(db, loose, ["u1"])
+    held_alert, = alerts_svc.write_for_wait(db, held, ["u1"])
+    db.commit()
+    loose_bell = alerts_svc.alert_dict(db, loose_alert)
+    held_bell = alerts_svc.alert_dict(db, held_alert)
+
+    assert rows[loose.key]["group"] == "questions"
+    assert loose_bell["impact"] != "drain_waiting"
+    assert loose_bell["impact"] == "question"
+    assert rows[held.key]["group"] == "drain"
+    assert held_bell["impact"] == "drain_waiting"
+    # One shared rule: the bell's impact names the same group Triage used.
+    bell_group = {"drain_waiting": "drain", "blocks": "blocks", "question": "questions"}
+    assert bell_group[loose_bell["impact"]] == rows[loose.key]["group"]
+    assert bell_group[held_bell["impact"]] == rows[held.key]["group"]
+
+
 def test_collision_row_ignores_blocked_and_backlog_chain(client, auth):
     """GRPH-3400: blocked/backlog tickets neither make nor join a row, nor chain two others."""
     _item(client, auth, "A", status="next", touchpoints=["app/p.py"])
@@ -1113,3 +1187,4 @@ def test_collision_row_ignores_blocked_and_backlog_chain(client, auth):
     rows = [r for r in f["rows"] if r["kind"] == "collision"]
     assert len(rows) == 1 and len(rows[0]["members"]) == 2
     assert {m["title"] for m in rows[0]["members"]} == {"A", "C"}
+
