@@ -881,14 +881,17 @@ def test_a_draft_the_prd_owns_and_cannot_lock_holds_approval_and_is_named(db, pi
     assert "link it again" in (held.value.hint or "").lower()
     db.rollback()
 
-    # Unlinked and linked again, the same PRD approves and the spec locks.
+    # Unlinked and linked again, the same PRD can lock. Linking after the last
+    # answer reopens the grill (GRPH-3267): the adopted draft was not in the
+    # hash record, so a further answer is what lets approval lock it.
     docs.unlink_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
     assert {(r.status, r.prd_id) for r in _history(db, pid, "auth-flow")} == {("idea", None)}
     docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    assert prd_svc.completion(db, prd.id, project_id=pid)["complete"] is False
+    approve(db, prd)
     assert prd_svc.completion(db, prd.id, project_id=pid)["complete"] is True
-    prd_svc.sync_status(db, prd)
     assert prd_svc.get_prd(db, prd.id).status == "approved"
-    assert _history(db, pid, "auth-flow")[-1].status == "approved"
+    assert _history(db, pid, "auth-flow")[-1].status == docs.LOCKED
 
 
 @pytest.mark.parametrize("slug", ["", "Bad Slug!", "../../etc/x"])
@@ -3667,6 +3670,15 @@ def test_a_linked_draft_with_no_rules_or_no_spec_diagram_holds_the_grill_and_say
     assert not any("no Rules" in q for q in held)
 
 
+def _resolve_grill(db, prd):
+    for name in prd_svc.DIMENSIONS:
+        prd_svc.set_dimension(db, prd.id, name, "resolved")
+
+
+def _locked_bodies(db, pid, slug="auth-flow"):
+    return [docs.body_text(r) for r in _history(db, pid, slug) if r.status == docs.LOCKED]
+
+
 def test_a_spec_draft_saved_after_the_last_answer_reopens_the_grill(db, pid):
     prd = prd_svc.create_prd(db, title="Unread", project_id=pid, body=BODY)
     _save_draft(db, pid, prd, "## Flow\nDRAFT-ONE")
@@ -3676,3 +3688,41 @@ def test_a_spec_draft_saved_after_the_last_answer_reopens_the_grill(db, pid):
     held = [q for q in _holds(db, pid, prd) if "saved after the last answer" in q]
     assert held and "auth-flow" in held[0]
     assert prd_svc.completion(db, prd.id, project_id=pid)["complete"] is False
+    _resolve_grill(db, prd)
+    prd_svc.sync_status(db, prd)
+    db.refresh(prd)
+    assert prd.status != "approved"
+    assert not any("DRAFT-TWO-UNREAD" in body for body in _locked_bodies(db, pid))
+
+
+def test_a_draft_that_folds_the_answer_and_adds_text_reopens_the_grill(db, pid):
+    """Folding the answer in is the normal flow; extra unread text still holds, and
+    that text is not locked. Sabotage: restore the all-folded exemption and the hold
+    is missing."""
+    prd = prd_svc.create_prd(db, title="Folded unread", project_id=pid, body=BODY)
+    _save_draft(db, pid, prd, "## Flow\nDRAFT-ONE")
+    _record_answer(db, prd, _DRAFT_ANSWER)
+    _save_draft(db, pid, prd, f"## Flow\n{_DRAFT_ANSWER}\nBRAND-NEW-UNREAD-RULE", base="0.1")
+    held = [q for q in _holds(db, pid, prd) if "saved after the last answer" in q]
+    assert held and "auth-flow" in held[0]
+    _resolve_grill(db, prd)
+    prd_svc.sync_status(db, prd)
+    db.refresh(prd)
+    assert prd.status != "approved"
+    assert not any("BRAND-NEW-UNREAD-RULE" in body for body in _locked_bodies(db, pid))
+
+
+def test_an_idea_linked_after_the_last_answer_reopens_the_grill(db, pid):
+    """`link_spec` keeps the idea row, so created_at is older than the answer. The
+    spec was not among the drafts at that answer, so it holds and is not locked."""
+    _idea(db, pid, _lockable("## Flow\nIDEA NEVER READ"))
+    prd = prd_svc.create_prd(db, title="Linked unread", project_id=pid, body=BODY)
+    _record_answer(db, prd, _DRAFT_ANSWER)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    held = [q for q in _holds(db, pid, prd) if "saved after the last answer" in q]
+    assert held and "auth-flow" in held[0]
+    _resolve_grill(db, prd)
+    prd_svc.sync_status(db, prd)
+    db.refresh(prd)
+    assert prd.status != "approved"
+    assert not any("IDEA NEVER READ" in body for body in _locked_bodies(db, pid))

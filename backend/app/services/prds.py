@@ -1050,6 +1050,7 @@ def record_grill_turns(
     total = len(existing)
     stored = _already_stored(existing, history, grill_window(db, prd_id, project_id=project_id))
     added = 0
+    answered = False
     for offset, message in enumerate(history[stored:]):
         text = (message.get("text") or "").strip()
         if not text:
@@ -1066,7 +1067,10 @@ def record_grill_turns(
             actor=actor if role == "user" else "",
         ))
         added += 1
+        answered = answered or role == "user"
     if added:
+        if answered:
+            snapshot_grill_spec_hashes(db, prd_id, project_id=project_id)
         db.commit()
     return added
 
@@ -1098,6 +1102,8 @@ def append_grill_turn(
         actor=actor,
     )
     db.add(turn)
+    if turn.role == "user":
+        snapshot_grill_spec_hashes(db, prd_id, project_id=project_id)
     db.commit()
     db.refresh(turn)
     return turn
@@ -4599,11 +4605,33 @@ def unfolded_answers(db: Session, prd: Prd) -> list[dict]:
     return out
 
 
-def _draft_after_last_answer_hold(db: Session, prd: Prd, project_id: str | None) -> str:
-    """A spec draft saved after the last answer was not read by the grill (GRPH-3267).
+def snapshot_grill_spec_hashes(
+    db: Session, prd_id: str, *, project_id: str | None = None,
+) -> None:
+    """Record the content hash of every spec draft this PRD owns (GRPH-3267).
 
-    It reopens the grill, so that text is not locked unread. A draft that holds the answers
-    it was saved after (the author folded them in) is the grill's own result and does not.
+    Called when a grill answer is stored: that is the last grill turn completion
+    grades. A later save, or a spec linked after the answer, does not match and
+    holds the grill so unread text is not locked. Does not commit.
+    """
+    from app.services import documents as documents_svc
+
+    prd = _prd_row(db, prd_id, project_id)
+    if prd is None:
+        return
+    prd.grill_spec_hashes = {
+        d["slug"]: d["content_hash"]
+        for d in documents_svc.grill_spec_drafts(db, prd)
+    }
+
+
+def _draft_after_last_answer_hold(db: Session, prd: Prd, project_id: str | None) -> str:
+    """A spec draft whose content hash is not the one recorded at the last answer
+    was not read by the grill (GRPH-3267).
+
+    It reopens the grill, so that text is not locked unread. Folding an answer into
+    the draft is a save like any other: matching words do not exempt a new hash.
+    A spec missing from the record (linked after the answer) holds the same way.
     """
     from app.services import documents as documents_svc
 
@@ -4613,15 +4641,9 @@ def _draft_after_last_answer_hold(db: Session, prd: Prd, project_id: str | None)
     if not answers:
         return ""
 
-    def _aware(dt):
-        return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
-
-    last = max(_aware(t.created_at) for t in answers)
-    words = grill_absorb_words(db, prd)
-    if all(answer_in_body(getattr(t, "text", None), words) for t in answers):
-        return ""
+    seen = prd.grill_spec_hashes or {}
     unread = [d["slug"] for d in documents_svc.grill_spec_drafts(db, prd)
-              if _aware(d["saved_at"]) > last]
+              if seen.get(d["slug"]) != d["content_hash"]]
     if not unread:
         return ""
     return ("A spec draft was saved after the last answer, so the grill has not read it: "

@@ -1035,9 +1035,11 @@ def _owned_draft_slugs(db: Session, prd: Prd) -> list[str]:
 def grill_spec_drafts(db: Session, prd: Prd) -> list[dict]:
     """The current draft of every spec this PRD changes, for the grill to read (GRPH-3266).
 
-    The newest live draft of each spec the PRD owns, as `{slug, title, version, text}`,
-    sorted by slug. Settled drafts are history and are not read: they are what an earlier
-    approval locked.
+    The newest live draft of each spec the PRD owns, as
+    `{slug, title, version, text, content_hash}`, sorted by slug. Settled drafts are
+    history and are not read: they are what an earlier approval locked. `content_hash`
+    is what the grill hold compares with the hash recorded at the last answer
+    (GRPH-3267).
     """
     out: list[dict] = []
     for slug in _owned_draft_slugs(db, prd):
@@ -1045,8 +1047,10 @@ def grill_spec_drafts(db: Session, prd: Prd) -> list[dict]:
         if not mine:
             continue
         doc = mine[-1]
+        text = body_text(doc)
         out.append({"slug": slug, "title": doc.title, "version": spec_label(doc),
-                    "text": body_text(doc), "saved_at": doc.created_at})
+                    "text": text, "saved_at": doc.created_at,
+                    "content_hash": doc.content_hash or content_hash(text)})
     return out
 
 
