@@ -4973,6 +4973,15 @@ def item_dict(item: Item) -> dict:
         waiting = review_wait(item, public=True)
         if waiting:
             out["review_wait"] = waiting
+        # GRPH-3411. `claim_review` withholds the row `publish_pending` until its supervisor
+        # reports the push, so a watcher that starts a reviewer for it spends a seat that
+        # comes back empty. Present only when true. Reply-only.
+        from sqlalchemy.orm import object_session as _session_of
+        _db = _session_of(item)
+        if _db is not None:
+            from app.services import harness as harness_svc
+            if harness_svc.publish_pending(_db, item):
+                out["review_publish_pending"] = True
         # GRPH-2955. When this stay in review began, a unix timestamp like `claimed_at`,
         # from the stage record. `claimed_at` is not that time: a heartbeat moves it and
         # handing the build lease back empties it. Present only when the record has it; a

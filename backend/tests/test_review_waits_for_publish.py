@@ -330,3 +330,14 @@ def test_a_failed_or_commitless_suite_green_does_not_release(client, key, db, pr
     assert hsvc.publish_pending(db, stored) is True
     _with_ci(db, item, _ci(stored.branch, commit=""))
     assert hsvc.publish_pending(db, stored) is True
+
+
+def test_the_item_row_says_review_publish_pending_only_while_withheld(client, key, db, proj):
+    """GRPH-3411. The review-ready watcher reads this flag to start no reviewer for a row
+    `claim_review` withholds. Sabotage: drop the field and the watcher cannot tell."""
+    item = _in_review(client, key, db, supervised=True)
+    assert items_svc.item_dict(db.get(Item, item)).get("review_publish_pending") is True
+    row = db.scalar(select(AttemptTelemetry).where(AttemptTelemetry.item_id == item))
+    row.branch_published_at = hsvc.published_now()
+    db.commit()
+    assert "review_publish_pending" not in items_svc.item_dict(db.get(Item, item))
