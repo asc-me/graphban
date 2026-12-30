@@ -99,6 +99,7 @@ import uuid
 from itertools import zip_longest
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -367,15 +368,50 @@ def put_reference(
     return to_dict(doc)
 
 
+def _next_free_slug(db: Session, project_id: str, slug: str) -> str:
+    """`slug` if no system spec holds it, else `slug-2`, `slug-3`, … (GRPH-3272)."""
+    if not _spec_rows(db, project_id, slug):
+        return slug
+    n = 2
+    while _spec_rows(db, project_id, f"{slug}-{n}"):
+        n += 1
+    return f"{slug}-{n}"
+
+
+def _insert_new_idea(
+    db: Session, *, project_id: str, body: str, title: str, slug: str,
+    created_by: str, digest: str, identity: str,
+) -> dict:
+    """Store the first row of a slug that has none. The caller has already checked."""
+    doc = Document(
+        id=new_id(), project_id=project_id, kind=SYSTEM_SPEC, title=title, slug=slug,
+        screen=slug, prd_id=None, version=1,
+        spec_major=0, spec_minor=_next_minor([], 0),
+        spec_base="", status=IDEA, content_hash=digest, spec_text_hash=identity,
+        governing=False, created_by=created_by)
+    _chunk(doc, body)
+    for c in doc.chunks:
+        c.governing = False
+    db.add(doc)
+    citations_svc.record_document(db, doc)
+    db.commit()
+    return to_dict(doc)
+
+
 def put_idea(
     db: Session, *, project_id: str, body: str, title: str, slug: str,
     prd_id: str | None = None, created_by: str = "", base: str = "",
+    create: bool = False,
 ) -> dict:
     """Create or edit a system-spec idea: no PRD, never governing (GRPH-3257).
 
     Same slug in the project is the next version when the text changed; the same text is
     not a new version. A new title on the same text is stored on the current unlocked
     version. Linking to a PRD is a later write.
+
+    `create=True` (GRPH-3272) always stores a new idea: a taken slug becomes `slug-2`,
+    `slug-3`, … so two people creating at once cannot write over each other. Empty `base`
+    without `create` still continues the version that is there.
 
     A changed save above a locked version starts a correction idea (GRPH-3270, P156): a
     new row continuing the lock's major (1.0 -> 1.1), never an edit of the lock, which a
@@ -405,6 +441,25 @@ def put_idea(
         raise errors.Validation("body is empty", hint="an idea needs text")
     digest = content_hash(body)
     identity = spec_text_hash(body)
+    if create:
+        if (base or "").strip():
+            raise errors.Validation(
+                "create does not continue a version",
+                hint="omit base, or omit create to edit the idea that is there")
+        wanted = slug
+        for _ in range(64):
+            slug = _next_free_slug(db, project_id, wanted)
+            if _spec_rows(db, project_id, slug):
+                continue
+            try:
+                return _insert_new_idea(
+                    db, project_id=project_id, body=body, title=title, slug=slug,
+                    created_by=created_by, digest=digest, identity=identity)
+            except IntegrityError:
+                db.rollback()
+        raise errors.Validation(
+            "could not allocate a free idea slug",
+            hint="retry; another create took the slug")
     rows = _spec_rows(db, project_id, slug)
     # The idea a save continues is the spec's newest idea above its newest locked
     # version (GRPH-3261) — also when a PRD's draft of the same spec was saved after it.
@@ -1642,23 +1697,24 @@ def references_for(db: Session, *, prd_id: str | None = None, item_id: str | Non
 def put_document(
     db: Session, *, project_id: str, kind: str, body: str, prd_id: str | None,
     title: str = "", created_by: str = "", item_id: str | None = None, slug: str = "",
-    base: str = "",
+    base: str = "", create: bool = False,
 ) -> dict:
     """Write a preamble, reference, or system-spec idea. The reply carries `diagram_problems`
     and `unresolved_citations` for the body (GRPH-3011): always present, empty when the body
     was checked and nothing was found, and never a reason to refuse the write.
     The slug `stack` is reserved for the generated Stack map and is refused.
-    `base` names the spec version a system-spec save was edited from (GRPH-3261)."""
+    `base` names the spec version a system-spec save was edited from (GRPH-3261).
+    `create` on a system-spec idea always stores a new slug (GRPH-3272)."""
     out = _put_document_row(db, project_id=project_id, kind=kind, body=body, prd_id=prd_id,
                             title=title, created_by=created_by, item_id=item_id, slug=slug,
-                            base=base)
+                            base=base, create=create)
     return out | citations_svc.write_feedback(db, project_id, body)
 
 
 def _put_document_row(
     db: Session, *, project_id: str, kind: str, body: str, prd_id: str | None,
     title: str = "", created_by: str = "", item_id: str | None = None, slug: str = "",
-    base: str = "",
+    base: str = "", create: bool = False,
 ) -> dict:
     if kind not in KINDS:
         raise errors.Validation(f"unknown kind {kind!r}", hint=f"one of {', '.join(KINDS)}")
@@ -1673,7 +1729,7 @@ def _put_document_row(
             return put_draft(db, project_id=project_id, body=body, title=title, slug=slug,
                              prd_id=prd_id, created_by=created_by, base=base)
         return put_idea(db, project_id=project_id, body=body, title=title, slug=slug,
-                        prd_id=prd_id, created_by=created_by, base=base)
+                        prd_id=prd_id, created_by=created_by, base=base, create=create)
     if kind not in PUT_KINDS:
         hint = "prompt, constraint, review and canvas rows come from the design-set operations"
         if kind == CONTRACT:

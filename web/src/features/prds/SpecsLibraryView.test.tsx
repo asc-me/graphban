@@ -315,6 +315,7 @@ describe("New diagram (GRPH-3272)", () => {
     const sent = mocks.putIdea.mock.calls[0][1];
     expect(sent.body).toContain("%% type: data-model");
     expect(sent.base).toBe("");
+    expect(sent.create).toBe(true);
     expect(await screen.findByTestId("where")).toHaveTextContent("/prds/documents/DOC-new");
   });
 });

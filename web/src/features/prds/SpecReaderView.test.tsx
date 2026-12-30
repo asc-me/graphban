@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
+import { drawingFamily, listedType, withTag } from "@/features/prds/diagramTypes";
 
 /** GRPH-2998: the Spec reader's read-only views of a reference document and of the contract on
  *  a project link. Both draw the body through the shared Markdown component, so a Mermaid
@@ -563,4 +564,94 @@ describe("type menu (GRPH-3272)", () => {
     expect(within(menu).getByRole("combobox", { name: "Diagram type" })).toBeDisabled();
     expect(within(menu).getByTestId("type-menu-locked")).toBeInTheDocument();
   }, 20000);
+
+  it("shows Mind map for an untagged mind map and refuses Freeform", async () => {
+    mocks.specDocument.mockResolvedValue(spec({
+      body: ["```mermaid", "mindmap", "  root((Topic))", "```"].join("\n"),
+    }));
+    show("/prds/documents/DOC-S");
+    const menu = await screen.findByTestId("type-menu");
+    const select = within(menu).getByRole("combobox", { name: "Diagram type" });
+    expect(select).toHaveValue("mind-map");
+    expect(within(select).getByRole("option", { name: "Freeform" })).toBeDisabled();
+    expect(within(menu).getByTestId("type-menu-why")).toHaveTextContent(/a mind map is always Mind map/);
+  }, 20000);
+
+  it("shows Freeform for a tag nobody knows", async () => {
+    mocks.specDocument.mockResolvedValue(spec({
+      body: ["```mermaid", "flowchart TD", "  %% type: banana", "  A --> B", "```"].join("\n"),
+    }));
+    show("/prds/documents/DOC-S");
+    const select = await screen.findByRole("combobox", { name: "Diagram type" });
+    expect(select).toHaveValue("freeform");
+  }, 20000);
+
+  it("reads a settings-block flowchart as a flowchart and offers User flow", async () => {
+    mocks.specDocument.mockResolvedValue(spec({
+      body: ["```mermaid", "---", "title: X", "---", "flowchart TD", "  A --> B", "```"].join("\n"),
+    }));
+    show("/prds/documents/DOC-S");
+    const menu = await screen.findByTestId("type-menu");
+    const select = within(menu).getByRole("combobox", { name: "Diagram type" });
+    expect(within(select).getByRole("option", { name: "User flow" })).not.toBeDisabled();
+    expect(within(menu).getByTestId("type-menu-why")).not.toHaveTextContent(/cannot be drawn as a ---/);
+  }, 20000);
+
+  it("puts one type menu on each diagram and retags only the one changed", async () => {
+    const body = [
+      "```mermaid", "flowchart TD", "  %% type: logic-flow", "  A --> B", "```",
+      "",
+      "```mermaid", "sequenceDiagram", "  %% type: auth-flow", "  User->>Server: Hi", "```",
+    ].join("\n");
+    mocks.specDocument.mockResolvedValue(spec({ body }));
+    mocks.putIdea.mockReturnValue(new Promise(() => {}));
+    show("/prds/documents/DOC-S");
+    expect(await screen.findAllByTestId("type-menu")).toHaveLength(2);
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Diagram type 2" }), "logic-flow");
+    await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
+    const sent = mocks.putIdea.mock.calls[0][1].body as string;
+    expect(sent).toContain("%% type: logic-flow");
+    expect(sent.match(/%% type: logic-flow/g)?.length).toBe(2);
+    expect(sent).not.toContain("auth-flow");
+  }, 20000);
+
+  it("saves unsaved board positions together with a type change", async () => {
+    const SKETCH = {
+      shapes: [{ id: "n1", kind: "text", x: 20, y: 20, w: 80, h: 20, label: "Welcome", style: {} }],
+      arrows: [],
+    };
+    const body = [
+      "```mermaid", "flowchart TD", "  %% type: logic-flow", "  A --> B", "```",
+      "",
+      "```sketch", JSON.stringify(SKETCH), "```",
+    ].join("\n");
+    mocks.specDocument.mockResolvedValue(spec({ body }));
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
+    mocks.putIdea.mockReturnValue(new Promise(() => {}));
+    show("/prds/documents/DOC-S");
+    const board = await screen.findByTestId("board-reader");
+    fireEvent.pointerDown(board.querySelector('[data-shape-id="n1"]')!, { clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(board.querySelector('[data-shape-id="n1"]')!, { clientX: 25, clientY: 4, pointerId: 1 });
+    fireEvent.pointerUp(board.querySelector('[data-shape-id="n1"]')!, { clientX: 25, clientY: 4, pointerId: 1 });
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Diagram type 1" }), "user-flow");
+    await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
+    const sent = mocks.putIdea.mock.calls[0][1].body as string;
+    expect(sent).toContain("%% type: user-flow");
+    const scene = JSON.parse(sent.split("```sketch\n")[1].split("\n```")[0]);
+    expect(scene.shapes[0].x).toBe(45);
+  }, 20000);
+});
+
+describe("diagram type helpers (GRPH-3272)", () => {
+  it("skips a settings block, strips graph;, and tags after the drawing line", () => {
+    const settings = ["---", "title: X", "---", "flowchart TD", "  A --> B"].join("\n");
+    expect(drawingFamily(settings)).toBe("flowchart");
+    expect(drawingFamily("graph; TD\n  A --> B")).toBe("flowchart");
+    expect(listedType("mindmap\n  root((x))")).toBe("mind-map");
+    expect(listedType("flowchart TD\n  %% type: banana\n  A --> B")).toBe("freeform");
+    const tagged = withTag(settings, "user-flow");
+    expect(tagged.split("\n")[0]).toBe("---");
+    expect(tagged).toContain("flowchart TD\n  %% type: user-flow");
+    expect(tagged.indexOf("%% type:")).toBeGreaterThan(tagged.indexOf("flowchart TD"));
+  });
 });

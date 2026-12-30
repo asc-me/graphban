@@ -1021,7 +1021,7 @@ function NewDiagram() {
     setBusy(true);
     setErr("");
     try {
-      const out = await api.putIdea(activeId, { slug: slugOf(name), title: name, body: newDiagramBody(type, name), base: "" });
+      const out = await api.putIdea(activeId, { slug: slugOf(name), title: name, body: newDiagramBody(type, name), base: "", create: true });
       qc.invalidateQueries({ queryKey: keys.specLibrary(activeId) });
       navigate(`/prds/documents/${out.id}`);
     } catch (e) {
