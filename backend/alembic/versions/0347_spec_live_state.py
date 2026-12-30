@@ -41,13 +41,11 @@ def upgrade() -> None:
     for rid, pid, slug, _prd, _by in rows:
         if rid not in approved:
             newest_live[(pid, slug)] = rid
-    seen_live: set[tuple[str, str]] = set()
     for rid, pid, slug, _prd, _by in reversed(rows):
         key = (pid, slug)
         if rid in approved:
             continue
         state = "live" if newest_live.get(key) == rid else "superseded"
-        seen_live.add(key)
         conn.execute(sa.text("UPDATE documents SET spec_state = :s WHERE id = :i"),
                      {"s": state, "i": rid})
 

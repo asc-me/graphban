@@ -3923,3 +3923,28 @@ def test_an_unknown_name_at_close_leaves_the_prd_open(client, auth, db, pid):
     assert res.status_code == 409
     db.refresh(prd)
     assert prd.status == "approved" and prd.close_record is None
+
+
+def test_an_answer_for_a_prd_that_is_not_closed_with_deferred_work_is_refused(client, auth, db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    _open_item(db, pid, prd, "backlog")
+    res = client.post(f"/api/prds/{prd.id}/spec-live", headers=auth,
+                      json={"answers": {"auth-flow@1.0": True}})
+    assert res.status_code == 409 and "no deferred work" in res.text
+    assert _state(db, pid, "auth-flow", "1.0")[0] == ""
+    # Closing with nothing deferred (all delivered) takes no answer either.
+    res = client.post(f"/api/prds/{prd.id}/close", headers=auth, json={
+        "dispositions": _defer_every_section(db, prd), "spec_live": {"auth-flow@1.0": True}})
+    assert res.status_code == 200 and _state(db, pid, "auth-flow", "1.0")[0] == "live"
+
+
+def test_answering_no_for_a_live_version_is_refused_and_an_agent_key_cannot_answer(
+        client, auth, db, pid):
+    prd = _prd_with_drafts(db, pid, "auth-flow")
+    attest.complete(db, _open_item(db, pid, prd, "one").id)
+    assert _state(db, pid, "auth-flow", "1.0")[0] == "live"
+    with pytest.raises(errors.Validation, match="already live"):
+        docs.check_live_answers(db, prd, {"auth-flow@1.0": False},
+                                dispositions=[{"disposition": "deferred"}])
+    res = client.post(f"/api/prds/{prd.id}/spec-live", json={"answers": {}})
+    assert res.status_code == 401

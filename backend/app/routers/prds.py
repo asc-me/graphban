@@ -369,7 +369,8 @@ def prd_spec_live(prd_id: str, payload: SpecLiveIn, db: Session = Depends(get_db
     try:
         return documents_svc.answer_live(db, prd, payload.answers)
     except errors.Validation as e:
-        raise HTTPException(422, str(e))
+        # Not closed with deferred work is a state conflict, not a malformed answer.
+        raise HTTPException(409 if "no deferred work" in str(e) else 422, str(e))
 
 
 @router.get("/{prd_id}/close-report")

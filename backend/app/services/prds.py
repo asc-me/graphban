@@ -3528,7 +3528,7 @@ def close_prd(
     if spec_live:
         # Before anything commits: an unknown name leaves the PRD open (GRPH-3268).
         try:
-            documents_svc_check(db, prd, spec_live)
+            documents_svc_check(db, prd, spec_live, dispositions=dispositions)
         except errors.Validation as e:
             raise CloseRefused(str(e))
     outstanding = set(dropped_intent(db, prd))

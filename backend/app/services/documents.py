@@ -631,9 +631,27 @@ def live_or_newest(rows: list[Document]) -> tuple[Document | None, bool]:
     return _newest_lock(rows), False
 
 
-def check_live_answers(db: Session, prd: Prd, answers: dict[str, bool]) -> None:
-    """Refuse an answer naming a version the PRD did not produce, before anything commits."""
-    docs = {f"{d.slug}@{spec_label(d)}" for d in _produced(db, prd)}
+def check_live_answers(db: Session, prd: Prd, answers: dict[str, bool], *,
+                       dispositions: list[dict] | None = None) -> None:
+    """Refuse an answer before anything commits (GRPH-3268). A person answers only for a PRD
+    closed with deferred work: `dispositions` are the ones being recorded by a close in
+    progress; otherwise the PRD's own close record is read. An answer naming a version the
+    PRD did not produce, or saying a live version is not, is refused."""
+    recorded = dispositions if dispositions is not None else (
+        (prd.close_record or {}).get("dispositions") or [])
+    if not any(d.get("disposition") == "deferred" for d in recorded):
+        raise errors.Validation(
+            f"{prd.id} has no deferred work to answer for",
+            hint="a version goes live when every item of its PRD is done; a person answers "
+                 "only when the PRD is closed with work deferred")
+    produced = {f"{d.slug}@{spec_label(d)}": d for d in _produced(db, prd)}
+    docs = set(produced)
+    gone = sorted(k for k, live in answers.items() if not live and k in produced
+                  and produced[k].spec_state == "live")
+    if gone:
+        raise errors.Validation(
+            f"{', '.join(gone)} is already live",
+            hint="a live version stays live; a person accepts a corrected version instead")
     unknown = sorted(k for k in answers if k not in docs)
     if unknown:
         raise errors.Validation(
