@@ -510,6 +510,7 @@ export function ReferenceReaderView() {
       <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-2 text-small text-muted">
         <span data-testid="reference-note">
           {!spec ? "Read-only. A reference document is context for a spec and is never the spec."
+            : state === "generated" ? "Generated. The current Stack map; nobody edits it."
             : state === "draft" ? `Draft${doc.prd_id ? ` of ${doc.prd_id}` : ""}. Locks when its PRD is approved.`
             : locked ? "Locked. Approved text that does not change; a later PRD opens a new draft from it."
             : "Idea. Agents never build from an idea."}

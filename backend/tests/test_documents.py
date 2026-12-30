@@ -3470,3 +3470,54 @@ def test_both_stack_citations_are_marked_in_either_order(db, pid, monkeypatch):
         entry = _stack_entry_after_break(db, pid, monkeypatch, cite + " " * n)
         assert len(entry) == 1, entry
         assert entry[0]["version"] == "1.0" and entry[0]["stack_state"] == "stale"
+
+
+def test_spec_stack_reads_current_map_past_the_newest_snapshot_and_versioned_reads_the_snapshot(
+        db, pid, monkeypatch):
+    """`stack` is the current generated map; `stack@1.0` is that saved snapshot (GRPH-3276)."""
+    _fake_map(monkeypatch)
+    first = docs.snapshot_stack(db, pid, created_by=PERSON)
+    assert first["spec_version"] == "1.0"
+    unchanged = docs.get_document(db, pid, slug="stack")
+    snap_same = docs.get_document(db, pid, slug="stack@1.0")
+    assert snap_same["body"] == unchanged["body"]
+    assert "## Boxes" in snap_same["body"] and "## Connections" in snap_same["body"]
+    _fake_map(monkeypatch, edges=[1])  # the map moves past the newest snapshot
+    current = docs.get_document(db, pid, slug="stack")
+    assert current["generated"] is True and current["version"] == 0
+    assert "sql" in current["body"]
+    snap = docs.get_document(db, pid, slug="stack@1.0")
+    assert snap["id"] == first["id"] and snap["spec_version"] == "1.0"
+    assert docs.get_document(db, pid, slug="stack", version="1.0")["id"] == first["id"]
+    assert snap["body"] == snap_same["body"]
+    assert "sql" not in snap["body"]
+    assert snap["body"] != current["body"]
+    with pytest.raises(errors.NotFound):
+        docs.get_document(db, pid, slug="stack@9.0")
+
+
+def test_versionless_spec_stack_resolves_to_the_current_map_and_versioned_to_the_snapshot(
+        db, pid, monkeypatch):
+    """`@spec:stack` opens the current map; `@spec:stack@1.0` opens that snapshot (GRPH-3276)."""
+    from app.models import Project
+
+    _fake_map(monkeypatch)
+    none_yet = prd_svc.resolve_diagram_citations(db, pid, ["@spec:stack"])["citations"][0]
+    assert none_yet["status"] == "resolved" and none_yet["spec"]["id"] == "stack"
+    first = docs.snapshot_stack(db, pid, created_by=PERSON)
+    _fake_map(monkeypatch, edges=[1])
+    current = prd_svc.resolve_diagram_citations(db, pid, ["@spec:stack"])["citations"][0]
+    assert current["status"] == "resolved" and current["spec"]["id"] == "stack"
+    assert current["spec"]["id"] != first["id"]
+    pinned = prd_svc.resolve_diagram_citations(db, pid, ["@spec:stack@1.0"])["citations"][0]
+    assert pinned["status"] == "resolved" and pinned["spec"]["id"] == first["id"]
+    missing = prd_svc.resolve_diagram_citations(db, pid, ["@spec:stack@9.0"])["citations"][0]
+    assert missing["status"] == "unresolved" and missing["reason"] == "no such version"
+    tag = db.get(Project, pid).tag
+    linked = prd_svc.resolve_diagram_citations(db, pid, [f"@spec:{tag}/stack"])["citations"][0]
+    assert linked["status"] == "resolved" and linked["spec"]["id"] == "stack"
+    view = specs_svc.reference_view(db, pid, "stack")
+    assert view["id"] == "stack" and view["status"] == "generated"
+    assert view["body"] == docs.get_document(db, pid, slug="stack")["body"]
+    snap_view = specs_svc.reference_view(db, pid, first["id"])
+    assert snap_view["body"] == docs.get_document(db, pid, slug="stack@1.0")["body"]
