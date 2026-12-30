@@ -48,7 +48,7 @@ def _operator(db: Session = Depends(get_db), user: User = Depends(get_current_us
     if settings.hosted_mode:
         raise HTTPException(403, HOSTED_REFUSED)
     if not code_sync.is_box_admin(db, user):
-        raise HTTPException(403, BOX_ADMIN_ONLY)
+        raise errors.Refused(403, BOX_ADMIN_ONLY, rule_id="settings.needs_box_admin")
     return user
 
 

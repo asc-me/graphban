@@ -323,7 +323,7 @@ def _operator(db: Session = Depends(get_db), user: User = Depends(get_current_us
     from app.services import code_sync
 
     if not code_sync.is_box_admin(db, user):
-        raise HTTPException(403, "Only the admin of this box can change its box-wide settings.")
+        raise Refused(403, "Only the admin of this box can change its box-wide settings.", rule_id="settings.needs_box_admin")
     return user
 
 

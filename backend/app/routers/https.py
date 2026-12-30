@@ -10,6 +10,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app import errors
 from app.config import settings
 from app.db import get_db
 from app.models import User
@@ -26,7 +27,7 @@ def _operator(db: Session = Depends(get_db), user: User = Depends(get_current_us
         raise HTTPException(404, "the box certificate is a self-hosted feature; a hosted "
                                  "deployment's operator manages its certificates")
     if not code_sync.is_box_admin(db, user):
-        raise HTTPException(403, BOX_ADMIN_ONLY)
+        raise errors.Refused(403, BOX_ADMIN_ONLY, rule_id="settings.needs_box_admin")
     return user
 
 
@@ -100,7 +101,7 @@ def _status(db: Session) -> dict:
 @router.get("")
 def https_status(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     if not settings.hosted_mode and not code_sync.is_box_admin(db, user):
-        raise HTTPException(403, BOX_ADMIN_ONLY)
+        raise errors.Refused(403, BOX_ADMIN_ONLY, rule_id="settings.needs_box_admin")
     return _status(db)
 
 
