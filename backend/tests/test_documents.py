@@ -2959,6 +2959,50 @@ def test_create_only_a_locked_slug_gets_a_new_idea_and_the_lock_is_unchanged(cli
     assert "already built" in (held.json().get("body") or "")
 
 
+def test_create_only_retries_when_another_create_took_the_slug_first(
+        client, auth, db, pid, monkeypatch):
+    """GRPH-3272: two people create the same title at once. The second request's free-slug
+    check (and the re-check after it) answer from before the first row existed, so its
+    insert breaks the unique slug. The retry then stores it as `<slug>-2`; the first idea
+    is not written over and the person gets no error."""
+    first_body = "# Race\n\n```mermaid\nerDiagram\n  %% type: data-model\n  USER ||--o{ ORDER : places\n```\n"
+    second_body = "# Race\n\n```mermaid\nflowchart TD\n  %% type: user-flow\n  A[Start] --> B[Done]\n```\n"
+    payload = {"project_id": pid, "slug": "race", "title": "Race", "create": True}
+    first = client.put("/api/specs/ideas", headers=auth, json={**payload, "body": first_body})
+    assert first.status_code == 200, first.text
+    assert first.json()["slug"] == "race"
+
+    # What the second request sees when both checked before either stored: `race` is free
+    # during its first pass through the loop, and held from the second pass on.
+    passes = []
+    real_free, real_rows = docs._next_free_slug, docs._spec_rows
+
+    def free_slug(db_, project_id, slug):
+        passes.append(slug)
+        return real_free(db_, project_id, slug)
+
+    def rows(db_, project_id, slug):
+        if len(passes) == 1 and slug == "race":
+            return []
+        return real_rows(db_, project_id, slug)
+
+    monkeypatch.setattr(docs, "_next_free_slug", free_slug)
+    monkeypatch.setattr(docs, "_spec_rows", rows)
+    second = client.put("/api/specs/ideas", headers=auth, json={**payload, "body": second_body})
+    monkeypatch.undo()
+
+    assert second.status_code == 200, second.text
+    assert passes == ["race", "race"]  # the refused insert was retried once
+    b = second.json()
+    assert b["slug"] == "race-2" and b["version"] == 1 and b["id"] != first.json()["id"]
+    db.expire_all()
+    held = docs._spec_rows(db, pid, "race")
+    assert [r.id for r in held] == [first.json()["id"]]  # one row, the first idea
+    assert docs.body_text(held[0]).strip() == first_body.strip()
+    assert [docs.body_text(r).strip() for r in docs._spec_rows(db, pid, "race-2")] == [
+        second_body.strip()]
+
+
 def test_rest_unlink_refuses_a_body_sent_with_unlink(client, auth, db, pid):
     """Acceptance: POST /api/specs/unlink refuses a body sent with unlink (extra fields
     are forbidden), the same combination the MCP tool refuses. Nothing changes."""

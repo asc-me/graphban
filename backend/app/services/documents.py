@@ -382,7 +382,14 @@ def _insert_new_idea(
     db: Session, *, project_id: str, body: str, title: str, slug: str,
     created_by: str, digest: str, identity: str,
 ) -> dict:
-    """Store the first row of a slug that has none. The caller has already checked."""
+    """Store the first row of a slug that has none. The caller has already checked.
+
+    Raises IntegrityError when another create stored the slug since that check: the row
+    is flushed here, before the citations are recorded. The session does not autoflush,
+    so without it the first statement to send the row is inside `citations.record`, which
+    logs and swallows every failure — the caller would then see a PendingRollbackError
+    from the commit and never retry.
+    """
     doc = Document(
         id=new_id(), project_id=project_id, kind=SYSTEM_SPEC, title=title, slug=slug,
         screen=slug, prd_id=None, version=1,
@@ -393,6 +400,7 @@ def _insert_new_idea(
     for c in doc.chunks:
         c.governing = False
     db.add(doc)
+    db.flush()  # a slug taken since the caller's check is refused here, not in citations
     citations_svc.record_document(db, doc)
     db.commit()
     return to_dict(doc)
