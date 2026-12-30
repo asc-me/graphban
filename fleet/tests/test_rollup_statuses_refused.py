@@ -9,7 +9,7 @@ from gbfleet import github_pulls
 
 def _run_factory(status_answer):
     def run(repo, *argv, timeout=60.0):
-        endpoint = argv[1]
+        endpoint = argv[-1]  # after `api --include --method GET` and any If-None-Match
         if endpoint.endswith("/check-runs?per_page=100"):
             body = {"check_runs": [{"name": "CI", "status": "completed",
                                     "conclusion": "success", "html_url": "u"}]}

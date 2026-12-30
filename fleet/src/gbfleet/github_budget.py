@@ -549,12 +549,34 @@ def _number(row: dict):
     return row.get("number")
 
 
+#: What a stored row holds besides its number, as `_as_gh` writes it.
+_ROW_TEXT = ("url", "title", "body", "headRefName", "headRefOid", "baseRefName", "state")
+
+
+def _usable_rows(rows) -> bool:
+    """Whether stored rows are what `listing` wrote: objects with a whole PR number, text
+    where callers read text. A row that is not is damage (`[1, {...}]` used to raise in the
+    page-1 shortcut), and so is the listing that holds it."""
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("number")) is not int:
+            return False
+        if any(not isinstance(row.get(name), (str, type(None))) for name in _ROW_TEXT):
+            return False
+        if (not isinstance(row.get("isDraft"), (bool, type(None)))
+                or not isinstance(row.get("mergeCommit"), (dict, type(None)))):
+            return False
+    return True
+
+
 def _usable_page(page) -> dict | None:
     """A later page worth a conditional read, or None when that stored page is damaged."""
+    from . import github_etags
+
     if not isinstance(page, dict):
         return None
-    rows, etag = page.get("rows"), page.get("etag")
-    if (not isinstance(rows, list) or not isinstance(etag, str) or not etag
+    if (not _usable_rows(page.get("rows")) or not github_etags.usable_etag(page.get("etag"))
             or not isinstance(page.get("more"), bool) or not isinstance(page.get("full"), bool)):
         return None
     return page
@@ -563,22 +585,24 @@ def _usable_page(page) -> dict | None:
 def _usable_listing(cached, limit: int) -> dict | None:
     """A stored listing this read may trust.
 
-    A limit that is not a number, or any other field the walk reads, is damage: the
-    caller asks GitHub in full. It must not raise before that ask."""
-    if not isinstance(cached, dict) or not isinstance(cached.get("rows"), list):
+    Every field the walk reads is checked here: a limit that is not a whole number, a row
+    that is not an object, an ETag that cannot be a header. Any of them is damage: the
+    caller asks GitHub in full. Nothing here or after it may raise before that ask."""
+    from . import github_etags
+
+    if not isinstance(cached, dict) or not _usable_rows(cached.get("rows")):
         return None
-    try:
-        kept = int(cached.get("limit") or 0)
-    except (TypeError, ValueError):
-        return None
-    if kept < limit:
+    kept = cached.get("limit")
+    if type(kept) is not int or kept < limit:
         return None
     etag = cached.get("etag")
-    if etag is not None and not isinstance(etag, str):
+    if etag is not None and etag != "" and not github_etags.usable_etag(etag):
         return None
     seen = cached.get("seen") or {}
     pages = cached.get("pages") or {}
     if not isinstance(seen, dict) or not isinstance(pages, dict):
+        return None
+    if not all(isinstance(stamp, str) for stamp in seen.values()):
         return None
     if any(_usable_page(page) is None for page in pages.values()):
         return None

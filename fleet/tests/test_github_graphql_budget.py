@@ -27,7 +27,10 @@ emit in `meter`; the 19% test fails.
 GRPH-3384, at the foot of the file: stop sending `If-None-Match` (drop the two `-H` lines,
 in `github_pulls._get` and `github_budget._argv`) and the charged-call counts fail.
 Skip `_conditional_body` or `_usable_listing` and a stored body of '{' or a listing
-limit of "oops" errors or stays conditional instead of a full read.
+limit of "oops" errors or stays conditional instead of a full read. Drop the `_usable_rows`
+check in `_usable_listing` and a stored row of `1` raises AttributeError in the page-1
+shortcut. Drop the hash comparison in `github_etags.load` and an edited file is answered
+from on a 304.
 """
 from __future__ import annotations
 
@@ -456,7 +459,24 @@ def test_another_identity_or_repository_is_not_offered_the_answers(
     assert gh.calls and not any("If-None-Match" in a for c in gh.calls for a in c), gh.calls
 
 
-@pytest.mark.parametrize("damage", ["garbage", "wrong_shape", "gone", "unwritable"])
+def _edit_store(change, *, reseal: bool = True) -> int:
+    """Change every stored entry with `change(entry, endpoint)`; the number of files.
+
+    `reseal` writes the file's hash again, as another gbfleet version storing that entry
+    would, so the reader's own checks of the entry are what is tested. Without it the file
+    no longer matches its hash."""
+    files = list(github_etags.root().glob("*/*.json"))
+    for path in files:
+        record = json.loads(path.read_text())
+        change(record["entry"], record["endpoint"])
+        if reseal:
+            record = github_etags._record(record["endpoint"], record["entry"])
+        path.write_text(json.dumps(record))
+    return len(files)
+
+
+@pytest.mark.parametrize("damage", ["garbage", "wrong_shape", "gone", "unwritable",
+                                    "cut_short", "too_large"])
 def test_a_damaged_or_missing_store_is_a_full_read(monkeypatch, tmp_path: Path, damage):
     repo = _checkout(tmp_path / "a")
     gh = EtagGh([7])
@@ -469,8 +489,12 @@ def test_a_damaged_or_missing_store_is_a_full_read(monkeypatch, tmp_path: Path, 
     for path in list(github_etags.root().glob("*/*.json")):
         if damage == "gone":
             path.unlink()
-        else:
+        elif damage == "cut_short":
+            path.write_bytes(path.read_bytes()[:-20])
+        elif damage != "too_large":
             path.write_text("{" if damage == "garbage" else '{"entry": [1]}')
+    if damage == "too_large":
+        monkeypatch.setattr(github_etags, "MAX_ENTRY_BYTES", 64)
     _new_process()
     github_rate._budget.identity = "octocat"
     gh.charged.clear()
@@ -478,20 +502,38 @@ def test_a_damaged_or_missing_store_is_a_full_read(monkeypatch, tmp_path: Path, 
     assert len(gh.charged) == 4
 
 
-def test_a_stored_body_that_is_not_the_payload_is_a_full_read(monkeypatch, tmp_path: Path):
-    """The outer JSON and the ETag survive; the body is '{'. That must not be sent
-    conditionally: a 304 would answer with '{' and the read would fail instead of asking."""
+def _another_pull(entry: dict, endpoint: str) -> None:
+    if endpoint.endswith("/pulls/7"):
+        entry["body"] = json.dumps({**json.loads(entry["body"]), "number": 8})
+    else:
+        entry["body"] = "{}"
+
+
+_BODY_DAMAGE = {
+    "cut_short": lambda entry, _endpoint: entry.update(body="{"),
+    "empty_object": lambda entry, _endpoint: entry.update(body="{}"),
+    "list_of_numbers": lambda entry, _endpoint: entry.update(body="[1]"),
+    "null": lambda entry, _endpoint: entry.update(body="null"),
+    "not_text": lambda entry, _endpoint: entry.update(body=[1]),
+    "nested_too_deep": lambda entry, _endpoint: entry.update(body="[" * 100_000),
+    "another_pull": _another_pull,
+    "etag_is_a_number": lambda entry, _endpoint: entry.update(etag=7),
+    "etag_has_a_newline": lambda entry, _endpoint: entry.update(
+        etag=entry["etag"] + "\nX-Other: 1"),
+}
+
+
+@pytest.mark.parametrize("damage", sorted(_BODY_DAMAGE))
+def test_a_stored_body_that_is_not_the_payload_is_a_full_read(
+        monkeypatch, tmp_path: Path, damage):
+    """The file is whole and matches its hash; what it holds is not that endpoint's answer.
+    That must not be sent conditionally: a 304 would answer with '{' (or `{}`, or pull 8
+    under `pulls/7`) and the read would fail or be wrong instead of asking."""
     repo = _checkout(tmp_path / "a")
     gh = EtagGh([7])
     monkeypatch.setattr(subprocess, "run", gh)
     want = _read(repo, 7)
-    files = list(github_etags.root().glob("*/*.json"))
-    assert files
-    for path in files:
-        record = json.loads(path.read_text())
-        assert record["entry"]["etag"]
-        record["entry"]["body"] = "{"
-        path.write_text(json.dumps(record))
+    assert _edit_store(_BODY_DAMAGE[damage]) == 4
     _new_process()
     github_rate._budget.identity = "octocat"
     gh.charged.clear()
@@ -499,6 +541,27 @@ def test_a_stored_body_that_is_not_the_payload_is_a_full_read(monkeypatch, tmp_p
     assert _read(repo, 7) == want
     assert len(gh.charged) == 4
     assert not any("If-None-Match" in arg for call in gh.calls for arg in call)
+
+
+def test_a_stored_answer_edited_in_place_is_not_used(monkeypatch, tmp_path: Path):
+    """The checks' stored answer is changed to one that is still a check-runs answer. Its
+    file no longer matches its hash, so it is read in full; the other three are free."""
+    repo = _checkout(tmp_path / "a")
+    gh = EtagGh([7])
+    monkeypatch.setattr(subprocess, "run", gh)
+    want = _read(repo, 7)
+
+    def fail_the_check(entry: dict, endpoint: str) -> None:
+        if "check-runs" in endpoint:
+            assert "success" in entry["body"]
+            entry["body"] = entry["body"].replace("success", "failure")
+
+    assert _edit_store(fail_the_check, reseal=False) == 4
+    _new_process()
+    github_rate._budget.identity = "octocat"
+    gh.charged.clear()
+    assert _read(repo, 7) == want
+    assert len(gh.charged) == 1 and "check-runs" in gh.charged[0], gh.charged
 
 
 def test_the_store_holds_no_token_and_only_its_owner_reads_it(monkeypatch, tmp_path: Path):
@@ -561,22 +624,80 @@ def _listing(repo: Path, gh: ListingGh, kind: str) -> list[dict]:
     return rows
 
 
-def test_a_listing_whose_stored_limit_is_not_a_number_is_a_full_read(tmp_path: Path):
-    """`limit: "oops"` used to raise ValueError in `listing` before GitHub was asked."""
+_BAD_PAGE = {"etag": '"x"', "more": True, "full": True, "rows": [1]}
+
+_LISTING_DAMAGE = {
+    # GRPH-3384 bounce at 8f158f081: `[1, {...}]` raised AttributeError in the shortcut.
+    "row_is_a_number": lambda entry: entry["rows"].insert(0, 1),
+    "row_is_null": lambda entry: entry["rows"].insert(0, None),
+    "row_is_text": lambda entry: entry["rows"].insert(0, "x"),
+    "row_is_a_list": lambda entry: entry["rows"].insert(0, [{"number": 1}]),
+    "number_is_a_list": lambda entry: entry["rows"][0].update(number=[1]),
+    "number_is_text": lambda entry: entry["rows"][0].update(number="1"),
+    "number_is_missing": lambda entry: entry["rows"][0].pop("number"),
+    "title_is_a_list": lambda entry: entry["rows"][0].update(title=[1]),
+    "rows_is_an_object": lambda entry: entry.update(rows={"0": entry["rows"][0]}),
+    # `limit: "oops"` used to raise ValueError in `listing` before GitHub was asked.
+    "limit_is_text": lambda entry: entry.update(limit="oops"),
+    "limit_is_infinite": lambda entry: entry.update(limit=float("inf")),
+    "limit_is_a_list": lambda entry: entry.update(limit=[800]),
+    "etag_is_a_list": lambda entry: entry.update(etag=[1]),
+    "etag_has_a_newline": lambda entry: entry.update(etag=entry["etag"] + "\nX-Other: 1"),
+    "seen_is_text": lambda entry: entry.update(seen="x"),
+    "seen_stamp_is_a_list": lambda entry: entry["seen"].update({"1": [1]}),
+    "pages_is_text": lambda entry: entry.update(pages="x"),
+    "page_is_a_number": lambda entry: entry.update(pages={"2": 1}),
+    "page_row_is_a_number": lambda entry: entry.update(pages={"2": dict(_BAD_PAGE)}),
+}
+
+
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("damage", sorted(_LISTING_DAMAGE))
+def test_a_stored_listing_that_is_not_one_is_a_full_read(tmp_path: Path, damage, changed):
+    """The file matches its hash; a field the walk reads is not what `listing` wrote.
+    With nothing changed a 304 would answer from it; with one PR changed the page-1
+    shortcut would lay page 1 over it. Either way every page is asked in full."""
     repo = _checkout(tmp_path / "a")
     gh = ListingGh(800)
     assert len(_listing(repo, gh, "all")) == 800
-    files = list(github_etags.root().glob("*/*.json"))
-    assert files
-    for path in files:
-        record = json.loads(path.read_text())
-        record["entry"]["limit"] = "oops"
-        path.write_text(json.dumps(record))
+    assert _edit_store(lambda entry, _endpoint: _LISTING_DAMAGE[damage](entry)) == 1
     _new_process()
     github_rate._budget.identity = "octocat"
     gh.charged.clear()
-    assert len(_listing(repo, gh, "all")) == 800
+    if changed:
+        gh.touch(1, 1, title="changed")
+    rows = _listing(repo, gh, "all")
     assert gh.charged == list(range(1, 9))
+    assert sorted(r["number"] for r in rows) == list(range(1, 801))
+    assert (rows[0]["title"] == "changed") is changed
+
+
+def test_a_stored_listing_edited_in_place_is_not_used(tmp_path: Path):
+    """A row's title is changed and the row is still a row. The file no longer matches
+    its hash, so nothing is sent conditionally and the title is GitHub's."""
+    repo = _checkout(tmp_path / "a")
+    gh = ListingGh(800)
+    want = _listing(repo, gh, "all")
+    assert _edit_store(lambda entry, _endpoint: entry["rows"][0].update(title="edited"),
+                       reseal=False) == 1
+    _new_process()
+    github_rate._budget.identity = "octocat"
+    gh.charged.clear()
+    assert _listing(repo, gh, "all") == want
+    assert gh.charged == list(range(1, 9))
+
+
+def test_a_stored_page_that_is_not_one_is_a_full_read(tmp_path: Path):
+    """The open listing keeps its later pages. A stored page 2 holding `1` is damage."""
+    repo = _checkout(tmp_path / "a")
+    gh = ListingGh(250)
+    want = _listing(repo, gh, "open")
+    assert _edit_store(lambda entry, _endpoint: entry["pages"]["2"]["rows"].insert(0, 1)) == 1
+    _new_process()
+    github_rate._budget.identity = "octocat"
+    gh.charged.clear()
+    assert _listing(repo, gh, "open") == want
+    assert gh.charged == [1, 2, 3]
 
 
 @pytest.mark.parametrize("restart", [False, True])

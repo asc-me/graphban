@@ -71,25 +71,46 @@ def _repo_key(repo: Path | str) -> str:
         return str(repo)
 
 
+def _is_pull(row) -> bool:
+    return (isinstance(row, dict) and type(row.get("number")) is int
+            and isinstance(row.get("head"), dict))
+
+
+def _is_answer(data, endpoint: str) -> bool:
+    """Whether `data` is the JSON that endpoint returns, as far as its readers look."""
+    parts = endpoint.split("?", 1)[0].rstrip("/").split("/")
+    last = parts[-1]
+    if last == "pulls":  # the collection is a list; every other read here is an object
+        return isinstance(data, list) and all(_is_pull(row) for row in data)
+    if not isinstance(data, dict):
+        return False
+    if parts[-2:-1] == ["pulls"]:
+        return _is_pull(data) and str(data["number"]) == last
+    for name, key in (("check-runs", "check_runs"), ("status", "statuses"),
+                      ("runs", "workflow_runs")):
+        if last == name:
+            return isinstance(data.get(key), list)
+    if parts[-2:-1] == ["commits"]:
+        return isinstance(data.get("commit"), dict)
+    return True
+
+
 def _conditional_body(stored, endpoint: str) -> str | None:
     """The stored body worth an `If-None-Match`, or None.
 
     A 304 is answered with this body and is not fetched again, so it has to already be
     the JSON that endpoint returns. '{' kept beside a live ETag is not one: sending the
-    tag would come back 304 and the caller would report a bad payload instead of reading."""
-    if not (isinstance(stored, dict)
-            and isinstance(stored.get("etag"), str) and stored["etag"]
+    tag would come back 304 and the caller would report a bad payload instead of reading.
+    The same holds for `{}` under `pulls/7`, or pull 8 under it. An ETag that cannot be
+    a header is not sent either."""
+    if not (isinstance(stored, dict) and github_etags.usable_etag(stored.get("etag"))
             and isinstance(stored.get("body"), str) and stored["body"]):
         return None
     try:
         data = json.loads(stored["body"])
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
-    # The pulls collection is a list. `pulls/N` and the commit reads are objects.
-    path = endpoint.split("?", 1)[0].rstrip("/")
-    if path.endswith("/pulls"):
-        return stored["body"] if isinstance(data, list) else None
-    return stored["body"] if isinstance(data, dict) else None
+    return stored["body"] if _is_answer(data, endpoint) else None
 
 
 def _get(repo: Path | str, endpoint: str, run: Run, timeout: float) -> subprocess.CompletedProcess:

@@ -9,6 +9,10 @@ so drains of one repository on one host share them. The disk key holds the GitHu
 and the repository, so one identity's answers are never offered to another. With no known
 identity or remote, nothing goes to disk. Files are owner-only, one per endpoint, written
 by rename. A missing, damaged or unwritable store is a full read, never an error.
+
+A file carries the hash of what it holds. One that was cut short, edited or written by
+other code does not match and is not read. The callers still check the shape of an entry
+that does match, because another gbfleet version may have written it.
 """
 from __future__ import annotations
 
@@ -86,18 +90,35 @@ def _path(repo: Path | str, who: str, endpoint: str) -> Path | None:
             / (hashlib.sha256(endpoint.encode()).hexdigest()[:32] + ".json"))
 
 
+def usable_etag(value) -> bool:
+    """A stored ETag fit to send as a header: short text with no control character."""
+    return (isinstance(value, str) and 0 < len(value) <= 1024
+            and value.isascii() and value.isprintable())
+
+
+def _record(endpoint: str, entry: dict) -> dict:
+    """What one file holds: the entry, and the hash that says it is still that entry."""
+    entry = json.loads(json.dumps(entry))  # as it reads back, so the hash is of that
+    text = json.dumps({"endpoint": endpoint, "entry": entry}, sort_keys=True)
+    return {"endpoint": endpoint, "entry": entry,
+            "sum": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+
 def load(repo: Path | str, endpoint: str) -> dict | None:
-    """The stored entry, or None. The disk copy wins: another drain may have refreshed it."""
+    """The stored entry, or None. The disk copy wins: another drain may have refreshed it.
+
+    A file that is too large, is not this endpoint's record or does not match its hash is
+    damage, and is not read."""
     who = identity()
     key = (who, str(repo), endpoint)
     try:
         path = _path(repo, who, endpoint)
-        if path is not None:
+        if path is not None and path.stat().st_size <= MAX_ENTRY_BYTES:
             got = json.loads(path.read_text(encoding="utf-8"))
-            if (isinstance(got, dict) and got.get("endpoint") == endpoint
-                    and isinstance(got.get("entry"), dict)):
+            if (isinstance(got, dict) and isinstance(got.get("entry"), dict)
+                    and got == _record(endpoint, got["entry"])):
                 return got["entry"]
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, TypeError, RuntimeError):
         pass
     return _memory.get(key)
 
@@ -110,7 +131,7 @@ def save(repo: Path | str, endpoint: str, entry: dict) -> None:
         path = _path(repo, who, endpoint)
         if path is None:
             return
-        data = json.dumps({"endpoint": endpoint, "entry": entry}).encode("utf-8")
+        data = json.dumps(_record(endpoint, entry)).encode("utf-8")
         if len(data) > min(MAX_ENTRY_BYTES, MAX_BYTES):
             path.unlink(missing_ok=True)
             return
@@ -127,7 +148,7 @@ def save(repo: Path | str, endpoint: str, entry: dict) -> None:
         if _writes % PRUNE_EVERY == 0:
             _prune(path.parent.parent)
         _writes += 1
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, TypeError, RuntimeError):
         pass
 
 
