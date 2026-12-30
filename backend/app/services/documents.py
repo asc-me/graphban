@@ -200,7 +200,9 @@ def _split_pieces(text: str, limit: int) -> list[tuple[str, str]]:
             cur, cur_join = para, nxt_join
     if cur:
         out.append((cur_join, cur))
-    return [(j, p) for j, p in out if p.strip()]
+    # Keep whitespace-only pieces: a hard cut can land on a run of spaces, and
+    # dropping them would lose those characters from the rebuilt body.
+    return out
 
 
 def _split_long(text: str, limit: int) -> list[str]:

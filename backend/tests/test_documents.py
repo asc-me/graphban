@@ -4487,8 +4487,11 @@ def test_a_section_over_the_embed_limit_reads_back_equal_to_the_saved_body(db, p
     para = "word " * 300  # 1500 chars; five of them are over embed_max_chars
     prose = sep.join(f"p{i} {para.strip()}" for i in range(5))
     sketch = '{"shapes":[' + ",".join('{"id":"s%d"}' % i for i in range(900)) + "]}"
+    # A hard cut at 5000 can land on a run of spaces; those characters must survive.
+    pad = ("x" * 5000) + (" " * 5000) + "y\n\n"
     assert len(prose) > 5000 and len(sketch) > 5000
-    body = f"## Big\n{prose}\n\n## Flow\n```sketch\n{sketch}\n```\n\n## Tail\nshort"
+    assert "".join(j + p for j, p in docs._split_pieces(pad[:-2], 5000)) == pad[:-2]
+    body = f"## Big\n{prose}\n\n## Flow\n{pad}```sketch\n{sketch}\n```\n\n## Tail\nshort"
     saved = docs.put_document(db, project_id=pid, kind="reference", title="Big", body=body, prd_id=None,
                               created_by=KEY)
     row = db.scalars(select(Document).where(Document.id == saved["id"])).one()
