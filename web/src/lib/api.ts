@@ -1623,6 +1623,12 @@ export const api = {
   specDocument: (projectId: string, docId: string) =>
     request<SpecReferenceDocument>(
       `/specs/documents/${encodeURIComponent(docId)}?project_id=${encodeURIComponent(projectId)}`),
+  /** Accept a system-spec idea as built, as the signed-in person (GRPH-3269). */
+  acceptSpec: (projectId: string, slug: string, commit: string) =>
+    request<unknown>("/specs/accept", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId, slug, commit }),
+    }),
   /** Start a user flow, logic flow or architecture diagram from a mind map branch or a board
    *  section (GRPH-3255). The reply is the new idea, which cites the source document; the
    *  source is read, never written. Same write permission as saving an idea. */
@@ -2362,6 +2368,9 @@ export interface SpecPrdSpec {
   live: boolean;
   /** State of `version`: approved, live or superseded. Empty when unread. */
   version_state: "approved" | "live" | "superseded" | "";
+  /** Set when the Stack map this PRD cited was not fresh at approval: `stale` (last snapshot
+   *  used) or `none` (no snapshot existed, and `version` is null). */
+  stack_state?: "stale" | "none" | "";
 }
 
 export interface SpecScreen {

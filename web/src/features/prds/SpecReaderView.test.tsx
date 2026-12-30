@@ -22,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   startFlow: vi.fn(),
   putIdea: vi.fn(),
   myMemberships: vi.fn(),
+  specLibrary: vi.fn(),
+  acceptSpec: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -32,7 +34,7 @@ vi.mock("@/lib/api", () => ({
   },
 }));
 
-const { ContractReaderView, ReferenceReaderView } = await import("@/features/prds/SpecReaderView");
+const { ContractReaderView, ReferenceReaderView, PrdSpecsPanel } = await import("@/features/prds/SpecReaderView");
 
 const H = (c: string) => `sha256:${c.repeat(64)}`;
 const MERMAID = ["```mermaid", "flowchart LR", "  Alert[Alert] --> Owner[Owner]", "```"].join("\n");
@@ -654,4 +656,131 @@ describe("diagram type helpers (GRPH-3272)", () => {
     expect(tagged).toContain("flowchart TD\n  %% type: user-flow");
     expect(tagged.indexOf("%% type:")).toBeGreaterThan(tagged.indexOf("flowchart TD"));
   });
+});
+
+describe("reading one spec (GRPH-3273)", () => {
+  const fenceOf = (type: string, first: string, extra = "") =>
+    ["```mermaid", first, `  %% type: ${type}`, extra || "  A --> B", "```"].join("\n");
+  const specDoc = (over: Record<string, unknown> = {}) => reference({
+    id: "DOC-S", kind: "system_spec", status: "idea", slug: "auth", spec_version: "0.1", title: "Auth",
+    history: [{ id: "DOC-S", version: 1, content_hash: H("b"), created_by: "key:Dana", current: true, status: "idea", spec_version: "0.1" }],
+    ...over,
+  });
+
+  beforeEach(() => {
+    mocks.specDocument.mockReset();
+    mocks.specLibrary.mockReset();
+    mocks.specLibrary.mockResolvedValue({ prds: [], preamble: null, documents: [], specs: [], ideas: [] });
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
+  });
+
+  it("shows one tab for each diagram, naming its type", async () => {
+    const body = [
+      fenceOf("user-flow", "flowchart TD"),
+      fenceOf("auth-flow", "sequenceDiagram", "  A->>B: hi"),
+      fenceOf("data-model", "erDiagram", "  USER ||--o{ ORDER : places"),
+    ].join("\n\n");
+    mocks.specDocument.mockResolvedValue(specDoc({ body }));
+    show("/prds/documents/DOC-S");
+    const tabs = await within(await screen.findByTestId("diagram-tabs")).findAllByRole("tab");
+    expect(tabs.map((t) => t.textContent)).toEqual([
+      "Diagram 1 · User flow", "Diagram 2 · Auth flow", "Diagram 3 · Data model",
+    ]);
+  }, 20000);
+
+  const five: [string, Record<string, unknown>, unknown][] = [
+    ["idea", { status: "idea" }, { specs: [] }],
+    ["draft", { status: "draft", prd_id: "GRPH-P9" }, { specs: [] }],
+    ["approved", { status: "approved" }, { specs: [{ slug: "auth", live: null, newer: [{ id: "DOC-S", spec_version: "1.0", status: "approved" }] }] }],
+    ["live", { status: "approved" }, { specs: [{ slug: "auth", live: { id: "DOC-S", spec_version: "1.0" }, newer: [] }] }],
+    ["superseded", { status: "approved" }, { specs: [{ slug: "auth", live: { id: "DOC-NEW", spec_version: "2.0" }, newer: [] }] }],
+  ];
+  it.each(five)("labels the version as %s", async (word, over, lib) => {
+    mocks.specLibrary.mockResolvedValue({ prds: [], preamble: null, documents: [], ideas: [], ...(lib as object) });
+    mocks.specDocument.mockResolvedValue(specDoc({ body: fenceOf("user-flow", "flowchart TD"), ...over }));
+    show("/prds/documents/DOC-S");
+    await screen.findByTestId("reference-reader");
+    await waitFor(() => expect(screen.getByTestId("spec-version-state")).toHaveTextContent(word));
+    cleanup();
+  }, 20000);
+
+  it("compares two versions as a text diff with both drawings", async () => {
+    const v1 = specDoc({ id: "DOC-1", spec_version: "1.0", status: "approved", body: ["# Auth", "", fenceOf("user-flow", "flowchart TD", "  A --> B")].join("\n") });
+    const v2 = specDoc({ id: "DOC-2", spec_version: "2.0", status: "draft", body: ["# Auth", "", fenceOf("user-flow", "flowchart TD", "  A --> C")].join("\n") });
+    const history = [
+      { id: "DOC-1", version: 1, content_hash: H("a"), created_by: "k", current: false, status: "approved", spec_version: "1.0" },
+      { id: "DOC-2", version: 2, content_hash: H("b"), created_by: "k", current: true, status: "draft", spec_version: "2.0" },
+    ];
+    mocks.specDocument.mockImplementation(async (_p: string, id: string) => ({ ...(id === "DOC-1" ? v1 : v2), history }));
+    show("/prds/documents/DOC-2");
+    await screen.findByTestId("reference-reader");
+    await userEvent.click(screen.getByText("history"));
+    await userEvent.click(await screen.findByTestId("compare-run"));
+    const diff = await screen.findByTestId("compare-text-diff");
+    expect(diff).toHaveTextContent("- A --> B");
+    expect(diff).toHaveTextContent("+ A --> C");
+    expect(screen.getAllByTestId("compare-drawings")).toHaveLength(1);
+  }, 20000);
+
+  it("offers Link to a PRD and Accept as built on a typed idea, and neither on an idea-only one", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({ body: fenceOf("user-flow", "flowchart TD") }));
+    show("/prds/documents/DOC-S");
+    const actions = await screen.findByTestId("idea-actions");
+    expect(within(actions).getByText("Link to a PRD")).toBeInTheDocument();
+    expect(within(actions).getByText("Accept as built")).toBeInTheDocument();
+    cleanup();
+
+    mocks.specDocument.mockResolvedValue(specDoc({ body: "```mermaid\nmindmap\n  root((x))\n```" }));
+    show("/prds/documents/DOC-S");
+    const note = await screen.findByTestId("idea-only-note");
+    expect(note).toHaveTextContent(/diagram 1 is Mind map/);
+    expect(screen.queryByText("Link to a PRD")).not.toBeInTheDocument();
+    expect(screen.queryByText("Accept as built")).not.toBeInTheDocument();
+  }, 20000);
+
+  function panel(facts: unknown, body = "") {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <ProjectProvider>
+            <PrdSpecsPanel projectId="core" facts={facts as never} body={body} />
+          </ProjectProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  }
+  const row = (over: Record<string, unknown>) => ({
+    project: "core", slug: "auth", relation: "changes", base: null, version: "1.0",
+    live_version: null, behind: 0, live: false, version_state: "approved", ...over,
+  });
+
+  it("lists changed specs, relied-on specs and mentioned ideas under separate headings", async () => {
+    mocks.specLibrary.mockResolvedValue({
+      prds: [], preamble: null, documents: [],
+      specs: [{ slug: "auth", live: null, newer: [{ id: "DOC-S", spec_version: "1.0", status: "approved" }] }],
+      ideas: [{ id: "IDEA-1", slug: "billing", title: "Billing idea", kind: "system_spec", version: 1, content_hash: H("a"), status: "idea" }],
+    });
+    panel({ specs: [row({}), row({ slug: "stack", relation: "relies", version: null, stack_state: "none", version_state: "" })] }, "see IDEA-1");
+    expect(within(await screen.findByTestId("prd-specs-changes")).getByText(/auth 1.0/)).toBeInTheDocument();
+    expect(within(screen.getByTestId("prd-specs-relies")).getByText(/stack/)).toBeInTheDocument();
+    await waitFor(() => expect(within(screen.getByTestId("prd-specs-ideas")).getByText("Billing idea")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId("spec-readonly-note")).toHaveTextContent(/Read-only/));
+  }, 20000);
+
+  it.each([["stale", /last snapshot was used/], ["none", /No Stack map snapshot existed/]])(
+    "says in words that the Stack map is %s", async (state, words) => {
+      panel({ specs: [row({ slug: "stack", relation: "relies", stack_state: state })] });
+      expect(await screen.findByTestId(`spec-stack-${state}`)).toHaveTextContent(words as RegExp);
+    }, 20000);
+
+  it("says a linked draft with an idea-only diagram blocks approval, naming it", async () => {
+    mocks.specLibrary.mockResolvedValue({
+      prds: [], preamble: null, documents: [], ideas: [],
+      specs: [{ slug: "auth", live: null, newer: [{ id: "DOC-D", spec_version: "1.1", status: "draft" }] }],
+    });
+    mocks.specDocument.mockResolvedValue(specDoc({ id: "DOC-D", status: "draft", body: "```mermaid\nmindmap\n  root((x))\n```" }));
+    panel({ specs: [row({ version: "1.1", version_state: "" })] });
+    expect(await screen.findByTestId("spec-draft-blocked")).toHaveTextContent(/cannot be approved yet.*diagram 1 \(Mind map\)/);
+  }, 20000);
 });
