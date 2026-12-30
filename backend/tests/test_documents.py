@@ -3961,8 +3961,13 @@ def test_an_idea_holding_only_a_mind_map_is_saved_and_cited_but_not_linked_or_ac
     body = "## Flow\n" + _mm(_MINDMAP)
     saved = _idea(db, pid, body, slug="mind-only")
     assert saved["status"] == docs.IDEA
-    cites = prds_svc.resolve_diagram_citations(db, pid, ["@spec:mind-only"])["citations"]
-    assert cites and cites[0]["status"] == "unresolved"
+    token = f"@doc:{saved['id']}"
+    cites = prds_svc.resolve_diagram_citations(db, pid, [token])["citations"]
+    assert cites and cites[0]["status"] == "resolved", cites
+    assert cites[0]["label"] == "idea"
+    # `@spec:` names a locked version. This idea has none, so the token is unresolved.
+    spec_cites = prds_svc.resolve_diagram_citations(db, pid, ["@spec:mind-only"])["citations"]
+    assert spec_cites and spec_cites[0]["status"] == "unresolved"
     prd = prd_svc.create_prd(db, title="Mind link", project_id=pid, body=BODY)
     with pytest.raises(errors.Validation, match=r"block 1 \(mindmap\)"):
         docs.link_spec(db, project_id=pid, slug="mind-only", prd_id=prd.id)
@@ -3972,26 +3977,92 @@ def test_an_idea_holding_only_a_mind_map_is_saved_and_cited_but_not_linked_or_ac
     assert [r.status for r in _history(db, pid, "mind-only")] == [docs.IDEA]
 
 
+def test_doc_citation_labels_an_idea_a_draft_and_a_locked_version(client, auth, db, pid):
+    """`@doc:` labels an idea as an idea; a draft and a locked version carry their own
+    state, never `idea` (GRPH-3265)."""
+    from app.services import prds as prds_svc
+
+    idea = _idea(db, pid, _lockable("## Flow\ncite statuses"), slug="cite-status", raw=True)
+    idea_token = f"@doc:{idea['id']}"
+    idea_row = prds_svc.resolve_diagram_citations(db, pid, [idea_token])["citations"][0]
+    assert idea_row["status"] == "resolved" and idea_row["label"] == "idea"
+    idea_http = client.post("/api/documents/citations/resolve", headers=auth,
+                            json={"project_id": pid, "citations": [idea_token]})
+    assert idea_http.status_code == 200, idea_http.text
+    assert idea_http.json()["citations"][0]["label"] == "idea"
+
+    prd = prd_svc.create_prd(db, title="Cite statuses", project_id=pid, body=BODY)
+    draft = docs.link_spec(db, project_id=pid, slug="cite-status", prd_id=prd.id)
+    assert draft["status"] == docs.DRAFT
+    draft_token = f"@doc:{draft['id']}"
+    draft_row = prds_svc.resolve_diagram_citations(db, pid, [draft_token])["citations"][0]
+    assert draft_row["status"] == "resolved" and draft_row["label"] == "draft"
+    assert draft_row["label"] != "idea"
+    draft_http = client.post("/api/documents/citations/resolve", headers=auth,
+                             json={"project_id": pid, "citations": [draft_token]})
+    assert draft_http.status_code == 200, draft_http.text
+    assert draft_http.json()["citations"][0]["label"] == "draft"
+
+    approve(db, prd)
+    locked = [r for r in _history(db, pid, "cite-status") if r.status == docs.LOCKED][-1]
+    locked_token = f"@doc:{locked.id}"
+    locked_row = prds_svc.resolve_diagram_citations(db, pid, [locked_token])["citations"][0]
+    assert locked_row["status"] == "resolved"
+    assert locked_row["label"] in ("approved", "live", "superseded")
+    assert locked_row["label"] != "idea"
+    locked_http = client.post("/api/documents/citations/resolve", headers=auth,
+                              json={"project_id": pid, "citations": [locked_token]})
+    assert locked_http.status_code == 200, locked_http.text
+    assert locked_http.json()["citations"][0]["label"] == locked_row["label"]
+
+
+def _drawing_block(family: str, tag: str) -> str:
+    """One diagram block of `family`, tagged `tag`. Samples cover every family in
+    `diagrams.SPEC_DRAWINGS`; a family added later with no sample fails the walk."""
+    import json
+
+    samples = {
+        "flowchart": "flowchart LR\n  A-->B\n",
+        "journey": "journey\n  title t\n  section s\n    a: 5: Me\n",
+        "sequence": "sequenceDiagram\n  A->>B: hi\n",
+        "state": "stateDiagram-v2\n  [*] --> A\n",
+        "er": "erDiagram\n  A ||--o{ B : has\n",
+        "class": "classDiagram\n  class A\n",
+        "architecture": "architecture-beta\n  service a(server)[A]\n",
+        "c4": "C4Context\n  Person(a, \"A\")\n",
+        "mindmap": _MINDMAP,
+        "gantt": "gantt\n  title t\n  section s\n  a :a1, 2026-01-01, 1d\n",
+        "pie": "pie\n  title t\n  \"A\" : 1\n",
+    }
+    if family == "sketch":
+        scene = {"shapes": [{"id": "s1", "kind": "rectangle", "x": 0, "y": 0,
+                             "w": 10, "h": 10, "label": "A", "style": {}}],
+                 "arrows": []}
+        return "```sketch\n" + json.dumps(scene) + "\n```\n"
+    inner = samples.get(family, f"{family}\n")
+    return _mm(f"%% type: {tag}\n" + inner)
+
+
 def test_every_spec_type_links_in_its_drawings_and_is_refused_in_every_other(db, pid):
-    """Acceptance: walks the server's own lists of types and drawings."""
+    """Acceptance: walks the server's own lists of types and drawings, and links."""
     from app.services import diagrams as dg
 
-    sample = {
-        "flowchart": "flowchart LR\n  A-->B\n", "journey": "journey\n  title t\n  section s\n    a: 5: Me\n",
-        "sequence": "sequenceDiagram\n  A->>B: hi\n", "state": "stateDiagram-v2\n  [*] --> A\n",
-        "er": "erDiagram\n  A ||--o{ B : has\n", "class": "classDiagram\n  class A\n",
-        "architecture": "architecture-beta\n  service a(server)[A]\n",
-        "c4": "C4Context\n  Person(a, \"A\")\n", "mindmap": _MINDMAP,
-    }
-    families = set(sample)
+    drawings = dg.SPEC_DRAWINGS
+    assert {"gantt", "pie", "sketch", "mindmap"} <= drawings
+    assert drawings >= {f for allowed in dg._TYPE_DRAWINGS.values() for f in allowed}
+    prd = prd_svc.create_prd(db, title="Type walk", project_id=pid, body=BODY)
     for tag in sorted(dg.SPEC_TYPE_TAGS):
-        for fam in sorted(families):
-            blocks = dg.idea_only_blocks(_mm(f"%% type: {tag}\n" + sample[fam]))
-            assert (not blocks) == (fam in dg._TYPE_DRAWINGS[tag]), (tag, fam)
-    for tag in sorted(dg.IDEA_TYPE_TAGS):
-        for fam in sorted(families):
-            assert dg.idea_only_blocks(_mm(f"%% type: {tag}\n" + sample[fam])), (tag, fam)
-    assert families >= {f for v in dg._TYPE_DRAWINGS.values() for f in v}
+        allowed = dg._TYPE_DRAWINGS[tag]
+        for fam in sorted(drawings):
+            slug = f"{tag}-{fam}"
+            body = "## Flow\n" + _drawing_block(fam, tag)
+            _idea(db, pid, body, slug=slug, raw=True)
+            if fam in allowed:
+                linked = docs.link_spec(db, project_id=pid, slug=slug, prd_id=prd.id)
+                assert linked["status"] == docs.DRAFT, (tag, fam, linked)
+            else:
+                with pytest.raises(errors.Validation):
+                    docs.link_spec(db, project_id=pid, slug=slug, prd_id=prd.id)
 
 
 def test_changing_only_the_tag_of_a_draft_stores_a_minor_and_a_locked_tag_cannot_change(db, pid):
