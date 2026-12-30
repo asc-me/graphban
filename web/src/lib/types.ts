@@ -3718,6 +3718,32 @@ export interface LiveRoom {
   name: string;
   direction: LiveRoomDirection;
   board: LiveBoard;
+  /** Tickets no agent holds (GRPH-3404). Absent from a server that predates it: the room
+   *  then draws only held tickets. */
+  unheld?: LiveUnheld;
+}
+
+/** One ticket nobody holds right now: waiting for a builder, a reviewer or a person. */
+export interface LiveUnheldTicket {
+  id: string;
+  title: string;
+  status: string;
+  stage: LiveStage | null;
+  blocked: boolean;
+  question_state: "checking" | "response_needed" | null;
+  sort_order: number | null;
+  number: number | null;
+  kind: string | null;
+  prd: string | null;
+  line: string | null;
+}
+
+/** The unheld tickets of a room, capped per stage, with each stage's true total. `backlog`
+ *  tickets are counted in `total` and `backlog`, and never listed. */
+export interface LiveUnheld {
+  cap: number;
+  tickets: LiveUnheldTicket[];
+  totals: Partial<Record<LiveStage, { total: number; backlog: number }>>;
 }
 
 /** GET /live/rooms (GRPH-P144): one project and every project linked to it, one link deep.

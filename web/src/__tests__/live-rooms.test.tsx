@@ -151,6 +151,46 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(within(stageCell(core, "build")).getByText("CORE-1")).toBeInTheDocument();
   });
 
+  it("draws unheld tickets with no holder, +N more over the cap, and needs-you for a response_needed block (GRPH-3404)", async () => {
+    const u = (id: string, stage: LiveStage, status: string, over = {}) => ({
+      id, title: `t ${id}`, status, stage, blocked: false, question_state: null,
+      sort_order: 0, number: Number(id.split("-")[1]), kind: "feature", prd: null, line: null, ...over,
+    });
+    rooms = {
+      served_at: "2026-12-25T12:00:10Z", project_id: "core",
+      rooms: [{
+        ...room("core", "Core", board([agent("a1", [holding("CORE-1", "build")])])),
+        unheld: {
+          cap: 2,
+          tickets: [
+            u("CORE-2", "plan", "next"),
+            u("CORE-3", "plan", "blocked", { blocked: true, question_state: "response_needed" }),
+            u("CORE-1", "build", "in_progress"),
+          ],
+          totals: { plan: { total: 6, backlog: 1 }, build: { total: 1, backlog: 0 } },
+        },
+      }],
+    };
+    renderLive();
+    const core = await roomEl("Core");
+    const plan = within(stageCell(core, "plan"));
+    expect(plan.getByText("CORE-2")).toBeInTheDocument();
+    expect(plan.getByText("+3 more")).toBeInTheDocument();
+    expect(plan.getAllByTestId("ticket-status").some((e) => e.getAttribute("data-state") === "blocked_needs_you")).toBe(true);
+    // CORE-1 is held, so it is drawn once, with its holder.
+    expect(core.getAllByText("CORE-1")).toHaveLength(1);
+    fireEvent.click(core.getByText("Open Core"));
+    const rows = core.getAllByTestId("queue-row");
+    expect(rows.find((r) => r.getAttribute("data-ticket") === "CORE-2")!.querySelector("[data-testid=queue-holder]")!.textContent).toBe("");
+    expect(core.getByTestId("queue-backlog")).toHaveTextContent("1 in backlog");
+  });
+
+  it("an older server without unheld still renders held tickets (GRPH-3404)", async () => {
+    renderLive();
+    const core = await roomEl("Core");
+    expect(within(stageCell(core, "build")).getByText("CORE-1")).toBeInTheDocument();
+  });
+
   it("a ticket at Review with no reviewer draws a Hand-off reading no one yet; a ticket at Build draws none", async () => {
     rooms.rooms[0] = room("core", "Core", board([
       agent("a1", [holding("CORE-1", "build"), holding("CORE-2", "review", { status: "review" })]),
