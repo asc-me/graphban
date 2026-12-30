@@ -383,7 +383,7 @@ def set_telemetry_share(body: ShareIn, db: Session = Depends(get_db),
 def _require_harness_write(db: Session, key) -> None:
     """Instance-wide jobs have no project argument. Require a key with write reach."""
     if not authz.key_writable_ids(db, key):
-        raise HTTPException(403, "write access on the project is required for harness jobs")
+        raise HTTPException(404, "no such project with write access for this key")
 
 
 @router.post("/contribute")
