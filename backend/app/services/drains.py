@@ -2099,13 +2099,21 @@ def _mint_installation_token(jwt_token: str, installation_id: str, repo_name: st
     """One repository-scoped installation token from GitHub, and its expiry capped at an hour."""
     from app.services import github_app
 
+    url = f"{github_app.API}/app/installations/{installation_id}/access_tokens"
+    headers = {"Authorization": f"Bearer {jwt_token}", "Accept": "application/vnd.github+json"}
     try:
         resp = httpx.post(
-            f"{github_app.API}/app/installations/{installation_id}/access_tokens",
-            headers={"Authorization": f"Bearer {jwt_token}",
-                     "Accept": "application/vnd.github+json"},
+            url, headers=headers,
             json={"repositories": [repo_name], "permissions": dict(github_app.PERMISSIONS)},
             timeout=_TOKEN_TIMEOUT)
+        if int(getattr(resp, "status_code", 0) or 0) == 422:
+            # GRPH-3382: an App connected before `statuses` was asked for lacks it, and GitHub
+            # refuses the whole mint for a permission the installation does not have.
+            resp = httpx.post(
+                url, headers=headers,
+                json={"repositories": [repo_name],
+                      "permissions": github_app.without_statuses(github_app.PERMISSIONS)},
+                timeout=_TOKEN_TIMEOUT)
     except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
         raise DrainRefused(
             f"the box could not reach GitHub to mint a token: {type(exc).__name__}") from exc

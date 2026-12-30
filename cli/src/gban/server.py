@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from gban import config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, playbooks, setup as setup_mod
-from gban.client import NoSession, Refused, Unreachable, authenticated, pair_poll, pair_start
+from gban.client import TIMEOUT, NoSession, Refused, Unreachable, authenticated, pair_poll, pair_start
 from gban.doctor import PASS, UNKNOWN, _line
 from gban.output import Detail, Output, Problem, Step
 
@@ -66,7 +66,7 @@ DEFAULT_WEB_PORT = 8080
 DEFAULT_API_PORT = 8000
 DEFAULT_HTTPS_PORT = 8443
 HEALTH_TIMEOUT = 600.0  # a first deploy builds the images
-PAIR_TIMEOUT = 15 * 60.0  # owner, 2026-12-02
+PAIR_TIMEOUT = 10 * 60.0  # fallback for a server that omits expires_in
 HELPER_WAIT = 10.0
 DOCKER_URL = "https://docs.docker.com/get-docker/"
 GIT_URL = "https://git-scm.com/downloads"
@@ -668,28 +668,34 @@ def _signed_in(url: str):
 
 def pair(url: str, say) -> object:
     """Print the sign-up URL, try a browser, and wait for the pairing approval. Returns a
-    session client. Raises Stop after PAIR_TIMEOUT: the server stays up and a re-run resumes
+    session client. Raises Stop at expiry: the server stays up and a re-run resumes
     here."""
     client = _signed_in(url)
     if client is not None:
         say(f"already signed in to {url}")
         return client
+    # The code is already ageing by the time the response arrives.
+    requested = _clock()
     try:
         started = pair_start(url)
     except (Refused, Unreachable) as exc:  # the server is up; only this machine's sign-in waits
         raise Stop(f"{NOT_SET_UP} (pairing could not start: {exc})", code=1) from exc
+    lifetime = float(started.get("expires_in", PAIR_TIMEOUT))
+    end = requested + lifetime
     opened = _open_browser(url)
     say(f"create your account at {url}" + ("" if opened else
         " (no browser opened here — open that address in any browser; over SSH that is normal)")
         + ".\n     Then open the quick-start dialog and enter this code to sign in this "
         f"computer:\n\n       {started.get('user_code', '')}\n\n     waiting up to "
-        f"{int(PAIR_TIMEOUT // 60)} minutes…")
-    end = _clock() + PAIR_TIMEOUT
+        f"{lifetime / 60:g} minutes…")
     interval = max(float(started.get("interval", 3)), 0.0)
-    while _clock() < end:
-        _sleep(interval)
+    while (remaining := end - _clock()) > 0:
+        _sleep(min(interval, remaining))
+        remaining = end - _clock()
+        if remaining <= 0:
+            break
         try:
-            got = pair_poll(url, started.get("device_code", ""))
+            got = pair_poll(url, started.get("device_code", ""), timeout=min(TIMEOUT, remaining))
         except Refused:
             break
         except Unreachable:

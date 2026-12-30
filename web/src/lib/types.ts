@@ -1556,6 +1556,8 @@ export interface TriageBlockerRow extends TriageFeedBase {
     rulings?: TriageRuling[];
     arbiter_tries?: TriageArbiterTry[];
     arbiter_left_to_person?: { reason: string } | null;
+    /** GRPH-3351. Present only while an arbiter is recorded as working on this version. */
+    arbiter_working?: { phase: "looking" | "writing"; model: string; harness: string } | null;
   };
   question_state?: QuestionState;
   /** Handed to a person but no one with access could be alerted (P75 D6). */

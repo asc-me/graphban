@@ -630,6 +630,7 @@ def decline_request(db: Session, request_id: str, *, reason: str = "", actor: Us
     req.snoozed_until = None
     db.flush()
     notified = _notify_decline(req, reason)
+    req.notified = notified  # transient attribute for the router, not a column
     _log(db, req, "decline", prior, actor, meta={"reason": reason, "notified": notified})
     db.commit()
     db.refresh(req)

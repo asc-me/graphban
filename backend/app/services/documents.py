@@ -1149,7 +1149,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     bad = unlockable_drafts(db, prd)
     if bad:
         raise errors.Validation("; ".join(bad), hint=_lock_hold_hint(db, prd))
-    snapshot_for_approval(db, prd)
+    stack_state = snapshot_for_approval(db, prd)
     locked = []
     # slug -> the versions this approval's own row already names (base and produced).
     acted: dict[str, set[str]] = {}
@@ -1195,12 +1195,13 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
                          settled_version=doc.version)
         acted[slug] = {base_label, f"{nxt_major}.0"}
         locked.append(doc)
-    _record_cited_specs(db, prd, acted)
+    _record_cited_specs(db, prd, acted, stack_state=stack_state)
     _settle(db, commit)
     return [to_dict(d) for d in locked]
 
 
-def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> None:
+def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]],
+                        stack_state: str = "") -> None:
     """Pin every `@spec:` citation in the PRD's body to an exact version (GRPH-3263).
 
     A versioned token pins the locked version it names; a versionless one pins the live
@@ -1226,7 +1227,12 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> No
         PrdSpec.project_id == prd.project_id, PrdSpec.prd_id == prd.id,
         PrdSpec.settled_version == 0, PrdSpec.produces == ""))
     seen: set[tuple[str, str, str]] = set()
-    for token in citations_svc.spec_tokens(prd.body):
+    # Versionless citations first: when a body cites `@spec:stack@1.0` and `@spec:stack`
+    # and both resolve to 1.0, the versionless one carries the stale mark whichever came
+    # first (the sort is stable, so every other order is unchanged).
+    tokens = sorted(citations_svc.spec_tokens(prd.body),
+                    key=lambda t: bool(citations_svc.parse_spec_token(t)[2]))
+    for token in tokens:
         project_tag, slug, version = citations_svc.parse_spec_token(token)
         home = prd.project_id
         if project_tag:
@@ -1238,6 +1244,12 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> No
         if home == prd.project_id and slug in acted and (not version or version in acted[slug]):
             continue
         rows = _spec_rows(db, home, slug)
+        # The map could not be refreshed at this approval (GRPH-3279): a local Stack
+        # citation is marked, not refused.
+        # An exact version (`@spec:stack@1.0`) is the snapshot the author asked for, so
+        # only the versionless citation, which falls back to the last snapshot, is marked.
+        mark = (stack_state if (slug == STACK_SLUG and home == prd.project_id and not version)
+                else "")
         if version:
             if not any(r.status == LOCKED and spec_label(r) == version for r in rows):
                 continue
@@ -1245,18 +1257,23 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> No
         else:
             lock = _newest_lock(rows)
             if lock is None:
+                if mark == "none" and (home, slug, "") not in seen:
+                    seen.add((home, slug, ""))
+                    _record_reliance(db, prd, slug, relies_on="", produces="",
+                                     settled_version=0, stack_state="none")
                 continue
             label = spec_label(lock)
         if (home, slug, label) in seen:
             continue
         seen.add((home, slug, label))
         _record_reliance(db, prd, slug, relies_on=label, produces="", settled_version=0,
-                         spec_project="" if home == prd.project_id else home)
+                         spec_project="" if home == prd.project_id else home,
+                         stack_state="stale" if mark else "")
 
 
 def _record_reliance(
     db: Session, prd: Prd, slug: str, *, relies_on: str, produces: str, settled_version: int,
-    spec_project: str = "",
+    spec_project: str = "", stack_state: str = "",
 ) -> None:
     """One approval's reliance on a spec, in the approval's transaction. Does not commit.
 
@@ -1267,7 +1284,7 @@ def _record_reliance(
     db.add(PrdSpec(
         id=new_id(), project_id=prd.project_id, prd_id=prd.id, slug=slug,
         relies_on=relies_on, produces=produces, settled_version=settled_version,
-        spec_project=spec_project))
+        spec_project=spec_project, stack_state=stack_state))
 
 
 def _spec_entry(db: Session, r: PrdSpec) -> dict:
@@ -1286,7 +1303,8 @@ def _spec_entry(db: Session, r: PrdSpec) -> dict:
     return {"project": home, "slug": r.slug,
             "relation": "changes" if r.produces else "relies",
             "base": (r.relies_on or None) if r.produces else None,
-            "version": version, "live_version": live, "behind": behind}
+            "version": version, "live_version": live, "behind": behind,
+            **({"stack_state": r.stack_state} if r.stack_state else {})}
 
 
 def specs_for_prd(db: Session, prd_id: str, project_id: str) -> list[dict]:
@@ -1697,7 +1715,13 @@ def snapshot_stack(db: Session, project_id: str, *, created_by: str,
         spec_major=major, spec_minor=0, spec_base="", status=LOCKED,
         content_hash=content_hash(body), spec_text_hash=identity,
         governing=True, created_by=created_by)
-    _chunk(doc, body)
+    # Keep the saved Markdown as one chunk. `_chunk` splits on `## ` and drops the
+    # headings and blank lines, so `@spec:stack@1.0` would not return the snapshot
+    # as it was saved. The generated map already presents itself as one chunk.
+    doc.chunks.append(DocumentChunk(
+        project_id=doc.project_id, kind=doc.kind, ordinal=0, heading="", text=body,
+        version=str(doc.version or ""), content_hash=content_hash(body),
+        extractor_version=EXTRACTOR_VERSION, governing=True, embedding=None))
     db.add(doc)
     citations_svc.record_document(db, doc)
     _settle(db, commit)
@@ -1721,17 +1745,20 @@ def _cites_local_stack(db: Session, prd: Prd) -> bool:
     return False
 
 
-def snapshot_for_approval(db: Session, prd: Prd) -> None:
+def snapshot_for_approval(db: Session, prd: Prd) -> str:
     """A PRD that cites `@spec:stack` takes a snapshot when it is approved. Does not
-    commit. A map that cannot be read leaves the approval alone: citing it pins nothing."""
+    commit. A map that cannot be read leaves the approval alone (GRPH-3279): the PRD
+    relies on the last snapshot, returned as "stale", or on none, returned as "none".
+    "" is a snapshot taken, or no citation of the map."""
     if not _cites_local_stack(db, prd):
-        return
+        return ""
     try:
         with db.begin_nested():
             snapshot_stack(db, prd.project_id, created_by="system", commit=False)
     except Exception:  # noqa: BLE001 — approval must land even if the map cannot be built
         logger.exception("stack snapshot failed during approval of %s", prd.id)
-        return
+        return "stale" if _newest_lock(_spec_rows(db, prd.project_id, STACK_SLUG)) else "none"
+    return ""
 
 
 def _generated_stack(db: Session, project_id: str) -> dict:
@@ -1758,9 +1785,35 @@ def _generated_stack(db: Session, project_id: str) -> dict:
     }
 
 
-def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = "") -> dict:
+def _stack_snapshot(db: Session, project_id: str, version: str) -> dict:
+    """A saved Stack snapshot read by its label (`@spec:stack@1.0`). A version that was
+    never saved is refused naming the ones that were, never answered with the current map."""
+    rows = [r for r in _spec_rows(db, project_id, STACK_SLUG) if r.status == LOCKED]
+    row = next((r for r in rows if spec_label(r) == version), None)
+    if row is None:
+        have = ", ".join(spec_label(r) for r in rows) or "none"
+        raise errors.NotFound(f"no Stack snapshot {version} (saved: {have})")
+    # An older snapshot's chunks are no longer governing. `body_text` keeps SYSTEM_SPEC
+    # text, sorts by ordinal, and restores `##` headings on snapshots stored before the
+    # body was kept whole.
+    return to_dict(row) | {"body": body_text(row), "generated": False}
+
+
+def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = "",
+                 version: str = "") -> dict:
+    """`stack` is the current generated map; `stack@2.0` (or `version="2.0"`) is that
+    saved snapshot (GRPH-3276). The current map is read live, past the newest snapshot."""
     slug = (slug or "").strip()
     doc_id = (doc_id or "").strip()
+    version = (version or "").strip()
+    if "@" in slug:
+        slug, _, at = slug.partition("@")
+        version = version or at.strip()
+    if "@" in doc_id and doc_id.partition("@")[0] == STACK_SLUG:
+        doc_id, _, at = doc_id.partition("@")
+        version = version or at.strip()
+    if version and (slug == STACK_SLUG or (not slug and doc_id == STACK_SLUG)):
+        return _stack_snapshot(db, project_id, version)
     if slug and slug != STACK_SLUG:
         raise errors.Validation(
             f"get_document reads slug {STACK_SLUG!r} only",

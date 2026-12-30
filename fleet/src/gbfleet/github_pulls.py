@@ -420,18 +420,30 @@ def _deciding_checks(repo, sha: str, checks: list[dict], run: Run, timeout: floa
     return _without_replaced_runs(checks, wf_runs), None
 
 
-def _rollup(repo, sha: str, run: Run, timeout: float) -> tuple[list[dict] | None,
-                                                               subprocess.CompletedProcess]:
+def _rollup(repo, sha: str, run: Run, timeout: float
+            ) -> tuple[list[dict] | None, subprocess.CompletedProcess, bool]:
+    """`(checks, last answer, statuses_unread)`.
+
+    GRPH-3382: a commit-status read the credential is refused (403/404, not a rate limit;
+    a private repo without Commit statuses: Read) leaves the check-runs standing and sets
+    `statuses_unread`. A required check that is only a commit status is then missing from
+    the rollup, so it still holds the merge."""
     runs = _get(repo, f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs?per_page=100",
                 run, timeout)
     if runs.returncode != 0:
-        return None, runs
+        return None, runs, False
     statuses = _get(repo, f"repos/{{owner}}/{{repo}}/commits/{sha}/status?per_page=100",
                     run, timeout)
+    statuses_unread = False
     if statuses.returncode != 0:
-        return None, statuses
+        from . import propose
+        said = f"{statuses.stdout or ''}\n{statuses.stderr or ''}"
+        if _RUNS_REFUSED.search(said) and not propose._read_rate_limited(statuses):
+            statuses_unread = True
+        else:
+            return None, statuses, False
     got_runs = _json(runs)
-    got_status = _json(statuses)
+    got_status = None if statuses_unread else _json(statuses)
     out: list[dict] = []
     if isinstance(got_runs, dict):
         out.extend(_check_run(r) for r in got_runs.get("check_runs") or []
@@ -440,8 +452,8 @@ def _rollup(repo, sha: str, run: Run, timeout: float) -> tuple[list[dict] | None
         out.extend(_status(s) for s in got_status.get("statuses") or [] if isinstance(s, dict))
     kept, failed = _deciding_checks(repo, sha, out, run, timeout)
     if kept is None and failed is not None:
-        return None, failed
-    return kept, runs
+        return None, failed, False
+    return kept, runs, statuses_unread
 
 
 def _commits(repo, sha: str, run: Run, timeout: float) -> tuple[list[dict] | None,
@@ -496,10 +508,13 @@ def view(repo: Path | str, selector: str, fields: str, run: Run, *,
         if not sha:
             pr["statusCheckRollup"] = []
         else:
-            rollup, failed = _rollup(repo, sha, run, timeout)
+            rollup, failed, statuses_unread = _rollup(repo, sha, run, timeout)
             if rollup is None:
                 return failed
             pr["statusCheckRollup"] = rollup
+            if statuses_unread:
+                pr["statusesUnread"] = ("commit statuses could not be read "
+                                        "(Commit statuses: Read)")
     if "commits" in wanted:
         if not sha:
             pr["commits"] = []
@@ -513,6 +528,8 @@ def view(repo: Path | str, selector: str, fields: str, run: Run, *,
 
 def _answer(pr: dict, wanted: list[str]) -> subprocess.CompletedProcess:
     body = {k: pr.get(k) for k in wanted} if wanted else pr
+    if pr.get("statusesUnread"):
+        body["statusesUnread"] = pr["statusesUnread"]
     return subprocess.CompletedProcess(["gh"], 0, json.dumps(body), "")
 
 

@@ -141,15 +141,17 @@ def test_client_login_and_pair_poll_send_the_machine_when_named(monkeypatch):
     from gban import client as client_mod
     posted: list[tuple] = []
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, *, timeout=None):
         posted.append((method, path, body or {}))
+        if path == "/api/cli/pair/token":
+            assert timeout == 0.5
         return {"refresh_token": "R", "status": "approved"}
 
     monkeypatch.setattr(client_mod.Client, "call", call)
     client_mod.login("http://gb.invalid", "a@b.c", "pw",
                      machine_id="gbm_laptop1", label="laptop")
     client_mod.pair_poll("http://gb.invalid", "dev",
-                         machine_id="gbm_laptop1", label="laptop")
+                         machine_id="gbm_laptop1", label="laptop", timeout=0.5)
     assert posted[0] == ("POST", "/api/auth/login",
                          {"email": "a@b.c", "password": "pw",
                           "machine_id": "gbm_laptop1", "label": "laptop"})

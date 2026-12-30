@@ -242,6 +242,19 @@ describe("system spec lifecycle (GRPH-3261)", () => {
     expect(note).not.toHaveTextContent(/as it is today|describes the system/i);
   });
 
+  it("reads the generated Stack map as generated, never as an idea", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({
+      id: "stack", slug: "stack", title: "Stack map", status: "generated", spec_version: "",
+      version: 0, prd_id: null,
+      history: [{ id: "stack", version: 0, content_hash: H("b"), created_by: "", current: true, status: "generated", spec_version: "" }],
+    }));
+    show("/prds/documents/stack");
+    await screen.findByTestId("reference-reader");
+    expect(screen.getByTestId("spec-lifecycle")).toHaveTextContent("generated");
+    expect(screen.getByTestId("reference-note")).toHaveTextContent("Generated. The current Stack map; nobody edits it.");
+    expect(screen.getByTestId("reference-note")).not.toHaveTextContent("Idea.");
+  });
+
   it("a server that sends no lifecycle is read as an idea, never as a state it did not say", async () => {
     mocks.specDocument.mockResolvedValue(specDoc());
     show("/prds/documents/DOC-2");
