@@ -1234,3 +1234,10 @@ def test_diagram_problems_reports_flow_and_group_lines_no_view_will_show():
     ]
     flowchart = ["flowchart LR", "  Ready --> Held", *lines[2:]]
     assert diagram_problems("\n".join(["```mermaid", *flowchart, "```"])) == []
+
+
+def test_a_quoted_connection_label_reads_the_same_as_an_unquoted_one():
+    quoted = read_diagram('flowchart LR\n  a -->|"yes"| b\n')
+    plain = read_diagram("flowchart LR\n  a -->|yes| b\n")
+    assert [c.label for c in quoted.connections] == ["yes"]
+    assert [c.label for c in plain.connections] == ["yes"]
