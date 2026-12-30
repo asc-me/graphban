@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { TriageDetail } from "@/features/triage/TriageDetail";
 import { TriageView } from "@/features/triage/TriageView";
@@ -99,12 +100,42 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("bot motion", () => {
+  it("blinks every Triage bot and hops the open row and its Asked by bot", async () => {
+    renderView();
+    const context = await screen.findByTestId("context-fields");
+    const queue = within(screen.getByRole("listbox"));
+    const open = bot(queue.getByRole("option", { selected: true }));
+    const closed = bot(queue.getByRole("option", { selected: false }));
+    const askedBy = bot(context);
+
+    for (const hopping of [open, askedBy]) {
+      expect(hopping).toHaveAttribute("data-hop", "true");
+      expect(hopping.querySelector(".triage-hop")).toBeInTheDocument();
+    }
+    expect(closed).not.toHaveAttribute("data-hop");
+    expect(closed.querySelector(".triage-hop")).toBeNull();
+
+    for (const face of screen.getAllByTestId("agent-face")) {
+      expect(face.closest(".triage-blink")).toBeInTheDocument();
+    }
+  });
+
+  it("leaves a themed agent face outside Triage free of motion wrappers", () => {
+    render(<ThemedAgentFace vendor="claude" model="sonnet" />);
+    expect(screen.getByTestId("agent-face").closest(".triage-bot")).toBeNull();
+  });
+});
+
 describe("the arbiter's card", () => {
   it("looking bobs its bot and shimmers, writing says so, and neither offers Accept", () => {
     const view = render(detail(looking));
     expect(screen.getByTestId("arbiter-heading")).toHaveTextContent("The arbiter is looking");
     expect(bot(card())).toHaveAttribute("data-bob", "true");
+    expect(bot(card()).querySelector(".triage-bob")).toBeInTheDocument();
     expect(screen.getByTestId("arbiter-placeholder").children).toHaveLength(2);
+    expect(screen.getByTestId("arbiter-placeholder").querySelectorAll(".triage-shimmer")).toHaveLength(2);
+    expect(screen.getByTestId("arbiter-live")).toHaveAttribute("aria-live", "polite");
     expect(screen.getByTestId("arbiter-live")).toHaveTextContent("The arbiter is looking");
     expect(accept()).toBeNull();
     expect(screen.getByRole("button", { name: /Postgres/ })).toBeEnabled();
@@ -162,6 +193,7 @@ describe("answering", () => {
     fireEvent.click(await screen.findByRole("button", { name: /SQLite/ }));
     expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "SQLite");
     expect(rowBots()[0]).toHaveAttribute("data-move", "run");
+    expect(bot(screen.getByTestId("context-fields"))).toHaveClass("triage-run");
     expect(rowBots()[1]).not.toHaveAttribute("data-move");
     expect(bot(card())).not.toHaveAttribute("data-move");
     // Not "Answered" until the server has taken it.
@@ -176,6 +208,7 @@ describe("answering", () => {
     renderView();
     fireEvent.click(await screen.findByRole("button", { name: /Accept recommendation/ }));
     expect(bot(card())).toHaveAttribute("data-move", "jump");
+    expect(bot(card())).toHaveClass("triage-jump");
     expect(rowBots()[0]).toHaveAttribute("data-move", "run");
   });
 
@@ -188,6 +221,8 @@ describe("answering", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Accept recommendation/ }));
     const both = within(card()).getAllByTestId("triage-bot");
     expect(both.map((b) => b.getAttribute("data-move"))).toEqual(["jump", "jump-run"]);
+    expect(both[0]).toHaveClass("triage-jump");
+    expect(both[1]).toHaveClass("triage-jump-run");
     expect(rowBots()[0]).toHaveAttribute("data-move", "jump-run");
   });
 
