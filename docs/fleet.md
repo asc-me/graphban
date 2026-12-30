@@ -428,7 +428,11 @@ A host that stops renewing lapses after the presence timeout (150s), or the drai
 host then takes its work, after checking that the dead host's branch did not move past the last
 commit it reported; when it moved with work that has not landed, the open items that own that
 branch are blocked "held for a person" rather than built twice (GRPH-2677) — a move whose PR is
-merged with a tree identical to the merge commit's already landed, and is taken. A remote branch
+merged with a tree identical to the merge commit's already landed, and is taken. An item owns a
+branch when its own `branch` or a supervisor note on it names that branch. An item that was only
+in the dead host's cluster does not: it is taken without the check and is never held over the
+seated item's branch (GRPH-3452). A host renews only the seated item's lease with the seat's
+branch and head; the other items of the cluster are renewed without one. A remote branch
 that is an ancestor of the last reported head has not moved: the host stopped before it pushed.
 The cluster is taken, the log says the remote is behind the reported head, and the rework
 continues from that head (GRPH-3059). Any other tip that a gbfleet head note on the item records

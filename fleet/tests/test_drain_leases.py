@@ -161,6 +161,27 @@ def test_a_lapsed_lease_whose_branch_moved_is_held_for_a_person():
     assert leases.held == {}
 
 
+def test_a_moved_branch_belonging_to_a_sibling_allows_takeover():
+    """Only the other item owns the moved branch. The server declines the hold for this
+    item, so the host can take it after checking the rest of the cluster."""
+    server = _Server([LAPSED, {"held": False, "blocked": [], "held_by": [], "unowned": True},
+                      {"granted": True}])
+    leases = _leases(server, tip=lambda branch: (True, "b" * 40))
+    assert leases.acquire("GRPH-1", ["GRPH-1"]) is True
+    assert server.asks[1]["hold"] is True and server.asks[1]["branch"] == "gb/wave-9"
+    assert server.asks[2]["takeover"] is True
+    assert leases.held == {"GRPH-1": ["GRPH-1"]}
+
+
+def test_a_refused_hold_without_an_ownership_verdict_does_not_allow_takeover():
+    for reply in (None, {"held": False, "blocked": [], "held_by": []},
+                  {"held": False, "held_by": [{"item": "GRPH-1"}]}):
+        server = _Server([LAPSED, reply])
+        leases = _leases(server, tip=lambda branch: (True, "b" * 40))
+        assert leases.acquire("GRPH-1", ["GRPH-1"]) is False
+        assert len(server.asks) == 2 and leases.held == {}
+
+
 def test_an_unread_remote_takes_no_lapsed_lease():
     server = _Server([LAPSED])
     leases = _leases(server, tip=lambda branch: (False, None))
@@ -454,6 +475,28 @@ def test_keep_renews_live_seats_and_drops_finished_ones():
     assert leases.held == {"GRPH-1": ["GRPH-1"]}
     # Nothing changed and the interval has not passed: no second post.
     assert leases.keep([live], {"GRPH-1": live}, capacity=2, adapters=("claude", "codex")) is None
+
+
+def test_keep_names_the_branch_only_on_the_seated_item():
+    """GRPH-3452: the child builds the seed on its branch; the rest of the cluster is only
+    kept from other hosts. A row that names the branch says the item's work is on it, and a
+    lapsed one is checked or held for a person on that word, so the other rows name none.
+
+    Sabotage: stamp every row of the cluster and GRPH-2 carries gb/w-1 too."""
+    server = _Server([{"granted": True}, {"granted": True}])
+    leases = _leases(server)
+    assert leases.acquire("GRPH-1", ["GRPH-1", "GRPH-2"])
+    child = _Child("gb/w-1")
+    assert leases.keep([child], {"GRPH-1": child}, capacity=2, adapters=("claude",)) is not None
+    assert server.declared[-1]["keep"] == [{"item": "GRPH-1", "branch": "gb/w-1"},
+                                           {"item": "GRPH-2", "branch": None}]
+    # A second seat in the same cluster: each item's row names its own child's branch, once.
+    assert leases.acquire("GRPH-2", ["GRPH-1", "GRPH-2"])
+    other = _Child("gb/w-2")
+    assert leases.keep([child, other], {"GRPH-1": child, "GRPH-2": other}, capacity=2,
+                       adapters=("claude",)) is not None
+    assert sorted(server.declared[-1]["keep"], key=lambda r: r["item"]) == [
+        {"item": "GRPH-1", "branch": "gb/w-1"}, {"item": "GRPH-2", "branch": "gb/w-2"}]
 
 
 def test_foreign_names_only_other_hosts_live_leases():
