@@ -977,7 +977,7 @@ header is an org's subdomain. The path segment is the project's public path.
 
 ## Assistant
 
-Threads are scoped to one item or PRD. A write the model proposes is staged and does not
+Threads are scoped to one item, PRD, or spec draft. A write the model proposes is staged and does not
 run until someone applies it.
 
 | Method | Path | Auth | Purpose |
@@ -990,6 +990,7 @@ run until someone applies it.
 | GET | `/api/assistant/providers` | JWT | The model picker's catalog for this project |
 | POST | `/api/assistant/actions/{id}/apply` | JWT (write) | Execute one staged write and record the prior value |
 | POST | `/api/assistant/actions/{id}/reject` | JWT (write) | Discard a staged write. Nothing was mutated |
+| POST | `/api/assistant/actions/{id}/revert` | JWT (write) | Undo an applied write by restoring the captured prior value |
 
 ## Organizations (hosted only)
 

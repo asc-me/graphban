@@ -26,10 +26,11 @@ from app.services import events as events_svc
 _REVERTIBLE = {"update_item", "update_prd", "grill_apply", "edit_diagram", "update_spec_draft"}  # prior_value can be re-applied
 
 
-def _ctx(db: Session, thread: AssistantThread, user_id: str, defer=None) -> at.ToolContext:
+def _ctx(db: Session, thread: AssistantThread, user_id: str, defer=None,
+         restoring: bool = False) -> at.ToolContext:
     return at.ToolContext(db=db, user_id=user_id, project_id=thread.project_id,
                           entity_type=thread.entity_type, entity_id=thread.entity_id,
-                          thread_id=thread.id, defer=defer)
+                          thread_id=thread.id, defer=defer, restoring=restoring)
 
 
 def process_call(
@@ -52,6 +53,9 @@ def process_call(
         return ToolResult(id=call.id, content="not authorized to write in this project", is_error=True), None
     # A diagram edit that cannot be drawn is not staged. An empty proposal would read as a
     # change that is not there.
+    missing = _document_missing(db, thread)
+    if missing:
+        return ToolResult(id=call.id, content=missing, is_error=True), None
     if call.name == "edit_diagram":
         problem = diagram_edit.refusal(db, thread.entity_type, thread.entity_id, call.input or {})
         if problem:
@@ -102,6 +106,9 @@ def apply(db: Session, action_id: str, *, user_id: str,
     if action.status != "pending":
         return action, f"already {action.status}"
     thread = db.get(AssistantThread, action.thread_id)
+    missing = _document_missing(db, thread)
+    if missing:
+        return action, missing
     ctx = _ctx(db, thread, user_id, defer)
 
     prior = _capture_prior(db, ctx, action)  # snapshot BEFORE the change, for revert
@@ -150,7 +157,10 @@ def revert(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropo
     if action.tool not in _REVERTIBLE or not action.prior_value:
         return action, f"{action.tool} is not revertible"
     thread = db.get(AssistantThread, action.thread_id)
-    ctx = _ctx(db, thread, user_id)
+    missing = _document_missing(db, thread)
+    if missing:
+        return action, missing
+    ctx = _ctx(db, thread, user_id, restoring=True)
     if thread.entity_type == "document" and "after_version" in action.prior_value:
         from app.services import diagram_edit
 
@@ -180,6 +190,17 @@ def revert(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropo
 
 
 # ---- helpers ----
+def _document_missing(db: Session, thread: AssistantThread) -> str | None:
+    """Refuse apply/revert when a document thread's draft is not this project's spec draft."""
+    if thread is None or thread.entity_type != "document":
+        return None
+    from app.services import assistant as asst
+
+    if asst.spec_draft_for(db, thread.project_id, thread.entity_id) is None:
+        return f"spec draft not found: {thread.entity_id}"
+    return None
+
+
 def _thread_actions(db: Session, thread_id: str) -> list[AssistantProposedAction]:
     from sqlalchemy import select
 

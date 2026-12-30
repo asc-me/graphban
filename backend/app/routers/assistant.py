@@ -35,7 +35,7 @@ from app.services import quotas
 router = APIRouter(prefix="/assistant", tags=["assistant"])
 
 _SYSTEM = (
-    "You are Graphban's in-app assistant, scoped to a single item or PRD. Help the user "
+    "You are Graphban's in-app assistant, scoped to a single item, PRD or spec draft. Help the user "
     "brainstorm, review, and refine it. Use the tools to read context and to PROPOSE changes "
     "— proposed writes are shown to the user for approval and are NOT applied automatically. "
     "To create or change a diagram, call edit_diagram. "
@@ -128,7 +128,8 @@ def create_thread(body: ThreadCreateIn, db: Session = Depends(get_db), user: Use
         t = asst_svc.create_thread(db, project_id=body.project_id, entity_type=body.entity_type,
                                    entity_id=body.entity_id, provider=provider, title=body.title)
     except ValueError as e:
-        raise HTTPException(422, str(e))
+        msg = str(e)
+        raise HTTPException(404 if "not found" in msg else 422, msg)
     return _thread_out(t)
 
 
@@ -191,6 +192,9 @@ def send_message(thread_id: str, body: MessageIn, db: Session = Depends(get_db),
     if thread is None:
         raise HTTPException(404, "thread not found")
     authz.require_readable(db, user.id, thread.project_id)
+    if thread.entity_type == "document" and asst_svc.spec_draft_for(
+            db, thread.project_id, thread.entity_id) is None:
+        raise HTTPException(404, f"spec draft not found: {thread.entity_id}")
 
     asst_svc.add_message(db, thread.id, role="user", content=body.message)
     db.refresh(thread)  # pick up the just-added message for context
@@ -294,3 +298,10 @@ def reject_action(action_id: str, db: Session = Depends(get_db), user: User = De
     _action_or_404(db, user, action_id)
     action = approval.reject(db, action_id)
     return {"status": action.status if action else "not_found"}
+
+
+@router.post("/actions/{action_id}/revert")
+def revert_action(action_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    _action_or_404(db, user, action_id)
+    action, result = approval.revert(db, action_id, user_id=user.id)
+    return {"status": action.status if action else "not_found", "result": result}

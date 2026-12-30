@@ -41,6 +41,9 @@ class ToolContext:
     thread_id: str = ""  # set for tools that read the conversation itself (grill_apply)
     # Schedules the model calls a completion triggers; None runs them inline (GRPH-3080).
     defer: Callable[[Callable[[], None]], None] | None = None
+    # Undo restores the captured full draft. The model never sets this: a truncated
+    # rewrite must still be refused, and a restore is the text that was saved.
+    restoring: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,11 +97,11 @@ def _create_item(ctx: ToolContext, inp: dict) -> str:
 def _write_draft(ctx: ToolContext, body: str, what: str) -> str:
     """Save `body` as the next version of the spec draft this thread is about. The PRD
     body is never touched; a stale or locked draft is refused by put_draft and raises."""
-    from app.services import diagram_edit
+    from app.services import assistant as asst
     from app.services import documents as docs_svc
 
-    doc = diagram_edit.draft_head(ctx.db, ctx.entity_id)
-    if doc is None or doc.kind != "system_spec" or not doc.prd_id:
+    doc = asst.spec_draft_for(ctx.db, ctx.project_id, ctx.entity_id)
+    if doc is None:
         raise ValueError(f"spec draft not found: {ctx.entity_id}")
     if doc.status != docs_svc.DRAFT:
         raise ValueError(f"{ctx.entity_id} is not a draft; its text is not edited here")
@@ -112,6 +115,27 @@ def _update_spec_draft(ctx: ToolContext, inp: dict) -> str:
     body = inp.get("body")
     if not isinstance(body, str):
         return "body is required"
+    from app.services import assistant as asst
+    from app.services import documents as docs_svc
+
+    heading = inp.get("heading")
+    heading = heading.strip() if isinstance(heading, str) else ""
+    doc = asst.spec_draft_for(ctx.db, ctx.project_id, ctx.entity_id)
+    if doc is None:
+        raise ValueError(f"spec draft not found: {ctx.entity_id}")
+    current = docs_svc.body_text(doc) or ""
+    if heading:
+        replaced = asst.replace_section(current, heading, body)
+        if replaced is None:
+            raise ValueError(f"no section headed {heading!r} in this draft")
+        return _write_draft(ctx, replaced, f"the {heading} section")
+    # A whole-text replace of a draft the assistant was not shown in full would drop
+    # the unseen tail. Heading edits keep that tail; a short draft can still be rewritten.
+    # Undo is not that rewrite: it puts back the full text captured before the edit.
+    if not ctx.restoring and len(current) > asst._CONTEXT_BUDGET:
+        raise ValueError(
+            "this draft is longer than the assistant was shown, so a whole-text replace "
+            "would drop the unseen end. Name a heading and send only that section.")
     return _write_draft(ctx, body, "the text")
 
 
@@ -310,9 +334,11 @@ _TOOLS: dict[str, _Tool] = {
         "write", _edit_diagram, entity_types=("item", "prd", "document"),
     ),
     "update_spec_draft": _Tool(
-        ToolSpec("update_spec_draft", "Replace THIS spec draft's text. Nothing is written until the "
-                 "person approves; the PRD body is not changed.",
-                 {"type": "object", "properties": {"body": _STR}, "required": ["body"]}),
+        ToolSpec("update_spec_draft", "Change THIS spec draft's text. Nothing is written until the "
+                 "person approves; the PRD body is not changed. Pass heading to replace one ## "
+                 "section and keep the rest; omit heading only when the whole draft was shown.",
+                 {"type": "object", "properties": {"body": _STR, "heading": _STR},
+                  "required": ["body"]}),
         "write", _update_spec_draft, entity_types=("document",)),
     "add_memory": _Tool(
         ToolSpec("add_memory", "Propose a memory shard (enters review as a candidate).",

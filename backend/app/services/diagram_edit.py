@@ -189,8 +189,10 @@ def mermaid_to_sketch(source: str) -> str:
     raw = (source or "").strip("\n")
     if not raw.strip():
         raise DiagramError("did not render: the Mermaid diagram is empty")
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    if not _FLOW.match(lines[0]):
+    # `%% type:` (and other comments) are not nodes. A tagged flowchart still converts.
+    lines = [ln.strip() for ln in raw.splitlines()
+             if ln.strip() and not ln.strip().startswith("%%")]
+    if not lines or not _FLOW.match(lines[0]):
         raise DiagramError("did not render: the Mermaid diagram is not a flowchart")
     nodes: list[tuple[str, str, str]] = []
     edges: list[tuple[str, str | None, str]] = []
@@ -227,7 +229,13 @@ def mermaid_to_sketch(source: str) -> str:
         if label is not None:
             arrow["label"] = _unesc(label)
         arrows.append(arrow)
-    return json.dumps({"shapes": shapes, "arrows": arrows}, indent=2)
+    scene: dict = {"shapes": shapes, "arrows": arrows}
+    # Keep the type on the sketch so converting back can restore a tag that fits.
+    from app.services.diagrams import read_diagram
+    tag = read_diagram(raw).type_tag
+    if tag:
+        scene["type"] = tag
+    return json.dumps(scene, indent=2)
 
 
 # ---- body surgery ----
@@ -244,6 +252,7 @@ def _convert(body: str, from_lang: str, to_lang: str, fn) -> Plan | str:
         after = fn(fence.inner)
     except DiagramError as e:
         return str(e)
+    after = _keep_type_tag(fence.inner, from_lang, after, to_lang)
     return _planned(body, fence.inner, from_lang, after, to_lang, _splice(body, fence, to_lang, after))
 
 
@@ -252,6 +261,7 @@ def _replace_or_append(body: str, lang: str, inner: str) -> Plan | str:
     if not closed:
         return _planned(body, "", "", inner, lang, _append(body, lang, inner))
     fence = closed[0]
+    inner = _keep_type_tag(fence.inner, lang, inner, lang)
     if fence.inner.strip("\n") == inner:
         return "the diagram is unchanged"
     return _planned(body, fence.inner, lang, inner, lang, _splice(body, fence, lang, inner))
@@ -303,6 +313,37 @@ def _splice(body: str, fence: _Fence, lang: str, inner: str) -> str:
     lines = body.split("\n")
     block = [f"```{lang}", *inner.split("\n"), "```"]
     return "\n".join(lines[:fence.start] + block + lines[fence.end:])
+
+
+def _keep_type_tag(old_inner: str, old_lang: str, new_inner: str, new_lang: str) -> str:
+    """Keep the replaced block's `%% type:` tag when the new source has none and the tag
+    fits the new drawing. An untagged flowchart would otherwise become Freeform, and a
+    spec draft could no longer become a spec (GRPH-3389)."""
+    if new_lang != "mermaid":
+        return new_inner
+    from app.services.diagrams import IDEA_TYPE_TAGS, _classify_block, read_diagram
+
+    old_tag = None
+    if old_lang == "mermaid":
+        old_tag = read_diagram(old_inner).type_tag
+    elif old_lang == "sketch":
+        try:
+            held = json.loads(old_inner).get("type")
+        except (json.JSONDecodeError, AttributeError, TypeError):
+            held = None
+        old_tag = held if isinstance(held, str) and held else None
+    if not old_tag or read_diagram(new_inner).type_tag:
+        return new_inner
+    tagged = f"%% type: {old_tag}\n{new_inner}"
+    _family, got, idea_only, reason = _classify_block("mermaid", tagged)
+    if got != old_tag:
+        return new_inner
+    if not idea_only:
+        return tagged
+    # Mind map and freeform are always ideas; keep the tag when it still fits.
+    if old_tag in IDEA_TYPE_TAGS and "does not fit" not in reason and "no type tag" not in reason:
+        return tagged
+    return new_inner
 
 
 def _append(body: str, lang: str, inner: str) -> str:

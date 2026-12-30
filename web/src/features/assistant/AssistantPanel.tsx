@@ -165,13 +165,27 @@ export function AssistantPanel({
     const res = approve ? await api.applyAction(action.id) : await api.rejectAction(action.id);
     // `"result" in res` leaves the property unknown: rejectAction's type may still have one.
     const result = "result" in res && typeof res.result === "string" ? res.result : "";
-    // Approving a diagram edit on an approved PRD leaves the proposal pending and names
-    // request_rebaseline. Showing that is the refusal; a silent pending card is not one.
-    const refusal = approve && isDiagramProposal(action) && res.status !== "applied"
-      && result.includes("request_rebaseline")
-      ? result
-      : "";
+    // A refused apply leaves the proposal pending. Show the server's reason for any
+    // refusal (locked draft, stale base, frozen baseline); a silent pending card is not one.
+    const refusal = approve && res.status !== "applied" && result ? result : "";
     if (approve && res.status === "applied") onApplied?.();
+    setMessages((m) => m.map((msg, i) => i !== mi ? msg : {
+      ...msg,
+      proposed: msg.proposed.map((p, j) => j !== pi ? p : {
+        ...p,
+        status: res.status as ProposedAction["status"],
+        refusal,
+      }),
+    }));
+  }
+
+  async function undo(mi: number, pi: number) {
+    const action = messages[mi].proposed[pi];
+    const res = await api.revertAction(action.id);
+    const result = typeof res.result === "string" ? res.result : "";
+    // A refused undo leaves the change in place. Show the server's reason.
+    const refusal = res.status !== "reverted" && result ? result : "";
+    if (res.status === "reverted") onApplied?.();
     setMessages((m) => m.map((msg, i) => i !== mi ? msg : {
       ...msg,
       proposed: msg.proposed.map((p, j) => j !== pi ? p : {
@@ -267,7 +281,15 @@ export function AssistantPanel({
                       </button>
                     </div>
                   ) : (
-                    <div className="mt-1.5 font-mono text-[10px] uppercase tracking-wide text-faint">{a.status}</div>
+                    <div className="mt-1.5 flex items-center gap-2">
+                      <div className="font-mono text-[10px] uppercase tracking-wide text-faint">{a.status}</div>
+                      {a.status === "applied" && (
+                        <button onClick={() => undo(mi, pi)} data-testid="proposal-undo"
+                          className="rounded-lg border border-control px-2 py-1 text-[11.5px] text-muted hover:text-ink">
+                          Undo
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               ))}
