@@ -1643,6 +1643,7 @@ function ModelStep({
           <div className="flex gap-2">
             <Input
               id="qs-ollama-url"
+              disabled={busy}
               value={ollamaUrl}
               onChange={(e) => {
                 setOllamaUrl(e.target.value);
@@ -1671,6 +1672,7 @@ function ModelStep({
           <div className="flex gap-2">
             <Input
               id="qs-claude-key"
+              disabled={busy}
               type="password"
               autoComplete="off"
               value={claudeKey}

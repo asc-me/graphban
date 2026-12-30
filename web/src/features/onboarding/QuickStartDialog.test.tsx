@@ -934,6 +934,31 @@ describe("step ① posture check (GRPH-1365)", () => {
       return user;
     }
 
+    it.each([
+      { label: "Anthropic API key", open: toClaudeCard, value: "sk-ant-first" },
+      { label: "Ollama URL", open: toOllamaCard, value: "http://gpu-box:11434" },
+    ])("GRPH-3366: $label cannot change while Next saves it", async ({ label, open, value }) => {
+      srv.posture = GOOD;
+      const { api } = await import("@/lib/api");
+      let finishSave!: () => void;
+      const pending = new Promise<void>((resolve) => { finishSave = resolve; });
+      vi.mocked(api.createCredential).mockImplementationOnce(async () => {
+        await pending;
+        return { id: "c-new", state: "valid" };
+      });
+      await open();
+      const user = userEvent.setup();
+      const input = screen.getByLabelText(label);
+      await user.clear(input);
+      await user.type(input, value);
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await user.type(input, "-edited");
+      expect(input).toHaveValue(value);
+      expect(input).toBeDisabled();
+      finishSave();
+      await waitFor(() => expect(input).not.toBeInTheDocument());
+    });
+
     it("GRPH-3366: Probe then Next stores a custom Ollama URL once", async () => {
       srv.posture = GOOD;
       const { api } = await import("@/lib/api");
