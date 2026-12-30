@@ -398,7 +398,8 @@ def test_triage_doc_says_the_arbiter_only_recommends_and_an_admin_turns_it_on():
     text = _flat("docs/triage.md")
     assert "## The arbiter" in text
     assert "It only recommends." in text
-    assert "off for every project until a signed-in project admin" in text
+    assert "(off by default; only a server admin changes it" in text
+    assert "A signed-in project admin (the owner or an admin) chooses it" in text
     assert "An API key cannot turn it on" in text
     assert "project.arbiter_person_only" in text
 
