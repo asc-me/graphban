@@ -3,6 +3,8 @@ import json
 
 import httpx
 
+from app.db import SessionLocal
+from app.models import Prd
 from app.providers.toolcall import ToolCall, ToolTurn
 
 
@@ -242,3 +244,66 @@ def test_update_prd_card_carries_a_text_diff_that_survives_reload(client, auth, 
     reloaded = client.get(f"/api/assistant/threads/{t['id']}", headers=auth).json()
     stored = [a for m in reloaded["messages"] for a in m["proposed_actions"]]
     assert stored[0]["text_diff"] == action["text_diff"]
+
+
+def _propose_prd_body(client, auth, monkeypatch, body: str):
+    from app.routers import assistant as router
+
+    class _FakeSession:
+        def __init__(self):
+            self.n = 0
+
+        def run_turn(self, tools):
+            self.n += 1
+            if self.n == 1:
+                return ToolTurn(tool_calls=[ToolCall(id="c1", name="update_prd",
+                                                     input={"body": body})], wants_tools=True)
+            return ToolTurn(text="Proposed.", wants_tools=False)
+
+        def add_results(self, results):
+            pass
+
+    class _FakeChat:
+        def tool_session(self, *, system, context, question):
+            return _FakeSession()
+
+    monkeypatch.setattr(router.platform_svc, "resolve_chat_for",
+                        lambda db, pid, prov: ("openai", _FakeChat()))
+    t = _new_thread(client, auth, "prd", "PRD-1")
+    r = client.post(f"/api/assistant/threads/{t['id']}/message",
+                    json={"message": "rewrite it"}, headers=auth)
+    return json.loads(next(d for e, d in _events(r.text) if e == "proposed_action"))
+
+
+def test_update_prd_card_diff_separates_unterminated_lines(client, auth, monkeypatch):
+    """GRPH-3396: old→new with no final newline must not join as one deletion line."""
+    db = SessionLocal()
+    try:
+        db.get(Prd, "PRD-1").body = "old"
+        db.commit()
+    finally:
+        db.close()
+
+    action = _propose_prd_body(client, auth, monkeypatch, "new")
+    diff = action["text_diff"]
+    lines = diff.splitlines()
+    assert "-old+new" not in diff
+    assert "-old" in lines
+    assert "+new" in lines
+    assert "\\ No newline at end of file" in lines
+
+
+def test_update_prd_card_diff_shows_a_newline_only_change(client, auth, monkeypatch):
+    """GRPH-3396: dropping the final newline is a visible change, not a silent rewrite."""
+    db = SessionLocal()
+    try:
+        db.get(Prd, "PRD-1").body = "old\n"
+        db.commit()
+    finally:
+        db.close()
+
+    action = _propose_prd_body(client, auth, monkeypatch, "old")
+    lines = action["text_diff"].splitlines()
+    assert "-old" in lines
+    assert "+old" in lines
+    assert "\\ No newline at end of file" in lines

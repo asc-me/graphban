@@ -287,12 +287,24 @@ def _summarize(thread: AssistantThread, call: ToolCall) -> str:
 
 
 TEXT_DIFF_LIMIT = 20000  # chars; a longer diff is cut and says so
+_NO_NEWLINE = "\\ No newline at end of file"
 
 
 def _unified(before: str, after: str) -> str:
-    diff = "".join(difflib.unified_diff(
-        before.splitlines(keepends=True), after.splitlines(keepends=True),
-        fromfile="before", tofile="after"))
+    # difflib keeps a last line that has no trailing newline as an unterminated
+    # record. Joining those records concatenates "-old" and "+new" into "-old+new",
+    # which the card reads as one deletion. Terminate each record and mark the
+    # missing newline, including when the only change is that newline.
+    records: list[str] = []
+    for rec in difflib.unified_diff(
+            before.splitlines(keepends=True), after.splitlines(keepends=True),
+            fromfile="before", tofile="after"):
+        if rec.endswith("\n"):
+            records.append(rec)
+        else:
+            records.append(rec + "\n")
+            records.append(_NO_NEWLINE + "\n")
+    diff = "".join(records)
     if not diff:
         return "(the proposed text is the same as the current text)"
     if len(diff) > TEXT_DIFF_LIMIT:
