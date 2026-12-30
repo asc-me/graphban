@@ -7,6 +7,23 @@ import { BENCH_ORIGIN, LAYOUT_ORIGIN } from "./ports";
 const ORIGINS = [LAYOUT_ORIGIN, BENCH_ORIGIN];
 
 /**
+ * GRPH-3379. `route.fetch` uses Node's `http.Agent({ keepAlive: true })`. Vite's server
+ * destroys an idle keep-alive socket after `keepAliveTimeout` (5s). The first page holds
+ * dependency optimization longer than that, then the next module reuses the dead socket
+ * and the read is `read ECONNRESET`. The browser then reports `net::ERR_FAILED` because
+ * the route is aborted, and the landmark never appears. `connection: close` makes this
+ * request the last on its socket. Still one attempt — not a retry and not a longer wait.
+ */
+export function fetchHeaders(original: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(original)) {
+    if (name.toLowerCase() !== "connection") headers[name] = value;
+  }
+  headers.connection = "close";
+  return headers;
+}
+
+/**
  * GRPH-3033. `test` for every `.play.ts` file. Its `page` differs in two ways.
  *
  * 1. Requests to the e2e servers go through Node (`route.fetch`), not Chrome's network
@@ -16,6 +33,9 @@ const ORIGINS = [LAYOUT_ORIGIN, BENCH_ORIGIN];
  *    open for seconds while Vite optimizes dependencies, so one container started on the
  *    host blanked all of them for good; the next page loads in under a second and passed.
  *    Each request is still made once: a request that fails here fails in the page.
+ *    The fetch must not reuse a keep-alive socket. Node destroys an idle one after 5s
+ *    (`keepAliveTimeout`); a module read after that is `read ECONNRESET` and the page stays
+ *    blank (GRPH-3379). `fetchHeaders` sets `connection: close` so there is no socket to reuse.
  *    The bench page has no dependencies to optimize, so its window is short, and it is
  *    loaded the same way. Its timings start after the load and make no requests.
  * 2. When a test fails, it prints what the browser reported. A blank page used to fail with
@@ -46,9 +66,14 @@ export const test = base.extend({
       await page.route(`${origin}/**`, async (route) => {
         // The server holds a dependency request until its first optimize ends, so this waits
         // as long as the landmark does. route.fetch's own default is 30s.
-        const response = await route.fetch({ timeout: COMPILE.timeout }).catch((err: Error) => {
-          if (!page.isClosed()) problems.push(`fetch failed: ${route.request().url()} ${err.message}`);
-        });
+        const response = await route
+          .fetch({
+            timeout: COMPILE.timeout,
+            headers: fetchHeaders(route.request().headers()),
+          })
+          .catch((err: Error) => {
+            if (!page.isClosed()) problems.push(`fetch failed: ${route.request().url()} ${err.message}`);
+          });
         if (response) await route.fulfill({ response });
         else await route.abort();
       });
