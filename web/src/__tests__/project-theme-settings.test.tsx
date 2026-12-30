@@ -139,7 +139,7 @@ describe("Settings project theme (GRPH-1802)", () => {
       const id = realSet(fn as () => void, ms, ...a) as unknown as ReturnType<typeof setTimeout>;
       if (ms === 1500) resets.push(id);
       return id;
-    }) as typeof setTimeout);
+    }) as unknown as typeof setTimeout);
     await user.click(screen.getByRole("button", { name: "Save project" }));
     expect(await screen.findByRole("button", { name: "Saved" })).toBeInTheDocument();
     expect(resets).toHaveLength(1);
