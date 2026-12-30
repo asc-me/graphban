@@ -94,6 +94,19 @@ To run a team server on a Mac or a Linux box **without Docker**, see
 | Public feedback widget | http://localhost:8080/embed/feedback |
 | Public roadmap | http://localhost:8080/embed/roadmap |
 
+## Forgot the password?
+
+Without email set up (`SMTP_HOST` unset) no reset link is ever sent; the sign-in page says
+so. Anyone with a terminal on the server can set a password directly:
+
+```bash
+docker compose exec api graphban admin reset-password --email you@example.com --generate
+```
+
+`--generate` prints a new password once; omit it to be prompted, or pass `--password`. Every
+existing session of that account is signed out. `./start.sh` prints this command when run
+on an already set-up server.
+
 ## First run — create your account
 
 Open the web app and, on the sign-in screen, choose **Create an account**. Register with a

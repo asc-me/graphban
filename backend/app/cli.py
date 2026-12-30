@@ -405,6 +405,47 @@ def cmd_import(args) -> int:
     return 0
 
 
+def cmd_admin_reset_password(args) -> int:
+    """Set a user's password from the server's terminal (GRPH-3373). Shell access on the box
+    is the authority proof, the same as `admin bootstrap-hosted`; it works with no email set
+    up. Every existing session of that user is signed out."""
+    import getpass
+    import secrets
+
+    from sqlalchemy import func, select
+
+    from app.models import User
+    from app.security.passwords import hash_password
+
+    db = _session()
+    try:
+        email = args.email.strip().lower()
+        user = db.scalar(select(User).where(func.lower(User.email) == email))
+        if user is None:
+            sys.exit(f"graphban admin reset-password: no user with email {args.email}")
+        generated = False
+        password = args.password
+        if not password:
+            if args.generate:
+                password = secrets.token_urlsafe(12)
+                generated = True
+            else:
+                password = getpass.getpass("New password: ")
+                if password != getpass.getpass("Repeat: "):
+                    sys.exit("graphban admin reset-password: passwords do not match")
+        if len(password) < 8:
+            sys.exit("graphban admin reset-password: password must be at least 8 characters")
+        user.password_hash = hash_password(password)
+        user.token_version += 1
+        db.commit()
+    finally:
+        db.close()
+    print(f"Password reset for {args.email}. Existing sessions are signed out.")
+    if generated:
+        print(f"New password: {password}")
+    return 0
+
+
 def cmd_admin_bootstrap_hosted(args) -> int:
     """Create the first operator and org on a HOSTED instance (GRPH-219).
 
@@ -675,6 +716,15 @@ def build_parser() -> argparse.ArgumentParser:
     bh.add_argument("--operator-name", default="Operator")
     bh.add_argument("--json", action="store_true")
     bh.set_defaults(func=cmd_admin_bootstrap_hosted)
+
+    rp = adsub.add_parser(
+        "reset-password",
+        help="set a user's password from the server's terminal (works with no email set up)")
+    rp.add_argument("--email", required=True)
+    rp.add_argument("--password", help="the new password (omit to be prompted)")
+    rp.add_argument("--generate", action="store_true",
+                    help="generate a password and print it once")
+    rp.set_defaults(func=cmd_admin_reset_password)
 
     ln = sub.add_parser("learn", help="run the learning loop (transcript ingest → artifacts)")
     lnsub = ln.add_subparsers(dest="learn_command", required=True)
