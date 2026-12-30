@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as React from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -275,9 +278,9 @@ describe("GRPH-3238 canvas groups", () => {
     const canvas = screen.getByTestId("diagram-canvas");
     expect(connections()).toHaveLength(12);
     expectPathsPaintBeforeLabels(canvas);
-    // These two labels sit on lines that a later connection also uses. The background
-    // hides that line only when the later path is painted first.
-    for (const name of ["writes and locks", "takes fixes from"]) {
+    // This label has no clear place in its crowded gap, so later connections cross it.
+    // The background hides them only when their paths are painted first.
+    for (const name of ["writes and locks"]) {
       const group = connections().find((el) => el.textContent === name);
       expect(group, name).toBeTruthy();
       const bg = group!.querySelector("[data-label-background]")!;
@@ -292,6 +295,14 @@ describe("GRPH-3238 canvas groups", () => {
         expect(path.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING, name).not.toBe(0);
       }
     }
+    // GRPH-3364: this one used to be crossed too, and now stands where no other line runs.
+    const moved = connections().find((el) => el.textContent === "takes fixes from")!;
+    const movedRect = labelBackgroundRect(moved.querySelector("[data-label-background]")!);
+    expect(
+      connectionPaths(canvas).filter(
+        (path) => path !== connectionPath(moved) && pathHitsRect(path.getAttribute("d") ?? "", movedRect),
+      ),
+    ).toHaveLength(0);
   });
 });
 
@@ -1380,5 +1391,196 @@ describe("GRPH-3307 box shapes", () => {
     fireEvent.blur(dbInput);
     expect(writes.at(-1)).toContain("db[(Specs store)]");
     expect(readCanvasDiagram(writes.at(-1)!)!.boxes.db.shape).toBe("cylinder");
+  });
+});
+
+describe("GRPH-3362 the canvas opens at a readable size", () => {
+  const chain = (direction: string, n: number) =>
+    [
+      `flowchart ${direction}`,
+      ...Array.from({ length: n - 1 }, (_, i) => `  s${i}[Step ${i}] --> s${i + 1}[Step ${i + 1}]`),
+    ].join("\n");
+
+  const measure = (width: number) => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+    vi.stubGlobal("innerHeight", 1000);
+  };
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  /** What is on screen, in CSS pixels, worked out from the SVG the way a browser would. */
+  function onScreen(columnWidth = 1100) {
+    const svg = screen.getByLabelText("Diagram canvas") as unknown as SVGSVGElement;
+    const [, , vw, vh] = svg.getAttribute("viewBox")!.split(" ").map(Number);
+    const height = parseFloat(svg.style.height);
+    const base = Math.min(columnWidth / vw, height / vh);
+    const outer = svg.querySelector("g")!;
+    const numbers = (el: Element) => el.getAttribute("transform")!.match(/-?[\d.]+(e-?\d+)?/g)!.map(Number);
+    const [x, y, k] = numbers(outer);
+    const [padX, padY] = numbers(outer.querySelector("g")!);
+    const box = (id: string) => {
+      const rect = svg.querySelector(`[data-canvas-box="${id}"] rect`)!;
+      const at = (name: string) => Number(rect.getAttribute(name));
+      return {
+        left: base * (x + k * (at("x") + padX)),
+        top: base * (y + k * (at("y") + padY)),
+        right: base * (x + k * (at("x") + at("width") + padX)),
+        bottom: base * (y + k * (at("y") + at("height") + padY)),
+      };
+    };
+    const inside = (id: string) => {
+      const at = box(id);
+      return at.left >= -0.5 && at.top >= -0.5 && at.right <= columnWidth + 0.5 && at.bottom <= height + 0.5;
+    };
+    return { height, textPx: 12 * base * k, inside };
+  }
+
+  it.each([
+    ["left-to-right, 12 boxes", "LR", 12],
+    ["top-to-bottom, 11 boxes", "TD", 11],
+    ["right-to-left, 12 boxes", "RL", 12],
+    ["bottom-to-top, 11 boxes", "BT", 11],
+  ])("opens %s at its start, at least 11px, with the overview map", (_, direction, n) => {
+    measure(1100);
+    render(<DiagramCanvas source={chain(direction, n)} />);
+    const view = onScreen();
+    expect(view.textPx).toBeGreaterThanOrEqual(11 - 1e-6);
+    expect(view.inside("s0")).toBe(true);
+    expect(view.inside(`s${n - 1}`)).toBe(false);
+    expect(screen.getByTestId("canvas-overview")).toBeTruthy();
+  });
+
+  it("gives each diagram its own height, up to a limit", () => {
+    measure(1100);
+    const heights = [chain("LR", 3), chain("TD", 4), chain("TD", 30)].map((source) => {
+      render(<DiagramCanvas source={source} />);
+      const { height } = onScreen();
+      cleanup();
+      return height;
+    });
+    expect(heights).toEqual([180, 372, 640]);
+  });
+
+  it("shows the whole diagram when Fit is pressed", () => {
+    measure(1100);
+    render(<DiagramCanvas source={chain("LR", 12)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    const view = onScreen();
+    expect(view.inside("s0")).toBe(true);
+    expect(view.inside("s11")).toBe(true);
+    expect(screen.queryByTestId("canvas-overview")).toBeNull();
+  });
+
+  it("brings the current step of a chosen flow to a readable size", () => {
+    measure(1100);
+    const source = `${chain("LR", 12)}\n  %% flow "Late"\n  %%   1. s9 > s10: go\n  %%   2. s10 > s11: finish`;
+    render(<DiagramCanvas source={source} />);
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    expect(onScreen().textPx).toBeLessThan(11);
+    fireEvent.change(screen.getByLabelText("Follow a flow"), { target: { value: "Late" } });
+    let view = onScreen();
+    expect(view.textPx).toBeGreaterThanOrEqual(11 - 1e-6);
+    expect([view.inside("s9"), view.inside("s10")]).toEqual([true, true]);
+    fireEvent.click(screen.getByRole("button", { name: "Next step" }));
+    view = onScreen();
+    expect([view.inside("s10"), view.inside("s11")]).toEqual([true, true]);
+  });
+});
+
+describe("shape outlines can be seen (GRPH-3368)", () => {
+  const CSS = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../index.css"), "utf8");
+  type Rgb = number[];
+
+  /** `#rrggbb` or `rgb(r, g, b)`, whichever the style keeps. */
+  function rgb(value: string): Rgb {
+    if (value.startsWith("#")) return [1, 3, 5].map((i) => parseInt(value.slice(i, i + 2), 16));
+    return value.match(/\d+/g)!.map(Number);
+  }
+
+  function token(name: string): Rgb {
+    const hex = new RegExp(`--color-${name}:\\s*#([0-9a-fA-F]{6});`).exec(CSS)?.[1];
+    if (!hex) throw new Error(`no hex token --color-${name} in index.css`);
+    return rgb(`#${hex}`);
+  }
+
+  function luminance(color: Rgb): number {
+    const [r, g, b] = color.map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  }
+
+  function contrast(a: Rgb, b: Rgb): number {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi! + 0.05) / (lo! + 0.05);
+  }
+
+  /** The token an element's `fill-*` or `stroke-*` class names. */
+  function named(element: Element, prefix: "fill" | "stroke" | "bg"): Rgb {
+    const name = new RegExp(`(?:^|\\s)${prefix}-([a-z0-9-]+)`).exec(element.getAttribute("class") ?? "")?.[1];
+    if (!name) throw new Error(`no ${prefix}- class on ${element.outerHTML.slice(0, 120)}`);
+    return token(name);
+  }
+
+  /** What an element's paint looks like over `behind`, its tint and fill opacity applied. */
+  function painted(element: Element, behind: Rgb): Rgb {
+    const tint = (element as SVGElement).style.fill;
+    const color = tint ? rgb(tint) : named(element, "fill");
+    const alpha = Number(element.getAttribute("fill-opacity") ?? 1);
+    return color.map((v, i) => alpha * v + (1 - alpha) * behind[i]!);
+  }
+
+  const DRAWN = [
+    "flowchart LR",
+    '  subgraph g["Group"]',
+    "    p[Plain step]",
+    "    q{Decide?}",
+    "    db[(Specs)]",
+    "  end",
+    "  o[Outside]",
+    "  p --> q",
+    "  q --> db",
+  ].join("\n");
+
+  function outlines(show: string) {
+    render(<DiagramCanvas source={DRAWN} />);
+    if (show) fireEvent.change(screen.getByLabelText("Show"), { target: { value: show } });
+    const canvas = screen.getByTestId("diagram-canvas");
+    const backdrop = named(canvas, "bg");
+    const frame = canvas.querySelector('[data-canvas-group="g"] rect')!;
+    const inside = painted(frame, backdrop);
+    const shapes = ["p", "q", "db", "o"].map((id) => ({
+      id,
+      shape: canvas.querySelector(`[data-canvas-box="${id}"] :is(rect:not([stroke="none"]), polygon, path)`)!,
+      behind: id === "o" ? backdrop : inside,
+    }));
+    return [{ id: "g", shape: frame, behind: backdrop }, ...shapes];
+  }
+
+  it.each(["", "group"])("every outline holds 3:1 against what is behind it (show: %j)", (show) => {
+    for (const { id, shape, behind } of outlines(show)) {
+      const line = named(shape, "stroke");
+      expect(contrast(line, behind), `${id} against what is around it`).toBeGreaterThanOrEqual(3);
+      expect(contrast(line, painted(shape, behind)), `${id} against its own fill`).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  it("the Show tint paints, over the fill class", () => {
+    const tinted = outlines("group").filter(({ shape }) => (shape as SVGElement).style.fill);
+    expect(tinted.map(({ id }) => id)).toEqual(["g", "p", "q", "db", "o"]);
+  });
+
+  it("selected, followed and dimmed boxes differ from ordinary ones", () => {
+    render(<DiagramCanvas source={DRAWN} />);
+    const box = (id: string) => screen.getByTestId("diagram-canvas").querySelector(`[data-canvas-box="${id}"]`)!;
+    const ordinary = named(box("o").querySelector("rect")!, "stroke");
+    fireEvent.click(box("p"));
+    const selected = box("p").querySelector("rect")!;
+    // Selected: another hue and a wider line. Followed flow steps use the same paint.
+    expect(named(selected, "stroke")).not.toEqual(ordinary);
+    expect(Number(selected.getAttribute("stroke-width"))).toBeGreaterThan(
+      Number(box("o").querySelector("rect")!.getAttribute("stroke-width")),
+    );
+    expect(box("o").getAttribute("opacity")).toBe("0.28");
   });
 });

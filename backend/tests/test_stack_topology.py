@@ -644,8 +644,8 @@ def test_export_strips_a_secret_like_value(db, monkeypatch):
 
     real = stack_svc.topology
 
-    def leaky(session, project_id):
-        body = real(session, project_id)
+    def leaky(session, project_id, **kw):
+        body = real(session, project_id, **kw)
         body["nodes"][0]["facts"].append({
             "key": "note",
             "value": "sk-live-abcdefghijklmnopqrstuvwxyz",
@@ -674,3 +674,31 @@ def test_export_accepts_a_project_read_key(client, auth):
 def test_export_refuses_an_unknown_format(client, auth):
     r = client.get("/api/platform/stack/export?project_id=core&format=pdf", headers=auth)
     assert r.status_code == 422
+
+
+def test_a_person_can_save_a_stack_snapshot(client, auth):
+    r = client.post("/api/platform/stack/snapshot?project_id=core", headers=auth)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["slug"] == "stack" and body["spec_version"] == "1.0"
+    again = client.post("/api/platform/stack/snapshot?project_id=core", headers=auth)
+    assert again.status_code == 200, again.text
+    assert again.json()["id"] == body["id"]
+
+
+def test_a_write_key_can_save_a_stack_snapshot(client, auth):
+    key = _export_key(client, auth)
+    r = client.post("/api/platform/stack/snapshot?project_id=core",
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    assert r.json()["slug"] == "stack" and r.json()["spec_version"] == "1.0"
+
+
+def test_a_read_only_caller_cannot_save_a_stack_snapshot(client, auth):
+    minted = client.post("/api/api-keys", json={"name": "stack-snap-ro", "scopes": ["read"]},
+                         headers=auth)
+    assert minted.status_code == 201, minted.text
+    r = client.post("/api/platform/stack/snapshot?project_id=core",
+                    headers={"X-API-Key": minted.json()["plaintext"]})
+    assert r.status_code == 403, r.text
+    assert r.json()["rule_id"] == "stack.snapshot_needs_write"

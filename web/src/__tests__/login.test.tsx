@@ -178,6 +178,47 @@ describe("login page first visitor (GRPH-1581)", () => {
   });
 });
 
+describe("login page sign-up modes (GRPH-3365)", () => {
+  async function renderMode(signup_mode: string, has_users = true, hosted_mode = false) {
+    const { LoginPage } = await import("@/features/auth/LoginPage");
+    const qc = new QueryClient();
+    qc.setQueryData(["config"], { hosted_mode, signup_mode, has_users });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <LoginPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  }
+  const create = () => screen.queryByRole("button", { name: /create an account/i });
+
+  it("self-hosted open offers Create an account", async () => {
+    await renderMode("open");
+    expect(create()).toBeInTheDocument();
+  });
+
+  it.each(["invite_only", "closed"])("self-hosted %s offers no sign-up and says why", async (m) => {
+    await renderMode(m);
+    expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    expect(create()).not.toBeInTheDocument();
+    expect(screen.getByText(/sign-up is closed on this server.*SIGNUP_MODE=open/i)).toBeInTheDocument();
+  });
+
+  it.each(["invite_only", "closed"])("self-hosted %s with no accounts explains the first one", async (m) => {
+    await renderMode(m, false);
+    expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    expect(create()).not.toBeInTheDocument();
+    expect(screen.getByText(/no accounts yet.*SIGNUP_MODE=open/i)).toBeInTheDocument();
+  });
+
+  it("hosted invite-only points an invitee at their invitation", async () => {
+    await renderMode("invite_only", true, true);
+    expect(create()).not.toBeInTheDocument();
+    expect(screen.getByText(/open the link in your invitation/i)).toBeInTheDocument();
+  });
+});
+
 describe("login page (GRPH-921)", () => {
   it("tagline copy meets the 4.5:1 contrast floor on the page canvas", () => {
     const ratio = contrastRatio(TOKENS["color-muted-2"]!, TOKENS["color-bg"]!);

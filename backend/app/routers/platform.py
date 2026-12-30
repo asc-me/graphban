@@ -36,6 +36,7 @@ from app.services import harness as harness_svc
 from app.services import stack as stack_svc
 from app.services import scans as scans_svc
 from app.services import fleet as fleet_svc
+from app.services import documents as documents_svc
 from app.services.embedder import EmbedderRefused
 
 router = APIRouter(prefix="/platform", tags=["platform"])
@@ -86,9 +87,22 @@ def _sync_root(project_id: str, folder: str) -> str:
     return os.path.join(settings.sync_dir, sub)
 
 
+def _caller_can_install(db: Session, user: User) -> bool:
+    """Whether this caller may start an install or change auto-update (GRPH-3360).
+
+    Hosted: nobody installs from the page. Self-host: a box admin. The check
+    cache is per channel, not per caller, so this is computed after the copy.
+    """
+    from app.services import code_sync
+
+    if settings.hosted_mode:
+        return False
+    return code_sync.is_box_admin(db, user)
+
+
 @router.get("/update-check")
 def update_check(refresh: bool = False, db: Session = Depends(get_db),
-                 _: User = Depends(get_current_user)):
+                 user: User = Depends(get_current_user)):
     """Whether this instance is current against the published stable cut (P32).
 
     Three states; unknown is not current. `apply` is true when this is not
@@ -98,6 +112,8 @@ def update_check(refresh: bool = False, db: Session = Depends(get_db),
     unknown. JWT so it is a Settings fact, not a public oracle beyond
     `/health`. Bounded by a 5 s total deadline; a definite answer is cached for
     10 minutes and `?refresh=true` bypasses the cache, not GitHub's rate-limit backoff.
+    `can_install` is this caller: a self-host box admin. A member who is not
+    sees Install disabled with the rule, instead of a button that fails.
     """
     channel = auto_update_svc.box_channel(db)
     out = dict(instance_update.check_cached(refresh=refresh, channel=channel, cuts=True))
@@ -107,6 +123,7 @@ def update_check(refresh: bool = False, db: Session = Depends(get_db),
         compat = rule_pack_svc.compat(
             db, latest["tag"], instance_update.fetch_contract_api(latest["tag"]))
     out["pack_compat"] = compat  # null when no pack is installed or no newer release
+    out["can_install"] = _caller_can_install(db, user)
     return out
 
 
@@ -158,6 +175,27 @@ def _refuse_channel_change(db: Session, user: User) -> None:
             target=("instance", "release_channel"))
 
 
+INSTALL_ADMIN_RULE = "release.install_needs_box_admin"
+
+
+def _refuse_install_unless_box_admin(db: Session, user: User, what: str) -> None:
+    """Starting an install, or letting the box install on its own, is the box's call (GRPH-3360).
+
+    Self-host refuses anyone who is not a box admin, before the box's own state is
+    read. Hosted keeps its existing answers (operator-updated; no apply path).
+    """
+    from app.services import code_sync
+
+    if settings.hosted_mode:
+        return
+    if not code_sync.is_box_admin(db, user):
+        raise errors.Refused(
+            403, f"only a box admin can {what}",
+            rule_id=INSTALL_ADMIN_RULE,
+            hint="ask the box's operator, or an owner/admin of one of their projects",
+            target=("instance", "update_install"))
+
+
 @router.patch("/update-channel")
 def patch_update_channel(body: UpdateChannelIn, db: Session = Depends(get_db),
                          user: User = Depends(get_current_user)):
@@ -181,7 +219,7 @@ def patch_update_channel(body: UpdateChannelIn, db: Session = Depends(get_db),
 
 @router.post("/update-apply")
 def update_apply(body: UpdateApplyIn, db: Session = Depends(get_db),
-                 _: User = Depends(get_current_user)):
+                 user: User = Depends(get_current_user)):
     """Start an apply of the advertised latest tag (P32).
 
     JWT operator only — not MCP. Compose: host helper starts `deploy.sh`.
@@ -189,7 +227,9 @@ def update_apply(body: UpdateApplyIn, db: Session = Depends(get_db),
     Returns 202 when that has started; this process is about to stop. Hosted
     403. No apply path 503. Feed could not be asked 503. Tag that is not the
     advertised cut 409. The tag is the one Check offered for this box's channel.
+    Self-host: 403 unless the caller is a box admin (GRPH-3360).
     """
+    _refuse_install_unless_box_admin(db, user, "install an update")
     got = instance_update.apply(body.tag, channel=auto_update_svc.box_channel(db))
     if not got.get("ok"):
         raise HTTPException(got.get("status") or 500, got.get("error") or "apply failed")
@@ -209,16 +249,31 @@ class AutoUpdatePatch(BaseModel):
     install_end: str | None = None
 
 
+def _auto_update_payload(db: Session, user: User) -> dict:
+    out = dict(auto_update_svc.status(db))
+    out["can_install"] = _caller_can_install(db, user)
+    return out
+
+
 @router.get("/auto-update")
-def get_auto_update(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
-    """Auto-update config, windows, and what the last check / auto-install did (GRPH-1299)."""
-    return auto_update_svc.status(db)
+def get_auto_update(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Auto-update config, windows, and what the last check / auto-install did (GRPH-1299).
+
+    `can_install` is this caller, same fact as update-check: a member who is not
+    a box admin sees the controls disabled with the rule.
+    """
+    return _auto_update_payload(db, user)
 
 
 @router.patch("/auto-update")
 def patch_auto_update(body: AutoUpdatePatch, db: Session = Depends(get_db),
                       user: User = Depends(get_current_user)):
-    """Opt in or change the windows. Hosted and no-apply boxes cannot enable it (400)."""
+    """Opt in or change the windows. Hosted and no-apply boxes cannot enable it (400).
+
+    Self-host: 403 unless the caller is a box admin (GRPH-3360), before the box's
+    state is read.
+    """
+    _refuse_install_unless_box_admin(db, user, "change auto-update")
     values = body.model_dump(exclude_unset=True)
     if values.get("enabled"):
         why = auto_update_svc.unavailable_reason()
@@ -228,7 +283,7 @@ def patch_auto_update(body: AutoUpdatePatch, db: Session = Depends(get_db),
         auto_update_svc.update_config(db, values)
     except ValueError as e:
         raise HTTPException(422, str(e))
-    return auto_update_svc.status(db)
+    return _auto_update_payload(db, user)
 
 
 @router.get("/providers")
@@ -648,6 +703,36 @@ def stack_export(project_id: str = "core", format: str = "markdown",
             "Cache-Control": "no-store",
         },
     )
+
+
+SNAPSHOT_WRITE_RULE = "stack.snapshot_needs_write"
+
+
+def _require_stack_snapshot_write(db: Session, who: User | ApiKey, project_id: str) -> str:
+    """Write access on the project. Returns the credential stamped on the snapshot."""
+    if isinstance(who, ApiKey):
+        if project_id not in authz.key_writable_ids(db, who):
+            if project_id in authz.key_readable_ids(db, who):
+                raise errors.Refused(
+                    403, "write access on the project is required to save a Stack snapshot",
+                    rule_id=SNAPSHOT_WRITE_RULE)
+            raise HTTPException(404, "project not found")
+        return fleet_svc.caller_identity(None, who)
+    authz.require_writable(db, who.id, project_id)
+    return who.id
+
+
+@router.post("/stack/snapshot")
+def stack_snapshot(project_id: str = "core", db: Session = Depends(get_db),
+                   who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Save the current Stack map as the next version (GRPH-3278).
+
+    A person or a project-write API key. An unchanged map (same boxes and
+    connections, liveness left out) returns the newest snapshot and stores
+    nothing. `put_document` still refuses slug `stack`.
+    """
+    created_by = _require_stack_snapshot_write(db, who, project_id)
+    return documents_svc.snapshot_stack(db, project_id, created_by=created_by)
 
 
 @router.get("/stack/health")

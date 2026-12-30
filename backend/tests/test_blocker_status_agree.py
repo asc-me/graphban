@@ -392,3 +392,33 @@ def test_bounce_still_clears_the_blocker(db):
     fleet.bounce(db, item_id=it.id, reason="needs a test", agent_id="GRPH-A-reviewer")
     db.refresh(it)
     assert it.status == "next" and it.blocker == ""
+
+
+# --- GRPH-3358: the in_progress target ------------------------------------------------
+
+def test_patch_refuses_blocked_to_in_progress_while_the_blocker_waits(client, auth, db):
+    dep = items_svc.create_item(db, project_id="core", title="dep")
+    it = _blocked_on(db, f"needs {dep.key}")
+    r = client.patch(f"/api/items/{it.id}", json={"status": "in_progress"}, headers=auth)
+    assert r.status_code == 422, r.text
+    assert dep.key in r.json()["detail"]
+    db.refresh(it)
+    assert it.status == "blocked" and it.blocker
+
+
+def test_blocked_to_in_progress_clears_a_satisfied_blocker_with_a_note(db):
+    it = _blocked_on(db, "Needs the import command, not in this branch")
+    out = items_svc.update_item(db, it.id, status="in_progress")
+    assert out.status == "in_progress" and not out.blocker
+    assert any("import command" in n for n in _notes(out))
+
+
+@pytest.mark.parametrize("target", ["backlog", "next"])
+def test_in_progress_with_a_live_blocker_cannot_move_to_next_or_backlog(db, target):
+    it = items_svc.create_item(db, project_id="core", title="running", status="in_progress")
+    it.blocker = "needs a person"
+    db.commit()
+    with pytest.raises(items_svc.BlockerDisagrees):
+        items_svc.update_item(db, it.id, status=target)
+    db.refresh(it)
+    assert it.status == "in_progress" and it.blocker

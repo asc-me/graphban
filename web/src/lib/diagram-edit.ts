@@ -542,6 +542,9 @@ function firstUnparsedLine(body: string, family: DiagramFamily): string | null {
 
 const SUBGRAPH_LINE = /^subgraph\s+(?:[A-Za-z_][\w-]*\s*(?:\[[^\]]*\])?|"[^"]*")\s*$/;
 
+/** A `%% flow`, `%% group` or `%% lane` line, as the document service reads one. */
+const FLOW_OR_GROUP_LINE = /^[ \t]*%%[ \t]*(?:flow[ \t]+"[^"\n]+"[ \t]*$|(?:group|lane)[ \t]+[A-Za-z_][\w-]*[ \t]*(?:"[^"\n]*"[ \t]*)?:)/m;
+
 /**
  * Why the diagram canvas cannot read this Mermaid body, or null when it can (GRPH-3237).
  * A body the canvas cannot read is still drawn by Mermaid, with this reason beside it.
@@ -558,8 +561,15 @@ export function canvasUnreadableReason(source: string): string | null {
   }
   const body = all.join("\n");
   const kind = diagramKind(body);
-  if (kind.family === "other") return `the canvas does not read ${kind.typeName} diagrams yet`;
-  if (kind.family !== "flowchart") return null;
+  // GRPH-3369: only a flowchart reaches the canvas, so anywhere else these lines show nothing.
+  const unshown = FLOW_OR_GROUP_LINE.test(body);
+  if (kind.family === "other") {
+    const why = `the canvas does not read ${kind.typeName} diagrams yet`;
+    return unshown ? `${why}, so flows and groups are not shown` : why;
+  }
+  if (kind.family !== "flowchart") {
+    return unshown ? `flows and groups are not shown for ${kind.typeName} diagrams` : null;
+  }
   const lines = body.split("\n");
   let headerSeen = false;
   let depth = 0;
