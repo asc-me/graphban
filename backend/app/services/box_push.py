@@ -481,12 +481,13 @@ def _store_scan_categories(db: Session, cats: frozenset[str]) -> None:
     """Keep the advertised categories on the link row (GRPH-3407): every process reads it."""
     from app.models import SyncLink
 
-    link = db.get(SyncLink, "instance")
-    if link is None:
-        link = SyncLink(id="instance")  # an env link has no row until now
-        db.add(link)
+    from app.services import single_row
+
+    # An env link has no row until now. Another process may be linking at this moment, so the
+    # insert is the one that loses a race quietly.
+    link, created = single_row.get_or_insert(db, SyncLink, {"id": "instance"})
     value = ",".join(sorted(cats))
-    if link.scan_categories != value or link in db.new:
+    if created or link.scan_categories != value:
         link.scan_categories = value
         db.commit()
 
@@ -512,6 +513,10 @@ SYNC_PUSH_SECONDS = 3600
 _last_sync_push: datetime | None = None
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def push_due(db: Session, now: datetime | None = None) -> dict | None:
     """The box push from the running sync (GRPH-3407): the same body a manual sync sends,
     at most once an hour, so a linked box learns what its console advertises. Nothing else
@@ -519,7 +524,7 @@ def push_due(db: Session, now: datetime | None = None) -> dict | None:
     global _last_sync_push
     from app.services import code_sync
 
-    now = now or datetime.now(timezone.utc)
+    now = now or _utcnow()
     if _last_sync_push is not None and now < _last_sync_push + timedelta(seconds=SYNC_PUSH_SECONDS):
         return None
     try:

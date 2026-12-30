@@ -306,11 +306,13 @@ class _FakeConsole:
         self.other: list[str] = []
         self.boxes: list[dict] = []
         self.box = (200, {"record": "box_push", "capabilities": list(_ALL_SCAN_CAPS)})
+        self.paths: list[str] = []  # every request, in the order it was made
 
     def post(self, url, json=None, content=None, headers=None, timeout=None, **kw):
         import httpx
 
         req = httpx.Request("POST", url)
+        self.paths.append(req.url.path)
         if url.endswith("/api/sync/box-push"):
             self.boxes.append(json)
             if isinstance(self.box, Exception):
@@ -1000,15 +1002,27 @@ def _keyed(db):
     db.commit()
 
 
-def _loop(db, minutes, st):
+@pytest.fixture()
+def run_pass(mapped, monkeypatch):
+    """`run_pass(minutes)` runs `main._project_sync_flush_pass()`, the running sync's own pass,
+    at 12:00 plus `minutes`. Nothing here calls `push_due` or `send_due`: the pass does."""
     from datetime import datetime, timedelta, timezone
 
+    from app import main
     from app.services import box_push
 
+    monkeypatch.setattr(pub, "_PROCESS", pub._Sent())
+    monkeypatch.setattr(main, "_loop_session", lambda name: mapped)
+    monkeypatch.setattr(mapped, "close", lambda: None)
     t0 = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
-    now = t0 + timedelta(minutes=minutes)
-    box_push.push_due(db, now)
-    return pub.send_due(db, now, st)
+
+    def run(minutes):
+        now = t0 + timedelta(minutes=minutes)
+        monkeypatch.setattr(box_push, "_utcnow", lambda: now)
+        monkeypatch.setattr(pub, "_utcnow", lambda: now)
+        return main._project_sync_flush_pass()
+
+    return run
 
 
 def test_a_receipt_read_in_one_session_builds_with_categories_in_another(db):
@@ -1026,57 +1040,108 @@ def test_a_receipt_read_in_one_session_builds_with_categories_in_another(db):
         other.close()
 
 
-def test_the_running_sync_pushes_the_box_then_sends_the_repository(mapped, console):
+_BOX_PATH = "/api/sync/box-push"
+
+
+def test_the_running_sync_pushes_the_box_then_sends_the_repository(mapped, console, run_pass):
+    from app.services import box_push
+
     _keyed(mapped)
     _record_repo_categories(mapped)
-    _loop(mapped, 0, pub._Sent())
+    assert box_push.scan_categories_seen(mapped) == frozenset()  # no manual sync has ever run
+    run_pass(0)
     assert len(console.boxes) == 1
-    assert console.sent and all("repository" in b["health"] for c, b, _ in console.sent if c == "c1")
+    # Both requests, the box push first: its receipt decides what the report carries.
+    assert console.paths == [_BOX_PATH, pub.STACK_PATH, pub.STACK_PATH]
+    sent = {c: b for c, b, _ in console.sent}
+    assert sorted(sent) == ["c1", "c2"]
+    assert set(_repo(sent["c1"])["categories"]) == set(pub.REPOSITORY_CATEGORIES)
+    assert _repo(sent["c1"])["categories"]["secrets"]["state"] == "has_findings"
+    assert _console_validate(sent["c1"]) is None
     assert console.other == []  # no code graph, spec or digest
 
 
-def test_the_running_sync_pushes_at_most_hourly_and_a_failure_does_not_stop_the_report(
-        mapped, console):
-    import httpx
-
+def test_the_running_sync_makes_at_most_one_box_push_an_hour(mapped, console, run_pass):
     _keyed(mapped)
-    st = pub._Sent()
-    console.box = httpx.ConnectError("down")
-    _loop(mapped, 0, st)
-    assert len(console.boxes) == 1 and len(console.sent) == 2
-    _loop(mapped, 30, st)
-    assert len(console.boxes) == 1
-    n = len(console.sent)
-    console.box = (422, {"failures": []})
-    _loop(mapped, 61, st)
-    assert len(console.boxes) == 2 and len(console.sent) > n
-    _loop(mapped, 70, st)
-    assert len(console.boxes) == 2
-
-
-def test_the_running_sync_box_push_body_equals_the_manual_one(mapped, console):
-    from app.services import box_push, code_sync
-
-    _keyed(mapped)
-    box_push.push_due(mapped)
-    box_push.reset_refusal()
-    code_sync._push_box_on_sync(mapped, _CONSOLE, "gb_key")
-    assert len(console.boxes) == 2 and console.boxes[0] == console.boxes[1]
+    for minutes, pushes in ((0, 1), (1, 1), (30, 1), (59, 1), (60, 2), (61, 2), (119, 2),
+                            (120, 3)):
+        run_pass(minutes)
+        assert len(console.boxes) == pushes, minutes
     assert console.other == []
 
 
-def test_a_newly_advertised_category_is_sent_after_the_five_minute_limit(mapped, console):
+def _box_answers():
+    import httpx
+
+    return {"raises": httpx.ConnectError("down"), "refused": (422, {"failures": ["x"]}),
+            "server_error": (500, {})}
+
+
+@pytest.mark.parametrize("how", ["raises", "refused", "server_error"])
+def test_a_failed_or_refused_box_push_still_lets_the_stack_report_go(
+        mapped, console, run_pass, how):
+    _keyed(mapped)
+    _record_repo_categories(mapped)
+    console.box = _box_answers()[how]
+    run_pass(0)
+    # The push was tried and failed, and the same pass still sent both reports.
+    assert console.paths == [_BOX_PATH, pub.STACK_PATH, pub.STACK_PATH]
+    assert sorted(c for c, _, _ in console.sent) == ["c1", "c2"]
+    assert all("repository" not in b["health"] for _, b, _ in console.sent)  # nothing advertised
+    run_pass(30)
+    assert len(console.boxes) == 1  # a failed push waits for the hour too
+
+
+def test_a_box_push_that_fails_after_a_good_one_keeps_the_report_going(
+        mapped, console, run_pass):
+    import httpx
+
+    _keyed(mapped)
+    _record_repo_categories(mapped)
+    run_pass(0)
+    n = len(console.sent)
+    console.box = httpx.ConnectError("down")
+    run_pass(60)  # the hourly push fails; the hourly resend still goes, with what was stored
+    assert len(console.boxes) == 2
+    resent = {c: b for c, b, _ in console.sent[n:]}
+    assert sorted(resent) == ["c1", "c2"]
+    assert set(_repo(resent["c1"])["categories"]) == set(pub.REPOSITORY_CATEGORIES)
+
+
+def test_the_running_sync_box_push_body_equals_the_manual_one(mapped, console, run_pass):
+    from app.models import Project
+    from app.services import box_push, code_sync
+
+    _keyed(mapped)
+    mapped.get(Project, "side").publish_stack_health = False  # a switch away from its default
+    mapped.commit()
+    run_pass(0)
+    assert len(console.boxes) == 1
+    assert set(console.paths) == {_BOX_PATH, pub.STACK_PATH} and console.other == []
+    box_push.reset_refusal()
+    code_sync._push_box_on_sync(mapped, _CONSOLE, "gb_key")
+    assert len(console.boxes) == 2 and console.boxes[0] == console.boxes[1]
+    assert console.boxes[0]["projects"]
+
+
+def test_a_newly_advertised_category_is_sent_after_the_five_minute_limit(
+        mapped, console, run_pass):
     _keyed(mapped)
     _record_repo_categories(mapped)
     console.box = (200, {"capabilities": []})
-    st = pub._Sent()
-    _loop(mapped, 0, st)
+    run_pass(0)
     assert all("repository" not in b["health"] for _, b, _ in console.sent)
     n = len(console.sent)
     _receipt(["scan_secrets"], mapped)  # as a manual sync would, between hourly resends
-    _due(mapped, 6, st)
-    assert len(console.sent) > n
-    assert all("repository" in b["health"] for c, b, _ in console.sent[n:] if c == "c1")
+    run_pass(3)
+    assert len(console.sent) == n  # inside the five minutes nothing is built or sent
+    run_pass(6)
+    assert len(console.boxes) == 1  # no new box push: the stored list alone caused the send
+    # Only the project whose report changed is sent: `side` has no repository records.
+    assert [c for c, _, _ in console.sent[n:]] == ["c1"]
+    assert set(_repo(console.sent[n][1])["categories"]) == {"secrets"}
+    run_pass(12)
+    assert len(console.sent) == n + 1  # sent once, not on every later pass
 
 
 def test_a_dropped_category_an_unlink_and_a_new_console_stop_it_being_sent(mapped):
