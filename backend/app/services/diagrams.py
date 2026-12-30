@@ -792,6 +792,12 @@ def _drawing_family(word: str) -> str:
     return w
 
 
+# Every drawing family the server knows: Mermaid types collapsed to families, plus the
+# sketch block. A family no spec type lists (gantt, pie, …) is idea-only until a type
+# names it. Tests walk this set so a drawing added later is walked too (GRPH-3265).
+SPEC_DRAWINGS = frozenset(_drawing_family(t) for t in MERMAID_TYPES) | frozenset({"sketch"})
+
+
 def _classify_block(lang: str, inner: str) -> tuple[str, str | None, bool, str]:
     """`(drawing, tag, idea_only, reason)` for one diagram block. `reason` names the drawing
     and the tag when the block is an idea; it is empty when the block can be a spec."""

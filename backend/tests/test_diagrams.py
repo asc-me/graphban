@@ -965,6 +965,15 @@ def test_prose_and_other_fences_are_not_gated():
     assert idea_only_blocks("") == [] and idea_only_blocks(None) == []
 
 
+def test_spec_drawings_includes_unlisted_families_and_the_sketch_block():
+    """The walk of types and drawings reads this set, so gantt, pie and sketch are in it
+    even though no spec type lists them (GRPH-3265)."""
+    from app.services.diagrams import SPEC_DRAWINGS, _TYPE_DRAWINGS
+
+    assert {"gantt", "pie", "sketch", "mindmap", "flowchart"} <= SPEC_DRAWINGS
+    assert SPEC_DRAWINGS >= {f for allowed in _TYPE_DRAWINGS.values() for f in allowed}
+
+
 def test_the_type_tag_is_read_and_a_second_type_is_a_problem():
     assert read_diagram("%% type: user-flow\n" + FLOW).type_tag == "user-flow"
     assert read_diagram(FLOW).type_tag is None

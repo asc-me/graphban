@@ -16622,15 +16622,28 @@ def _resolve_item(db: Session, project_id: str, item_id: str) -> tuple[str, str]
 
 
 def _resolve_doc(db: Session, project_id: str, doc_id: str) -> tuple[str, str, str]:
-    """Resolve `@doc:<id>`. A system-spec idea resolves and is labeled `idea` (GRPH-3257)."""
+    """Resolve `@doc:<id>`. A system-spec idea resolves and is labeled `idea` (GRPH-3257).
+
+    A draft is labeled `draft`. A locked version is labeled with its state: `approved`,
+    `live` or `superseded`. The page shows only the `idea` label (`verdict.label ===
+    "idea"`); any other label is ignored, so a draft or a locked version is never drawn
+    as an idea (GRPH-3265). Other document kinds carry no label."""
     from app.models import Document
+    from app.services import documents as documents_svc
 
     doc = db.get(Document, doc_id)
     if doc is None or doc.project_id != project_id or doc.kind not in (
             "reference", "preamble", "contract", "system_spec"):
         return "unresolved", "no such document", ""
-    label = "idea" if doc.kind == "system_spec" else ""
-    return "resolved", "", label
+    if doc.kind != "system_spec":
+        return "resolved", "", ""
+    if doc.status == documents_svc.IDEA:
+        return "resolved", "", "idea"
+    if doc.status == documents_svc.DRAFT:
+        return "resolved", "", "draft"
+    if doc.status == documents_svc.LOCKED:
+        return "resolved", "", documents_svc._state_of(doc)
+    return "resolved", "", ""
 
 
 def _project_by_tag(db: Session, tag: str) -> str | None:
