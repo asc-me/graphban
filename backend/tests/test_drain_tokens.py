@@ -180,6 +180,32 @@ def test_the_mint_asks_for_one_repository_and_the_apps_permissions(
     assert body["permissions"] == github_app.PERMISSIONS
 
 
+def test_the_mint_asks_for_commit_statuses_read(
+        client, key, planner, app_row, repo_drain, monkeypatch):
+    """GRPH-3382: a private repo refuses the status route without it."""
+    gh = FakeGitHub(monkeypatch)
+    assert _grant(client, key, planner).status_code == 200
+    assert gh.mint_body()["permissions"]["statuses"] == "read"
+
+
+def test_an_installation_without_statuses_still_gets_a_token(
+        client, key, planner, app_row, repo_drain, monkeypatch):
+    """GRPH-3382: GitHub answers 422 to a mint that asks for a permission the installation
+    lacks; the mint asks again without it rather than failing the whole token."""
+    gh = FakeGitHub(monkeypatch)
+    real = gh._post
+    def post(url, **kw):
+        if "statuses" in (kw.get("json") or {}).get("permissions", {}):
+            gh.calls.append(("POST", url, kw))
+            return httpx.Response(422, json={"message": "permissions not granted"})
+        return real(url, **kw)
+    monkeypatch.setattr(httpx, "post", post)
+    r = _grant(client, key, planner)
+    assert r.status_code == 200, r.text
+    assert "statuses" not in gh.mint_body()["permissions"]
+    assert gh.mint_body()["permissions"]["checks"] == "read"
+
+
 def test_a_longer_github_expiry_is_capped_at_one_hour(
         client, db, key, planner, app_row, repo_drain, monkeypatch):
     gh = FakeGitHub(monkeypatch, expires_in=timedelta(hours=2))
