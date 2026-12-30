@@ -12,6 +12,7 @@ import {
   roomTickets,
   stageAgentCounts,
   ticketsByPrd,
+  ticketFaceFill,
   ticketsByStage,
 } from "./liveUtils";
 
@@ -60,14 +61,14 @@ function Chip({ t, travel, onTicket }: { t: RoomTicket; travel: boolean; onTicke
           <TicketChip
             id={t.id}
             bounces={t.bounces}
-            face={{ vendor: t.vendor, model: t.model, name: t.holderLabel }}
+            face={{ vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) }}
           />
         </button>
       ) : (
         <TicketChip
           id={t.id}
           bounces={t.bounces}
-          face={{ vendor: t.vendor, model: t.model, name: t.holderLabel }}
+          face={{ vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) }}
         />
       )}
       <QueueStatus t={t} />
