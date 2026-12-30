@@ -214,6 +214,28 @@ describe("Diagrams tab (GRPH-3257, GRPH-3271)", () => {
     expect(screen.queryByTestId("spec-row-spec-auth")).toBeNull();
     expect(screen.getByTestId("spec-row-idea-brain")).toBeInTheDocument();
   });
+
+  it("lists only documents of the chosen type, and each filter's count matches its list", async () => {
+    mocks.specLibrary.mockResolvedValue(withDiagrams());
+    const user = await openTab();
+    const group = await screen.findByRole("group", { name: "Filter diagrams by type" });
+    const rows = () => [
+      ...screen.queryAllByTestId(/^spec-row-spec-/),
+      ...screen.queryAllByTestId(/^spec-row-idea-/),
+    ];
+    const types = ["all", "user-flow", "auth-flow", "logic-flow", "architecture", "data-model", "mind-map", "freeform"];
+    for (const t of types) {
+      const name = t === "all" ? "All" : t;
+      const btn = within(group).getByRole("button", { name: new RegExp(`^${name}`) });
+      const shown = Number(btn.querySelector("span")?.textContent);
+      await user.click(btn);
+      expect(rows()).toHaveLength(shown);
+    }
+    await user.click(within(group).getByRole("button", { name: /^auth-flow/ }));
+    expect(rows().map((r) => r.getAttribute("data-testid"))).toEqual(["spec-row-spec-auth"]);
+    await user.click(within(group).getByRole("button", { name: /^mind-map/ }));
+    expect(rows().map((r) => r.getAttribute("data-testid"))).toEqual(["spec-row-idea-brain"]);
+  });
 });
 
 describe("Specs lists reference documents and contracts (GRPH-2999)", () => {
