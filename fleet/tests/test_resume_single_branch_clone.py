@@ -832,8 +832,9 @@ def test_a_failed_fetch_does_not_use_a_stale_tracking_ref(tmp_path: Path, local_
     """The fetch return-code check, with a stale tracking ref present. A failed fetch must
     not read the leftover tracking ref as the remote's answer: with no local branch it
     raises a temporary failure and creates nothing; with one behind the stale ref it
-    leaves the local branch where it is. Sabotage: drop `proc.returncode == 0` and the
-    stale ref is used — a branch appears, or the local branch jumps to the stale tip."""
+    leaves the local branch where it is and hands the failure back. Sabotage: drop
+    `proc.returncode == 0` and the stale ref is used — a branch appears, or the local
+    branch jumps to the stale tip."""
     repo = _single_branch_clone(tmp_path)
     bare = tmp_path / "remote.git"
     stale = _git(bare, "rev-parse", f"refs/heads/{BRANCH}")
@@ -843,13 +844,149 @@ def test_a_failed_fetch_does_not_use_a_stale_tracking_ref(tmp_path: Path, local_
     before = _git(repo, "rev-parse", BRANCH) if local_present else ""
     _unreachable_remote(repo, tmp_path)
     if local_present:
-        wt._ensure_local_branch(repo, BRANCH)
-        assert _git(repo, "rev-parse", BRANCH) == before
+        unread = wt._ensure_local_branch(repo, BRANCH)
+        assert unread is not None and unread.fetch_failed is True
+        assert _git(repo, "rev-parse", f"refs/heads/{BRANCH}") == before
     else:
         with pytest.raises(wt.ResumeFailed) as exc:
             wt._ensure_local_branch(repo, BRANCH)
         assert exc.value.fetch_failed is True
         assert _ref_absent(repo, f"refs/heads/{BRANCH}")
+
+
+@pytest.mark.parametrize("bounce_reason", ["", "tests failed"])
+def test_a_failed_fetch_with_a_local_branch_at_the_base_is_not_a_fresh_cut(
+        tmp_path: Path, scripts, state: Path, monkeypatch, bounce_reason):
+    """The local branch sits at the base and the remote holds round 1, but the fetch
+    fails. The failed fetch was passed over, the local branch read as holding no prior
+    work, and a released item was cut on gb/wave-* from the base. It is a temporary
+    failure, as it is with no local branch: no child, no new branch, and the local
+    branch is where it was. A bounced item is held the same way instead of starting on
+    the empty local branch. Sabotage: drop the failure in `_fast_forward_from_remote`
+    and the released item spawns on gb/wave-*; drop the check in `resume_bounced` and
+    the bounced one starts at the base."""
+    repo = _single_branch_clone(tmp_path)
+    _git(repo, "branch", BRANCH, "origin/main")
+    before = _git(repo, "rev-parse", f"refs/heads/{BRANCH}")
+    _fail_fetch(monkeypatch, BRANCH)
+    events = _capture_emit(monkeypatch)
+    result = _run(repo, tmp_path, scripts, state, row=_row(bounce_reason=bounce_reason))
+    assert result.spawned == 0, result.as_json()
+    assert result.reason == "spawn_failed", result.as_json()
+    assert "could not be fetched" in result.detail
+    assert _git(repo, "branch", "--list", "gb/wave-*") == ""
+    assert _git(repo, "rev-parse", f"refs/heads/{BRANCH}") == before
+    blocked = [f for name, f in events if name == "resume_blocked"]
+    assert blocked and all("could not be fetched" in f["detail"] for f in blocked), events
+    with pytest.raises(wt.ResumeFailed) as exc:
+        wt.prior_resume(repo, _row(bounce_reason=""), "origin/main")
+    assert exc.value.fetch_failed is True
+
+
+def test_a_failed_fetch_clears_on_the_next_pass_with_a_local_branch(
+        tmp_path: Path, monkeypatch):
+    """The same failure is temporary: once the remote answers, the next read moves the
+    local branch to the remote's tip and resumes it."""
+    repo = _single_branch_clone(tmp_path)
+    tip = _git(tmp_path / "remote.git", "rev-parse", f"refs/heads/{BRANCH}")
+    _git(repo, "branch", BRANCH, "origin/main")
+    with monkeypatch.context() as patched:
+        _fail_fetch(patched, BRANCH)
+        with pytest.raises(wt.ResumeFailed):
+            wt.prior_resume(repo, _row(bounce_reason=""), "origin/main")
+    assert wt.prior_resume(repo, _row(bounce_reason=""), "origin/main").branch == BRANCH
+    assert _git(repo, "rev-parse", f"refs/heads/{BRANCH}") == tip
+
+
+def test_a_branch_that_lives_only_here_is_read_as_it_is(tmp_path: Path):
+    """The remote answering "no such branch" is not a failed fetch. A local branch with
+    a commit the remote never saw resumes as it is, and one still at the base is "no
+    prior work", not a hold. Sabotage: treat every fetch that gave no tracking ref as a
+    failure and the empty local branch is held on every pass."""
+    repo = _single_branch_clone(tmp_path)
+    tip = _commit_on(repo, "gb/only-here", "local.py", "local work", start="main")
+    row = _row("gb/only-here", bounce_reason="")
+    assert wt.prior_resume(repo, row, "origin/main").branch == "gb/only-here"
+    assert _git(repo, "rev-parse", "refs/heads/gb/only-here") == tip
+    _git(repo, "branch", "gb/empty-here", "origin/main")
+    assert wt._ensure_local_branch(repo, "gb/empty-here") is None
+    assert wt.prior_resume(repo, _row("gb/empty-here", bounce_reason=""),
+                           "origin/main").branch == ""
+
+
+def test_a_failed_fetch_does_not_stop_a_local_branch_that_has_commits(
+        tmp_path: Path, scripts, state: Path, monkeypatch):
+    """The other side of the same rule. The local branch holds a commit beyond the base
+    and the fetch fails: that work is continued, as it was before, on its own branch.
+    Sabotage: raise every failed fetch and this item is held while the remote is away."""
+    repo = _single_branch_clone(tmp_path)
+    tip = _commit_on(repo, BRANCH, "local.py", "local work", start="origin/main")
+    _fail_fetch(monkeypatch, BRANCH)
+    result = _run(repo, tmp_path, scripts, state, row=_row(bounce_reason=""))
+    assert result.spawned == 1, result.as_json()
+    assert result.wave.spawned[0].branch == BRANCH
+    assert result.wave.resumed == [BRANCH]
+    _git(repo, "merge-base", "--is-ancestor", tip, f"refs/heads/{BRANCH}")
+
+
+def _previous_branch_is_second(repo: Path) -> str:
+    """Make `@{-1}` mean something: `second` was checked out before main."""
+    _git(repo, "switch", "-q", "-c", "second")
+    _git(repo, "switch", "-q", "main")
+    assert _git(repo, "check-ref-format", "--branch", "@{-1}") == "second"
+    return _git(repo, "rev-parse", "refs/heads/second")
+
+
+@pytest.mark.parametrize("bad", ["@{-1}", "main~0", "main^{commit}", "HEAD", "-"])
+def test_a_revision_expression_is_not_a_branch_name(tmp_path: Path, bad):
+    """`git check-ref-format --branch` reads `@{-1}` as the branch checked out before and
+    passes it, while the fetch uses the text as written: "invalid refspec" on every pass,
+    reported as a failed fetch. `main~0` went further: `refs/heads/main~0` resolves, so
+    it read as a local branch. The text itself must be a branch name, checked before
+    anything reads it. The refusal is permanent and names the fix, twice in a row, and
+    a released item reads as having no prior branch. Sabotage: go back to
+    `check-ref-format --branch` alone and `@{-1}` raises a failed fetch; check the name
+    only when no local branch was found and `main~0` reads as a branch."""
+    repo = _single_branch_clone(tmp_path)
+    second = _previous_branch_is_second(repo)
+    for _ in range(2):
+        with pytest.raises(wt.ResumeFailed) as exc:
+            wt._ensure_local_branch(repo, bad)
+        assert exc.value.fetch_failed is False
+        assert "not a valid git branch name" in str(exc.value)
+        assert wt.prior_resume(repo, _row(branch=bad, bounce_reason=""),
+                               "origin/main").branch == ""
+    assert _git(repo, "rev-parse", "refs/heads/second") == second
+    assert _git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/") == (
+        "refs/heads/main\nrefs/heads/second")
+
+
+def test_a_recorded_previous_branch_shorthand_ends_in_a_fresh_cut_or_a_named_hold(
+        tmp_path: Path, scripts, state: Path, monkeypatch):
+    """End to end with `@{-1}` recorded. A released item starts on a fresh gb/wave-*
+    branch, not on `second` and not refused every pass. A bounced one is held with the
+    name and what to fix, not with a fetch error."""
+    repo = _single_branch_clone(tmp_path)
+    second = _previous_branch_is_second(repo)
+    events = _capture_emit(monkeypatch)
+    held = _run(repo, tmp_path / "bounced", scripts, state,
+                row=_row("@{-1}", bounce_reason="tests failed"))
+    assert held.spawned == 0, held.as_json()
+    assert held.reason == "spawn_failed", held.as_json()
+    assert "not a valid git branch name" in held.detail
+    assert "could not be fetched" not in held.detail
+    blocked = [f for name, f in events if name == "resume_blocked"]
+    assert blocked and all("not a valid git branch name" in f["detail"]
+                           for f in blocked), events
+    events.clear()
+    result = _run(repo, tmp_path / "released", scripts, state,
+                  row=_row("@{-1}", bounce_reason=""))
+    assert result.spawned == 1, result.as_json()
+    child = result.wave.spawned[0]
+    assert child.branch.startswith("gb/wave-"), child.branch
+    assert result.wave.resumed == []
+    assert not any(name == "resume_blocked" for name, _ in events), events
+    assert _git(repo, "rev-parse", "refs/heads/second") == second
 
 
 def test_prior_work_check_treats_a_failed_fetch_as_prior_work(tmp_path: Path):

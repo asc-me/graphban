@@ -3452,8 +3452,9 @@ def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") 
 
     A fetch that failed raises `ResumeFailed` (`fetch_failed`). Returning no branch
     there is the first-spawn path, and a released item whose branch is on the remote
-    was rebuilt from the base (GRPH-3329). A branch that is not on the remote still
-    returns no branch: that prior work is absent.
+    was rebuilt from the base (GRPH-3329). That holds with a local branch too, when it
+    is still at the base (GRPH-3339): one with commits is resumed as it is. A branch
+    that is not on the remote still returns no branch: that prior work is absent.
     """
     if not row or str(row.get("status") or "") in ("done", "review"):
         return PriorResume("")
@@ -3464,7 +3465,7 @@ def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") 
         return PriorResume("")
     repo = Path(repo)
     try:
-        _ensure_local_branch(repo, branch)
+        unread = _ensure_local_branch(repo, branch)
     except ResumeFailed as exc:
         if exc.fetch_failed:
             raise
@@ -3479,6 +3480,11 @@ def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") 
     if late.branch:
         return late
     if commits_beyond_base(repo, head, _base_rev(repo, base)) <= 0:
+        # The local branch is at the base. That is "no prior work" only when the remote
+        # was read: a failed fetch may have left the work there.
+        empty = unread_and_empty(repo, branch, base, unread)
+        if empty is not None:
+            raise empty
         return PriorResume("", refused=late.refused)
     return PriorResume(branch, refused=late.refused)
 
@@ -3645,18 +3651,63 @@ def _clear_ref_collision(repo: Path, remote: str, branch: str) -> bool:
     return not _blocking_tracking_refs(repo, remote, branch)
 
 
-def _fast_forward_from_remote(repo: Path, branch: str, remote: str) -> None:
+def _fetch_refused(branch: str, remote: str,
+                   proc: subprocess.CompletedProcess) -> ResumeFailed | None:
+    """Why a fetch of `branch` did not give its tracking ref, or None when the branch is gone.
+
+    None is git saying the remote does not carry the branch: the caller decides what
+    that means (no prior work, or a branch that only lives here). The match reads the
+    WHOLE stderr: an SSH banner can push the fatal line past any truncation. Anything
+    else is a fetch that did not answer, which is temporary (`fetch_failed`).
+    """
+    full = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
+    low = full.lower()
+    if proc.returncode != 0 and "couldn't find remote ref" in low:
+        return None
+    return ResumeFailed(
+        f"{branch} could not be fetched from {remote} "
+        f"({full[:200] or 'the tracking ref did not appear'}); not resuming",
+        fetch_failed=True,
+    )
+
+
+_INVALID_BRANCH = ("{branch} is not a valid git branch name; fix the recorded branch "
+                   "(or clear it) before this item can resume; not resuming")
+
+
+def _is_branch_name(repo: Path, branch: str) -> bool:
+    """True when `branch` is, letter for letter, a name a branch can have (GRPH-3339).
+
+    `git check-ref-format --branch` alone is not that test. It reads its argument as a
+    revision first, so `@{-1}` passes as the branch checked out before this one, while
+    the fetch and every `refs/heads/<branch>` read use the text as written. Both must
+    hold: the text is a valid ref under `refs/heads/`, and `--branch` accepts it and
+    gives it back unchanged (it also refuses a leading `-` and `HEAD`).
+    """
+    literal = _bounded_git(["git", "check-ref-format", f"refs/heads/{branch}"], repo)
+    if literal.returncode != 0:
+        return False
+    named = _bounded_git(["git", "check-ref-format", "--branch", branch], repo)
+    return named.returncode == 0 and (named.stdout or "").strip() == branch
+
+
+def _fast_forward_from_remote(repo: Path, branch: str, remote: str) -> ResumeFailed | None:
     """Move a local branch strictly behind the remote forward to the remote's tip.
 
     GRPH-3339. A resume used the local branch without looking at the remote, so a branch
     one commit behind started the agent on old work and the later push was rejected.
-    Best effort: a fetch that failed leaves the local branch as it is — usable work, not
-    a reason to block on a network blip. A stale tracking ref in the way is not a blip:
-    it is cleared and the fetch retried, and one that holds commits found nowhere else
-    raises `ResumeFailed` naming it, since the local branch behind it would otherwise
-    read as holding no prior work. A branch with commits the remote lacks (ahead
-    or diverged) is never moved, and one checked out in a worktree is left to the flow
-    that holds it: moving the ref under a checkout is not this function's to do.
+    A branch with commits the remote lacks (ahead or diverged) is never moved, and one
+    checked out in a worktree is left to the flow that holds it: moving the ref under a
+    checkout is not this function's to do.
+
+    A fetch that did not answer is RETURNED as a `ResumeFailed` (`fetch_failed`), not
+    raised: the local branch is usable work, and a bounced branch is still resumed from
+    it with the failed fetch said out loud. What the caller must not do is read the
+    local branch as the whole answer. A local branch still at the base, with the work
+    on a remote that could not be reached, read as "no prior work" and the item was cut
+    fresh from the base: see `unread_and_empty`. A remote that answers "no such branch"
+    returns None: the branch lives only here. A stale tracking ref in the way is cleared
+    and the fetch retried; one that holds commits found nowhere else raises, naming it.
 
     The local sha is `refs/heads/<branch>`, not the short name. A tag of the same name
     resolves first, so the ancestor check would pass on the tag and the branch would be
@@ -3666,19 +3717,37 @@ def _fast_forward_from_remote(repo: Path, branch: str, remote: str) -> None:
     branch fails the swap and is left where it is — never forced onto the tip.
     """
     if worktree_holding(repo, branch) is not None:
-        return
+        return None
     proc = _fetch_branch(repo, remote, branch)
     if proc.returncode != 0 or not _tracking_ref_appeared(repo, remote, branch):
-        return
+        return _fetch_refused(branch, remote, proc)
     local = _commit_sha(repo, f"refs/heads/{branch}")
     tip = _commit_sha(repo, f"refs/remotes/{remote}/{branch}")
     if local and tip and local != tip and is_ancestor(repo, local, tip):
         # Old value is the sha the ancestor check read. A mismatch means the branch
         # moved after that read; forcing it would drop the newer commit.
         _git(repo, "update-ref", f"refs/heads/{branch}", tip, local, check=False)
+    return None
 
 
-def _ensure_local_branch(repo: Path, branch: str) -> None:
+def unread_and_empty(repo: Path, branch: str, base: str,
+                     unread: ResumeFailed | None) -> ResumeFailed | None:
+    """The failed fetch to raise: the local branch holds nothing and the remote was not read.
+
+    GRPH-3339. `unread` is what `_ensure_local_branch` returned. A local branch with
+    commits beyond `base` is work to continue whatever the remote says. One with none
+    proves nothing when the fetch failed: the commits may be on the remote. Starting
+    there, or cutting a fresh branch because "nothing was found", leaves them behind,
+    so the failure stays temporary and the next pass asks again.
+    """
+    if unread is None or not base:
+        return None
+    if commits_beyond_base(repo, f"refs/heads/{branch}", _base_rev(repo, base)) > 0:
+        return None
+    return unread
+
+
+def _ensure_local_branch(repo: Path, branch: str) -> ResumeFailed | None:
     """Make `branch` a local ref, fetching from the remote when that is where it lives.
 
     The fetch names its destination ref explicitly (GRPH-3329): a single-branch clone's
@@ -3686,27 +3755,24 @@ def _ensure_local_branch(repo: Path, branch: str) -> None:
     <branch>` there writes FETCH_HEAD and no tracking ref, and the resume read the branch
     as deleted. The one-shot refspec leaves the clone's configured refspec unchanged.
     A fetch that failed or timed out is reported as that, not as a branch that is gone.
+    With no local branch it is raised. With one it is returned, and None otherwise: the
+    local branch stands, and a caller about to conclude it holds nothing asks
+    `unread_and_empty` first.
 
     GRPH-3339. Errors that never clear by themselves are not temporary: an invalid
     branch name is refused with what to fix, and a stale tracking ref that conflicts
     with the destination (at a parent path or beneath it) is cleared and the fetch
-    retried, or named when clearing it would lose commits. The "gone" match reads the
-    WHOLE stderr — an SSH banner can push the fatal line past any truncation. A local
-    branch strictly behind the remote is fast-forwarded before the agent starts; one
-    with commits the remote lacks is never reset.
+    retried, or named when clearing it would lose commits. The name is checked as
+    written, before anything reads it: `@{-1}` or `main~1` is a revision, not a branch,
+    and `refs/heads/main~1` resolves to a commit as if a branch of that name existed.
+    A local branch strictly behind the remote is fast-forwarded before the agent
+    starts; one with commits the remote lacks is never reset.
     """
-    if branch_exists(repo, branch):
-        remote = remote_for(repo)
-        if remote:
-            _fast_forward_from_remote(repo, branch, remote)
-        return
-    proc = _bounded_git(["git", "check-ref-format", "--branch", branch], repo)
-    if proc.returncode != 0:
-        raise ResumeFailed(
-            f"{branch} is not a valid git branch name; fix the recorded branch "
-            "(or clear it) before this item can resume; not resuming"
-        )
+    if not _is_branch_name(repo, branch):
+        raise ResumeFailed(_INVALID_BRANCH.format(branch=branch))
     remote = remote_for(repo)
+    if branch_exists(repo, branch):
+        return _fast_forward_from_remote(repo, branch, remote) if remote else None
     if not remote:
         raise ResumeFailed(
             f"{branch} is gone locally and not on the remote; not resuming"
@@ -3716,16 +3782,9 @@ def _ensure_local_branch(repo: Path, branch: str) -> None:
         # The full tracking ref: a tag named `<remote>/<branch>` makes the short start
         # point an ambiguous object name and git refuses to create the branch.
         _git(repo, "branch", branch, f"refs/remotes/{remote}/{branch}")
-        return
-    full = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
-    if proc.returncode != 0 and "couldn't find remote ref" in full.lower():
-        raise ResumeFailed(
-            f"{branch} is gone locally and not on the remote; not resuming"
-        )
-    raise ResumeFailed(
-        f"{branch} could not be fetched from {remote} "
-        f"({full[:200] or 'the tracking ref did not appear'}); not resuming",
-        fetch_failed=True,
+        return None
+    raise _fetch_refused(branch, remote, proc) or ResumeFailed(
+        f"{branch} is gone locally and not on the remote; not resuming"
     )
 
 
@@ -3834,7 +3893,11 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
         raise ResumeFailed("no bounced branch to resume")
     if path.exists():
         raise ResumeFailed(f"{path} already exists; not resuming {branch}")
-    _ensure_local_branch(repo, branch)
+    empty = unread_and_empty(repo, branch, base, _ensure_local_branch(repo, branch))
+    if empty is not None:
+        # GRPH-3339. Checking out a local branch still at the base, with the bounced
+        # work on a remote that did not answer, starts the child without it.
+        raise empty
     try:
         _git(repo, "worktree", "add", "-q", str(path), branch)
     except GitError as exc:
