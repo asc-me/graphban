@@ -7,6 +7,8 @@ Type=simple
 ExecStart=/usr/bin/python3 %h/graphban-src/scripts/graphban_compose_host.py listen --repo %h/graphban-src --dir %h/agentledger --socket %h/.graphban-apply/apply.sock
 Restart=on-failure
 RestartSec=5
+# A helper exit must not kill a running deploy.sh (it lives in this unit's cgroup).
+KillMode=process
 
 [Install]
 WantedBy=default.target

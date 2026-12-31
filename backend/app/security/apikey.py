@@ -261,7 +261,10 @@ def _owner_verdict(facts: tuple) -> tuple[bool, str | None]:
         if ses is None or ses.revoked_at is not None:
             return False, "sign_out"
         activity = sessions_svc.activity_from(ses, key_last)
-        if sessions_svc._state(ses, activity, utcnow()) == "expired":
+        state = sessions_svc._state(ses, activity, utcnow())
+        if state == "max_age":
+            return False, "sign_out"
+        if state == "expired":
             return False, "idle"
         return True, None
     if row.owner_kind == "person":

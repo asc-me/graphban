@@ -505,9 +505,14 @@ function TypeMenu({ doc, block, index, total, editable, onChange }: {
       </label>
       {locked && <span data-testid="type-menu-locked">Locked. The type cannot change on a locked version.</span>}
       {!locked && !editable && <span>The type changes on the newest idea only.</span>}
-      <ul className="space-y-0.5" data-testid="type-menu-why">
-        {why.map(({ t, reason }) => <li key={t.value}>{reason}</li>)}
-      </ul>
+      {why.length > 0 && (
+        <details className="w-full" data-testid="type-menu-details">
+          <summary className="cursor-pointer select-none text-faint hover:text-fg-2">Why some types are unavailable</summary>
+          <ul className="mt-1 space-y-0.5" data-testid="type-menu-why">
+            {why.map(({ t, reason }) => <li key={t.value}>{reason}</li>)}
+          </ul>
+        </details>
+      )}
     </div>
   );
 }
@@ -856,14 +861,26 @@ export function ReferenceReaderView() {
   const [moves, setMoves] = React.useState<Record<number, SketchScene>>({});
   const [saving, setSaving] = React.useState(false);
   const [saveErr, setSaveErr] = React.useState("");
-  const [diagramTab, setDiagramTab] = React.useState(0);
+  const [diagramSelection, setDiagramSelection] = React.useState<{ index: number } | null>(null);
   const [draftBody, setDraftBody] = React.useState("");
   const [draftPane, setDraftPane] = React.useState<"preview" | "chat">("preview");
   const lib = useSpecLibrary(activeId);
   const canWrite = useCanWriteProject(activeId);
   useOpenAtHeading(!!doc && tab === "preview");
-  React.useEffect(() => { setMoves({}); setSaveErr(""); setDiagramTab(0); setDraftPane("preview"); }, [docId]);
+  React.useEffect(() => { setMoves({}); setSaveErr(""); setDiagramSelection(null); setDraftPane("preview"); }, [docId]);
   React.useEffect(() => { if (doc?.body) setDraftBody(doc.body); }, [doc?.id, doc?.body]);
+  // Each activation creates a selection, even when the tab is already active.
+  // Opening a document defaults to the first tab without requesting a scroll.
+  // The tab panel also holds the prose `bodyShowingDiagram` keeps in front of the fence.
+  // Scrolling the panel puts that lead-in at the top and leaves the drawing below the fold.
+  React.useEffect(() => {
+    if (!diagramSelection) return;
+    const panel = document.getElementById("diagram-tabpanel");
+    const drawing = panel?.querySelector<HTMLElement>(
+      "[data-testid='diagram-canvas'], [data-testid='sequence-reader'], [data-testid='mindmap-reader'], [data-testid='mermaid-diagram'], [data-testid='board-reader'], [data-testid='diagram-block'], [data-testid='diagram-editor'], [data-testid='mermaid-pending']",
+    );
+    drawing?.scrollIntoView?.({ block: "start" });
+  }, [diagramSelection]);
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
   const spec = doc?.kind === "system_spec";
@@ -900,7 +917,7 @@ export function ReferenceReaderView() {
     && !!doc.body && !!doc.slug && !!doc.prd_id
     && (newestOfThisPrd ? newestOfThisPrd.id === doc.id : newest?.id === doc.id);
   const blocks = doc.body ? diagramBlocks(doc.body) : [];
-  const shownTab = Math.min(diagramTab, Math.max(0, blocks.length - 1));
+  const shownTab = Math.min(diagramSelection?.index ?? 0, Math.max(0, blocks.length - 1));
   const boardMoves: BoardMoves = canSavePositions
     ? (index, scene) => setMoves((prev) => ({ ...prev, [blocks.length > 1 ? shownTab : index]: scene }))
     : "off";
@@ -1016,16 +1033,16 @@ export function ReferenceReaderView() {
       </div>
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
       {spec && doc.body_state === "stored" && doc.body && !canEditDraft && (
-        <DiagramTabs body={doc.body} current={shownTab} onSelect={setDiagramTab} />
+        <DiagramTabs body={doc.body} current={shownTab} onSelect={(index) => setDiagramSelection({ index })} />
       )}
       {spec && state === "idea" && doc.body_state === "stored" && (
         <IdeaActions doc={doc} projectId={activeId} canAct={canWrite === true && canSavePositions} />
       )}
-      {spec && doc.body_state === "stored" && doc.body && !canEditDraft && blocks.map((block, index, all) => (
-        <TypeMenu key={block.index} doc={doc} block={block} index={index} total={all.length}
+      {spec && doc.body_state === "stored" && doc.body && !canEditDraft && blocks[shownTab] && (
+        <TypeMenu key={blocks[shownTab].index} doc={doc} block={blocks[shownTab]} index={shownTab} total={blocks.length}
           editable={canSavePositions} onChange={saveType} />
-      ))}
-      <div className={cn("min-h-0 flex-1 overflow-y-auto p-5", tab === "preview" && canEditDraft && "flex flex-col")}>
+      )}
+      <div data-testid="spec-reader-body" className={cn("min-h-0 flex-1 overflow-y-auto p-5", tab === "preview" && canEditDraft && "flex flex-col")}>
         {tab === "preview" ? (
           canEditDraft ? (
             <div className="flex min-h-0 flex-1 flex-col" data-testid="draft-editors">

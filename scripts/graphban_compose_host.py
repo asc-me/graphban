@@ -195,7 +195,10 @@ def listen(sock_path: pathlib.Path, repo: pathlib.Path, dest: pathlib.Path, *,
                              reexec=lambda: restart.append(True))
             except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
                 out = {"ok": False, "error": type(e).__name__}
-            conn.sendall((json.dumps(out) + "\n").encode("utf-8"))
+            try:
+                conn.sendall((json.dumps(out) + "\n").encode("utf-8"))
+            except OSError as e:  # the client hung up; deploy.sh is already running
+                print(f"compose-host: client gone before the reply ({type(e).__name__})", flush=True)
         if restart:
             # Reply first, then become the checked-out helper. The deploy child is in
             # its own session and survives; the next listen() rebinds the socket.

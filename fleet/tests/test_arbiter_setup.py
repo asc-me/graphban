@@ -89,6 +89,14 @@ def world(monkeypatch, kind):
         return real_run(cmd, timeout)
 
     monkeypatch.setattr(service, "_run", no_real_supervisor)
+    real_subprocess_run = subprocess.run
+
+    def no_real_keychain(cmd, *a, **kw):
+        if isinstance(cmd, (list, tuple)) and cmd and os.path.basename(str(cmd[0])) == "security":
+            raise AssertionError("arbiter setup test reached the real Keychain")
+        return real_subprocess_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", no_real_keychain)
     return loaded
 
 
@@ -249,20 +257,33 @@ def test_signed_in_on_linux_does_not_ask_the_keychain(tmp_path, monkeypatch):
     assert arbiter_setup.signed_in("claude") is False
 
 
-def test_env_token_login_warns_the_service_does_not_inherit(tmp_path, monkeypatch):
+def _setup_with_env_token(tmp_path, monkeypatch, keychain_item: bool) -> str:
+    """Run setup on a Mac whose shell holds a Claude token, with the Keychain answer stubbed."""
     for k in arbiter_setup._CLAUDE_TOKENS:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-not-a-real-key")
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(arbiter_setup, "_claude_keychain_item_present", lambda: keychain_item)
     monkeypatch.setattr("gbfleet.adapters.resolve", lambda vendor: None)
     out = io.StringIO()
     code = arbiter_setup.setup("http://box.invalid", KEY, out=out, client_factory=FakeClient,
                                machine="m1")
     text = out.getvalue()
     assert code == 0, text
+    assert "sk-test-not-a-real-key" not in text
+    return text
+
+
+def test_env_token_login_warns_the_service_does_not_inherit(tmp_path, monkeypatch):
+    text = _setup_with_env_token(tmp_path, monkeypatch, keychain_item=False)
     assert "does not inherit" in text
     assert "ANTHROPIC_API_KEY" in text
-    assert "sk-test-not-a-real-key" not in text
+
+
+def test_env_token_with_a_keychain_login_does_not_warn(tmp_path, monkeypatch):
+    text = _setup_with_env_token(tmp_path, monkeypatch, keychain_item=True)
+    assert "does not inherit" not in text
 
 
 @every_host
