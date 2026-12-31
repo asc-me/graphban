@@ -876,6 +876,28 @@ def carries_own_work(db: Session, item: Item) -> bool:
         Link.type == "dependency", Link.b == item.id).limit(1)) is None
 
 
+def _console_accept_says_the_same(row, choice: str, text: str) -> bool:
+    """Whether a console accept says the same as this version's recommendation.
+
+    The console's nested accept of an option recommendation carries `text` equal to
+    that option and no `choice`. A recommendation of an option stores `option` and
+    empty `text`, so equality of `text` alone never matches. Saying the same is:
+    the accept's text is the recommendation's text, or its text is the recommended
+    option, or its choice matches that option.
+    """
+    rec_text = (row.text or "").strip()
+    rec_option = (row.option or "").strip()
+    if choice and rec_option and choice != rec_option:
+        return False
+    if text and rec_text and text == rec_text:
+        return True
+    if text and rec_option and text == rec_option:
+        return True
+    if choice and rec_option and choice == rec_option:
+        return True
+    return False
+
+
 def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: str | None = None,
                 actor=None, surface: str = "rest", agent: str | None = None,
                 source: dict | None = None, needs_person: bool = False,
@@ -898,7 +920,8 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     in_transaction}`. The person is recorded as the console named them, marked `console`, and
     never matched to an account here. `version` is the sync question version, checked under the
     row lock that writes the answer (`QuestionChanged` when it moved). `accept` settles the
-    arbiter's ruling as accepted only when it is for this version and says the same.
+    arbiter's ruling as accepted only when it is for this version and says the same: the
+    recorded text is the recommendation's text or its option, or the recorded choice matches.
     `in_transaction(db)` runs before the commit that records the answer, so a record of the delivery lands with the answer.
     """
     from sqlalchemy import select
@@ -992,8 +1015,10 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
                     rulings_svc.Ruling.item_id == locked.id,
                     rulings_svc.Ruling.question_version == rulings_svc.question_version(locked),
                     rulings_svc.Ruling.kind == "recommend")).first()
-                if row is not None and (row.text or "").strip() == text and (
-                        not choice or (row.option or "") == choice):
+                # Nested accept sends the recommended option as `text` and no `choice`.
+                # An option recommendation stores option=… and text='', so matching only
+                # row.text never treats that accept as saying the same.
+                if row is not None and _console_accept_says_the_same(row, choice, text):
                     accepted = row
         if accepted is not None:
             if console is None:

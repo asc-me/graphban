@@ -1,7 +1,8 @@
 """GRPH-3447: an answer given on the console is applied through `waits.answer_wait`.
 
-The payload shape is `{id, target, decision: "answer", choice?, text?, accept?,
-question_version, answered_by}`.
+The payload is flat or nested: `{id, target, decision: "answer", answer: {choice?,
+text?, accept?, question_version}, answered_by}`. The console's accept of an option
+recommendation is `{accept: "arbiter", text}` with no `choice`.
 """
 import pytest
 from sqlalchemy import select
@@ -143,7 +144,27 @@ def test_accept_records_the_console_text_and_settles_when_it_says_the_same(db):
                                 reason="one store", nothing_recorded=True)["ruling"]
     r = triage.apply_decision(db, _ans(db, wait, choice="postgres", text="", accept=True), "core")
     assert r["result"] == "applied"
-    assert db.get(Ruling, rec["id"]).outcome in ("accepted", "answered_differently")
+    assert db.get(Ruling, rec["id"]).outcome == "accepted"
+
+
+def test_nested_accept_of_an_option_recommendation_settles_accepted(db):
+    """The contract payload has no `choice`: accept names the arbiter and `text` is the option."""
+    _, wait = _pair(db)
+    rec = rulings_svc.recommend(db, wait.id, agent="GRPH-A9", option="postgres",
+                                reason="one store", nothing_recorded=True)["ruling"]
+    version = rulings_svc.sync_question_version_for(db, wait)
+    r = triage.apply_decision(db, {
+        "id": "d-nested-accept",
+        "target": {"kind": "item", "item_id": wait.key},
+        "decision": "answer",
+        "answered_by": "Mo Manager",
+        "answer": {"question_version": version, "accept": "arbiter", "text": "postgres"},
+    }, "core")
+    assert r["result"] == "applied"
+    db.refresh(wait)
+    a = wait.decision["answer"]
+    assert a["text"] == "postgres" and a["choice"] == ""
+    assert db.get(Ruling, rec["id"]).outcome == "accepted"
 
 
 def test_accept_with_changed_text_is_not_settled_as_accepted(db):
