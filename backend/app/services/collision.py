@@ -713,6 +713,80 @@ def _held_in_review(area: str, hards: tuple[str, ...] | list[str] | None,
             or (bool(hards) and fleet_svc.is_hard_area(area, hards)))
 
 
+def _overlap_candidates(reserved: list[str]):
+    """`areas -> ascending positions in reserved` that `fleet.areas_collide` MAY relate to one
+    of `areas`; every other position provably does not (GRPH-3506).
+
+    The review overlap asked `areas_collide` of every free item against every path in review:
+    about 100,000 calls at 500 open items. Which can match is decidable from the text:
+
+    - a `*` or `?` on either side is always a candidate;
+    - `areas_collide`'s prefix rule: the same path, or one an ancestor of the other;
+    - `clustering.why_match` without a glob: the same path, a symbol and its file, or the same
+      parent directory when the two are not both named files.
+
+    The caller still asks `areas_collide` of each candidate, in order."""
+    from app.services import fleet as fleet_svc
+
+    def parts(area: str):
+        """(glob, the path's own keys, its ancestors, its parent directory, names a file)."""
+        x = (area or "").strip()
+        norm = fleet_svc._normalise_area(area).casefold()
+        own = {norm, x.casefold()}
+        ref = clustering._symbol_parts(x)
+        if ref:
+            own.add(ref[0].casefold())
+        ancestors = [norm[:n] for n, c in enumerate(norm) if c == "/"]
+        parent = x.rsplit("/", 1)[0] if "/" in x else None
+        return clustering._has_glob(x), own, ancestors, parent, clustering.is_file(x)
+
+    wild: set[int] = set()
+    at: dict[str, set[int]] = {}
+    below: dict[str, set[int]] = {}
+    files_in: dict[str, set[int]] = {}
+    others_in: dict[str, set[int]] = {}
+    for n, area in enumerate(reserved):
+        glob, own, ancestors, parent, is_file = parts(area)
+        if glob:
+            wild.add(n)
+            continue
+        for k in own:
+            at.setdefault(k, set()).add(n)
+        for k in ancestors:
+            below.setdefault(k, set()).add(n)
+        if parent is not None:
+            (files_in if is_file else others_in).setdefault(parent, set()).add(n)
+
+    memo: dict[str, set[int] | range] = {}
+
+    def of_area(area: str) -> set[int] | range:
+        if area not in memo:
+            glob, own, ancestors, parent, is_file = parts(area)
+            if glob:
+                memo[area] = range(len(reserved))
+            else:
+                near = set(wild)
+                for k in own:
+                    near |= at.get(k, set())
+                    near |= below.get(k, set())
+                for k in ancestors:
+                    near |= at.get(k, set())
+                if parent is not None:
+                    near |= others_in.get(parent, set())
+                    if not is_file:
+                        near |= files_in.get(parent, set())
+                memo[area] = near
+        return memo[area]
+
+    def candidates(areas: list[str]) -> list[int]:
+        near: set[int] = set()
+        for area in areas:
+            near.update(of_area(area))
+        return sorted(near)
+
+    return candidates
+
+
 def _occupy_review_globs(clusters: list[dict], pool: list[Item],
                          areas: dict[str, list[str]] | None = None,
                          predicted: dict[str, bool] | None = None,
@@ -778,6 +852,9 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
                 out.add(r)
         return out
 
+    # What the overlap below compares, once per item and not once per pair (GRPH-3506).
+    compared = {i: _comparable(areas.get(i, []), shared) for i in by_id}
+
     split: list[tuple[dict, list[str], list[str]]] = []
     held: dict[str, list[str]] = {r: [] for r in reviews}
     for cluster in clusters:
@@ -803,17 +880,19 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
             continue
 
         # The overlap a freed sibling has with a review member, said rather than held.
+        theirs_by_review = [(r, y) for r in review_ids for y in compared[r]]
+        near = _overlap_candidates([y for _, y in theirs_by_review])
         overlaps: dict[str, list[dict]] = {}
         for i in free:
-            theirs = _comparable(areas.get(i, []), shared)
-            for r in review_ids:
-                for y in _comparable(areas.get(r, []), shared):
-                    hit = fleet_svc.areas_collide(theirs, [y])
-                    if hit:
-                        overlaps.setdefault(i, []).append({
-                            "area": hit[0], "reserved": y, "by": by_id[r].key,
-                            "review": True, "live_holder": reads[r]["holder"],
-                        })
+            theirs = compared[i]
+            for n in near(theirs):
+                r, y = theirs_by_review[n]
+                hit = fleet_svc.areas_collide(theirs, [y])
+                if hit:
+                    overlaps.setdefault(i, []).append({
+                        "area": hit[0], "reserved": y, "by": by_id[r].key,
+                        "review": True, "live_holder": reads[r]["holder"],
+                    })
 
         occupied = dict(cluster)
         occupied["items"] = review_ids
