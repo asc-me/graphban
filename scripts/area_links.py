@@ -103,6 +103,19 @@ def _resolve_from(mod: Module, node: ast.ImportFrom) -> str | None:
     return ".".join(pkg + ([node.module] if node.module else []))
 
 
+def _attr_dotted(node: ast.AST) -> str | None:
+    """`app.services.b` from a nested Attribute chain, or None if it is not a dotted name."""
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name) and parts:
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return None
+
+
 def _collect(mod: Module, known: dict[str, Module]) -> None:
     assert mod.tree is not None
     alias: dict[str, str] = {}   # local name -> dotted module
@@ -141,12 +154,19 @@ def _collect(mod: Module, known: dict[str, Module]) -> None:
         elif isinstance(node, ast.Call) and _is_dynamic(node):
             mod.dynamic.append(node.lineno)
     for node in ast.walk(mod.tree):
-        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-                and node.value.id in alias and node.attr.startswith("_")
-                and not node.attr.startswith("__") and alias[node.value.id] in known):
+        if not (isinstance(node, ast.Attribute) and node.attr.startswith("_")
+                and not node.attr.startswith("__")):
+            continue
+        tgt = None
+        if isinstance(node.value, ast.Name) and node.value.id in alias \
+                and alias[node.value.id] in known:
             tgt = known[alias[node.value.id]]
-            if tgt is not mod:
-                mod.private.setdefault((tgt.name, node.attr), node.lineno)
+        else:
+            dotted = _attr_dotted(node.value)
+            if dotted is not None and dotted in known:
+                tgt = known[dotted]
+        if tgt is not None and tgt is not mod:
+            mod.private.setdefault((tgt.name, node.attr), node.lineno)
 
 
 def load_tree(root: Path) -> dict[str, Module]:

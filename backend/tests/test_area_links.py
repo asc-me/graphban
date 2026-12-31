@@ -79,6 +79,13 @@ def test_private_attribute_use(tmp_path, capsys):
     assert code == 1 and "a.py:4" in err and "a -> b._x" in err
 
 
+def test_private_dotted_import_use(tmp_path, capsys):
+    files = {"a": mod("core", "import app.services.b\napp.services.b._x()\n"), "b": mod("fleet")}
+    args, _ = tree(tmp_path, files, "[links]\na -> b | needed\n")
+    code, _, err = run(capsys, "check", args)
+    assert code == 1 and "a.py:4" in err and "a -> b._x" in err
+
+
 def test_entry_without_reason(tmp_path, capsys):
     args, _ = tree(tmp_path, {"a": mod("core"), "b": mod("fleet")}, "[links]\na -> b\n")
     code, _, err = run(capsys, "check", args)
