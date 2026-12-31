@@ -339,7 +339,7 @@ def test_gitops_plan_files_without_failing_the_next_check(db):
 @pytest.mark.kind_gate
 def test_accepting_an_untyped_request_into_next_lands_in_backlog(db):
     from app.services import requests as req_svc
-    req = req_svc.create_request(db, project_id="core", type_="feature", title="t", detail="d")
+    req = req_svc.create_request(db, project_id="core", type_="enhancement", title="t", detail="d")
     _, item = req_svc.accept_request(db, req.id, status="next")
     assert item.status == "backlog" and item.kind == ""
 
