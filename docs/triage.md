@@ -171,3 +171,6 @@ at once, from `_blocker_rows`; the sync does not copy the rules. See
 ## Related
 
 [requests-and-feedback.md](requests-and-feedback.md), [fleet.md](fleet.md), [tracker.md](tracker.md).
+
+An answer given on the console shows as "answered by <name> on the console"; the name is not linked
+to a user here (GRPH-3447, see `project-sync.md`).

@@ -280,6 +280,32 @@ counts the ledger's `question.edit` events (text or options changed) and `blocke
 of an answer. Ledger rows are not restored by `waits.undo`, so the version never comes back.
 A question with none of those has the bare digest, so earlier rulings still match.
 
+## Host and recommendations on item records (GRPH-3445)
+
+Behind `lifecycle.detail_fields_on` (sharing on, console stored `on`), an item record may carry
+`host` and `recommendations` (keys in graphban-control `docs/contract.md`, GBC-P37).
+
+- `host` is `projects.outpost_host` of the agent Triage names for the row (`triage.outpost_agent_id`,
+  one function for both): for a question, the holder or else builder of the first unfinished
+  ticket that waits on it (lowest number, then key); the question ticket's own holder or builder
+  only when nothing waits on it; for any other ticket, its own. `decision.asked_by` is not read
+  for it. Triage's "Host not recorded" and "No agent has worked on this" are never sent; with no
+  host the key is absent.
+- `recommendations` needs the question (the `triage_facts` gate) and has at most one entry per
+  `from`: `asker` (`decision.asker_recommendation`; no `based_on`, it stores no basis) and
+  `arbiter` (the `recommend` ruling whose `question_version` is the question's current digest;
+  one for an earlier version is not sent). `answer` is the option or text, `why` the stored
+  reason, with "Goes against the project's purpose: …" at its end when a `purpose_conflict` was
+  recorded; `based_on` is the sources, or the sentence that nothing was recorded.
+- **Answer-first.** An arbiter recommendation drawn to be answered first is not in the record at
+  all until the question is answered (same rule as `rulings.to_dict`). While it is held back,
+  `recommendations` carries the asker's entry only, and is absent (never `[]`) when there is
+  none. It is also absent when every stored recommendation is for an earlier version.
+- `_Bulk` reads a whole build's rulings in one statement by project (a part of the project reads
+  its own items'), the waiting tickets from the dependency links it already read, and the host
+  agents from one project read; only when the gate is open. `test_project_sync_payload_bulk` pins
+  the count with the gate open.
+
 ## Agent labels without their host (GRPH-3439)
 
 Unless the project's sharing setting (`share_details`, GRPH-3438) is on, every agent label
@@ -317,3 +343,28 @@ stands in for either; an unknown value is left out, never sent empty. The label 
 shortened label, or `agent` when the row is gone; no agent id, seat id, key name or email is
 sent. An answered question carries no `asked_by`. At summaries, or without the capability, none
 of the three keys goes out.
+
+## Answers given on the console (GRPH-3447)
+
+A console `answer` decision on an item target is applied through `waits.answer_wait`. Its payload
+is `answer: {question_version, and one of choice, text, accept}` with `answered_by` beside it
+(graphban-control `docs/contract.md`, "The `answer` decision"); an `accept` names `asker` or
+`arbiter` and comes with the recommended `text`. The question version
+(`rulings.sync_question_version_for`) is checked under the row lock that writes the answer, before
+the choice is held against the options: an answer to an earlier version is `question_changed` also
+when the edit removed the option it chose. The applied event is written in the same commit. The person is recorded as the console named them,
+marked `console`, and never matched to an account here: pages say "answered by <name> on the
+console". `accept` records the `text` the console sent and settles the arbiter's ruling as accepted
+only when it is for that version and says the same: the text is the recommendation's text or its
+option, or the choice matches. The report is `applied`; `refused` with
+`already_answered` (carrying that answer's text), `question_changed`, or `other` (the reason in
+words). The text `already_answered` carries is built by the function the pushed record
+uses for `question.answer` and the wait record's `answer` (`project_sync_payload._answer_text`), so
+the console is never told an answer that differs from the one in its record: a choice given with a
+text is "choice: text", and an answer stored as a plain string is that string. A question closed
+with no answer on it is `question_changed`, as it asks nothing now. Every refused answer carries
+one of those three as `code`: an item in another project, an
+item this server does not have and a choice that is not an option are each `other`. The other
+decisions report the `reason` they always did and no `code`. The ledger rows of a console answer
+have the console as actor and the name it gave as a label. The box names `answer_decision` in
+`sends`.
