@@ -8,6 +8,7 @@ EXEMPT = {
     ("GET", "/https/redirect-check"): "internal reach probe",
     ("GET", "/settings/arbiter"): "any signed-in person reads the server arbiter setting",
     ("PUT", "/settings/arbiter"): "gated inline: person-only and box admin (refuse_unless_box_admin rules)",
+    ("GET", "/settings/arbiter/status"): "gated inline: person-only; machines, server totals and the last failure only for the box admin, others get the rows of projects they can read (GRPH-3433)",
     ("POST", "/settings/arbiter/keys"): "gated inline: person-only and box admin (settings.arbiter_key_* rules)",
     ("GET", "/settings/arbiter/keys"): "gated inline: person-only and box admin (settings.arbiter_key_* rules)",
     ("DELETE", "/settings/arbiter/keys/{key_id}"): "gated inline: person-only and box admin (settings.arbiter_key_* rules)",

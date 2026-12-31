@@ -28,6 +28,11 @@ from app.services import memory as mem_svc
 from app.services import prds as prd_svc
 
 _STR = {"type": "string"}
+#: A task's type (GRPH-1358): one of `items.KINDS`. A plain string, not an enum: these
+#: schemas are sent with every question, and an enum on both tools puts the stable prefix
+#: past `test_prompt_cache_threshold`'s line. The service refuses any other value naming
+#: the choices, and its `next` refusal (GRPH-3485) names them too.
+_KIND = _STR
 
 
 @dataclass
@@ -79,11 +84,17 @@ def _search_memory(ctx: ToolContext, inp: dict) -> str:
     return json.dumps([s.text for s, _ in hits])
 
 
+#: What the assistant's `update_item` may write. `kind` is here because a task needs a type
+#: before it moves to `next` (GRPH-3485): a tool that can set the status must be able to set
+#: the type the refusal asks for. `assistant_approval` snapshots the same fields for undo.
+ITEM_UPDATE_FIELDS = ("status", "description", "effort", "kind")
+
+
 def _update_item(ctx: ToolContext, inp: dict) -> str:
     # Scoped to the thread's item — the assistant can't retarget another item.
-    fields = {k: inp[k] for k in ("status", "description", "effort") if k in inp}
+    fields = {k: inp[k] for k in ITEM_UPDATE_FIELDS if k in inp}
     if not fields:
-        return "no updatable fields provided (status | description | effort)"
+        return f"no updatable fields provided ({' | '.join(ITEM_UPDATE_FIELDS)})"
     item = items_svc.update_item(ctx.db, ctx.entity_id, defer=ctx.defer, **fields)
     return f"updated {item.id}: {', '.join(fields)}" if item else f"item not found: {ctx.entity_id}"
 
@@ -92,8 +103,9 @@ def _create_item(ctx: ToolContext, inp: dict) -> str:
     title = (inp.get("title") or "").strip()
     if not title:
         return "title is required"
+    # `kind` absent stays None, so the service default applies and nothing is guessed here.
     item = items_svc.create_item(ctx.db, title=title, description=inp.get("description", ""),
-                                 project_id=ctx.project_id)
+                                 project_id=ctx.project_id, kind=inp.get("kind"))
     return f"created {item.id}: {item.title}"
 
 
@@ -425,13 +437,15 @@ _TOOLS: dict[str, _Tool] = {
                  {"type": "object", "properties": {"query": _STR}, "required": ["query"]}),
         "read", _search_memory),
     "update_item": _Tool(
-        ToolSpec("update_item", "Update THIS item's status, description, or effort.",
+        ToolSpec("update_item", "Update THIS item's status, description, effort, or kind.",
                  {"type": "object", "properties": {
-                     "status": _STR, "description": _STR, "effort": {"type": "integer"}}}),
+                     "status": _STR, "description": _STR, "effort": {"type": "integer"},
+                     "kind": _KIND}}),
         "write", _update_item, entity_types=("item",)),
     "create_item": _Tool(
         ToolSpec("create_item", "Create a new backlog item in this project.",
-                 {"type": "object", "properties": {"title": _STR, "description": _STR},
+                 {"type": "object", "properties": {"title": _STR, "description": _STR,
+                                                   "kind": _KIND},
                   "required": ["title"]}),
         "write", _create_item),
     "update_prd": _Tool(
