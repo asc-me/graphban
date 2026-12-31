@@ -13,11 +13,10 @@ default. Which files those are is checkov's own detection.
 
 Only the scanned commit configures checkov: it is run with an empty home directory, so a
 `.checkov.yaml` of whoever runs the scan changes nothing, and with none of checkov's settings
-taken from the runner's environment. Every variable named `CKV_*`, `CHECKOV_*`, `BC_*` or
-`PRISMA_*` is removed for the run (`CKV_IGNORED_DIRECTORIES` would otherwise drop a folder with
-nothing on the record saying so), and so are the settings checkov reads under a name without
-a prefix (`_ENV_NAMES`, read from checkov 3.4.20). A later checkov may add an unprefixed name
-that list does not hold.
+taken from the runner's environment. The scanner removes `CKV_*`, `CHECKOV_*`, `BC_*` and
+`PRISMA_*` variables and the unprefixed settings in `_ENV_NAMES` (from checkov 3.4.20). It then
+sets the two directory options explicitly so checkov reads hidden folders, including
+`.terraform` and `.serverless`. A later checkov may add an unprefixed name that list does not hold.
 The record names every path the repository skips and every check it turns off (`skip-check`,
 `check`, `skip-framework` and inline `checkov:skip` comments), and only when every name fits
 on the record. A list of more than 500 names, or a name longer than 500 characters, is not
@@ -84,8 +83,7 @@ _CONFIG_KEYS = ("skip-path", "skip-check", "check", "skip-framework")
 #: and refuses a name longer than `_MAX_DISCLOSED_LEN`. A list past either bound is not cut
 #: down to fit — that would record a shorter set as every exclusion. The run is incomplete
 #: and that list is left unnamed.
-#: The prefixes checkov and its vendor platform name their settings under. No variable under
-#: one of them reaches checkov: the runner's environment is not the scanned commit.
+#: Strip runner settings under these prefixes before setting the scanner's own defaults.
 _ENV_PREFIXES = ("CKV_", "CHECKOV_", "BC_", "PRISMA_")
 #: The settings checkov 3.4.20 reads under a name without a prefix, for the frameworks run
 #: here. Each changes what is read or what a check reports (`HELM_NAMESPACE` set passes the
@@ -278,8 +276,8 @@ def _is_checkov_setting(var: str) -> bool:
 
 @contextmanager
 def _isolated() -> Iterator[None]:
-    """An empty home for checkov, which reads `.checkov.yaml` from it, and none of the variables
-    it takes settings from. Where a launcher finds checkov under the real home, that is kept."""
+    """Run checkov with an empty home and scanner-owned settings. Preserve the launcher's
+    path to checkov when it is installed under the real home."""
     saved = dict(os.environ)
     real_home = Path.home()
     with tempfile.TemporaryDirectory(prefix="gban-checkov-home-") as home:
@@ -291,6 +289,9 @@ def _isolated() -> Iterator[None]:
             os.environ["HOME"] = os.environ["USERPROFILE"] = home
             for var in [v for v in os.environ if _is_checkov_setting(v)]:
                 del os.environ[var]
+            # Checkov prunes hidden directories, .terraform and .serverless by default.
+            os.environ["CKV_IGNORED_DIRECTORIES"] = ",".join(SKIP_PATHS)
+            os.environ["CKV_IGNORE_HIDDEN_DIRECTORIES"] = "false"
             yield
         finally:
             os.environ.clear()

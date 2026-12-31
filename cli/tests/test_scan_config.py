@@ -64,13 +64,17 @@ class FakeCheckov:
             out.write_text(self.report_text)
             return 0, "", ""
         passed, failed, skipped, errors = [], [], [], []
+        # Checkov 3.4.20 prunes these directories before applying --skip-path.
+        ignored = os.environ.get("CKV_IGNORED_DIRECTORIES", "node_modules,.terraform,.serverless")
+        ignore_hidden = os.environ.get("CKV_IGNORE_HIDDEN_DIRECTORIES", "true").lower() == "true"
         for f in sorted(Path(cwd).rglob("*.tf")):
             rel = f.relative_to(cwd)
             skips = [argv[i + 1] for i, a in enumerate(argv) if a == "--skip-path"]
-            if ".git" in rel.parts or any(re.search(p, rel.as_posix()) for p in skips):
+            if any(re.search(p, rel.as_posix()) for p in skips):
                 continue
-            # checkov drops the directories this variable names and reports nothing about it.
-            if set(rel.parts) & set(os.environ.get("CKV_IGNORED_DIRECTORIES", "").split(",")):
+            if set(rel.parent.parts) & set(ignored.split(",")):
+                continue
+            if ignore_hidden and any(part.startswith(".") for part in rel.parts):
                 continue
             text = f.read_text()
             if "{{{" in text:
@@ -366,6 +370,28 @@ RUNNER_SETTINGS = {
 }
 
 
+@pytest.mark.parametrize("real", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(not scan_config.installed(),
+                                                reason="Checkov is optional")),
+])
+def test_default_directory_coverage(tmp_path, monkeypatch, real):
+    # Use a plain directory so the real scanner sees exactly these six files.
+    filename = "Dockerfile" if real else "open.tf"
+    contents = "FROM alpine:latest\n" if real else "public = true\n"
+    folders = (".hidden", ".terraform", ".serverless", "fixtures", "tests")
+    for folder in (*folders, "node_modules"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / filename).write_text(contents)
+
+    monkeypatch.setenv("CKV_IGNORED_DIRECTORIES", "fixtures")
+    monkeypatch.setenv("CKV_IGNORE_HIDDEN_DIRECTORIES", "true")
+    result = scan_config.scan(tmp_path, scan.run_process if real else FakeCheckov(), 60)
+    assert result.status == "complete"
+    assert result.files_read == 5 and result.skipped_paths == []
+    assert {f["path"] for f in result.findings} == {f"{folder}/{filename}" for folder in folders}
+
+
 def test_no_checkov_setting_of_the_runner_reaches_checkov(repo, monkeypatch):
     _commit(repo, "backend/open.tf", "public = true\n", "public")
     for name, value in RUNNER_SETTINGS.items():
@@ -379,8 +405,10 @@ def test_no_checkov_setting_of_the_runner_reaches_checkov(repo, monkeypatch):
     assert "skipped_paths" not in rec["sub_results"]
     assert [c[1] for c in fake.calls] == ["--version", "-d"]
     for env in fake.envs:
-        assert not [v for v in env if v.startswith(("CKV_", "CHECKOV_", "BC_", "PRISMA_"))]
-        assert not set(env) & set(RUNNER_SETTINGS)
+        assert {v: env[v] for v in env if scan_config._is_checkov_setting(v)} == {
+            "CKV_IGNORED_DIRECTORIES": "node_modules",
+            "CKV_IGNORE_HIDDEN_DIRECTORIES": "false",
+        }
         assert env["PATH"] == os.environ["PATH"]
     assert {name: os.environ[name] for name in RUNNER_SETTINGS} == RUNNER_SETTINGS  # put back
 
