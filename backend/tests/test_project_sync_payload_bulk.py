@@ -494,3 +494,43 @@ def test_a_contract_refusal_on_a_push_parks_the_rows_not_yet_read(db, monkeypatc
     assert {row.entity_id for row in rows} == {item.key for item in items}
     assert {row.parked_reason for row in rows} == {"contract"}
     assert {row.parked_contract for row in rows} == {"9"}
+
+
+def test_host_and_recommendations_read_in_bulk_with_the_details_gate_open(db, monkeypatch):
+    """GRPH-3445: a whole build reads the rulings and the host agents in one statement each,
+    however many questions it carries. Sabotage: read them per item and this grows by dozens."""
+    from app.models import Agent, Ruling
+    from app.services import links as links_svc
+    from app.services import rulings as rulings_svc
+
+    for name in ("holders_allowed", "triage_facts_allowed", "detail_fields_allowed"):
+        monkeypatch.setattr(payload, name, lambda db, pid: True)
+    project_id, _refs_ = _seeded(db, 2)
+
+    def questions(start, count):
+        for n in range(start, start + count):
+            agent = Agent(id=f"CORE-B{n}", project_id=project_id, number=5000 + n,
+                          label="a", capabilities={"host": f"h{n}"})
+            db.add(agent)
+            ticket = items_svc.create_item(db, project_id=project_id, title=f"t{n}",
+                                           status="in_progress")
+            wait = items_svc.create_item(db, project_id=project_id, title=f"w{n}",
+                                         status="blocked", question="Which?", options=["a"])
+            links_svc.create_link(db, a=ticket.id, b=wait.id, type_="dependency",
+                                  project_id=project_id)
+            ticket.claimed_by = agent.id
+            db.add(Ruling(project_id=project_id, item_id=wait.id, kind="recommend",
+                          question_version=rulings_svc.question_version(wait), option="a",
+                          reason="r", nothing_recorded="n"))
+        db.commit()
+
+    questions(0, 2)
+    _fresh(db)
+    small = _statements(lambda: payload.backfill(db, project_id))
+    questions(2, 40)
+    _fresh(db)
+    large = _statements(lambda: payload.backfill(db, project_id))
+    assert len(large) <= len(small) + 2, (len(small), len(large))
+    got = {r["body"].get("host") for r in payload.backfill(db, project_id)}
+    assert {"h0", "h1"} <= got
+    assert sum(1 for s in large if "FROM rulings" in s) == 1
