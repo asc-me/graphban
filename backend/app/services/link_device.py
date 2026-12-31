@@ -336,11 +336,16 @@ def project_view(mapping: SyncProject | None) -> dict:
     ``GET /api/sync/projects``."""
     from app.services.project_sync_flush import rate_limit_hold
 
+    from app.services import project_sync_lifecycle as lifecycle
+
     if mapping is None:
         return {"mapped": False, "cloud_project_id": None, "cloud_project_tag": None,
                 "last_push_at": None,
                 "last_push_result": None, "last_push_reason": None,
-                "held_by": None, "rate_limit": None, "share_details": False}
+                "held_by": None, "rate_limit": None, "share_details": False,
+                # GRPH-3448: the Settings row a non-admin reads from status, not from
+                # the admin-only project list.
+                "effective_sync": None, "share_details_unconfirmed": False}
     rate_limit = rate_limit_hold(mapping)
     return {"mapped": True, "cloud_project_id": mapping.cloud_project_id,
             "cloud_project_tag": mapping.cloud_project_tag or "",
@@ -348,4 +353,9 @@ def project_view(mapping: SyncProject | None) -> dict:
             "last_push_reason": mapping.last_push_reason,
             "held_by": "rate_limit" if rate_limit else None, "rate_limit": rate_limit,
             # GRPH-3438: read-only here, so a project owner who may not change it sees it.
-            "share_details": bool(mapping.share_details)}
+            "share_details": bool(mapping.share_details),
+            # GRPH-3448: same facts the admin list returns, so Settings can draw the
+            # sharing row when GET /api/sync/projects is 403.
+            "effective_sync": lifecycle.effective_sync(mapping),
+            "share_details_unconfirmed": bool(
+                not mapping.share_details and mapping.reported_detail_sharing == "on")}

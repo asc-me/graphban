@@ -507,3 +507,9 @@ def test_unconfirmed_sharing_off_is_returned_with_the_project_row(client, auth, 
     got = {r["project_id"]: r["share_details_unconfirmed"] for r in body["local"]
            if r["project_id"] in ("core", "web", "infra")}
     assert got == {"core": True, "web": False, "infra": False}
+    # Status is the read a non-admin can make; the same facts have to be on it.
+    status = {p["project_id"]: p for p in client.get("/api/sync/status", headers=auth).json()["projects"]}
+    assert status["core"]["share_details_unconfirmed"] is True
+    assert status["web"]["share_details_unconfirmed"] is False
+    assert status["infra"]["share_details_unconfirmed"] is False
+    assert status["core"]["effective_sync"] in ("full", "summaries")

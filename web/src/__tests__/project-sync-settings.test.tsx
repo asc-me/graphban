@@ -280,13 +280,27 @@ describe("Settings → Sync: sharing switch (GRPH-3448)", () => {
   });
 
   it("a non-admin sees the value and no working control", async () => {
-    api.syncStatus.mockResolvedValue({ ...status(true), can_link: false });
-    withLocal({ effective_sync: "full", share_details: true });
+    // Live Settings: GET /api/sync/projects is 403 for a non-admin. The row
+    // has to come from status, which already carries the sharing value.
+    api.syncStatus.mockResolvedValue({
+      ...status(true),
+      can_link: false,
+      projects: [{
+        ...status(true).projects[0],
+        share_details: true, effective_sync: "full", share_details_unconfirmed: false,
+      }],
+    });
+    const refused = new Error("only an admin of this box can map projects of it to a cloud org");
+    (refused as Error & { status: number }).status = 403;
+    api.syncCloudProjects.mockRejectedValue(refused);
     renderPanel();
     const card = await screen.findByTestId("project-sync");
     const sw = await within(card).findByRole("switch", { name: SWITCH });
     expect(sw).toBeChecked();
     expect(sw).toBeDisabled();
-    expect(within(card).getByTestId("share-details-readonly")).toBeInTheDocument();
+    expect(within(card).getByTestId("share-details-readonly")).toHaveTextContent(
+      "Only a server admin can change this.",
+    );
+    expect(screen.queryByText("Project sync was not read.")).not.toBeInTheDocument();
   });
 });

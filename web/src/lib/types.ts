@@ -1798,6 +1798,12 @@ export interface SyncProjectState {
   pending: number;
   last_synced_at: string | null;
   status: SyncProjectStatus;
+  /** GRPH-3438: the sharing setting, readable by a project owner who cannot change it. */
+  share_details?: boolean;
+  /** GRPH-3448: sharing is off here but the console last stored `on`. */
+  share_details_unconfirmed?: boolean;
+  /** What is sent: `full` only when this server and the console both chose full sync. */
+  effective_sync?: "full" | "summaries" | null;
 }
 
 export interface SyncBundle {
