@@ -38,6 +38,9 @@ class _Server:
                       for n, item in enumerate(ITEMS, 1)}
         self.posts: list[dict] = []
         self.allowed = frozenset()
+        # Rows added after the child has registered, and ids left off the roster.
+        self.extra_agents: list[dict] = []
+        self.omit_agents: set[str] = set()
 
     def post_observation(self, **payload):
         self.posts.append(payload)
@@ -58,10 +61,14 @@ class _Server:
         agents = [{
             "id": f"A-{n}", "state": "offline", "worktree": self.worktree,
             "registered_at": stamp,
+            # The seat this child redeemed for that item. A row on this path with
+            # a different delegation is another agent (GRPH-3576).
+            "delegation_id": f"dlg-{n}", "enrolment_id": f"seat-{n}",
             "holdings": [{"id": item, "hold": "build"} for item, row in self.items.items()
                          if row["claimed_by"] == f"A-{n}"
                          and row["status"] == "in_progress"],
-        } for n in range(1, len(ITEMS) + 1)]
+        } for n in range(1, len(ITEMS) + 1) if f"A-{n}" not in self.omit_agents]
+        agents.extend(self.extra_agents)
         return {"agents": agents, "requeued": requeued,
                 "presence_ttl_seconds": 150, "heartbeat_interval_seconds": 50}
 
@@ -77,7 +84,9 @@ class _Server:
                 if row["status"] == "in_progress"}
 
 
-def _child(tmp_path: Path, batch: tuple = tuple((i, "") for i in ITEMS)) -> Child:
+def _child(tmp_path: Path, batch: tuple | None = None) -> Child:
+    if batch is None:
+        batch = tuple((item, f"dlg-{n}") for n, item in enumerate(ITEMS, 1))
     child = Child(
         adapter="fake", worktree=tmp_path, branch="gb/obs", base="",
         seat_path=tmp_path / "seat.json", process=_Proc(),
@@ -103,15 +112,38 @@ def test_all_three_batch_items_outlive_the_lease(tmp_path: Path):
     assert server.held() == {"GRPH-1": "A-1", "GRPH-2": "A-2", "GRPH-3": "A-3"}
 
 
-def test_an_item_in_review_or_held_by_another_agent_is_not_extended(tmp_path: Path):
+def test_an_item_in_review_or_held_by_another_agent_is_not_extended(tmp_path: Path, monkeypatch):
+    events: list[tuple] = []
+    monkeypatch.setattr(observe, "emit", lambda name, **kw: events.append((name, kw)))
     server, child = _Server(tmp_path), _child(tmp_path)
     _tick(server, child)
     server.items["GRPH-1"]["status"] = "review"
     server.items["GRPH-2"]["claimed_by"] = "B-9"
+    # A different seat, registered on this child's worktree after it started, now holding
+    # GRPH-2. Same path and a fresh stamp used to count as this child.
+    server.extra_agents.append({
+        "id": "B-9", "state": "offline", "worktree": server.worktree,
+        "registered_at": datetime.now(timezone.utc).isoformat(),
+        "delegation_id": "dlg-other", "enrolment_id": "seat-other",
+        "holdings": [{"id": "GRPH-2", "hold": "build"}],
+    })
     _tick(server, child)
     server.posts.clear()
     _tick(server, child)
-    assert [p["item_id"] for p in server.posts] == ["GRPH-3"]
+    assert [(p["item_id"], p["agent_id"]) for p in server.posts] == [("GRPH-3", "A-3")]
+    said = [kw["item"] for name, kw in events if name == "batch_item_requeued_live_child"]
+    assert said == ["GRPH-2"]
+
+
+def test_a_batch_mate_that_registers_after_the_first_tick_is_kept(tmp_path: Path):
+    server, child = _Server(tmp_path), _child(tmp_path)
+    server.omit_agents.add("A-1")
+    _tick(server, child)
+    server.omit_agents.clear()
+    server.posts.clear()
+    _tick(server, child)
+    _tick(server, child)
+    assert ("GRPH-1", "A-1") in {(p["item_id"], p["agent_id"]) for p in server.posts}
 
 
 def test_posts_stop_for_every_item_when_the_process_exits(tmp_path: Path):
