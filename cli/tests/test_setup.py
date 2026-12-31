@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import tomllib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -835,6 +836,70 @@ def test_every_route_setup_calls_is_documented(tmp_path, wired, monkeypatch):
     assert seen, "setup made no HTTP call"
     for path in seen:
         assert f"`{path}`" in reference, f"{path} is not in docs/api-reference.md"
+
+
+# ---- a key that stops with an older sign-in (GRPH-3587) -----------------------------------------
+
+class Owned(Server):
+    """`gb_sk_old` is owned by sign-in `ses_old`, described by `signin`."""
+
+    def __init__(self, signin, **kwargs):
+        super().__init__(issued={"gb_sk_old"}, **kwargs)
+        self.signin = signin
+
+    def call(self, method, path, body=None):
+        if path == "/api/auth/sessions":
+            if isinstance(self.signin, Exception):
+                raise self.signin
+            return [{"id": "ses_old", **self.signin}]
+        if method == "GET" and path == "/api/api-keys":
+            return [{"prefix": "gb_sk_old"[:10], "revoked": False, "unowned": False,
+                     "owner_kind": "session", "owner_id": "ses_old",
+                     "session_id": "ses_old"}]
+        return super().call(method, path, body)
+
+
+def _signin(days, *, kind="browser", current=False):
+    end = datetime.now(timezone.utc) + timedelta(days=days)
+    return {"kind": kind, "current": current, "ends_at": end.isoformat()}
+
+
+def _setup_with_old_key(tmp_path, wired, signin):
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    home.write_text(json.dumps({"projects": {str(repo.resolve()): {
+        "mcpServers": {"graphban": _ledger_entry("gb_sk_old")}}}}), encoding="utf-8")
+    server = Owned(signin)
+    lines, _, made = _run(server, repo, home, wired=wired)
+    return server, lines, made
+
+
+def test_a_key_of_another_browser_sign_in_ending_soon_is_replaced(tmp_path, wired):
+    server, lines, made = _setup_with_old_key(tmp_path, wired, _signin(13))
+
+    assert len(server.minted) == 1
+    assert made.get("reused") is not True
+    assert any("earlier browser sign-in that ends on" in l["detail"] for l in lines)
+    assert "gb_sk_old" not in (tmp_path / ".claude.json").read_text()
+
+
+@pytest.mark.parametrize("signin", [
+    _signin(15), _signin(3, current=True), {"kind": "cli", "current": False, "ends_at": None},
+], ids=["ends-later", "current-sign-in", "cli-sign-in"])
+def test_a_key_that_does_not_stop_soon_is_reused(tmp_path, wired, signin):
+    server, _, made = _setup_with_old_key(tmp_path, wired, signin)
+
+    assert server.minted == []
+    assert made.get("reused") is True
+
+
+def test_an_unreadable_sign_in_keeps_the_key_and_says_why(tmp_path, wired):
+    server, lines, made = _setup_with_old_key(tmp_path, wired, Refused(404, "no such route", ""))
+
+    assert server.minted == []
+    assert made.get("reused") is True
+    assert any("could not be checked" in l["detail"] and "no such route" in l["detail"]
+               for l in lines)
 
 
 # ---- the skill ----------------------------------------------------------------------------------
