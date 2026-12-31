@@ -1111,9 +1111,10 @@ rule shipped (`items.kind_exempt`, set once by migration `0365`), including when
 and released later. The other is a task returning to `next` from `in_progress` or `review`: a
 release or a bounce of work somebody took, which the claim paths can take straight from
 `backlog`. A release that happens with nobody there to name a type does not refuse and does
-not guess: a new task with no type whose blocker clears (the item it named is done, the wait
-it depended on is answered, its blocking fix is done, `POST /api/items/{id}/unblock`, a
-dropped claim on a blocked task) goes to `backlog` and not `next`, with an evidence note that
+not guess: a new task with no type whose blocker clears (the item it named is done, every
+dependency of a task its links alone were holding is on the base, the wait it depended on is
+answered, its blocking fix is done, `POST /api/items/{id}/unblock`, a dropped claim on a
+blocked task) goes to `backlog` and not `next`, with an evidence note that
 says a type is missing and names the four choices. The reply's `status` is `backlog`. A task
 with a type, and a task that was past `backlog` when the rule shipped, go to `next` as before.
 gbfleet's drain pass that clears a stale blocker (`clear_stale_blockers`, and the

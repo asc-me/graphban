@@ -6917,7 +6917,15 @@ def release_dependency_only_block(db: Session, item: Item) -> bool:
         "kind": "note",
         "detail": f"unblocked: every dependency done ({', '.join(d.key for d in deps)})",
     }])
-    item.status = "in_progress" if _hold_live(item) else "next"
+    if _hold_live(item):
+        item.status = "in_progress"
+    else:
+        # GRPH-3485. As in `clear_satisfied_blocker`: nobody is here to name a type, so a
+        # new task with none goes to backlog and says why. Its type is not guessed.
+        landing = next_or_held(item)
+        if landing != "next":
+            item.evidence = append_evidence(item.evidence, [held_note()])
+        item.status = landing
     db.commit()
     db.refresh(item)
     return True

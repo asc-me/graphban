@@ -400,6 +400,62 @@ def test_a_finished_dependency_leaves_a_new_task_with_no_type_in_backlog(db):
     assert (moved.status, moved.kind) == ("next", "chore")
 
 
+def _blocked_by_links_only(db, task, dep):
+    """`blocked` with no blocker text, held by a dependency link alone (GRPH-3552)."""
+    from app.services import links as links_svc
+
+    links_svc.create_link(db, a=task.id, b=dep.id, type_="dependency", project_id="core")
+    row = db.get(Item, task.id)
+    row.status, row.blocker = "blocked", ""
+    db.commit()
+
+
+@pytest.mark.kind_gate
+def test_a_task_held_only_by_its_links_is_left_in_backlog_with_no_type(db):
+    """GRPH-3552's release has no blocker text to clear, so it does not go through
+    `clear_satisfied_blocker`. It is the same move to `next` with nobody there to name a
+    type, so it holds a new task with none in backlog the same way."""
+    dep = items_svc.create_item(db, title="Dep links", project_id="core", kind="feature")
+    task = _new_untyped(db, "New, links only")
+    typed = items_svc.create_item(db, title="Typed, links only", project_id="core",
+                                  kind="performance")
+    older = _older(db, "Older, links only", "backlog")
+    for waiting in (task, typed, older):
+        _blocked_by_links_only(db, waiting, dep)
+    dep.status = "done"
+    db.commit()
+    released = items_svc.release_when_named_blockers_done(db, dep)
+    assert set(released) == {task.id, typed.id, older.id}
+    # The new task with no type: released from blocked, left in backlog, and told why.
+    assert _state(db, task) == ("backlog", "", "")
+    assert f"unblocked: every dependency done ({dep.key})" in _notes(db, task)
+    assert "left in backlog, not next" in _notes(db, task)
+    assert "feature, fix, performance, chore" in _notes(db, task)
+    # A task with a type, and one that was past backlog when this shipped, go to next.
+    assert _state(db, typed) == ("next", "", "performance")
+    assert _state(db, older) == ("next", "", "")
+    assert "left in backlog" not in _notes(db, typed) + _notes(db, older)
+    # Naming the type is all the held task needs.
+    moved = items_svc.update_item(db, task.id, status="next", kind="chore")
+    assert (moved.status, moved.kind) == ("next", "chore")
+
+
+@pytest.mark.kind_gate
+def test_a_task_held_only_by_its_links_stays_in_progress_while_its_holder_is_live(db):
+    from app.models import utcnow
+
+    dep = items_svc.create_item(db, title="Dep links 2", project_id="core", kind="feature")
+    task = _new_untyped(db, "New, links only, held")
+    _blocked_by_links_only(db, task, dep)
+    row = db.get(Item, task.id)
+    row.claimed_by, row.claimed_at = "GRPH-A1", utcnow()
+    dep.status = "done"
+    db.commit()
+    assert items_svc.release_dependency_only_block(db, db.get(Item, task.id)) is True
+    assert _state(db, task) == ("in_progress", "", "")
+    assert "left in backlog" not in _notes(db, task)
+
+
 @pytest.mark.kind_gate
 def test_a_held_task_whose_holder_is_live_stays_in_progress_on_release(db):
     """The live-lease branch of the automatic release is not the move to `next`."""
