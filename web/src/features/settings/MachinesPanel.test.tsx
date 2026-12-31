@@ -463,7 +463,7 @@ describe("Settings → Sessions (GRPH-P137, GRPH-2719)", () => {
     expect(cell).toHaveTextContent(`1 key ends with it on ${new Date(ends).toLocaleDateString()}`);
     expect(cell).toHaveTextContent("Needs attention: ends within 14 days.");
     expect(cell).toHaveTextContent("Sign in again and run gban setup on that machine for a new key.");
-    expect(cell).toHaveTextContent("sign out this session first");
+    expect(cell).not.toHaveTextContent("sign out this session first");
   });
 
   it("a sign-in that already ended does not say its keys are still to end (GRPH-3584)", async () => {
