@@ -46,10 +46,12 @@ function storedTab(): SideTab {
 /**
  * The Live side panel (GRPH-2941, GRPH-3524, PRD GRPH-P164 "Ask and Stream tabs"): the filter's
  * alerts in their own scrolling area, then Ask Graphban and Stream as two tabs sharing one
- * space below them. The alerts scroll on their own so both tabs stay on screen in a short
- * window; the selected tab is remembered, and the chat stays mounted so text typed in it
- * survives a trip to Stream and back. Clicking a ticket in a room selects Stream filtered to
- * that ticket, and "Show everything" clears the filter.
+ * space below them. Alerts take at most half the panel when they are long, and only their own
+ * height when they are short, so the spare room goes to the tabs. The chat and the stream fill
+ * that tab area and scroll inside it; the tab row does not move when the tab changes. The
+ * selected tab is remembered, and the chat stays mounted so text typed in it survives a trip
+ * to Stream and back. Clicking a ticket in a room selects Stream filtered to that ticket, and
+ * "Show everything" clears the filter.
  */
 export function SidePanel({
   rooms,
@@ -116,9 +118,14 @@ export function SidePanel({
   return (
     <aside
       aria-label="Side panel"
-      className="flex flex-col gap-4 lg:sticky lg:top-4 lg:h-[calc(100vh-10rem)]"
+      className="flex flex-col gap-4 lg:sticky lg:top-4 lg:h-[calc(100vh-10rem)] lg:max-h-[calc(100vh-10rem)] lg:min-h-0"
     >
-      <div data-testid="side-panel-alerts" className="overflow-y-auto lg:min-h-0 lg:flex-1">
+      {/* Long alerts stop at half the panel and scroll. Short alerts stay their own height
+          so the unused part of that half goes to the tabs (GRPH-3524). */}
+      <div
+        data-testid="side-panel-alerts"
+        className="overflow-y-auto lg:max-h-[50%] lg:min-h-0 lg:shrink-0"
+      >
         <AlertsList
           rooms={rooms}
           alerts={alerts}
@@ -130,11 +137,11 @@ export function SidePanel({
           onShowRoom={onShowRoom}
         />
       </div>
-      <div className="flex flex-none flex-col">
+      <div className="flex min-h-0 flex-col lg:flex-1">
         <div
           role="tablist"
           aria-label="Side panel views"
-          className="flex flex-none items-center gap-4 border-b border-line px-1"
+          className="flex flex-none items-center gap-2"
         >
           {TABS.map((t) => (
             <button
@@ -152,65 +159,68 @@ export function SidePanel({
               onKeyDown={(e) => onTabKeyDown(e, t.id)}
               className={
                 tab === t.id
-                  ? "-mb-px border-b-2 border-accent px-1 pb-1.5 text-body font-medium text-fg"
-                  : "-mb-px border-b-2 border-transparent px-1 pb-1.5 text-body text-muted hover:text-fg-2"
+                  ? "rounded-lg border border-control bg-surface-3 px-2.5 py-1 text-body font-medium text-fg"
+                  : "px-2.5 py-1 text-body text-muted hover:text-fg-2"
               }
             >
               {t.label}
             </button>
           ))}
         </div>
-        <div
-          role="tabpanel"
-          id="live-side-panel-ask"
-          aria-labelledby="live-side-tab-ask"
-          hidden={tab !== "ask"}
-          className="pt-3"
-        >
-          <section
-            aria-label="Chat"
-            className="h-96 overflow-hidden rounded-[11px] border border-line-2 bg-surface-2"
+        <div className="mt-3 flex min-h-0 flex-1 flex-col">
+          <div
+            role="tabpanel"
+            id="live-side-panel-ask"
+            aria-labelledby="live-side-tab-ask"
+            hidden={tab !== "ask"}
+            className="min-h-0 flex-1"
           >
-            <AgentChat
-              projectId={projectId}
-              scope={
-                filterLabel
-                  ? {
-                      label: filterLabel,
-                      outside: outsideNeedsPerson(rooms, alerts),
-                    }
-                  : undefined
-              }
-            />
-          </section>
-        </div>
-        <div
-          role="tabpanel"
-          id="live-side-panel-stream"
-          aria-labelledby="live-side-tab-stream"
-          hidden={tab !== "stream"}
-          className="pt-3"
-        >
-          <section
-            aria-label="Stream"
-            className="rounded-[11px] border border-line-2 bg-surface-2 p-3.5"
-          >
-            <h2 className="text-[13px] font-semibold">Stream</h2>
-            <p className="mt-0.5 text-[11.5px] text-muted">
-              Agent, tool, ticket and time. Click a ticket id to narrow it.
-            </p>
-            <div className="mt-2">
-              <LiveStreamPanel
-                feed={feed}
-                servedAt={servedAt}
-                trackerTo={trackerTo}
-                focusId={null}
-                focusLabel={null}
-                ticket={ticket}
-                onClearTicket={onClearTicket}
+            <section
+              aria-label="Chat"
+              className="flex h-full min-h-0 flex-col overflow-hidden rounded-[11px] border border-line-2 bg-surface-2"
+            >
+              <AgentChat
+                projectId={projectId}
+                scope={
+                  filterLabel
+                    ? {
+                        label: filterLabel,
+                        outside: outsideNeedsPerson(rooms, alerts),
+                      }
+                    : undefined
+                }
               />
-            </div>
-          </section>
+            </section>
+          </div>
+          <div
+            role="tabpanel"
+            id="live-side-panel-stream"
+            aria-labelledby="live-side-tab-stream"
+            hidden={tab !== "stream"}
+            className="min-h-0 flex-1"
+          >
+            <section
+              aria-label="Stream"
+              className="flex h-full min-h-0 flex-col overflow-hidden rounded-[11px] border border-line-2 bg-surface-2 p-3.5"
+            >
+              <h2 className="shrink-0 text-[13px] font-semibold">Stream</h2>
+              <p className="mt-0.5 shrink-0 text-[11.5px] text-muted">
+                Agent, tool, ticket and time. Click a ticket id to narrow it.
+              </p>
+              <div className="mt-2 flex min-h-0 flex-1 flex-col">
+                <LiveStreamPanel
+                  feed={feed}
+                  servedAt={servedAt}
+                  trackerTo={trackerTo}
+                  focusId={null}
+                  focusLabel={null}
+                  ticket={ticket}
+                  onClearTicket={onClearTicket}
+                  fill
+                />
+              </div>
+            </section>
+          </div>
         </div>
       </div>
     </aside>

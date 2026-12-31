@@ -171,6 +171,31 @@ describe("Live side panel (GRPH-2941)", () => {
     expect(screen.getByRole("tab", { name: "Ask Graphban" })).toHaveAttribute("aria-selected", "false");
   });
 
+  it("the selected tab is a filled control and the other is plain text", async () => {
+    renderLive();
+    const ask = await screen.findByRole("tab", { name: "Ask Graphban" });
+    const streamTab = screen.getByRole("tab", { name: "Stream" });
+    expect(ask.className).toContain("border-control");
+    expect(ask.className).toContain("rounded-lg");
+    expect(ask.className).toContain("bg-surface-3");
+    expect(ask.className).not.toMatch(/border-line/);
+    expect(ask.className).not.toContain("border-b");
+    expect(streamTab.className).not.toMatch(/\bborder/);
+  });
+
+  it("the chat and the stream fill the tab area instead of a fixed height", async () => {
+    feed.rows = [row(1, "CORE-1")];
+    renderLive();
+    const chat = await screen.findByRole("region", { name: "Chat" });
+    expect(chat.className).not.toContain("h-96");
+    expect(chat.className).toContain("h-full");
+    expect(screen.getByTestId("side-panel-alerts").className).toContain("lg:max-h-[50%]");
+    fireEvent.click(screen.getByRole("tab", { name: "Stream" }));
+    const list = await screen.findByRole("list", { name: "stream" });
+    expect(list.className).not.toContain("max-h-64");
+    expect(list.className).toContain("flex-1");
+  });
+
   it("the tabs move with the arrow keys and report the selected tab", async () => {
     const user = userEvent.setup();
     renderLive();
