@@ -3,7 +3,9 @@ project"): what the whole-server watcher does with `/api/arbiter/wanted` and `/s
 
 Sabotage: make `cycle` record a 409 as `failed_to_start` and `test_a_409_*` fails; drop the
 `view.record(... failed_to_start ...)` after a failed spawn and `test_a_spawn_that_fails_*`
-fails; drop the `STOP_RULES` break and `test_the_limit_*` fails.
+fails; drop the `STOP_RULES` break and `test_the_limit_*` fails; pass `search=False` instead of
+`row.get("standards") is True` and `test_two_projects_*` fails; drop `_report_start` after spawn
+and the same test's `started_reports` assertion fails.
 """
 from __future__ import annotations
 
@@ -21,6 +23,11 @@ from gbfleet.client import Graphban
 WATCHER_KEY = "gbk_watcher_SECRET_0123456789"
 CHILD = ("import json,os,sys;"
          "open(sys.argv[1]+'.seen','w').write(json.dumps({'env':dict(os.environ),'argv':sys.argv}))")
+# Default child (no template): dump argv so the grant (`--allowedTools`) and `-p` prompt are
+# both on the command line the process actually received.
+DUMP = ("import json,sys,pathlib;"
+        "p=pathlib.Path(sys.argv[sys.argv.index('--mcp-config')+1]);"
+        "p.with_suffix(p.suffix+'.seen').write_text(json.dumps(sys.argv))")
 
 
 @pytest.fixture(autouse=True)
@@ -38,6 +45,7 @@ class Server:
                       "standards": s} for q, p, s in questions]
         self.limit, self.model = limit, model
         self.running, self.starts, self.tries, self.reports = [], [], [], []
+        self.started_reports = []
         self.status = {}
 
     def handle(self, req: httpx.Request) -> httpx.Response:
@@ -61,6 +69,11 @@ class Server:
                 "model": self.model, "seat_id": "seat-" + body["question"],
                 "enrolment_code": "CODE-1", "key": "gbk_child_" + body["question"]})
         if path == "/api/arbiter/tries":
+            if body["ended"] == "started":
+                # GRPH-3351: a start is working, not a try — it costs the question nothing.
+                self.started_reports.append(body)
+                return httpx.Response(200, json={"try": None, "working": {
+                    "question_version": body.get("question_version")}})
             self.tries.append(body)
             if body["ended"] in ("exited", "timed_out", "failed_to_start") \
                     and body["wait"] in self.running:
@@ -93,18 +106,34 @@ def _wait(tmp_path, waits):
     raise AssertionError("child did not run")
 
 
+def _grant(argv):
+    allowed = argv[argv.index("--allowedTools") + 1].split(",")
+    denied = argv[argv.index("--disallowedTools") + 1].split(",")
+    return allowed, denied
+
+
 def test_two_projects_each_get_a_child_with_that_projects_standards(tmp_path):
     server = Server([("GRPH-1", "a", True), ("GRPH-2", "b", False)])
-    cycle, _ = _go(server, tmp_path)
+    cycle, _ = _go(server, tmp_path, template=[],
+                   command_for=lambda lane, b: [sys.executable, "-c", DUMP])
     started, model = cycle()
     assert started == ["GRPH-1", "GRPH-2"] and model == "claude:opus"
     _wait(tmp_path, started)
     assert server.starts[0]["harness"] == "claude" and server.starts[0]["model"] == "opus"
     assert server.reports[0]["machine"] == "m1"
-    # `standards` reaches the child's argv only through the grant: the flag differs by project.
-    one = json.loads((tmp_path / "GRPH-1.mcp.json.seen").read_text())
     assert "gbk_child_GRPH-1" in (tmp_path / "GRPH-1.mcp.json").read_text()
-    assert one["env"].get("PATH")
+    # The child's argv is `arbiter_argv(..., search=)` for that project's standards value.
+    on = json.loads((tmp_path / "GRPH-1.mcp.json.seen").read_text())
+    off = json.loads((tmp_path / "GRPH-2.mcp.json.seen").read_text())
+    on_allowed, on_denied = _grant(on)
+    off_allowed, off_denied = _grant(off)
+    assert "WebSearch" in on_allowed
+    assert "WebFetch" in on_denied and "WebSearch" not in on_denied
+    assert watcher.ARBITER_SEARCH_PROMPT in on[-1]
+    assert "WebSearch" not in off_allowed
+    assert {"WebSearch", "WebFetch"} <= set(off_denied)
+    assert watcher.ARBITER_SEARCH_PROMPT not in off[-1]
+    assert [r["wait"] for r in server.started_reports] == ["GRPH-1", "GRPH-2"]
 
 
 def test_the_limit_stops_a_third_child_until_one_ends(tmp_path):
@@ -125,7 +154,8 @@ def test_a_409_uses_no_try_and_starts_no_child(tmp_path):
     server = Server([("GRPH-1", "a", False)], limit=0)
     cycle, lines = _go(server, tmp_path)
     assert cycle()[0] == []
-    assert server.tries == [] and not list(tmp_path.glob("*.arbiter"))
+    assert server.tries == [] and server.started_reports == []
+    assert not list(tmp_path.glob("*.arbiter"))
     assert any("not now" in x for x in lines)
 
 
@@ -135,6 +165,7 @@ def test_a_spawn_that_fails_is_recorded_in_the_same_cycle(tmp_path):
     assert cycle()[0] == []
     assert [t["ended"] for t in server.tries] == ["failed_to_start"]
     assert server.tries[0]["seat"] == "seat-GRPH-1"
+    assert server.started_reports == []
 
 
 def test_the_watchers_key_is_nowhere_in_the_child(tmp_path):
@@ -177,17 +208,23 @@ def test_a_restarted_watcher_still_records_the_endings(tmp_path):
     assert [t["wait"] for t in server.tries] == ["GRPH-1"]
 
 
-@pytest.mark.parametrize("extra", [["--project", "p1"], ["--model", "opus"],
-                                   ["--adapter", "claude:opus"]])
-def test_the_flag_combinations_are_refused(extra, capsys, monkeypatch):
+@pytest.mark.parametrize("extra,reason", [
+    (["--project", "p1"], "--all-projects and --project cannot be combined"),
+    (["--model", "opus"], "takes the arbiter model from the server"),
+    (["--adapter", "claude:opus"], "takes the arbiter model from the server"),
+])
+def test_the_flag_combinations_are_refused(extra, reason, capsys, monkeypatch):
     monkeypatch.setenv("GBFLEET_API_KEY", WATCHER_KEY)
     argv = ["until", "--server", "http://gb.invalid", "--adapter", "claude", "--on",
             "ruling-wanted", "--all-projects", *extra]
     code = main(argv)
+    err = capsys.readouterr().err
     assert code == 2
+    assert reason in err
 
 
-def test_all_projects_with_another_event_is_refused(monkeypatch):
+def test_all_projects_with_another_event_is_refused(capsys, monkeypatch):
     monkeypatch.setenv("GBFLEET_API_KEY", WATCHER_KEY)
     assert main(["until", "--server", "http://gb.invalid", "--adapter", "claude", "--on",
                  "stuck", "--all-projects"]) == 2
+    assert "--all-projects applies only to --on ruling-wanted" in capsys.readouterr().err

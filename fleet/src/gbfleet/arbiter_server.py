@@ -140,6 +140,9 @@ def cycle(client: Graphban, view: ServerArbiterView, *, directory: Path, server:
             except (OSError, ToolFailed, ObservationRefused) as why:
                 log(f"watcher: {wait}'s failed start was not recorded: {why}")
             continue
+        # POST /starts writes an ArbiterStart row for the running limit; `working_state`
+        # still reads `decision.arbiter_working`, which only `ended=started` sets (GRPH-3351).
+        watcher_mod._report_start(view, directory, wait, version, log)
         log(f"watcher: {wait} started arbiter try {n}")
         started.append(wait)
     return started, model or last_model
