@@ -1,14 +1,14 @@
 import { useState } from "react";
 
-import { HandOff } from "@/components/kit/HandOff";
 import { STAGE_LABEL } from "@/components/kit/StageStrip";
-import { TicketChip } from "@/components/kit/TicketChip";
 import { formatCount } from "@/lib/format";
 import { LIVE_STAGES, type LiveRoom } from "@/lib/types";
 import { cn } from "@/lib/cn";
 
-import { QueueStatus, RoomQueues } from "./RoomQueues";
+import { RoomQueues } from "./RoomQueues";
 import { StageCells } from "./StageCells";
+import { Stations } from "./Stations";
+import { TicketPill } from "./TicketPill";
 import {
   type RoomTicket,
   roomCounts,
@@ -16,7 +16,6 @@ import {
   ticketUrgency,
   unheldMore,
   ticketsByPrd,
-  ticketFaceFill,
   ticketsByStage,
 } from "./liveUtils";
 
@@ -48,58 +47,7 @@ interface RoomProps {
   onTicket?: (ticketId: string) => void;
 }
 
-/** A ticket in a stage cell: its chip and status. A ticket at Review also draws a Hand-off,
- *  builder to reviewer — or to "no one yet" while no reviewer has claimed it (GRPH-2938).
- *  A builder off the board is the one the item records (GRPH-3119); an item that records
- *  none is undeclared, never guessed from the reviewer. */
-function Chip({ t, travel, onTicket }: { t: RoomTicket; travel: boolean; onTicket?: (id: string) => void }) {
-  return (
-    <span
-      data-testid="room-ticket"
-      data-ticket={t.id}
-      data-travel={travel ? "moving" : undefined}
-      className={cn("inline-flex flex-wrap items-center gap-1", travel && "live-travel")}
-      title={t.held ? `${t.id} · ${t.title} · ${t.holderLabel}` : `${t.id} · ${t.title} · no holder`}
-    >
-      {onTicket ? (
-        <button
-          type="button"
-          onClick={() => onTicket(t.id)}
-          aria-label={`Filter the stream to ${t.id}`}
-          className="rounded-md hover:bg-surface-3"
-        >
-          <TicketChip
-            id={t.id}
-            bounces={t.bounces}
-            face={t.held ? { vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) } : null}
-          />
-        </button>
-      ) : (
-        <TicketChip
-          id={t.id}
-          bounces={t.bounces}
-          face={t.held ? { vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) } : null}
-        />
-      )}
-      <QueueStatus t={t} />
-      {t.stage === "review" && (
-        <HandOff
-          builder={
-            t.builder
-              ? { vendor: t.builder.vendor, model: t.builder.model, name: t.builder.label }
-              : { vendor: "undeclared", model: "undeclared", name: "no builder recorded" }
-          }
-          reviewer={
-            t.reviewer
-              ? { vendor: t.reviewer.vendor, model: t.reviewer.model, name: t.reviewer.label }
-              : null
-          }
-        />
-      )}
-    </span>
-  );
-}
-
+/** One PRD lane's stage cells: each ticket is a pill at the cell of its stage. */
 function StageRow({
   tickets,
   moved,
@@ -127,7 +75,7 @@ function StageRow({
           className="flex min-h-7 min-w-0 flex-wrap content-start gap-1 px-1 py-1"
         >
           {byStage[s].map((t) => (
-            <Chip key={t.id} t={t} travel={moved.has(t.id) && !reduced} onTicket={onTicket} />
+            <TicketPill key={t.id} t={t} travel={moved.has(t.id) && !reduced} onTicket={onTicket} />
           ))}
           {unheld && unheldMore(unheld, s) > 0 && (
             <span data-testid="room-more" className="text-small text-faint">
@@ -291,7 +239,16 @@ export function Room({
       </div>
       {!collapsed &&
         (view === "stage" ? (
-          <StageRow tickets={tickets} moved={moved} reduced={reduced} onTicket={onTicket} unheld={room.unheld} />
+          <Stations
+            tickets={tickets}
+            unheld={room.unheld}
+            stages={room.board.stages}
+            doneToday={room.board.done_today?.count ?? null}
+            moved={moved}
+            reduced={reduced}
+            onOpenRoom={onOpenAlone}
+            onTicket={onTicket}
+          />
         ) : (
           <div className="mt-1 space-y-1">
             {ticketsByPrd(tickets).map((g) => (

@@ -14,9 +14,37 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import ApiKey, Event, User
-from app.services import handles
 
 logger = logging.getLogger("graphban.events")
+
+
+# Named handlers, registered by `app.event_setup` (GRPH-3596). `events` is the shared base and
+# calls these where it once imported `handles`, `project_sync_outbox` and `observations`.
+REQUIRED_HANDLERS = ("project_handle", "note_event", "on_refusal")
+_HANDLERS: dict[str, object] = {}
+
+
+class HandlerMissing(RuntimeError):
+    """A required event handler is not registered: the entry point never ran `event_setup`."""
+
+
+def register_handler(name: str, fn) -> None:
+    """Register `fn` under `name`. Registering the same function twice changes nothing."""
+    _HANDLERS[name] = fn
+
+
+def handler(name: str):
+    fn = _HANDLERS.get(name)
+    if fn is None:
+        raise HandlerMissing(
+            f"event handler {name!r} is not registered; call app.event_setup.setup() "
+            f"at this entry point before recording events")
+    return fn
+
+
+def _require_handlers() -> None:
+    for name in REQUIRED_HANDLERS:
+        handler(name)
 
 
 def _now() -> datetime:
@@ -43,6 +71,7 @@ def record(
     project_id: str | None = None,
     meta: dict | None = None,
 ) -> Event | None:
+    _require_handlers()  # outside the try: a missing handler must raise, not be swallowed
     try:
         event = Event(
             actor_type=actor_type, actor_id=actor_id, actor_label=actor_label,
@@ -53,8 +82,7 @@ def record(
         db.flush()
         # The outbox observes the same change. Flushed first so a failed capture rolls
         # back only its own savepoint and the audit row still commits (GRPH-1733).
-        from app.services import project_sync_outbox as outbox
-        outbox.note_event(
+        handler("note_event")(
             db, project_id=project_id, target_type=target_type, target_id=target_id,
             action=action, meta=meta,
         )
@@ -73,7 +101,7 @@ def record_key(db: Session, key: ApiKey, *, action: str, target_type: str = "",
     owner = db.get(User, key.user_id) if key.user_id else None
     m = dict(meta or {})
     if owner is not None:
-        m["principal"] = {"id": owner.id, "label": handles.project_handle(
+        m["principal"] = {"id": owner.id, "label": handler("project_handle")(
             db, owner, project_id or key.project_id) or owner.name}
     record(
         db, actor_type="apikey", actor_id=key.id, actor_label=key.name or key.id,
@@ -86,7 +114,7 @@ def record_user(db: Session, user: User, *, action: str, target_type: str = "",
                 target_id: str = "", project_id: str | None = None, meta: dict | None = None) -> None:
     """Record a user action from a REST route, attributed to the logged-in user."""
     record(
-        db, actor_type="user", actor_id=user.id, actor_label=handles.project_handle(db, user, project_id) or user.name,
+        db, actor_type="user", actor_id=user.id, actor_label=handler("project_handle")(db, user, project_id) or user.name,
         surface="rest", action=action, target_type=target_type, target_id=target_id,
         project_id=project_id, meta=meta,
     )
@@ -176,8 +204,7 @@ def record_refusal(db: Session, *, rule_id: str | None, surface: str, where: str
         target_id=target_id, project_id=project_id, meta=meta,
     )
     if event is not None:
-        from app.services import observations as observations_svc
-        observations_svc.on_refusal(db, event)
+        handler("on_refusal")(db, event)
 
 
 def _target_project(db: Session, target_type: str, target_id: str) -> str | None:

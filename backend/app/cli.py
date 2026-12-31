@@ -82,7 +82,9 @@ def _project(args, cfg: dict) -> str:
 
 
 def _session():
+    from app import event_setup
     from app.db import SessionLocal
+    event_setup.setup()
     return SessionLocal()
 
 

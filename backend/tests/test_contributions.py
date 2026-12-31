@@ -30,7 +30,7 @@ from app.services import contributions as contrib
 from app.services import projects
 
 _BACKEND = pathlib.Path(__file__).parents[1]
-_MIGRATION = _BACKEND / "alembic" / "versions" / "0367_repo_contributions.py"
+_MIGRATION = _BACKEND / "alembic" / "versions" / "0368_repo_contributions.py"
 
 REPO = "github.com/acme/app"
 TARGET = "github.com/upstream/project"
@@ -231,8 +231,8 @@ def test_contribution_migration_upgrade_and_downgrade_round_trip():
     _run(eng, mod.upgrade)
 
 
-def test_contribution_migration_follows_releases():
+def test_contribution_migration_follows_review_key_rule():
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory(str(_BACKEND / "alembic"))
-    assert script.get_revision("0367").down_revision == "0366"
+    assert script.get_revision("0368").down_revision == "0367"
