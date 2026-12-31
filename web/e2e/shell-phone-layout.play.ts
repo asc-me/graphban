@@ -11,8 +11,11 @@ import { LAYOUT_ORIGIN } from "./ports";
 // The first navigation pays for the Vite compile (GRPH-1812). The cap has to outlast COMPILE.
 test.describe.configure({ timeout: 180_000 });
 
+// warm-up.ts reads the union off a `name: "a" | "b"` annotation.
+const PAGES: Array<{ page_: "roadmap" | "tracker" }["page_"]> = ["roadmap", "tracker"];
+
 for (const width of [390, 375]) {
-  for (const page_ of ["roadmap", "tracker"]) {
+  for (const page_ of PAGES) {
     test(`shell does not scroll sideways at ${width}px on ${page_}`, async ({ page }) => {
       await page.setViewportSize({ width, height: 800 });
       await page.addInitScript(() => localStorage.setItem("gb.sidebar.collapsed", "0"));
