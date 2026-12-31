@@ -5,7 +5,9 @@ the spec ("Security review"). It is not spec text: recording one makes no new ve
 This module holds the "Checked and found sound" / "Not checked" lists; a review missing
 either list is refused, so "reviewed" is never read as "secure"."""
 import hashlib
+import re
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,6 +18,45 @@ from app.services import documents as docs
 
 SEVERITIES = ("critical", "high", "medium", "low")
 AUTO_FILED = ("critical", "high")
+CONFIRMATIONS = ("test", "reading", "not confirmed")
+MAX_CRITICAL_HIGH_DAYS = 90
+
+
+class NotPermitted(Exception):
+    """The caller may not end a finding this way (REST answers 403)."""
+
+
+def _utc(dt: datetime | None) -> datetime | None:
+    if dt is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _section_hashes(body: str) -> dict[str, str]:
+    """Hash of each `## ` section's text, keyed by heading ("" is the text before the first)."""
+    parts: dict[str, list[str]] = {"": []}
+    head = ""
+    for line in (body or "").splitlines():
+        m = re.match(r"^##\s+(.*?)\s*$", line)
+        if m:
+            head = m.group(1)
+            parts.setdefault(head, [])
+            continue
+        parts[head].append(line)
+    return {h: hashlib.sha256("\n".join(v).strip().encode()).hexdigest()[:16]
+            for h, v in parts.items() if h or any(x.strip() for x in v)}
+
+
+def _not_true(value) -> list[dict]:
+    out = []
+    for v in value or []:
+        if isinstance(v, str):
+            v = {"statement": v}
+        statement = str(v.get("statement") or "").strip()
+        if not statement:
+            raise errors.Validation("a statement that is not true must be quoted")
+        out.append({"statement": statement, "item_id": (v.get("item_id") or None)})
+    return out
 
 
 def _items(name: str, value) -> list[str]:
@@ -29,7 +70,9 @@ def _items(name: str, value) -> list[str]:
 
 def record_review(db: Session, *, project_id: str, slug: str, commit: str,
                   sound: list[str] | None, not_checked: list[str] | None,
-                  reviewer: str = "", findings: list[dict] | None = None) -> dict:
+                  reviewer: str = "", findings: list[dict] | None = None,
+                  model: str = "", independent: bool = False,
+                  not_true: list | None = None, decisions: list[str] | None = None) -> dict:
     slug = docs._spec_slug(slug)
     sound_items = _items("sound", sound)
     unchecked = _items("not_checked", not_checked)
@@ -42,7 +85,10 @@ def record_review(db: Session, *, project_id: str, slug: str, commit: str,
     row = SpecReview(
         id=f"SR-{uuid.uuid4().hex[:12]}", project_id=project_id, slug=slug,
         spec_version=docs.spec_label(rows[-1]), commit=commit.strip(), reviewer=reviewer,
-        sound=sound_items, not_checked=unchecked)
+        sound=sound_items, not_checked=unchecked, model=(model or "").strip(),
+        independent=bool(independent), not_true=_not_true(not_true),
+        decisions=[str(d).strip() for d in (decisions or []) if str(d).strip()],
+        section_hashes=_section_hashes(docs.body_text(rows[-1])))
     db.add(row)
     parsed = _findings(findings)
     # Flush so the review row exists before findings reference it.
@@ -57,7 +103,9 @@ def record_review(db: Session, *, project_id: str, slug: str, commit: str,
         finding = SpecFinding(
             id=f"SF-{uuid.uuid4().hex[:12]}", project_id=project_id, slug=slug,
             review_id=row.id, severity=f["severity"], summary=f["summary"],
-            details=f["details"], fingerprint=fp)
+            details=f["details"], fingerprint=fp,
+            spec_part=f["spec_part"], confirmation=f["confirmation"],
+            recommendation=f["recommendation"])
         db.add(finding)
         db.flush()
         if f["severity"] in AUTO_FILED:
@@ -80,8 +128,15 @@ def _findings(value) -> list[dict]:
         if severity not in SEVERITIES:
             raise errors.Validation(
                 f"a finding's severity is one of {', '.join(SEVERITIES)}")
+        confirmation = str(f.get("confirmation") or "not confirmed").strip().lower()
+        if confirmation not in CONFIRMATIONS:
+            raise errors.Validation(
+                f"a finding's confirmation is one of {', '.join(CONFIRMATIONS)}")
         out.append({"summary": summary, "severity": severity,
-                    "details": str(f.get("details") or "").strip()})
+                    "details": str(f.get("details") or "").strip(),
+                    "spec_part": str(f.get("spec_part") or "").strip(),
+                    "confirmation": confirmation,
+                    "recommendation": str(f.get("recommendation") or "").strip()})
     return out
 
 
@@ -115,8 +170,22 @@ def file_finding(db: Session, *, project_id: str, slug: str, finding_id: str) ->
     return finding_view(finding)
 
 
+def effective_state(f: SpecFinding, now: datetime | None = None) -> str:
+    """An accepted risk returns to open once its end date has passed."""
+    if f.state == "accepted":
+        until = _utc(f.accepted_until)
+        if until is None or until <= (now or datetime.now(timezone.utc)):
+            return "open"
+    return f.state or "open"
+
+
 def finding_view(f: SpecFinding, *, details: bool = False) -> dict:
-    out = {"id": f.id, "severity": f.severity, "summary": f.summary, "item_id": f.item_id}
+    out = {"id": f.id, "severity": f.severity, "summary": f.summary, "item_id": f.item_id,
+           "spec_part": f.spec_part, "confirmation": f.confirmation,
+           "recommendation": f.recommendation, "state": effective_state(f),
+           "fixed_by_item": f.fixed_by_item, "accepted_by": f.accepted_by,
+           "accepted_reason": f.accepted_reason,
+           "accepted_until": f.accepted_until.isoformat() if f.accepted_until else None}
     if details:
         out["details"] = f.details
     return out
@@ -130,7 +199,61 @@ def finding_details(db: Session, *, project_id: str, slug: str, finding_id: str)
     return finding_view(f, details=True)
 
 
+def set_finding_state(db: Session, *, project_id: str, slug: str, finding_id: str,
+                      state: str, actor: str, role: str | None, item_id: str = "",
+                      reason: str = "", until: datetime | None = None) -> dict:
+    """A person ends a finding: fixed (with the item), spec corrected, or risk accepted.
+
+    Accepting is for the project's owner or an admin only, never an agent, and needs a reason
+    and an end date; for a critical or high finding the end date is at most 90 days away."""
+    f = db.get(SpecFinding, finding_id)
+    if f is None or f.project_id != project_id or f.slug != docs._spec_slug(slug):
+        raise errors.NotFound(f"finding not found: {finding_id}")
+    if (actor or "").startswith(("agent:", "key:")):
+        raise NotPermitted("an agent cannot fix, correct or accept a finding: only a person does")
+    if state == "fixed":
+        if not item_id.strip():
+            raise errors.Validation("a fixed finding names the item that fixed it")
+        f.fixed_by_item = item_id.strip()
+    elif state == "corrected":
+        pass
+    elif state == "accepted":
+        if role not in ("owner", "admin"):
+            raise NotPermitted("only the project's owner or an admin accepts a risk")
+        if not reason.strip():
+            raise errors.Validation("an accepted risk needs a reason")
+        now = datetime.now(timezone.utc)
+        until = _utc(until)
+        if until is None or until <= now:
+            raise errors.Validation("an accepted risk needs an end date in the future")
+        if f.severity in AUTO_FILED and until > now + timedelta(days=MAX_CRITICAL_HIGH_DAYS):
+            raise errors.Validation(
+                f"a {f.severity} finding's end date is at most {MAX_CRITICAL_HIGH_DAYS} days away")
+        f.accepted_by, f.accepted_reason, f.accepted_until = actor, reason.strip(), until
+    else:
+        raise errors.Validation("state is one of fixed, corrected, accepted")
+    f.state = state
+    db.commit()
+    return finding_view(f)
+
+
+def _changed_sections(db: Session, project_id: str, slug: str, r: SpecReview) -> list[str]:
+    rows = docs._spec_rows(db, project_id, slug)
+    if not rows or not r.section_hashes:
+        return []
+    now = _section_hashes(docs.body_text(rows[-1]))
+    then = r.section_hashes
+    return sorted(h or "(introduction)" for h in set(now) | set(then) if now.get(h) != then.get(h))
+
+
 def _view(r: SpecReview) -> dict:
+    return {"model": r.model, "independent": bool(r.independent),
+            "not_true": list(r.not_true or []), "decisions": list(r.decisions or []),
+            "reviewed_at": r.created_at.isoformat() if r.created_at else None,
+            **_base_view(r)}
+
+
+def _base_view(r: SpecReview) -> dict:
     return {"id": r.id, "slug": r.slug, "spec_version": r.spec_version, "commit": r.commit,
             "reviewer": r.reviewer, "sound": list(r.sound), "not_checked": list(r.not_checked),
             "created_at": r.created_at.isoformat() if r.created_at else None}
@@ -152,7 +275,12 @@ def security_review(db: Session, *, project_id: str, slug: str,
     found = db.scalars(select(SpecFinding).where(
         SpecFinding.project_id == project_id, SpecFinding.slug == slug
     ).order_by(SpecFinding.created_at, SpecFinding.id)).all()
+    rows = docs._spec_rows(db, project_id, slug)
+    changed = (_changed_sections(db, project_id, slug, row)
+               if rows and docs.spec_label(rows[-1]) != row.spec_version else [])
     return {"title": "Security review", "status": "Reviewed", **_view(row),
+            "current_version": docs.spec_label(rows[-1]) if rows else row.spec_version,
+            "changed_sections": changed,
             "findings": [finding_view(f, details=include_details) for f in found]}
 
 

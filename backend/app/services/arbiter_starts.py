@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -149,3 +149,78 @@ def close(db: Session, question_id: str, version: str, *, seat: str = "", ending
             return "none"
     row.ending, row.ended_at, row.open_slot = ending, utcnow(), None
     return "closed"
+
+
+AT_LIMIT_RULE = "arbiter.at_start_limit"
+_LOCK_KEY = 0x6172626974657273  # "arbiters": one lock for the server-wide start count
+
+
+def _lock_starts(db: Session) -> None:
+    """Serialise start-limit checks across machines (Postgres). SQLite has one writer."""
+    from sqlalchemy import text
+
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LOCK_KEY})
+
+
+def open_count(db: Session) -> int:
+    return db.scalar(select(func.count()).select_from(ArbiterStart).where(
+        ArbiterStart.open_slot.is_not(None))) or 0
+
+
+def start_one(db: Session, *, user_id: str, question_ref: str, version: str, machine: str = "",
+              model: str = "", harness: str = "") -> dict:
+    """Start an arbiter on one question version in ONE transaction (GRPH-3427): check the
+    limit under a lock, make the review-only seat, the start record and the child's
+    one-question key, and commit them together. Any refusal or failure rolls all of it back,
+    so it leaves no seat, key or start behind and costs no try.
+
+    The limit (`arbiter_config.max_running`) counts every start with no ending, whichever
+    machine or watcher made it. Only this call is refused by it: a start made through
+    `POST /api/fleet/keys` by an older per-project watcher is counted and never refused."""
+    from fastapi import HTTPException
+
+    from app.errors import Refused
+    from app.models import Project
+    from app.services import fleet as fleet_svc, keys as keys_svc, rulings
+
+    try:
+        stored = keys_svc.resolve_item(db, (question_ref or "").strip())
+        question = db.get(Item, stored) if stored else None
+        if question is None:
+            raise HTTPException(404, "no such question")
+        project = db.get(Project, question.project_id)
+        if project is None or project.archived_at is not None:
+            raise Refused(409, "the question's project is archived; no arbiter key was minted",
+                          rule_id=TURNED_OFF_RULE)
+        _lock_starts(db)
+        settle(db)
+        _lock_starts(db)  # settle may have committed; the lock lasts one transaction
+        if not arbiter_config.arbiter_is_on(db, project):
+            raise Refused(409, "the arbiter is turned off for this project (or for the server "
+                          "it follows); no arbiter key was minted", rule_id=TURNED_OFF_RULE)
+        if not any(row["question_version"] == version and item.id == question.id
+                   for item, row in rulings.wanted_rows(db, [project.id])):
+            raise Refused(409, f"{question.key} at that version is no longer wanted: it changed, "
+                          "has a recommendation, is running, or is out of tries",
+                          rule_id="arbiter.not_wanted",
+                          hint="read the wanted list again")
+        limit = arbiter_config.read(db)["max_running"]
+        if open_count(db) >= limit:
+            raise Refused(409, f"{limit} arbiters are already running; no arbiter key was minted",
+                          rule_id=AT_LIMIT_RULE,
+                          hint="ask again when one has ended; no try was used")
+        seat, code = fleet_svc.issue_enrolment(
+            db, project_id=project.id, role="worker", wave="arbiter", issued_by=user_id,
+            review_only=True, commit=False)
+        row, plaintext = fleet_svc.mint_fleet_key(
+            db, user_id=user_id, project_id=project.id, role="worker", wave="arbiter",
+            label="arbiter", arbiter_seat=seat.id, question=question.key, machine=machine,
+            model=model, harness=harness, commit=False)
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    return {"seat_id": seat.id, "enrolment_code": code, "key": plaintext, "key_id": row.id,
+            "question": question.key, "question_version": version, "project_id": project.id,
+            "standards": bool(project.arbiter_standards), "expires_at": row.expires_at}
