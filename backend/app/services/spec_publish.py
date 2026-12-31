@@ -775,7 +775,7 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
         return {"published": [], "purged": [], "reason": "not linked"}
     if not console_serves_specs(cloud_url):
         raise NotServed()
-    from app.services import spec_ids
+    from app.services import spec_id_claims, spec_ids
 
     base = cloud_url.rstrip("/")
     recorded = {(r.project_id, r.prd_id): r for r in db.scalars(select(SpecPublish))}
@@ -787,7 +787,7 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
             if prd.spec_id_provisional:
                 # A provisional id is renamed from the allocator before it is pushed, so a
                 # clash never renumbers it. Still unreachable: leave it for the next sync.
-                claimed = spec_ids.claim_provisional(db, prd)
+                claimed = spec_id_claims.claim_provisional(db, prd)
                 if claimed is None:
                     continue
                 prd = claimed
@@ -912,7 +912,7 @@ def _publish_specs(db: Session, *, cloud_url: str, api_key: str) -> dict:
                 failed.append({"prd_id": prd_id, "op": "publish", "renumbered_to": renamed_to})
                 continue
             try:
-                citations = spec_ids.rewrite_prd_id(db, project.id, prd_id, renamed_to)
+                citations = spec_id_claims.rewrite_prd_id(db, project.id, prd_id, renamed_to)
             except spec_ids.SpecIdError as exc:
                 failed.append({"prd_id": prd_id, "op": "publish", "renumbered_to": renamed_to,
                                "detail": str(exc)})
