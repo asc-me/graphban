@@ -47,6 +47,16 @@ def bindings_for(nodes, values):
     return bindings
 
 
+def module_nodes(node):
+    # Follow module-level control flow without treating other functions' locals
+    # as bindings of the constants they read.
+    yield node
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from module_nodes(child)
+
+
 def unreadable(node):
     raise ValueError(f"cannot read backend waits.py line {node.lineno}: {ast.unparse(node)}")
 
@@ -104,16 +114,47 @@ def batch_values(function, nodes, values, bindings, returns):
     return writes
 
 
+def warmed_returns(nodes, bindings, returns):
+    # Only a read of the batch result can stand in for the states we read
+    # from question_states. A write, alias or replacement invalidates that.
+    cached = {
+        node.value for node in returns
+        if isinstance(node.value, ast.Subscript) and ast.unparse(node.value) == "warmed[item.id]"
+    }
+    if not cached:
+        return cached
+    allowed = set()
+    for target, value in bindings.get("warmed", {}).items():
+        if allowed or value is None or ast.unparse(value) != "db.info.get(_PRECOMPUTED_STATES)":
+            unreadable(target)
+        allowed.add(target)
+    if not allowed:
+        unreadable(next(iter(cached)))
+    allowed.update(expr.value for expr in cached)
+    for node in nodes:
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "warmed is not None and item.id in warmed":
+            allowed.update(ast.walk(node.test))
+    for node in nodes:
+        if isinstance(node, ast.Name) and node.id == "warmed" and node not in allowed:
+            unreadable(node)
+    return cached
+
+
 def question_states(source):
     module = ast.parse(source)
-    module_values = assignments(module.body)
-    constants = bindings_for(module_values.keys(), module_values)
     functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+    nodes = list(module_nodes(module))
+    constants = bindings_for(nodes, assignments(nodes))
     states = set()
     for name in ("_open_decision_state", "_state_with_deps", "question_state", "question_states"):
         if name not in functions:
             raise ValueError(f"backend waits.py no longer defines {name}")
         function = functions[name]
+        # The shared calls are safe only when the name still denotes the
+        # function whose returns we inspect below.
+        for target in constants.pop(name):
+            if target is not function:
+                unreadable(target)
         nodes = list(ast.walk(function))
         values = assignments(nodes)
         bindings = {**constants, **bindings_for(nodes, values)}
@@ -124,10 +165,10 @@ def question_states(source):
             expressions = batch_values(function, nodes, values, bindings, returns)
         else:
             expressions = [node.value for node in returns if node.value is not None]
+            if name == "question_state":
+                cached = warmed_returns(nodes, bindings, returns)
+                expressions = [expr for expr in expressions if expr not in cached]
         for expr in expressions:
-            # Only the single-item read can pass through the warmed batch result.
-            if name == "question_state" and isinstance(expr, ast.Subscript) and ast.unparse(expr) == "warmed[item.id]":
-                continue
             states.update(read_states(expr, bindings, set()))
     if not states:
         raise ValueError("backend question states read as empty")

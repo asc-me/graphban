@@ -159,6 +159,41 @@ describe("reading statuses and question states", () => {
     expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred"]);
   });
 
+  it("reads a conditional module binding of a returned constant", () => {
+    const src = decisionSource("    return CHECKING").replace(
+      'CHECKING = "checking"',
+      'CHECKING = "checking"\nif pending:\n    CHECKING = "deferred"',
+    );
+    expect(readQuestionStates(src)).toEqual(["checking", "deferred"]);
+  });
+
+  it("reports the line of an unreadable module binding of a returned constant", () => {
+    const src = decisionSource("    return CHECKING").replace(
+      'CHECKING = "checking"',
+      'CHECKING = "checking"\nif pending:\n    CHECKING, other = "deferred", 1',
+    );
+    expect(() => readQuestionStates(src)).toThrow(/cannot read.*line 3:/);
+  });
+
+  it.each([
+    'warmed[item.id] = "deferred"',
+    'warmed.update({item.id: "deferred"})',
+    "alias = warmed",
+    'warmed = {item.id: "deferred"}',
+  ])("rejects an unsafe cached return after %s", (change) => {
+    const src = decisionSource("    return CHECKING").replace(
+      "    own = _open_decision_state(item)",
+      [
+        "    warmed = db.info.get(_PRECOMPUTED_STATES)",
+        "    if warmed is not None and item.id in warmed:",
+        `        ${change}`,
+        "        return warmed[item.id]",
+        "    own = _open_decision_state(item)",
+      ].join("\n"),
+    );
+    expect(() => readQuestionStates(src)).toThrow(/cannot read.*line 10:/);
+  });
+
   it.each([
     ["tuple", '    state, y = "deferred", 1'],
     ["match", '    match d:\n        case {"s": state}: pass'],
