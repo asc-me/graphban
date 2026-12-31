@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { readdirSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
 
 /**
  * Ports and start commands for the Playwright web servers (GRPH-2179, GRPH-3541).
@@ -50,6 +52,36 @@ export const LAYOUT_PORT = portFrom(process.env.LAYOUT_PORT!, "LAYOUT_PORT");
 
 export const BENCH_ORIGIN = `http://127.0.0.1:${BENCH_PORT}`;
 export const LAYOUT_ORIGIN = `http://127.0.0.1:${LAYOUT_PORT}`;
+
+/**
+ * Vite dependency cache for one e2e server, relative to `web/`. The port is part of the name
+ * because two checkouts can link the same `node_modules`, and concurrent runs take different
+ * ports: with one shared path, a run re-optimizes `deps` under the other, whose pages then get
+ * 504 (GRPH-3543).
+ */
+export function depsCacheDir(server: "bench" | "layout", port: number): string {
+  return `node_modules/.vite-e2e/${server}-${port}`;
+}
+
+/**
+ * A run takes fresh ports, so every run leaves a cache behind (about 26 MB). Remove the ones
+ * older than a day; a younger one may belong to a run that is still going.
+ */
+export function pruneDepsCaches(root: string, now: number = Date.now()): void {
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return; // no e2e server has run on this install yet
+  }
+  for (const name of names) {
+    if (!/^(bench|layout)-\d+$/.test(name)) continue;
+    const dir = join(root, name);
+    // Another server starting now may remove the same directory first.
+    const stat = statSync(dir, { throwIfNoEntry: false });
+    if (stat && now - stat.mtimeMs > 24 * 60 * 60 * 1000) rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 /** `node <vite bin>` for one e2e vite config; relative to `web/`, playwright's cwd. */
 export function viteCommand(config: string, port: number): string {
