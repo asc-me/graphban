@@ -735,6 +735,10 @@ def backend_history(repo: pathlib.Path, *, limit: int = 150, test_map: dict | No
     backend_median = (backend_selected_counts[len(backend_selected_counts) // 2]
                       if backend_selected_counts else 0)
     return {"ref": ref, "limit": limit, "commits": len(rows),
+            # Which map the replay used: a recorded one, or the stand-in that names no test.
+            "map": "recorded" if test_map is not None else "app files only",
+            "map_commit": (test_map or {}).get("commit", ""),
+            "map_files": len((test_map or {}).get("files") or {}),
             "touched_backend": touched_backend, "full": full, "selected": selected,
             "unknown_file": unknown, "unknown_docs": unknown_docs,
             "migrations": migrations, "median_selected": median,

@@ -10,7 +10,7 @@ CI runs on our own machines. Only three workflows still use GitHub-hosted runner
 | Label | Runners | Used by |
 | --- | --- | --- |
 | `graphban-ledger` | `ubuntu-srv-ledger` | `ci` (attests to the ledger at `127.0.0.1:8080` on ubuntu-srv), `security-scans` |
-| `graphban-ci` | `ubuntu-srv-ci-1..3`, `rog-om-01-ci-1..3`, `ms-s1-ubt-ci-1..5`, `ms-s1-ubt-ci-7..11` | every other job in `ci.yml`, and `stale-base.yml` |
+| `graphban-ci` | `ubuntu-srv-ci-1..3`, `rog-om-01-ci-1..3`, `ms-s1-ubt-ci-1..5`, `ms-s1-ubt-ci-7..11` | every other job in `ci.yml`, `stale-base.yml` and `backend-test-map.yml` |
 
 ## Rules for jobs on these runners
 
@@ -182,6 +182,49 @@ To free it, raise `MemoryHigh` (and `MemoryMax` above it) in the runner's `memor
 run `sudo systemctl daemon-reload`. The new limit applies to the running service without a
 restart. That day all three runners were free within a minute. Check `MemAvailable` first, as
 the budget above says, and change the table and the drop-in here to match.
+
+## The backend test map
+
+`.github/workflows/backend-test-map.yml` records which backend tests ran which files under
+`backend/app/`. `scripts/scan_ci.py --backend-plan` reads that map to choose the tests for a
+diff (GRPH-P172). The workflow is separate from `ci.yml`, has its own concurrency group, and
+no CI run waits for it.
+
+- **When it runs.** Once a day at 04:23 UTC, and when someone starts it by hand
+  (`gh workflow run backend-test-map.yml`; add `-f force=true` to record even when nothing
+  changed). It records `main` only.
+- **When it skips the day.** The `due` job compares `main` with the commit of the last map
+  (`scan_ci.py --map-due`). If nothing under `backend/` changed since then and that map is at
+  most 5 days old, no other job runs. A plan refuses a map older than 7 days, so an unchanged
+  map is recorded again before it reaches that age.
+- **What it runs.** The same seven shards as `ci.yml` (three SQLite, four Postgres), with the
+  same install, the same four workers and the same pytest command, plus
+  `--cov=app --cov-context=test`. `backend/tests/test_ci_shape.py` fails if the two drift.
+- **What it keeps.** Each shard turns its coverage data into a JSON part of about 0.7 MB and
+  uploads only that. The `map` job joins the seven parts into the `backend-test-map` artifact,
+  kept for 30 days. The newest unexpired artifact of that name from `main` is the map.
+- **A failed shard means no map.** A shard uploads its part only after its pytest step
+  passed. The `map` job runs only when all seven shards succeeded, and
+  `scan_ci.py --record-map` writes nothing when a part is missing, comes from another commit
+  or names no test. The map states its shard count and its engines, and a plan refuses a map
+  that does not. With no map, or a refused one, the plan runs every test.
+
+### What one recording costs
+
+About 77 runner-minutes on `graphban-ci`, at most once a day.
+
+| Part | Runner-minutes | From |
+| --- | --- | --- |
+| the seven shards without coverage | 57.7 | run 53049968055 on `main`, 2026-12-31: seven backend shard jobs, 52.5 of it in the pytest steps |
+| coverage on the pytest steps | about 17 | 32% more: SQLite shard 1/3 with four workers took 202 s without coverage and 268 s with it |
+| the `due` and `map` jobs | about 2 | a checkout each; `--map-due` and `--record-map` take seconds |
+
+The slowest shard of that run took 613 s in pytest. With coverage that is about 13.5 minutes,
+so the pytest step here is bounded at 20 minutes where `ci.yml` has 15.
+
+When this ran inside `ci.yml` it cost the same 75 minutes on every backend push to `main` that
+got a run, and that run stayed open until the recording ended. In the 7 days to 2026-12-31,
+450 commits on `main` changed `backend/`.
 
 ## A ledger box behind NAT
 
