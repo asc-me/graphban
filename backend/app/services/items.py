@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from datetime import timedelta, timezone
 
 from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, text as sql_text, update
-from sqlalchemy.orm import Session, defer, selectinload
+from sqlalchemy.orm import Session, defer, load_only, selectinload
 
 from app import tagging
 from app.config import settings
@@ -3624,12 +3624,22 @@ def _last_build_outcome(evidence) -> str:
 
 def framing_refusal(db: Session, item: Item) -> ResolutionRefused | None:
     """The refusal a framing close would raise for `item`, or None when it would be accepted
-    (GRPH-3530). The one check: the close raises it, and a claim sweep asks it so a ticket
-    the planner may close now is not handed to a builder."""
+    (GRPH-3530). The close reports the first refusal in content then dependency order.
+    The claim sweep shares both checks and can test dependencies first."""
+    prd = db.get(Prd, item.prd_id) if item.prd_id else None
+    refusal = _framing_content_refusal(item, prd)
+    if refusal is not None:
+        return refusal
+    dep_ids = list(dict.fromkeys(db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.a == item.id)).all()))
+    deps = [d for d in (db.get(Item, i) for i in dep_ids) if d is not None]
+    return _framing_dependency_refusal(item, deps)
+
+
+def _framing_content_refusal(item: Item, prd: Prd | None) -> ResolutionRefused | None:
     from app.services import prds as prds_svc
     from app.services.fleet import parse_acceptance
 
-    prd = db.get(Prd, item.prd_id) if item.prd_id else None
     section = (item.prd_section or "").strip()
     if prd is None or not section:
         return ResolutionRefused(
@@ -3664,9 +3674,10 @@ def framing_refusal(db: Session, item: Item) -> ResolutionRefused | None:
         return ResolutionRefused(
             "has_code", f"{item.key} carries code ({', '.join(code)}); a framing item builds "
                         "nothing, so review it and sign it off instead")
-    dep_ids = list(dict.fromkeys(db.scalars(select(Link.b).where(
-        Link.type == "dependency", Link.a == item.id)).all()))
-    deps = [d for d in (db.get(Item, i) for i in dep_ids) if d is not None]
+    return None
+
+
+def _framing_dependency_refusal(item: Item, deps: list[Item]) -> ResolutionRefused | None:
     if not deps:
         return ResolutionRefused(
             "no_dependencies", f"{item.key} depends on no item, so nothing is named as "
@@ -3680,14 +3691,40 @@ def framing_refusal(db: Session, item: Item) -> ResolutionRefused | None:
     return None
 
 
-def framing_ready_to_close(db: Session, item: Item) -> bool:
-    """Whether the framing close would accept `item` now (GRPH-3530). Cheap tests first: an
-    item with no PRD section, or one a builder holds, is never asked the full check."""
-    if not item.prd_id or not (item.prd_section or "").strip():
-        return False
-    if item.status not in ("backlog", "next") or item.claimed_by:
-        return False
-    return framing_refusal(db, item) is None
+def framing_ready_ids(db: Session, items: list[Item], ctx) -> set[str]:
+    """Apply the framing close's checks to a sweep (GRPH-3530). Only the close needs
+    content refusals first. A sweep can rule out ordinary work before reading bodies."""
+    candidates = [it for it in items if it.prd_id and (it.prd_section or "").strip()
+                  and it.status in ("backlog", "next") and not it.claimed_by
+                  and ctx.deps.get(it.id)]
+    if not candidates:
+        return set()
+
+    # The open-only context deliberately omits finished local dependencies. Read only
+    # the fields delivered uses, including the resolution of a duplicate or framing close.
+    missing = {dep_id for it in candidates for dep_id in ctx.deps[it.id]
+               if ctx.item(dep_id) is None}
+    finished = {}
+    if missing:
+        stmt = select(Item).options(load_only(Item.status, Item.resolution)).where(
+            Item.id.in_(missing))
+        finished = {dep.id: dep for dep in db.scalars(stmt)}
+    survivors = []
+    for it in candidates:
+        deps = [dep for dep_id in ctx.deps[it.id]
+                if (dep := ctx.item(dep_id) or finished.get(dep_id)) is not None]
+        if deps and _framing_dependency_refusal(it, deps) is None:
+            survivors.append(it)
+    if not survivors:
+        return set()
+
+    # As in LedgerSession.get(Prd, id), a shared id is ambiguous even if one row is local.
+    prds: dict[str, Prd | None] = {}
+    prd_ids = {it.prd_id for it in survivors}
+    for prd in db.scalars(select(Prd).options(load_only(Prd.body)).where(Prd.id.in_(prd_ids))):
+        prds[prd.id] = None if prd.id in prds else prd
+    load_whole(db, survivors)
+    return {it.id for it in survivors if _framing_content_refusal(it, prds.get(it.prd_id)) is None}
 
 
 def _close_framing(db: Session, item: Item, *, reason: str, actor: str, defer) -> Item | None:
@@ -5664,11 +5701,9 @@ def _ready_candidates(db: Session, project_id: str | None, lease_seconds: int) -
         # being built. A free-text blocker is already refused by `_is_claimable`.
         if prio.blocked_by(ctx, it):
             continue
-        # GRPH-3530. A ticket the framing close would accept builds nothing: a planner
-        # closes it, so no builder is offered it.
-        if framing_ready_to_close(db, it):
-            continue
         out.append(it)
+    framing = framing_ready_ids(db, out, ctx)
+    out = [it for it in out if it.id not in framing]
     out.sort(key=lambda it: (-prio.score(ctx, it), it.sort_order))
     return out
 

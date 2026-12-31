@@ -5517,7 +5517,7 @@ def tool_collision_clusters(call: ToolCall) -> Any:
         want_repo = items_svc.normalize_item_repo(args.get("repo"))
     except ValueError as exc:
         raise errors.Validation(str(exc)) from exc
-    clusters = collision_svc.clusters_for_project(
+    clusters, framing = collision_svc.project_divvy(
         db, pid, args.get("status"),
         prd_id=_prd_ref(db, pid, args.get("prd_id")),
         line_id=stored_line, repo=want_repo)
@@ -5526,15 +5526,14 @@ def tool_collision_clusters(call: ToolCall) -> Any:
     # is frozen; the boundary is where they become the tag-rendered form.
     # GRPH-3206: one narrow read for every key. `db.get(Item, i).key` per member was a
     # whole-row select each, description and evidence included, and a project read.
-    keys = items_svc.rendered_keys(db, [i for c in clusters for i in c.get("items") or []])
+    members = [i for c in clusters for i in c.get("items") or []]
+    keys = items_svc.rendered_keys(db, members + sorted(framing))
     out = [{**c, "items": [keys[i] for i in c.get("items") or [] if i in keys]}
            for c in clusters]
     reply = {"clusters": out, "total": len(out)}
     # GRPH-3530. Decisions-only tickets a planner may close now: no cluster offers them, so
     # the drain names them from here, once.
-    reply["framing_ready"] = collision_svc.framing_ready_keys(
-        db, pid, prd_id=_prd_ref(db, pid, args.get("prd_id")), line_id=stored_line,
-        repo=want_repo)
+    reply["framing_ready"] = sorted(keys[i] for i in framing if i in keys)
     if args.get("holds"):
         # Only when asked. Every wave polls this tool once a second, and a reservation
         # table on every reply would be paid for by every caller to answer a question
