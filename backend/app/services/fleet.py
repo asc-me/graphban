@@ -3400,13 +3400,18 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
         return None
 
     my_vendor = ((me.capabilities or {}).get("vendor") if me else None)
-    if isinstance(my_vendor, str) and my_vendor.strip():
+    # One candidate or none has nothing to prefer between, so no author is read.
+    if len(candidates) > 1 and isinstance(my_vendor, str) and my_vendor.strip():
         # Same folding as the receipt (GRPH-1120). Preferring a `grok` reviewer
         # for an `xai` author would hand same-model review out as the cross-vendor
         # case this sort exists to find.
         mine = canonical_vendor(my_vendor)
         authors = {}
-        for author in db.scalars(select(Agent)).all():
+        # GRPH-3574: only these candidates' authors. The table grows with every child a
+        # drain starts, and reading all of it cost seconds on every claim.
+        built_by = {it.built_by for it in candidates if it.built_by}
+        for author in (a for ids in _batches(sorted(built_by))
+                       for a in db.scalars(select(Agent).where(Agent.id.in_(ids)))):
             declared = (author.capabilities or {}).get("vendor")
             authors[author.id] = (canonical_vendor(declared)
                                   if isinstance(declared, str) and declared.strip()

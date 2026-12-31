@@ -1654,11 +1654,14 @@ class Graphban:
 
     def post_arbiter_server_try(self, *, wait: str, model: str, ended: str, detail: str = "",
                                 question_version: str = "", harness: str = "",
-                                seat: str = "") -> dict:
-        """What `post_arbiter_try` does, by question id and not by project."""
-        return self._arbiter_server_call("POST", ARBITER_SERVER_TRIES_PATH, {
-            "wait": wait, "model": model, "harness": harness, "ended": ended, "detail": detail,
-            "question_version": question_version, "seat": seat})
+                                seat: str = "", reset_at: str = "") -> dict:
+        """What `post_arbiter_try` does, by question id and not by project. `reset_at` is
+        sent only when the harness gave one (for `out_of_quota` and `signed_out`)."""
+        body = {"wait": wait, "model": model, "harness": harness, "ended": ended,
+                "detail": detail, "question_version": question_version, "seat": seat}
+        if reset_at:
+            body["reset_at"] = reset_at
+        return self._arbiter_server_call("POST", ARBITER_SERVER_TRIES_PATH, body)
 
     def put_arbiter_watcher(self, *, machine: str, model: str = "",
                             check_every_seconds: int = 0) -> dict:
