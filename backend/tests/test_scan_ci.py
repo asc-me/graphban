@@ -926,6 +926,27 @@ def test_a_new_route_listing_test_without_the_marker_fails_the_check(tmp_path):
     assert scan_ci.unmarked_guards(tmp_path) == ["test_new_routes.py"]
 
 
+@pytest.mark.parametrize("name,body", [
+    ("test_new_tools.py", "def test_all():\n    names = {t['name'] for t in TOOLS}\n"),
+    ("test_new_locks.py", "def test_lock():\n    open('backend/uv.lock').read()\n"),
+    ("test_new_docs.py", "def test_docs():\n    from pathlib import Path\n"
+                         "    for p in Path('docs').glob('*.md'):\n        p.read_text()\n"),
+    ("test_new_generated.py",
+     "def test_gen():\n    open('scripts/gen_playbooks.py').read()\n"),
+])
+def test_a_new_project_wide_test_of_each_kind_without_the_marker_fails(tmp_path, name, body):
+    _git_repo(tmp_path)
+    (tmp_path / "backend/tests" / name).write_text(body)
+    assert scan_ci.unmarked_guards(tmp_path) == [name]
+
+
+def test_committed_file_checks_are_on_the_guard_list():
+    marked = scan_ci.guard_files(REPO)
+    for name in ("test_playbooks.py", "test_subagent_fleet.py", "test_docs_completeness.py",
+                 "test_docs_sync.py", "test_tool_tiers.py", "test_refusals.py"):
+        assert name in marked
+
+
 def test_removing_the_guard_rule_drops_guards_from_the_selection(tmp_path, monkeypatch):
     head = _git_repo(tmp_path)
     f = ["backend/tests/test_other.py"]
@@ -935,3 +956,60 @@ def test_removing_the_guard_rule_drops_guards_from_the_selection(tmp_path, monke
     (tmp_path / "backend/tests/conftest.py").write_text("PROJECT_GUARD_FILES = frozenset()\n")
     assert not any(t["path"].endswith("test_guard.py")
                    for t in scan_ci.backend_plan(tmp_path, f, **kw)["tests"])
+
+
+def test_an_unresolved_map_entry_runs_everything(tmp_path):
+    head = _git_repo(tmp_path)
+    m = _map(head, **{"util.py": ["not-a-test"]})
+    plan = scan_ci.backend_plan(tmp_path, ["backend/app/services/util.py"], test_map=m,
+                                head=head, now=2000.0)
+    assert plan["mode"] == "full" and plan["rule"] == "unresolved map context"
+
+
+def test_coverage_context_that_is_not_a_test_file_is_an_error():
+    assert scan_ci.test_path_from_context(
+        "tests/test_uses_fixture.py::test_uses_fixture|setup"
+    ) == "backend/tests/test_uses_fixture.py"
+    with pytest.raises(scan_ci.DiffError, match="does not resolve"):
+        scan_ci.test_path_from_context("test_uses_fixture")
+
+
+def test_map_from_coverage_credits_fixture_setup_and_teardown(tmp_path):
+    """A real pytest-cov run: the fixture calls app code, and the map names the test file."""
+    (tmp_path / "app").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("")
+    (tmp_path / "app" / "mod.py").write_text(
+        "def helper():\n    return 1\ndef cleanup():\n    return 2\n")
+    (tmp_path / "tests" / "conftest.py").write_text(
+        "import pytest\nfrom app.mod import helper, cleanup\n"
+        "@pytest.fixture\ndef primed():\n    v = helper()\n    yield v\n    cleanup()\n")
+    (tmp_path / "tests" / "test_uses_fixture.py").write_text(
+        "def test_uses_fixture(primed):\n    assert primed == 1\n")
+    env = {**os.environ, "PYTHONPATH": str(tmp_path), "COVERAGE_FILE": str(tmp_path / ".coverage")}
+    ran = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "tests/test_uses_fixture.py",
+         "--cov=app", "--cov-context=test", "--cov-report="],
+        cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    recorded = scan_ci.map_from_coverage(str(tmp_path / ".coverage"), commit="abc123")
+    tests = recorded["files"]["backend/app/mod.py"]
+    assert "backend/tests/test_uses_fixture.py" in tests
+    assert recorded["commit"] == "abc123" and recorded["recorded_at"]
+
+
+def test_record_map_writes_commit_and_time(tmp_path):
+    test_map_from_coverage_credits_fixture_setup_and_teardown(tmp_path)
+    out = tmp_path / "map.json"
+    recorded = scan_ci.record_map(str(tmp_path / ".coverage"), str(out), commit="deadbeef")
+    loaded = json.loads(out.read_text())
+    assert loaded["commit"] == "deadbeef" == recorded["commit"]
+    assert loaded["files"]["backend/app/mod.py"] == ["backend/tests/test_uses_fixture.py"]
+
+
+def test_backend_history_replays_recent_commits(tmp_path):
+    head = _git_repo(tmp_path)
+    summary = scan_ci.backend_history(tmp_path, limit=5, ref=head, now=2000.0)
+    assert summary["commits"] >= 1
+    assert "median_selected" in summary and "unknown_file" in summary
+    assert summary["rows"][0]["commit"] == head

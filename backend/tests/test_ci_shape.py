@@ -41,7 +41,11 @@ GATE = "ci"
 # `fleet-shadow` (GRPH-2953) is an experiment: it runs GRPH-2952's cheaper fleet-only selection
 # beside the full path and records disagreements and cost. In `ci.needs` its result would
 # become a required verdict before any owner decided to change the gate.
-NOT_GATED = {"security-scans", "fleet-shadow"}
+# `backend-test-map*` (GRPH-3610) records the file->tests map on a trunk push. In
+# `ci.needs` a recording failure would fail required CI; the plan already falls back
+# to the full suite when the map is missing.
+NOT_GATED = {"security-scans", "fleet-shadow",
+             "backend-test-map", "backend-test-map-sqlite", "backend-test-map-postgres"}
 SHADOW = "fleet-shadow"
 
 # Jobs that are not suites: the filter, the gate, the pure-AST refusal ratchet and the
@@ -869,6 +873,44 @@ def test_ci_gate_covers_every_job():
     assert compared <= needs, f"`{SHADOW}` compares with ungated job(s) {compared - needs}"
     assert set(fleet_shadow.FULL_JOBS) | set(fleet_shadow.COMMON_JOBS) == compared, (
         "the shadow job must wait for exactly the jobs scripts/fleet_shadow.py compares")
+
+
+def test_backend_test_map_is_recorded_on_trunk_and_cannot_fail_required_ci():
+    """GRPH-3610: the full backend run on main records the map; required CI stays as it is.
+
+    Sabotage: put any of these jobs in `ci.needs`, drop `continue-on-error`, drop
+    `--cov-context=test`, or let a required shard's pytest step grow a `--cov` flag.
+    """
+    jobs = _workflow()["jobs"]
+    sqlite = jobs["backend-test-map-sqlite"]
+    postgres = jobs["backend-test-map-postgres"]
+    combine = jobs["backend-test-map"]
+    for name, job in (("backend-test-map-sqlite", sqlite),
+                      ("backend-test-map-postgres", postgres),
+                      ("backend-test-map", combine)):
+        assert job.get("continue-on-error") is True, name
+        condition = str(job.get("if") or "")
+        assert "github.event_name == 'push'" in condition, (name, condition)
+        assert "pull_request" not in condition, (name, condition)
+    sqlite_run = next(s["run"] for s in sqlite["steps"] if "pytest" in str(s.get("run", "")))
+    postgres_run = next(s["run"] for s in postgres["steps"] if "pytest" in str(s.get("run", "")))
+    for run in (sqlite_run, postgres_run):
+        assert "--cov=app" in run and "--cov-context=test" in run, run
+    combine_text = yaml.safe_dump(combine)
+    assert "backend-test-map.json" in combine_text
+    assert "--record-map" in combine_text
+    upload = next(s for s in combine["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact"))
+    assert upload["with"]["name"] == "backend-test-map"
+    assert int(upload["with"]["retention-days"]) >= 7
+    # Required shards still run the suite without coverage, so recording cannot slow
+    # or fail the check the gate reads.
+    for name in ("backend-sqlite", "backend-postgres"):
+        step = next(s for s in jobs[name]["steps"] if s.get("name") == "pytest (this shard)")
+        assert "--cov" not in step["run"], step["run"]
+    deps = tomllib.loads(BACKEND_PYPROJECT.read_text(encoding="utf-8"))
+    dev = deps["project"]["optional-dependencies"]["dev"]
+    assert any(d.startswith("coverage") for d in dev)
+    assert any(d.startswith("pytest-cov") for d in dev)
 
 
 def test_the_shadow_never_runs_on_a_pull_request_and_cannot_conclude_red():

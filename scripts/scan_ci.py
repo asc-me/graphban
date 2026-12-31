@@ -331,9 +331,16 @@ def fleet_diff_plan(repo: pathlib.Path, *, base: str, head: str) -> dict:
 BACKEND_ENGINES = ["sqlite", "postgres"]
 MAP_MAX_AGE_DAYS = 7
 # A test that walks a list of everything. `PROJECT_GUARD_FILES` in conftest must name it.
+# Routes, tables, migrations, tools, locks, docs and generated files — the kinds GRPH-P172
+# names. A new test of any of those kinds that lacks the marker fails `unmarked_guards`.
 GUARD_SHAPE = re.compile(
     r"for \w+ in [^:]*\.routes\b|\.routes\)|sorted_tables|for \w+ in [^:]*metadata\.tables"
-    r"|\.metadata\.tables\b.*(?:for|sorted|set\()|versions.*(?:glob|iterdir)")
+    r"|\.metadata\.tables\b.*(?:for|sorted|set\()|versions.*(?:glob|iterdir)"
+    r"|for \w+ in TOOLS\b|LIVE_TOOL_COUNT|TOOL_HANDLERS"
+    r"|uv\.lock"
+    r"|docs/completeness-baseline|Path\([\"']docs[\"']\)|[\"']docs[\"']\s*/"
+    r"|docs\.glob|docs.*(?:listdir|iterdir|rglob)"
+    r"|gen_playbooks\.py|gen_subagents\.py")
 _FULL_RULES = (  # (rule, predicate on a repo path)
     ("migration", lambda p: p.startswith("backend/alembic/") or p == "backend/alembic.ini"),
     ("dependencies", lambda p: pathlib.PurePosixPath(p).name in (
@@ -419,25 +426,168 @@ def importers(graph: dict[str, set[str]], target: str) -> set[str]:
     return seen
 
 
+# pytest-cov `--cov-context=test` writes `tests/test_foo.py::test_bar|setup` (and `|run`,
+# `|teardown`). That mode switches context at the start of the test item, so fixture setup
+# and teardown are credited to the test. coverage's `dynamic_context=test_function` does not.
+_COV_PHASE = re.compile(r"\|(?:setup|run|teardown)$")
+
+
+def _app_rel(path: str) -> str | None:
+    """Repo path of a measured app file, or None when it is not backend app code."""
+    rel = pathlib.PurePath(path).as_posix()
+    if "backend/app/" in rel:
+        return "backend/app/" + rel.split("backend/app/", 1)[1]
+    if "/app/" in rel:
+        return "backend/app/" + rel.split("/app/", 1)[1]
+    if rel.startswith("app/"):
+        return "backend/" + rel
+    return None
+
+
+def test_path_from_context(ctx: str) -> str:
+    """The backend test file a pytest-cov context names. Raises if it cannot be resolved."""
+    node = _COV_PHASE.sub("", ctx.replace("\\", "/"))
+    head = node.split("::", 1)[0]
+    if head.startswith("backend/tests/") and pathlib.PurePosixPath(head).name.startswith("test_"):
+        return head
+    if head.startswith("tests/") and pathlib.PurePosixPath(head).name.startswith("test_"):
+        return "backend/" + head
+    raise DiffError(f"coverage context {ctx!r} does not resolve to a test file")
+
+
 def map_from_coverage(data_file: str, *, commit: str, recorded_at: float | None = None) -> dict:
-    """Build the file->tests map from a full run's coverage data (dynamic_context=test_function)."""
-    import coverage  # only the full run on main has it
+    """Build the file->tests map from a full run's pytest-cov data (`--cov-context=test`).
+
+    Empty contexts are import-time execution, not a test, and are skipped. Any other
+    context that does not resolve to a test file is an error: dropping it would be a
+    silent miss.
+    """
+    import coverage  # only the recording run on main has it
     data = coverage.CoverageData(basename=data_file)
     data.read()
     files: dict[str, set[str]] = {}
+    unresolved: list[str] = []
     for f in data.measured_files():
-        rel = pathlib.PurePath(f).as_posix()
-        if "backend/" not in rel:
+        rel = _app_rel(f)
+        if rel is None:
             continue
-        rel = "backend/" + rel.split("backend/", 1)[1]
+        seen: set[str] = set()
         for cs in data.contexts_by_lineno(f).values():
-            for ctx in cs:
-                if ctx:
-                    test = ctx.split("::")[0].replace("\\", "/")
-                    files.setdefault(rel, set()).add(
-                        test if test.startswith("backend/") else f"backend/{test}")
+            seen.update(cs)
+        tests: set[str] = set()
+        for ctx in seen:
+            if not ctx:
+                continue
+            try:
+                tests.add(test_path_from_context(ctx))
+            except DiffError:
+                unresolved.append(ctx)
+        files[rel] = tests
+    if unresolved:
+        sample = ", ".join(sorted(set(unresolved))[:5])
+        raise DiffError(f"coverage context does not resolve to a test file: {sample}")
     return {"commit": commit, "recorded_at": recorded_at or time.time(),
             "files": {k: sorted(v) for k, v in sorted(files.items())}}
+
+
+def record_map(data_file: str, out: str, *, commit: str,
+               recorded_at: float | None = None) -> dict:
+    """Write the map a later plan can fetch. Raises on a context that is not a test file."""
+    recorded = map_from_coverage(data_file, commit=commit, recorded_at=recorded_at)
+    path = pathlib.Path(out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
+    return recorded
+
+
+def map_of_app_files(repo: pathlib.Path, commit: str, *,
+                     recorded_at: float | None = None) -> dict:
+    """A map that knows every app file and names no tests. For history replay before a
+    real recording exists: unknown-file then fires only for paths outside `backend/app/`."""
+    files = {}
+    root = repo / "backend" / "app"
+    if root.is_dir():
+        for f in root.rglob("*.py"):
+            files[f.relative_to(repo).as_posix()] = []
+    return {"commit": commit, "recorded_at": recorded_at or time.time(), "files": files}
+
+
+def backend_history(repo: pathlib.Path, *, limit: int = 150, test_map: dict | None = None,
+                    ref: str = "HEAD", now: float | None = None) -> dict:
+    """Replay `backend_plan` on the last `limit` commits of `ref`.
+
+    The reviewer of GRPH-3610 ran this on main with a map that knows every app file.
+    Pass a recorded map to repeat it with real coverage data. Does not change the
+    import rule or the unknown-file rule.
+    """
+    now = time.time() if now is None else now
+    shas = [s for s in _git(repo, "log", f"-n{limit}", "--format=%H", ref).splitlines() if s]
+    n_tests = len(list((repo / "backend/tests").glob("test_*.py")))
+    graph = import_graph(repo)
+    rows = []
+    full = unknown = unknown_docs = migrations = selected = 0
+    backend_full = backend_unknown = backend_unknown_docs = backend_selected = 0
+    selected_counts: list[int] = []
+    backend_selected_counts: list[int] = []
+    touched_backend = 0
+    for sha in shas:
+        try:
+            parent = _git(repo, "rev-parse", f"{sha}^").strip()
+            files = changed_files(repo, parent, sha)
+        except DiffError:
+            try:
+                files = [p for p in _git(repo, "diff-tree", "--no-commit-id", "--name-only",
+                                         "-r", "--root", sha).splitlines() if p]
+            except DiffError:
+                continue
+        backend_touch = any(p.startswith("backend/") for p in files)
+        if backend_touch:
+            touched_backend += 1
+        head_map = test_map if test_map is not None else map_of_app_files(
+            repo, sha, recorded_at=now)
+        # History replay asks what the selection WOULD do on that commit's tree. The
+        # map's commit is rewritten to this sha so the ancestor check does not force
+        # a full run for every older commit.
+        replay_map = {**head_map, "commit": sha, "recorded_at": now}
+        plan = backend_plan(repo, files, test_map=replay_map, head=sha, now=now, graph=graph)
+        row = {"commit": sha, "mode": plan["mode"], "rule": plan.get("rule") or "",
+               "files": files, "n_tests": len(plan.get("tests") or [])}
+        rows.append(row)
+        if plan["mode"] == "full":
+            full += 1
+            rule = plan.get("rule") or ""
+            if rule == "unknown file":
+                unknown += 1
+                if any(p.startswith("docs/") for p in files):
+                    unknown_docs += 1
+            if rule == "migration":
+                migrations += 1
+            if backend_touch:
+                backend_full += 1
+                if rule == "unknown file":
+                    backend_unknown += 1
+                    if any(p.startswith("docs/") for p in files):
+                        backend_unknown_docs += 1
+        else:
+            selected += 1
+            selected_counts.append(len(plan["tests"]))
+            if backend_touch:
+                backend_selected += 1
+                backend_selected_counts.append(len(plan["tests"]))
+    selected_counts.sort()
+    backend_selected_counts.sort()
+    median = selected_counts[len(selected_counts) // 2] if selected_counts else 0
+    backend_median = (backend_selected_counts[len(backend_selected_counts) // 2]
+                      if backend_selected_counts else 0)
+    return {"ref": ref, "limit": limit, "commits": len(rows),
+            "touched_backend": touched_backend, "full": full, "selected": selected,
+            "unknown_file": unknown, "unknown_docs": unknown_docs,
+            "migrations": migrations, "median_selected": median,
+            "backend_full": backend_full, "backend_selected": backend_selected,
+            "backend_unknown_file": backend_unknown,
+            "backend_unknown_docs": backend_unknown_docs,
+            "backend_median_selected": backend_median,
+            "test_files": n_tests, "rows": rows}
 
 
 def _map_problem(repo: pathlib.Path, test_map: dict | None, head: str, now: float) -> str:
@@ -454,7 +604,8 @@ def _map_problem(repo: pathlib.Path, test_map: dict | None, head: str, now: floa
 
 
 def backend_plan(repo: pathlib.Path, files: list[str], *, test_map: dict | None,
-                 head: str = "HEAD", now: float | None = None) -> dict:
+                 head: str = "HEAD", now: float | None = None,
+                 graph: dict[str, set[str]] | None = None) -> dict:
     """The backend tests to run for a diff, each with the reasons it is there and the engines.
 
     `mode` is `select` or `full`; a full plan names the `rule` that applied. By file, not by
@@ -477,7 +628,7 @@ def backend_plan(repo: pathlib.Path, files: list[str], *, test_map: dict | None,
             if reason not in reasons:
                 reasons.append(reason)
 
-    graph = import_graph(repo)
+    graph = import_graph(repo) if graph is None else graph
     for path in files:
         if path.startswith("backend/tests/") and pathlib.PurePosixPath(path).name.startswith("test_"):
             add(path, "changed in this diff")
@@ -486,6 +637,10 @@ def backend_plan(repo: pathlib.Path, files: list[str], *, test_map: dict | None,
         if known is None:
             return _backend_full("unknown file", f"{path} is not in the map")
         for test in known:
+            if not (repo / test).is_file():
+                return _backend_full(
+                    "unresolved map context",
+                    f"{test} from the map of {path} is not a test file")
             add(test, f"ran code in {path} in the full run on {test_map['commit'][:9]}")
         for src in sorted(importers(graph, path)):
             if src.startswith("backend/tests/") and pathlib.PurePosixPath(src).name.startswith("test_"):
@@ -868,7 +1023,7 @@ def _attest_error(item_key: str, exc: BaseException, *, scans_passed: bool) -> s
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--base", default="", help="pull_request.base.sha")
-    ap.add_argument("--head", required=True, help="pull_request.head.sha")
+    ap.add_argument("--head", default="", help="pull_request.head.sha")
     ap.add_argument("--branch", default="")
     ap.add_argument("--text", default="",
                     help="legacy: text in which EVERY item key binds (see attest_ci.bound_keys)")
@@ -886,8 +1041,39 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backend-plan", action="store_true",
                     help="print the backend selection JSON only, using --test-map")
     ap.add_argument("--test-map", default="", help="JSON map recorded by a full run on main")
+    ap.add_argument("--record-map", action="store_true",
+                    help="write the file->tests map from a coverage data file")
+    ap.add_argument("--coverage-data", default=".coverage",
+                    help="coverage data file written by pytest-cov --cov-context=test")
+    ap.add_argument("--map-out", default="", help="where --record-map writes the JSON map")
+    ap.add_argument("--backend-history", action="store_true",
+                    help="replay backend_plan on recent commits and print the summary")
+    ap.add_argument("--history-limit", type=int, default=150)
+    ap.add_argument("--history-ref", default="HEAD")
     ap.add_argument("--timeout", type=float, default=TOOL_TIMEOUT)
     args = ap.parse_args(argv)
+
+    if args.record_map:
+        if not args.map_out:
+            print("--record-map needs --map-out", file=sys.stderr)
+            return 2
+        try:
+            recorded = record_map(args.coverage_data, args.map_out, commit=args.head)
+        except (DiffError, OSError, ValueError) as e:
+            print(f"map not recorded: {e}", file=sys.stderr)
+            return 1
+        print(json.dumps({"commit": recorded["commit"], "recorded_at": recorded["recorded_at"],
+                          "files": len(recorded["files"])}))
+        return 0
+
+    if args.backend_history:
+        repo = pathlib.Path(args.repo).resolve()
+        tmap = json.loads(pathlib.Path(args.test_map).read_text()) if args.test_map else None
+        summary = backend_history(repo, limit=args.history_limit, test_map=tmap,
+                                  ref=args.history_ref)
+        summary.pop("rows", None)
+        print(json.dumps(summary))
+        return 0
 
     if args.backend_plan:
         repo = pathlib.Path(args.repo).resolve()
@@ -904,6 +1090,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(fleet_diff_plan(pathlib.Path(args.repo).resolve(),
                                          base=args.base, head=args.head)))
         return 0
+
+    if not args.head:
+        print("--head is required to scan and attest", file=sys.stderr)
+        return 2
 
     verdict = evaluate(pathlib.Path(args.repo).resolve(), base=args.base, head=args.head,
                        timeout=args.timeout)
