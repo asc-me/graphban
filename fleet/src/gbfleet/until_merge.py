@@ -1778,6 +1778,8 @@ class MigrationTurns:
     failures: dict = field(default_factory=dict)
     #: Keys that failed `MIGRATION_GIVE_UP_AFTER` times: not tried again, and no turn kept.
     gave_up: dict = field(default_factory=dict)
+    #: Rows whose current head still matches a failed renumber on this pass.
+    gave_up_this_pass: set[str] = field(default_factory=set)
 
 
 #: A renumber that fails this many passes in a row for one head gives up the turn.
@@ -1872,6 +1874,7 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
     from . import migration_renumber
     from .until_review import _live_on, review_held
     turns.held, turns.waits, turns.poll = [], [], []
+    turns.gave_up_this_pass.clear()
     if not rows or not remote or not base.startswith(remote + "/") or not Path(repo).is_dir():
         return turns
     heads = _remote_heads(repo, remote)
@@ -1936,6 +1939,7 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
         # back into the queue behind whoever took the turn on the pass after.
         fail_key = (item, sha, turns.migration)
         if fail_key in turns.gave_up:
+            turns.gave_up_this_pass.add(item)
             if turns.item == item:
                 turns.item = ""
             continue
@@ -1974,6 +1978,7 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
                         f"and main's migration head; not retried until one moves: "
                         f"{attempt.reason}")
                 turns.gave_up[fail_key] = line
+                turns.gave_up_this_pass.add(item)
                 # Named on this pass, which is the one the drain can stall on. Later
                 # passes hit `gave_up` above and do not say it again.
                 turns.waits.append(line)

@@ -3269,10 +3269,9 @@ def _loop(
             # `poll` so this loop can stall on it. The clash is still red — the push
             # never landed — and `_ci_attested` would bounce that red as a delivery
             # failure, drop the row from review, and the drain would exit idle.
-            gave_up_items = {k[0] for k in turns.gave_up}
-            if gave_up_items:
+            if turns.gave_up_this_pass:
                 unheld_review = [r for r in unheld_review
-                                 if str(r.get("id") or "") not in gave_up_items]
+                                 if str(r.get("id") or "") not in turns.gave_up_this_pass]
         if unheld_review and need <= 0 and not review_busy:
             unheld_review, ci_waiting, ci_blocked = _ci_attested(
                 unheld_review, repo, ci_logged, planner=planner, agent_id=agent_id,

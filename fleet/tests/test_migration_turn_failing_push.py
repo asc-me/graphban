@@ -11,9 +11,9 @@ from __future__ import annotations
 
 from gbfleet import migration_renumber, propose as propose_mod, until, until_merge
 
-from tests.test_migration_renumber import _git
+from tests.test_migration_renumber import _commit, _git, _push
 from tests.test_review_migration_clash import (  # noqa: F401
-    ITEMS, _Planner, _heads, _moved, _pass, _rows, clashing, forge)
+    ITEMS, OTHER_FAILURES, _Planner, _heads, _moved, _pass, _rows, clashing, forge)
 from gbfleet.until_merge import MigrationTurns
 
 
@@ -86,17 +86,42 @@ def test_giving_up_is_reported_once_and_a_new_main_head_retries(clashing, forge,
     assert len(calls) > n
 
 
-def test_a_drain_with_only_the_failing_renumber_stalls(
-        clashing, forge, tmp_path, scripts, state, monkeypatch):
-    """One review row, CI red with the clash log, and the push never lands.
-
-    After three tries the row is still in review and the drain exits unsigned.
-    Bouncing it for that red CI drops the only row and the run reads as idle.
-    """
+def _run_drain(repo, tmp_path, scripts, state, monkeypatch, items, sleep=None):
     from gbfleet.supervisor import WaveBase
     from tests.test_supervisor import KEY, _factory
     from tests.test_until import _clients
 
+    monkeypatch.setattr(until, "resolve_wave_base", lambda repo, client=None, *, base_branch="":
+                        WaveBase(ref="origin/main", source="head", note="test base"))
+    monkeypatch.setattr(propose_mod, "find", lambda: None)
+    rows = [{**r, "line_id": "GRPH-L1", "claimed_by": "GRPH-A1", "review_claimed_by": ""}
+            for r in _rows(*items)]
+    workspace = tmp_path / "ws"
+    ledger: list[str] = []
+    planner, supervisor = _clients(
+        workspace, review=rows, calls=ledger,
+        item_details={r["id"]: r for r in rows})
+    polls = 0
+
+    def _sleep(_seconds: float) -> None:
+        nonlocal polls
+        polls += 1
+        if polls > 12:
+            raise AssertionError("drain kept polling after CI settled")
+        if sleep:
+            sleep()
+
+    result = until.run(
+        repo, _factory(scripts, "works_then_exits"), planner, supervisor, api_key=KEY,
+        server="http://gb.invalid", adapter="fake", state=state, workspace=workspace,
+        poll=0, sleep=_sleep, empty_ticks=1,
+        limits=until.Limits(max_workers=1, max_children=1))
+    return result, ledger
+
+
+def test_a_drain_with_only_the_failing_renumber_stalls(
+        clashing, forge, tmp_path, scripts, state, monkeypatch):
+    """Three failed pushes leave the red clash in review and the drain exits unsigned."""
     repo, _ = clashing
     forge.repo = repo
     forge.ci = {"gb/w-1": "red"}  # job log is the default CLASH_LOG
@@ -104,28 +129,8 @@ def test_a_drain_with_only_the_failing_renumber_stalls(
     events: list[str] = []
     monkeypatch.setattr(until_merge.observe, "emit",
                         lambda name, **kw: events.append(name))
-    monkeypatch.setattr(until, "resolve_wave_base", lambda repo, client=None, *, base_branch="":
-                        WaveBase(ref="origin/main", source="head", note="test base"))
-    monkeypatch.setattr(propose_mod, "find", lambda: None)
-    rows = [{**r, "line_id": "GRPH-L1", "claimed_by": "GRPH-A1", "review_claimed_by": ""}
-            for r in _rows("GRPH-1")]
-    workspace = tmp_path / "ws"
-    ledger: list[str] = []
-    planner, supervisor = _clients(
-        workspace, review=rows, calls=ledger,
-        item_details={r["id"]: r for r in rows})
-    polls = {"n": 0}
-
-    def _sleep(_seconds: float) -> None:
-        polls["n"] += 1
-        if polls["n"] > 12:
-            raise AssertionError("drain kept polling after the renumber gave up")
-
-    result = until.run(
-        repo, _factory(scripts, "works_then_exits"), planner, supervisor, api_key=KEY,
-        server="http://gb.invalid", adapter="fake", state=state, workspace=workspace,
-        poll=0, sleep=_sleep, empty_ticks=1,
-        limits=until.Limits(max_workers=1, max_children=1))
+    result, ledger = _run_drain(
+        repo, tmp_path, scripts, state, monkeypatch, ["GRPH-1"])
 
     assert pushes.count("gb/w-1") == 3
     assert events.count("review_migration_gave_up") == 1
@@ -133,3 +138,35 @@ def test_a_drain_with_only_the_failing_renumber_stalls(
     assert result.reason == "review-unsigned", result.as_json()
     assert result.review == ["GRPH-1"]
     assert any("migration renumber failed 3 times" in w for w in result.waits)
+
+
+def test_drain_waits_for_ci_on_a_new_head_after_giving_up(
+        clashing, forge, tmp_path, scripts, state, monkeypatch):
+    repo, versions = clashing
+    forge.repo = repo
+    forge.ci = {"gb/w-1": "red", "gb/w-2": "pending"}
+    pushes = _fail_first(monkeypatch, {"gb/w-1": 99})
+    events = []
+    monkeypatch.setattr(until_merge.observe, "emit",
+                        lambda name, **kw: events.append((name, kw.get("item"), kw.get("commit"))))
+
+    def advance_ci():
+        if pushes.count("gb/w-1") < 3:
+            return
+        if forge.ci["gb/w-2"] == "pending":
+            _git(repo, "checkout", "-q", "gb/w-1")
+            _git(repo, "rm", "-r", str(versions))
+            _commit(repo, "remove migrations")
+            _push(repo, "gb/w-1")
+            forge.ci.update({"gb/w-1": "pending", "gb/w-2": "red"})
+            forge.logs["gb/w-2"] = OTHER_FAILURES[0]
+        else:
+            forge.ci["gb/w-1"] = "red"
+            forge.logs["gb/w-1"] = OTHER_FAILURES[0]
+
+    result, _ = _run_drain(
+        repo, tmp_path, scripts, state, monkeypatch, ITEMS[:2], advance_ci)
+    head = _heads(repo)["gb/w-1"]
+    assert ("review_waits_on_ci", "GRPH-1", head) in events
+    assert ("review_ci_red_bounced", "GRPH-1", head) in events
+    assert result.reason == "idle", result.as_json()
