@@ -1,13 +1,15 @@
 /**
  * Settings → Arbiter (GRPH-3435): the state box, the server setting, the machines and their
- * two-press revoke, the setup steps (key shown once, never in the command), and what a
- * person who is not a server admin sees.
+ * two-press revoke, the setup steps (key shown once, never in the command), what a
+ * person who is not a server admin sees, reduced motion, the keyboard, and phone width.
  */
+import { readFileSync } from "node:fs";
+
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ArbiterPanel } from "@/features/settings/ArbiterPanel";
 
@@ -197,5 +199,177 @@ describe("projects and agreement", () => {
     renderPanel();
     await screen.findByTestId("arbiter-projects");
     expect(screen.queryByTestId("arbiter-agreement")).toBeNull();
+  });
+});
+
+/** What `prefers-reduced-motion: reduce` answers, as the browser would. */
+function mockReducedMotion(matches: boolean) {
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+    matches: matches && query.includes("prefers-reduced-motion: reduce"),
+    media: query, onchange: null,
+    addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+  })));
+}
+
+const kitCss = readFileSync("src/components/kit/kit.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+const MEDIA = /@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g;
+const classesOf = (rules: string, decl: RegExp) =>
+  [...rules.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter((r) => decl.test(r[2]!) && !/@keyframes/.test(r[1]!))
+    .flatMap((r) => [...r[1]!.matchAll(/\.([a-z0-9_-]+)/gi)].map((c) => c[1]!));
+/** Classes `kit.css` animates outside any media block. */
+const ANIMATED = new Set(classesOf(kitCss.replace(MEDIA, ""), /animation\s*:/));
+/** Classes `kit.css` stops under `prefers-reduced-motion: reduce`. */
+const STOPPED = new Set(
+  [...kitCss.matchAll(MEDIA)].filter((b) => /prefers-reduced-motion:\s*reduce/.test(b[0]))
+    .flatMap((b) => classesOf(b[0].slice(b[0].indexOf("{") + 1), /animation\s*:\s*none/)),
+);
+/** The animated classes on an element and everything inside it. */
+const animatedIn = (el: HTMLElement) =>
+  [el, ...el.querySelectorAll<HTMLElement>("*")]
+    .flatMap((x) => [...x.classList]).filter((c) => ANIMATED.has(c));
+
+describe("reduced motion", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const waitingLine = async () => {
+    api.arbiterStatus.mockResolvedValue(status({ state: "not_set_up", machines: [] }));
+    api.makeArbiterKey.mockResolvedValue({ id: "k2", plaintext: "gb_wk_SECRET" });
+    renderPanel();
+    await userEvent.click(await screen.findByRole("button", { name: "Make a key" }));
+    return within(await screen.findByTestId("arbiter-waiting")).getByTestId("moving-line");
+  };
+
+  it("the bot moves while running when motion is allowed", async () => {
+    mockReducedMotion(false);
+    renderPanel();
+    const bot = await screen.findByTestId("arbiter-bot");
+    expect(bot).toHaveAttribute("data-still", "false");
+    expect(within(bot).getByTestId("triage-bot")).toHaveAttribute("data-bob", "true");
+    expect(animatedIn(bot)).toContain("triage-bob");
+  });
+
+  it("the bot is still while running with reduced motion", async () => {
+    mockReducedMotion(true);
+    renderPanel();
+    const bot = await screen.findByTestId("arbiter-bot");
+    expect(screen.getByTestId("arbiter-state")).toHaveAttribute("data-running", "true");
+    expect(bot).toHaveAttribute("data-still", "true");
+    expect(within(bot).queryByTestId("triage-bot")).toBeNull();
+    // Nothing in the state box carries a class kit.css animates: no hop, no bob, no blink.
+    expect(animatedIn(screen.getByTestId("arbiter-state"))).toEqual([]);
+  });
+
+  it("the moving line is still with reduced motion: kit.css stops every class that moves it", async () => {
+    mockReducedMotion(true);
+    const moving = animatedIn(await waitingLine());
+    // The line does move when motion is allowed, so the check below is about something.
+    expect(moving).toEqual(["triage-shimmer"]);
+    for (const c of moving) expect(STOPPED).toContain(c);
+    // What it says stays readable with the line stopped.
+    expect(screen.getByTestId("arbiter-waiting")).toHaveTextContent("Waiting for the machine to check in");
+  });
+});
+
+describe("with a keyboard", () => {
+  /** Tab until `el` has the focus, as a person would; fails when Tab never reaches it. */
+  const tabTo = async (find: () => HTMLElement) => {
+    for (let i = 0; i < 40; i += 1) {
+      await userEvent.tab();
+      if (document.activeElement === find()) return;
+    }
+    throw new Error(`Tab never reached ${find().textContent}`);
+  };
+
+  it("Tab reaches the server switch, Turn on, Revoke key and a project's buttons, and the keys press them", async () => {
+    api.arbiterSetting.mockResolvedValue(setting({ on: false }));
+    api.setArbiterSetting.mockResolvedValue(setting({ on: true }));
+    api.revokeArbiterKey.mockResolvedValue(undefined);
+    api.setArbiterMode.mockResolvedValue({ project_id: "p1", on: false, mode: "off", can_change: true, max_tries: 2, wanted: [] });
+    renderPanel();
+    const row = await screen.findByTestId("arbiter-machine");
+    await waitFor(() => expect(within(row).getByRole("button", { name: "Revoke key" })).toBeEnabled());
+
+    // The server switch: Enter opens the question, and the next Tab stop is Turn on.
+    await tabTo(() => screen.getByRole("switch", { name: /Use the arbiter on this server/ }));
+    await userEvent.keyboard("{Enter}");
+    expect(api.setArbiterSetting).not.toHaveBeenCalled();
+    await userEvent.tab();
+    expect(screen.getByRole("button", { name: "Turn on" })).toHaveFocus();
+    await userEvent.keyboard(" ");
+    await waitFor(() => expect(api.setArbiterSetting).toHaveBeenCalledWith({ on: true }));
+    await waitFor(() => expect(screen.getByRole("switch", { name: /Use the arbiter/ })).toHaveAttribute("aria-checked", "true"));
+
+    // Revoke key: two presses from the keyboard, and the first alone revokes nothing.
+    await tabTo(() => within(row).getByRole("button", { name: "Revoke key" }));
+    await userEvent.keyboard("{Enter}");
+    expect(api.revokeArbiterKey).not.toHaveBeenCalled();
+    expect(within(row).getByRole("button", { name: "Confirm: stop this machine" })).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(api.revokeArbiterKey).toHaveBeenCalledWith("k1"));
+
+    // A project's three buttons are Tab stops in reading order; Space presses Off.
+    const projectRow = screen.getByTestId("arbiter-project");
+    await tabTo(() => within(projectRow).getByRole("button", { name: "Follow server" }));
+    await userEvent.tab();
+    expect(within(projectRow).getByRole("button", { name: "On" })).toHaveFocus();
+    await userEvent.tab();
+    expect(within(projectRow).getByRole("button", { name: "Off" })).toHaveFocus();
+    await userEvent.keyboard(" ");
+    await waitFor(() => expect(api.setArbiterMode).toHaveBeenCalledWith("p1", "off"));
+  });
+
+  it("Cancel from the keyboard changes nothing", async () => {
+    api.arbiterSetting.mockResolvedValue(setting({ on: false }));
+    renderPanel();
+    await tabTo(() => screen.getByRole("switch", { name: /Use the arbiter on this server/ }));
+    await userEvent.keyboard(" ");
+    await tabTo(() => screen.getByRole("button", { name: "Cancel" }));
+    await userEvent.keyboard("{Enter}");
+    expect(screen.queryByTestId("arbiter-confirm-on")).toBeNull();
+    expect(api.setArbiterSetting).not.toHaveBeenCalled();
+  });
+
+  it("every control is a native button, select or link, with no tab order of its own", async () => {
+    api.arbiterStatus.mockResolvedValue(status({ projects: [project({ has_preamble: false })] }));
+    renderPanel();
+    const panel = await screen.findByTestId("arbiter-panel");
+    await screen.findByTestId("arbiter-machine");
+    expect(panel.querySelectorAll("[tabindex]")).toHaveLength(0);
+    expect(panel.querySelectorAll("[onclick], [role=button]:not(button)")).toHaveLength(0);
+    expect(panel.querySelectorAll("button, select, a[href]").length).toBeGreaterThanOrEqual(10);
+  });
+});
+
+describe("at phone width", () => {
+  // jsdom lays nothing out, so this holds the classes that let each row fold at 375px.
+  it("the rows wrap, the state text can shrink, and the key and command break", async () => {
+    api.arbiterStatus.mockResolvedValue(status({ state: "not_set_up", machines: [] }));
+    api.makeArbiterKey.mockResolvedValue({ id: "k2", plaintext: "gb_wk_SECRET" });
+    const first = renderPanel();
+    await userEvent.click(await screen.findByRole("button", { name: "Make a key" }));
+    expect(await screen.findByTestId("arbiter-new-key")).toHaveClass("break-all");
+    expect(screen.getByTestId("arbiter-command")).toHaveClass("break-all");
+    first.unmount();
+
+    api.arbiterStatus.mockResolvedValue(status());
+    renderPanel();
+    // The page: a width cap, never a fixed width.
+    const panel = await screen.findByTestId("arbiter-panel");
+    expect(panel).toHaveClass("max-w-[900px]");
+    expect(panel.querySelectorAll("[class*='min-w-['], [class*=' w-['], [class*='whitespace-nowrap']")).toHaveLength(0);
+    // The state box: the bot beside a text column that may shrink, so its sentences wrap.
+    const text = screen.getByTestId("arbiter-state-text").parentElement!;
+    expect(text).toHaveClass("min-w-0");
+    expect(text.parentElement).toBe(screen.getByTestId("arbiter-state"));
+    // The server switch and its sentence, and the number buttons.
+    expect(screen.getByRole("switch", { name: /Use the arbiter/ }).parentElement).toHaveClass("flex", "flex-wrap");
+    expect(screen.getByRole("group", { name: "Questions at the same time" })).toHaveClass("flex", "flex-wrap");
+    // A machine's row, and a project's row.
+    expect(await screen.findByTestId("arbiter-machine")).toHaveClass("flex", "flex-wrap");
+    const projectLine = within(screen.getByTestId("arbiter-project")).getByText("Core").parentElement!;
+    expect(projectLine).toHaveClass("flex", "flex-wrap");
+    expect(within(projectLine).getByRole("button", { name: "Follow server" })).toBeInTheDocument();
   });
 });
