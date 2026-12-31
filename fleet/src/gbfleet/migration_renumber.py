@@ -14,6 +14,12 @@ A migration that imports another migration's revision, or a branch that edits an
 existing migration, is not rewritten. The reason starts with ``REFUSE_PREFIX`` so the
 merger can hand it back to the builder unchanged. Anything else this cannot rewrite
 mechanically returns ``action="none"`` and the caller's single-head check stands.
+
+A renumber that moves the chain head also rewrites the range AGENTS.md states and runs the
+two scripts that copy AGENTS.md into other files (GRPH-3511), or the new head fails the
+docs test. A repository without that line, or without both scripts, is left alone. If the
+rewritten line would conflict with a base that states the old number, the base is merged
+into the branch first, under the renumber commit.
 """
 from __future__ import annotations
 
@@ -22,6 +28,7 @@ import fnmatch
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +43,13 @@ _REVISES = re.compile(r"^(Revises:\s*)(\S+)", re.M)
 _NUMBERED = re.compile(r"^(\d+)_(.+)\.py$")
 
 REFUSE_PREFIX = "migration could not be renumbered"
+
+_AGENTS = "AGENTS.md"
+# The expression `tests/test_docs_sync.py` reads the stated head with.
+_RANGE = re.compile(r"(currently 0001[–-])(\d+)")
+_SCRIPTS = ("scripts/gen_subagents.py", "scripts/gen_playbooks.py")
+#: Where those two scripts write.
+_GENERATED = (".agents/", ".claude/", ".codex/", ".cursor/", "backend/scripts/gban_playbooks.json")
 
 
 @dataclass(frozen=True)
@@ -179,7 +193,16 @@ def renumber_for_merge(repo: Path, base_rev: str, head_sha: str, branch: str) ->
         return Attempt("none")
     if planned.refused:
         return Attempt("refused", reason=planned.refused, migration=planned.migration)
-    sha, err = _commit(repo, head_sha, planned.rewrites)
+    sha, err, restated = _commit(repo, head_sha, planned.rewrites)
+    if sha and restated and _conflicts(repo, base_rev, sha):
+        # The base states the old head and the branch now states the new one: put the
+        # base under the rewrite. A base that does not merge is left for the merger's
+        # conflict path, with the plain renumber pushed.
+        merged, merge_err, _ = _commit(repo, head_sha, planned.rewrites, merge=base_rev)
+        if merged:
+            sha = merged
+        elif merge_err != _NO_MERGE:
+            sha, err = "", merge_err
     if not sha:
         return Attempt("held", reason=f"migration renumber was not pushed: {err}")
     pushed, err = _push(repo, sha, branch)
@@ -210,10 +233,6 @@ def renumber_only(repo: Path | str, old: str, new: str, paths, base: str) -> boo
     other = [p for p in clean if p not in migration]
     if not migration:
         return False
-    if other:
-        from .worktree import paths_unchanged
-        if not paths_unchanged(repo, old, new, other):
-            return False
     try:
         old_files = versions_at(repo, old)
         new_files = versions_at(repo, new)
@@ -242,6 +261,10 @@ def renumber_only(repo: Path | str, old: str, new: str, paths, base: str) -> boo
                 return False
         if base_files is None or base_files.get(path) != src:
             return False
+    if other:
+        from .worktree import paths_unchanged
+        if not paths_unchanged(repo, old, new, other):
+            return _only_restated(repo, old, new, other, new_files)
     return True
 
 
@@ -573,7 +596,90 @@ def _deleted_migration(repo: Path, base_rev: str, head_sha: str) -> bool:
     return any(line.strip().endswith(".py") for line in diff.stdout.splitlines())
 
 
-def _commit(repo: Path, head_sha: str, rewrites: tuple[Rewrite, ...]) -> tuple[str, str]:
+# ---- the range AGENTS.md states, and the files generated from it (GRPH-3511) -------------------
+
+_NO_MERGE = "the base does not merge into the PR head"
+
+
+def _head_number(paths) -> str:
+    """The highest filename number, as the docs test reads it. "" when none is numbered."""
+    numbers = [n[0] for p in paths if (n := _numbered(p))]
+    return max(numbers, key=int) if numbers else ""
+
+
+def _restate(text: str, head: str) -> str:
+    return _RANGE.sub(lambda match: match.group(1) + head, text, count=1)
+
+
+def _restate_docs(wt: Path, head: str) -> tuple[bool, str]:
+    """State ``head`` in ``wt``'s AGENTS.md and regenerate from it. ``(changed, error)``."""
+    agents = wt / _AGENTS
+    if not head or not agents.is_file() or not all((wt / s).is_file() for s in _SCRIPTS):
+        return False, ""
+    text = agents.read_bytes().decode("utf-8", errors="surrogateescape")
+    stated = _restate(text, head)
+    if stated == text:
+        return False, ""
+    agents.write_bytes(stated.encode("utf-8", errors="surrogateescape"))
+    for script in _SCRIPTS:
+        try:
+            done = subprocess.run([sys.executable, "-I", "-B", script], cwd=str(wt),
+                                  capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return True, f"{script} did not run: {exc}"[:200]
+        if done.returncode != 0:
+            return True, f"{script} failed: {_last(done, f'exit {done.returncode}')}"
+    return True, ""
+
+
+def _blob(repo: Path | str, rev: str, path: str) -> bytes | None:
+    try:
+        done = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=str(repo), capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _only_restated(repo: Path | str, old: str, new: str, paths: list[str],
+                   new_files: dict[str, str]) -> bool:
+    """True when every change to ``paths`` is what restating the range produces.
+
+    Expected files are built from ``old``: its AGENTS.md with the head of ``new``'s chain,
+    and its own scripts run over that. So the scripts that run are the reviewed ones, and
+    any other edit to AGENTS.md or a generated file differs.
+    """
+    diff = _run(repo, "diff", "--name-only", "--no-renames", "-z", old, new, "--", *paths)
+    if diff is None or diff.returncode != 0:
+        return False
+    changed = [p for p in diff.stdout.split("\0") if p]
+    if not changed or any(p != _AGENTS and not p.startswith(_GENERATED) for p in changed):
+        return False
+    parent = Path(tempfile.mkdtemp(prefix="gb-renumber-"))
+    wt = parent / "wt"
+    try:
+        added = _run(repo, "worktree", "add", "--detach", "-q", str(wt), old)
+        if added is None or added.returncode != 0:
+            return False
+        restated, err = _restate_docs(wt, _head_number(new_files))
+        if not restated or err:
+            return False
+        return all((wt / p).is_file() and (wt / p).read_bytes() == _blob(repo, new, p)
+                   for p in changed)
+    except OSError:
+        return False
+    finally:
+        _run(repo, "worktree", "remove", "--force", str(wt))
+        shutil.rmtree(parent, ignore_errors=True)
+
+
+def _conflicts(repo: Path, base_rev: str, sha: str) -> bool:
+    done = _run(repo, "merge-tree", "--write-tree", base_rev, sha)
+    return done is not None and done.returncode == 1
+
+
+def _commit(repo: Path, head_sha: str, rewrites: tuple[Rewrite, ...],
+            merge: str = "") -> tuple[str, str, bool]:
+    """``(sha, error, restated)``. ``merge`` is a revision merged in before the rewrite."""
     parent = Path(tempfile.mkdtemp(prefix="gb-renumber-"))
     wt = parent / "wt"
     from .worktree import _identity_env
@@ -583,7 +689,12 @@ def _commit(repo: Path, head_sha: str, rewrites: tuple[Rewrite, ...]) -> tuple[s
     try:
         added = _run_env(repo, env, "worktree", "add", "--detach", "-q", str(wt), head_sha)
         if added is None or added.returncode != 0:
-            return "", _last(added, "could not check out the PR head")
+            return "", _last(added, "could not check out the PR head"), False
+        if merge:
+            joined = _run_env(wt, env, "-c", "commit.gpgsign=false", "-c", "rerere.enabled=false",
+                              "merge", "--no-ff", "--no-edit", "-q", merge)
+            if joined is None or joined.returncode != 0:
+                return "", _NO_MERGE, False
         for rewrite in rewrites:
             old = wt / rewrite.old_path
             new = wt / rewrite.new_path
@@ -591,18 +702,23 @@ def _commit(repo: Path, head_sha: str, rewrites: tuple[Rewrite, ...]) -> tuple[s
                 old.unlink()
             new.parent.mkdir(parents=True, exist_ok=True)
             new.write_text(rewrite.source)
-        staged = _run_env(wt, env, "add", "-A", "--", _VERSIONS)
+        names = (wt / _VERSIONS).glob("*.py")
+        restated, err = _restate_docs(wt, _head_number(p.name for p in names))
+        if err:
+            return "", err, restated
+        # A fresh worktree: everything changed in it is the rewrite or what the scripts wrote.
+        staged = _run_env(wt, env, "add", "-A")
         if staged is None or staged.returncode != 0:
-            return "", _last(staged, "could not stage the renumbered migrations")
+            return "", _last(staged, "could not stage the renumbered migrations"), restated
         lines = [f"{rw.old_path} -> {rw.new_path} down_revision {rw.down}" for rw in rewrites]
         message = "Renumber migrations onto the base head (gbfleet)\n\n" + "\n".join(lines)
         committed = _run_env(wt, env, "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
         if committed is None or committed.returncode != 0:
-            return "", _last(committed, "could not commit the renumber")
+            return "", _last(committed, "could not commit the renumber"), restated
         tip = _run(wt, "rev-parse", "HEAD")
         if tip is None or tip.returncode != 0 or not (tip.stdout or "").strip():
-            return "", "the renumbered worktree has no commit"
-        return tip.stdout.strip(), ""
+            return "", "the renumbered worktree has no commit", restated
+        return tip.stdout.strip(), "", restated
     finally:
         _run(repo, "worktree", "remove", "--force", str(wt))
         shutil.rmtree(parent, ignore_errors=True)
