@@ -490,12 +490,47 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "follows, is refused with a 409 and no key is minted; no try is used (GRPH-3425).",
          "enforced", _src("app/services/arbiter_starts.py", "begin"), "code",
          risk="standard"),
+    Rule("arbiter.at_start_limit", "build",
+         "At most the server's limit of arbiters run at once",
+         "POST /api/arbiter/starts counts every start with no ending, from any machine, under "
+         "a lock and refuses with a 409 at the server's max_running; no seat, key or start is "
+         "left behind and no try is used. A start made through POST /api/fleet/keys counts but "
+         "is never refused by it (GRPH-3427).",
+         "enforced", _src("app/services/arbiter_starts.py", "start_one"), "code",
+         risk="standard"),
+    Rule("arbiter.not_wanted", "build",
+         "A start needs a question the server still wants an arbiter for",
+         "POST /api/arbiter/starts is a 409 when the question's version changed, it already has "
+         "a recommendation, a start is running or its tries are used; nothing is minted "
+         "(GRPH-3427).",
+         "enforced", _src("app/services/arbiter_starts.py", "start_one"), "code",
+         risk="standard"),
     Rule("project.arbiter_person_only", "build",
          "The arbiter is turned on by a signed-in project owner or admin",
          "A project's arbiter switch is off until a signed-in owner or admin turns it on "
          "(PUT /api/projects/{id}/arbiter). An API key is refused by name and so is any other "
          "member; while it is off a ruling-wanted watcher starts no child (GRPH-3110).",
          "enforced", _src("app/routers/projects.py", "_arbiter_person"), "code",
+         risk="standard"),
+    Rule("keys.arbiter_watcher_limited", "build",
+         "The arbiter watcher's key reaches only its four calls",
+         "The whole-server watcher's key (gb_wk_, no project, no expiry) reaches "
+         "/api/arbiter/wanted, /starts, /tries and /watcher and nothing else: every other "
+         "route, /api/mcp included, and a path with no route is refused by name, and a route "
+         "added later is refused until it is named (GRPH-3426).",
+         "enforced", _src("app/security/authz.py", "refuse_arbiter_watcher"), "code",
+         risk="standard"),
+    Rule("settings.arbiter_key_person_only", "build",
+         "The arbiter watcher's key is made, listed and revoked by a signed-in person",
+         "POST, GET and DELETE /api/settings/arbiter/keys refuse an API key by name; nothing "
+         "changes (GRPH-3426).",
+         "enforced", _src("app/routers/settings.py", "_watcher_key_admin"), "code",
+         risk="standard"),
+    Rule("settings.arbiter_key_needs_box_admin", "build",
+         "The arbiter watcher's key is managed by a server admin",
+         "The same routes refuse a signed-in person who is not a server admin; nothing "
+         "changes (GRPH-3426).",
+         "enforced", _src("app/routers/settings.py", "_watcher_key_admin"), "code",
          risk="standard"),
     Rule("settings.arbiter_person_only", "build",
          "The server's arbiter setting is changed by a signed-in person",

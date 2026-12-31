@@ -1,0 +1,3 @@
+skip-path:
+  # Sample files the scanner tests read; not the product's own settings.
+  - cli/tests/fixtures

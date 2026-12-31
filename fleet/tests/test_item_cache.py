@@ -594,6 +594,44 @@ def test_the_pass_result_line_carries_its_calls_by_tool(monkeypatch):
     assert CALLS.since({"a": 1}, {"a": 3, "b": 1}) == {"a": 2, "b": 1}
 
 
+def test_cycle_counts_detail_reads_by_reason(clock, monkeypatch):
+    cycles = []
+    monkeypatch.setattr(observe, "emit", lambda event, **fields: cycles.append(fields))
+    monkeypatch.setattr(github_budget, "snapshot", lambda _repo: None)
+    project = Project(3)
+    client = project.client()
+    client.call("get_item_details", id="X-0")
+    client.call("search_items", status="backlog")
+
+    with github_budget.meter(None):
+        client.call("get_item_details", id="X-0")  # cache hit
+        client.call("get_item_details", id="X-0", include_brief=True)
+        client_mod.item_now(client, "X-0")
+        client.call("get_item_details", id="X-1")
+        client.call("get_item_details", id="X-1")  # no matching list row
+        clock[0] += TRUST_S + 1
+        client.call("get_item_details", id="X-0")
+        client.call("search_items", status="backlog")
+        client.call("update_item", id="X-0", status="blocked")
+        client.call("get_item_details", id="X-0")
+        client.call("get_item_details", id="X-0")  # the write has now been seen
+        client.call("update_item", id="X-0", status="next")
+        client.call("search_items", status="next")
+        client.call("get_item_details", id="X-0")  # fresh row, changed version
+    with github_budget.meter(None):
+        client.call("get_item_details", id="X-2")
+
+    first, second = cycles
+    reasons = first["get_item_details_by_reason"]
+    assert reasons == {
+        "brief": 1, "decision": 1, "first_read": 1,
+        "no_list_row": 2, "list_too_old": 1, "write_since": 2,
+    }
+    assert sum(reasons.values()) == first["api_calls"]["get_item_details"] == 8
+    assert second["get_item_details_by_reason"] == {"first_read": 1}
+    assert second["api_calls"] == {"get_item_details": 1}
+
+
 # -- GRPH-3202: a decision taken from the shared listing reads the item first ----------------
 #
 # Several drains on two machines share a line, so an item changing under a pass is the normal
@@ -1041,3 +1079,111 @@ def test_a_blocker_is_not_cleared_on_a_done_item_somebody_else_reopened(clock):
     for _ in range(3):
         assert supervisor.clear_stale_blockers(client) == []
     assert project.reads["ZZ-3"] == 1
+
+
+# ── GRPH-3509: a drain asks only for what changed since its last look ──────
+
+
+class Slow(Project):
+    """`Project` with a board the size of the measured one: 80 open items, and 20 done items
+    something links to, which no open listing names."""
+
+    def __init__(self, *, delta: bool = True, **kw) -> None:
+        super().__init__(80, done=20, **kw)
+        #: False: a server from before `changed_since`, which refuses it by name.
+        self.delta = delta
+        for i in range(20):
+            self.items[f"D-{i}"]["links"] = [{"type": "semantic", "a": f"D-{i}", "b": "X-0"}]
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        args = body["params"]["arguments"]
+        if body["params"]["name"] != "search_items" or "changed_since" not in args:
+            return super()._handle(request)
+        self.calls["search_items"] += 1
+        self.searches.append(args)
+        if not self.delta:
+            result = {"isError": True, "structuredContent": {"error": {
+                "code": "validation",
+                "message": "search_items does not take changed_since"}}}
+        else:
+            result = {"structuredContent": self._changes(args)}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
+                                         "result": result})
+
+    def _changes(self, args: dict) -> dict:
+        scope = [i for i, r in self.items.items() if r["status"] in args["statuses"]
+                 or i in args.get("watch", [])]
+        before = json.loads(args["changed_since"] or "{}")
+        now = {i: f"v{self.revs[i]}" for i in scope}
+        return {"results": [self._row(i) for i in scope if before.get(i) != now[i]],
+                "removed": [i for i in before if i not in now], "total": len(scope),
+                "order": scope, "has_more": False, "marker": json.dumps(now),
+                **({} if before else {"reset": "first"})}
+
+
+def _idle_passes(client: Graphban, clock, passes: int = 20) -> None:
+    """One pass lists, then reads every ticket after the server has taken longer than
+    `TRUST_S` to answer. Nothing on the board changes."""
+    for _ in range(passes):
+        client.reads.begin()
+        try:
+            scheduler.owners(client, [scheduler.Scope("L", "line")], ready={})
+            supervisor._search_status_pages(client, "blocked", prd=None)
+            until_review._review_rows(client)
+            waits.ids(client)
+            clock[0] += TRUST_S + 10
+            for item in [*(f"X-{i}" for i in range(80)), *(f"D-{i}" for i in range(20))]:
+                client.call("get_item_details", id=item)
+        finally:
+            client.reads.end()
+
+
+def test_twenty_idle_passes_read_each_of_a_hundred_tickets_at_most_once(clock):
+    """Acceptance. Before GRPH-3509 the same passes made 2000 reads: each of the 100
+    tickets once a pass, the open ones because the listing was older than `TRUST_S` by
+    then and the done ones because no listing named them."""
+    project = Slow()
+    _idle_passes(project.client(), clock)
+    assert max(project.reads.values()) == 1, project.reads.most_common(3)
+    assert sum(project.reads.values()) <= 100
+
+
+def test_a_server_without_changed_since_is_listed_and_read_as_before(clock):
+    project = Slow(delta=False)
+    _idle_passes(project.client(), clock)
+    assert sum(project.reads.values()) == 2000
+    # Asked once, refused, and never again.
+    assert sum("changed_since" in a for a in project.searches) == 1
+
+
+def test_a_delta_that_says_there_is_more_is_not_kept():
+    """A short `changed_since` answer is not a board. Applying one would cache a
+    scope that never reports an edit past the rows it sent (GRPH-3509)."""
+    row = {"id": "X-0", "status": "next", "version": "v1"}
+    base = {"results": [row], "removed": [], "total": 1, "order": ["X-0"],
+            "marker": "m", "reset": "first"}
+
+    def ask(reply):
+        cache = ItemCache(clock=lambda: 0.0)
+        _, before = cache.delta("q")
+        return cache, cache.looked("q", before, reply, (0, 0.0))
+
+    cache, got = ask({**base, "has_more": True})
+    assert got is None and cache.delta("q")[0]["changed_since"] == ""
+    cache, got = ask({**base, "has_more": False})
+    assert got is not None and cache.delta("q")[0]["changed_since"] == "m"
+    # A reply that does not say whether it is complete is not one.
+    cache, got = ask(base)
+    assert got is None and cache.delta("q")[0]["changed_since"] == ""
+
+
+def test_a_ticket_that_changed_is_read_again_and_the_others_are_not(clock):
+    project = Slow()
+    client = project.client()
+    _idle_passes(client, clock, 2)
+    before = Counter(project.reads)
+    project.write("X-3", title="edited")
+    project.write("D-4", title="edited")
+    _idle_passes(client, clock, 2)
+    assert project.reads - before == Counter({"X-3": 1, "D-4": 1})

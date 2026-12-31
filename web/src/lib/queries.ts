@@ -55,6 +55,7 @@ export const keys = {
   specPreamble: (projectId: string) => ["spec-preamble", projectId] as const,
   specDesignSet: (setId: string) => ["spec-design-set", setId] as const,
   specLibrary: (projectId: string) => ["spec-library", projectId] as const,
+  specSecurityReview: (projectId: string, slug: string) => ["spec-security-review", projectId, slug] as const,
   specDocument: (projectId: string, docId: string) => ["spec-document", projectId, docId] as const,
   specSearch: (projectId: string, q: string, kinds: readonly string[]) =>
     ["spec-search", projectId, q, kinds.join(",")] as const,
@@ -683,6 +684,16 @@ export function useSpecDesignSet(setId: string) {
     queryKey: keys.specDesignSet(setId),
     queryFn: () => api.specDesignSet(setId),
     enabled: !!setId,
+    retry: false,
+  });
+}
+
+/** The Security review section of a system spec (GRPH-3472). */
+export function useSpecSecurityReview(projectId: string, slug: string) {
+  return useQuery({
+    queryKey: keys.specSecurityReview(projectId, slug),
+    queryFn: () => api.specSecurityReview(projectId, slug),
+    enabled: !!projectId && !!slug,
     retry: false,
   });
 }

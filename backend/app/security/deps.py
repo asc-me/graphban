@@ -111,7 +111,23 @@ def get_agent_key(
                       f"call {_route_path(request) or 'this route'}",
                       rule_id=ARBITER_KEY_RULE,
                       hint="this key reaches only " + ", ".join(sorted(ARBITER_KEY_ROUTES)))
+    if key.arbiter_watcher and not watcher_route_allowed(_route_path(request)):
+        from app.security.authz import refuse_arbiter_watcher
+
+        refuse_arbiter_watcher(_route_path(request), ARBITER_WATCHER_KEY_ROUTES)
     return key
+
+
+#: The only routes the arbiter watcher key reaches (GRPH-3426): list the questions that want
+#: a recommendation, start one, record a try, and report that the watcher is running. A route
+#: added later is refused until it is named here. `main.fence_arbiter_watcher_key` applies the
+#: same list to every request, so a route that never reads a key still refuses one.
+ARBITER_WATCHER_KEY_ROUTES = frozenset({
+    "/api/arbiter/wanted", "/api/arbiter/starts", "/api/arbiter/tries", "/api/arbiter/watcher"})
+
+
+def watcher_route_allowed(path: str) -> bool:
+    return path in ARBITER_WATCHER_KEY_ROUTES
 
 
 #: The only route an arbiter key reaches (GRPH-3109).

@@ -20,6 +20,7 @@ FRESH = {
     "revoked_at", "revoked_act", "revoked_by", "session_id", "owner_kind", "owner_id",
     "successor_id", "idle_notice_at", "adoption_error", "adoption_failed_at",
     "adopts_key_id", "revoked_by_user_id", "unowned_idle_from",
+    "arbiter_watcher",  # never renewed: only a session-owned key renews (GRPH-3426)
 }
 
 

@@ -3030,9 +3030,12 @@ _FILTER_READS = frozenset({
 #: refused rather than dropped.
 #: `merge_unrecorded: true` and `branch` (GRPH-3228) are the merger's two reads: the items
 #: whose merge is not recorded or whose backport is outstanding, and the items on one branch.
+#: `changed_since` (GRPH-3509) is a marker from the last such answer ("" the first time):
+#: only rows that changed, were added or left the scope come back. `watch` adds item ids
+#: to the scope, whatever their status.
 _SEARCH_WAIT_ARGS = frozenset({
     "line_id", "scopes", "cross_project_waits", "hold", "statuses", "merge_unrecorded",
-    "branch"})
+    "branch", "changed_since", "watch"})
 
 
 def _known_args(name: str, props: dict) -> set[str]:
@@ -4801,6 +4804,73 @@ def _merge_filters(args: dict) -> dict:
     return {"branch": branch, "merge_unrecorded": bool(unrecorded)}
 
 
+#: `changed_since` `watch`: the most ids one call may name.
+WATCH_CAP = 1000
+
+#: How many matches an ordinary `search_items` loads before it pages. Not used for
+#: `changed_since`: that answer is the whole scope (GRPH-3509).
+_SEARCH_MATCH_CAP = 10_000
+
+
+def _delta_args(args: dict) -> tuple[str, list[str]] | None:
+    """`search_items`' `changed_since` and `watch` (GRPH-3509), or None when not asked."""
+    marker, watch = args.get("changed_since"), args.get("watch")
+    if marker is None:
+        if watch is not None:
+            raise errors.Validation("watch needs changed_since")
+        return None
+    if not isinstance(marker, str):
+        raise errors.Validation("changed_since must be a marker string", hint='"" for the first call')
+    if args.get("hold"):
+        raise errors.Validation("changed_since does not take hold")
+    watch = watch or []
+    if not isinstance(watch, list) or len(watch) > WATCH_CAP \
+            or not all(isinstance(w, str) for w in watch):
+        raise errors.Validation(f"watch must be at most {WATCH_CAP} item ids")
+    return marker, watch
+
+
+def _changed_page(call: ToolCall, rows: list, delta: tuple[str, list[str]],
+                  question: list, shape, lean: bool) -> dict:
+    """The `changed_since` answer: the changed rows whole, never paged, the ids that left,
+    and the next marker. Only changed rows are rendered.
+
+    `rows` is the whole scope. A cap here, with `has_more` left false, makes the marker
+    cover only the rows that fit, and an edit past them comes back as nothing changed
+    (GRPH-3509)."""
+    db, args, readable, pid = call.db, call.args, call.readable, call.pid
+    marker, watch = delta
+    have = {i.id for i in rows}
+    rows = rows + [i for i in items_svc.items_by_key(db, pid, watch) if i.id not in have] \
+        if pid and watch else rows
+    items_svc.load_whole(db, rows)
+    scope_ids = readable if pid in readable else [*readable, pid]
+    asked = json.dumps([call.key.id, pid, sorted(str(r) for r in scope_ids), lean, question],
+                       default=str, sort_keys=True)
+    got = items_svc.changes_since(db, rows, scope_ids, marker, asked)
+    shown = got["changed"]
+    with items_svc.batched_row_lookups(db, shown):
+        results = [_with_filed_from(shape(i), i) for i in shown]
+        if shown and args.get("cross_project_waits"):
+            from app.services import prioritization
+
+            ctx = prioritization.context(
+                db, pid, open_only=all(i.status != "done" for i in shown))
+            for row, item in zip(results, shown):
+                row["cross_project_waits"] = prioritization.cross_project_waits(ctx, item)
+    for row, item in zip(results, shown):
+        row["version"] = got["versions"][item.key]
+    # `has_more` is false only because `rows` is the whole scope. A caller that keeps
+    # a board must refuse any other value: the marker would not cover the rows left out.
+    out = {"results": results, "total": len(rows), "has_more": False,
+           "removed": got["removed"], "marker": got["marker"]}
+    if got["order"] is not None:
+        out["order"] = got["order"]
+    if got["reset"]:
+        out["reset"] = got["reset"]
+    return out
+
+
 def tool_search_items(call: ToolCall) -> Any:
     db, args, readable, pid = call.db, call.args, call.readable, call.pid
     # GRPH-2614. `scopes` is a drain record. When it is present, `prd_id` and
@@ -4821,12 +4891,25 @@ def tool_search_items(call: ToolCall) -> Any:
     open_statuses = _status_list(args.get("statuses"))
     if open_statuses is None and args.get("cross_project_waits") and not args.get("status"):
         open_statuses = ("next", "backlog", "blocked", "in_progress")
+    # The ordinary search stops at this many matches, then pages. A `changed_since`
+    # read does not: that cap, reported as `has_more: false`, dropped every edit past
+    # it and the client cached the hole (GRPH-3509).
+    delta = _delta_args(args)
     rows = items_svc.search_items(
         db, args.get("query", ""), status=args.get("status"), project_id=pid,
-        tags=args.get("tags"), limit=10_000, prd_id=stored_prd,
+        tags=args.get("tags"), limit=None if delta is not None else _SEARCH_MATCH_CAP,
+        prd_id=stored_prd,
         line_id=stored_line, scopes_union=scope, statuses=open_statuses, light=True,
-        **_merge_filters(args),
+        **(merge := _merge_filters(args)),
     )
+    if delta is not None:
+        lean = not _full(args)
+        shape = _lean_item if lean else (
+            lambda i: {**_item_dict(i), "blocker": i.blocker or ""})
+        return _changed_page(call, rows, delta, [
+            args.get("query", ""), args.get("status"), args.get("tags"), stored_prd,
+            stored_line, scope, open_statuses, merge,
+            bool(args.get("cross_project_waits"))], shape, lean)
     hold, lean = bool(args.get("hold")), not _full(args)
     fields = HOLD_FIELDS if hold else (LEAN_FIELDS if lean else None)
     # Named when any row of the result carries it, on this page or not.

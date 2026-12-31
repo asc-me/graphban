@@ -2887,6 +2887,11 @@ class ApiKey(Base):
     #: the question is answered (`authz.require_arbiter_key_call`, `verify_api_key`).
     arbiter_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
     arbiter_question_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: The WATCHER key (GRPH-3426, P163 "Keys"): the whole-server arbiter watcher's key. It
+    #: belongs to no project (`project_id` NULL does NOT mean "every project" for it), never
+    #: expires or idles out, and reaches only `/api/arbiter` (`deps.ARBITER_WATCHER_KEY_ROUTES`).
+    arbiter_watcher: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
+                                                  nullable=False)
     last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Where the deployment using this credential says it can be reached (PRD-21 D6).
     #
@@ -3133,6 +3138,13 @@ class SpecReview(Base):
     reviewer: Mapped[str] = mapped_column(String, default="", server_default="")
     sound: Mapped[list] = mapped_column(JSON)
     not_checked: Mapped[list] = mapped_column(JSON)
+    # GRPH-3472: what was reviewed, statements that are not true, decisions for the owner,
+    # and each section's hash at review time (so a later version names what changed).
+    model: Mapped[str] = mapped_column(String, default="", server_default="")
+    independent: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    not_true: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    decisions: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    section_hashes: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -3156,6 +3168,16 @@ class SpecFinding(Base):
     details: Mapped[str] = mapped_column(String, default="", server_default="")
     fingerprint: Mapped[str] = mapped_column(String)
     item_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # GRPH-3472: where in the spec, how it was confirmed, what to do, and how it ended.
+    spec_part: Mapped[str] = mapped_column(String, default="", server_default="")
+    confirmation: Mapped[str] = mapped_column(String, default="not confirmed",
+                                              server_default="not confirmed")
+    recommendation: Mapped[str] = mapped_column(String, default="", server_default="")
+    state: Mapped[str] = mapped_column(String, default="open", server_default="open")
+    fixed_by_item: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -6256,6 +6278,21 @@ class ArbiterSetting(Base):
     model: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
     max_running: Mapped[int] = mapped_column(Integer, default=2, server_default="2",
                                              nullable=False)
+
+
+class ArbiterWatcherReport(Base):
+    """What a watcher key last reported about itself (GRPH-3426): one row per key and machine."""
+
+    __tablename__ = "arbiter_watcher_reports"
+    __table_args__ = (UniqueConstraint("key_id", "machine", name="uq_arbiter_watcher_key_machine"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    key_id: Mapped[str] = mapped_column(ForeignKey("api_keys.id"), index=True)
+    machine: Mapped[str] = mapped_column(String, nullable=False)
+    model: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
+    check_every_seconds: Mapped[int] = mapped_column(Integer, default=0, server_default="0",
+                                                     nullable=False)
+    last_checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class ArbiterStart(Base):

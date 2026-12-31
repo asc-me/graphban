@@ -898,8 +898,10 @@ def _poll_merges(db: Session, clock: float) -> None:
             continue  # still open: its waiting time counts as it does today
         state, at = seen
         # A note, not a merge receipt: the drain did not make this merge.
+        # The commit is GitHub's own `merge_commit_sha` from this same answer: no extra call.
+        sha = str(got[0].get("merge_commit_sha") or "")
         items_svc.update_item(db, item.id, evidence=[{
-            "kind": "note", "detail": fs.forge_note(number, state, at), "url": url}])
+            "kind": "note", "detail": fs.forge_note(number, state, at, sha), "url": url}])
 
 
 # ---- outside items (GRPH-3050, GRPH-P149 "Outside items and the drains") -------------------
