@@ -143,22 +143,27 @@ class SchedulerRefused(AssertionError):
     """A test reached a real service-manager mutation it did not stub (GRPH-2334)."""
 
 
-#: `launchctl` / `systemctl --user` verbs that change what the developer's own service
-#: manager runs. Reads (`list`, `is-active`, `show`) are left alone.
+#: `launchctl` / `systemctl --user` / `schtasks` verbs that change what the developer's own
+#: service manager runs. Reads (`list`, `is-active`, `show`, `/Query`) are left alone.
+#: Lower case: Task Scheduler reads its switches in any case.
 _SCHEDULER_MUTATIONS = {
     "launchctl": {"bootout", "bootstrap"},
     "systemctl": {"disable", "enable"},
+    "schtasks": {"/create", "/run", "/change", "/end", "/delete"},
 }
 
 
 def _scheduler_mutation(cmd) -> bool:
     if not cmd:
         return False
-    tool = os.path.basename(str(cmd[0]))
+    # Split on both separators: a Windows path must read the same on every platform.
+    tool = str(cmd[0]).replace("\\", "/").rsplit("/", 1)[-1]
+    args = [str(a) for a in cmd[1:]]
+    if tool.lower() in ("schtasks", "schtasks.exe"):
+        tool, args = "schtasks", [a.lower() for a in args]
     verbs = _SCHEDULER_MUTATIONS.get(tool)
     if not verbs:
         return False
-    args = [str(a) for a in cmd[1:]]
     if tool == "systemctl" and "--user" not in args:
         return False
     return any(a in verbs for a in args)
@@ -166,8 +171,9 @@ def _scheduler_mutation(cmd) -> bool:
 
 @pytest.fixture(autouse=True)
 def no_booting_out_the_real_service(monkeypatch):
-    """`service._run` refuses a real `launchctl bootout|bootstrap` or a
-    `systemctl --user disable|enable` that the test did not stub (GRPH-2334).
+    """`service._run` refuses a real `launchctl bootout|bootstrap`, a
+    `systemctl --user disable|enable` or a `schtasks /Create|/Run|/Change|/End|/Delete`
+    that the test did not stub (GRPH-2334, GRPH-3533).
 
     A fleet child that ran this suite with `GBFLEET_SERVICE_NAME=drain` inherited from the
     service that spawned it booted the developer's real drain out of launchd. A test that
