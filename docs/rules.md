@@ -295,7 +295,7 @@ A per-project library rule (stage Plan, level `checked`: the brief reads it, not
 with four optional list params, one glob list per class: `frontend`, `migration`, `mcp_tool`,
 `docs`. `*` and `**` both match across `/`. The defaults are Graphban's own layout and reproduce
 the old matching exactly (`frontend` = `web`, `web/**`; `migration` = `*alembic/versions*`,
-`*models/__init__*`; `mcp_tool` = `*mcp_server.py`; `docs` = `*.md`, `docs/**`), so nothing
+`*models/__init__*`, `*app/models/*`; `mcp_tool` = `*mcp_server.py`; `docs` = `*.md`, `docs/**`), so nothing
 changes on upgrade. An empty list means that class never matches.
 
 `frontend` drives the brief's `lane` (an item touching only `client/**` reads `frontend`), and
