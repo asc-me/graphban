@@ -72,6 +72,8 @@ NATIVE_ROOT = "/opt/graphban"
 COMPOSE_LOG = "/run/graphban-apply/deploy.log"
 NATIVE_LOG = "upgrade.log"
 _HELPER_TIMEOUT = 3.0
+# apply answers after the helper's git status/fetch/checkout; a loaded box took ~9s (GRPH-3569).
+_APPLY_TIMEOUT = 120.0
 _DOWNLOAD_TIMEOUT = 60.0
 
 NOTE_PLACEHOLDER = (
@@ -708,8 +710,11 @@ def apply(tag: str, *, check_fn=None, send=None, native_start=None,
         asset = (payload.get("latest") or {}).get("asset") or ""
         got = starter(latest, asset)
     else:
-        send_fn = send if send is not None else talk
-        got = send_fn({"op": "apply", "tag": latest})
+        msg = {"op": "apply", "tag": latest}
+        if send is not None:
+            got = send(msg)
+        else:
+            got = talk(msg, timeout=_APPLY_TIMEOUT)
     if not got.get("ok"):
         return {"ok": False, "status": 502, "error": got.get("error") or "apply refused"}
     return {"ok": True, "status": 202, "started": True, "tag": latest,
