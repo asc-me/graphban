@@ -307,6 +307,21 @@ record that cannot be read at start exits
 The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`, `priority`,
 `max_seats`), `drain_reads` and `drain_spend` (see Spend above).
 
+### Grouped full-run trial (GRPH-3612)
+
+Each `--prd`, `--line` and `--drain` cycle may try one group of signed-off open pull
+requests: combine them on current main, run the full suite once on that tree, and split a
+failing group. The trial never merges, approves, or records `suite_green`. A required check
+waiting for a runner, an unread runner answer, or `GB_GROUP_TRIAL=0` (also `false`, `off`,
+`no`) skips it. A fault or a hang in the trial is logged and the drain continues.
+
+Results persist in the drain state directory as `group-trial.json` (or
+`<repo-key>.group-trial.json` under the default state root). The file holds `results`,
+`ungrouped` (ready PRs that could not be grouped, with the reason), `truncated` (the
+signed-off read had more rows than one page), `main_moved`, `cycles`, and `report`
+(`group_sizes`, machine time, split time, failure rate, shared-file groups apart from the
+rest). Read that file after a run; a restart does not clear it.
+
 **A server restart is waited out (GRPH-3024).** A refused or dropped connection, a name that
 does not resolve, or an HTTP 502, 503 or 504 is read as a server that is restarting. A standing
 watcher (`until --on <event>`), and a `--drain`, `--line` or `--prd` run with no live child,

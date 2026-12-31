@@ -1339,12 +1339,159 @@ def test_scope_reads_only_signed_off_tasks_in_scope_with_one_call():
             _row("A")]
     p = _Planner(rows)
     assert [r["id"] for r in um.signed_off_scope_rows(p, "P1", None)] == ["A", "F"]
-    assert len(p.calls) == 1
+    assert len(p.calls) == 1 and p.calls[0][1].get("prd_id") == "P1"
     p = _Planner(rows)
     assert [r["id"] for r in um.signed_off_scope_rows(p, None, "L")] == ["F"]
+    assert p.calls[0][1].get("line_id") == "L"
     p = _Planner(rows)
     got = um.signed_off_scope_rows(p, None, None, inside=lambda r: r["id"] in ("A", "B"))
     assert [r["id"] for r in got] == ["A", "B"] and len(p.calls) == 1
     p = _Planner(rows)  # rows the cycle already read cost no call
     assert um.signed_off_scope_rows(p, "P1", None, rows=rows) and p.calls == []
     assert um.signed_off_scope_rows(p, None, None) == [] and p.calls == []
+
+
+def test_scope_read_reports_truncation_when_the_page_has_more(monkeypatch):
+    from gbfleet import until_merge as um
+    monkeypatch.setattr(um, "_TRIAL_LIMIT", 2)
+    rows = [_row("A"), _row("B"), _row("C")]
+
+    class _Paged(_Planner):
+        def call(self, name, **kw):
+            self.calls.append((name, kw))
+            limit = int(kw.get("limit") or 2)
+            return {"results": self.rows[:limit], "has_more": len(self.rows) > limit}
+
+    p = _Paged(rows)
+    got = um.signed_off_scope_read(p, "P1", None)
+    assert [r["id"] for r in got["rows"]] == ["A", "B"]
+    assert got["truncated"] is True and got["calls"] == 1
+
+
+def test_scope_read_leaves_out_a_merged_or_closed_pr():
+    from gbfleet import until_merge as um
+    merged = _row("M", evidence=[{"kind": "url", "commit": "a" * 40,
+                                  "detail": "merged by gbfleet", "url": "https://example/pull/1"}])
+    closed = _row("C", pr_state="CLOSED")
+    open_pr = _row("A")
+    p = _Planner([merged, closed, open_pr])
+    assert [r["id"] for r in um.signed_off_scope_rows(p, "P1", None)] == ["A"]
+
+
+def _trial_row(item, branch, paths):
+    return _row(item, branch=branch, touchpoints=list(paths), prd_id="P1")
+
+
+def test_a_cycle_with_two_signed_off_prs_starts_one_group(git_repo, tmp_path):
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+    p = _Planner(rows)
+    ran = []
+    got = um.trial_cycle(
+        p, repo, base, prd="P1", state=tmp_path, rows=None,
+        required_waiting=False, free_runners=1, background=False,
+        verify=lambda c: ran.append(c) or True)
+    assert got["started"] == 1 and got["groups"] == [["GRPH-1", "GRPH-2"]]
+    assert ran and got["calls"] == 1
+    stored = um.load_group_trial(um.group_trial_path(repo, tmp_path))
+    assert stored["results"] and stored["results"][0]["group"] == ["GRPH-1", "GRPH-2"]
+    assert stored["report"]["approves"] is False and stored["report"]["merges"] is False
+    # A restart reads the same file.
+    again = um.load_group_trial(um.group_trial_path(repo, tmp_path))
+    assert again["results"][0]["outcome"] == "passed"
+
+
+def test_a_cycle_with_a_required_check_waiting_starts_none(git_repo, tmp_path):
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+    ran = []
+    got = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=True, free_runners=4, background=False,
+        verify=lambda c: ran.append(c) or True)
+    assert got["started"] == 0 and ran == []
+    assert got["skipped"] == "required check waiting"
+
+
+def test_each_scope_makes_at_most_one_extra_call(git_repo, tmp_path):
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    rows = [_trial_row("GRPH-1", "missing", ["a.txt"])]
+
+    class _Drain:
+        scopes = [type("S", (), {"kind": "prd", "key": "P1"})()]
+
+        def owns(self, row):
+            return row.get("prd_id") == "P1"
+
+    for kwargs in ({"prd": "P1"}, {"line": "L"}, {"drain": _Drain()}):
+        p = _Planner(rows)
+        um.trial_cycle(p, repo, base, state=tmp_path, required_waiting=True,
+                       background=False, **kwargs)
+        searches = [c for c in p.calls if c[0] == "search_items"]
+        assert len(searches) == 1
+        p2 = _Planner(rows)
+        um.trial_cycle(p2, repo, base, state=tmp_path, rows=rows, required_waiting=True,
+                       background=False, **kwargs)
+        assert p2.calls == []
+
+
+def test_the_drain_cycle_calls_the_group_trial():
+    import inspect
+    from gbfleet import until
+    src = inspect.getsource(until._loop)
+    assert "trial_cycle_async(" in src
+
+
+def test_a_hanging_trial_does_not_block_the_cycle(git_repo, tmp_path):
+    import time
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+
+    def hang(_commit):
+        time.sleep(30)
+        return True
+
+    began = time.monotonic()
+    got = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=False, free_runners=1, background=True, verify=hang)
+    elapsed = time.monotonic() - began
+    assert got["started"] == 1 and elapsed < 2
+
+
+def test_a_trial_fault_does_not_raise_into_the_drain(git_repo, tmp_path):
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+
+    def boom(_commit):
+        raise RuntimeError("suite hung")
+
+    got = um.trial_cycle_safe(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=False, free_runners=1, background=False, verify=boom)
+    # evaluate_group lets verify raise; trial_cycle_safe must swallow it.
+    assert got["skipped"] in ("error", "") or got["started"] in (0, 1)
+    stored = um.load_group_trial(um.group_trial_path(repo, tmp_path))
+    assert stored.get("last_error")
