@@ -96,6 +96,33 @@ def _contains(release: Release, sha: str) -> bool:
     return False
 
 
+class ReleaseIndex:
+    """Commit -> first release, built once so a lookup is a bucket hit, not a scan of every release.
+
+    Same match rule as `_contains` (exact, or a hex prefix of at least MIN_SHA either way), by
+    bucketing every recorded commit on its first MIN_SHA characters."""
+
+    def __init__(self, releases: list[Release]):
+        self.releases = releases
+        self._buckets: dict[str, list[tuple[str, int]]] = {}
+        for at, r in enumerate(releases):
+            for c in {r.commit, *(r.commits or [])}:
+                c = str(c or "").lower()
+                if len(c) >= MIN_SHA:
+                    self._buckets.setdefault(c[:MIN_SHA], []).append((c, at))
+
+    def first(self, sha: str) -> Release | None:
+        """The earliest release holding `sha`, or None (also for a sha too short to mean anything)."""
+        sha = (sha or "").strip().lower()
+        if len(sha) < MIN_SHA:
+            return None
+        best = None
+        for c, at in self._buckets.get(sha[:MIN_SHA], ()):
+            if (c.startswith(sha) or sha.startswith(c)) and (best is None or at < best):
+                best = at
+        return self.releases[best] if best is not None else None
+
+
 def merged_tasks(db: Session, project_id: str) -> list[tuple[Item, str]]:
     """Every merged task of the project with its merge commit ("" when none is known)."""
     from app.services import audit_export  # local: it imports a wide service graph

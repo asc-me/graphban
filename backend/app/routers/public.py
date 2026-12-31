@@ -142,7 +142,7 @@ def public_roadmap(request: FastAPIRequest, project_id: str | None = None,
 def _roadmap_view(db: Session, project_id: str | None, view: str):
     """The same lanes as the project route (GRPH-2345): `view=lanes` or legacy `phases`."""
     try:
-        return roadmap_svc.read(db, project_id, view)
+        return roadmap_svc.read(db, project_id, view, public=True)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 

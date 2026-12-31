@@ -105,7 +105,7 @@ def _server(*, status: str = "in_progress", touchpoints: list[str] | None = None
 def _propose_ok(monkeypatch, calls: list | None = None):
     opened = calls if calls is not None else []
 
-    def fake(repo, branch, base, *, title, body, head="", items=()):
+    def fake(repo, branch, base, *, title, body, head="", items=(), tasks=()):
         opened.append({"branch": branch, "head": head, "items": list(items)})
         return propose_mod.Proposed(branch=branch, url=PR_URL, ok=True)
 
