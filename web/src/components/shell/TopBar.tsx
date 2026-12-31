@@ -44,10 +44,10 @@ export function TopBar({
   const [reportOpen, setReportOpen] = React.useState(false);
 
   return (
-    <header className="flex h-14 flex-none items-center gap-4 border-b border-line bg-header px-5 backdrop-blur-md">
+    <header className="flex h-14 flex-none items-center gap-2 border-b border-line bg-header px-3 backdrop-blur-md md:gap-4 md:px-5">
       <div className="flex items-center gap-2.5">
         <LogoMark />
-        <div className="leading-none">
+        <div className="hidden leading-none md:block">
           <div className="text-[15px] font-bold tracking-tight">Graphban</div>
           <div className="mt-0.5 font-mono text-meta uppercase text-faint">
             Agent memory · linear execution
@@ -55,9 +55,9 @@ export function TopBar({
         </div>
       </div>
 
-      <div className="h-6 w-px bg-line-2" />
+      <div className="hidden h-6 w-px bg-line-2 md:block" />
 
-      <div className="relative max-w-[340px] flex-1">
+      <div className="relative min-w-0 max-w-[340px] flex-1">
         <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted opacity-60" />
         <input
           readOnly
@@ -67,26 +67,26 @@ export function TopBar({
             e.target.blur();
             onOpenPalette();
           }}
-          className="h-[34px] w-full cursor-pointer rounded-[9px] border border-control bg-surface-2 pl-9 pr-12 text-[13px] outline-none transition-colors focus:border-control-hover focus:bg-surface-3"
+          className="h-[34px] w-full cursor-pointer rounded-[9px] border border-control bg-surface-2 pl-9 pr-3 text-[13px] md:pr-12 outline-none transition-colors focus:border-control-hover focus:bg-surface-3"
         />
         <button
           type="button"
           aria-label="Open command palette"
           onClick={onOpenPalette}
-          className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-[5px] border border-control px-1.5 py-0.5 font-mono text-[10px] text-faint-2 hover:border-control-hover hover:text-faint"
+          className="absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded-[5px] md:block border border-control px-1.5 py-0.5 font-mono text-[10px] text-faint-2 hover:border-control-hover hover:text-faint"
         >
           ⌘K
         </button>
       </div>
 
-      <div className="flex-1" />
+      <div className="hidden flex-1 md:block" />
 
       {setupChip && (
         <button
           type="button"
           onClick={setupChip.onOpen}
           aria-label={`Finish setup, ${setupChip.done} of ${setupChip.total} steps done`}
-          className="flex items-center gap-1.5 rounded-lg border border-[rgba(198,242,78,0.35)] bg-[rgba(198,242,78,0.06)] px-2.5 py-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-accent outline-none transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[rgba(198,242,78,0.12)]"
+          className={`${user ? "hidden md:flex" : "flex"} items-center gap-1.5 rounded-lg border border-[rgba(198,242,78,0.35)] bg-[rgba(198,242,78,0.06)] px-2.5 py-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-accent outline-none transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[rgba(198,242,78,0.12)]`}
         >
           Finish setup {setupChip.done}/{setupChip.total}
         </button>
@@ -98,14 +98,14 @@ export function TopBar({
           data-testid="mcp-chip"
           data-state="unavailable"
           title={mcpErr instanceof Error ? mcpErr.message : String(mcpErr)}
-          className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-muted"
+          className="hidden items-center gap-1.5 rounded-lg border border-line px-2.5 md:flex py-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-muted"
         >
           <span className="h-1.5 w-1.5 rounded-full bg-muted" />
           MCP · unavailable
           <span className="sr-only"> — {mcpErr instanceof Error ? mcpErr.message : String(mcpErr)}</span>
         </div>
       ) : (
-        <div data-testid="mcp-chip" data-state="live" className="flex items-center gap-1.5 rounded-lg border border-[#1c2620] bg-[rgba(95,208,122,0.05)] px-2.5 py-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-st-done">
+        <div data-testid="mcp-chip" data-state="live" className="hidden items-center gap-1.5 rounded-lg border border-[#1c2620] md:flex bg-[rgba(95,208,122,0.05)] px-2.5 py-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-st-done">
           <span className="blink h-1.5 w-1.5 rounded-full bg-st-done shadow-[0_0_8px_#5fd07a]" />
           MCP · {liveTools} tools live
           {working !== null && (
@@ -124,10 +124,10 @@ export function TopBar({
 
       <Button variant="agent" size="sm" onClick={onToggleAgent} aria-pressed={agentOpen} data-tour="agent">
         <BrainIcon />
-        Agent
+        <span className="sr-only md:not-sr-only">Agent</span>
       </Button>
 
-      <div className="h-6 w-px bg-line-2" />
+      <div className="hidden h-6 w-px bg-line-2 md:block" />
 
       {user && (
         <DropdownMenu>
@@ -148,6 +148,20 @@ export function TopBar({
                 <div className="truncate font-mono text-small text-muted">@{user.handle}</div>
               </div>
             </div>
+            {/* Below md the setup and MCP chips leave the bar and live here (GRPH-3609). */}
+            {(
+              <div className="md:hidden">
+                <DropdownMenuSeparator />
+                {setupChip && (
+                  <DropdownMenuItem onSelect={() => setupChip.onOpen()}>
+                    Finish setup {setupChip.done}/{setupChip.total}
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem data-testid="mcp-menu-item">
+                  {mcpError ? "MCP · unavailable" : `MCP · ${liveTools} tools live`}
+                </DropdownMenuItem>
+              </div>
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={() => navigate("/profile")}>
               <UserRound size={14} className="text-muted" />

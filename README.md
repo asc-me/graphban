@@ -93,7 +93,7 @@ a system service. Native means a LaunchDaemon or a systemd unit.
 ### Docker Compose (default)
 
 ```bash
-cp .env.example .env      # optional; defaults work with zero external services
+sed "s|^JWT_SECRET=.*|JWT_SECRET=$(openssl rand -hex 32)|" .env.example > .env   # sets your own secret
 docker compose up --build
 ```
 

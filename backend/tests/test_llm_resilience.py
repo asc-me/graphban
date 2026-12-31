@@ -172,6 +172,7 @@ def test_hosted_stub_embeddings_warns_not_fatal(monkeypatch, caplog):
     from app.security.startup import check_security
 
     monkeypatch.setattr(settings, "database_url", "postgresql+psycopg://x/y")  # skip sqlite short-circuit
+    monkeypatch.setattr(settings, "jwt_secret", "x" * 40)  # a published secret is refused (GRPH-3499)
     monkeypatch.setattr(settings, "hosted_mode", True)
     monkeypatch.setattr(settings, "embed_provider", "stub")
     monkeypatch.setattr(settings, "secret_encryption_key", "k")
