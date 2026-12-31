@@ -685,3 +685,21 @@ def test_inside_a_checkout_with_an_unadopted_sibling_the_summary_names_adopt_all
     out, err = capsys.readouterr()
     assert code == 0, err
     assert "gban adopt --all" in out and "1 more git checkout beside this one" in out
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker compose not available")
+@pytest.mark.parametrize("lan,host", [(False, "127.0.0.1"), (True, "0.0.0.0")])
+def test_override_still_renders_its_own_ports(tmp_path, lan, host):
+    """GRPH-3499: the base file's BIND_ADDRESS publishing does not change the ports the install's override sets."""
+    import json
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    (tmp_path / "o.yml").write_text(server_mod.override_text(lan), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("BIND_ADDRESS", "API_PORT", "WEB_PORT")}
+    env.update(SECRET_ENCRYPTION_KEY="k", JWT_SECRET="x" * 40)
+    out = subprocess.run(["docker", "compose", "-f", str(root / "docker-compose.yml"), "-f", str(tmp_path / "o.yml"),
+                          "config", "--format", "json"], env=env, capture_output=True, text=True, check=True, cwd=root)
+    services = json.loads(out.stdout)["services"]
+    assert not services["db"].get("ports")
+    got = {(p["target"], p["host_ip"]) for n in ("api", "web") for p in services[n]["ports"]}
+    assert got == {(8000, host), (80, host), (8443, host)}
