@@ -34,6 +34,9 @@ _PUBLIC = ("id", "kind", "target_type", "target_id", "base_version", "payload",
 _OMIT_WHEN_NULL = ("target_type", "target_id", "base_version")
 
 
+_SENDS = ("triage_facts", "detail_sharing", "answer_decision")
+
+
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -107,6 +110,10 @@ class FakeConsole:
         self.features: dict = {"item_digests": True}
         #: Every ``POST /api/sync/project-sync`` the console stored: (token, project, level).
         self.effective_reports: list[tuple[str, str, str]] = []
+        #: GRPH-3440: every report body stored, as (token, project, body), and the last
+        #: ``sends`` / ``detail_sharing`` per (token, project): None when not reported.
+        self.report_bodies: list[tuple[str, str, dict]] = []
+        self.reported: dict[tuple[str, str], dict] = {}
         #: Every 403/422 answered, as (path, status, detail, field).
         self.refusals: list[tuple[str, int, str, str | None]] = []
         #: Accepted bodies: digests by (token, project name), people by (token, project name).
@@ -550,9 +557,19 @@ class FakeConsole:
         if level not in ("full", "summaries"):
             return self._problem(422, "effective_sync must be full or summaries",
                                  field="effective_sync")
+        sends = body.get("sends")
+        if "sends" in body and (not isinstance(sends, list) or len(set(sends)) != len(sends)
+                                or any(x not in _SENDS for x in sends)):
+            return self._problem(422, "sends names an unknown or repeated group", field="sends")
+        sharing = body.get("detail_sharing")
+        if "detail_sharing" in body and sharing not in ("on", "off"):
+            return self._problem(422, "detail_sharing must be on or off", field="detail_sharing")
         replica.effective[token] = level
         self.effective_reports.append((token, project, level))
-        return self._respond(200, json={"project_id": project, "effective_sync": level})
+        self.report_bodies.append((token, project, dict(body)))
+        self.reported[(token, project)] = {"sends": sends, "detail_sharing": sharing}
+        return self._respond(200, json={"project_id": project, "effective_sync": level,
+                                        "sends": sends, "detail_sharing": sharing})
 
     def _by_name(self, name: str, token: str) -> _Replica | None:
         for replica in self._by_id.values():

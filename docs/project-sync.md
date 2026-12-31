@@ -229,3 +229,22 @@ and returns `{retried}`. Zero means the project was read and nothing was parked.
 The env defaults (256 KiB/min and 30 requests/min) are what the process starts
 with. `PUT /api/sync/budget` replaces them for this process. Zero is a ceiling.
 Negative is `422`. A restart returns to the env.
+
+## Team triage capabilities and the report (GRPH-3440)
+
+The box-push receipt may list `triage_facts` and `detail_sharing`. The last receipt's answer for
+each is stored on `sync_link` (`triage_facts_seen`, `detail_sharing_seen`), not in a process
+global, so a restart or a second worker still knows. Linking to a different console forgets both,
+and the last report of every project (`sync_project.reported_sends`, `reported_detail_sharing`).
+
+`POST /api/sync/project-sync` carries `sends` (`triage_facts`, plus `detail_sharing` once seen;
+`answer_decision` is added by the ticket that applies answers) and `detail_sharing` (`on`/`off`)
+beside `effective_sync`, each only once the capability it depends on has been seen. A console
+that lists neither gets the body it always did. `lifecycle.report` compares all three with what
+the console last answered 200 to and sends nothing when none moved; a change requeues the
+project's entities (`_resume`). Two gates, open only after that 200:
+`lifecycle.triage_facts_on` (`triage`, `question`, `model`, `harness`, `asked_by`) and
+`lifecycle.detail_fields_on` (`host`, `recommendations`, `arbiter`; the setting is on now and the
+console stored `on`). Turning sharing off closes the second at once, before any report; the
+stored `on` stays until a report of `off` is answered. A 422 naming `triage`, `question`,
+`asked_by`, `host`, `recommendations` or `arbiter` re-reads the choice, reports again and rebuilds.
