@@ -93,7 +93,7 @@ function StateBox({ box }: { box: Box }) {
         )}
       </span>
       <div className="min-w-0" aria-live="polite">
-        <div className="text-[14px] font-semibold" data-testid="arbiter-state-title">{box.title}</div>
+        <div className="text-lead font-semibold" data-testid="arbiter-state-title">{box.title}</div>
         <p className="mt-0.5 text-body text-fg-2" data-testid="arbiter-state-text">{box.text}</p>
       </div>
     </div>
