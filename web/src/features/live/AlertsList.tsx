@@ -209,7 +209,8 @@ export function AlertsList({
       const known = ticket ? tickets.get(`${a.project}:${ticket}`) : undefined;
       const stage = a.stage ?? known?.ticket.stage ?? null;
       const question = a.question || a.title || "";
-      const itemId = ticket ?? a.wait ?? a.id;
+      // Several questions can block one ticket. Triage selects the wait by its own ID.
+      const itemId = a.wait ?? ticket ?? a.id;
       return (
         <li
           key={`alert:${a.id}`}

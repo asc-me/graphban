@@ -150,7 +150,7 @@ describe("Alert cards (GRPH-3523)", () => {
     expect(card).toHaveTextContent("spec.choice · spec-1 could not clear it: the choice is yours");
     expect(within(card).getByRole("link", { name: "Answer in Triage" })).toHaveAttribute(
       "href",
-      "/triage?item=CORE-1",
+      "/triage?item=CORE-W1",
     );
   });
 
@@ -159,7 +159,31 @@ describe("Alert cards (GRPH-3523)", () => {
     renderLive();
     const list = within(await screen.findByRole("region", { name: "Alerts" }));
     const link = within(list.getByTestId("alert-card")).getByRole("link", { name: "Answer in Triage" });
-    await waitFor(() => expect(link).toHaveAttribute("href", "/p/CORE/triage?item=CORE-1"));
+    await waitFor(() => expect(link).toHaveAttribute("href", "/p/CORE/triage?item=CORE-W1"));
+  });
+
+  it("two questions blocking one ticket link to their own waits and show the same ticket", async () => {
+    alerts = [
+      alert({ question: "Which store?" }),
+      alert({ id: "al2", wait: "CORE-W2", question: "Which region?" }),
+    ];
+    renderLive();
+    await screen.findByText("Which region?");
+    const ticket = await screen.findByTestId("room-ticket");
+    expect(ticket).toHaveAttribute("data-ticket", "CORE-1");
+    for (const [question, wait] of [["Which store?", "CORE-W1"], ["Which region?", "CORE-W2"]]) {
+      const card = within(screen.getByText(question).closest("article")!);
+      expect(card.getByRole("link", { name: "Answer in Triage" })).toHaveAttribute("href", `/triage?item=${wait}`);
+      fireEvent.click(card.getByRole("button", { name: "Show room" }));
+      expect(ticket).toHaveAttribute("data-marked", "true");
+    }
+  });
+
+  it("falls back to the ticket for Triage when the alert has no wait ID", async () => {
+    alerts = [alert({ wait: null })];
+    renderLive();
+    const card = within(await screen.findByTestId("alert-card"));
+    expect(card.getByRole("link", { name: "Answer in Triage" })).toHaveAttribute("href", "/triage?item=CORE-1");
   });
 
   it("an alert with a recommended answer shows it as text and has no control that accepts it", async () => {
