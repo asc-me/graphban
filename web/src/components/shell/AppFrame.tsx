@@ -54,7 +54,7 @@ export function ShellBootSkeleton() {
       <div className="flex min-h-0 flex-1">
         {/* The width the sidebar will open at, so a collapsed rail does not jump on boot. */}
         <div
-          style={{ width: readSidebarCollapsed() ? 60 : 216 }}
+          style={{ width: readSidebarCollapsed() || (typeof window.matchMedia === "function" && window.matchMedia("(max-width: 767px)").matches) ? 60 : 216 }}
           className="flex flex-none flex-col gap-1.5 border-r border-line px-3 py-4"
         >
           {Array.from({ length: 9 }, (_, i) => (
@@ -284,7 +284,7 @@ function FrameBody({ hosted }: { hosted: boolean }) {
         <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
         {/* The closed agent rail is translated off the right edge. This row clips it, so a
             hidden rail adds no horizontal scroll to the page (GRPH-2155). */}
-        <div className="flex min-h-0 flex-1 overflow-hidden" data-testid="frame-row">
+        <div className="relative flex min-h-0 flex-1 overflow-hidden" data-testid="frame-row">
           <LeftNav hosted={hosted} />
           <main id="main-content" className="relative flex min-w-0 flex-1 flex-col">
             {/* The project bar belongs to the project plane. On the org plane there is no
