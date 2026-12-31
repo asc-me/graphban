@@ -1046,7 +1046,7 @@ def list_agents(db: Session, project_id: str | None = None, *,
                 held.setdefault(it.claimed_by, []).append((it, "build"))
             if it.review_claimed_by in mine:
                 held.setdefault(it.review_claimed_by, []).append((it, "review"))
-    assigned = _assigned_for(db, agents)
+    assigned, delegations = _assigned_for(db, agents)
     out = []
     for a in agents:
         state = ("offline" if a.api_key_id in dead_keys
@@ -1089,6 +1089,12 @@ def list_agents(db: Session, project_id: str | None = None, *,
             # Safe to emit. It is the seat's ROW id, never its code — the code is hashed
             # and `list_enrolments` deliberately returns no fragment of it.
             "enrolment_id": a.enrolment_id,
+            # The seat's delegation, so a supervisor can tell THIS child's batch
+            # registrations from another seat that redeemed on the same worktree
+            # (GRPH-3576). None is "no seat, or a seat with no delegation", which is
+            # a different claim from the key being absent — an older server omits it.
+            # Read off the seat `_assigned_for` already loaded. Not a new query.
+            "delegation_id": delegations.get(a.id),
             "dismissed": a.dismissed_at is not None,
             # Derived (GRPH-814): silent for longer than a seat can live, so it cannot return.
             "retired": retired(a),
@@ -1272,8 +1278,12 @@ def roster_view(payload: dict, view: str) -> dict:
             "retired": retired_n}
 
 
-def _assigned_for(db: Session, agents: list[Agent]) -> dict[str, dict]:
-    """`{agent_id: {item, state, reason, held_by}}` for every agent on a bound seat.
+def _assigned_for(db: Session, agents: list[Agent]) -> tuple[dict[str, dict], dict[str, str | None]]:
+    """`({agent_id: {item, state, reason, held_by}}, {agent_id: delegation_id})`.
+
+    The second map is the seat's `delegation_id`, including None when the bound seat
+    names none. Agents with no bound seat are absent from it. `list_agents` emits that
+    as `delegation_id` on the row (GRPH-3576).
 
     Two queries per `_batches` slice of the roster (GRPH-1668), plus one holder lookup
     when a taken row still names a claimant (ghost versus a live hold). `claimed` when
@@ -1284,19 +1294,21 @@ def _assigned_for(db: Session, agents: list[Agent]) -> dict[str, dict]:
     """
     seat_ids = [a.enrolment_id for a in agents if a.enrolment_id]
     if not seat_ids:
-        return {}
+        return {}, {}
     seats = {s.id: s for batch in _batches(seat_ids) for s in db.scalars(select(Enrolment).where(
         Enrolment.id.in_(batch), Enrolment.item_id.isnot(None))).all()}
     if not seats:
-        return {}
+        return {}, {}
     items = {i.id: i for batch in _batches(sorted({s.item_id for s in seats.values()}))
              for i in db.scalars(select(Item).where(Item.id.in_(batch))).all()}
     now = datetime.now(timezone.utc)
     out: dict[str, dict] = {}
+    delegations: dict[str, str | None] = {}
     for a in agents:
         seat = seats.get(a.enrolment_id) if a.enrolment_id else None
         if seat is None:
             continue
+        delegations[a.id] = seat.delegation_id or None
         item = items.get(seat.item_id)
         if item is None:
             out[a.id] = {"item": seat.item_id, "state": "taken", "reason": "missing",
@@ -1311,7 +1323,7 @@ def _assigned_for(db: Session, agents: list[Agent]) -> dict[str, dict]:
                 reason, held_by = refused
             out[a.id] = {"item": item.key, "state": "taken", "reason": reason,
                          "held_by": held_by}
-    return out
+    return out, delegations
 
 
 def dismiss_agent(db: Session, *, agent_id: str, undo: bool = False) -> Agent:
