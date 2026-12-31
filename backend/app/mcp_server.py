@@ -861,6 +861,7 @@ TOOLS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "enum": list(headroom_svc.UTILIZATION_KINDS)},
                 "count": {"type": "integer"},
                 "agent_id": {"type": "string"},
+                "wave": {"type": "string", "description": "A PRD-limited key names its own."},
                 "project_id": {"type": "string"},
             },
             "required": ["kind", "count"],
