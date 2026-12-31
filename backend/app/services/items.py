@@ -12,7 +12,7 @@ import time
 import zlib
 
 from contextlib import contextmanager
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, text as sql_text, update
 from sqlalchemy.orm import Session, defer, load_only, selectinload
@@ -2336,6 +2336,41 @@ def _pushed_after_green(evidence, pushed: str, recorded: str) -> bool:
                         for q in (e.get("predicates") or []))):
             last_green = i
     return last_push > last_green
+
+
+#: GRPH-3581. Written by the fleet supervisor (`gbfleet.supervisor.CI_WAIT_MARKER`) when a
+#: child exited before CI answered for its push.
+CI_WAIT_MARKER = "gbfleet: waiting on CI for head "
+_CI_WAIT_RE = re.compile(re.escape(CI_WAIT_MARKER) + r"([0-9a-f]{7,40}) until (\d+),")
+
+
+def ci_wait_open(item, now: datetime | None = None) -> bool:
+    """Whether an exited builder's item is still held for CI, lease or no lease.
+
+    Open until the note's deadline unless `suite_green` FAILED at the waited head, which
+    offers it for rework. A pass keeps it: the drain moves it to review.
+    """
+    head, until = "", 0
+    evidence = getattr(item, "evidence", None)
+    bases = cut_from_commits(evidence)
+    for e in evidence or []:
+        if not isinstance(e, dict):
+            continue
+        detail = str(e.get("detail") or "")
+        got = _CI_WAIT_RE.search(detail)
+        if got:
+            head, until = got.group(1), int(got.group(2))
+        elif head:
+            sha = _detail_push_sha(detail)
+            if sha and not any(same_commit(sha, base) for base in bases):
+                head = sha
+    if not head or (now or datetime.now(timezone.utc)).timestamp() >= until:
+        return False
+    flags = [q.get("passed") for a in attestation_receipts(evidence)
+             if same_commit(str(a.get("commit") or ""), head)
+             for q in a.get("predicates") or []
+             if isinstance(q, dict) and q.get("name") == CI_PREDICATE]
+    return not flags or True in flags
 
 
 def awaiting_own_ci(item) -> bool:
@@ -5675,6 +5710,9 @@ def _is_claimable(it: Item, cutoff) -> bool:
     # status it was filed in: a `backlog` wait was claimable and a drain delegated the QUESTION.
     from app.services.waits import is_decision_wait
     if is_decision_wait(it):
+        return False
+    # GRPH-3581. Its builder exited before CI answered. The wait outlives the lease.
+    if it.status == "in_progress" and ci_wait_open(it):
         return False
     # GRPH-2637. A live claim waiting on CI for its own push is not handed to a second
     # child. The hold ends with the lease: a holder quiet past `cutoff` is gone, and

@@ -6696,6 +6696,10 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
         # builder waiting on CI is not here, and `_is_claimable` keeps their item.
         # An offline holder is released even while that wait is open: a dead builder
         # whose CI never reports must not pin the item past the lease.
+        # GRPH-3581. An exited builder's finished push waits for CI, up to the note's limit.
+        if (holder not in revoked_ids and it.status == "in_progress"
+                and items_svc.ci_wait_open(it, now)):
+            continue
         if items_svc.release_item(db, it.id, holder):
             released.append(it.id)
             _record_requeue_event(db, it, holder)
