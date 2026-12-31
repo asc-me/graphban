@@ -875,6 +875,11 @@ class Item(Base):
     #: "not a feature": rows that predate the column stay empty, because guessing would put a
     #: confident wrong answer in the release notes. Values: `services/items.py:KINDS`.
     kind: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: True on a task that was past `backlog` when the "type before `next`" rule shipped
+    #: (GRPH-3485, migration `0365`): it may be in `next` with no type. Never set on a task
+    #: filed after that, so a new task with no type is held to the rule from `blocked` too.
+    kind_exempt: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
     effort: Mapped[int] = mapped_column(Integer, default=0)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     blocker: Mapped[str] = mapped_column(String, default="")

@@ -60,7 +60,8 @@ same `X.Y.Z` are not a major bump. The gban Homebrew formula lives in
 `release-cli.yml` does not edit that tap.
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
-package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds and
+package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. A
+`performance` item (GRPH-3485) gets no mark, as a `fix` and a `chore` get none. Kinds and
 the items-done rule read the ledger over MCP (`POST /api/mcp` with `X-API-Key`), not
 `GET /api/items/{id}` — that route accepts only a user JWT, so an agent key is refused there
 (GRPH-2603). Status is a lean `search_items` (id, title, status). The partial mark is a

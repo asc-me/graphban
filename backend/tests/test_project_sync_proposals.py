@@ -435,6 +435,48 @@ def test_a_create_lands_in_the_mapped_project_and_an_empty_title_is_refused(db, 
     assert events[0].meta["proposal_id"] == created["id"]
 
 
+def test_a_create_asking_for_next_needs_no_type_to_apply(db, fake, linked):
+    """GRPH-3485. Untyped: applied, and held in backlog. Typed: filed in `next` as asked."""
+    mapping = _mapping(db, linked.cloud_project_id)
+    untyped = _enqueue(fake, mapping.cloud_project_id, kind="create",
+                       payload={"title": "Cloud untyped", "status": "next"})
+    typed = _enqueue(fake, mapping.cloud_project_id, kind="create",
+                     payload={"title": "Cloud typed", "status": "next", "kind": "performance"})
+    outcomes = {row["id"]: row for row in proposals.pull_project(
+        db, mapping, now=T0, transport=fake.transport())}
+    assert outcomes[untyped["id"]]["status"] == "applied"
+    assert outcomes[typed["id"]]["status"] == "applied"
+    db.expire_all()
+    held = db.scalars(select(Item).where(Item.title == "Cloud untyped")).one()
+    assert (held.status, held.kind) == ("backlog", "")
+    filed = db.scalars(select(Item).where(Item.title == "Cloud typed")).one()
+    assert (filed.status, filed.kind) == ("next", "performance")
+
+
+def test_an_edit_moving_an_untyped_task_to_next_is_refused_naming_the_choices(db, fake, linked):
+    """GRPH-3485. The proposal is refused with the service's sentence, and the same edit
+    with a type applies. The proposal run itself does not fail."""
+    mapping = _mapping(db, linked.cloud_project_id)
+    item = _item(db, title="Promote me")
+    bare = _enqueue(fake, mapping.cloud_project_id, kind="edit", target=_target(item),
+                    base_version=_version(db, item), payload={"status": "next"})
+    out = {row["id"]: row for row in proposals.pull_project(
+        db, mapping, now=T0, transport=fake.transport())}
+    assert out[bare["id"]]["status"] == "refused"
+    assert "needs a type" in out[bare["id"]]["reason"]
+    assert "feature, fix, performance, chore" in out[bare["id"]]["reason"]
+    db.expire_all()
+    assert db.get(Item, item.id).status == "backlog"
+    typed = _enqueue(fake, mapping.cloud_project_id, kind="edit", target=_target(item),
+                     base_version=_version(db, item), payload={"status": "next", "kind": "chore"})
+    out = {row["id"]: row for row in proposals.pull_project(
+        db, mapping, now=T0, transport=fake.transport())}
+    assert out[typed["id"]]["status"] == "applied"
+    db.expire_all()
+    row = db.get(Item, item.id)
+    assert (row.status, row.kind) == ("next", "chore")
+
+
 def test_an_unknown_permission_refuses_every_proposal(db, fake, linked):
     mapping = _mapping(db, linked.cloud_project_id, permission="admin")
     item = _item(db)
