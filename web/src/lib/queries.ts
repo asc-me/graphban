@@ -1897,6 +1897,15 @@ export function useCreateProjectLink(projectId: string) {
   });
 }
 
+export function useAnswerProjectLink(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ linkId, accept }: { linkId: string; accept: boolean }) =>
+      api.answerProjectLink(linkId, accept),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["project-links", projectId] }),
+  });
+}
+
 export function useRemoveProjectLink(projectId: string) {
   const qc = useQueryClient();
   return useMutation({

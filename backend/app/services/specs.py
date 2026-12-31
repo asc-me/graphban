@@ -379,7 +379,7 @@ def _other_documents(db: Session, project_id: str, prd_keys: dict[str, str]) -> 
     links = db.scalars(select(ProjectLink).where(
         or_(ProjectLink.from_project_id == project_id,
             ProjectLink.to_project_id == project_id),
-        ProjectLink.removed_at.is_(None),
+        ProjectLink.removed_at.is_(None), ProjectLink.consent == "live",
     ).order_by(ProjectLink.id)).all()
     for link in links:
         doc = links_svc.load_contract(db, link, missing="soft")

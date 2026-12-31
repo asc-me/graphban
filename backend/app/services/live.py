@@ -617,7 +617,7 @@ def linked_set(db: Session, project_id: str) -> dict[str, str]:
 
     out: dict[str, str] = {project_id: "self"}
     for link in links_svc.list_touching(db, project_id):
-        if link["removed_at"] is not None:
+        if link["removed_at"] is not None or link["consent"] != "live":
             continue
         other = link["to_project_id"] if link["direction"] == "out" else link["from_project_id"]
         if other == project_id:

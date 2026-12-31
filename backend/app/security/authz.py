@@ -258,7 +258,7 @@ def _through_reverse(db: Session, back, home: str, target: str, tool: str,
     """
     from app.services import project_links as project_links_svc
 
-    if back.removed_at is not None:
+    if not back.is_live:
         if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
                 403, project_links_svc.filing_block(db, target, home) or "",
@@ -356,16 +356,16 @@ def through_link(db: Session, key: ApiKey, tool: str,
 
     row = project_links_svc.find(db, home, target)
     back = None
-    if row is None or row.removed_at is not None:
+    if row is None or not row.is_live:
         back = project_links_svc.find(db, target, home)
     if (row is not None or back is not None) and tool in _LINK_HOME_TOOLS:
         _require_home_access(db, key, home, target, tool)
-    if row is None or row.removed_at is not None:
-        if back is not None and (row is None or back.removed_at is None):
+    if row is None or not row.is_live:
+        if back is not None and (row is None or back.is_live):
             return _through_reverse(db, back, home, target, tool, kind)
     if row is None:
         return None
-    if row.removed_at is not None:
+    if not row.is_live:
         if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
                 403, project_links_svc.filing_block(db, home, target) or "",
@@ -426,7 +426,7 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
     # reaches instead.
     if project_links_svc.find(db, home, target) is None:
         back = project_links_svc.find(db, target, home)
-        if back is not None and back.removed_at is None:
+        if back is not None and back.is_live:
             return (
                 f"{LINK_REACH_RULE}: the project link from {target} to {home} lets "
                 f"{home} file a fix or a draft PRD on {target} and read back or edit only "
@@ -535,7 +535,7 @@ def linked_item_write(db: Session, key: ApiKey, item: Item, args: dict) -> str:
     from app.services import project_links as project_links_svc
 
     row = project_links_svc.find(db, home, target)
-    if row is not None and row.removed_at is None:
+    if row is not None and row.is_live:
         refuse_if_narrowed(db, row, act)
     if act == "withdraw":
         return "withdraw"
@@ -621,7 +621,7 @@ def linked_prd_write(db: Session, key: ApiKey, prd: Prd, args: dict) -> str:
         )
     act = "withdraw" if "withdraw" in sent else "edit"
     row = project_links_svc.find(db, home, target)
-    if row is not None and row.removed_at is None:
+    if row is not None and row.is_live:
         refuse_if_narrowed(db, row, act)
     return "withdraw" if act == "withdraw" else "text"
 
