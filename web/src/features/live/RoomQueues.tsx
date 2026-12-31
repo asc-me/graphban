@@ -6,31 +6,39 @@ import { PLAIN_BLOCKED, type RoomTicket, ticketStatusState, ticketsByStage, unhe
 
 /** A ticket's status: the kit's mark and word, or a still square and the word "blocked" for
  *  a block the read attributes to nobody. */
-export function QueueStatus({ t }: { t: RoomTicket }) {
+export function QueueStatus({ t, compact = true }: { t: RoomTicket; compact?: boolean }) {
   const state = ticketStatusState(t);
-  if (state !== PLAIN_BLOCKED) return <TicketStatus state={state} compact />;
+  if (state !== PLAIN_BLOCKED) return <TicketStatus state={state} compact={compact} />;
   return (
     <span
       data-testid="ticket-status"
       data-state={PLAIN_BLOCKED}
-      title="blocked"
+      title={compact ? "blocked" : undefined}
       className="inline-flex items-center gap-1.5 text-xs text-st-blocked"
     >
       <span aria-hidden="true" className="h-2 w-2 rounded-[1px] bg-current" />
-      <span className="sr-only">blocked</span>
+      <span className={compact ? "sr-only" : undefined}>blocked</span>
     </span>
   );
 }
 
-/** An open room (GRPH-2937): queues by stage, in tracker order (`sort_order`, then number),
- *  with status and holder per ticket. */
+/** An open room (GRPH-2937, GRPH-3518): queues by stage across the full width, in tracker
+ *  order (`sort_order`, then number), with status and holder per ticket. */
 export function RoomQueues({ tickets, name, unheld }: { tickets: RoomTicket[]; name: string; unheld?: LiveRoom["unheld"] }) {
   const byStage = ticketsByStage(tickets);
   return (
-    <div aria-label={`${name} queues`} className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+    <div
+      aria-label={`${name} queues`}
+      className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7"
+    >
       {LIVE_STAGES.map((s) => (
-        <section key={s} data-testid="room-queue" data-stage={s} className="min-w-0">
-          <h4 className="text-[11.5px] font-semibold text-fg-2">
+        <section
+          key={s}
+          data-testid="room-queue"
+          data-stage={s}
+          className="min-w-0 rounded-lg border border-line-2 bg-surface-1 p-2.5"
+        >
+          <h4 className="font-mono text-[11.5px] font-semibold uppercase tracking-wide text-fg-2">
             {STAGE_LABEL[s]}{" "}
             <span className="font-mono text-faint" title="tickets at this stage">
               {byStage[s].length + unheldMore(unheld, s) + unheldBacklog(unheld, s)}
@@ -41,20 +49,20 @@ export function RoomQueues({ tickets, name, unheld }: { tickets: RoomTicket[]; n
               {s === "release" ? "No releases are recorded." : "Nothing here."}
             </p>
           ) : (
-            <ol className="mt-1 space-y-1">
+            <ol className="mt-1.5 space-y-1.5">
               {byStage[s].map((t) => (
                 <li
                   key={t.id}
                   data-testid="queue-row"
                   data-ticket={t.id}
-                  className="flex min-w-0 items-center gap-2 text-[11.5px]"
+                  className="rounded-md border border-line-2 bg-surface-2 px-2 py-1.5 text-[11.5px]"
                 >
-                  <span className="font-mono text-fg">{t.id}</span>
-                  <span className="min-w-0 flex-1 truncate text-muted" title={t.title}>
+                  <div className="font-mono text-fg">{t.id}</div>
+                  <div className="truncate text-muted" title={t.title}>
                     {t.title}
-                  </span>
-                  <QueueStatus t={t} />
-                  <span className="truncate text-faint" data-testid="queue-holder">
+                  </div>
+                  <QueueStatus t={t} compact={false} />
+                  <span className="block truncate text-faint" data-testid="queue-holder">
                     {t.held ? t.holderLabel : ""}
                   </span>
                 </li>
