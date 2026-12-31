@@ -1,15 +1,15 @@
 """arbiter pause: a machine out of quota or signed out (GRPH-3429).
 
-Revision ID: 0362
-Revises: 0361
+Revision ID: 0363
+Revises: 0362
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0362"
-down_revision: Union[str, None] = "0361"
+revision: str = "0363"
+down_revision: Union[str, None] = "0362"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
