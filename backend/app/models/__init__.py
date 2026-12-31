@@ -6414,6 +6414,31 @@ class ArbiterStart(Base):
     open_slot: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
 
 
+class Release(Base):
+    """One published release of a project (GRPH-3489, P166).
+
+    "Released" means published, not that an install runs it. `commits` is the list of commit
+    ids in the release, as the caller sent them; a task is in the release when its merge
+    commit is one of them (or is the release's own tagged `commit`). (project, version) is
+    unique, so recording the same version again never makes a second release."""
+
+    __tablename__ = "releases"
+    __table_args__ = (UniqueConstraint("project_id", "version", name="uq_release_version"),)
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    version: Mapped[str] = mapped_column(String, nullable=False)
+    tag: Mapped[str] = mapped_column(String, nullable=False)
+    commit: Mapped[str] = mapped_column(String, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    commits: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    recorded_by: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                  nullable=False)
+
+
 class InstallationCatalog(Base):
     """What this box knows about the org's installations catalog (GRPH-2846, GRPH-P136).
 
