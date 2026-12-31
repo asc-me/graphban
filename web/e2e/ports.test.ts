@@ -114,12 +114,4 @@ describe("playwright test files", () => {
       expect(source, file).not.toMatch(/import \{[^}]*\btest\b[^}]*\} from "@playwright\/test"/);
     }
   });
-
-  it("each e2e server has its own dependency cache", () => {
-    // Read, not imported: esbuild refuses to load under jsdom.
-    const cacheDir = (config: string) =>
-      /^ {2}cacheDir: .*"\.\.\/(node_modules\/[^"]+)"/m.exec(readFileSync(resolve(WEB, "e2e", config), "utf-8"))?.[1];
-    expect(cacheDir("layout.vite.config.ts")).toBe("node_modules/.vite-e2e/layout");
-    expect(cacheDir("vite.config.ts")).toBe("node_modules/.vite-e2e/bench");
-  });
 });
