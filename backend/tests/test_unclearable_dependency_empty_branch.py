@@ -44,3 +44,32 @@ def test_branch_with_no_outcome_is_refused(client, auth, db):
 def test_nothing_then_work_is_refused(client, auth, db):
     key, page, fix = _setup(client, auth, db, [_note("nothing"), _note("committed")])
     assert "exist only on" in _refused(client, key, page["id"], fix["id"])
+
+
+def test_older_branch_nothing_does_not_speak_for_the_current_branch(client, auth, db):
+    """A `nothing` receipt for a branch this item no longer holds is not an outcome for
+    the branch it holds now. That branch has none, so the link is still refused."""
+    from app.services.fleet import _build_outcome_receipt
+
+    key, page, fix = _setup(client, auth, db, [
+        _build_outcome_receipt(
+            branch="gb/previous", commit=None, outcome="nothing", reason=None),
+    ])
+    assert "exist only on" in _refused(client, key, page["id"], fix["id"])
+
+
+def test_latest_outcome_for_the_current_branch_wins(client, auth, db):
+    """A later receipt for another branch does not replace this branch's own latest.
+    `nothing` on the branch held now still leaves the link sound."""
+    from app.services.fleet import _build_outcome_receipt
+
+    key, page, fix = _setup(client, auth, db, [
+        _build_outcome_receipt(
+            branch="gb/settings-page", commit=None, outcome="nothing", reason=None),
+        _build_outcome_receipt(
+            branch="gb/previous", commit="a" * 40, outcome="committed", reason=None),
+    ])
+    result = _call(client, key, "link_items",
+                   {"a": page["id"], "b": fix["id"], "type": "dependency"})
+    assert not result.get("isError"), result
+    assert len(_dep_links(db, page["id"], fix["id"])) == 1
