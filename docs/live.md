@@ -18,6 +18,10 @@
   (waiting for a builder, a reviewer or a person), with their status and no agent face. Each
   stage lists up to a cap and says "+N more" past it; backlog is counted, not listed. The number
   above each stage is agents working there, not tickets, so it can be 0 while tickets wait.
+- **PRD lanes**: the rooms read names each PRD with a ticket in the room, with its title, `done` of
+  `total` and last activity, and the same for fixes on the maintenance line. The counts are the
+  Roadmap card's, over every ticket of the PRD, including ones not on the board. A PRD in a project
+  you cannot read is not named.
 - **Tickets in motion** (lanes over the last ten minutes) and the **planner desk** (open
   allocations and anything waiting on a colliding area).
 
