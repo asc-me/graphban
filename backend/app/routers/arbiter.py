@@ -58,6 +58,17 @@ class TryIn(BaseModel):
     question_version: str = ""
     agent_id: str | None = None
     seat: str = ""
+    #: When the model's quota resets or it can be used again, ISO 8601; for `out_of_quota` and
+    #: `signed_out`. Missing, past or more than 8 days ahead reads as unknown (GRPH-3429).
+    reset_at: str = Field(default="", max_length=64)
+
+
+@router.get("/pause")
+def read_pause(key: ApiKey = Depends(_watcher), db: Session = Depends(get_db)):
+    """Whether the arbiter is paused (its model is out of quota or signed out), and per machine."""
+    from app.services import arbiter_pause
+
+    return arbiter_pause.read(db)
 
 
 @router.get("/wanted")
@@ -67,8 +78,11 @@ def list_wanted(key: ApiKey = Depends(_watcher), db: Session = Depends(get_db)):
     first, then the projects take turns. The server chooses; the watcher reads top down."""
     from app.services import arbiter_config, arbiter_queue
 
+    from app.services import arbiter_pause
+
     cfg = arbiter_config.read(db)
     return {"max_running": cfg["max_running"], "model": cfg["model"],
+            "pause": arbiter_pause.read(db),
             "wanted": arbiter_queue.wanted_in_order(db)}
 
 
@@ -100,7 +114,8 @@ def record_try(body: TryIn, key: ApiKey = Depends(_watcher), db: Session = Depen
         return rulings_svc.record_try(db, project.id, body.wait, model=body.model,
                                       harness=body.harness, ended=body.ended, detail=body.detail,
                                       question_version=body.question_version,
-                                      agent_id=body.agent_id, seat=body.seat)
+                                      agent_id=body.agent_id, seat=body.seat,
+                                      reset_at=body.reset_at)
     except rulings_svc.ArbiterTryRefused as e:
         raise HTTPException(422, str(e)) from e
 
