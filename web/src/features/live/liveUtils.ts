@@ -468,15 +468,6 @@ export function ticketsByStage(tickets: RoomTicket[]): Record<LiveStage, RoomTic
   return out;
 }
 
-/** Agents working at each stage now, as the server counted them. Release is 0. */
-export function stageAgentCounts(board: LiveBoard): Record<LiveStage, number> {
-  const out = Object.fromEntries(LIVE_STAGES.map((s) => [s, 0])) as Record<LiveStage, number>;
-  for (const c of board.stages ?? []) {
-    if (c.stage in out && c.stage !== "release") out[c.stage] = c.agents;
-  }
-  return out;
-}
-
 /** A drain's held set, flattened: one row per held ticket, or one "not reported" row. */
 export interface HeldRow {
   drain: string;
@@ -535,31 +526,82 @@ export function roomCounts(board: LiveBoard, tickets: RoomTicket[]): RoomCounts 
  *  two blocked states and each makes a claim; this one makes neither. */
 export const PLAIN_BLOCKED = "blocked";
 
+/** The state each ticket status reads as when nothing else (a block, an escalation) says more.
+ *  A status missing here is one the page does not know, and reads as plainly blocked. */
+export const STATUS_STATE: Record<string, TicketStatusState | typeof PLAIN_BLOCKED> = {
+  backlog: "queued",
+  next: "next",
+  in_progress: "working",
+  review: "in_review",
+  done: "done",
+  blocked: PLAIN_BLOCKED,
+};
+
+/** The state each question state gives a blocked ticket. */
+export const QUESTION_STATE: Record<string, TicketStatusState> = {
+  response_needed: "blocked_needs_you",
+  checking: "blocked_unstick",
+};
+
 /**
- * The status of a held ticket. A blocked ticket reads from `question_state`, the server's one
+ * The status of a ticket. A blocked ticket reads from `question_state`, the server's one
  * definition of who a wait is on: `response_needed` needs you, `checking` is being handled,
  * and anything else is plainly blocked. `blocked` is true for any recorded blocker, so on its
- * own it never tells a person to act.
+ * own it never tells a person to act. A status or question state the page does not know is
+ * plainly blocked too: never "working", never "needs you".
  */
 export function ticketStatusState(t: RoomTicket): TicketStatusState | typeof PLAIN_BLOCKED {
-  if (t.blocked || t.status === "blocked") {
-    if (t.questionState === "response_needed") return "blocked_needs_you";
-    if (t.questionState === "checking") return "blocked_unstick";
-    return PLAIN_BLOCKED;
-  }
+  const byStatus = Object.hasOwn(STATUS_STATE, t.status) ? STATUS_STATE[t.status] : undefined;
+  const q = t.questionState as string | null;
+  if (byStatus === undefined || (q !== null && !Object.hasOwn(QUESTION_STATE, q))) return PLAIN_BLOCKED;
+  if (t.blocked || t.status === "blocked") return q ? QUESTION_STATE[q]! : PLAIN_BLOCKED;
   if (t.escalated) return "escalated";
-  switch (t.status) {
-    case "in_progress":
-      return "working";
-    case "review":
-      return "in_review";
-    case "next":
-      return "next";
-    case "done":
-      return "done";
-    default:
-      return "queued";
-  }
+  return byStatus;
+}
+
+/** A stage's states, most urgent first. `next` and backlog tickets are all "queued": waiting. */
+export const STAGE_URGENCY = [
+  "needs_you",
+  "unstick",
+  "escalated",
+  "blocked",
+  "in_review",
+  "working",
+  "queued",
+] as const;
+export type StageUrgency = (typeof STAGE_URGENCY)[number];
+
+const URGENCY_OF: Record<TicketStatusState | typeof PLAIN_BLOCKED, StageUrgency> = {
+  blocked_needs_you: "needs_you",
+  blocked_unstick: "unstick",
+  escalated: "escalated",
+  [PLAIN_BLOCKED]: "blocked",
+  in_review: "in_review",
+  working: "working",
+  next: "queued",
+  queued: "queued",
+  loaded: "queued",
+  done: "queued",
+};
+
+/** One ticket's place in the urgency order. */
+export function ticketUrgency(t: RoomTicket): StageUrgency {
+  return URGENCY_OF[ticketStatusState(t)];
+}
+
+/**
+ * The most urgent state among a stage's tickets, and how many tickets are in it. `total` counts
+ * tickets the read did not list (backlog, over the cap): a stage with only those is "queued".
+ * Null for an empty stage.
+ */
+export function stageUrgency(
+  tickets: RoomTicket[],
+  total: number = tickets.length,
+): { state: StageUrgency; count: number } | null {
+  const states = tickets.map(ticketUrgency);
+  const state = STAGE_URGENCY.find((u) => states.includes(u));
+  if (state) return { state, count: states.filter((s) => s === state).length };
+  return total > 0 ? { state: "queued", count: total } : null;
 }
 
 /** A planner dispatch: an open or claimed delegation on any board in the filter. */
