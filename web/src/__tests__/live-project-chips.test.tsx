@@ -117,6 +117,18 @@ function chips() {
   return within(screen.getByTestId("project-chips"));
 }
 
+function chip(name: string) {
+  return chips().getByRole("button", { name: new RegExp(`^${name}`) });
+}
+
+function expectVisible(...names: string[]) {
+  for (const name of ["Core", "Side"]) {
+    const room = screen.queryByRole("region", { name: `Room ${name}` });
+    expect(room !== null, `Room ${name} on the page`).toBe(names.includes(name));
+    expect(chip(name)).toHaveAttribute("aria-pressed", String(room !== null));
+  }
+}
+
 describe("Live project chips and Show list (GRPH-3525)", () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -225,6 +237,100 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
     expect(chips().getByRole("button", { name: /^Core/ })).toHaveAttribute("aria-pressed", "true");
     expect(screen.queryByRole("button", { name: "All rooms" })).not.toBeInTheDocument();
     expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project")).sort()).toEqual(["core", "side"]);
+  });
+
+  describe.each([
+    { path: "/live", all: false },
+    { path: "/p/CORE/live", all: false },
+    { path: "/live", all: true },
+  ])("$path (All projects: $all)", ({ path, all }) => {
+    async function open() {
+      // All projects reads each project's own room, including Side's separate read.
+      vi.mocked(api.liveRooms).mockImplementation(async (id) => id === "side" ? selfRooms(id) : rooms);
+      const page = renderLive(path);
+      const filter = await screen.findByLabelText("Project filter");
+      if (all) fireEvent.change(filter, { target: { value: "__all__" } });
+      await waitFor(() => expect(chip("Side")).toBeInTheDocument());
+      return page;
+    }
+
+    it("shows a hidden room from its chip even when another room is open alone", async () => {
+      await open();
+      expectVisible("Core", "Side");
+      fireEvent.click(chip("Side"));
+      expectVisible("Core");
+      fireEvent.click(screen.getByRole("button", { name: "Core" }));
+      expectVisible("Core");
+      fireEvent.click(chip("Side"));
+      expectVisible("Core", "Side");
+      expect(screen.queryByRole("button", { name: "All rooms" })).toBeNull();
+      expect(chips().queryByRole("button", { name: "Show all" })).toBeNull();
+    });
+
+    it("returns to the grid when a chip shows a room excluded only by the solo view", async () => {
+      await open();
+      fireEvent.click(screen.getByRole("button", { name: "Core" }));
+      expectVisible("Core");
+      fireEvent.click(chip("Side"));
+      expectVisible("Core", "Side");
+    });
+
+    it.each([false, true])("persists only chip hides across reload (opened alone: %s)", async (alone) => {
+      const page = await open();
+      if (alone) fireEvent.click(screen.getByRole("button", { name: "Core" }));
+      fireEvent.click(chip("Core"));
+      expectVisible("Side");
+      expect(screen.queryByRole("button", { name: "All rooms" })).toBeNull();
+      page.unmount();
+
+      await open();
+      expectVisible("Side");
+      fireEvent.click(chips().getByRole("button", { name: "Show all" }));
+      expectVisible("Core", "Side");
+      fireEvent.click(chip("Core"));
+      expectVisible("Side");
+      fireEvent.click(chip("Core"));
+      expectVisible("Core", "Side");
+    });
+
+    it("Show all clears both the hidden set and the room open alone", async () => {
+      await open();
+      fireEvent.click(chip("Side"));
+      fireEvent.click(screen.getByRole("button", { name: "Core" }));
+      fireEvent.click(chips().getByRole("button", { name: "Show all" }));
+      expectVisible("Core", "Side");
+      expect(screen.queryByRole("button", { name: "All rooms" })).toBeNull();
+    });
+
+    it("keeps the other room hidden when the open room is hidden from its card", async () => {
+      const page = await open();
+      fireEvent.click(chip("Side"));
+      fireEvent.click(screen.getByRole("button", { name: "Core" }));
+      fireEvent.click(screen.getByRole("button", { name: "Hide Core" }));
+      expectVisible();
+      page.unmount();
+
+      await open();
+      expectVisible();
+      fireEvent.click(chip("Core"));
+      expectVisible("Core");
+      fireEvent.click(chips().getByRole("button", { name: "Show all" }));
+      expectVisible("Core", "Side");
+    });
+  });
+
+  it("changing the project filter exits the solo view and keeps explicit hides", async () => {
+    renderLive();
+    await roomEl("Side");
+    fireEvent.click(chip("Side"));
+    fireEvent.click(screen.getByRole("button", { name: "Core" }));
+    vi.mocked(api.liveRooms).mockImplementation(async (id) => id === "side" ? selfRooms(id) : rooms);
+    fireEvent.change(screen.getByLabelText("Project filter"), { target: { value: "__all__" } });
+    await waitFor(() => expect(chip("Side")).toBeInTheDocument());
+    expectVisible("Core");
+    expect(screen.queryByRole("button", { name: "All rooms" })).toBeNull();
+    fireEvent.click(chip("Side"));
+    expectVisible("Core", "Side");
   });
 
   it("benchmark projects are not in the Show list by default and are listed once Show benchmark projects is on", async () => {

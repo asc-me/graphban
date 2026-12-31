@@ -77,9 +77,9 @@ interface RoomsProps {
   stale?: Set<string>;
   onHide: (projectId: string) => void;
   onShow: (projectId: string) => void;
-  /** Bumped by "Show all". A room opened alone would stay the only one drawn after the
-   *  page clears `hidden`, so this epoch drops that solo and every room comes back. */
-  showAllEpoch: number;
+  visibleRooms: LiveRoom[];
+  solo: string | null;
+  onSoloChange: (projectId: string | null) => void;
   /** A ticket id clicked in a room: the side panel's stream filters to it (GRPH-2941). */
   onTicket?: (ticketId: string) => void;
   /** Bring a room into view and mark one ticket for a moment (GRPH-3523). */
@@ -98,32 +98,23 @@ export function Rooms({
   stale,
   onHide,
   onShow,
-  showAllEpoch,
+  visibleRooms,
+  solo,
+  onSoloChange,
   onTicket,
   reveal,
 }: RoomsProps) {
   const reduced = useReducedMotion();
   const moved = useMovedTickets(rooms);
-  const [soloId, setSoloId] = React.useState<string | null>(null);
   const rootRef = React.useRef<HTMLDivElement>(null);
   const lastReveal = React.useRef(0);
   const marked = React.useRef<{ el: HTMLElement; timer: number } | null>(null);
-  const [seenEpoch, setSeenEpoch] = React.useState(showAllEpoch);
-  // Adjust during render so the click that shows every room does not paint one more
-  // frame of the room that was open alone.
-  if (showAllEpoch !== seenEpoch) {
-    setSeenEpoch(showAllEpoch);
-    setSoloId(null);
-  }
-  const shown = rooms.filter((r) => !hidden.has(r.project_id));
-  const solo = soloId && shown.some((r) => r.project_id === soloId) ? soloId : null;
-  const visible = solo ? shown.filter((r) => r.project_id === solo) : shown;
   const label = (r: LiveRoom) => projectTags?.[r.project_id] ?? r.name;
   // Open a room already in the grid alone. A link outside it (e.g. a benchmark)
   // selects that project explicitly, so only the click starts its rooms read.
   function openRoom(projectId: string) {
     if (hidden.has(projectId)) onShow(projectId);
-    if (rooms.some((r) => r.project_id === projectId)) setSoloId(projectId);
+    if (rooms.some((r) => r.project_id === projectId)) onSoloChange(projectId);
     else onSelectProject(projectId);
   }
 
@@ -143,7 +134,7 @@ export function Rooms({
     if (!reveal || reveal.nonce === lastReveal.current) return;
     // A room opened alone hides the other rooms: go back to the grid so the room can show.
     if (solo && solo !== reveal.projectId) {
-      setSoloId(null);
+      onSoloChange(null);
       return;
     }
     const root = rootRef.current;
@@ -176,21 +167,21 @@ export function Rooms({
       if (marked.current?.el === ticketEl) marked.current = null;
     }, 2200);
     marked.current = { el: ticketEl, timer };
-  }, [reveal, solo, hidden, reduced]);
+  }, [reveal, solo, hidden, reduced, onSoloChange]);
 
   return (
     <div ref={rootRef} className="space-y-3">
       {solo && (
         <button
           type="button"
-          onClick={() => setSoloId(null)}
+          onClick={() => onSoloChange(null)}
           className="rounded-lg border border-control px-2.5 py-1 text-[12px] text-muted hover:border-control-hover hover:text-fg-2"
         >
           All rooms
         </button>
       )}
       <div className="live-rooms-grid">
-        {visible.map((r) => {
+        {visibleRooms.map((r) => {
           const roomMoved = new Set(
             [...moved].filter((k) => k.startsWith(`${r.project_id}:`)).map((k) => k.slice(r.project_id.length + 1)),
           );
@@ -205,18 +196,15 @@ export function Rooms({
               revealNonce={reveal?.projectId === r.project_id ? reveal.nonce : undefined}
               moved={roomMoved}
               reduced={reduced || !!stale?.has(r.project_id)}
-              onOpenAlone={() => setSoloId(r.project_id)}
+              onOpenAlone={() => onSoloChange(r.project_id)}
               onOpenRoom={openRoom}
-              onHide={() => {
-                if (solo === r.project_id) setSoloId(null);
-                onHide(r.project_id);
-              }}
+              onHide={() => onHide(r.project_id)}
               onTicket={onTicket}
             />
           );
         })}
       </div>
-      {shown.length === 0 && rooms.length > 0 && (
+      {visibleRooms.length === 0 && rooms.length > 0 && (
         <p className="text-[11.5px] text-faint">Every room is hidden.</p>
       )}
     </div>

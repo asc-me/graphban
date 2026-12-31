@@ -133,9 +133,8 @@ export function LiveView() {
   const filterId = filter ?? activeId ?? "";
   const [hidden, setHidden] = React.useState<Set<string>>(loadHiddenRooms);
   React.useEffect(() => saveHiddenRooms(hidden), [hidden]);
-  // "Show all" clears `hidden` here and tells Rooms to drop a room opened alone. Without
-  // the epoch, that room stays the only one drawn (GRPH-3525).
-  const [showAllEpoch, setShowAllEpoch] = React.useState(0);
+  // Opening a room alone is temporary. Only explicit hides survive a reload.
+  const [soloId, setSoloId] = React.useState<string | null>(null);
   // Only a direct benchmark link overrides saved visibility. Open it once on arrival
   // so the chip can still hide the room afterwards.
   const routedId = tagFromPath(pathname) && active?.is_benchmark ? active.id : null;
@@ -188,6 +187,33 @@ export function LiveView() {
   const rooms = allMode
     ? [...roomReads.values()].flatMap((read) => read.filter((r) => r.direction === "self"))
     : roomsOne.data?.rooms ?? [];
+  const shownRooms = rooms.filter((r) => !hidden.has(r.project_id));
+  const solo = shownRooms.some((r) => r.project_id === soloId) ? soloId : null;
+  const visibleRooms = solo ? shownRooms.filter((r) => r.project_id === solo) : shownRooms;
+
+  function hideRoom(id: string) {
+    setSoloId(null);
+    setHidden((h) => new Set(h).add(id));
+  }
+
+  function unhideRoom(id: string) {
+    setHidden((h) => {
+      if (!h.has(id)) return h;
+      const next = new Set(h);
+      next.delete(id);
+      return next;
+    });
+  }
+
+  function toggleRoom(id: string) {
+    if (visibleRooms.some((r) => r.project_id === id)) {
+      hideRoom(id);
+    } else {
+      setSoloId(null);
+      unhideRoom(id);
+    }
+  }
+
   // Pending, not only fetching: before the project resolves the read has not started, and an
   // empty room list then would read as "no rooms" rather than "not loaded yet".
   const roomsLoading = allMode ? roomsAll.some((q) => q.isPending) && rooms.length === 0 : roomsOne.isPending;
@@ -251,18 +277,14 @@ export function LiveView() {
   const [reveal, setReveal] = React.useState<RoomReveal | null>(null);
   const revealSeq = React.useRef(0);
   function showRoom(projectId: string, ticketId: string) {
-    setHidden((h) => {
-      if (!h.has(projectId)) return h;
-      const next = new Set(h);
-      next.delete(projectId);
-      return next;
-    });
+    unhideRoom(projectId);
     revealSeq.current += 1;
     setReveal({ projectId, ticket: ticketId, nonce: revealSeq.current });
   }
   const filterLabel = allMode ? null : `${projects.find((p) => p.id === filterId)?.name ?? filterId} and linked`;
   function selectProject(id: string) {
     setFilter(id);
+    setSoloId(null);
     setTicket(null);
   }
 
@@ -397,18 +419,12 @@ export function LiveView() {
             <div className="space-y-4 p-5">
               <ProjectChips
                 rooms={rooms}
+                visibleRooms={visibleRooms}
                 hidden={hidden}
-                onToggle={(id) =>
-                  setHidden((h) => {
-                    const n = new Set(h);
-                    if (n.has(id)) n.delete(id);
-                    else n.add(id);
-                    return n;
-                  })
-                }
+                onToggle={toggleRoom}
                 onShowAll={() => {
                   setHidden(new Set());
-                  setShowAllEpoch((n) => n + 1);
+                  setSoloId(null);
                 }}
               />
               {failedProjects.length > 0 && (
@@ -436,7 +452,7 @@ export function LiveView() {
               <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
                 <div className="min-w-0 space-y-4">
                   <PlannerStrip
-                    rooms={rooms.filter((r) => !hidden.has(r.project_id))}
+                    rooms={shownRooms}
                     feed={roomsFeed}
                     fleet={fleet}
                     servedAt={roomsFeed?.served_at ?? ""}
@@ -449,15 +465,11 @@ export function LiveView() {
                     projectTags={projectTags}
                     stale={staleRooms}
                     hidden={hidden}
-                    showAllEpoch={showAllEpoch}
-                    onHide={(id) => setHidden((h) => new Set(h).add(id))}
-                    onShow={(id) =>
-                      setHidden((h) => {
-                        const n = new Set(h);
-                        n.delete(id);
-                        return n;
-                      })
-                    }
+                    visibleRooms={visibleRooms}
+                    solo={solo}
+                    onSoloChange={setSoloId}
+                    onHide={hideRoom}
+                    onShow={unhideRoom}
                     onTicket={setTicket}
                     reveal={reveal}
                   />

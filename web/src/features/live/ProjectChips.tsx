@@ -11,6 +11,7 @@ function needsPerson(room: LiveRoom): boolean {
 interface ProjectChipsProps {
   /** Every room in the filter, including hidden ones — a hidden chip can bring its room back. */
   rooms: LiveRoom[];
+  visibleRooms: LiveRoom[];
   hidden: Set<string>;
   onToggle: (projectId: string) => void;
   onShowAll: () => void;
@@ -24,14 +25,15 @@ interface ProjectChipsProps {
  * screen reader can hear — the square itself is only the mark. "Show all" appears
  * whenever any room is hidden. This replaces the old "Hidden:" row.
  */
-export function ProjectChips({ rooms, hidden, onToggle, onShowAll }: ProjectChipsProps) {
+export function ProjectChips({ rooms, visibleRooms, hidden, onToggle, onShowAll }: ProjectChipsProps) {
   const anyHidden = rooms.some((r) => hidden.has(r.project_id));
+  const visibleIds = new Set(visibleRooms.map((r) => r.project_id));
   return (
     <div data-testid="project-chips" className="flex flex-wrap items-center gap-2">
       <span className="font-mono text-[10px] uppercase tracking-wide text-faint">Projects</span>
       <div role="group" aria-label="Project chips" className="flex flex-wrap items-center gap-1.5">
         {rooms.map((r) => {
-          const hiddenRoom = hidden.has(r.project_id);
+          const hiddenRoom = !visibleIds.has(r.project_id);
           return (
             <button
               key={r.project_id}
