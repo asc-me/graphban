@@ -249,6 +249,16 @@ console stored `on`). Turning sharing off closes the second at once, before any 
 stored `on` stays until a report of `off` is answered. A 422 naming `triage`, `question`,
 `asked_by`, `host`, `recommendations` or `arbiter` re-reads the choice, reports again and rebuilds.
 
+**`question` on an item record (GRPH-3443).** A ticket that asks one carries
+`question: {text, options, version}`, plus `answer` (the answer's text) once answered; an open
+question has no `answer` key. It rides the asking item's own record behind `triage_facts_on`, on a
+home and a non-home server alike; only the home server also sends `wait` records.
+`version` is `rulings.sync_question_version`, the one function sending and applying an answer
+both use. It is the arbiter's `question_version` digest (unchanged) with `-N` added, where N
+counts the ledger's `question.edit` events (text or options changed) and `blocker.undo` events
+of an answer. Ledger rows are not restored by `waits.undo`, so the version never comes back.
+A question with none of those has the bare digest, so earlier rulings still match.
+
 ## Agent labels without their host (GRPH-3439)
 
 Unless the project's sharing setting (`share_details`, GRPH-3438) is on, every agent label

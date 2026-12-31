@@ -213,6 +213,42 @@ def question_version(item: Item) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+#: Ledger actions that move the sync version of a question (GRPH-3443): an edit of its text or
+#: options (`waits.set_decision`) and the undo of an answer (`waits.undo`). Events are never
+#: restored by an undo, so the count only climbs.
+_VERSION_ACTIONS = ("question.edit", "blocker.undo")
+
+
+def _moves_version(event) -> bool:
+    if event.action == "question.edit":
+        return True
+    return event.action == "blocker.undo" and (event.meta or {}).get("action") == "blocker.answer"
+
+
+def sync_question_version(item: Item, events=()) -> str:
+    """The version the console keeps an answer against. The one function for it: sending the
+    question and applying an answer both call it.
+
+    `question_version` (the arbiter's digest) is its base and stays as it is. Each edit of the
+    text or options and each undone answer adds one to a counter kept in the audit ledger,
+    not in `decision`, so an edit back or an undo never returns an earlier version. A question
+    with none of those events has the bare digest, so a ruling recorded before this ticket
+    still matches without a rewrite. `events` is the item's ledger rows (any others are ignored).
+    """
+    digest = question_version(item)
+    n = sum(1 for e in events if _moves_version(e))
+    return digest if n == 0 else f"{digest}-{n}"
+
+
+def sync_question_version_for(db: Session, item: Item) -> str:
+    from app.models import Event
+
+    rows = db.scalars(select(Event).where(
+        Event.target_type == "item", Event.target_id.in_({item.key, item.id}),
+        Event.action.in_(_VERSION_ACTIONS))).all()
+    return sync_question_version(item, rows)
+
+
 #: `record_try` takes a `question_version` argument, which shadows the function there.
 _version_of = question_version
 

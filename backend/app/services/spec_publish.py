@@ -157,7 +157,11 @@ def idempotency_key(prd_id: str, base_hash: str) -> str:
 def spec_payload(db: Session, prd: Prd, project: Project,
                  parent_hash: str | None = None) -> dict:
     """The console's copy of one PRD version. `parent_hash` is the console version the box
-    holds (protocol 2); without one the body is the protocol 1 body."""
+    holds (protocol 2); without one the body is the protocol 1 body.
+
+    This payload does not carry the Security review section yet: reviews are keyed by
+    system-spec slug, and this publish is a PRD. Finding details still must not appear
+    here (GRPH-3471); `get_document` carries the public section for a system spec."""
     from app.services import prds as prd_svc
 
     grill = prd_svc.completion(db, prd.id, project_id=prd.project_id)
