@@ -612,3 +612,50 @@ def test_the_uninstall_cli_dispatches_to_host_uninstall(tmp_path, monkeypatch):
     ])
     assert rc == 0
     assert seen["kwargs"].get("user_scope") is True
+
+
+# ---- upgrade keeps the installed bind (GRPH-3578) -------------------------------------------
+
+def _upgrade_unit(tmp_path, monkeypatch, platform, *, installed, **given):
+    """Install a unit with `installed`, run host_upgrade, return the rewritten unit."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setattr(gh.pathlib.Path, "home", classmethod(lambda _c: home))
+    root = tmp_path / "root"
+    python = root / "venv" / "bin" / "python"
+    path, payload, _k = gh.write_service(
+        platform=platform, root=root, python=python, user="alex", git_sha="old",
+        user_scope=True, **installed)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload if isinstance(payload, bytes) else payload.encode())
+
+    def fake_upgrade(*_a, rewire, **_k):
+        rewire("new")
+        return 0
+
+    monkeypatch.setattr(gh.up, "upgrade", fake_upgrade)
+    monkeypatch.setattr(gh.up, "platform_restart", lambda **_k: (lambda _a: None))
+    monkeypatch.setattr(gh, "rewire", lambda **k: seen.update(k))
+    seen: dict = {}
+    gh.host_upgrade(root, tmp_path / "rel", "new", base="", user="alex",
+                    user_scope=True, platform=platform,
+                    port=given.get("port"), host=given.get("host"))
+    return seen
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_upgrade_keeps_the_installed_host_and_port(tmp_path, monkeypatch, platform):
+    seen = _upgrade_unit(tmp_path, monkeypatch, platform,
+                         installed={"port": 8234, "host": "0.0.0.0"})
+    assert (seen["host"], seen["port"]) == ("0.0.0.0", 8234)
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_an_explicit_bind_or_port_wins_on_upgrade(tmp_path, monkeypatch, platform):
+    seen = _upgrade_unit(tmp_path, monkeypatch, platform,
+                         installed={"port": 8234, "host": "0.0.0.0"},
+                         port=9000, host="127.0.0.1")
+    assert (seen["host"], seen["port"]) == ("127.0.0.1", 9000)
