@@ -1,7 +1,8 @@
 """GRPH-3438: the per-project "share hosts and recommendations" setting.
 
-Dropping the box-admin check on ``PUT /api/sync/projects/{id}`` makes the project
-owner's write succeed, which fails
+A project owner who is not a box admin is refused twice: by the route's first act
+and by ``set_share_details`` itself. Dropping one leaves the other standing. Dropping
+both lets the owner's write through, which fails
 ``test_a_project_owner_who_is_no_server_admin_reads_it_and_cannot_change_it``.
 """
 from __future__ import annotations
