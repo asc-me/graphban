@@ -1171,6 +1171,8 @@ def create_item(
     )
     if _tags_carry_backport(item.tags):
         item.backport = marked_backport_column()
+    from app.services import areas as areas_svc
+    areas_svc.refresh_item(db, item)
     if question or options or question_kind or subject:
         from app.services.fleet import is_credential
         from app.services.waits import asker_facts, set_decision
@@ -3609,16 +3611,33 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
     return _close_resolved(db, item, resolution, defer)
 
 
-def _last_build_outcome(evidence) -> str:
-    """The outcome of the newest `gbfleet: build outcome: <x>` note, else ''."""
+def _outcome_branch(detail: str) -> str:
+    """The branch a build-outcome note names: its first backticked token, else ''.
+
+    `_build_outcome_receipt` puts the branch there for every outcome. A later
+    backticked token is a short sha, not another branch."""
+    found = re.search(r"`([^`\s]+)`", detail)
+    return found.group(1) if found else ""
+
+
+def _last_build_outcome(evidence, branch: str | None = None) -> str:
+    """The outcome of the newest `gbfleet: build outcome: <x>` note, else ''.
+
+    Pass `branch` to keep only the notes that name it. A `nothing` recorded for an
+    older branch does not say the branch the item holds now is empty (GRPH-3548).
+    """
     from app.services.fleet import BUILD_OUTCOME_MARKER
+    want = (branch or "").strip()
     out = ""
     for e in (evidence or []):
         if not isinstance(e, dict):
             continue
         detail = str(e.get("detail") or "").strip()
-        if detail.startswith(BUILD_OUTCOME_MARKER):
-            out = (detail[len(BUILD_OUTCOME_MARKER):].split() or [""])[0].strip(":;,.")
+        if not detail.startswith(BUILD_OUTCOME_MARKER):
+            continue
+        if want and _outcome_branch(detail) != want:
+            continue
+        out = (detail[len(BUILD_OUTCOME_MARKER):].split() or [""])[0].strip(":;,.")
     return out
 
 
@@ -4454,11 +4473,19 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         incoming_tps = fields["touchpoints"]
         if incoming_tps:
             item.touchpoints = union_touchpoints(item.touchpoints, incoming_tps)
+            from app.services import areas as areas_svc
+            areas_svc.refresh_item(db, item)  # GRPH-3486: never over a chosen area
+    if fields.get("area") is not None:
+        # GRPH-3486. A person's or planner's choice; "" clears. Later touchpoints keep it.
+        from app.services import areas as areas_svc
+        areas_svc.choose(db, item, fields["area"])
     if fields.get("touchpoints_remove"):
         # GRPH-1398. The one explicit way off the list; see `remove_touchpoints`.
         fields["removed_touchpoints"] = remove_touchpoints(
             db, item, fields["touchpoints_remove"], by=submitted_by,
             planner=bool(fields.get("remove_as_planner")))
+        from app.services import areas as areas_svc
+        areas_svc.refresh_item(db, item)
     bounced_on_red_hold = False
     if fields.get("evidence") is not None:
         from app.services import fleet as fleet_svc
@@ -5138,6 +5165,8 @@ def item_dict(item: Item) -> dict:
         # GRPH-1695. A fix's provenance; null is "not recorded". Reply-only.
         **({"found_during": _found_during_for(item)} if item.kind == "fix" else {}),
         "prd_section": item.prd_section,
+        # GRPH-3486. Reply-only; omitted when the item has no area.
+        **({"area": item.area} if item.area else {}),
         "fidelity": item.fidelity,
         # GRPH-1358. Always present: "" is the honest "not recorded", which a release must be
         # able to tell apart from a field that was never sent. Reply-only, like `claimed_at`.
@@ -6382,6 +6411,11 @@ def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[lis
     if not db.scalar(select(CodeNode.id).where(CodeNode.project_id.in_(projects)).limit(1)):
         return [], False
     if not shared or not dependent.branch or blocker.branch:
+        return [], True
+    # A branch whose newest recorded build outcome for THAT branch is `nothing` holds no
+    # file; one with work, or with no outcome recorded for it, still does (GRPH-3548).
+    # A `nothing` for an older branch is not an outcome for the branch held now.
+    if _last_build_outcome(dependent.evidence, dependent.branch) == "nothing":
         return [], True
     # A touchpoint names a file, a directory (`dir/`) or a symbol (`file::name`), and the code
     # map holds files and symbols (GRPH-2973). A directory is on the base when anything under
