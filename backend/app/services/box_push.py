@@ -487,7 +487,12 @@ def _read_receipt(resp: object, db: Session | None = None) -> None:
 
 
 def _store_group_capabilities(db: Session, *, triage: bool, sharing: bool) -> None:
-    """Keep the last receipt's answer for the two triage groups on the link, not in a global."""
+    """Keep the last receipt's answer for the two triage groups on the link, not in a global.
+
+    Commits when the stored flags change. `push_box_view` calls this through `_read_receipt`
+    after the console has already accepted the push, so the commit does not sit inside an
+    open write of that push.
+    """
     from app.models import SyncLink
 
     link = db.get(SyncLink, "instance")

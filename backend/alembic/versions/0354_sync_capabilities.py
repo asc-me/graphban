@@ -3,16 +3,16 @@
 Adds `sync_link.triage_facts_seen` / `detail_sharing_seen` (false for every row) and
 `sync_project.reported_sends` / `reported_detail_sharing` (null). Reversible.
 
-Revision ID: 0352
-Revises: 0351
+Revision ID: 0354
+Revises: 0353
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0352"
-down_revision: Union[str, None] = "0351"
+revision: str = "0354"
+down_revision: Union[str, None] = "0353"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

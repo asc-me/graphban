@@ -104,6 +104,8 @@ class FakeConsole:
         self._raise: BaseException | None = None
         self._status: int | None = None
         self._retry_after: int | None = None
+        #: Next project-entities POST answers 422 naming this field (GRPH-3440).
+        self._entities_field: str | None = None
         #: GBC-P23. What the box-push receipt lists in ``capabilities``.
         self.receipt_capabilities: list[str] = []
         #: What ``GET /api/config`` advertises.
@@ -244,6 +246,10 @@ class FakeConsole:
         """The next call answers 429 with ``Retry-After: seconds``."""
         self._retry_after = seconds
 
+    def refuse_entities_once(self, field: str) -> None:
+        """The next ``POST /api/sync/project-entities`` answers 422 naming ``field``."""
+        self._entities_field = field
+
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
 
@@ -297,6 +303,9 @@ class FakeConsole:
         if path == "/api/sync/project-sync" and request.method == "POST":
             return self._project_sync(request, token)
         if path == "/api/sync/project-entities" and request.method == "POST":
+            if self._entities_field is not None:
+                field, self._entities_field = self._entities_field, None
+                return self._problem(422, f"{field} is not accepted", field=field)
             return self._push(request, token)
         if path == "/api/sync/project-entities" and request.method == "DELETE":
             return self._purge(request, token)

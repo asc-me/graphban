@@ -5,14 +5,19 @@ Runs against ``FakeConsole``, which refuses an unknown or repeated name in ``sen
 """
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
+from sqlalchemy import select
 
-from app.models import SyncLink
-from app.services import box_push, code_sync
+from app.db import SessionLocal
+from app.models import SyncLink, SyncOutbox, SyncProject
+from app.security import secrets
+from app.services import box_push, code_sync, link_device
 from app.services import project_sync_lifecycle as lifecycle
 from app.services import project_sync_flush as flush
-from tests.test_project_sync_holders import TOKEN, Box, db  # noqa: F401  (db is the fixture)
+from tests.test_project_sync_holders import CONSOLE, TOKEN, Box, db  # noqa: F401  (db is the fixture)
 
 
 class _Receipt:
@@ -59,6 +64,22 @@ def test_the_capabilities_are_kept_with_the_link_across_a_restart(db, monkeypatc
     assert box_push.group_capabilities(db) == (True, False)
     _receipt(db)
     assert box_push.group_capabilities(db) == (False, False)
+
+
+def test_push_box_view_stores_the_receipt_capabilities_for_a_fresh_session(db, monkeypatch):
+    """The production push, not a direct `_read_receipt` call: a later worker still knows."""
+    box = Box(db, monkeypatch)
+    box.console.receipt_capabilities = ["triage_facts", "detail_sharing"]
+    out = box_push.push_box_view(db, cloud_url=CONSOLE, api_key=TOKEN)
+    assert out["pushed"] is True
+    box_push.reset_refusal()
+    other = SessionLocal()
+    try:
+        assert box_push.group_capabilities(other) == (True, True)
+        link = other.get(SyncLink, "instance")
+        assert link.triage_facts_seen and link.detail_sharing_seen
+    finally:
+        other.close()
 
 
 def test_triage_facts_alone_reports_sends_without_the_setting(db, monkeypatch):
@@ -125,6 +146,91 @@ def test_a_422_naming_a_group_field_is_a_level_refusal(field):
     assert field in flush._LEVEL_FIELDS
     from app.services import digest_publish
     assert "asked_by" in digest_publish._HOLDER_FIELDS
+
+
+@pytest.mark.parametrize("field", ["triage", "question", "asked_by", "host",
+                                   "recommendations", "arbiter"])
+def test_a_422_naming_a_group_field_parks_nothing_and_rebuilds(db, monkeypatch, field):
+    box = _box(db, monkeypatch, "triage_facts", "detail_sharing")
+    box.tail()
+    assert lifecycle.triage_facts_on(db, box.mapping())
+    item = box.item("Needs a push")
+    # A later receipt listed neither group. The stored report still names them until
+    # the 422 forces a refresh, and that refresh is what the rebuilt push follows.
+    link = db.get(SyncLink, "instance")
+    link.triage_facts_seen = False
+    link.detail_sharing_seen = False
+    db.commit()
+    reports_before = len(box.console.report_bodies)
+    box.console.refuse_entities_once(field)
+    box.flush()
+    db.expire_all()
+    parked = [row for row in db.scalars(select(SyncOutbox).where(
+        SyncOutbox.project_id == "core")) if row.parked_reason]
+    assert parked == []
+    assert len(box.console.report_bodies) > reports_before
+    held = box.console.reported.get((TOKEN, box.cloud), {})
+    assert not held.get("sends")
+    assert not lifecycle.triage_facts_on(db, box.mapping())
+    stored = [e for e in box.console.entities(box.cloud)
+              if e["type"] == "item" and e["id"] == item.key]
+    assert stored, "the rebuilt push stored the item under the gate the console now holds"
+    body = stored[0]["body"]
+    for name in ("triage", "question", "asked_by", "host", "recommendations", "arbiter"):
+        assert name not in body
+
+
+def _pending_signin(db, console_url):
+    link = db.get(SyncLink, "instance")
+    link.pending_device_enc = secrets.encrypt(json.dumps({
+        "console_url": console_url, "user_code": "ABCD-EFGH",
+        "verification_url": f"{console_url}/link",
+        "expires_at": "2030-01-01T00:00:00Z", "interval": 5,
+        "device_code": "dev-code-1",
+    }))
+    db.commit()
+
+
+def _approve_poll(monkeypatch):
+    def post(url, json=None, timeout=None, **kw):
+        return httpx.Response(200, json={
+            "status": "approved", "org": {"id": "o1", "name": "Acme"},
+            "email": "ada@example.test", "token": TOKEN, "deployment_id": "dep-1",
+        }, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(link_device.httpx, "post", post)
+
+
+def test_poll_to_a_different_console_forgets_both(db, monkeypatch):
+    box = _box(db, monkeypatch, "triage_facts", "detail_sharing")
+    box.tail()
+    assert box.mapping().reported_sends
+    assert box.mapping().reported_detail_sharing
+    _pending_signin(db, "https://other.example")
+    _approve_poll(monkeypatch)
+    assert link_device.poll(db)["status"] == "approved"
+    db.expire_all()
+    assert box_push.group_capabilities(db) == (False, False)
+    for mapping in db.scalars(select(SyncProject)):
+        assert mapping.reported_sends is None
+        assert mapping.reported_detail_sharing is None
+
+
+def test_poll_to_the_same_console_keeps_both(db, monkeypatch):
+    box = _box(db, monkeypatch, "triage_facts", "detail_sharing")
+    box.tail()
+    sends = box.mapping().reported_sends
+    sharing = box.mapping().reported_detail_sharing
+    assert sends and sharing
+    _pending_signin(db, CONSOLE)
+    _approve_poll(monkeypatch)
+    assert link_device.poll(db)["status"] == "approved"
+    db.expire_all()
+    assert box_push.group_capabilities(db) == (True, True)
+    mapping = box.mapping()
+    assert mapping.reported_sends == sends
+    assert mapping.reported_detail_sharing == sharing
 
 
 def test_linking_to_another_console_forgets_both(db, monkeypatch):
