@@ -318,6 +318,29 @@ Behind `lifecycle.detail_fields_on` (sharing on, console stored `on`), an item r
   agents from one project read; only when the gate is open. `test_project_sync_payload_bulk` pins
   the count with the gate open.
 
+## The arbiter's status on item records (GRPH-3446)
+
+Behind the same gate (`lifecycle.detail_fields_on`), an item with a question carries
+`arbiter: {status, at}`; with sharing off no body has it. `rulings.sync_status` reads, in order:
+`hidden_until_you_answer` (an answer-first recommendation for this version, question open),
+`answered` (any recommendation for this version), `left_to_you` (a decline, or the last try
+left to the person), `off` (`arbiter_config.arbiter_is_on`, so a project on Follow reads the
+server's setting; the project's own column is never read), `looking` / `writing`
+(`rulings.working_state`, which uses the attempt's own limit), else `not_answered`.
+
+- `at` is when this server read the status. `project_sync_payload.content_hash` leaves
+  `arbiter.at` out, so only a changed `status` changes a hash.
+- A start, an ending, a recommendation or decline (`rulings.queue_for_sync`) and a status report
+  beginning "writing" from an arbiter child (`fleet.report_status`) queue the item. A failed push
+  leaves its outbox row, so it goes on the next flush.
+- A dead attempt writes nothing. `project_sync_flush._requeue_dead_attempts` runs at most once a
+  minute: for each item with a stored start past its limit, it builds the record and queues the
+  item only when its hash differs from the confirmed one and no row is already waiting. Nothing on
+  the item is edited.
+- A child that reported "writing" and then goes stale (presence TTL) reads as `looking` on this
+  server, but nothing queues that change until the attempt's limit passes, so the console keeps
+  `writing` until then.
+
 ## Agent labels without their host (GRPH-3439)
 
 Unless the project's sharing setting (`share_details`, GRPH-3438) is on, every agent label

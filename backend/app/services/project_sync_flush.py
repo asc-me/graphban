@@ -59,6 +59,8 @@ class FlushState:
     sent: list[tuple[datetime, int]] = field(default_factory=list)
     #: Project id to the most entities its next batch may carry, set by a ``429``.
     caps: dict[str, int] = field(default_factory=dict)
+    #: When the dead-attempt sweep last ran (GRPH-3446); it runs at most once a minute.
+    swept_at: datetime | None = None
 
 
 _PROCESS = FlushState()
@@ -603,6 +605,62 @@ def flush_once(db: Session, *, now: datetime, transport=None, state: FlushState 
             db.info[RELEASE_BEFORE_REQUEST] = had
 
 
+def _requeue_dead_attempts(db: Session, state: FlushState, now: datetime) -> None:
+    """Queue the questions whose arbiter attempt ran past its limit (GRPH-3446).
+
+    A dead attempt writes nothing: ``rulings.working_state`` just stops reading as live. The
+    console would keep "looking" until something noticed, so this does. Only items that carry
+    a stored start are read; each is built, and queued when its body differs from the one the
+    console confirmed and no row for it is already waiting. Once the new body is confirmed
+    the hashes agree and it is not queued again; a push that fails keeps its row, so it is
+    not queued twice either. Nothing on the item is edited."""
+    if state.swept_at is not None and now - state.swept_at < _WINDOW:
+        return
+    state.swept_at = now
+    from sqlalchemy import String, cast
+
+    from app.models import Item
+    from app.services import project_sync_outbox as outbox
+    from app.services import rulings as rulings_svc
+
+    mappings = db.scalars(select(SyncProject).where(
+        SyncProject.sync_level == SYNC_LEVEL_SYNC)).all()
+    for pid in [m.local_project_id for m in mappings
+                if m.cloud_project_id and lifecycle.detail_fields_on(db, m)]:
+        dead = [i.key for i in db.scalars(select(Item).where(
+            Item.project_id == pid, Item.status != "done",
+            cast(Item.decision, String).like('%"arbiter_working"%'))).all()
+                if _attempt_over(i, now, rulings_svc)]
+        if not dead:
+            continue
+        keys = [("item", key) for key in dead]
+        records = payload_entities(db, pid, keys)
+        manifests = _stored(db, SyncManifest, pid, keys)
+        for key in keys:
+            record, manifest = records.get(key), manifests.get(key)
+            if (record is None or manifest is None or manifest.hash == record["hash"]
+                    or db.get(SyncOutbox, (pid, *key)) is not None):
+                continue
+            outbox.capture(db, project_id=pid, entity_type="item", entity_id=key[1],
+                           change_class=outbox.CHANGE_STATUS, action="arbiter.status",
+                           meta={"item": key[1]}, now=now)
+    db.commit()
+
+
+def _attempt_over(item, now: datetime, rulings_svc) -> bool:
+    """Is the stored start on this question's current version past its limit?"""
+    work = (item.decision or {}).get("arbiter_working") if isinstance(item.decision, dict) else None
+    if not isinstance(work, dict) or work.get("question_version") != rulings_svc.question_version(item):
+        return False
+    started = rulings_svc._parse_iso(work.get("started_at"))
+    limit = work.get("limit_seconds")
+    if started is None:
+        return False
+    if not isinstance(limit, (int, float)) or limit <= 0:
+        limit = rulings_svc.WORKING_SECONDS
+    return (now - started).total_seconds() >= limit
+
+
 def _flush(db: Session, *, now: datetime, transport, state: FlushState | None, rng) -> int:
     state = _PROCESS if state is None else state
     rng = random.random if rng is None else rng
@@ -613,6 +671,7 @@ def _flush(db: Session, *, now: datetime, transport, state: FlushState | None, r
     if state.not_before is not None and now < state.not_before:
         return 0
 
+    _requeue_dead_attempts(db, state, now)  # commits, so the rollback below cannot undo it
     try:
         requeue_triage(db, now)  # GRPH-3444: tickets whose next step another ticket moved
     except Exception:  # noqa: BLE001 — a failed pass must not stop the flush
