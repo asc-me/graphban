@@ -633,6 +633,18 @@ UNHELD_CAP = 25
 _UNHELD_LISTED = ("next", "in_progress", "review", "blocked")
 
 
+#: `done`, `total`, latest change: what `_progress` reads, one aggregate.
+_PROGRESS = (func.sum(case((Item.status == "done", 1), else_=0)), func.count(),
+             func.max(Item.updated_at))
+
+
+def _progress(done: int | None, total: int, latest: datetime | None) -> dict:
+    if latest is not None and latest.tzinfo is None:  # SQLite hands back naive UTC
+        latest = latest.replace(tzinfo=timezone.utc)
+    return {"done": int(done or 0), "total": int(total),
+            "last_activity_at": latest.isoformat() if latest else None}
+
+
 def unheld_tickets(db: Session, project_id: str, held_keys: set[str],
                    *, cap: int = UNHELD_CAP) -> dict:
     """Tickets in `backlog`..`blocked` that no agent holds, for one room (GRPH-3404).
@@ -689,6 +701,52 @@ def unheld_tickets(db: Session, project_id: str, held_keys: set[str],
     return {"cap": cap, "tickets": tickets, "totals": totals}
 
 
+def room_progress(db: Session, project_id: str, *, readable: set[str] | frozenset[str]) -> dict:
+    """`{prds, maintenance}` for one room's lanes (GRPH-3514), in a fixed number of statements.
+
+    A PRD is listed once when the room has a ticket of it in `backlog`..`blocked`, held or
+    not. `done` and `total` are the Roadmap card's: every ticket carrying the PRD in the PRD's
+    own project, `done` meaning `status == "done"`, whether or not it is on the board.
+    A PRD whose project the caller cannot read is not named. `maintenance` is the same three
+    figures over the project's line, and null when the room has no open fix on it.
+    """
+    open_rows = db.execute(
+        select(Item.prd_id, Item.line_id).where(
+            Item.project_id == project_id,
+            Item.status.in_(("backlog", *_UNHELD_LISTED))).distinct()).all()
+    prd_ids = {p for p, _ in open_rows if p}
+
+    prds = []
+    if prd_ids:
+        found: dict[str, list] = {}
+        for row in db.execute(
+                select(Prd.id, Prd.number, Prd.title, Prd.project_id, Project.tag)
+                .join(Project, Project.id == Prd.project_id).where(Prd.id.in_(prd_ids))):
+            found.setdefault(row.id, []).append(row)
+        chosen = []
+        for rows in found.values():
+            # A stored PRD id can be shared by two projects (GRPH-2537): as `_rendered_keys`.
+            own = [r for r in rows if r.project_id == project_id]
+            row = own[0] if own else rows[0] if len(rows) == 1 else None
+            if row is not None and (row.project_id == project_id or row.project_id in readable):
+                chosen.append(row)
+        counts = {(owner, prd): figures for owner, prd, *figures in db.execute(
+            select(Item.project_id, Item.prd_id, *_PROGRESS)
+            .where(Item.prd_id.in_([r.id for r in chosen]),
+                   Item.project_id.in_({r.project_id for r in chosen}))
+            .group_by(Item.project_id, Item.prd_id))}
+        prds = [{"key": tagging.render(r.tag, "prd", r.number), "title": r.title,
+                 **_progress(*counts.get((r.project_id, r.id), (0, 0, None)))} for r in chosen]
+        prds.sort(key=lambda p: (p["last_activity_at"] or "", p["key"]), reverse=True)
+
+    maintenance = None
+    if any(line for _, line in open_rows):
+        maintenance = _progress(*db.execute(
+            select(*_PROGRESS).where(Item.project_id == project_id,
+                                     Item.line_id.is_not(None))).one())
+    return {"prds": prds, "maintenance": maintenance}
+
+
 def rooms(db: Session, project_id: str, *, readable: set[str] | frozenset[str],
           viewer_id: str | None = None, board_fn=None) -> dict:
     """One read for the Live rooms: the board of every project in `linked_set`.
@@ -720,5 +778,6 @@ def rooms(db: Session, project_id: str, *, readable: set[str] | frozenset[str],
             "unheld": unheld_tickets(db, pid, {
                 h.get("id") for u in board_out.get("users", []) for a in u.get("agents", [])
                 for h in (a.get("holdings") or [])}),
+            **room_progress(db, pid, readable=readable),
         })
     return {"served_at": served_at, "project_id": project_id, "rooms": out}
