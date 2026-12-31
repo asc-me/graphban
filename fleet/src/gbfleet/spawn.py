@@ -494,6 +494,10 @@ class Child:
     #: drain knows one item only. Not persisted: an adopted child starts empty, and a
     #: rework of one of its other items then starts fresh, as it did before batching.
     batch: tuple = ()
+    #: GRPH-3576. `{item: agent id}` for the batch items this child's agents hold, one seat
+    #: registration each, from the last roster read. None until a roster has been read.
+    #: Not persisted, like `batch`.
+    batch_holders: dict | None = None
     #: GRPH-2454. The adapter session this child was started to RESUME, or "" for a fresh
     #: child. A batch worker's session is on every item it built, so a second rework that
     #: names the same session waits for this child to exit: one session, one writer.

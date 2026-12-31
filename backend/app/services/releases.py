@@ -1,0 +1,140 @@
+"""Published releases of a project, and which merged tasks are in each (GRPH-3489, P166).
+
+The caller sends the commits in the release (`commits`). The server never reads the repository,
+so a private repository, or a box with no access to it, records a release correctly: the
+caller already has the checkout and can run `git rev-list <previous-tag>..<tag>`.
+
+A task is in a release when its merge commit is in `commits` or is the release's own commit.
+A merged task with no known merge commit is `unknown`: never unreleased, never released by a
+guess. "Released" means published; it says nothing about which install runs it.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app import errors
+from app.models import Item, Release, utcnow
+
+#: Shorter than this a hex prefix matches too many commits to mean anything.
+MIN_SHA = 7
+
+
+class ReleaseInvalid(ValueError):
+    """The call was malformed; the message says what to send."""
+
+
+def _clean_commits(commits) -> list[str]:
+    out: list[str] = []
+    for c in commits or []:
+        c = str(c).strip().lower()
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def _aware(when: datetime) -> datetime:
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def record_release(db: Session, project_id: str, *, version: str, tag: str, commit: str,
+                   published_at: datetime, commits: list[str] | None = None,
+                   recorded_by: str = "") -> tuple[Release, bool]:
+    """Record a release; returns `(release, created)`.
+
+    Recording the same version again returns the existing release (`created` False) and only
+    adds commits the first call did not send, so a retry that sends a fuller list fixes a
+    partial record. Its version, tag, commit and publish time are never overwritten."""
+    version, tag, commit = version.strip(), tag.strip(), commit.strip().lower()
+    if not version or not tag or not commit:
+        raise ReleaseInvalid("send version, tag and commit")
+    sent = _clean_commits(commits)
+    row = db.scalar(select(Release).where(Release.project_id == project_id,
+                                          Release.version == version))
+    if row is not None:
+        merged = list(row.commits or [])
+        added = [c for c in sent if c not in merged]
+        if added:
+            row.commits = merged + added
+            db.flush()
+        return row, False
+    row = Release(project_id=project_id, version=version, tag=tag, commit=commit,
+                  published_at=_aware(published_at), commits=sent, recorded_by=recorded_by)
+    db.add(row)
+    db.flush()
+    return row, True
+
+
+def release_dict(row: Release) -> dict:
+    return {"version": row.version, "tag": row.tag, "commit": row.commit,
+            "published_at": _aware(row.published_at).isoformat(),
+            "commit_count": len(row.commits or [])}
+
+
+def list_releases(db: Session, project_id: str) -> list[Release]:
+    rows = db.scalars(select(Release).where(Release.project_id == project_id)).all()
+    return sorted(rows, key=lambda r: (_aware(r.published_at), r.version))
+
+
+def get_release(db: Session, project_id: str, version: str) -> Release:
+    row = db.scalar(select(Release).where(Release.project_id == project_id,
+                                          Release.version == version))
+    if row is None:
+        raise errors.NotFound(f"release {version} not found")
+    return row
+
+
+def _contains(release: Release, sha: str) -> bool:
+    if len(sha) < MIN_SHA:
+        return False
+    sha = sha.lower()
+    for c in [release.commit, *(release.commits or [])]:
+        if c == sha or (len(c) >= MIN_SHA and (c.startswith(sha) or sha.startswith(c))):
+            return True
+    return False
+
+
+def merged_tasks(db: Session, project_id: str) -> list[tuple[Item, str]]:
+    """Every merged task of the project with its merge commit ("" when none is known)."""
+    from app.services import audit_export  # local: it imports a wide service graph
+
+    out = []
+    for item in db.scalars(select(Item).where(Item.project_id == project_id,
+                                              Item.status == "done")).all():
+        if not audit_export.is_merged(item):
+            continue
+        out.append((item, audit_export.merge_commit(item)))
+    return out
+
+
+def task_releases(db: Session, project_id: str) -> list[dict]:
+    """Each merged task: its merge commit, `state` and the release it first went out in.
+
+    `state` is `released` (in a recorded release), `unreleased` (merge commit known, in none)
+    or `unknown` (no merge commit on record, so nothing can be said)."""
+    releases = list_releases(db, project_id)
+    rows = []
+    for item, sha in merged_tasks(db, project_id):
+        if not sha:
+            state, first, inside = "unknown", None, []
+        else:
+            inside = [r for r in releases if _contains(r, sha)]
+            first = inside[0] if inside else None
+            state = "released" if first else "unreleased"
+        rows.append({"id": item.key, "title": item.title, "merge_commit": sha,
+                     "state": state,
+                     "first_release": first.version if first else None,
+                     "releases": [r.version for r in inside]})
+    return sorted(rows, key=lambda r: r["id"])
+
+
+def release_tasks(db: Session, release: Release) -> dict:
+    """The merged tasks in one release, and which of them first went out in it."""
+    tasks = task_releases(db, release.project_id)
+    inside = [t for t in tasks if release.version in t["releases"]]
+    for t in inside:
+        t["first_in_this_release"] = t["first_release"] == release.version
+    unknown = [t for t in tasks if t["state"] == "unknown"]
+    return {**release_dict(release), "tasks": inside, "unknown": unknown}
