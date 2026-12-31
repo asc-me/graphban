@@ -1014,16 +1014,21 @@ def _existing_any(repo: Path, branch: str, head: str = "",
         return {}, ""
     if not isinstance(rows, list):
         return {}, ""
+    return _pick_prior(repo, rows, branch, head, base), ""
+
+
+def _pick_prior(repo: Path, rows: list, branch: str, head: str, base: str) -> dict:
+    """The one of `rows` that is this branch's PR (open, then closed, then merged), or {}."""
     found = [r for r in rows if isinstance(r, dict) and r.get("url")]
     if not found:
-        return {}, ""
+        return {}
     if any(_oid(str(r.get("headRefOid") or "")) and str(r.get("state") or "").upper()
            in ("CLOSED", "MERGED") for r in found):
         ref = _history_ref(repo, branch, head)
         found = [r for r in found
                  if not _not_this_branch(repo, r, ref, branch=branch, head=head, base=base)]
         if not found:
-            return {}, ""
+            return {}
     order = {"OPEN": 0, "CLOSED": 1, "MERGED": 2}
     found.sort(key=lambda r: order.get(str(r.get("state") or "").upper(), 9))
     row = found[0]
@@ -1034,7 +1039,34 @@ def _existing_any(repo: Path, branch: str, head: str = "",
         # The merged head, so a branch that has moved past it can open a new PR
         # instead of treating the merged one as this head's (GRPH-2776).
         "head": str(row.get("headRefOid") or ""),
-    }, ""
+    }
+
+
+def lookup_pr(repo: Path, branch: str, head: str = "", base: str = "") -> tuple[dict, str]:
+    """`(pr, why the forge could not be asked)` (GRPH-3527).
+
+    `existing_any` answers {} both for "no PR" and for "could not look". A caller that
+    opens a PR on {} needs the two apart: the second opens nothing.
+    """
+    try:
+        if on_gitlab(repo):
+            from . import gitlab_remote
+            pr, err = gitlab_remote.view(repo, branch)
+            if pr is None and not str(err).startswith("no PR for"):
+                return {}, str(err) or "the merge request could not be read"
+            return pr or {}, ""
+        done = _pr_list_head(repo, branch, "url,state,number,headRefOid", limit=20)
+        if _read_rate_limited(done):
+            return {}, rate_limit_reason("pr list", _rate_limit_line(done))
+        if done.returncode != 0:
+            tail = _gh_text(done).strip().splitlines()
+            return {}, tail[-1][:200] if tail else f"gh exited {done.returncode}"
+        rows = json.loads(done.stdout or "[]")
+        if not isinstance(rows, list):
+            return {}, "the PR listing was not a list"
+        return _pick_prior(repo, rows, branch, head, base), ""
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {}, str(exc)[:200]
 
 
 def _listed(repo: Path, state: str, fields: str) -> list[dict]:
