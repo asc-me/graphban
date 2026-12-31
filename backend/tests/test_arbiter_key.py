@@ -206,19 +206,27 @@ def test_recommend_ruling_on_another_question_is_refused(client, bound):
                _recommend(client, bound["key"], me, bound["wait"]))
 
 
-def test_reading_an_item_in_another_project_is_refused(client, auth, bound, other_proj):
+def test_reading_an_item_in_another_project_is_refused(client, auth, bound, proj, other_proj):
     elsewhere = client.post("/api/items", json={"title": "not yours", "project_id": other_proj},
                             headers=auth)
     assert elsewhere.status_code in (200, 201), elsewhere.text
+    other_prd = client.post("/api/prds", json={"title": "not yours", "project_id": other_proj},
+                            headers=auth)
+    assert other_prd.status_code in (200, 201), other_prd.text
+    own_prd = client.post("/api/prds", json={"title": "ours", "project_id": proj},
+                          headers=auth)
+    assert own_prd.status_code in (200, 201), own_prd.text
     _refused(client, bound["key"], "get_item_details", {"id": elsewhere.json()["id"]})
     _refused(client, bound["key"], "related_work", {"id": elsewhere.json()["id"]})
     _refused(client, bound["key"], "search_items", {"project_id": other_proj, "query": "x"})
     _refused(client, bound["key"], "search_memory", {"project_id": other_proj, "query": "x"})
+    _refused(client, bound["key"], "get_prd", {"prd_id": other_prd.json()["id"]})
     # Unpublished memory is not material for the arbiter.
     _refused(client, bound["key"], "search_memory",
              {"query": "x", "include_candidates": True})
-    # Control: an item in its own project reads.
+    # Control: an item and a PRD in its own project read.
     assert _ok(client, bound["key"], "get_item_details", {"id": bound["item"]})
+    assert _ok(client, bound["key"], "get_prd", {"prd_id": own_prd.json()["id"]})
 
 
 def test_the_key_registers_on_no_other_seat(client, bound, watcher_key, fleet):
