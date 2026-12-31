@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 from app import tagging
 from app.config import settings
@@ -82,7 +82,8 @@ def list_projects(include_archived: bool = False, db: Session = Depends(get_db),
     """Every project this user can read. An archived one (GRPH-1955) is left out unless
     `include_archived`; it is still readable by id, and its row carries `archived_at`."""
     readable = set(authz.readable_project_ids(db, user.id))
-    rows = db.scalars(select(Project).order_by(Project.name)).all()
+    rows = db.scalars(select(Project).options(undefer(Project.is_benchmark))
+                      .order_by(Project.name)).all()
     return [p for p in rows if p.id in readable
             and (include_archived or p.archived_at is None)]
 

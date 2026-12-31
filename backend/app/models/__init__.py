@@ -26,11 +26,12 @@ from sqlalchemy import (
     UniqueConstraint,
     and_,
     event,
+    exists,
     select,
     false,
     true,
 )
-from sqlalchemy.orm import Mapped, mapped_column, object_session, relationship
+from sqlalchemy.orm import Mapped, column_property, mapped_column, object_session, relationship
 from sqlalchemy.types import TypeDecorator
 
 from app.config import settings
@@ -4516,6 +4517,13 @@ class BenchRun(Base):
     #: The scratch items, in the order the tasks were named: `[{task_id, item_id}]`.
     tasks: Mapped[list | None] = mapped_column(JSON, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+#: A benchmark project is one a run records as the project it CREATED (`project_id`, never
+#: `source_project_id`, never the name). Deferred, so only a read that asks for it pays; a list
+#: read must `undefer` it, or it costs one statement per project (GRPH-3513).
+Project.is_benchmark = column_property(
+    exists().where(BenchRun.project_id == Project.id).correlate_except(BenchRun), deferred=True)
 
 
 class BenchBaseline(Base):
