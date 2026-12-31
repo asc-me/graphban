@@ -4,7 +4,7 @@ Adds `repo_contributions`: one row per project repository with its method
 (own/fork/follow/shared), target repository and branch, whether clean updates merge by
 themselves, and paths never sent. No row reads as `own`. Reversible.
 
-Revision ID: 0365
+Revision ID: 0366
 Revises: 0365
 """
 from typing import Sequence, Union

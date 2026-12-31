@@ -30,7 +30,7 @@ from app.services import contributions as contrib
 from app.services import projects
 
 _BACKEND = pathlib.Path(__file__).parents[1]
-_MIGRATION = _BACKEND / "alembic" / "versions" / "0365_repo_contributions.py"
+_MIGRATION = _BACKEND / "alembic" / "versions" / "0366_repo_contributions.py"
 
 REPO = "github.com/acme/app"
 TARGET = "github.com/upstream/project"
@@ -204,7 +204,7 @@ def test_clear_returns_the_repository_to_own(db):
 # ---- migration --------------------------------------------------------------------------------
 
 def _migration():
-    spec = importlib.util.spec_from_file_location("mig_0365", _MIGRATION)
+    spec = importlib.util.spec_from_file_location("mig_repo_contributions", _MIGRATION)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -217,7 +217,7 @@ def _run(eng, fn):
             fn()
 
 
-def test_0365_upgrade_and_downgrade_round_trip():
+def test_contribution_migration_upgrade_and_downgrade_round_trip():
     eng = create_engine("sqlite://")
     with eng.begin() as conn:
         conn.execute(text("CREATE TABLE projects (id VARCHAR PRIMARY KEY)"))
@@ -231,8 +231,8 @@ def test_0365_upgrade_and_downgrade_round_trip():
     _run(eng, mod.upgrade)
 
 
-def test_0365_follows_0364():
+def test_contribution_migration_follows_item_kind_exempt():
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory(str(_BACKEND / "alembic"))
-    assert script.get_revision("0365").down_revision == "0364"
+    assert script.get_revision("0366").down_revision == "0365"

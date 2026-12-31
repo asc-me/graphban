@@ -3,7 +3,9 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from gbfleet import watcher
+import pytest
+
+from gbfleet import arbiter_exit, watcher
 from gbfleet.arbiter_exit import classify, reset_time
 
 NOW = datetime(2026, 12, 31, 10, 0, tzinfo=timezone.utc)
@@ -60,10 +62,21 @@ def _reap(tmp_path, result, is_error, read_exit):
     return view.calls[0]
 
 
-def test_reap_reports_only_kind_and_reset(tmp_path):
+@pytest.mark.parametrize(("now", "expected"), [
+    (NOW, "2026-12-31T21:00:00+00:00"),
+    (NOW.replace(hour=22), "2027-01-01T21:00:00+00:00"),
+    (datetime(2027, 1, 1, 21, tzinfo=timezone.utc), "2027-01-02T21:00:00+00:00"),
+])
+def test_reap_reports_only_kind_and_reset(tmp_path, monkeypatch, now, expected):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(arbiter_exit, "datetime", Clock)
     call = _reap(tmp_path, "You've hit your session limit · resets 9pm (UTC) sk-secret", True, True)
     assert call["ended"] == "out_of_quota"
-    assert call["reset_at"].startswith("2026-")
+    assert call["reset_at"] == expected
     assert "sk-secret" not in json.dumps(call)
 
 
