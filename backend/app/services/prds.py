@@ -12818,9 +12818,11 @@ def _inherited_note(paths: list[str]) -> str:
 
 #: A piece's own file list: `Files: a.py, b/`, bold or bulleted too (GRPH-2268).
 _FILES_LINE = re.compile(
-    r"^(?:[-*+]\s+)?(?:\*\*|__)?Files(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.+)$", re.IGNORECASE)
-#: A path token: a directory (`a/b/`), a nested file, or a bare filename with an extension.
-_FILES_PATH = re.compile(r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$")
+    r"^(?:[-*+]\s+)?(?:\*\*|__)?Files(?:\*\*|__)?\s*:\s*(?:(?:\*\*|__)(?=\s))?\s*(.+)$", re.IGNORECASE)
+#: A path token: a directory (`a/b/`), a nested file, a bare filename with an extension, or
+#: a root dotfile (`.gitignore`, `.gbagent.toml`) (GRPH-3592).
+_FILES_PATH = re.compile(
+    r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$|^\.[A-Za-z][\w.\-]*$")
 
 
 #: A backend test module. `decompose_rules.py` is a module the section is adding;
@@ -12885,7 +12887,12 @@ def piece_files(text: str) -> list[str]:
             words = entry.strip().split()
             if not words:
                 continue
-            word = words[0].strip("`*_\"'()").rstrip(".:")
+            # The full stop can sit outside the backticks (`x.py`.), so it goes with them.
+            # A leading dot is part of the name.
+            word = words[0].lstrip("`*\"'(").rstrip("`*\"'().:")
+            # `_x_` is emphasis; the underscores of `__init__.py` are the name.
+            while len(word) > 1 and word[0] == word[-1] == "_":
+                word = word[1:-1].strip("`*\"'")
             if word and _FILES_PATH.match(word) and word not in out:
                 out.append(word)
     return out

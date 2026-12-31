@@ -228,3 +228,36 @@ def test_a_plain_word_is_not_a_file_by_its_stem_alone():
     out = prd_svc._resolve_named_things([_ns("backend/app/services/rule_toggles.py")],
                                         "Resolved by `rule_toggles`.")
     assert [p for _o, p, _e, _c in out] == ["backend/app/services/rule_toggles.py"]
+
+
+def _files_line_paths(client, auth, monkeypatch, line: str) -> list[str]:
+    """The touchpoints a dry run proposes for a section whose `Files:` line is `line`."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = (f"# Dotfiles\n\n## Settings\n\nThe checks change.\n\n{line}\n\n"
+            "## Acceptance\n- the checks run\n")
+    prd = client.post("/api/prds", json={"title": "Dotfiles", "body": body},
+                      headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
+    section = {p["section"]: p for p in dry["proposals"]}["Settings"]
+    return section["touchpoints"]
+
+
+def test_a_files_line_keeps_a_root_dotfile(client, auth, monkeypatch):
+    """GRPH-3592. Sabotage: drop the dotfile alternative from `_FILES_PATH`."""
+    paths = _files_line_paths(client, auth, monkeypatch,
+                              "Files: `.gbagent.toml`, `.gitignore`")
+    assert paths == [".gbagent.toml", ".gitignore"]
+
+
+def test_a_files_line_ending_in_a_full_stop_keeps_its_last_path(client, auth, monkeypatch):
+    """GRPH-3592. The stop sits outside the backticks, so one strip pass left a backtick."""
+    paths = _files_line_paths(client, auth, monkeypatch,
+                              "Files: `scripts/a.py`, `scripts/b.py`.")
+    assert paths == ["scripts/a.py", "scripts/b.py"]
+
+
+def test_a_files_line_keeps_the_underscores_of_a_name():
+    """`__init__.py` is a name, `_x.py_` is emphasis."""
+    assert prd_svc.piece_files("Files: __init__.py, _helpers.py, _a.py_") == [
+        "__init__.py", "_helpers.py", "a.py"]
+    assert prd_svc.piece_files("**Files:** __init__.py") == ["__init__.py"]
