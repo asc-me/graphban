@@ -115,11 +115,12 @@ def test_the_scan_sees_a_new_word():
     assert _open_item_words(src) == {"disk"}
 
 
-def test_the_no_ticket_notices_raise_the_alert(client, two_drains):
+def test_the_no_ticket_notices_raise_the_alert(client, two_drains, db):
     """GRPH-3536: what the client sends with no ticket named is what the server takes."""
     import sys
     sys.path.insert(0, str(FLEET_SRC.parent))
     from types import SimpleNamespace
+    from app.models import Alert
     from gbfleet import until_delegate, until_notices
 
     class Planner:
@@ -127,17 +128,30 @@ def test_the_no_ticket_notices_raise_the_alert(client, two_drains):
             self.sent = []
 
         def post_drain_notice(self, *, prd, outcome, open_items):
-            self.sent.append(open_items)
-            return {}
+            self.sent.append((outcome, open_items))
+            return {"changed": True}
 
     planner = Planner()
+    hooks = []
     until_notices.notify_worktree_unavailable(planner, item="", path="/x", prd="p")
     hold = SimpleNamespace(display="some-model", adapter="claude", reset_at=None, reset_text="")
-    try:
-        until_delegate.notify_model_limited(planner, None, "p", hold, item="")
-    except Exception:  # noqa: BLE001 - only the rows built matter here
-        pass
+    until_delegate.notify_model_limited(
+        planner, None, "p", hold, item="", on_notice=hooks.append)
     assert len(planner.sent) == 2
-    for rows in planner.sent:
-        r = _post(client, two_drains, open_items=rows)
+    allowed = authz.PRD_KEY_FLEET_ROUTES[ROUTE].only["body:outcome"]
+    for outcome, rows in planner.sent:
+        r = _post(client, two_drains, outcome=outcome, open_items=rows)
         assert r.status_code == 200, r.text
+        assert r.json()["changed"] is True, r.text
+        assert r.json()["alerts"] > 0, r.text
+        assert r.json()["outcome"] == outcome, r.text
+    model_outcome, model_rows = planner.sent[1]
+    assert model_outcome in allowed and model_outcome != "waiting"
+    assert all(row["item"] == "adapter" for row in model_rows)
+    assert any("some-model" in row.get("reason", "") for row in model_rows)
+    assert hooks and hooks[0]["outcome"] == "waiting"
+    assert "some-model" in hooks[0]["reason"]
+    db.expire_all()
+    live = db.query(Alert).filter(Alert.cleared_at.is_(None)).all()
+    assert live, "the model-limit post raised no live alert"
+    assert any("some-model" in (row.body or "") for row in live)
