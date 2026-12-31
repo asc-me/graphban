@@ -126,6 +126,10 @@ const CORE: LiveRoom = {
       agent("CORE-A2", "builder-2", [
         holding("CORE-104", "Export the audit log", "review", { status: "review", prd: "CORE-P1" }),
       ], { model: "sonnet" }),
+      agent("CORE-PLN", "planner-1", [], {
+        role: "planner",
+        last_call: { tool: "delegate", target: "CORE-102", at: SERVED_AT, ok: true },
+      }),
       // The rooms read sends a `done` ticket only while an agent still holds it: `unheld`
       // never lists one (GRPH-3539).
       agent("CORE-A3", "builder-6", [
@@ -214,6 +218,10 @@ const FEED: LiveFeed = {
   retention_days: 7,
   state: "ok",
   rows: [
+    {
+      id: 3, at: "2026-12-31T11:59:45Z", source: "observed", tool: "delegate", target: "CORE-102",
+      ok: true, write: true, agent_id: "CORE-PLN", agent_label: "planner-1",
+    },
     {
       id: 2, at: "2026-12-31T11:59:30Z", source: "observed", tool: "update_item", target: "CORE-104",
       ok: true, write: true, agent_id: "CORE-A2", agent_label: "builder-2",
