@@ -1131,7 +1131,9 @@ def normalize_remote(raw: str) -> str:
     if not m or any(ch.isspace() for ch in value):
         return ""
     path = m.group(3).strip("/")
-    path = path[:-4] if path.endswith(".git") else path
+    # One trailing ".git", any case — the same rule as normalize_repo_url. A case-sensitive
+    # check runs before lowercasing, so ".GIT" would stay.
+    path = path[:-4] if path.lower().endswith(".git") else path
     return f"{m.group(1) or m.group(2)}/{path}".lower() if "/" in path else ""
 
 

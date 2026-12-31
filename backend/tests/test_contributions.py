@@ -10,6 +10,9 @@ Sabotage:
 (b) drop the self-target check for `fork` -> the self-target test fails.
 (c) make `read` return the stored row's method regardless of absence (or raise on no row)
     -> the no-row-is-own test fails.
+(d) normalize again inside `row_for` -> the once-normalized key test fails: read returns
+    `own` and an update can hit `github.com/acme/app`.
+(e) strip `.git` case-sensitively in `normalize_repo_url` -> the `.GIT` self-target cases fail.
 """
 from __future__ import annotations
 
@@ -97,14 +100,56 @@ def test_fork_accepts_a_target_github_does_not_list_as_parent(db):
     assert contrib.read(db, "core", REPO)["target_repo"] == "github.com/someone/entirely-other"
 
 
-def test_fork_refuses_a_target_that_is_the_repository_itself(db):
+@pytest.mark.parametrize("repo_raw,target_raw", [
+    ("https://github.com/Acme/App.git", "git@github.com:acme/app"),
+    # `.GIT` is the same repository. A case-sensitive suffix strip, done before
+    # lowercasing, leaves it as `github.com/acme/app.git` and the self-target passes.
+    ("https://github.com/Acme/App.GIT", "git@github.com:acme/app"),
+    ("https://github.com/Acme/App.git", "git@github.com:Acme/App.GIT"),
+])
+def test_fork_refuses_a_target_that_is_the_repository_itself(db, repo_raw, target_raw):
     with pytest.raises(Validation) as exc:
         contrib.set_contribution(
-            db, "core", "https://github.com/Acme/App.git", method="fork",
-            target_repo="git@github.com:acme/app",
+            db, "core", repo_raw, method="fork", target_repo=target_raw,
         )
     assert "itself" in str(exc.value)
     assert contrib.read(db, "core", REPO)["method"] == "own"
+
+
+def test_normalized_key_is_used_once(db):
+    """`app.git.git` stores as `host/owner/app.git`. A second normalize reads `own` and
+    can update `host/owner/app`, which is a different repository."""
+    raw = "https://github.com/acme/app.git.git"
+    stored = "github.com/acme/app.git"
+    other = "https://github.com/acme/app.git"
+    saved = contrib.set_contribution(
+        db, "core", raw, method="fork", target_repo=TARGET, target_branch="trunk",
+    )
+    db.commit()
+    db.expire_all()
+    assert saved["repo"] == stored
+    assert saved["method"] == "fork"
+    assert contrib.read(db, "core", raw) == saved
+    assert contrib.row_for(db, "core", stored) is not None
+    other_saved = contrib.set_contribution(
+        db, "core", other, method="follow", target_repo=TARGET, target_branch="trunk",
+    )
+    assert other_saved["repo"] == REPO
+    assert other_saved["method"] == "follow"
+    assert contrib.read(db, "core", raw)["method"] == "fork"
+    # Updating the `.git.git` spelling stays on its own row.
+    updated = contrib.set_contribution(
+        db, "core", raw, method="shared", target_branch="integration",
+    )
+    db.commit()
+    db.expire_all()
+    assert updated["repo"] == stored
+    assert updated["method"] == "shared"
+    assert updated["target_repo"] == stored
+    assert contrib.read(db, "core", raw) == updated
+    assert contrib.read(db, "core", other)["method"] == "follow"
+    assert contrib.read(db, "core", other)["repo"] == REPO
+    assert [row["repo"] for row in contrib.list_for_project(db, "core")] == [REPO, stored]
 
 
 def test_fork_normalizes_target_and_repo(db):

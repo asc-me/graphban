@@ -61,12 +61,17 @@ def _branch(raw) -> str | None:
 
 
 def row_for(db: Session, project_id: str, repo: str) -> RepoContribution | None:
-    """The stored row for one repository, or None when the repository has no setting."""
-    normalized = _repo(repo)
+    """The stored row for one repository, or None when the repository has no setting.
+
+    `repo` is the stored key. Callers normalize the user's spelling once and pass that
+    key through. Normalizing again strips a repository whose name ends in `.git`
+    (`https://github.com/acme/app.git.git` stores as `github.com/acme/app.git`) and the
+    read or the update hits `github.com/acme/app` instead.
+    """
     return db.scalar(
         select(RepoContribution).where(
             RepoContribution.project_id == project_id,
-            RepoContribution.repo == normalized,
+            RepoContribution.repo == repo,
         )
     )
 
@@ -160,8 +165,9 @@ def set_contribution(
 
 def clear(db: Session, project_id: str, repo: str) -> dict:
     """Remove a repository's row so it reads as `own` again."""
-    row = row_for(db, project_id, repo)
+    normalized = _repo(repo)
+    row = row_for(db, project_id, normalized)
     if row is not None:
         db.delete(row)
         db.flush()
-    return view(_repo(repo))
+    return view(normalized)

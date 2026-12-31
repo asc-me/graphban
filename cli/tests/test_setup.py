@@ -1860,6 +1860,8 @@ def _checkout(path, remote):
     ("ssh://git@github.com/37signals/x", "github.com/37signals/x"),
     ("git@github.com:37signals/x", "github.com/37signals/x"),
     ("https://user:tok@gitlab.com/a/b/c.git", "gitlab.com/a/b/c"),
+    ("https://github.com/Acme/App.GIT", "github.com/acme/app"),
+    ("https://github.com/acme/app.git.git", "github.com/acme/app.git"),
     ("app", ""), ("", ""),
 ])
 def test_normalize_remote_table_matches_the_backend(raw, want):

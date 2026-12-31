@@ -204,6 +204,8 @@ def test_resolution_reads_do_not_widen_the_serving_client():
     ("git@github.com:Acme/API.git", "github.com/acme/api"),
     ("https://user:tok@github.com:443/acme/api/", "github.com/acme/api"),
     ("ssh://git@host/acme/api.git", "host/acme/api"),
+    ("https://github.com/Acme/App.GIT", "github.com/acme/app"),
+    ("https://github.com/acme/app.git.git", "github.com/acme/app.git"),
     ("not a remote", ""),
 ])
 def test_normalize_remote_matches_gbans_rule(raw, want):

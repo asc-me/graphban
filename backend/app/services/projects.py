@@ -713,7 +713,10 @@ def normalize_repo_url(raw: str | None) -> str | None:
     """`host/owner/name` — one spelling for every way a remote is written. None/blank clears.
 
     `https://github.com/Acme/App.git`, `git@github.com:acme/app` and `ssh://git@github.com:22/acme/app/`
-    are the same repository. Credentials, scheme, port, a trailing `.git` and case are dropped.
+    are the same repository. Credentials, scheme, port, one trailing `.git` (any case) and case
+    are dropped. The suffix is removed once: `app.git.git` is a repository named `app.git`, and
+    feeding the result back through this function would name `app` instead. Callers store the
+    result and look it up as-is.
     cli/src/gban/setup.py:normalize_remote is the same rule (a separate distribution cannot import
     this); a test on each side pins the same table.
     """
@@ -723,7 +726,9 @@ def normalize_repo_url(raw: str | None) -> str | None:
     m = re.match(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d*)?|(?:[^@/]*@)?([^/:]+):?)/?(.+)$",
                  value, re.IGNORECASE)
     path = m.group(3).strip("/") if m else ""
-    if path.endswith(".git"):
+    # Case-sensitive endswith runs before the result is lowercased, so `.GIT` would survive
+    # and `Acme/App.GIT` would not be `Acme/App.git`. One suffix only.
+    if path.lower().endswith(".git"):
         path = path[:-4]
     if not m or any(ch.isspace() for ch in value) or "/" not in path:
         raise ValueError(f"repo_url {value!r} must look like host/owner/name")

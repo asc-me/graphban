@@ -69,6 +69,8 @@ def test_other_settings_and_loopback(client, auth, monkeypatch):
     ("ssh://git@github.com/37signals/x", "github.com/37signals/x"),
     ("git@github.com:37signals/x", "github.com/37signals/x"),
     ("https://user:tok@gitlab.com/a/b/c.git", "gitlab.com/a/b/c"),
+    ("https://github.com/Acme/App.GIT", "github.com/acme/app"),
+    ("https://github.com/acme/app.git.git", "github.com/acme/app.git"),
     ("  ", None), (None, None),
 ])
 def test_normalize_repo_url_table(raw, want):
