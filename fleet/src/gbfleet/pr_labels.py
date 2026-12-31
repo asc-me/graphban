@@ -163,7 +163,7 @@ def tasks_for(client: object, items: Iterable[str]) -> tuple[list[dict], str]:
                     got = client.call("get_prd", prd_id=prd) or {}  # type: ignore[attr-defined]
                     titles[prd] = _text(got.get("title"))
                 task["prd_title"] = titles[prd]
-            except Exception:  # noqa: BLE001  # nosec B112 - the id still labels; the title is optional
+            except Exception:  # noqa: BLE001  # nosec B110 - the id still labels; the title is optional
                 pass
         out.append(task)
     note = ""
