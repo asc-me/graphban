@@ -356,6 +356,11 @@ class _Bulk:
             self._handles[user.id] = handles.project_handle(db, user, self.project_id) or ""
         return self._handles[user.id]
 
+    def events_of(self, item: Item) -> list:
+        """The item's ledger rows, whether they name it by key or by stored id."""
+        return self.events.get(item.key, []) + (
+            self.events.get(item.id, []) if item.id != item.key else [])
+
     @contextmanager
     def rendering(self, db: Session):
         """Open while bodies are built. ``LedgerSession.get(Prd, stored_id)`` answers a
@@ -436,9 +441,35 @@ def _item_body(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
         "status_history": _status_history(db, item, bulk),
     }
     body = allow(source, "item")
+    if bulk.triage_on if bulk is not None else triage_facts_allowed(db, item.project_id):
+        question = question_of(item, bulk.events_of(item) if bulk is not None else None, db)
+        if question is not None:
+            body["question"] = question
     if bulk.holders_on if bulk is not None else holders_allowed(db, item.project_id):
         body.update(holders(db, item, bulk))
     return body
+
+
+def question_of(item: Item, events=None, db: Session | None = None) -> dict | None:
+    """``{text, options, version}`` of the question this ticket asks, plus ``answer`` (the
+    answer's text) once there is one; an open question has no ``answer`` key. None for a ticket
+    that asks nothing. The version is ``rulings.sync_question_version``: it changes on every
+    edit of the text or options and on every undone answer, and never repeats."""
+    from app.services import rulings as rulings_svc
+
+    decision = item.decision if isinstance(item.decision, dict) else {}
+    if not decision.get("question"):
+        return None
+    version = (rulings_svc.sync_question_version(item, events) if events is not None
+               else rulings_svc.sync_question_version_for(db, item))
+    out = {
+        "text": str(decision.get("question") or ""),
+        "options": [str(o) for o in (decision.get("options") or [])],
+        "version": version,
+    }
+    if isinstance(decision.get("answer"), dict) and decision["answer"]:
+        out["answer"] = _answer_text(decision)
+    return out
 
 
 def details_shared(db: Session, project_id: str | None) -> bool:
