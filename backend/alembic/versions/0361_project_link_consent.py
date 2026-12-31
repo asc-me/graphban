@@ -3,16 +3,16 @@
 Adds `consent` (existing rows become `live`, so no link that exists today is switched off),
 `agreed_by_user_id`, `agreed_at`, `decided_at`, `decided_by_user_id`. Reversible.
 
-Revision ID: 0360
-Revises: 0359
+Revision ID: 0361
+Revises: 0360
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0360"
-down_revision: Union[str, None] = "0359"
+revision: str = "0361"
+down_revision: Union[str, None] = "0360"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
