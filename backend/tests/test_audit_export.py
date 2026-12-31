@@ -114,6 +114,21 @@ def test_a_merged_change_carries_item_pr_commit_people_independence_attestations
     assert scan["scanner"] == "bandit" and scan["scanned_sha"] == commit
 
 
+def test_merge_commit_reads_the_github_note_and_the_receipt_wins(db):
+    item = _merged(db, 5, merged_at=T0, receipt=False)
+    assert ax.merge_commit(item) == ""  # no known commit still reads as unknown
+    url = PR.format(n=5)
+    note = flow_stages.forge_note("5", flow_stages.FORGE_MERGED, T0, "ee" * 20)
+    item.evidence = items_svc.append_evidence(
+        [e for e in item.evidence if e.get("kind") != "note"],
+        [{"kind": "note", "url": url, "detail": note}])
+    assert ax.merge_commit(item) == "ee" * 20
+    item.evidence = items_svc.append_evidence(item.evidence, [
+        {"kind": "url", "url": url, "commit": "dd" * 20,
+         "detail": "merged by gbfleet: squash of #5 landed as dddddddddddd"}])
+    assert ax.merge_commit(item) == "dd" * 20
+
+
 def test_every_rows_commit_and_run_references_resolve(db):
     """Every row's commit and run references resolve: each is one the item's stored record
     holds, and a reference the box never recorded is `data_missing`, never a blank."""
