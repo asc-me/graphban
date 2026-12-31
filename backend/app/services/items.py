@@ -109,7 +109,61 @@ STATUSES = ["backlog", "next", "in_progress", "review", "done", "blocked"]
 FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype (AL-68)
 #: What kind of change an item is (GRPH-1358). Empty string = not recorded, which is a third
 #: answer and not a synonym for any of these: an old row must not read as "not a feature".
-KINDS = ["feature", "fix", "chore"]
+KINDS = ["feature", "fix", "performance", "chore"]
+
+
+#: Tests switch this off for the files that predate the check (tests/conftest.py). A test
+#: marked `kind_gate` runs with it on, as production does.
+_KIND_GATE = True
+
+
+class MissingKind(ValueError):
+    """An untyped task was sent to `next` (GRPH-3485). A `ValueError`, so every surface
+    that reports one reports this; its own class so a caller that only passes a short
+    code on (the triage console report) can send the sentence instead."""
+
+
+def missing_kind_message() -> str:
+    return ("a task needs a type before it moves to next: set kind to one of "
+            f"{', '.join(KINDS)}")
+
+
+def check_kind_for_next(status: str, kind: str | None) -> None:
+    """A new task needs a type to be in `next` (GRPH-3485). Empty is never guessed."""
+    if _KIND_GATE and status == "next" and not kind:
+        raise MissingKind(missing_kind_message())
+
+
+#: Statuses a task has not started from. A move from one of these to `next` is the move the
+#: type rule reads; a return from `in_progress` or `review` (a release, a bounce) is not.
+NOT_STARTED_STATUSES = ("backlog", "blocked")
+
+
+def held_for_kind(item: Item, kind: str | None = None) -> bool:
+    """Whether `item` may not move to `next` yet: it has not started, it has no type, and it
+    was not past `backlog` when the rule shipped (`Item.kind_exempt`). `kind` is the type the
+    same write sets, when it sets one."""
+    kind = item.kind if kind is None else kind
+    return bool(_KIND_GATE and item.status in NOT_STARTED_STATUSES and not kind
+                and not item.kind_exempt)
+
+
+def next_or_held(item: Item) -> str:
+    """The status a release writes in place of `next` when nobody is there to name a type:
+    `backlog` for a task `held_for_kind`, else `next`. Call it BEFORE writing the status."""
+    return "backlog" if held_for_kind(item) else "next"
+
+
+def held_note() -> dict:
+    """The evidence note a release leaves on a task it put in `backlog` for want of a type."""
+    return {"kind": "note",
+            "detail": f"left in backlog, not next: {missing_kind_message()}"}
+
+
+def backlog_if_untyped(status: str, kind: str | None) -> str:
+    """For an internal path that files a task and may not know its type: leave an
+    untyped task in `backlog` rather than fail the `next` check (GRPH-3485)."""
+    return "backlog" if status == "next" and not kind else status
 
 #: Who may not add or remove `backport: stable` (GRPH-2622). A person, a planner,
 #: and an all-in-one caller may. The progress column is a different write: the
@@ -203,6 +257,8 @@ def normalize_backport(value) -> dict:
     }
 
 
+# GRPH-3485. `performance` is treated like `feature` here: only a `fix` carries a line, and
+# a performance task filed through a link names a PRD. It is not a chore.
 def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
                allow_chore: bool = False) -> None:
     """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix.
@@ -229,7 +285,8 @@ def _place_through_link(db: Session, *, project_id: str, kind: str | None,
     """Where an item filed through a project link lands (GRPH-2577).
 
     An open approved PRD of this project wins. A fix or a chore with no PRD lands
-    on this project's maintenance line. A feature with no PRD is refused. Both a
+    on this project's maintenance line. A feature with no PRD is refused, and so is
+    a `performance` task (GRPH-3485): it is planned work, like a feature. Both a
     PRD and a line is refused. A PRD that is missing, in another project, or not
     `approved` is refused by name — it does not fall through onto the line.
     """
@@ -1071,6 +1128,7 @@ def create_item(
     explicit_kind = kind is not None
     kind = _default_kind(tags) if kind is None else kind
     _check_kind(kind)
+    check_kind_for_next(status, kind)
     severity = severity or ""
     _check_severity(severity, kind)
     if db.get(Project, project_id) is None:
@@ -4090,6 +4148,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         raise ValueError(f"invalid fidelity: {fields['fidelity']}")
     if fields.get("kind") is not None:
         _check_kind(fields["kind"])
+    if fields.get("status") == "next" and held_for_kind(item, fields.get("kind")):
+        # GRPH-3485. A task that has not started (`backlog`, or `blocked` on the way there)
+        # is held to this. One returning from in_progress or review is never refused, and
+        # neither is one that was past backlog when the rule shipped (`kind_exempt`).
+        raise MissingKind(missing_kind_message())
     if fields.get("effort") is not None:
         effort_update = int(fields["effort"])
         if effort_update < 0:
@@ -6693,7 +6756,15 @@ def clear_satisfied_blocker(db: Session, item: Item, *, commit: bool = True) -> 
     }])
     item.blocker = ""
     if item.status == "blocked":
-        item.status = "in_progress" if _hold_live(item) else "next"
+        if _hold_live(item):
+            item.status = "in_progress"
+        else:
+            # GRPH-3485. Nobody is here to name a type, so a new task with none goes to
+            # backlog and says why. Its type is not guessed.
+            landing = next_or_held(item)
+            if landing != "next":
+                item.evidence = append_evidence(item.evidence, [held_note()])
+            item.status = landing
     if commit:
         db.commit()
         db.refresh(item)
@@ -6857,7 +6928,15 @@ def release_dependency_only_block(db: Session, item: Item) -> bool:
         "kind": "note",
         "detail": f"unblocked: every dependency done ({', '.join(d.key for d in deps)})",
     }])
-    item.status = "in_progress" if _hold_live(item) else "next"
+    if _hold_live(item):
+        item.status = "in_progress"
+    else:
+        # GRPH-3485. As in `clear_satisfied_blocker`: nobody is here to name a type, so a
+        # new task with none goes to backlog and says why. Its type is not guessed.
+        landing = next_or_held(item)
+        if landing != "next":
+            item.evidence = append_evidence(item.evidence, [held_note()])
+        item.status = landing
     db.commit()
     db.refresh(item)
     return True
