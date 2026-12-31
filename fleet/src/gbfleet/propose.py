@@ -2008,6 +2008,7 @@ MERGE_METHODS = ("squash", "merge", "rebase")
 #: GRPH-3529. The `checked` entries of a merge held for the PRD's "Watcher may merge" box.
 WATCHER_MERGE_OFF = "watcher-merge-off"
 WATCHER_MERGE_UNREAD = "watcher-merge-unread"
+MergeHold = Callable[[], tuple[str, str] | None]
 
 
 def merge_method(ctx: dict | None) -> str:
@@ -2528,7 +2529,7 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
           covering=(), local_full: bool = False,
           red: set[str] | frozenset[str] = frozenset(),
           branch: str = "",
-          hold: Callable[[], tuple[str, str] | None] | None = None) -> Merged:
+          hold: MergeHold | None = None) -> Merged:
     """Finish one item's merge, or say exactly which precondition stopped it.
 
     `reviewed` is the commit the sign-off attestation names; `green` is every commit CI has
@@ -3406,6 +3407,7 @@ class Backport:
     reopen: bool = False
     reason: str = ""
     write: bool = True
+    held: tuple[str, str] | None = None
 
     def column(self) -> dict:
         return {
@@ -3587,7 +3589,8 @@ def _open_stable_pr(repo: Path, item_id: str, branch: str) -> dict | None:
     return None
 
 
-def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str) -> Backport:
+def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str,
+                hold: MergeHold | None) -> Backport:
     """Mark the stable PR ready and squash-merge it. No new sign-off.
 
     The caller has already checked that the diff matches and CI is green.
@@ -3595,6 +3598,9 @@ def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str)
     """
     try:
         _gh(repo, "pr", "ready", selector)
+        # The PRD can change while the forge marks the stable PR ready.
+        if hold is not None and (held := hold()):
+            return replace(state_fields, write=False, reason=held[1], held=held)
         done = _gh(
             repo, "pr", "merge", selector, "--squash", "--auto",
             "--match-head-commit", head,
@@ -3634,7 +3640,7 @@ def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str)
 
 
 def _finish_signed(repo: Path, item: dict, green: set[str], main: str,
-                   branch: str, pr_url: str) -> Backport:
+                   branch: str, pr_url: str, hold: MergeHold | None) -> Backport:
     """A conflict (or a diff that did not match) waits on an independent sign-off.
 
     When the latest sign-off names the stable PR's head and that head is green,
@@ -3668,7 +3674,7 @@ def _finish_signed(repo: Path, item: dict, green: set[str], main: str,
             reason="signed-off backport is on stable",
         )
     return _land_clean(
-        repo, state_fields=waiting, selector=url or pr_url or name, head=head,
+        repo, state_fields=waiting, selector=url or pr_url or name, head=head, hold=hold,
     )
 
 
@@ -3738,7 +3744,7 @@ def _open_cherry_pick(repo: Path, item: dict, main: str, branch: str) -> Backpor
 
 
 def _advance_pending(repo: Path, item: dict, green: set[str], main: str,
-                     branch: str, pr_url: str) -> Backport:
+                     branch: str, pr_url: str, hold: MergeHold | None) -> Backport:
     pr, err = _load_pr(repo, pr_url)
     if pr is None:
         return Backport(
@@ -3775,11 +3781,11 @@ def _advance_pending(repo: Path, item: dict, green: set[str], main: str,
     current = Backport(
         state="pending", pr=url, branch=name, main_commit=main, stable_commit=head,
     )
-    return _land_clean(repo, state_fields=current, selector=url or name, head=head)
+    return _land_clean(repo, state_fields=current, selector=url or name, head=head, hold=hold)
 
 
 def advance_backport(repo: Path, item: dict, *, green: set[str],
-                     main_commit: str = "") -> Backport | None:
+                     main_commit: str = "", hold: MergeHold | None = None) -> Backport | None:
     """Move one marked item toward `stable`. None when it is not a backport.
 
     A clean cherry-pick whose patch-id matches the squash is opened against
@@ -3799,7 +3805,7 @@ def advance_backport(repo: Path, item: dict, *, green: set[str],
     branch = str(column.get("branch") or "") or backport_branch(item_id)
     pr_url = str(column.get("pr") or "")
     if state == "conflict":
-        return _finish_signed(repo, item, green, main, branch, pr_url)
+        return _finish_signed(repo, item, green, main, branch, pr_url, hold)
     if state == "pending" and pr_url:
-        return _advance_pending(repo, item, green, main, branch, pr_url)
+        return _advance_pending(repo, item, green, main, branch, pr_url, hold)
     return _open_cherry_pick(repo, item, main, branch)

@@ -6996,8 +6996,7 @@ class Merger:
             held = self._box_hold(item)
             if held:
                 return propose_mod.held_merge(item_id, selector, "", held)
-            self._advance_backport(wave, item)
-            return None
+            return self._advance_backport(wave, item)
         if propose_mod.uncovered_merge(item):
             # GRPH-2511: already found merged at an unreviewed head and written down.
             self.watching.pop(item_id, None)
@@ -7056,7 +7055,9 @@ class Merger:
                 if held:
                     # A person merged it with the box off: the stable PR waits for the box.
                     return propose_mod.held_merge(item_id, got.selector, got.url, held)
-                self._advance_backport(wave, item, main_commit=got.commit)
+                stable_hold = self._advance_backport(wave, item, main_commit=got.commit)
+                if stable_hold:
+                    return stable_hold
         if got.uncovered and got.skipped and not got.ok:
             self._record_uncovered(wave, got)
         if got.conflicts or got.rereview:
@@ -7401,7 +7402,8 @@ class Merger:
             wave.failures.append(
                 f"{item_id}: reopened to next but the note was not recorded ({exc})")
 
-    def _advance_backport(self, wave: Wave, item: dict, main_commit: str = "") -> None:
+    def _advance_backport(self, wave: Wave, item: dict,
+                          main_commit: str = "") -> propose_mod.Merged | None:
         """Open or land the stable cherry-pick for one item (GRPH-2622).
 
         A conflict reopens the same item to `next`. That is not `bounce`: the
@@ -7414,13 +7416,18 @@ class Merger:
                 self.repo, item,
                 green=propose_mod.green_commits(item),
                 main_commit=main_commit,
+                hold=lambda: self._box_hold(item),
             )
         except Exception as exc:  # noqa: BLE001 — a backport miss is not a failed main merge
             observe.emit("merge_unread", item=item_id,
                          detail=f"backport not advanced: {exc}")
-            return
-        if result is None or not result.write:
-            return
+            return None
+        if result is None:
+            return None
+        if result.held:
+            return propose_mod.held_merge(item_id, result.branch, result.pr, result.held)
+        if not result.write:
+            return None
         self._write_backport(item_id, result)
         if result.state == "on_stable":
             self._seen.add(item_id)
@@ -7428,6 +7435,7 @@ class Merger:
         elif result.reopen:
             self._seen.discard(item_id)
             self.watching.pop(item_id, None)
+        return None
 
     def _write_backport(self, item_id: str, result) -> None:
         note = f"gbfleet: backport {result.state} — {result.reason}".strip()
