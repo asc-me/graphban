@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2004,6 +2005,10 @@ def release_ref(roster: dict | None) -> str:
 
 MERGE_METHODS = ("squash", "merge", "rebase")
 
+#: GRPH-3529. The `checked` entries of a merge held for the PRD's "Watcher may merge" box.
+WATCHER_MERGE_OFF = "watcher-merge-off"
+WATCHER_MERGE_UNREAD = "watcher-merge-unread"
+
 
 def merge_method(ctx: dict | None) -> str:
     """The `gitops.merge_method` from a `get_context` payload (GRPH-1428) — read where the
@@ -2522,7 +2527,8 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
           siblings: list[str] | tuple[str, ...] = (),
           covering=(), local_full: bool = False,
           red: set[str] | frozenset[str] = frozenset(),
-          branch: str = "") -> Merged:
+          branch: str = "",
+          hold: Callable[[], tuple[str, str] | None] | None = None) -> Merged:
     """Finish one item's merge, or say exactly which precondition stopped it.
 
     `reviewed` is the commit the sign-off attestation names; `green` is every commit CI has
@@ -2580,6 +2586,10 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     marked ready, rebased, merged and closed with the installation holder's token through
     `gitlab_remote`, and `gh` is never asked; nothing else differs.
 
+    `hold` is asked once a PR is found OPEN, before anything touches it (GRPH-3529). It
+    returns None to go on, or `(check, reason)` to leave the PR as it is. A PR somebody else
+    merged is read and recorded without asking.
+
     Never raises and never fails a wave. Every path returns a `Merged` that says what it did,
     and names the release ref it used.
     """
@@ -2588,10 +2598,18 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     got = _merge(repo, item_id, selector, reviewed=reviewed, green=green, paths=paths,
                  release=release, method=method, scans=scans, siblings=tuple(siblings or ()),
                  covering=covering if callable(covering) else tuple(covering or ()),
-                 local_full=local_full, red=frozenset(red), branch=branch)
+                 local_full=local_full, red=frozenset(red), branch=branch, hold=hold)
     if got.ok and siblings:
         got = replace(got, closed=_close_superseded(repo, got, siblings))
     return replace(got, release=release_phrase(release))
+
+
+def held_merge(item_id: str, selector: str, url: str, held: tuple[str, str],
+               checked: list[str] | tuple[str, ...] = ()) -> "Merged":
+    """A merge `hold` stopped (GRPH-3529). Pending: the item stays `done` and is asked again."""
+    check, reason = held
+    return Merged(item=item_id, selector=selector, url=url, pending=True, reason=reason,
+                  checked=tuple(checked) + (check,))
 
 
 def close_after_merge(repo: Path, got: "Merged") -> "Merged":
@@ -2688,7 +2706,7 @@ def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed:
                  green: set[str], paths, release: str, scans, siblings: tuple[str, ...],
                  method: str = "squash", covering=(), local_full: bool = False,
                  red: frozenset[str] = frozenset(),
-                 checked: list[str], miss: Merged | None = None) -> Merged:
+                 checked: list[str], miss: Merged | None = None, hold=None) -> Merged:
     """Merge the item's sibling PR at `reviewed` in place of the selected `pr`, or hold
     naming every PR checked (`miss` instead, when given). The recursion gets no siblings,
     so it cannot loop (GRPH-1219)."""
@@ -2702,7 +2720,7 @@ def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed:
                       rereview=rereview, reason=hold)
     got = _merge(repo, item_id, sibling, reviewed=reviewed, green=green, paths=paths,
                  covering=covering, local_full=local_full, red=red,
-                 release=release, scans=scans, method=method)
+                 release=release, scans=scans, method=method, hold=hold)
     # The selected PR is the one we are leaving. Say so whether its head moved or it is
     # simply closed: a closed PR at the reviewed commit still yields to the open sibling.
     why = (f"sibling={sibling} (selected {_pr_ref(pr, selector)} head {head[:12] or '?'}"
@@ -2801,7 +2819,7 @@ def _push_unpushed_descendant(repo: Path, item_id: str, selector: str, url: str,
 def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set[str],
            paths, release: str, scans, siblings: tuple[str, ...] = (),
            method: str = "squash", covering=(), local_full: bool = False,
-           red: frozenset[str] = frozenset(), branch: str = "") -> Merged:
+           red: frozenset[str] = frozenset(), branch: str = "", hold=None) -> Merged:
     checked: list[str] = []
     from . import gitlab_remote
     lab = on_gitlab(repo)
@@ -2896,7 +2914,7 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             got = _via_sibling(repo, item_id, selector, pr, reviewed=reviewed, green=green,
                                paths=paths, release=release, scans=scans, method=method,
                                siblings=siblings, covering=covering, checked=checked,
-                               local_full=local_full, red=red)
+                               local_full=local_full, red=red, hold=hold)
             if got.ok or got.pending:
                 return got
             return replace(got, rereview=False, skipped=True, ok=False, reason=uncovered,
@@ -2915,7 +2933,7 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             return _via_sibling(repo, item_id, selector, pr, reviewed=reviewed, green=green,
                                 paths=paths, release=release, scans=scans, method=method,
                                 siblings=siblings, covering=covering, checked=checked, miss=not_open,
-                                local_full=local_full, red=red)
+                                local_full=local_full, red=red, hold=hold)
         return not_open
     checked.append("open")
     if pr.get("isCrossRepository"):
@@ -2923,6 +2941,12 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                       reason="PR comes from a fork; the supervisor merges only branches of "
                              "this repository", checked=tuple(checked))
     checked.append("same-repo")
+
+    # GRPH-3529. Asked here, before a push, a rebase, a bounce or the merge itself, and on
+    # every attempt.
+    held = hold() if hold else None
+    if held:
+        return held_merge(item_id, selector, url, held, checked)
 
     # THE CHECK THIS EXISTS FOR. Commit against commit, never branch against branch: a push
     # after review keeps the branch name and changes the head, and a comparison on names
@@ -2947,7 +2971,7 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         # PR" is the hold that means none of them is at the commit.
         kw = dict(reviewed=reviewed, green=green, paths=paths, release=release,
                   scans=scans, method=method, covering=covering, checked=checked,
-                  local_full=local_full, red=red)
+                  local_full=local_full, red=red, hold=hold)
         known = tuple(siblings)
         sibling_hold = (_via_sibling(repo, item_id, selector, pr, siblings=known, **kw)
                         if known else None)

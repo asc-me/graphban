@@ -6255,6 +6255,11 @@ class Merger:
     #: False: only items put in `watching` by the caller are asked (GRPH-2359, the review-ready
     #: watcher), never every done item in scope.
     discover: bool = True
+    #: GRPH-3529. True: an item on a PRD is merged only while that PRD's `watcher_merge` is on,
+    #: read before each merge (the review-ready watcher). A drain uses `scopes` instead.
+    follow_prd_box: bool = False
+    #: Ids whose last attempt was left to a person because that box is off.
+    left_to_person: set[str] = field(default_factory=set)
     #: Set once the client turned out not to hold a tool this needs. Reported once and the
     #: merger stops asking, rather than a refusal per tick for the length of the wave.
     disabled_because: str = ""
@@ -6375,8 +6380,13 @@ class Merger:
                     or "this host does not hold the merger lease")
                 break
             self.asked_at[item_id] = stamp
+            self.left_to_person.discard(item_id)
             got = self._attempt(wave, item_id, release)
             if got is None:
+                continue
+            if propose_mod.WATCHER_MERGE_OFF in got.checked:
+                # GRPH-3529. Not a failed merge: the watcher says it, once, and waits on nothing.
+                self.left_to_person.add(item_id)
                 continue
             wave.merged[item_id] = got
             self._say(item_id, got)
@@ -6983,6 +6993,9 @@ class Merger:
         if propose_mod.merge_receipt(item) and propose_mod.backport_outstanding(item):
             # GRPH-2622. Main has landed. Stable has not. Returning the recorded
             # skip here would drop the cherry-pick on every later tick.
+            held = self._box_hold(item)
+            if held:
+                return propose_mod.held_merge(item_id, selector, "", held)
             self._advance_backport(wave, item)
             return None
         if propose_mod.uncovered_merge(item):
@@ -7006,6 +7019,7 @@ class Merger:
             # before giving up (GRPH-1348). `view` already does this when the selector
             # IS the branch.
             branch=str(item.get("branch") or ""),
+            hold=lambda: self._box_hold(item),
         )
         if not got.ok and (got.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
             # GRPH-2588: one drain notice naming the missing credential, not only a
@@ -7038,6 +7052,10 @@ class Merger:
             got = self._record(wave, got)
             if propose_mod.marked_for_stable(item):
                 # The receipt just written is not on this in-memory item yet.
+                held = self._box_hold(item)
+                if held:
+                    # A person merged it with the box off: the stable PR waits for the box.
+                    return propose_mod.held_merge(item_id, got.selector, got.url, held)
                 self._advance_backport(wave, item, main_commit=got.commit)
         if got.uncovered and got.skipped and not got.ok:
             self._record_uncovered(wave, got)
@@ -7046,6 +7064,25 @@ class Merger:
         elif _should_leave_done(got):
             self._leave_done(wave, item_id, got)
         return got
+
+    def _box_hold(self, item: dict) -> tuple[str, str] | None:
+        """Why this item's PRD keeps the watcher from merging it, or None (GRPH-3529)."""
+        prd = str(item.get("prd_id") or "")
+        if not (self.follow_prd_box and prd):
+            return None
+        try:
+            got = self.client.call("get_prd", prd_id=prd)
+        except (ToolFailed, NotPermitted, ServerUnreachable, ProtocolError) as exc:
+            why = str(exc)
+        else:
+            if isinstance(got, dict) and "watcher_merge" in got:
+                if got["watcher_merge"]:
+                    return None
+                return (propose_mod.WATCHER_MERGE_OFF,
+                        f'{prd}\'s "Watcher may merge" box is off')
+            why = "the reply carried no watcher_merge"
+        return (propose_mod.WATCHER_MERGE_UNREAD,
+                f"held: {prd}'s watcher_merge could not be read ({why}); asked again")
 
     def _say_rate_limit(self, item_id: str, reason: str) -> None:
         """Log a spent GitHub limit once per distinct sentence (GRPH-2636)."""
