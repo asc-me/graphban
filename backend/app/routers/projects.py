@@ -338,6 +338,8 @@ ARBITER_PERSON_RULE = "project.arbiter_person_only"
 class ArbiterWrite(BaseModel):
     #: Either or both; a field left out is left as it is.
     on: bool | None = None
+    #: GRPH-3424: `follow`, `on` or `off`. An `on` sent alone stores On or Off.
+    mode: Literal["follow", "on", "off"] | None = None
     #: GRPH-3200: "Look up industry standards" — may the default arbiter child web-search.
     standards: bool | None = None
 
@@ -443,18 +445,19 @@ def set_arbiter(project_id: str, body: ArbiterWrite, db: Session = Depends(get_d
         raise Refused(403, "turning the arbiter on or off requires the project owner or an admin",
                       rule_id=ARBITER_PERSON_RULE)
     project = _arbiter_project(db, project_id)
-    if body.on is None and body.standards is None:
-        raise HTTPException(422, "send `on`, `standards` or both")
-    was, was_standards = bool(project.arbiter_on), bool(project.arbiter_standards)
-    if body.on is not None:
-        project.arbiter_on = bool(body.on)
+    if body.on is None and body.mode is None and body.standards is None:
+        raise HTTPException(422, "send `mode`, `on`, `standards` or any of them")
+    was, was_standards = project.arbiter_mode, bool(project.arbiter_standards)
+    new_mode = body.mode or (None if body.on is None else ("on" if body.on else "off"))
+    if new_mode is not None:
+        project.arbiter_mode = new_mode
     if body.standards is not None:
         project.arbiter_standards = bool(body.standards)
     db.commit()
-    if body.on is not None and was != bool(body.on):
+    if new_mode is not None and was != new_mode:
         events_svc.record_user(db, user, action="set_arbiter", target_type="project",
                                target_id=project_id, project_id=project_id,
-                               meta={"from": was, "to": bool(body.on)})
+                               meta={"from": was, "to": new_mode})
     if body.standards is not None and was_standards != bool(body.standards):
         events_svc.record_user(db, user, action="set_arbiter_standards", target_type="project",
                                target_id=project_id, project_id=project_id,

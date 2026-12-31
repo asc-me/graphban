@@ -78,8 +78,8 @@ recorded source decided. **It only recommends.** It never answers a question, ne
 the work waiting on it, never moves a claim, and never overrules or loosens a rule. You decide,
 exactly as before.
 
-**Turning it on.** The arbiter is off for every project until a signed-in project admin (the
-owner or an admin) turns it on with the **Arbiter** switch at the top of this page. Only they
+**Turning it on.** One setting for the whole server (off by default; only a server admin changes it, `PUT /api/settings/arbiter`) covers every project on **Follow**, which new projects are. A project can instead be **On** or **Off** whatever the server setting is. A signed-in project admin (the
+owner or an admin) chooses it with the **Arbiter** switch at the top of this page. Only they
 see the switch. An API key cannot turn it on or off: that call is refused by
 `project.arbiter_person_only`. A recommendation is made only while a `gbfleet until --on
 ruling-wanted --project <id>` watcher is running for the project ([fleet.md](fleet.md)).

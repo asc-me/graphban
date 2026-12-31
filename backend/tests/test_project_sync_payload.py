@@ -430,7 +430,7 @@ def test_entity_hashes_match_for_an_agent_held_item(db, monkeypatch):
     db.commit()
     records = payload.backfill(db, pid)
     held = next(r["body"]["held_by"] for r in records if r["id"] == world["item"].key)
-    assert held["label"] == "opus @ laptop"
+    assert held["label"] == "opus"
     assert held["agent_kind"] == "anthropic"
     assert held["owner"]["id"] == USER_ID
     assert payload.entity_hashes(db, pid) == [(r["type"], r["id"], r["hash"]) for r in records]
