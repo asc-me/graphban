@@ -1,5 +1,6 @@
 // GRPH-P144 "Live data read": the stage list is the server's. The frontend names the same seven
 // stages in the same order and derives none of them.
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,7 +21,8 @@ import {
   type LiveStages,
 } from "@/lib/types";
 
-const backend = resolve(dirname(fileURLToPath(import.meta.url)), "../../../backend");
+const testDir = dirname(fileURLToPath(import.meta.url));
+const backend = resolve(testDir, "../../../backend");
 
 /** The read's stage values: the one enumerated list the API serves, `live_stage.STAGES`.
  *  Throws when the list cannot be read, so a moved or renamed list is a failure and never
@@ -32,20 +34,6 @@ function serverStages(): string[] {
   const stages = [...m[1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]!);
   if (stages.length === 0) throw new Error("backend live_stage.STAGES reads as empty");
   return stages;
-}
-
-/** Contents of one Python string literal, or null when `raw` is not one. Both quote styles. */
-function pythonString(raw: string): string | null {
-  const m = raw.match(/^"([^"\\]*)"$|^'([^'\\]*)'$/);
-  if (!m) return null;
-  return m[1] !== undefined ? m[1] : m[2]!;
-}
-
-/** A module-level `NAME = "..."` string. Both quote styles; undefined when it is not one. */
-function moduleString(src: string, name: string): string | undefined {
-  const m = src.match(new RegExp(`^${name} = ("([^"\\\\]*)"|'([^'\\\\]*)')`, "m"));
-  if (!m) return undefined;
-  return m[2] !== undefined ? m[2] : m[3];
 }
 
 /**
@@ -74,79 +62,13 @@ function serverStatuses(): string[] {
   return readStatuses(readFileSync(resolve(backend, "app/services/items.py"), "utf8"));
 }
 
-/** Keep every branch. Only resolve assignments to names that a return actually uses. */
-function assignedIn(body: string): Map<string, string[]> {
-  const assignments = new Map<string, string[]>();
-  for (const match of body.matchAll(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?!=)(.*)$/gm)) {
-    const name = match[1]!;
-    const expressions = assignments.get(name) ?? [];
-    expressions.push(match[2]!);
-    assignments.set(name, expressions);
-  }
-  return assignments;
-}
-
-function readOneState(raw: string, src: string, assignments?: Map<string, string[]>): string[] {
-  const expr = raw.trim();
-  if (expr === "None") return [];
-  const quoted = pythonString(expr);
-  if (quoted !== null) return [quoted];
-  const expressions = assignments?.get(expr);
-  if (expressions) {
-    return expressions.flatMap((value) => readReturned(value, src));
-  }
-  if (/^[A-Z][A-Z0-9_]+$/.test(expr)) {
-    const value = moduleString(src, expr);
-    if (value !== undefined) return [value];
-  }
-  // The single read passes through the shared helpers or a warmed state.
-  if (/^_(?:open_decision_state|state_with_deps)\(.*\)$/.test(expr) && !/["']/.test(expr)) return [];
-  if (expr === "warmed[item.id]") return [];
-  throw new Error(`cannot read a return in backend waits.py: ${expr}`);
-}
-
-/**
- * States one `return` yields. In `A if cond else B` only A and B are states; the condition
- * names none. Anything else left on the line fails the read, even when another return parsed.
- */
-function readReturned(expr: string, src: string, assignments?: Map<string, string[]>): string[] {
-  const clean = expr.replace(/#.*$/, "").trim();
-  if (clean === "") throw new Error("cannot read a return in backend waits.py: <empty>");
-  const tern = clean.match(/^(.+?) if (.*) else (.+)$/);
-  if (tern) {
-    return [
-      ...readOneState(tern[1]!, src, assignments),
-      ...readOneState(tern[3]!, src, assignments),
-    ];
-  }
-  return readOneState(clean, src, assignments);
-}
-
-function functionBody(src: string, name: string): string {
-  const body = src.match(new RegExp(`^def ${name}\\(.*\\n((?:(?:[ \\t].*)?\\n)+)`, "m"))?.[1];
-  if (!body) throw new Error(`backend waits.py no longer defines ${name}`);
-  return body;
-}
-
-/**
- * Question states the live read can give a ticket. `_open_decision_state` is one wait.
- * `_state_with_deps` is what `question_states` returns for a blocked ticket, and
- * `question_state` is the single-item read. A state named only on the dependency path
- * still counts. Every `return` is read; one that yields nothing recognizable fails the
- * read even when another return parsed. `None`, and a pass-through of another call, are
- * not states.
- */
+// Python's AST preserves annotated assignments and inline branches that line-based scans miss.
 function readQuestionStates(src: string): string[] {
-  const returned: string[] = [];
-  for (const name of ["_open_decision_state", "_state_with_deps", "question_state"]) {
-    const body = functionBody(src, name);
-    const assignments = assignedIn(body);
-    const returns = [...body.matchAll(/^\s*return\b(.*)$/gm)];
-    if (returns.length === 0) throw new Error(`backend waits.py ${name} has no return the read can take`);
-    for (const r of returns) returned.push(...readReturned(r[1] ?? "", src, assignments));
-  }
-  if (returned.length === 0) throw new Error("backend question states read as empty");
-  return [...new Set(returned)];
+  const reader = resolve(testDir, "question_states.py");
+  const result = spawnSync("python3", ["-I", reader], { input: src, encoding: "utf8" });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(result.stderr.trim());
+  return JSON.parse(result.stdout);
 }
 
 function serverQuestionStates(): string[] {
@@ -209,13 +131,16 @@ describe("reading statuses and question states", () => {
     expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred", "response_needed"]);
   });
 
-  it("reads both branches when a returned name holds a literal or a constant", () => {
+  it.each([
+    ["ordinary", '    if d.get("deferred"):\n        state = "deferred"'],
+    ["annotated", '    if d.get("deferred"):\n        state: str = "deferred"'],
+    ["inline", '    if d.get("deferred"): state = "deferred"'],
+  ])("reads both branches with an %s assignment to a returned name", (_, branch) => {
     const src = decisionSource(
       [
         '    if d.get("needs_person_at"):',
         "        return RESPONSE_NEEDED",
-        '    if d.get("deferred"):',
-        '        state = "deferred"',
+        branch,
         "    else:",
         "        state = CHECKING",
         "    return state",
@@ -224,11 +149,16 @@ describe("reading statuses and question states", () => {
     expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred", "response_needed"]);
   });
 
+  it("reads an inline return alongside the other states", () => {
+    const src = decisionSource('    if pending: return "deferred"\n    return CHECKING');
+    expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred"]);
+  });
+
   it("rejects an unreadable assignment even when another branch assigns a known state", () => {
     const src = decisionSource(
       [
         "    if pending:",
-        "        state = UNKNOWN",
+        "        state: str = UNKNOWN",
         "    else:",
         "        state = CHECKING",
         "    return state",
