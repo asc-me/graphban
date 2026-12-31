@@ -797,6 +797,11 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
             return {"wait": wait.key, "try": None, "working": working, "left_to_person": None}
         # GRPH-3425. The ending closes the start it names. One that arrives after its start
         # was given up adds no second try and closes nothing else.
+        # GRPH-3432. Whether it recommended is read from the rulings table, never from the
+        # watcher's ending: a child that recommended is recorded as `exited` (then
+        # `recommended`) even if a quota or signed-out message follows.
+        if ended in PAUSE_ENDINGS and _has_ruling(db, wait, version):
+            ended = "exited"
         if ended in PAUSE_ENDINGS:
             # GRPH-3429. Out of quota or signed out: no try. The start closes, the machine it
             # ran on pauses, and the question stays wanted. `waits.hand_to_person` is not run.
