@@ -504,11 +504,10 @@ def test_an_unlimited_key_still_writes_any_prds_item(client, auth, theirs, mine,
 # PRD that goes through. Sabotage: drop the tool's entry from `PRD_KEY_ITEM_WRITES` or
 # `PRD_KEY_PRD_ARGS` in app/security/authz.py and its refusal test fails.
 
-def _drain_planner(client, auth, drain, proj) -> str:
+def _drain_planner(client, db, drain, proj) -> str:
     """A planner registered on the drain's own key, so delegate and mint reach the PRD bound."""
-    code = client.post("/api/fleet/seats",
-                       json={"project_id": proj, "roles": ["planner"], "wave": "w"},
-                       headers=auth).json()["seats"][0]["code"]
+    _, code = fleet_svc.issue_enrolment(
+        db, project_id=proj, role="planner", wave="w", prd_id=drain["prd_id"])
     return _ok(_mcp(client, drain["plaintext"], "register_agent",
                     {"label": "drain planner", "enrolment_code": code}))["agent_id"]
 
@@ -589,7 +588,7 @@ def test_a_prd_key_cannot_delegate_outside_its_prd(
         client, auth, drain, mine, theirs, owner_key, proj, db):
     from app.models import Enrolment
 
-    planner = _drain_planner(client, auth, drain, proj)
+    planner = _drain_planner(client, db, drain, proj)
     key = drain["plaintext"]
     outside = _item(client, owner_key, "other PRD's work", ["ops/deploy.sh"], prd_id=theirs["id"])
     inside = _item(client, owner_key, "the drain's work", ["svc/a.py"], prd_id=mine["id"])
@@ -613,7 +612,7 @@ def test_a_prd_key_cannot_mint_a_seat_outside_its_prd(
         client, auth, drain, mine, theirs, owner_key, proj, db):
     from app.models import Enrolment
 
-    planner = _drain_planner(client, auth, drain, proj)
+    planner = _drain_planner(client, db, drain, proj)
     key = drain["plaintext"]
     outside = _item(client, owner_key, "other PRD's work", ["ops/deploy.sh"], prd_id=theirs["id"])
     base = {"agent_id": planner, "role": "worker"}

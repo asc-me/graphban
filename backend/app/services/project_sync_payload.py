@@ -317,6 +317,9 @@ class _Bulk:
                         into[(row.entity_type, row.entity_id)] = row
 
         self.holders_on = holders_allowed(db, project_id)
+        self.share_details = details_shared(db, project_id)
+        self.agent_hosts: tuple[str, ...] = (
+            () if self.share_details else agent_hosts(db, project_id))
         self.people: dict[str, User] = {}
         self.agents: dict[str, object] = {}
         self.api_keys: dict[str, object] = {}
@@ -435,6 +438,40 @@ def _item_body(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
     return body
 
 
+def details_shared(db: Session, project_id: str | None) -> bool:
+    """Is the project's sharing setting on (and allowed by its level)? Then labels go whole."""
+    from app.models import SyncProject
+    from app.services import project_sync_lifecycle
+
+    if not project_id:
+        return False
+    return project_sync_lifecycle.details_may_go_out(db.get(SyncProject, project_id))
+
+
+def agent_hosts(db: Session, project_id: str | None) -> tuple[str, ...]:
+    """The hosts the project's agents registered with, longest first."""
+    from app.models import Agent
+
+    if not project_id:
+        return ()
+    found: set[str] = set()
+    for caps in db.scalars(select(Agent.capabilities).where(Agent.project_id == project_id)):
+        host = caps.get("host") if isinstance(caps, dict) else None
+        if isinstance(host, str) and host.strip():
+            found.add(host.strip())
+    return tuple(sorted(found, key=lambda h: (-len(h), h)))
+
+
+def short_agent_label(label: str, hosts: "tuple[str, ...] | list[str]" = ()) -> str:
+    """An agent label without its host: everything from ``@`` on goes, and so does any
+    recorded host wherever it appears. Nothing left means ``agent``. A person's name is
+    never passed through this. A later Live snapshot must use it for its labels too."""
+    text = (label or "").split("@", 1)[0]
+    for host in sorted({h for h in hosts if h}, key=lambda h: (-len(h), h)):
+        text = text.replace(host, " ")
+    return " ".join(text.split()) or "agent"
+
+
 def holders_allowed(db: Session, project_id: str | None) -> bool:
     """Does this project's effective level, as the console stored it, let holders out?"""
     from app.models import SyncProject
@@ -495,6 +532,10 @@ def holders(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
         label = (agent.label or "").strip()
         if not label or _looks_email(label) or holder in label:
             label = "agent"
+        elif not (bulk.share_details if bulk is not None
+                  else details_shared(db, item.project_id)):
+            label = short_agent_label(label, bulk.agent_hosts if bulk is not None
+                                      else agent_hosts(db, item.project_id))
         held: dict = {"kind": "agent", "label": label}
         if bulk is not None:
             key = bulk.api_keys.get(agent.api_key_id) if agent.api_key_id else None
@@ -618,7 +659,8 @@ def _status_history(db: Session, item: Item, bulk: "_Bulk | None" = None) -> lis
             "status": status,
             "actor": _display_actor(
                 db, actor_id=row.actor_id or "", actor_label=row.actor_label or "",
-                bulk=bulk,
+                bulk=bulk, agent_actor=row.actor_type == "agent",
+                project_id=item.project_id,
             ),
         })
     return out
@@ -662,7 +704,8 @@ def _looks_email(value: str) -> bool:
 
 
 def _display_actor(db: Session, *, actor_id: str = "", actor_label: str = "",
-                   bulk: "_Bulk | None" = None) -> str:
+                   bulk: "_Bulk | None" = None, agent_actor: bool = False,
+                   project_id: str | None = None) -> str:
     """A display label, never a box user id.
 
     ``SyncLink`` has the engineer's ``linked_email`` and no org member list.
@@ -678,6 +721,12 @@ def _display_actor(db: Session, *, actor_id: str = "", actor_label: str = "",
     label = (actor_label or "").strip()
     if _looks_email(label):
         return ""
+    if agent_actor and label and user is None:
+        if bulk is not None:
+            if not bulk.share_details:
+                return short_agent_label(label, bulk.agent_hosts)
+        elif not details_shared(db, project_id):
+            return short_agent_label(label, agent_hosts(db, project_id))
     return label
 
 
