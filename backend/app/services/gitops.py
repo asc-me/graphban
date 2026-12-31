@@ -802,11 +802,14 @@ def apply_observe_answer(db: Session, item: Item) -> None:
         return
     siblings = _siblings_of_observe(db, item)
     if answer in ("remote", "none"):
+        from app.services import items as items_svc
         for sib in siblings:
             if sib.blocker in (OBSERVE_WAITING, OBSERVE_UNKNOWN_BLOCK):
                 sib.blocker = ""
                 if sib.status == "blocked":
-                    sib.status = "next"
+                    # Filed as `chore` (`file_migration_plan`), so this is `next` unless
+                    # somebody cleared the type since (GRPH-3485).
+                    sib.status = items_svc.next_or_held(sib)
         return
     # unknown — legitimate Observe completion, rest stay blocked
     for sib in siblings:

@@ -260,7 +260,7 @@ def release_waiters(db: Session, wait: Item) -> list[str]:
             ctx = contexts[dependent.project_id] = prio.context(db, dependent.project_id)
         if prio.blocked_by(ctx, dependent):
             continue
-        dependent.status = "next"
+        _leave_blocked(dependent)
         dependent.blocker = ""
         dependent.claimed_by = None
         dependent.claimed_at = None
@@ -990,7 +990,7 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
             if _lease_live(wait):
                 wait.status = "in_progress"
             else:
-                wait.status = "next"
+                _leave_blocked(wait)
                 wait.claimed_by, wait.claimed_at, wait.assignee = None, None, ""
         db.flush()
     else:
@@ -1064,14 +1064,30 @@ def answer_directive(db: Session, agent_id: str) -> dict | None:
     }
 
 
+def _leave_blocked(item: Item) -> None:
+    """Move a released `blocked` item to `next`. A new task with no type goes to `backlog`
+    with a note saying why (GRPH-3485): a release has nobody to name the type, and it is
+    not guessed."""
+    from app.services import items as items_svc
+
+    landing = items_svc.next_or_held(item)
+    if landing != "next":
+        item.evidence = items_svc.append_evidence(item.evidence, [items_svc.held_note()])
+    item.status = landing
+
+
 def unblock(db: Session, item_id: str, *, actor=None, surface: str = "rest") -> dict:
-    """Clear the blocker. `next`, or `in_progress` when the lease is still live."""
+    """Clear the blocker. `next`, or `in_progress` when the lease is still live. A new task
+    with no type lands in `backlog` (`_leave_blocked`); the reply's `status` says which."""
     item = _get(db, item_id)
     if item.status != "blocked":
         raise ActionRefused(f"{item.key} is {item.status}, not blocked")
     before = _snap(item)
     item.blocker = ""
-    item.status = "in_progress" if _lease_live(item) else "next"
+    if _lease_live(item):
+        item.status = "in_progress"
+    else:
+        _leave_blocked(item)
     eid = _event(db, "unblock", {item.id: (item, before)}, actor=actor, surface=surface,
                  primary=item)
     db.commit()
@@ -1146,7 +1162,7 @@ def release_claim(db: Session, item_id: str, *, actor=None, surface: str = "rest
     item.claimed_by = None
     item.claimed_at = None
     item.assignee = ""
-    item.status = "next"
+    _leave_blocked(item)  # `next`; a held `backlog`/`blocked` task with no type: `backlog`
     eid = _event(db, "release_claim", {item.id: (item, before)}, actor=actor, surface=surface,
                  primary=item)
     db.commit()

@@ -134,6 +134,32 @@ def check_kind_for_next(status: str, kind: str | None) -> None:
         raise MissingKind(missing_kind_message())
 
 
+#: Statuses a task has not started from. A move from one of these to `next` is the move the
+#: type rule reads; a return from `in_progress` or `review` (a release, a bounce) is not.
+NOT_STARTED_STATUSES = ("backlog", "blocked")
+
+
+def held_for_kind(item: Item, kind: str | None = None) -> bool:
+    """Whether `item` may not move to `next` yet: it has not started, it has no type, and it
+    was not past `backlog` when the rule shipped (`Item.kind_exempt`). `kind` is the type the
+    same write sets, when it sets one."""
+    kind = item.kind if kind is None else kind
+    return bool(_KIND_GATE and item.status in NOT_STARTED_STATUSES and not kind
+                and not item.kind_exempt)
+
+
+def next_or_held(item: Item) -> str:
+    """The status a release writes in place of `next` when nobody is there to name a type:
+    `backlog` for a task `held_for_kind`, else `next`. Call it BEFORE writing the status."""
+    return "backlog" if held_for_kind(item) else "next"
+
+
+def held_note() -> dict:
+    """The evidence note a release leaves on a task it put in `backlog` for want of a type."""
+    return {"kind": "note",
+            "detail": f"left in backlog, not next: {missing_kind_message()}"}
+
+
 def backlog_if_untyped(status: str, kind: str | None) -> str:
     """For an internal path that files a task and may not know its type: leave an
     untyped task in `backlog` rather than fail the `next` check (GRPH-3485)."""
@@ -4010,10 +4036,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         raise ValueError(f"invalid fidelity: {fields['fidelity']}")
     if fields.get("kind") is not None:
         _check_kind(fields["kind"])
-    if fields.get("status") == "next" and item.status == "backlog":
-        # GRPH-3485. Only a task still in backlog is held to this: one already in next or
-        # later (a bounce, an edit, a release) is never refused.
-        check_kind_for_next("next", fields["kind"] if fields.get("kind") is not None else item.kind)
+    if fields.get("status") == "next" and held_for_kind(item, fields.get("kind")):
+        # GRPH-3485. A task that has not started (`backlog`, or `blocked` on the way there)
+        # is held to this. One returning from in_progress or review is never refused, and
+        # neither is one that was past backlog when the rule shipped (`kind_exempt`).
+        raise MissingKind(missing_kind_message())
     if fields.get("effort") is not None:
         effort_update = int(fields["effort"])
         if effort_update < 0:
@@ -6596,7 +6623,15 @@ def clear_satisfied_blocker(db: Session, item: Item, *, commit: bool = True) -> 
     }])
     item.blocker = ""
     if item.status == "blocked":
-        item.status = "in_progress" if _hold_live(item) else "next"
+        if _hold_live(item):
+            item.status = "in_progress"
+        else:
+            # GRPH-3485. Nobody is here to name a type, so a new task with none goes to
+            # backlog and says why. Its type is not guessed.
+            landing = next_or_held(item)
+            if landing != "next":
+                item.evidence = append_evidence(item.evidence, [held_note()])
+            item.status = landing
     if commit:
         db.commit()
         db.refresh(item)

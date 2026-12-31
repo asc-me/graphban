@@ -247,8 +247,8 @@ FLEET_READERS = {
     "fleet/src/gbfleet/until_review.py": ("red_hold_bounce",),
     "fleet/src/gbagent/coord.py": ("agent_calls",),
     # A review-seat key's start-up through the real supervisor, client and seat (GRPH-3087).
-    "fleet/src/gbfleet/supervisor.py": ("review_seat_key",),
-    "fleet/src/gbfleet/client.py": ("review_seat_key", "outside_review", "rulings"),
+    "fleet/src/gbfleet/supervisor.py": ("review_seat_key", "item_kind"),
+    "fleet/src/gbfleet/client.py": ("review_seat_key", "outside_review", "rulings", "item_kind"),
     "fleet/src/gbfleet/seat.py": ("review_seat_key",),
     # The box's mirrored matrix, release stamp, version and locked test dependencies.
     "fleet/src/gbfleet/matrix.toml": ("fleet_matrix", *_RUNTIME),

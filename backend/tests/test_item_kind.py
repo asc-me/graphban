@@ -141,6 +141,141 @@ def test_mcp_refuses_an_untyped_task_in_next_naming_the_four_choices(client, aut
         "next", "feature")
 
 
+def test_rest_and_mcp_refuse_a_new_blocked_task_with_no_type_on_its_way_to_next(client, auth):
+    """`blocked` is not a way round the check: a task filed after it shipped is held to it
+    from `blocked` as it is from `backlog`."""
+    held = client.post("/api/items", headers=auth,
+                       json={"title": "Blocked first", "project_id": "core"}).json()["id"]
+    blocked = client.patch(f"/api/items/{held}", headers=auth,
+                           json={"status": "blocked",
+                                 "blocker": "a person installs the release, then this continues"})
+    assert blocked.status_code == 200, blocked.text
+    moved = client.patch(f"/api/items/{held}", json={"status": "next", "blocker": ""},
+                         headers=auth)
+    assert moved.status_code == 422
+    assert "needs a type" in moved.json()["detail"]
+    assert "feature, fix, performance, chore" in moved.json()["detail"]
+    got = client.get(f"/api/items/{held}", headers=auth).json()
+    assert (got["status"], got["kind"]) == ("blocked", "")
+    assert "kind_exempt" not in got  # the mark is the server's, not a field a caller sets
+
+    key = _key(client, auth)
+    out = _mcp(client, key, "update_item", {"id": held, "status": "next", "blocker": ""})
+    assert out["isError"] is True, out
+    err = out["structuredContent"]["error"]
+    assert "feature, fix, performance, chore" in f"{err.get('message', '')} {err.get('hint', '')}"
+    out = _mcp(client, key, "update_item",
+               {"id": held, "status": "next", "blocker": "", "kind": "performance"})
+    assert not out.get("isError"), out
+    assert (out["structuredContent"]["status"], out["structuredContent"]["kind"]) == (
+        "next", "performance")
+
+
+def test_a_caller_cannot_set_the_mark_that_exempts_an_older_task(client, auth):
+    """`kind_exempt` is written by migration 0357 only. Sent on a create or an edit it is not
+    stored, so it is not a way to put a new task in `next` with no type."""
+    from app.db import SessionLocal
+    from app.models import Item
+
+    made = client.post("/api/items", headers=auth, json={
+        "title": "Claims the mark", "project_id": "core", "kind_exempt": True})
+    assert made.status_code == 201, made.text
+    item_id = made.json()["id"]
+    client.patch(f"/api/items/{item_id}", headers=auth, json={"kind_exempt": True})
+    key = _key(client, auth)
+    _mcp(client, key, "update_item", {"id": item_id, "kind_exempt": True})
+    with SessionLocal() as db:
+        row = db.query(Item).filter(Item.title == "Claims the mark").one()
+        assert row.kind_exempt is False
+    moved = client.patch(f"/api/items/{item_id}", json={"status": "next"}, headers=auth)
+    assert moved.status_code == 422
+
+
+def test_the_drain_pass_that_clears_a_stale_blocker_leaves_a_task_with_no_type_in_backlog(
+        client, auth):
+    """gbfleet's `clear_stale_blockers`, through the real client against this server. It asks
+    for `next`, the server refuses a new task with no type, and the pass sends `backlog`: the
+    blocker is gone, the pass did not stop, and nothing named a type. A task that was past
+    backlog when this shipped goes to `next` on the same pass."""
+    import sys
+
+    import httpx
+
+    src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from gbfleet import supervisor
+    from gbfleet.client import Graphban
+
+    from app.db import SessionLocal
+    from app.models import Item
+    from app.services import items as items_svc
+
+    assert supervisor.NEEDS_A_TYPE in items_svc.missing_kind_message()
+    with SessionLocal() as db:
+        dep = items_svc.create_item(db, title="Landed dep", project_id="core", kind="feature")
+        new = items_svc.create_item(db, title="New and stale", project_id="core")
+        older = items_svc.create_item(db, title="Older and stale", project_id="core")
+        dep.status = "done"
+        for row in (new, older):
+            row.status, row.blocker = "blocked", f"needs {dep.key}"
+        older.kind_exempt = True  # as migration 0357 leaves it
+        db.commit()
+        new_id, older_id, new_key, older_key = new.id, older.id, new.key, older.key
+
+    class _Bridge(httpx.BaseTransport):
+        def handle_request(self, request):
+            headers = {k: v for k, v in request.headers.items()
+                       if k.lower() not in {"host", "content-length"}}
+            sent = client.request(request.method, request.url.path, content=request.content,
+                                  headers=headers)
+            return httpx.Response(sent.status_code, content=sent.content, headers={
+                "content-type": sent.headers.get("content-type", "application/json")})
+
+    gb = Graphban(base_url="http://testserver", api_key=_key(client, auth), transport=_Bridge(),
+                  allowed=frozenset({"search_items", "update_item", "get_item_details"}))
+    cleared = supervisor.clear_stale_blockers(gb)
+    assert {new_key, older_key} <= set(cleared)
+    with SessionLocal() as db:
+        new, older = db.get(Item, new_id), db.get(Item, older_id)
+        assert (new.status, new.blocker, new.kind) == ("backlog", "", "")
+        assert (older.status, older.blocker, older.kind) == ("next", "", "")
+
+
+def test_migration_0357_marks_the_tasks_past_backlog_and_no_others():
+    """Run 0357's own upgrade() against rows in every status. The mark goes on what was past
+    backlog; no type is filled in; a row inserted afterwards has no mark."""
+    path = (Path(__file__).resolve().parents[1] / "alembic" / "versions"
+            / "0357_item_kind_exempt.py")
+    spec = importlib.util.spec_from_file_location("mig_0357", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    assert mig.down_revision == "0356"
+
+    engine = sa.create_engine("sqlite://")
+    statuses = ["backlog", "next", "in_progress", "review", "done", "blocked"]
+    with engine.begin() as conn:
+        conn.execute(sa.text(
+            "CREATE TABLE items (id VARCHAR PRIMARY KEY, status VARCHAR, "
+            "kind VARCHAR NOT NULL DEFAULT '')"))
+        for status in statuses:
+            conn.execute(sa.text("INSERT INTO items (id, status) VALUES (:i, :s)"),
+                         {"i": f"OLD-{status}", "s": status})
+        conn.execute(sa.text(
+            "INSERT INTO items (id, status, kind) VALUES ('OLD-typed', 'backlog', 'fix')"))
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mig.upgrade()
+        conn.execute(sa.text("INSERT INTO items (id, status) VALUES ('NEW-blocked', 'blocked')"))
+        rows = {r.id: (bool(r.kind_exempt), r.kind) for r in conn.execute(sa.text(
+            "SELECT id, kind_exempt, kind FROM items"))}
+    assert rows == {
+        "OLD-backlog": (False, ""), "OLD-next": (True, ""), "OLD-in_progress": (True, ""),
+        "OLD-review": (True, ""), "OLD-done": (True, ""), "OLD-blocked": (True, ""),
+        "OLD-typed": (False, "fix"), "NEW-blocked": (False, ""),
+    }
+
+
 def test_bug_tag_without_kind_defaults_to_fix(client, auth):
     key = _key(client, auth)
     # The default makes it a fix, so an agent must scope and shape it (GRPH-1683).

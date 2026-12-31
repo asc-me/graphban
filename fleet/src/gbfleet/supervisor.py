@@ -2757,6 +2757,28 @@ def _parked_on_person(row: dict) -> bool:
     return bool(_PERSON_OR_DECISION.search(str(row.get("blocker") or "")))
 
 
+#: The server's refusal of a task with no type on its way to `next` (GRPH-3485): the words of
+#: `backend/app/services/items.py::missing_kind_message`. `backend/tests/test_item_kind.py`
+#: runs this pass against the server, so a reworded refusal fails there.
+NEEDS_A_TYPE = "needs a type before it moves to next"
+
+
+def _clear_blocker(client: Graphban, fields: dict) -> None:
+    """Send one blocker-clearing `update_item`.
+
+    A blocked task that leaves for `next` needs a type, and the server refuses a new one that
+    has none (GRPH-3485). This pass cannot name a type and must not stop on that task every
+    time it runs: the same write is sent again with `backlog`, so the stale blocker still
+    clears and the type is left for a person. Any other refusal is raised as before.
+    """
+    try:
+        client.call("update_item", **fields)
+    except ToolFailed as exc:
+        if fields.get("status") != "next" or NEEDS_A_TYPE not in str(exc):
+            raise
+        client.call("update_item", **{**fields, "status": "backlog"})
+
+
 def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[str]:
     """Clear blockers whose named items are done and on the base. Report is the caller's.
 
@@ -2854,7 +2876,7 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
                 # GRPH-3202. The blocker read above is the pass's shared listing; a person
                 # may have replaced it since. It is cleared only while it is still that one.
                 continue
-            client.call("update_item", **fields)
+            _clear_blocker(client, fields)
             cleared.append(item_id)
             observe.emit(
                 "blocker_cleared", item=item_id,
@@ -3035,7 +3057,7 @@ def _absorb_wait(client: Graphban, row: dict, status: str, item_id: str, *,
 def _finish_waits(client: Graphban, sentences: list[str], other: list[str],
                   writes: list[dict]) -> tuple[list[str], list[str]]:
     for fields in writes:
-        client.call("update_item", **fields)
+        _clear_blocker(client, fields)
     return sentences, other
 
 

@@ -1098,10 +1098,23 @@ box does not hold) or `wrong_project`. A `404` on the first project means the co
 serve the route, and nothing is reported. A failed push never fails the sync.
 
 **A type before `next` (GRPH-3485).** `POST /api/items` with `status: next`, and a
-`PATCH /api/items/{id}` that moves a task from `backlog` to `next`, answer `422` when the task
-has no `kind`. The message names the four choices: `feature`, `fix`, `performance`, `chore`.
-Send `kind` in the same request to set it. A task that is already in `next` or later is never
-refused, and an empty `kind` is never filled in. The console's `accept` of a task with no type
+`PATCH /api/items/{id}` that moves a task from `backlog` or `blocked` to `next`, answer `422`
+when the task has no `kind`. The message names the four choices: `feature`, `fix`,
+`performance`, `chore`. Send `kind` in the same request to set it. An empty `kind` is never
+filled in. Two kinds of task are never refused. One is a task that was past `backlog` when the
+rule shipped (`items.kind_exempt`, set once by migration `0357`), including when it is blocked
+and released later. The other is a task returning to `next` from `in_progress` or `review`: a
+release or a bounce of work somebody took, which the claim paths can take straight from
+`backlog`. A release that happens with nobody there to name a type does not refuse and does
+not guess: a new task with no type whose blocker clears (the item it named is done, the wait
+it depended on is answered, its blocking fix is done, `POST /api/items/{id}/unblock`, a
+dropped claim on a blocked task) goes to `backlog` and not `next`, with an evidence note that
+says a type is missing and names the four choices. The reply's `status` is `backlog`. A task
+with a type, and a task that was past `backlog` when the rule shipped, go to `next` as before.
+gbfleet's drain pass that clears a stale blocker (`clear_stale_blockers`, and the
+cross-project wait mark) asks for `next` through `update_item`; when the server answers this
+refusal it sends the same write with `backlog`, so the pass does not stop on that task.
+The console's `accept` of a task with no type
 is reported `refused`, and the `reason` it is sent is that same sentence, so the person reads
 what is missing; a `defer` still applies. Internal paths never fail on the check. A path that
 knows the type sets it: a bug request accepted onto the line is a `fix`, a feature request a
