@@ -95,7 +95,7 @@ describe("Live ticket states", () => {
   });
 });
 
-/** A stand-in for `waits.py`: the constants, then the three functions the read walks. */
+/** A stand-in for `waits.py`: the constants, then the functions the read walks. */
 function decisionSource(body: string, depsBody = "    return None"): string {
   return [
     'CHECKING = "checking"',
@@ -107,6 +107,11 @@ function decisionSource(body: string, depsBody = "    return None"): string {
     "def question_state(db, item):",
     "    own = _open_decision_state(item)",
     "    return own",
+    "def question_states(db, items):",
+    "    states = {}",
+    "    for iid in items:",
+    "        states[iid] = _state_with_deps(iid, [])",
+    "    return states",
     "",
   ].join("\n");
 }
@@ -152,6 +157,30 @@ describe("reading statuses and question states", () => {
   it("reads an inline return alongside the other states", () => {
     const src = decisionSource('    if pending: return "deferred"\n    return CHECKING');
     expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred"]);
+  });
+
+  it.each([
+    ["tuple", '    state, y = "deferred", 1'],
+    ["match", '    match d:\n        case {"s": state}: pass'],
+  ])("rejects a %s binding of an otherwise readable return name", (_, binding) => {
+    const src = decisionSource(["    state = CHECKING", binding, "    return state"].join("\n"));
+    expect(() => readQuestionStates(src)).toThrow(/cannot read.*line \d+/);
+  });
+
+  it("reads a question state written only to the batch map used by Live", () => {
+    const src = decisionSource("    return CHECKING").replace(
+      "states[iid] = _state_with_deps(iid, [])",
+      'states[iid] = "deferred"',
+    );
+    expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred"]);
+  });
+
+  it("rejects an unrecognized batch mutation alongside a readable write", () => {
+    const src = decisionSource("    return CHECKING").replace(
+      "    return states",
+      '    states.update({iid: "deferred"})\n    return states',
+    );
+    expect(() => readQuestionStates(src)).toThrow(/cannot read.*line \d+/);
   });
 
   it("rejects an unreadable assignment even when another branch assigns a known state", () => {
