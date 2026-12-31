@@ -1,7 +1,9 @@
 """GRPH-3527 — a review row with no PR gets one, whoever built it and whenever.
 
 Sabotage: drop the `propose_unlinked_reviews` call in `until.run` and the loop test fails;
-drop the `_undeclared_on` gate and the still-undeclared test opens a PR.
+drop the `_undeclared_on` gate and the still-undeclared test opens a PR; call `_pr_opened`
+from the proposal pass with the reviewer shortcut left on and the non-PR-refusal tests
+open nothing and log nothing.
 """
 from __future__ import annotations
 
@@ -21,6 +23,8 @@ from tests.test_supervisor import KEY, _factory
 from tests.test_until import _clients
 
 URL = "https://github.com/o/r/pull/9"
+# A verdict a reviewer can clear. Not `pr_missing`, so it must not skip the open.
+_OTHER_REFUSAL = {"kind": "note", "detail": "refused at `done` (adversarial): nope"}
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -192,6 +196,56 @@ def test_lookup_pr_tells_no_pr_from_a_forge_that_did_not_answer(git_repo, monkey
     monkeypatch.setattr(propose_mod, "on_gitlab", lambda repo: False)
     assert _answer(0, "[]") == ({}, "")
     assert _answer(1, err="HTTP 502") == ({}, "HTTP 502")
+
+
+def test_an_earlier_non_pr_refusal_still_opens_the_pr(pushed, forge):
+    """The reviewer shortcut used to put this row in ready and open nothing."""
+    planner = _Planner(["one.py", "two.py"])
+    row = {**_row(), "evidence": [_OTHER_REFUSAL]}
+
+    assert _pass(pushed, planner, row) == set()
+
+    assert forge.opened == ["gb/held"]
+    assert [p["kind"] for p in planner.posted] == ["pr_opened"]
+
+
+def test_an_earlier_non_pr_refusal_whose_open_fails_is_named(
+        pushed, forge, monkeypatch):
+    """A failed open is a wait with a reason, not a silent ready row."""
+    def _fail(repo, branch, base, **kw):
+        return propose_mod.Proposed(branch=branch, reason="HTTP 502 Bad Gateway")
+
+    monkeypatch.setattr(propose_mod, "propose", _fail)
+    said = _said(monkeypatch)
+    row = {**_row(), "evidence": [_OTHER_REFUSAL]}
+
+    assert _pass(pushed, _Planner(["one.py", "two.py"]), row) == {"GRPH-1"}
+
+    assert any("GRPH-1" in line and "502" in line for line in said), said
+
+
+def test_the_drain_opens_a_refused_row_while_it_has_other_work_to_staff(
+        pushed, forge, tmp_path, scripts, state, monkeypatch):
+    """Same drain as the loop test, with an earlier refusal that is not `pr_missing`."""
+    from gbfleet.supervisor import WaveBase
+
+    repo, base = pushed
+    monkeypatch.setattr(until, "resolve_wave_base", lambda repo, client=None, *, base_branch="":
+                        WaveBase(ref=base, source="head", note="test base"))
+    row = {**_row(), "line_id": "GRPH-L1", "touchpoints": ["one.py", "two.py"],
+           "claimed_by": "GRPH-A1", "review_claimed_by": "",
+           "evidence": [_OTHER_REFUSAL]}
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(
+        workspace, review=[row], clusters=1, cluster_items=[["GRPH-2"]], sticky_clusters=True,
+        item_details={"GRPH-1": row})
+
+    run(repo, _factory(scripts, "works_then_exits"), planner, supervisor, api_key=KEY,
+        server="http://gb.invalid", adapter="fake", state=state, workspace=workspace,
+        poll=0, sleep=lambda _: None, empty_ticks=1,
+        limits=until.Limits(max_workers=1, max_children=1))
+
+    assert forge.opened[:1] == ["gb/held"], forge.opened
 
 
 def test_the_drain_opens_it_while_it_has_other_work_to_staff(

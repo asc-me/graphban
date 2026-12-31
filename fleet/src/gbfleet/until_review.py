@@ -817,6 +817,10 @@ def propose_unlinked_reviews(planner: Graphban, wave: Wave, rows: list[dict], re
     the row and the repository, so a new run sees it too.
 
     Returns the ids for which nothing may be opened now, each named in the log with why.
+
+    An earlier refusal that is not `pr_missing` does not skip the open. That shortcut
+    decides whether a reviewer may still be spawned; it is not a reason to leave this
+    row with no PR. A failed open is named here the same way as any other.
     """
     from . import propose
     from . import touchpoints as tp_mod
@@ -914,7 +918,9 @@ def propose_unlinked_reviews(planner: Graphban, wave: Wave, rows: list[dict], re
     if ready:
         kept = _return_unfinished_blocks(planner, ready, repo, waits, agent_id)
         blocked |= {str(r.get("id")) for r in ready} - {str(r.get("id")) for r in kept}
-        _, waiting = _pr_opened(kept, repo, base, logged, planner=planner, agent_id=agent_id)
+        _, waiting = _pr_opened(
+            kept, repo, base, logged, planner=planner, agent_id=agent_id,
+            eligibility_shortcut=False)
         blocked |= {str(r.get("id")) for r in waiting}
     return blocked
 
