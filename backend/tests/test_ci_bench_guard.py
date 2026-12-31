@@ -56,6 +56,43 @@ def test_timeout_kills_child_and_grandchild(tmp_path):
     assert not _alive(c) and not _alive(g)
 
 
+# Worker starts a detached grandchild, records its pid, then exits. The bench
+# keeps sleeping, so at timeout the grandchild is no longer a descendant.
+WORKER_EXITS_FIRST = r"""
+import subprocess, sys, time
+out = sys.argv[1]
+worker = r'''
+import subprocess, sys
+g = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(600)"],
+    start_new_session=True,
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+open(sys.argv[1], "w").write(str(g.pid))
+'''
+subprocess.run([sys.executable, "-c", worker, out], check=True)
+time.sleep(600)
+"""
+
+
+def test_timeout_kills_detached_grandchild_after_worker_exits(tmp_path):
+    out = tmp_path / "gpid"
+    r = subprocess.run(
+        [sys.executable, str(GUARD), "run", "--timeout", "3", "--",
+         sys.executable, "-c", WORKER_EXITS_FIRST, str(out)],
+        capture_output=True, text=True, timeout=20,
+    )
+    g = _wait_file(out)
+    try:
+        assert r.returncode == 124
+        assert "timed out" in r.stdout
+        time.sleep(0.5)
+        assert not _alive(g)
+    finally:
+        if _alive(g):
+            os.kill(g, signal.SIGKILL)
+
+
 def test_passing_command_keeps_exit_code():
     for code in (0, 7):
         r = subprocess.run([sys.executable, str(GUARD), "run", "--timeout", "30", "--",
