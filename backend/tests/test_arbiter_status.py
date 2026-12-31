@@ -106,7 +106,7 @@ def test_an_api_key_is_refused(client, auth):
                       headers=auth).json()["plaintext"]
     for h in ({"X-API-Key": key}, {"Authorization": f"Bearer {key}"}):
         r = client.get("/api/settings/arbiter/status", headers=h)
-        assert r.status_code == 403 and "settings.arbiter_status_person_only" in r.text
+        assert r.status_code == 403 and "settings.arbiter_person_only" in r.text
 
 
 def test_a_project_row_matches_the_rulings_summary(client, auth, db):

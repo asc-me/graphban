@@ -787,8 +787,6 @@ def get_arbiter_setting(db: Session = Depends(get_db), user: User = Depends(get_
     return _arbiter_setting_out(db, user)
 
 
-ARBITER_STATUS_PERSON_RULE = "settings.arbiter_status_person_only"
-
 
 @router.get("/arbiter/status")
 def get_arbiter_status(
@@ -808,7 +806,7 @@ def get_arbiter_status(
         authorization.lower().startswith("bearer ") else ""
     if x_api_key or (bearer and is_api_key(bearer)):
         raise Refused(403, "the Arbiter page is a person's read: an API key cannot make it",
-                      rule_id=ARBITER_STATUS_PERSON_RULE,
+                      rule_id=ARBITER_SETTING_PERSON_RULE,
                       hint="read the project's arbiter at GET /api/projects/{id}/arbiter")
     user = get_current_user(request=request, authorization=authorization, db=db)
     return arbiter_status.status(db, user, is_admin=code_sync.is_box_admin(db, user),
