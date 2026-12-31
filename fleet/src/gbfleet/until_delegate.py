@@ -269,7 +269,7 @@ def notify_model_limited(planner: Graphban, wave: Wave, prd: str | None, hold, *
     from .drain_outcome import hold_sentence
 
     sentence = hold_sentence(hold)
-    open_items = [{"item": item or hold.display, "reason": sentence}]
+    open_items = [{"item": item or "adapter", "reason": sentence}]
     notice = {
         "prd": prd or None,
         "outcome": "waiting",

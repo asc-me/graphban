@@ -103,18 +103,41 @@ def _open_item_words(source: str) -> set[str]:
     return found - {""}
 
 
-#: GRPH-3536: `notify_worktree_unavailable` falls back to "?" when a spawn has no ticket.
-#: A PRD-limited key is still refused that notice; the fix belongs in the fleet client.
-KNOWN_REFUSED = {"?"}
-
-
 def test_the_client_sends_no_fixed_word_the_server_does_not_hold():
     found = set().union(*(_open_item_words(p.read_text(encoding="utf-8"))
                           for p in FLEET_SRC.rglob("*.py")))
     assert WORDS <= found, f"the scan no longer sees the words: {found}"
-    assert found - WORDS - KNOWN_REFUSED == set()
+    assert found - WORDS == set()
 
 
 def test_the_scan_sees_a_new_word():
     src = 'open_items = [{"item": i, "reason": r} for i in sorted(x) or ["disk"]]'
     assert _open_item_words(src) == {"disk"}
+
+
+def test_the_no_ticket_notices_raise_the_alert(client, two_drains):
+    """GRPH-3536: what the client sends with no ticket named is what the server takes."""
+    import sys
+    sys.path.insert(0, str(FLEET_SRC.parent))
+    from types import SimpleNamespace
+    from gbfleet import until_delegate, until_notices
+
+    class Planner:
+        def __init__(self):
+            self.sent = []
+
+        def post_drain_notice(self, *, prd, outcome, open_items):
+            self.sent.append(open_items)
+            return {}
+
+    planner = Planner()
+    until_notices.notify_worktree_unavailable(planner, item="", path="/x", prd="p")
+    hold = SimpleNamespace(display="some-model", adapter="claude", reset_at=None, reset_text="")
+    try:
+        until_delegate.notify_model_limited(planner, None, "p", hold, item="")
+    except Exception:  # noqa: BLE001 - only the rows built matter here
+        pass
+    assert len(planner.sent) == 2
+    for rows in planner.sent:
+        r = _post(client, two_drains, open_items=rows)
+        assert r.status_code == 200, r.text
