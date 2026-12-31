@@ -14,7 +14,6 @@ import subprocess
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from urllib.parse import quote
 
 #: GitHub refuses a label description longer than this.
 DESCRIPTION_LIMIT = 100
@@ -197,7 +196,7 @@ def tasks_for(client: object, items: Iterable[str], *,
     return out, note
 
 
-# --- keeping labels current on open pull requests (GRPH-3488) ------------------------
+# --- keeping labels current on every open pull request (GRPH-3488) -------------------
 
 _ITEM = re.compile(r"(?<![A-Za-z0-9_-])([A-Z][A-Z0-9]{0,9})-(\d+)(?![A-Za-z0-9_])")
 _PRD = re.compile(r"^([A-Z][A-Z0-9]{0,9})-P\d+$")
@@ -230,9 +229,22 @@ def label_names(row: dict) -> list[str] | None:
     return [x if isinstance(x, str) else str((x or {}).get("name") or "") for x in labels]
 
 
+def _segment(name: str) -> str:
+    """Percent-encode a label name for one `gh api` path segment.
+
+    Unreserved characters (RFC 3986) stay as themselves; `type: fix` becomes
+    `type%3A%20fix`. Written out here because this module is not a network door and
+    may not import the library that has the encoder (`fleet/tests/test_client.py`).
+    """
+    return "".join(
+        chr(byte) if (48 <= byte <= 57 or 65 <= byte <= 90 or 97 <= byte <= 122
+                      or byte in b"-._~") else f"%{byte:02X}"
+        for byte in name.encode("utf-8"))
+
+
 def _delete(run: Run, number: int, name: str) -> str:
     done = run("api", "-X", "DELETE",
-               f"repos/{{owner}}/{{repo}}/issues/{number}/labels/{quote(name, safe='')}")
+               f"repos/{{owner}}/{{repo}}/issues/{number}/labels/{_segment(name)}")
     if done.returncode != 0 and "not found" not in f"{done.stderr} {done.stdout}".lower():
         return _fail(done)
     return ""

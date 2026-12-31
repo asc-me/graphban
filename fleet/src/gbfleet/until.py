@@ -1228,7 +1228,7 @@ def hold_cycles(
             f"not exiting on {result.reason}: {', '.join(why)}; waiting on events "
             f"(poll interval {interval:.0f}s)"))
         owed = float((on_hold(result) if on_hold is not None else 0) or 0)
-        # GRPH-3488. A held cycle has nothing to build; finished pull requests sit here.
+        # GRPH-3488. A held cycle has nothing to build; a finished pull request sits here.
         if on_idle is not None:
             on_idle()
         if owed:

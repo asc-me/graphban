@@ -3252,7 +3252,7 @@ _label_state: dict = {}
 
 def _keep_pr_labels(children: Sequence[Child], client: Graphban | None,
                     repo: Path | None = None) -> None:
-    """Make the labels on open pull requests follow their tasks (GRPH-3488).
+    """Make the labels on each open pull request follow its tasks (GRPH-3488).
 
     Reads the open listing once per `LABEL_PASS_S` (a 304 costs no quota), and calls GitHub
     again only for a pull request whose labels differ. Reported in the drain log, never fatal:
@@ -8062,7 +8062,7 @@ def _wait_out(
         # Nothing is running. Reap before the next refill, and do not watch_tick.
         if not any(child.running for child in children):
             _reap_all(wave, children, client=client, base_branch=base_branch)
-            # GRPH-3488. Finished pull requests sit here, with nothing to build. Labels
+            # GRPH-3488. A finished pull request sits here, with nothing to build. Labels
             # still follow the task; this is not `watch_tick`, which would steal the reap.
             _keep_pr_labels(children, client, repo=repo)
         if refill is None or not refill():

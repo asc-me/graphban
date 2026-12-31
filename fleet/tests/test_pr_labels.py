@@ -318,6 +318,18 @@ def test_changed_task_swaps_labels_and_leaves_others():
     assert not any("bug" in " ".join(c) or "OTHER-P1" in " ".join(c) for c in calls)
 
 
+@pytest.mark.parametrize("name", [
+    "type: fix", "area: web/ui", "area: a b", "GRPH-P9", "area: 100%", "area: caf\u00e9",
+    "area: a+b&c=d?e#f", "area: ~._-", "area: \U0001f600"])
+def test_a_label_name_is_one_path_segment(name):
+    """The DELETE path is written without the standard library's encoder (this module is not
+    a network door), so it is compared with that encoder here, where importing it is allowed."""
+    from urllib.parse import quote, unquote
+
+    assert pr_labels._segment(name) == quote(name, safe="")
+    assert "/" not in pr_labels._segment(name) and unquote(pr_labels._segment(name)) == name
+
+
 def test_person_pr_labelled_when_it_names_a_task_else_untouched():
     run, calls = _runner()
     c = _Client({"GRPH-1": T1})
