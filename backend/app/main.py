@@ -53,6 +53,9 @@ from app.routers import (
     usage,
 )
 
+from app import event_setup  # noqa: E402  (GRPH-3596)
+event_setup.setup()
+
 
 logger = logging.getLogger("graphban.main")
 
