@@ -229,12 +229,14 @@ class Project(Base):
     # start an agent that recommends an answer to a question already handed to a person? Off
     # until a signed-in project owner or admin turns it on; an API key cannot
     # (`project.arbiter_person_only`). Off, the watcher starts no child and nothing else moves.
-    arbiter_on: Mapped[bool] = mapped_column(
-        Boolean, default=False, server_default=false(), nullable=False
+    # GRPH-3424: `follow` (the server setting decides, the default), `on` or `off`; read only
+    # through `services/arbiter_config.arbiter_is_on`.
+    arbiter_mode: Mapped[str] = mapped_column(
+        String, default="follow", server_default="follow", nullable=False
     )
     # GRPH-3200: may the default arbiter child search the web for industry standards on a
     # question the project's own record does not settle? Off by default (Graphban works offline
-    # by default); same authority as `arbiter_on`. On, the watcher grants WebSearch (never
+    # by default); same authority as the arbiter switch. On, the watcher grants WebSearch (never
     # WebFetch) and `recommend_ruling` takes `standards` / `standards_searched`.
     arbiter_standards: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
@@ -6171,6 +6173,20 @@ class Installation(Base):
     grants: Mapped[list["InstallationGrant"]] = relationship(
         back_populates="installation", cascade="all, delete-orphan",
         order_by="InstallationGrant.id")
+
+
+class ArbiterSetting(Base):
+    """The server-wide arbiter setting (GRPH-3424, P163). One row (`id="server"`); no row
+    reads as off, no model and 2 arbiters at once. Read through `services/arbiter_config`."""
+
+    __tablename__ = "arbiter_settings"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default="server")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
+                                          nullable=False)
+    model: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
+    max_running: Mapped[int] = mapped_column(Integer, default=2, server_default="2",
+                                             nullable=False)
 
 
 class InstallationCatalog(Base):

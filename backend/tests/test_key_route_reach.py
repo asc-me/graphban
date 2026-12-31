@@ -72,6 +72,8 @@ NOT_PROJECT_BOUND = {
 
 #: Routes a read-only project key cannot drive as far as the reach check, and why.
 CANNOT_REACH = {
+    ("PUT", "/api/settings/arbiter"):
+        "settings.arbiter_person_only refuses every API key before any project check",
     ("PUT", "/api/projects/{project_id}/arbiter"):
         "project.arbiter_person_only refuses keys before looking up the project",
     ("POST", "/api/projects/{project_id}/archive"):
