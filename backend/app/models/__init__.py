@@ -6283,6 +6283,25 @@ class ArbiterWatcherReport(Base):
     last_checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class ArbiterPause(Base):
+    """A machine the arbiter's model is out of quota or signed out on (GRPH-3429, P163): one row
+    per machine. The machine gets no starts until `resume_at`; the row stays until a start there
+    succeeds, so a retry that fails the same way pauses it again."""
+
+    __tablename__ = "arbiter_pauses"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    machine: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    reason: Mapped[str] = mapped_column(String, nullable=False)  # out_of_quota | signed_out
+    model: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    paused_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                nullable=False)
+    resume_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reset_known: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
+                                              server_default=false())
+
+
 class ArbiterStart(Base):
     """One arbiter start on one question version (GRPH-3425, P163).
 

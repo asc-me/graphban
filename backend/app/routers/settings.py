@@ -771,7 +771,10 @@ class ArbiterSettingIn(BaseModel):
 
 
 def _arbiter_setting_out(db: Session, user: User) -> dict:
-    return {**arbiter_config.read(db), "can_change": code_sync.is_box_admin(db, user)}
+    from app.services import arbiter_pause
+
+    return {**arbiter_config.read(db), "can_change": code_sync.is_box_admin(db, user),
+            "pause": arbiter_pause.read(db)}
 
 
 @router.get("/arbiter")

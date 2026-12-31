@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Agent, ApiKey, ArbiterStart, Item, Project, Ruling
-from app.services import arbiter_config, arbiter_starts
+from app.services import arbiter_config, arbiter_pause, arbiter_starts
 from app.services import waits as waits_svc
 
 KINDS = ("recommend", "decline")
@@ -511,7 +511,10 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
         wait.decision = wd
         flag_modified(wait, "decision")
     # GRPH-3425. The recommendation closes the start it came from.
+    opened = arbiter_starts.open_start(db, wait.id, version)
     arbiter_starts.close(db, wait.id, version, ending="recommended")
+    if opened is not None:
+        arbiter_pause.succeeded(db, opened.machine)  # GRPH-3429: the pause on it ends
     db.commit()
     return {"wait": wait.key, "ruling": to_dict(row, version), "rulings": for_item(db, wait)}
 
@@ -530,6 +533,8 @@ MAX_TRIES = 2
 #: it never started. Whether it recommended is read from the `rulings` table here, never taken
 #: on the watcher's word: an `exited` try is stored as `recommended` or `no_recommendation`.
 TRY_ENDINGS = ("exited", "timed_out", "failed_to_start")
+#: Endings that add no try and pause the machine instead (GRPH-3429).
+PAUSE_ENDINGS = ("out_of_quota", "signed_out")
 #: What is recorded when the last try left nothing (`decision.arbiter_left_to_person`).
 LEFT_TO_PERSON = ("{n} arbiter tries on this version of the question ended without a "
                   "recommendation; it is left to the person")
@@ -707,7 +712,8 @@ def _try_owns_ruling(db: Session, wait: Item, row: Ruling, agent_id: str, seat: 
 
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
                detail: str = "", question_version: str = "", harness: str = "",
-               agent_id: str = "", seat: str = "", _gave_up: bool = False) -> dict:
+               agent_id: str = "", seat: str = "", reset_at: str = "",
+               _gave_up: bool = False) -> dict:
     """Record one arbiter child on the question it ran for: its model and harness, the asker's
     model and harness beside them, and how it ended. The last try on a version that left no
     recommendation, and one that never started, also record `decision.arbiter_left_to_person`
@@ -743,8 +749,10 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     from app.models import utcnow
 
     ended = (ended or "").strip().lower()
-    if ended != START_EVENT and ended not in TRY_ENDINGS and not _gave_up:
-        raise ArbiterTryRefused(f"`ended` is one of {', '.join(TRY_ENDINGS)} or {START_EVENT!r}")
+    if (ended != START_EVENT and ended not in TRY_ENDINGS and ended not in PAUSE_ENDINGS
+            and not _gave_up):
+        raise ArbiterTryRefused(f"`ended` is one of {', '.join(TRY_ENDINGS + PAUSE_ENDINGS)} "
+                                f"or {START_EVENT!r}")
     try:
         found = waits_svc._get(db, wait_ref)
     except Exception as e:  # noqa: BLE001 - the router answers 404 the same way for both
@@ -786,8 +794,31 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
             return {"wait": wait.key, "try": None, "working": working, "left_to_person": None}
         # GRPH-3425. The ending closes the start it names. One that arrives after its start
         # was given up adds no second try and closes nothing else.
+        if ended in PAUSE_ENDINGS:
+            # GRPH-3429. Out of quota or signed out: no try. The start closes, the machine it
+            # ran on pauses, and the question stays wanted. `waits.hand_to_person` is not run.
+            start = (arbiter_starts.start_for_seat(db, wait.id, version, seat) if seat
+                     else arbiter_starts.open_start(db, wait.id, version))
+            closed = arbiter_starts.close(db, wait.id, version, seat=seat, ending=ended)
+            if closed == "closed" and start is not None:
+                arbiter_pause.pause(db, start.machine, ended, reset_at=reset_at, model=model)
+            d = dict(_decision(wait))
+            working = d.get("arbiter_working")
+            if isinstance(working, dict) and working.get("question_version") == version and (
+                    not seat or not working.get("seat") or working["seat"] == seat):
+                d.pop("arbiter_working", None)
+                wait.decision = d
+                flag_modified(wait, "decision")
+            db.commit()
+            return {"wait": wait.key, "try": None, "paused": closed == "closed",
+                    "left_to_person": None}
+        started = (arbiter_starts.start_for_seat(db, wait.id, version, seat) if seat
+                   else arbiter_starts.open_start(db, wait.id, version))
         closed = arbiter_starts.close(db, wait.id, version, seat=seat, ending=ended,
                                       gave_up=_gave_up)
+        if closed == "closed" and started is not None and not _gave_up and ended not in (
+                "failed_to_start", "timed_out"):
+            arbiter_pause.succeeded(db, started.machine)
         if closed == "late":
             db.commit()
             left = _decision(wait).get("arbiter_left_to_person") or {}

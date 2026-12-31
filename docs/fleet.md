@@ -507,6 +507,13 @@ second host that is the unit you just installed.
 
 ### The arbiter (`--on ruling-wanted`, GRPH-P153)
 
+*Pause (GRPH-3429).* A start that ends `out_of_quota` or `signed_out` uses no try and leaves the
+question wanted. It pauses that machine: no starts (409 `arbiter.paused`) until the reset time
+the child reported, or 30 minutes; then one start is allowed, and the machine pauses again if
+it fails the same way. The arbiter as a whole is paused only when every machine that checked in
+recently is paused; then one alert goes to the server's admins, cleared when a start succeeds.
+Read it at `GET /api/arbiter/pause`.
+
 `gbfleet until --on ruling-wanted --project <id>` starts one arbiter child for each question in
 the project that has already been handed to a person and carries no recommendation for its
 current version. The child follows the `graphban-arbiter` skill and calls `recommend_ruling`
