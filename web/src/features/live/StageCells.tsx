@@ -15,15 +15,20 @@ import {
 
 const MAX_MARKS = 5;
 
-/** Round marks move or wait; square marks are stopped (as Ticket Status). */
-const LOOK: Record<StageUrgency, { square: boolean; tone: string }> = {
-  needs_you: { square: true, tone: "text-st-needs_you" },
-  unstick: { square: true, tone: "text-st-unstick" },
-  escalated: { square: false, tone: "text-st-escalated" },
-  blocked: { square: true, tone: "text-st-blocked" },
-  in_review: { square: false, tone: "text-st-review" },
-  working: { square: false, tone: "text-st-in_progress" },
-  queued: { square: false, tone: "text-st-backlog" },
+/** Round marks move or wait; square marks are stopped (as Ticket Status). The word and mark
+ *  colours differ for the moving/handled states: their words stay muted (the pictures keep
+ *  only the mark in colour), and a waiting mark is a hollow blue ring with a blue word. */
+const LOOK: Record<
+  StageUrgency,
+  { square: boolean; hollow?: boolean; tone: string; wordTone: string }
+> = {
+  needs_you: { square: true, tone: "text-st-needs_you", wordTone: "text-st-needs_you" },
+  unstick: { square: true, tone: "text-st-unstick", wordTone: "text-muted" },
+  escalated: { square: false, tone: "text-st-escalated", wordTone: "text-st-escalated" },
+  blocked: { square: true, tone: "text-st-blocked", wordTone: "text-st-blocked" },
+  in_review: { square: false, tone: "text-st-review", wordTone: "text-muted" },
+  working: { square: false, tone: "text-st-in_progress", wordTone: "text-muted" },
+  queued: { square: false, hollow: true, tone: "text-st-next", wordTone: "text-st-next" },
 };
 
 /** Stopped or escalated states say how many; moving and waiting ones are just the word. */
@@ -94,8 +99,12 @@ export function StageCells({ tickets, unheld }: { tickets: RoomTicket[]; unheld?
                   data-testid="stage-mark"
                   data-state={m}
                   data-mark={LOOK[m].square ? "square" : "round"}
+                  data-hollow={LOOK[m].hollow ? "true" : undefined}
                   className={cn(
-                    "h-2 w-2 bg-current",
+                    "h-2 w-2",
+                    LOOK[m].hollow
+                      ? "border-[1.5px] border-current bg-transparent"
+                      : "bg-current",
                     LOOK[m].square ? "rounded-[1px]" : "rounded-full",
                     LOOK[m].tone,
                   )}
@@ -104,7 +113,7 @@ export function StageCells({ tickets, unheld }: { tickets: RoomTicket[]; unheld?
             </span>
             <span
               data-testid="stage-phrase"
-              className={cn("text-small leading-tight", urgency ? LOOK[urgency.state].tone : "text-faint")}
+              className={cn("text-small leading-tight", urgency ? LOOK[urgency.state].wordTone : "text-faint")}
             >
               {urgency ? phrase(urgency.state, urgency.count) : "—"}
             </span>
