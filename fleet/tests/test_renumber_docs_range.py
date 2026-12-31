@@ -11,6 +11,7 @@ Sabotage: return True before the ``_only_restated`` call when no doc path change
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -32,8 +33,8 @@ _GEN_PLAY = """from pathlib import Path
 repo = Path(__file__).resolve().parents[1]
 out = repo / "backend/scripts/gban_playbooks.json"
 out.parent.mkdir(parents=True, exist_ok=True)
-out.write_text(str(len((repo / "AGENTS.md").read_bytes())) +
-               (repo / "AGENTS.md").read_text(encoding="utf-8"), encoding="utf-8")
+guide = (repo / "AGENTS.md").read_text(encoding="utf-8")
+out.write_text(str(len(guide)) + guide, encoding="utf-8")
 """
 
 
@@ -50,23 +51,25 @@ def _write(repo: Path, rel: str, text: str) -> None:
 def _generate(repo: Path) -> None:
     for script in ("scripts/gen_subagents.py", "scripts/gen_playbooks.py"):
         if (repo / script).is_file():
-            subprocess.run(["python3", "-I", "-B", script], cwd=repo, check=True)
+            subprocess.run([sys.executable, "-I", "-B", script], cwd=repo, check=True)
 
 
 def _build(tmp_path: Path, *, line: bool = True, scripts: bool = True, broken: bool = False):
     """main has 0002_first; the branch, cut from 0001, has its own 0002_second."""
     repo, versions = _init(tmp_path)
-    (versions / "0001_root.py").write_text(_mig("0001", None))
+    (versions / "0001_root.py").write_text(_mig("0001", None), encoding="utf-8")
     _write(repo, "AGENTS.md", _agents("0001") if line else "# Guide\n")
     if scripts:
         _write(repo, "scripts/gen_subagents.py", _GEN_SUB)
         _write(repo, "scripts/gen_playbooks.py",
                "raise SystemExit('pack source moved')\n" if broken else _GEN_PLAY)
+        if not broken:
+            _generate(repo)
     _commit(repo, "root")
     _git(repo, "checkout", "-q", "-b", "gb/w-1")
     for branch, name in (("gb/w-1", "second"), ("main", "first")):
         _git(repo, "checkout", "-q", branch)
-        (repo / _V / f"0002_{name}.py").write_text(_mig("0002", "0001"))
+        (repo / _V / f"0002_{name}.py").write_text(_mig("0002", "0001"), encoding="utf-8")
         if line:
             _write(repo, "AGENTS.md", _agents("0002"))
         if not broken:
@@ -100,12 +103,34 @@ def test_the_renumbered_head_states_the_new_range(tmp_path):
     assert "0001\u20130003" in _show(repo, got.sha, "AGENTS.md")
     _git(repo, "checkout", "-q", "--detach", got.sha)
     _generate(repo)
-    assert _git(repo, "status", "--porcelain") == ""
+    # Compare committed content after Git's line-ending conversion, as the push does.
+    _git(repo, "add", "-A")
+    _git(repo, "diff", "--cached", "--exit-code", "HEAD")
     # main states 0002 and the branch 0003: the pushed head must still merge.
     _git(repo, "merge-tree", "--write-tree", "origin/main", got.sha)
     assert renumber.renumber_only(repo, reviewed, got.sha, _PATHS, "origin/main")
     # The item's touchpoints may name only the migration. The same head is still a renumber.
     assert renumber.renumber_only(repo, reviewed, got.sha, _PATHS[:1], "origin/main")
+
+
+def test_renumber_preserves_a_guide_edit_merged_from_main(tmp_path):
+    """Sabotage: regenerate from reviewed alone and the inherited guide edit fails verification."""
+    repo, reviewed = _build(tmp_path)
+    _write(repo, "AGENTS.md", _agents("0002", "new instruction on main"))
+    _generate(repo)
+    _commit(repo, "update the guide on main")
+    _git(repo, "push", "-q", "origin", "main")
+
+    got = _run(repo, reviewed)
+
+    assert got.action == "pushed", got.reason
+    assert _show(repo, got.sha, "AGENTS.md") == _agents("0003", "new instruction on main").strip()
+    assert renumber.renumber_only(repo, reviewed, got.sha, _PATHS, "origin/main")
+    _git(repo, "checkout", "-q", "--detach", got.sha)
+    _write(repo, "AGENTS.md", _agents("0003", "unreviewed instruction"))
+    _generate(repo)
+    edited = _commit(repo, "change the inherited instruction")
+    assert not renumber.renumber_only(repo, reviewed, edited, _PATHS, "origin/main")
 
 
 @pytest.mark.parametrize("path", ["AGENTS.md", _COPY, _PACK])

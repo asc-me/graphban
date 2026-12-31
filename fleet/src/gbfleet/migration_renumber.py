@@ -275,7 +275,7 @@ def renumber_only(repo: Path | str, old: str, new: str, paths, base: str) -> boo
             if changed is None or not changed or any(not _doc_path(p) for p in changed):
                 return False
             listed = changed
-    return _only_restated(repo, old, new, listed, new_files)
+    return _only_restated(repo, old, new, base, listed, new_files)
 
 
 def _is_repo(repo: Path | str) -> bool:
@@ -642,14 +642,6 @@ def _restate_docs(wt: Path, head: str) -> tuple[bool, str]:
     return True, ""
 
 
-def _blob(repo: Path | str, rev: str, path: str) -> bytes | None:
-    try:
-        done = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=str(repo), capture_output=True)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return done.stdout if done.returncode == 0 else None
-
-
 def _doc_path(path: str) -> bool:
     return path == _AGENTS or path.startswith(_GENERATED)
 
@@ -665,15 +657,28 @@ def _diff_names(repo: Path | str, old: str, new: str, paths: list[str]) -> list[
     return _nul_names(diff.stdout)
 
 
-def _only_restated(repo: Path | str, old: str, new: str, listed: list[str],
-                   new_files: dict[str, str]) -> bool:
-    """True when ``new`` is exactly the restatement of ``old``, or there is nothing to restate.
+def _replay_base(wt: Path, old: str, new: str, base: str) -> bool:
+    """Reproduce the merge under the rewrite, using only the base already in new."""
+    before = _run(wt, "merge-base", old, base)
+    after = _run(wt, "merge-base", new, base)
+    if not before or before.returncode or not after or after.returncode:
+        return False
+    if before.stdout == after.stdout:
+        return True
+    merged = _run(wt, "merge-tree", "--write-tree", "--no-messages", old, after.stdout.strip())
+    if not merged or merged.returncode:
+        return False
+    loaded = _run(wt, "read-tree", "--reset", "-u", merged.stdout.strip())
+    return loaded is not None and loaded.returncode == 0
 
-    Expected files are built from ``old``: its AGENTS.md with the head of ``new``'s chain,
-    and its own scripts run over that. Every file those scripts write is compared, including
-    one ``new`` left identical to ``old``. A stale copy is not in the old-to-new diff, so
-    comparing the diff alone accepts it (GRPH-3511). ``listed`` is the doc paths the caller
-    already saw change; a path there that the restatement did not write is another edit.
+
+def _only_restated(repo: Path | str, old: str, new: str, base: str, listed: list[str],
+                   new_files: dict[str, str]) -> bool:
+    """True when the docs match the restated tree, or there is nothing to restate.
+
+    Replay any base merge on the reviewed tree before running its generators. Compare
+    the staged docs with ``new`` so Git applies the same line-ending conversion as the
+    push. A stale copy identical to ``old`` is absent from the old-to-new diff (GRPH-3511).
     A repository with no range line, or without both scripts, has nothing to restate.
     """
     head = _head_number(new_files)
@@ -685,22 +690,16 @@ def _only_restated(repo: Path | str, old: str, new: str, listed: list[str],
         added = _run(repo, "worktree", "add", "--detach", "-q", str(wt), old)
         if added is None or added.returncode != 0:
             return False
+        if base and not _replay_base(wt, old, new, base):
+            return False
         restated, err = _restate_docs(wt, head)
         if err or not restated:
             return not err and not listed
-        diff = _run(wt, "diff", "--name-only", "-z", "HEAD")
-        others = _run(wt, "ls-files", "--others", "--exclude-standard", "-z")
-        if diff is None or diff.returncode != 0 or others is None or others.returncode != 0:
+        staged = _run(wt, "add", "-A")
+        if staged is None or staged.returncode != 0:
             return False
-        written = _nul_names(diff.stdout + "\0" + others.stdout)
-        if not written or any(path not in written for path in listed):
-            return False
-        for path in written:
-            file = wt / path
-            got = _blob(repo, new, path)
-            if not file.is_file() or got is None or file.read_bytes() != got:
-                return False
-        return True
+        diff = _run(wt, "diff", "--cached", "--quiet", new, "--", _AGENTS, *_GENERATED)
+        return diff is not None and diff.returncode == 0
     except OSError:
         return False
     finally:
