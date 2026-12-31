@@ -1211,6 +1211,88 @@ def cmd_notes(repo: pathlib.Path, version: str | None, *,
     return 0
 
 
+def release_commits(repo: pathlib.Path, version: str, sha: str, *, git_run=None) -> list[str]:
+    """The commit ids in this release: everything reachable from `sha` that the previous
+    tag does not reach (all of it for the first). Raises RuntimeError when git cannot say."""
+    run = git_run or git
+    prev = previous_tag(version, existing_tags(repo, git_run=run,
+                                               include_patches=named_patch(version)))
+    spec = sha if prev is None else f"refs/tags/{prev}..{sha}"
+    got = run(repo, "rev-list", spec, check=False)
+    if got.returncode != 0:
+        raise RuntimeError(f"git rev-list {spec} failed: {(got.stderr or got.stdout).strip()}")
+    return [c.strip() for c in (got.stdout or "").splitlines() if c.strip()]
+
+
+def record_release_call(version: str, sha: str, commits: list[str], *, published_at: str,
+                        config=server_config, timeout: float = 30) -> str | None:
+    """Tell Graphban this release is published (GRPH-3489).
+
+    `POST /api/projects/{project}/releases` with the agent key. Returns None when recorded,
+    else a one-line reason. Never raises: a release that is published stays published.
+    """
+    try:
+        url, key = config()
+        project = _gban_project()
+        if not url:
+            return "no Graphban URL (set GRAPHBAN_URL or `gban login`)"
+        if not key:
+            return no_key_reason()
+        if not project:
+            return "no project (set GRAPHBAN_PROJECT or `gban setup`)"
+        base = url[:-4] if url.endswith("/api") else url
+        body = json.dumps({"version": version, "tag": version, "commit": sha,
+                           "published_at": published_at, "commits": commits}).encode()
+        req = urllib.request.Request(
+            f"{base}/api/projects/{project}/releases", data=body, method="POST",
+            headers={"X-API-Key": key, "Content-Type": "application/json",
+                     "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout):
+            return None
+    except urllib.error.HTTPError as e:
+        return f"Graphban answered HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001 - recording must never fail the publish
+        return str(e)[:200] or type(e).__name__
+
+
+def record_published(repo: pathlib.Path, version: str, sha: str, *, git_run=None,
+                     record=None, now=None) -> None:
+    """Record a release that has just been published; say so, and how to rerun, if it fails."""
+    published_at = (now or (lambda: dt.datetime.now(dt.timezone.utc)))().isoformat()
+    try:
+        commits = release_commits(repo, version, sha, git_run=git_run)
+        why = (record or record_release_call)(version, sha, commits, published_at=published_at)
+    except Exception as e:  # noqa: BLE001
+        why = str(e)
+    if why is None:
+        print(f"recorded {version} with Graphban")
+        return
+    print(f"WARNING: {version} is published, but Graphban did not record it: {why}",
+          file=sys.stderr)
+    print(f"  record it later: python3 scripts/graphban_release.py record {version}",
+          file=sys.stderr)
+
+
+def cmd_record(repo: pathlib.Path, version: str, *, git_run=None, record=None) -> int:
+    """Record an already published release (the rerun of a failed record)."""
+    run = git_run or git
+    got = run(repo, "rev-parse", "--verify", f"refs/tags/{version}^{{commit}}", check=False)
+    if got.returncode != 0:
+        return _fail(f"no tag {version} here — git fetch --tags, then rerun")
+    sha = got.stdout.strip()
+    when = run(repo, "log", "-1", "--format=%cI", sha, check=False)
+    published = (when.stdout or "").strip() or dt.datetime.now(dt.timezone.utc).isoformat()
+    try:
+        commits = release_commits(repo, version, sha, git_run=run)
+    except RuntimeError as e:
+        return _fail(str(e))
+    why = (record or record_release_call)(version, sha, commits, published_at=published)
+    if why:
+        return _fail(f"Graphban did not record {version}: {why}")
+    print(f"recorded {version} with Graphban")
+    return 0
+
+
 def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 ref: str, out: pathlib.Path, fetch: bool, api_only: bool,
                 dry_run: bool, git_run=None, pack=pack_release, gh_run=gh,
@@ -1394,6 +1476,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
                          + (created.stderr or created.stdout).strip())
         print(f"published {version} at {short} as a Beta pre-release")
 
+    # Published from here: a record that fails must not undo or fail it (GRPH-3489).
+    record_published(repo, version, sha, git_run=run)
     check = gh_run(["release", "view", version,
                     "--json", "tagName,assets,isDraft,isPrerelease"])
     body = _gh_json(check) if check.returncode == 0 else None
@@ -3826,6 +3910,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("next", help="print the next YYYY.MM.N")
 
+    p_record = sub.add_parser(
+        "record", help="record an already published release with Graphban (rerun of a failed record)")
+    p_record.add_argument("version")
+
     p_patch = sub.add_parser(
         "patch",
         help="next patch of origin/stable: box YYYY.MM.N.P, or fleet/cli X.Y.Z.postN")
@@ -3976,6 +4064,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_v1_ready(repo, ref=args.ref, fetch=not args.no_fetch, now=time.time(),
                             named_logs=args.drain_log or None, line=args.line,
                             project=args.project)
+    if args.cmd == "record":
+        return cmd_record(repo, args.version)
     if args.cmd == "notes":
         return cmd_notes(
             repo, args.version or None,

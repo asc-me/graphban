@@ -2163,3 +2163,45 @@ def test_the_package_runbook_says_a_downgrade_commits_then_removes_a_running_chi
     assert "without salvaging its work" not in flat
     assert "A downgrade with no child running is safe" in flat
     assert "Drain first, then downgrade" in flat
+
+
+# ---- GRPH-3489: a published release is recorded with Graphban --------------------------
+
+def _fake_git(commits_out="c1\nc2\n", rc=0):
+    def run(repo, *args, check=True):
+        if args and args[0] == "rev-list":
+            return subprocess.CompletedProcess(args, rc, commits_out, "boom")
+        return subprocess.CompletedProcess(args, 0, "", "")
+    return run
+
+
+def test_record_published_sends_the_release_commits(capsys):
+    sent = {}
+
+    def record(version, sha, commits, *, published_at):
+        sent.update(version=version, sha=sha, commits=commits, at=published_at)
+        return None
+
+    rel.record_published(REPO, "2026.10.4", "f" * 40, git_run=_fake_git(), record=record)
+    assert sent["commits"] == ["c1", "c2"] and sent["sha"] == "f" * 40
+    assert "recorded 2026.10.4" in capsys.readouterr().out
+
+
+def test_a_failed_record_warns_and_says_how_to_rerun_without_raising(capsys):
+    rel.record_published(REPO, "2026.10.4", "f" * 40, git_run=_fake_git(),
+                         record=lambda *a, **k: "Graphban answered HTTP 500")
+    err = capsys.readouterr().err
+    assert "is published, but Graphban did not record it: Graphban answered HTTP 500" in err
+    assert "graphban_release.py record 2026.10.4" in err
+
+
+def test_a_git_failure_listing_commits_is_also_only_a_warning(capsys):
+    rel.record_published(REPO, "2026.10.4", "f" * 40, git_run=_fake_git(rc=1),
+                         record=lambda *a, **k: None)
+    assert "did not record it" in capsys.readouterr().err
+
+
+def test_record_call_without_a_server_returns_a_reason_not_an_exception():
+    why = rel.record_release_call("1", "a" * 40, [], published_at="2026-01-01T00:00:00Z",
+                                  config=lambda: ("", ""))
+    assert why and "URL" in why

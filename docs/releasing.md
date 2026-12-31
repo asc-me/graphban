@@ -88,6 +88,32 @@ The refusal is not fussiness. A version number on PyPI **can never be reused**: 
 published once is published forever, and the only remedy is another number. Everything the
 workflow does before uploading exists to make that impossible.
 
+## Recording a release with Graphban
+
+`publish` records each release it publishes (GRPH-3489): after the GitHub Release exists it sends
+the version, tag, commit, publish time and the commits in the release (`git rev-list <previous
+tag>..<tag>`) to Graphban. "Released" means published; it does not mean an install runs it. A
+task is in a release when its merge commit is in that list. A merged task with no merge commit on
+record reads `unknown`, never unreleased or released by a guess.
+
+If recording fails the release stays published. The command prints a warning and
+`python3 scripts/graphban_release.py record <version>` to run it again; repeating a record for the
+same version never makes a second release.
+
+Another project's release tool uses the same call. The caller sends the commit list, so a private
+repository or a Graphban server with no access to it still records correctly:
+
+```bash
+curl -X POST "$GRAPHBAN_URL/api/projects/$PROJECT_ID/releases" \
+  -H "X-API-Key: $GRAPHBAN_API_KEY" -H "Content-Type: application/json" \
+  -d "{\"version\": \"1.4.0\", \"tag\": \"v1.4.0\", \"commit\": \"$(git rev-parse v1.4.0^{commit})\",
+       \"published_at\": \"$(date -u +%FT%TZ)\",
+       \"commits\": $(git rev-list v1.3.0..v1.4.0 | jq -R . | jq -s .)}"
+```
+
+The key needs the `write` scope on that project. Read the result with
+`GET /api/projects/$PROJECT_ID/releases/1.4.0` and `GET /api/projects/$PROJECT_ID/release-tasks`.
+
 ## Roll out a new gbfleet: one canary host first
 
 Publishing is not the end of a fleet release. After the PyPI check — `pip index versions
