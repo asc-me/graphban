@@ -2300,6 +2300,23 @@ def test_ci_audit_measures_before_it_recommends(tmp_path):
     assert any(n.endswith("skills/graphban-ci-audit/SKILL.md") for n in names), names[:20]
 
 
+def test_branching_measures_first_and_changes_nothing_without_a_yes(tmp_path):
+    """GRPH-3595: the skill recommends from measurements, may recommend no change, and never
+    deletes a branch or changes a merge rule by itself."""
+    body = _skill_body("graphban-branching")
+    assert ("It changes no merge rule, required check or branch without a person's yes."
+            in body)
+    assert "A number you could not read is unknown, not zero." in body
+    assert "is not a branching problem" in body
+    assert '"Keep what you have" is a full answer' in body
+    assert "ask before you delete" in body
+    assert "It may be the only copy of the work." in body
+    assert "`graphban-ci-audit`" in body and "`graphban-ship`" in body
+    assert "graphban-branching" in setup_mod.shipped_slugs()
+    names = _built_wheel_names(tmp_path)
+    assert any(n.endswith("skills/graphban-branching/SKILL.md") for n in names), names[:20]
+
+
 def test_graphban_work_names_the_lease_the_graph_and_prove():
     """The work skill must warn that a silent long command drops the lease, send
     changed paths to describe_code, call a receipt a test line, and hand
