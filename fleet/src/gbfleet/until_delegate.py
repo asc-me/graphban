@@ -3011,9 +3011,12 @@ def _refusal_print(details: dict) -> str:
     """
     brief = details.get("brief") if isinstance(details.get("brief"), dict) else {}
     reach = brief.get("reach") if isinstance(brief.get("reach"), dict) else {}
+    ack = details.get("reach_ack") if isinstance(details.get("reach_ack"), dict) else None
     return json.dumps(
         [str(details.get("title") or ""), str(details.get("description") or ""),
-         reach.get("value"), reach.get("signals") or []],
+         reach.get("value"), reach.get("signals") or [],
+         # GRPH-3484. A planner's acknowledgement is a change the drain must see.
+         [ack.get("by"), ack.get("reason")] if ack else None],
         sort_keys=True, default=str,
     )
 

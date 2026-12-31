@@ -92,7 +92,8 @@ def test_item_record_carries_question_behind_the_gate(db, monkeypatch):
     pid = wait.project_id
     mine = lambda recs: next(r["body"] for r in recs if r["type"] == "item" and r["id"] == wait.key)
     assert "question" not in mine(payload.backfill(db, pid))
-    monkeypatch.setattr(payload, "triage_allowed", lambda _db, _pid: True)
+    monkeypatch.setattr(payload, "triage_facts_allowed", lambda _db, _pid: True)
+    monkeypatch.setattr(payload, "holders_allowed", lambda _db, _pid: True)
     recs = payload.backfill(db, pid)
     assert mine(recs)["question"]["version"] == _v(db, wait)
     assert payload.entity_hashes(db, pid) == [(r["type"], r["id"], r["hash"]) for r in recs]
