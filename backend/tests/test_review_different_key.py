@@ -45,14 +45,21 @@ def test_at_enforce_two_seats_on_one_key_are_refused_at_claim_and_sign_off(
     item_id = _built_by(client, key, w)
     _set_rule(db, proj, "enforce")
 
-    assert _ok(client, key, "claim_review", {"agent_id": r})["claimed"] is False
+    claimed = _ok(client, key, "claim_review", {"agent_id": r})
+    assert claimed["claimed"] is False
+    withheld = " ".join(w["reason"] for w in claimed["withheld"]) + " " + claimed["reason"]
+    assert fleet.REVIEW_KEY_REFUSAL in withheld
+    assert "Redeem your own enrolment seat" not in withheld
     out = _rpc(client, key, "sign_off", {"id": item_id, "agent_id": r})
-    assert "different API key" in str(out)
+    text = str(out)
+    assert fleet.REVIEW_KEY_REFUSAL in text
+    assert "Redeem your own enrolment seat" not in text
+    assert "capabilities.instance" not in text
 
 
 def test_at_enforce_a_reviewer_on_a_different_key_is_accepted(client, auth, key, proj, db):
     w, _ = _two_seats_one_key(client, key, db, proj)
-    _built_by(client, key, w)
+    item_id = _built_by(client, key, w)
     _set_rule(db, proj, "enforce")
     other = _other_key(client, auth, proj)
     _, code = _seat(db, proj, "worker", review_only=True)
@@ -61,6 +68,9 @@ def test_at_enforce_a_reviewer_on_a_different_key_is_accepted(client, auth, key,
 
     assert _ok(client, other["plaintext"], "claim_review",
               {"agent_id": r["agent_id"]})["claimed"] is True
+    signed = _ok(client, other["plaintext"], "sign_off",
+                 {"id": item_id, "agent_id": r["agent_id"]})
+    assert signed["status"] == "done"
 
 
 def test_at_enforce_the_renewed_form_of_the_builders_key_is_the_same_key(

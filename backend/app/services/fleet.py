@@ -2720,6 +2720,12 @@ def _author_key_ids(db: Session, author: str) -> set[str]:
     return {agent.api_key_id} if agent is not None and agent.api_key_id else set()
 
 
+def key_rule_blocks(db: Session, key_id: str | None, item: Item) -> bool:
+    """True when `enforce` refuses this key because it shares an author's key (or a renewal)."""
+    return (review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE
+            and shares_author_key(db, key_id, item) is not None)
+
+
 def shares_author_key(db: Session, key_id: str | None, item: Item) -> str | None:
     """The first author of `item` whose key is `key_id` or its renewed form, else None."""
     if not key_id:
@@ -3298,12 +3304,14 @@ def review_withholding(db: Session, it: Item, *, agent_id: str, me: Agent | None
     # credential that sent the item without claiming it (GRPH-848). Same rule `sign_off`
     # applies, so a reviewer is never leased an item it will then be refused.
     if me is not None and (dep := dependent_author(db, me, it)):
+        # At enforce the key rule is the refusal: seats and declarations no longer
+        # make a reviewer independent, so the old remedies would be wrong advice.
+        if key_rule_blocks(db, me.api_key_id, it):
+            return WITHHELD_NOT_INDEPENDENT, REVIEW_KEY_REFUSAL
         whose = "its builder" if dep == it.built_by else "a requester of its review,"
         return WITHHELD_NOT_INDEPENDENT, (
             f"you are not independent of {whose} {dep}: "
-            "same credential and session, or one call tree"
-            + (f". {REVIEW_KEY_REFUSAL}"
-               if review_key_rule(db, it.project_id) == REVIEW_KEY_ENFORCE else ""))
+            "same credential and session, or one call tree")
     # GRPH-754: and its branch is actually READABLE. An item goes to `review` when the child
     # says so, but the branch is published when its supervisor reaps it a few seconds later —
     # and a reviewer handed the item inside that window fetches a 404 and bounces work that is
@@ -5466,6 +5474,14 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # check above: a single gate keyed on a query is one refactor away from being keyed on
     # something weaker, and the failure would be silent.
     if not indep and not danger:
+        me = db.get(Agent, agent_id)
+        reviewer_key = (me.api_key_id if me is not None
+                        else getattr(api_key, "id", None))
+        # Part 4: a key-rule refusal names the rule and how to get a review key.
+        # Seats and declarations no longer make a reviewer independent at enforce,
+        # so those remedies stay on the advise path only.
+        if key_rule_blocks(db, reviewer_key, item):
+            raise SelfReview(REVIEW_KEY_REFUSAL)
         if is_credential(agent_id):
             # The unidentified caller. Named separately because the fix is different: there is
             # no instance to distinguish and no seat to redeem — the caller has to say who it
@@ -5481,8 +5497,6 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             f"credential and one session — so signing off {item.key} would be self-review "
             "with extra steps. Redeem your own enrolment seat at register_agent, or declare "
             "a distinct capabilities.instance, or use a per-role credential"
-            + (f". {REVIEW_KEY_REFUSAL}"
-               if review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE else "")
         )
     # GRPH-3051. An outside review whose pull request moved on during the review: the verdict
     # is saved on the item, nothing is posted, and the item waits for a review of the new head.
