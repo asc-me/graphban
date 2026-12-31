@@ -242,15 +242,19 @@ def test_the_drain_pass_that_clears_a_stale_blocker_leaves_a_task_with_no_type_i
         assert (older.status, older.blocker, older.kind) == ("next", "", "")
 
 
-def test_migration_0364_marks_the_tasks_past_backlog_and_no_others():
-    """Run 0364's own upgrade() against rows in every status. The mark goes on what was past
-    backlog; no type is filled in; a row inserted afterwards has no mark."""
-    path = (Path(__file__).resolve().parents[1] / "alembic" / "versions"
-            / "0364_item_kind_exempt.py")
-    spec = importlib.util.spec_from_file_location("mig_0364", path)
+def test_the_kind_exempt_migration_marks_the_tasks_past_backlog_and_no_others():
+    """Run the migration's own upgrade() against rows in every status. The mark goes on what
+    was past backlog; no type is filled in; a row inserted afterwards has no mark.
+
+    The file is found by name, not number: trunk has taken this migration's number three
+    times, and each renumber is a rename plus the two revision lines."""
+    versions = Path(__file__).resolve().parents[1] / "alembic" / "versions"
+    [path] = versions.glob("*_item_kind_exempt.py")
+    spec = importlib.util.spec_from_file_location("mig_item_kind_exempt", path)
     mig = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mig)
-    assert mig.down_revision == "0357"
+    assert mig.revision == path.name[:4]
+    assert int(mig.down_revision) == int(mig.revision) - 1
 
     engine = sa.create_engine("sqlite://")
     statuses = ["backlog", "next", "in_progress", "review", "done", "blocked"]
