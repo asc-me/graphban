@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import event, select
 
-from app.models import Agent, Event, Project, User
+from app.models import Agent, BenchRun, Event, Project, User
 from app.services import items as items_svc
 from app.services import projects as proj_svc
 
@@ -195,3 +195,38 @@ def test_the_statement_count_does_not_grow_with_items_or_projects(client, db):
     big = len(_selects(db, lambda: rows.extend(proj_svc.project_summaries(db, [a, b]))))
     assert _row(rows, a)["item_count"] == 13 and _row(rows, b)["item_count"] == 12
     assert big == small
+
+
+def _bench_run(db, source_id, created_id):
+    db.add(BenchRun(id=f"br_{created_id}", source_project_id=source_id, project_id=created_id,
+                    vendor="v", model="m", suite_id="s", suite_version="1"))
+    db.commit()
+
+
+def test_is_benchmark_is_the_run_record_not_the_name(client, auth, db):
+    source = _project(db, "Source", "SRC")
+    made = _project(db, "Anything at all", "ANY")
+    notes = _project(db, "bench notes", "BNT")
+    _bench_run(db, source.id, made.id)
+
+    for path in ("/api/projects", "/api/projects/summaries"):
+        rows = client.get(path, headers=auth).json()
+        assert _row(rows, made.id)["is_benchmark"] is True, path
+        assert _row(rows, notes.id)["is_benchmark"] is False, path
+        assert _row(rows, source.id)["is_benchmark"] is False, path
+
+    # A write that answers with the same shape says the same thing.
+    r = client.patch(f"/api/projects/{made.id}", json={"description": "d"}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["is_benchmark"] is True
+
+
+def test_the_project_list_statement_count_does_not_grow_with_projects(client, auth, db):
+    source = _project(db, "Source", "SRC").id
+    one = _project(db, "One", "ONE").id
+    _bench_run(db, source, one)
+    listing = lambda: client.get("/api/projects", headers=auth)  # noqa: E731
+    small = len(_selects(db, listing))
+    for i in range(5):
+        _bench_run(db, source, _project(db, f"More {i}", f"MR{i}").id)
+    assert len(_selects(db, listing)) == small
