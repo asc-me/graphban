@@ -10,6 +10,7 @@ const NOTICE_WORD: Record<AlertRow["kind"], string> = {
   response_needed: "Needs a person",
   drain_drained: "Drain drained",
   drain_stalled: "Drain stalled",
+  drain_waiting: "Model limit",
   drain_stuck: "Drain stuck",
   watcher_cap: "Watcher cap",
   watcher_refused: "Watcher refused",
@@ -40,7 +41,7 @@ const WATCHER_KINDS = new Set<AlertRow["kind"]>([
   "watcher_notice", "watcher_cap", "watcher_refused",
 ]);
 const DRAIN_KINDS = new Set<AlertRow["kind"]>([
-  "drain_drained", "drain_stalled", "drain_stuck",
+  "drain_drained", "drain_stalled", "drain_waiting", "drain_stuck",
 ]);
 /** Real watcher titles are `watcher <name> <verb> <subject>` (fleet.py `_post_watcher_notice`). */
 const WATCHER_TITLE = /^watcher\s+(\S+)(?:\s+(started work on|finished \(idle\) on|is stuck on))?/;

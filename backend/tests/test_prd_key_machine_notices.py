@@ -6,11 +6,15 @@ through on that field only; any other value there is still held to the key's own
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from app.models import Alert
 from app.security import authz
+from app.services import keys, push, runs
 from tests.test_api_key_prd_scope import (  # noqa: F401  (fixtures)
     _item, db, other_proj, proj,
 )
@@ -103,18 +107,66 @@ def _open_item_words(source: str) -> set[str]:
     return found - {""}
 
 
-#: GRPH-3536: `notify_worktree_unavailable` falls back to "?" when a spawn has no ticket.
-#: A PRD-limited key is still refused that notice; the fix belongs in the fleet client.
-KNOWN_REFUSED = {"?"}
-
-
 def test_the_client_sends_no_fixed_word_the_server_does_not_hold():
     found = set().union(*(_open_item_words(p.read_text(encoding="utf-8"))
                           for p in FLEET_SRC.rglob("*.py")))
     assert WORDS <= found, f"the scan no longer sees the words: {found}"
-    assert found - WORDS - KNOWN_REFUSED == set()
+    assert found - WORDS == set()
 
 
 def test_the_scan_sees_a_new_word():
     src = 'open_items = [{"item": i, "reason": r} for i in sorted(x) or ["disk"]]'
     assert _open_item_words(src) == {"disk"}
+
+
+@pytest.fixture
+def planner(client, two_drains, monkeypatch):
+    """Send the client's actual payload through the PRD-limited REST route."""
+    monkeypatch.syspath_prepend(str(FLEET_SRC.parent))
+
+    def post_drain_notice(**payload):
+        r = _post(client, two_drains, **payload)
+        assert r.status_code == 200, r.text
+        result = r.json()
+        assert result["changed"] is True and result["alerts"] > 0, r.text
+        return result
+
+    return SimpleNamespace(post_drain_notice=post_drain_notice)
+
+
+def test_no_ticket_worktree_failure_raises_a_stall(planner, two_drains, db):
+    from gbfleet import until_notices
+
+    notice = until_notices.notify_worktree_unavailable(
+        planner, item="", path="/x", prd=two_drains["own"])
+    assert notice["outcome"] == "stalled"
+    alert = db.query(Alert).filter(Alert.cleared_at.is_(None)).one()
+    assert alert.kind == "drain_stalled"
+    assert "no worktree: /x" in alert.body
+
+
+def test_no_ticket_model_hold_alerts_without_closing_the_run(planner, two_drains, db):
+    from gbfleet import until_delegate
+
+    prd = two_drains["own"]
+    run = runs.open_for_seat(
+        db, project_id=two_drains["proj"], wave="own", minted_by=two_drains["planner"],
+        issued_by=None, prd_id=keys.resolve_prd(db, prd), line_id=None)
+    db.commit()
+    hooks = []
+    hold = SimpleNamespace(display="some-model", adapter="claude", reset_at=None, reset_text="")
+    until_delegate.notify_model_limited(
+        planner, None, prd, hold, item="", on_notice=hooks.append)
+
+    db.refresh(run)
+    assert run.closed_at is None and run.outcome is None
+    [notice] = hooks
+    assert notice["outcome"] == "waiting"
+    alert = db.query(Alert).filter(Alert.cleared_at.is_(None)).one()
+    assert alert.kind == "drain_waiting"
+    assert alert.title == f"{prd} waiting on a model limit"
+    assert "some-model" in notice["reason"]
+    assert notice["reason"] in alert.body
+    payload = json.loads(push._payload(db, alert))
+    assert payload["title"] == alert.title
+    assert "stalled" not in payload["title"]
