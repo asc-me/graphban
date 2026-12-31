@@ -345,6 +345,8 @@ function ProjectSyncRow({
     run(() => api.putProjectSync(row.project_id, levelBody(level)), "Could not save the sync level.");
   const savePermission = (cloud_permission: string) =>
     run(() => api.putProjectSync(row.project_id, { cloud_permission }), "Could not save the permission.");
+  const saveSharing = (share_details: boolean) =>
+    run(() => api.putProjectSync(row.project_id, { share_details }), "Could not save the sharing setting.");
   const retry = () => run(() => api.retryParked(row.project_id), "Could not retry the parked rows.");
 
   // Digests sends to a cloud project that already exists; it never creates one.
@@ -414,6 +416,41 @@ function ProjectSyncRow({
           ))}
         </select>
       </label>
+      <div className="space-y-1" data-testid="share-details">
+        <label className="flex items-center gap-2 text-small">
+          <input
+            type="checkbox"
+            role="switch"
+            aria-label={`Share host names and recommendations with the console for ${name}`}
+            checked={row.share_details === true}
+            disabled={readOnly || busy}
+            onChange={(e) => void saveSharing(e.target.checked)}
+          />
+          Share host names and recommendations with the console
+        </label>
+        <p className="text-small text-faint">
+          It sends the machine names agents run on, recommendations and the arbiter&apos;s status.
+          Anyone who can open the project on the console will see them. Turning it off deletes
+          what the console already has from this server.
+        </p>
+        {readOnly && (
+          <p className="text-small text-faint" data-testid="share-details-readonly">
+            Only a server admin can change this.
+          </p>
+        )}
+        {row.effective_sync !== "full" && (
+          <p className="text-small text-st-review" data-testid="share-details-not-full">
+            This project is not on full sync, so nothing is sent whatever this switch says. Full
+            sync needs both this server and the console to choose it.
+          </p>
+        )}
+        {row.share_details_unconfirmed && (
+          <p className="text-small text-st-review" data-testid="share-details-unconfirmed">
+            The console hasn&apos;t confirmed it deleted what it had. This server tries again on
+            each sync.
+          </p>
+        )}
+      </div>
       {moving && fill && (
         <div className="flex flex-col gap-1" data-testid="backfill-progress">
           <SyncProgressBar fraction={fill.fraction} parked={waiting} label={`${name} sent`} />

@@ -261,3 +261,14 @@ registered. After an upgrade `_resume` queues the items whose body hash changed,
 
 The Live snapshot has no sender today and none is built here. When it is built, its labels
 must use `short_agent_label`.
+
+## The sharing switch in Settings (GRPH-3448)
+
+Each project's row in Settings, cloud sync, has "Share host names and recommendations with the
+console". It saves through `PUT /api/sync/projects/{id}` with `share_details` (box admin); a
+refused save shows why and the switch stays on the stored value. A person who is not an admin
+sees the value and a disabled control with the reason. While `effective_sync` is not `full` the
+row says nothing is sent whatever the switch says. `GET /api/sync/projects` returns
+`share_details_unconfirmed` on each project: sharing is off here but `reported_detail_sharing`
+is still `on`, so the console has not confirmed deleting. The row then shows that the server
+tries again on each sync; a project that never shared reads `false`.

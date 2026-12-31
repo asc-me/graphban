@@ -489,3 +489,21 @@ def test_a_request_that_dies_after_the_console_201_finishes_on_retry(client, aut
         assert check.get(SyncProject, "web").cloud_project_id == cloud_id
     # The background seed ran after the retry's response.
     assert _outbox_count("web") >= 1
+
+
+def test_unconfirmed_sharing_off_is_returned_with_the_project_row(client, auth, db, monkeypatch):
+    """GRPH-3448: off here while the console last stored `on` is unconfirmed; a project that
+    never shared, and one the console confirmed off, are not."""
+    _link(db)
+    _stub_console(monkeypatch)
+    for pid, shared, reported in (
+        ("core", False, "on"), ("web", False, None), ("infra", False, "off"),
+    ):
+        db.add(SyncProject(
+            local_project_id=pid, cloud_project_id=f"cloud-{pid}", sync_level="sync",
+            share_details=shared, reported_detail_sharing=reported))
+    db.commit()
+    body = client.get("/api/sync/projects", headers=auth).json()
+    got = {r["project_id"]: r["share_details_unconfirmed"] for r in body["local"]
+           if r["project_id"] in ("core", "web", "infra")}
+    assert got == {"core": True, "web": False, "infra": False}

@@ -1931,6 +1931,12 @@ export interface LocalSyncProject {
   last_push_at: string | null;
   /** `unknown` is a real result. It is not a success. */
   last_push_result: "ok" | "refused" | "unknown" | null;
+  /** GRPH-3448: the sharing setting (host names, recommendations, arbiter status). */
+  share_details?: boolean;
+  /** Sharing is off here but the console last stored `on`: it has not confirmed deleting. */
+  share_details_unconfirmed?: boolean;
+  /** What is sent: `full` only when this server and the console both chose full sync. */
+  effective_sync?: "full" | "summaries" | null;
 }
 
 export interface SyncBudget {
