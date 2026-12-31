@@ -176,6 +176,20 @@ it("does not read a failed links load, or a reply with no list, as no links", as
   expect(screen.queryByText("This project has no links.")).toBeNull();
 });
 
+it("shows a waiting request as waiting for the owner, not as no live links (GRPH-3496)", async () => {
+  const waiting = row({
+    id: "pjl_wait", direction: "out", to_project_id: "other",
+    consent: "requested",
+    filing: "the link from core to other is waiting for the owner of other",
+  });
+  projectLinks.mockResolvedValue({ results: [waiting] });
+  renderCard();
+  const card = await screen.findByTestId("linked-projects-card");
+  expect(await within(card).findByRole("listitem", { name: "outgoing Other (OTHR)" })).toBeInTheDocument();
+  expect(within(card).getByTestId("link-waiting")).toHaveTextContent("waiting for the owner");
+  expect(within(card).queryByText("This project has no live links.")).toBeNull();
+});
+
 it("mounts the card from project home and opens the settings dialog, not a second create path", () => {
   const card = readFileSync(join(__dirname, "LinkedProjectsCard.tsx"), "utf8");
   const home = readFileSync(join(__dirname, "../projecthome/ProjectHome.tsx"), "utf8");

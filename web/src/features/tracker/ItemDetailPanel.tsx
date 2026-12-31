@@ -12,7 +12,7 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { errorDetail } from "@/lib/errors";
 import { Markdown } from "@/lib/markdown";
 import { CHECK_COLOR, PR_STATE_COLOR } from "@/lib/meta";
-import { useItem, useItems, useLinks, useShards, useUpdateItem } from "@/lib/queries";
+import { useItem, useItems, useLinks, useProjectAreas, useShards, useUpdateItem } from "@/lib/queries";
 import type { Fidelity, FiledFrom, Item, ItemKind, Reach, Status } from "@/lib/types";
 
 import { BlockPieces, isBlock } from "./BlockPieces";
@@ -70,6 +70,10 @@ export function ItemDetailPanel({
     );
   };
   const setReach = (r: Reach) => updateItem.mutate({ id: item.id, body: { reach: r } });
+  const projectAreas = useProjectAreas(item.project_id);
+  const areaNames = (projectAreas.data?.areas ?? []).map((a) => a.name);
+  // "" clears; either way it is a choice, so a later touchpoint change keeps it (GRPH-3486).
+  const setArea = (a: string) => updateItem.mutate({ id: item.id, body: { area: a } });
 
   // A blocker may live in another project (GRPH-1063): its status rides on the link, since
   // `allItems` holds only this project's. One the viewer cannot read has no status and counts
@@ -344,6 +348,23 @@ export function ItemDetailPanel({
                   </div>
                 ))}
               </div>
+            </Section>
+          )}
+
+          {(areaNames.length > 0 || item.area) && (
+            <Section label="Area">
+              <select
+                aria-label="Area"
+                value={item.area ?? ""}
+                onChange={(e) => setArea(e.target.value)}
+                className="h-8 rounded border border-border bg-transparent px-2 text-body"
+              >
+                <option value="">No area</option>
+                {item.area && !areaNames.includes(item.area) && <option value={item.area}>{item.area}</option>}
+                {areaNames.map((n) => (
+                  <option key={n} value={n}>{n}</option>
+                ))}
+              </select>
             </Section>
           )}
 

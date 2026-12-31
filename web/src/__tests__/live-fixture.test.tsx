@@ -1,0 +1,62 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { LiveView } from "@/features/live/LiveView";
+import { LIVE_FIXTURE_ROOMS, liveFixtureFetch } from "@/features/live/liveFixture";
+import { roomTickets, ticketStatusState } from "@/features/live/liveUtils";
+import { ProjectProvider } from "@/features/ProjectContext";
+
+/** GRPH-3512 (PRD GRPH-P164 "Design reference"): the fixture fills the real Live page. */
+
+const tickets = LIVE_FIXTURE_ROOMS.rooms.flatMap((r) => roomTickets(r.board, r.unheld));
+
+describe("Live fixture (GRPH-3512)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn(liveFixtureFetch));
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("renders three rooms with every ticket on the real page", async () => {
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/live"]}>
+          <ProjectProvider>
+            <LiveView />
+          </ProjectProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    for (const room of LIVE_FIXTURE_ROOMS.rooms) {
+      const el = within(await screen.findByRole("region", { name: `Room ${room.name}` }));
+      const drawn = el.getAllByTestId("room-ticket").map((t) => t.getAttribute("data-ticket"));
+      expect(drawn.sort()).toEqual(roomTickets(room.board, room.unheld).map((t) => t.id).sort());
+    }
+    expect(screen.getAllByTestId("live-room")).toHaveLength(3);
+    // The alert the needs-a-person ticket raised.
+    await waitFor(() => expect(screen.getByTestId("live-alert")).toHaveAttribute("data-project", "web"));
+  });
+
+  it("holds one ticket at each stage but Release", () => {
+    const stages = new Set(tickets.map((t) => t.stage));
+    expect([...stages].sort()).toEqual(["build", "learn", "merge", "plan", "review", "spec"]);
+  });
+
+  it("lists no unheld ticket the rooms read would not send (GRPH-3539)", () => {
+    const statuses = LIVE_FIXTURE_ROOMS.rooms.flatMap((r) => (r.unheld?.tickets ?? []).map((t) => t.status));
+    expect(statuses.length).toBeGreaterThan(0);
+    for (const status of statuses) expect(["next", "in_progress", "review", "blocked"]).toContain(status);
+  });
+
+  it("holds each special state the PRD section lists", () => {
+    const states = tickets.map(ticketStatusState);
+    expect(states).toContain("blocked_needs_you");
+    expect(states).toContain("blocked_unstick");
+    expect(states).toContain("escalated");
+    expect(tickets.some((t) => t.bounces === 2)).toBe(true);
+    expect(tickets.some((t) => t.stage === "review" && t.builder !== null && t.reviewer === null)).toBe(true);
+  });
+});

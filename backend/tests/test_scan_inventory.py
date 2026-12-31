@@ -122,7 +122,7 @@ def test_the_pushed_body_carries_only_the_two_totals(client, auth, db, head):
     key = _key(client, auth)
     _complete(client, key, "h1", [LICENSED, UNLICENSED, {**UNLICENSED, "version": "1.4.0"}])
     box_push._read_receipt(type("R", (), {"json": lambda self: {
-        "capabilities": ["scan_inventory"]}})())
+        "capabilities": ["scan_inventory"]}})(), db)
     doc = pub.build_report(db, "core", head_sha="h1")
     inv = doc["health"]["repository"]["categories"]["inventory"]
     assert inv["counts"] == {"components": 3, "no_licence": 2}
@@ -275,7 +275,7 @@ def test_a_failed_or_never_made_download_changes_neither_the_record_nor_the_push
     key = _key(client, auth)
     _complete(client, key, "h1", [LICENSED, UNLICENSED])
     box_push._read_receipt(type("R", (), {"json": lambda self: {
-        "capabilities": ["scan_inventory"]}})())
+        "capabilities": ["scan_inventory"]}})(), db)
     strip = lambda d: {k: v for k, v in d["health"]["repository"].items()}  # noqa: E731
     before_rows = _rows(db)
     before = strip(pub.build_report(db, "core", head_sha="h1"))
@@ -288,7 +288,7 @@ def test_a_failed_or_never_made_download_changes_neither_the_record_nor_the_push
 
 def _inv(db, head_sha="h1"):
     box_push._read_receipt(type("R", (), {"json": lambda self: {
-        "capabilities": ["scan_inventory"]}})())
+        "capabilities": ["scan_inventory"]}})(), db)
     return pub.build_report(db, "core", head_sha=head_sha)["health"]["repository"]["categories"][
         "inventory"]
 

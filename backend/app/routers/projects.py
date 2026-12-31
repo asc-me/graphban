@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 from app import tagging
 from app.config import settings
@@ -15,12 +15,13 @@ from app.db import get_db
 from app.errors import NotFound, Refused, Validation
 from app.models import ApiKey, Membership, Project, ProjectLink, User
 from app.schemas import (
-    GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
+    AreasWrite, GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
     ProjectSummaryOut, ProjectUpdate, UserOut,
 )
 from app.security import authz
 from app.security.apikey import is_api_key
 from app.security.deps import get_agent_key, get_current_user
+from app.services import areas as areas_svc
 from app.services import audit_export as audit_export_svc
 from app.services import code_sync
 from app.services import events as events_svc
@@ -82,7 +83,8 @@ def list_projects(include_archived: bool = False, db: Session = Depends(get_db),
     """Every project this user can read. An archived one (GRPH-1955) is left out unless
     `include_archived`; it is still readable by id, and its row carries `archived_at`."""
     readable = set(authz.readable_project_ids(db, user.id))
-    rows = db.scalars(select(Project).order_by(Project.name)).all()
+    rows = db.scalars(select(Project).options(undefer(Project.is_benchmark))
+                      .order_by(Project.name)).all()
     return [p for p in rows if p.id in readable
             and (include_archived or p.archived_at is None)]
 
@@ -153,6 +155,8 @@ def create_project_link(
     if created:
         events_svc.record_project_link(
             db, link, surface="rest", user=user,
+            action=("request_project_link" if link.consent == "requested"
+                    else "create_project_link"),
             project_ids=(link.from_project_id, link.to_project_id),
         )
     return JSONResponse(payload, status_code=201 if created else 200)
@@ -206,7 +210,14 @@ def list_project_links(
     authz.require_readable(db, user.id, project_id)
     if db.get(Project, project_id) is None:
         raise HTTPException(404, "project not found")
-    return {"results": project_links_svc.list_touching(db, project_id)}
+    rows = project_links_svc.list_touching(db, project_id)
+    # Only the signed-in owner of the linked project answers a request (GRPH-3496).
+    owner = authz.project_role(db, user.id, project_id) == "owner"
+    for row in rows:
+        row["can_answer"] = bool(
+            owner and row["direction"] == "in" and row["consent"] == "requested"
+            and row["removed_at"] is None)
+    return {"results": rows}
 
 
 @router.patch("/{project_id}", response_model=ProjectOut)
@@ -746,6 +757,31 @@ def patch_gitops(project_id: str, body: GitopsPatch, db: Session = Depends(get_d
     return gitops.fill_writable(view, db, user.id)
 
 
+@router.get("/{project_id}/areas")
+def get_areas(project_id: str, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """The project's area list (GRPH-3486); empty when it has none."""
+    authz.require_readable(db, user.id, project_id)
+    return {"areas": [areas_svc.view(a) for a in areas_svc.list_areas(db, project_id)]}
+
+
+@router.put("/{project_id}/areas")
+def put_areas(project_id: str, body: AreasWrite, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """Replace the area list. Tasks keep an area that is no longer listed."""
+    authz.require_writable(db, user.id, project_id)
+    try:
+        rows = areas_svc.replace_areas(db, project_id, [a.model_dump() for a in body.areas])
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    events_svc.record_user(
+        db, user, action="update_areas", target_type="project", target_id=project_id,
+        project_id=project_id, meta={"count": len(rows)},
+    )
+    return {"areas": [areas_svc.view(a) for a in rows]}
+
+
 @router.get("/{project_id}/members", response_model=list[MemberOut])
 def list_members(project_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     authz.require_readable(db, user.id, project_id)
@@ -811,6 +847,47 @@ def _link_for_person(db: Session, user: User, link_id: str) -> ProjectLink:
 class ContractIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     body: str
+
+
+def _decide_link(db: Session, user: User, link_id: str, accept: bool):
+    """Only a signed-in person who owns the linked project answers (GRPH-3496).
+
+    A person who cannot read either end gets 404. An admin, a writer or the owner of
+    the asking project gets 403. API keys never reach this route: it takes a person's
+    sign-in only.
+    """
+    link = _link_for_person(db, user, link_id)
+    if authz.project_role(db, user.id, link.to_project_id) != "owner":
+        raise HTTPException(403, "only the owner of the linked project can answer a link request")
+    if link.removed_at is not None or link.consent != "requested":
+        raise HTTPException(409, project_links_svc.filing_state(link))
+    if project_links_svc.decide(db, link, user_id=user.id, accept=accept):
+        events_svc.record_project_link(
+            db, link, surface="rest", user=user,
+            action="accept_project_link" if accept else "decline_project_link",
+            project_ids=(link.from_project_id, link.to_project_id),
+        )
+    return project_links_svc.as_dict(link)
+
+
+@links_router.post("/{link_id}/accept")
+def accept_project_link(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The owner of the linked project agrees to a request; the link goes live."""
+    return _decide_link(db, user, link_id, True)
+
+
+@links_router.post("/{link_id}/decline")
+def decline_project_link(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The owner of the linked project declines; the asker may ask again after 7 days."""
+    return _decide_link(db, user, link_id, False)
 
 
 @links_router.get("/{link_id}/contract")

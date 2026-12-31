@@ -206,6 +206,9 @@ def pytest_configure(config):
     _kind_gate_marker(config)
     config.addinivalue_line(
         "markers", "outside_review_switch: run `review.outside_review` as production does (off)")
+    config.addinivalue_line(
+        "markers", "link_consent: ask for a project link as production does (a request waits "
+                   "for the linked project's owner, GRPH-3496)")
 
 
 def _kind_gate_marker(config):
@@ -326,6 +329,18 @@ def _no_serve_loop_on_a_closed_socket():
     if left:
         stubserver.stop(left)
         pytest.fail(stubserver.describe(left), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _project_links_agreed(request, monkeypatch):
+    # GRPH-3496: a link made by a key is a request until the linked project's owner agrees.
+    # Tests about what a live link allows make theirs live at once; `@pytest.mark.link_consent`
+    # runs the real rule.
+    if request.node.get_closest_marker("link_consent"):
+        return
+    from app.services import project_links
+
+    monkeypatch.setattr(project_links, "_owns", lambda db, user_id, project_id: True)
 
 
 @pytest.fixture(autouse=True)

@@ -519,7 +519,12 @@ def arrange(planner, got: dict, scopes: list[Scope], *, ours: set[str] | None = 
     clusters = hold_own_seats(scoped(got.get("clusters") or [], scopes, owner_map), ours)
     clusters = hold_leased(clusters, leased)
     clusters = order(clusters, scopes)
-    return {**got, "clusters": clusters, "total": len(clusters)}
+    # The cycle map covers the whole record. A joined host or a spend limit can
+    # narrow the scopes for this pass, and framing tickets have no cluster.
+    active = {scope.key for scope in scopes}
+    framing = [key for key in got.get("framing_ready") or []
+               if active.intersection(owner_map.get(key, ()))]
+    return {**got, "clusters": clusters, "total": len(clusters), "framing_ready": framing}
 
 
 def live_by_scope(held: Iterable[Iterable[str]], owner: dict[str, list[str]]) -> Counter:

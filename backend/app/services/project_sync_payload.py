@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import contextmanager
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -78,7 +79,13 @@ def canonical(value) -> str:
 
 
 def content_hash(body: dict) -> str:
-    """``sha256:`` of the canonical body. The envelope is not part of the hash."""
+    """``sha256:`` of the canonical body. The envelope is not part of the hash, and neither is
+    ``arbiter.at`` (GRPH-3446): it is when this server read the status, so it moves on every
+    read, and counting it would make every pass find every question changed. Only a changed
+    ``arbiter.status`` changes the hash."""
+    arbiter = body.get("arbiter") if isinstance(body, dict) else None
+    if isinstance(arbiter, dict) and "at" in arbiter:
+        body = {**body, "arbiter": {k: v for k, v in arbiter.items() if k != "at"}}
     digest = hashlib.sha256(canonical(body).encode("utf-8")).hexdigest()
     return "sha256:" + digest
 
@@ -281,11 +288,14 @@ class _Bulk:
         for rows in self.links.values():
             rows.sort(key=lambda row: row.id)
         self._refs: dict[str, str] = {item.id: item.key for item in items}
+        # Every item an endpoint names, kept for the host rule (GRPH-3445): who waits on a question.
+        self._item_rows: dict[str, Item] = {item.id: item for item in items}
         missing = endpoints - set(self._refs)
         if touching is None:
             for chunk in _chunks(missing):
                 for row in db.scalars(select(Item).where(Item.id.in_(chunk))).all():
                     self._refs[row.id] = row.key
+                    self._item_rows[row.id] = row
             missing = endpoints - set(self._refs)
             for chunk in _chunks(missing):
                 for row in db.scalars(select(Request).where(Request.id.in_(chunk))).all():
@@ -293,13 +303,23 @@ class _Bulk:
         elif missing:
             # The far ends these items do not cover (another project's item, a request), in
             # two reads however many there are: each id and what its key is rendered from.
+            # An item's read also takes what the host rule needs of a ticket waiting on a
+            # question (GRPH-3445): its status, holder and builder, kept as a light row.
             ends = select(Link.a).where(touching).union(select(Link.b).where(touching))
             for model, kind in ((Item, "item"), (Request, "request")):
-                for stored, number, tag in db.execute(
-                        select(model.id, model.number, Project.tag)
+                columns = [model.id, model.number, Project.tag]
+                if model is Item:
+                    columns += [Item.status, Item.claimed_by, Item.built_by]
+                for stored, number, tag, *more in db.execute(
+                        select(*columns)
                         .join(Project, Project.id == model.project_id)
                         .where(model.id.in_(ends))).all():
-                    self._refs.setdefault(stored, tagging.render(tag, kind, number))
+                    key = tagging.render(tag, kind, number)
+                    self._refs.setdefault(stored, key)
+                    if more and stored not in self._item_rows:
+                        self._item_rows[stored] = SimpleNamespace(
+                            id=stored, number=number, key=key, status=more[0],
+                            claimed_by=more[1], built_by=more[2])
         # Item before request, as ``render_ref`` tries them; an unknown id stands for itself.
 
         self.events: dict[str, list] = {}
@@ -355,6 +375,43 @@ class _Bulk:
             self.triage = triage_svc.sync_facts(db, project_id, items, self.events)
         self.triage_on = self.holders_on and triage_facts_allowed(db, project_id)
         self.share_details = details_shared(db, project_id)
+        # GRPH-3445: host and recommendations, behind the second gate. The rulings and the
+        # agents a host is read from are fetched here, once per build.
+        self.details_on = detail_fields_allowed(db, project_id)
+        self.rulings: dict[str, list] = {}
+        self.arbiter_on: bool | None = None  # read once per build, on first use (GRPH-3446)
+        self.askers: dict[str, Item | None] = {}
+        self.host_agents: dict[str, object] = {}
+        if self.details_on:
+            from app.models import Agent, Ruling
+
+            # One statement for the whole build's rulings, as for its other whole-build reads;
+            # a part of the project reads its own items'.
+            wanted = {i.id for i in items}
+            scopes = ([select(Ruling).where(Ruling.project_id == project_id)] if whole else
+                      [select(Ruling).where(Ruling.item_id.in_(chunk))
+                       for chunk in _chunks(wanted)])
+            for scope in scopes:
+                for row in db.scalars(scope.order_by(Ruling.id)).all():
+                    if row.item_id in wanted:
+                        self.rulings.setdefault(row.item_id, []).append(row)
+            self.askers = {
+                i.id: self.first_dependant_of(i) for i in items if _is_question(i)}
+            host_ids = {a for i in items
+                        if (a := _host_agent_id(i, self.askers.get(i.id)))}
+            if whole and project_id:
+                # The agents the project's own items name, by a subquery: one statement however
+                # many items. Not every agent the project ever registered.
+                own = Item.project_id == project_id
+                named = (Agent.id.in_(select(Item.claimed_by).where(own))
+                         | Agent.id.in_(select(Item.built_by).where(own)))
+                for agent in db.scalars(select(Agent).where(named)):
+                    self.host_agents[agent.id] = agent
+            # What is left: agents only a waiting ticket in another project names.
+            left = host_ids - set(self.host_agents)
+            if left:
+                for agent in db.scalars(select(Agent).where(Agent.id.in_(left))).all():
+                    self.host_agents[agent.id] = agent
         self.agent_hosts: tuple[str, ...] = (
             () if self.share_details else agent_hosts(db, project_id))
         self.people: dict[str, User] = {}
@@ -379,6 +436,19 @@ class _Bulk:
         for chunk in _chunks(user_ids):
             for user in db.scalars(select(User).where(User.id.in_(chunk))).all():
                 self.users[user.id] = user
+
+    def first_dependant_of(self, question: Item) -> Item | None:
+        """The first unfinished ticket that waits on ``question``: ``triage.first_dependant`` of
+        the dependency links already read for this build (``a`` depends on ``b``)."""
+        from app.services import triage as triage_svc
+
+        found = []
+        for link in self.links.get(question.id, []):
+            if link.type == "dependency" and link.b == question.id:
+                ticket = self._item_rows.get(link.a)
+                if ticket is not None and ticket.status != "done":
+                    found.append(ticket)
+        return triage_svc.first_dependant(found)
 
     def render_ref(self, stored_id: str) -> str:
         return self._refs.get(stored_id, stored_id)
@@ -486,7 +556,151 @@ def _item_body(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
         if "since" in facts:
             facts["since"] = _iso(facts["since"])
         body["triage"] = facts
+    if bulk.details_on if bulk is not None else detail_fields_allowed(db, item.project_id):
+        body.update(item_details(db, item, bulk, body.get("question")))
     return body
+
+
+def detail_fields_allowed(db: Session, project_id: str | None) -> bool:
+    """May item records carry ``host`` and ``recommendations``? The sharing setting is on and
+    the console stored ``on`` for it (``lifecycle.detail_fields_on``)."""
+    from app.models import SyncProject
+    from app.services import project_sync_lifecycle
+
+    if not project_id:
+        return False
+    return project_sync_lifecycle.detail_fields_on(db, db.get(SyncProject, project_id))
+
+
+def _is_question(item: Item) -> bool:
+    decision = item.decision if isinstance(item.decision, dict) else {}
+    return bool(decision.get("question"))
+
+
+def _host_agent_id(item: Item, asker: Item | None) -> str:
+    """The agent whose host the record names, by Triage's own rule (``triage.outpost_agent_id``)."""
+    from app.services import triage as triage_svc
+
+    return (triage_svc.outpost_agent_id(item, asker) or "").strip()
+
+
+def _host_of(db: Session, item: Item, bulk: "_Bulk | None") -> str:
+    """The host by ``projects.outpost_host``, Triage's rule. "" when no agent or no host is
+    recorded: Triage's words for those ("Host not recorded") are never sent."""
+    from app.models import Agent
+    from app.services import alerts as alerts_svc
+    from app.services import projects as projects_svc
+    from app.services import triage as triage_svc
+
+    if bulk is not None:
+        asker = bulk.askers.get(item.id)
+    else:
+        asker = (triage_svc.first_dependant(
+            alerts_svc.unfinished_dependants(db, [item.id]).get(item.id, []))
+            if _is_question(item) else None)
+    agent_id = _host_agent_id(item, asker)
+    if not agent_id:
+        return ""
+    agent = bulk.host_agents.get(agent_id) if bulk is not None else db.get(Agent, agent_id)
+    if agent is None:
+        return ""
+    caps = agent.capabilities if isinstance(agent.capabilities, dict) else {}
+    return projects_svc.outpost_host(caps.get("host"), agent.label or "")
+
+
+def _based_on(row) -> str:
+    parts = [f"{s.get('kind', '')} {s.get('ref', '')}".strip()
+             for s in (row.sources or []) if isinstance(s, dict)]
+    return ", ".join(p for p in parts if p) or (row.nothing_recorded or "")
+
+
+def item_details(db: Session, item: Item, bulk: "_Bulk | None", question: dict | None) -> dict:
+    """``host`` and ``recommendations`` for one item, each only when there is something to say.
+
+    An arbiter recommendation chosen to be answered first is left out until the question is
+    answered (``rulings.to_dict``'s rule), and nothing else in the record carries it. While
+    one is held back, ``recommendations`` is sent only if the asker made one: an empty list
+    would say there are none. It is also left out when every stored recommendation is for
+    another version of the question."""
+    from app.services import rulings as rulings_svc
+
+    out: dict = {}
+    host = _host_of(db, item, bulk)
+    if host:
+        out["host"] = host
+    if question is None:
+        return out
+    decision = item.decision if isinstance(item.decision, dict) else {}
+    version = question["version"]
+    recs: list[dict] = []
+    asked = decision.get("asker_recommendation")
+    if isinstance(asked, dict):
+        answer = str(asked.get("option") or asked.get("text") or "").strip()
+        if answer:
+            rec = {"from": "asker", "answer": answer, "version": version}
+            why = str(asked.get("reason") or "").strip()
+            if why:
+                rec["why"] = why
+            for key, stored in (("model", "asker_model"), ("harness", "asker_harness")):
+                value = str(decision.get(stored) or "").strip()
+                if value:
+                    rec[key] = _short(value)
+            recs.append(rec)
+    rows = (bulk.rulings.get(item.id, []) if bulk is not None
+            else rulings_svc.rows_for(db, [item]).get(item.id, []))
+    digest = rulings_svc.question_version(item)
+    answered = item.status == "done" or bool(decision.get("answer"))
+    current = [r for r in rows if r.question_version == digest]
+    hidden = False
+    for row in current:
+        if row.kind != "recommend":
+            continue
+        if row.answer_first and not answered:
+            hidden = True
+            continue
+        answer = str(row.option or row.text or "").strip()
+        if not answer:
+            continue
+        rec = {"from": "arbiter", "answer": answer, "version": version}
+        why = str(row.reason or "").strip()
+        if (row.purpose_conflict or "").strip():
+            why = (f"{why} Goes against the project's purpose: "
+                   f"{row.purpose_conflict.strip()}").strip()
+        if why:
+            rec["why"] = why
+        based_on = _based_on(row)
+        if based_on:
+            rec["based_on"] = based_on
+        for key in ("model", "harness"):
+            value = str(getattr(row, key) or "").strip()
+            if value:
+                rec[key] = _short(value)
+        recs.append(rec)
+        break
+    stale_only = bool(rows) and not current
+    if recs or not (hidden or stale_only):
+        out["recommendations"] = recs
+    out["arbiter"] = arbiter_of(db, item, rows, bulk)
+    return out
+
+
+def arbiter_of(db: Session, item: Item, rows: list, bulk: "_Bulk | None") -> dict:
+    """``{status, at}`` for a question (GRPH-3446): ``rulings.sync_status`` and the moment this
+    server read it. Whether the arbiter is on is ``arbiter_config.arbiter_is_on``, the one
+    function that knows a project on Follow takes the server's setting; the project's own
+    column is never read here."""
+    from app.services import arbiter_config
+    from app.services import rulings as rulings_svc
+
+    on = getattr(bulk, "arbiter_on", None) if bulk is not None else None
+    if on is None:
+        project = db.get(Project, item.project_id)
+        on = project is not None and arbiter_config.arbiter_is_on(db, project)
+        if bulk is not None:
+            bulk.arbiter_on = on
+    now = datetime.now(timezone.utc)
+    return {"status": rulings_svc.sync_status(db, item, rows, arbiter_on=on, now=now),
+            "at": now.isoformat()}
 
 
 def question_of(item: Item, events=None, db: Session | None = None) -> dict | None:

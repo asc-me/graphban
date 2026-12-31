@@ -12,6 +12,7 @@ import subprocess
 import json
 import math
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 from . import deps
@@ -1711,6 +1712,254 @@ def _release_if_ci_will_not_run(
         planner, item, at, reason, agent_id, logged, event="review_ci_never_ran")
 
 
+#: Alembic's own words for two heads (GRPH-3528). A red job that names no failed test has
+#: to print them; a test's name is not a diagnostic.
+_CLASH_LOG = re.compile(r"Multiple head revisions are present|Multiple heads are present"
+                        r"|The script directory has multiple heads")
+#: The exceptions Alembic raises for it, as pytest prints one after ` - `, with or without
+#: the module. Whole words only: CI prints the message uncut, and `CommandError: Mul...`
+#: could be the start of some other message.
+_CLASH_ERROR = re.compile(
+    r"^(?:[\w.]+\.)?(?:CommandError: (?:Multiple head revisions are present"
+    r"|Multiple heads are present|The script directory has multiple heads)"
+    r"|MultipleHeads: Multiple heads are present)")
+#: An assertion whose left side is a list or tuple of quoted values: `assert ['0359', '0359'] ==`.
+_HEADS_ASSERT = re.compile(
+    r"""^(?:AssertionError:\s*)?assert\s+\(*[\[(]\s*((?:'[^']*'|"[^"]*")(?:\s*,\s*(?:'[^']*'|"[^"]*"))+)""")
+#: `FAILED <node id> - <message>`: the message only. A node id has no ` - ` outside a parameter.
+_OUTCOME_MESSAGE = re.compile(r"^(?:FAILED|ERROR)\s+\S+\s+-\s+(.*)$")
+
+
+def _clash_explains(revisions: frozenset[str]) -> Callable[[str], bool]:
+    """Whether a failed pytest line's own message is this migration clash (GRPH-3528).
+
+    Two messages are: Alembic's two-heads error, and an assertion that lists two or more
+    heads which are all in `revisions` (the base's head and the branch's new revisions).
+    The test's name decides nothing. `test_revision_is_the_single_head_after_0220` failing
+    with `wrong parent` is another failure, and so is a line with no message.
+    """
+    def explains(line: str) -> bool:
+        m = _OUTCOME_MESSAGE.match(line.strip())
+        if not m:
+            return False
+        message = m.group(1).strip()
+        if _CLASH_ERROR.match(message):
+            return True
+        listed = _HEADS_ASSERT.match(message)
+        if not listed or not revisions:
+            return False
+        heads = re.findall(r"""['"]([^'"]*)['"]""", listed.group(1))
+        return len(heads) > 1 and all(h in revisions for h in heads)
+    return explains
+
+
+#: In every wait line for a row behind another's renumber. Old ones are dropped each pass.
+MIGRATION_WAIT = "waiting for the migration turn"
+
+
+@dataclass
+class MigrationTurns:
+    """What one pass decided about review rows that add migrations (GRPH-3528).
+
+    `held` rows are not staffed, read for CI or sent back on this pass. `poll` names those
+    whose new head CI has not answered for. `base` is the commit a renumber chains off.
+    `migration` is that commit's Alembic head. `item` keeps the turn after it is signed
+    off and leaves the review rows, until `migration` changes or the turn lapses. A
+    commit that does not move the Alembic head does not clear `item`.
+    """
+
+    base: str = ""
+    migration: str = ""
+    item: str = ""
+    held: list[dict] = field(default_factory=list)
+    waits: list[str] = field(default_factory=list)
+    poll: list[str] = field(default_factory=list)
+
+
+def _remote_heads(repo: Path, remote: str) -> dict[str, str]:
+    """`{branch: sha}` on `remote`, or {} when it did not answer."""
+    proc = wt_mod._bounded_git(["git", "ls-remote", "--heads", remote], repo)
+    if proc.returncode != 0:
+        return {}
+    heads: dict[str, str] = {}
+    for line in (proc.stdout or "").splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref.startswith("refs/heads/"):
+            heads[ref[len("refs/heads/"):]] = sha
+    return heads
+
+
+def _migration_head(files: dict[str, str]) -> str:
+    """Alembic heads at one tree, joined so two heads are not read as one.
+
+    The same revisions on two commits are the same head. A README commit does not
+    release a migration turn (GRPH-3528).
+    """
+    from . import migration_renumber
+    return ",".join(migration_renumber.heads_of(files))
+
+
+def _versions_of(repo: Path, remote: str, branch: str, sha: str) -> dict[str, str] | None:
+    """The migrations at `sha`, fetching `branch` when the commit is not here yet."""
+    from . import migration_renumber
+    files = migration_renumber.versions_at(repo, sha)
+    if files is None:
+        wt_mod._bounded_git(["git", "fetch", "--no-tags", remote, f"refs/heads/{branch}"], repo)
+        files = migration_renumber.versions_at(repo, sha)
+    return files
+
+
+def _turn_lapsed(planner, repo: Path, item: str, row: dict | None) -> bool:
+    """Whether the item holding the turn was sent back, closed or blocked."""
+    from . import propose
+    from .until_review import review_needs_person
+    if row is None:
+        try:
+            row = planner.call("get_item_details", id=item)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            return False
+        if not isinstance(row, dict):
+            return False
+        # `done` is signed off and not merged yet: main has not moved, so it keeps the turn.
+        if str(row.get("status") or "") not in ("review", "done"):
+            return True
+    if row.get("blocker") or review_needs_person(row):
+        return True
+    url = _recorded_pr_url(row)
+    if url:
+        try:
+            pr, _err = propose.view(repo, url)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pr = None
+        if isinstance(pr, dict) and str(pr.get("state") or "").upper() == "CLOSED":
+            return True
+    return False
+
+
+def _clash_revisions(base_files: dict[str, str], files: dict[str, str],
+                     fork: dict[str, str] | None) -> frozenset[str]:
+    """The heads a merge of this branch into the base can show: the base's, and the branch's own."""
+    from . import migration_renumber
+    revs = set(migration_renumber.heads_of(base_files))
+    for path in migration_renumber.new_on_branch(base_files, files, fork):
+        match = migration_renumber._REV.search(files[path])
+        if match:
+            revs.add(match.group(1))
+    return frozenset(revs)
+
+
+def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict], *,
+                    turns: MigrationTurns, live: list, under_review: set[str],
+                    review_spawn_open: bool, stopped, logged: set,
+                    agent_id: str = "") -> MigrationTurns:
+    """Renumber at most one review branch onto main's current migration head (GRPH-3528).
+
+    CI tests a PR merged with main, so a taken migration number turns it red before it can
+    be signed off, and the merger's renumber is never reached. `rows` are in the drain's
+    review order. A row already fitting main's head has the turn; else the first clashing
+    one is renumbered. The other clashing rows wait until main's head moves. A row with a
+    live builder or reviewer is never rewritten, and a red run with any other failure is
+    left to the ordinary send-back: each failed test's message has to show the two heads.
+    """
+    from . import migration_renumber
+    from .until_review import _live_on, review_held
+    turns.held, turns.waits, turns.poll = [], [], []
+    if not rows or not remote or not base.startswith(remote + "/") or not Path(repo).is_dir():
+        return turns
+    heads = _remote_heads(repo, remote)
+    main = base[len(remote) + 1:]
+    base_sha = heads.get(main, "")
+    if not base_sha:
+        return turns
+    base_files = _versions_of(repo, remote, main, base_sha)
+    if base_files is None:
+        return turns
+    # The turn follows the Alembic head, not the commit a renumber chains off.
+    # Clearing on any new base SHA drops a signed-off holder that is no longer
+    # in `rows`, and the next clashing PR is renumbered onto the same head.
+    head = _migration_head(base_files)
+    if turns.migration != head:
+        turns.item = ""
+        turns.migration = head
+    turns.base = base_sha
+    by_id = {str(r.get("id") or ""): r for r in rows}
+    if turns.item and _turn_lapsed(planner, repo, turns.item, by_id.get(turns.item)):
+        turns.item = ""
+
+    fits: list[str] = []
+    clashing: list[tuple[dict, str, str, str, object]] = []
+    for row in rows:
+        item = str(row.get("id") or "")
+        branch, _ = review_ci_branch(repo, row, logged)
+        sha = heads.get(branch, "")
+        if not item or not sha or item in stopped:
+            continue
+        files = _versions_of(repo, remote, branch, sha)
+        if files is None:
+            continue
+        # The merge-base tells a file both sides added at one path from an edit of an old one.
+        fork = migration_renumber.fork_versions(repo, base_sha, sha, base_files, files)
+        where, planned = migration_renumber.standing(base_files, files, fork)
+        if where in ("none", "unknown") or _turn_lapsed(planner, repo, item, row):
+            continue
+        state, at, _job = ci_verdict(repo, branch)
+        if where == "fits":
+            fits.append(item)
+            if state == "red" and at and at != sha:
+                # The red is on the head before the renumber. CI has not answered for this one.
+                turns.held.append(row)
+                turns.poll.append(item)
+            continue
+        if state == "red" and at == sha and not _red_jobs_matching(
+                repo, branch, _CLASH_LOG, stderr_ok=False, skip=_GATE_LINE,
+                tolerate=_clash_explains(_clash_revisions(base_files, files, fork))):
+            continue
+        clashing.append((row, item, branch, sha, planned))
+
+    if not turns.item and fits:
+        turns.item = fits[0]
+    for row, item, branch, sha, planned in clashing:
+        busy = (review_spawn_open or review_held(row) or item in under_review
+                or _live_on(live, item, branch))
+        refused = bool(getattr(planned, "refused", ""))
+        holder = turns.item if turns.item != item else ""
+        if holder and not refused:
+            url = _recorded_pr_url(by_id.get(holder) or {})
+            named = f"{holder} ({url})" if url else holder
+            line = f"{item}: {MIGRATION_WAIT}; {named} has it"
+            turns.waits.append(line)
+            turns.held.append(row)
+            key = ("migration_turn_wait", item, f"{holder}@{base_sha}")
+            if key not in logged:
+                logged.add(key)
+                observe.emit("review_migration_waits", item=item, commit=sha, detail=line)
+            continue
+        if busy:
+            # Not rewritten under somebody. It keeps its place in the order.
+            turns.item = turns.item or ("" if refused else item)
+            turns.held.append(row)
+            continue
+        attempt = migration_renumber.renumber_for_merge(Path(repo), base_sha, sha, branch)
+        if attempt.action == "refused":
+            if _bounce_review(planner, item, sha, attempt.reason, agent_id, logged,
+                              event="review_migration_refused"):
+                turns.held.append(row)
+                if turns.item == item:
+                    turns.item = ""
+            continue
+        if attempt.action == "none":
+            continue
+        turns.item = item
+        turns.held.append(row)
+        turns.poll.append(item)
+        if attempt.action == "pushed":
+            observe.emit("review_migration_renumbered", item=item, commit=attempt.sha,
+                         detail=f"{item}: migration renumbered onto {base_sha[:12]}")
+        else:
+            observe.emit("review_migration_held", item=item, commit=sha, detail=attempt.reason)
+    return turns
+
+
 def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                  planner: Graphban | None = None,
                  agent_id: str = "",
@@ -1958,11 +2207,14 @@ def check_name(check: dict) -> str:
 def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
                        stderr_ok: bool = True, logs: dict | None = None,
                        names: dict | None = None,
-                       skip: re.Pattern | None = None) -> list[str]:
+                       skip: re.Pattern | None = None,
+                       tolerate: Callable[[str], bool] | None = None) -> list[str]:
     """Job ids of the failed checks when EVERY one matches `pattern`, else [].
 
     `stderr_ok` lets a failed log read match on gh's own error. `logs` caches reads by job id.
     A job whose log matches `skip` and names no failed test is left out and decides nothing.
+    A failed pytest line `tolerate` accepts does not count as a failed test, and a job whose
+    failed lines are all accepted matches without `pattern` (GRPH-3528).
     """
     from . import propose
     logs = {} if logs is None else logs
@@ -1994,16 +2246,30 @@ def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
                 return []
         else:
             log = _ANSI.sub("", got.stdout or "")
-            if _failed_tests_from_log(log):
+            explained = _explained_failures(log, tolerate)
+            if explained is None:
                 return []
             if skip is not None and skip.search(log):
                 continue
-            if not pattern.search(log):
+            if not explained and not pattern.search(log):
                 return []
         jobs.append(m.group(1))
         if names is not None:
             names[m.group(1)] = check_name(check)
     return jobs
+
+
+def _explained_failures(log: str, tolerate: Callable[[str], bool] | None) -> int | None:
+    """How many failed pytest lines `tolerate` accepts, or None when `log` names any other failure."""
+    if tolerate is None:
+        return None if _failed_tests_from_log(log) else 0
+    lines = log.replace("\r", "").splitlines()
+    failed = [m.group(1) for line in lines if (m := _FAILED_LINE.match(line))]
+    if not all(tolerate(line) for line in failed):
+        return None
+    if _vitest_and_tsc_from_log([_LOG_STAMP.sub("", line) for line in lines], 1):
+        return None
+    return len(failed)
 
 
 def _take_attestation_failure(planner: Graphban, repo: Path, branch: str, item: str, head: str,
@@ -3499,10 +3765,10 @@ def _apply_builder_ci_blockers(
     return waits, pending, reopened
 
 
-def advance_stable_backport(repo, item, *, green, main_commit: str = ""):
+def advance_stable_backport(repo, item, *, green, main_commit: str = "", hold=None):
     """Cherry-pick a merged fix onto `stable` (GRPH-2622). See `propose.advance_backport`."""
     from .propose import advance_backport
-    return advance_backport(repo, item, green=green, main_commit=main_commit)
+    return advance_backport(repo, item, green=green, main_commit=main_commit, hold=hold)
 
 
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name

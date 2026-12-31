@@ -744,6 +744,38 @@ def _askers(db: Session, wait_ids: list[str]) -> dict[str, Item]:
     return {wait_id: tickets[0] for wait_id, tickets in unfinished_dependants(db, wait_ids).items()}
 
 
+def _stages(db: Session, tickets: list[Item]) -> dict[str, str | None]:
+    """`{ticket id: stage}` as the Live read decides it (GRPH-3515), in a fixed number of
+    statements. A ticket here is unfinished, so its stage never reads the `evidence` that
+    `_LIGHT` defers."""
+    from app.services import live_stage as stage_svc
+
+    return {i: row["stage"] for i, row in stage_svc.for_items(db, tickets).items()}
+
+
+def _recommendations(db: Session, waits: list[Item]) -> dict[str, dict | None]:
+    """`{wait id: {text, reason, source} | None}` (GRPH-3515), one statement for all of them.
+
+    Triage's rule: its primary Accept is the arbiter's `recommend` row for this version of
+    the question, shown; one held back to be answered first is not read here either. With no
+    such row, the asking agent's own pick. None is "neither exists"."""
+    from app.services import rulings as rulings_svc
+
+    rows = rulings_svc.rows_for(db, waits)
+    out: dict[str, dict | None] = {}
+    for wait in waits:
+        arbiter = next((r for r in rulings_svc.for_item(db, wait, rows[wait.id])
+                        if r["kind"] == "recommend" and not r["hidden"]
+                        and not r["out_of_date"]), None)
+        rec, source = arbiter, "arbiter"
+        if rec is None:
+            rec, source = (wait.decision or {}).get("asker_recommendation"), "asker"
+        text = (rec.get("option") or rec.get("text")) if rec else None
+        out[wait.id] = {"text": text, "reason": rec.get("reason") or "",
+                        "source": source} if text else None
+    return out
+
+
 def _asker(db: Session, wait: Item) -> Item | None:
     return _askers(db, [wait.id]).get(wait.id)
 
@@ -768,6 +800,9 @@ class _Lookup:
         self.projects = {p.id: p for p in db.scalars(
             select(Project).where(Project.id.in_({r.project_id for r in rows})))}
         self._drain: dict[tuple[str, str | None], str] = {}
+        asked = [r.item_id for r in rows if r.kind == KIND and r.item_id in self.waits]
+        self.stages = _stages(db, [self.askers[w] for w in asked if w in self.askers])
+        self.recommendations = _recommendations(db, [self.waits[w] for w in asked])
         # GRPH-3063: every PRD a row renders — a drain notice's own, and the `prd_key` of a
         # wait or its asker — read in one statement. A `get(Prd, id)` per row cost a statement
         # each (the identity map holds them weakly, and a stored PRD id may be shared by two
@@ -948,6 +983,9 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
         "ticket": ticket.key if ticket is not None else None,
         "prd": prd_key,
         "asked_by": (ticket.claimed_by or ticket.built_by) if ticket is not None else None,
+        **({"stage": seen.stages.get(ticket.id) if ticket is not None else None,
+            "recommendation": seen.recommendations.get(wait.id) if wait is not None else None}
+           if row.kind == KIND else {}),
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "read": row.read_at is not None,
     }

@@ -233,10 +233,12 @@ def touched(files: list[str]) -> Touched:
 # so moving an import, including a lazy import, cannot silently narrow the selection.
 _RUNTIME = ("fleet_observations", "reservation_shrink", "glob_collides_by_match")
 _SOURCE = ("mcp_contract_snapshot", *_RUNTIME)
+# Reads every gbfleet source file for the fixed words a drain notice sends (GRPH-3534).
+_GBFLEET = (*_SOURCE, "prd_key_machine_notices")
 FLEET_READERS = {
-    "fleet/src/gbfleet/*.py": (*_SOURCE, "fleet_blocker_contract"),
-    "fleet/src/gbfleet/adapters/*.py": _SOURCE,
-    "fleet/src/gbfleet/bench/*.py": _SOURCE,
+    "fleet/src/gbfleet/*.py": (*_GBFLEET, "fleet_blocker_contract"),
+    "fleet/src/gbfleet/adapters/*.py": _GBFLEET,
+    "fleet/src/gbfleet/bench/*.py": _GBFLEET,
     "fleet/src/gbagent/*.py": _SOURCE,
     # Additional direct readers. A path takes the union of every matching row.
     "fleet/src/gbfleet/block.py": ("blocks",),
@@ -244,8 +246,9 @@ FLEET_READERS = {
     # `outside_review`: the watcher's seat and seat-key mint against the real server (GRPH-3053).
     # `rulings`: the ruling-wanted watcher's whole start against the real server (GRPH-3110).
     # `red_hold_bounce`: the real server's held row through the drain's CI gate (GRPH-3211).
+    # `arbiter_model`: the server's grant-harness copy against the watcher's (GRPH-3428).
     "fleet/src/gbfleet/watcher.py": ("deploy_docs", "outside_review", "rulings",
-                                     "red_hold_bounce"),
+                                     "red_hold_bounce", "arbiter_model"),
     "fleet/src/gbfleet/until_merge.py": ("red_hold_bounce",),
     "fleet/src/gbfleet/until_review.py": ("red_hold_bounce",),
     "fleet/src/gbagent/coord.py": ("agent_calls",),

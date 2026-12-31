@@ -1189,6 +1189,7 @@ def accept_spec(
         content_hash=current.content_hash, spec_text_hash=current.spec_text_hash,
         governing=True, created_by=current.created_by,
         accepted_by=person, accepted_commit=at_commit.strip(), relayed_by=relayed_by,
+        approved_by=person, stack_shape=_live_shape(db, project_id),
         spec_state="live")
     _chunk(doc, body)
     doc.content_hash = current.content_hash
@@ -1197,6 +1198,19 @@ def accept_spec(
     citations_svc.record_document(db, doc)
     db.commit()
     return to_dict(doc)
+
+
+def _live_shape(db: Session, project_id: str) -> dict | None:
+    """The Stack map's shape to store beside a version going live. Never refuses a lock:
+    a map that cannot be read stores nothing, which reads as not comparable."""
+    from app.services import spec_evidence
+
+    try:
+        with db.begin_nested():
+            return spec_evidence.current_shape(db, project_id)
+    except Exception:  # noqa: BLE001 — evidence never holds an acceptance
+        logger.exception("stack shape unreadable for %s", project_id)
+        return None
 
 
 def put_draft(
@@ -1564,6 +1578,17 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     if bad:
         raise errors.Validation("; ".join(bad), hint=_lock_hold_hint(db, prd))
     stack_state = snapshot_for_approval(db, prd)
+    from app.services import spec_evidence, stack as stack_svc
+
+    # GRPH-3457: the person whose act completed the grill, and the code-graph head at
+    # approval when the map has one known head. Neither refuses anything; empty is 'unknown'.
+    try:
+        with db.begin_nested():
+            approver = spec_evidence.prd_approver(db, prd)
+            head = stack_svc.project_head_sha(db, prd.project_id) or ""
+    except Exception:  # noqa: BLE001 — evidence never holds an approval
+        logger.exception("spec evidence unreadable for %s", prd.id)
+        approver, head = "", ""
     locked = []
     # slug -> the versions this approval's own row already names (base and produced).
     acted: dict[str, set[str]] = {}
@@ -1600,7 +1625,9 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
             version=rows[-1].version + 1, spec_major=nxt_major, spec_minor=0,
             spec_base=base_label, status=LOCKED, content_hash=current.content_hash,
             spec_text_hash=current.spec_text_hash,
-            governing=True, created_by=current.created_by)
+            governing=True, created_by=current.created_by,
+            approved_by=approver, accepted_commit=head,
+            stack_shape=_live_shape(db, prd.project_id))
         _chunk(doc, body)
         doc.content_hash = current.content_hash
         db.add(doc)
@@ -2450,7 +2477,7 @@ def _text_only_cands(db: Session, project_id: str, kinds: tuple[str, ...]) -> li
         for link in db.scalars(select(ProjectLink).where(
                 or_(ProjectLink.from_project_id == project_id,
                     ProjectLink.to_project_id == project_id),
-                ProjectLink.removed_at.is_(None)).order_by(ProjectLink.id)):
+                ProjectLink.removed_at.is_(None), ProjectLink.consent == "live").order_by(ProjectLink.id)):
             doc = links_svc.load_contract(db, link, missing="soft")
             if doc is not None:
                 docs.append((doc, {"link_id": link.id}))

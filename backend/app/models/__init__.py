@@ -26,11 +26,12 @@ from sqlalchemy import (
     UniqueConstraint,
     and_,
     event,
+    exists,
     select,
     false,
     true,
 )
-from sqlalchemy.orm import Mapped, mapped_column, object_session, relationship
+from sqlalchemy.orm import Mapped, column_property, mapped_column, object_session, relationship
 from sqlalchemy.types import TypeDecorator
 
 from app.config import settings
@@ -840,6 +841,13 @@ class Item(Base):
     status: Mapped[str] = mapped_column(String, default="backlog")
     tags: Mapped[list] = mapped_column(JSON, default=list)
     touchpoints: Mapped[list] = mapped_column(JSON, default=list)  # files/globs/modules the item affects
+    #: The one area of the project this item belongs to (GRPH-3486), by name. Suggested from the
+    #: touchpoints until a person or planner chooses (`area_chosen`); a removed area stays here.
+    area: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: True once a person or planner set or cleared `area`; a later touchpoint change never
+    #: overwrites a chosen area.
+    area_chosen: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
     #: Where this item's work LANDS: `repo` (files in a worktree) or `deploy` (a running
     #: system — a hosted platform, a live database, a secret store). GRPH-832.
     #:
@@ -868,7 +876,7 @@ class Item(Base):
     #: confident wrong answer in the release notes. Values: `services/items.py:KINDS`.
     kind: Mapped[str] = mapped_column(String, default="", server_default="")
     #: True on a task that was past `backlog` when the "type before `next`" rule shipped
-    #: (GRPH-3485, migration `0358`): it may be in `next` with no type. Never set on a task
+    #: (GRPH-3485, migration `0364`): it may be in `next` with no type. Never set on a task
     #: filed after that, so a new task with no type is held to the rule from `blocked` too.
     kind_exempt: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False)
@@ -3397,6 +3405,10 @@ class SyncLink(Base):
     #: The sign-in in flight: encrypted JSON `{console_url, device_code}` written by
     #: `link/start`. Cleared by an approved poll; refused and unknown leave it alone.
     pending_device_enc: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: GRPH-3407: the repository scan categories the latest box-push receipt advertised, as a
+    #: comma list. Kept here so every API worker and a restart read the same value. Cleared by
+    #: linking and unlinking.
+    scan_categories: Mapped[str] = mapped_column(String, default="", server_default="")
     #: Migrated rows only (L6): the old link key, encrypted, as it was in `api_key_enc`.
     #: Non-empty means `status.legacy`. An approved sign-in clears it.
     legacy_key: Mapped[str] = mapped_column(String, default="", server_default="")
@@ -4512,6 +4524,13 @@ class BenchRun(Base):
     #: The scratch items, in the order the tasks were named: `[{task_id, item_id}]`.
     tasks: Mapped[list | None] = mapped_column(JSON, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+#: A benchmark project is one a run records as the project it CREATED (`project_id`, never
+#: `source_project_id`, never the name). Deferred, so only a read that asks for it pays; a list
+#: read must `undefer` it, or it costs one statement per project (GRPH-3513).
+Project.is_benchmark = column_property(
+    exists().where(BenchRun.project_id == Project.id).correlate_except(BenchRun), deferred=True)
 
 
 class BenchBaseline(Base):
@@ -5785,6 +5804,20 @@ class Document(Base):
     # The credential that relayed the acceptance (GRPH-3269): an agent passing on a real
     # member's act. Empty when the person accepted signed in — no relay happened.
     relayed_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The person whose act locked this version (GRPH-3457): `user:<id>`, for a PRD's approval
+    # the person whose answer completed the grill. Empty: nobody could be named, which the
+    # evidence reports as `unknown`, never as independent. Rows locked before this read empty.
+    approved_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    # What the CLI found when it checked `accepted_commit` against the repository, and when:
+    # "" (no run has checked), `verified`, `not_found`, or `not_on_default`.
+    commit_check: Mapped[str] = mapped_column(String, default="", server_default="")
+    commit_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
+    commit_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The shape of the Stack map when this version went live (GRPH-3458): component,
+    # infrastructure and external ids and connections with protocol, never liveness, labels
+    # or provenance. Null: no shape was stored (locked before this, or the map was unreadable).
+    stack_shape: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -6202,6 +6235,18 @@ class ProjectLink(Base):
     removed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
     removed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
     removed_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: `live` | `requested` | `declined` (GRPH-P167). Only `live` gives reach. A row that
+    #: existed before consent was recorded stays `live` with no `agreed_by_user_id`.
+    consent: Mapped[str] = mapped_column(String, default="live", server_default="live")
+    agreed_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    agreed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    @property
+    def is_live(self) -> bool:
+        """Gives reach: not removed and agreed to (or from before agreement was recorded)."""
+        return self.removed_at is None and (self.consent or "live") == "live"
 
     __table_args__ = (
         UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),
@@ -6271,6 +6316,29 @@ class ArbiterSetting(Base):
     model: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
     max_running: Mapped[int] = mapped_column(Integer, default=2, server_default="2",
                                              nullable=False)
+    #: Why the last start was refused for its model (GRPH-3428); empty when none.
+    last_failure: Mapped[str] = mapped_column(String, default="", server_default="",
+                                              nullable=False)
+
+
+class ProjectArea(Base):
+    """One entry in a project's area list (GRPH-3486).
+
+    `kind` is `code` (a part of the code) or `subject` (a named subject crossing folders); a
+    subject wins over a part of the code when a task matches both. `paths` are directory
+    prefixes or globs."""
+
+    __tablename__ = "project_areas"
+    __table_args__ = (UniqueConstraint("project_id", "name", name="uq_project_areas_name"),)
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False, default="code")
+    paths: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
 class ArbiterWatcherReport(Base):

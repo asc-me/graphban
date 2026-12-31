@@ -939,8 +939,26 @@ def report_status(db: Session, agent: Agent, status: str | None,
     agent.status_text = text
     agent.status_files = paths
     agent.status_at = datetime.now(timezone.utc)
+    if changed:
+        _queue_arbiter_writing(db, agent, text)
     db.commit()
     return changed
+
+
+def _queue_arbiter_writing(db: Session, agent: Agent, text: str) -> None:
+    """An arbiter child saying it is writing moves its question from looking to writing on the
+    synced record (GRPH-3446): queue that item. Anyone else's status is none of its business."""
+    from app.models import ApiKey
+    from app.services import rulings as rulings_svc
+
+    if not text.lower().startswith(rulings_svc.WRITING_STATUS_PREFIX) or not agent.api_key_id:
+        return
+    key = db.get(ApiKey, agent.api_key_id)
+    if key is None or not key.arbiter_question_id:
+        return
+    question = db.get(Item, key.arbiter_question_id)
+    if question is not None:
+        rulings_svc.queue_for_sync(db, question)
 
 
 def status_state(agent: Agent, *, ttl_seconds: int | None = None,
@@ -9777,6 +9795,8 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         # An empty reason is refused in the receipt, before this write.
         item.touchpoints = items_svc.union_touchpoints(
             item.touchpoints, _changed_symbol_paths(reason))
+        from app.services import areas as areas_svc
+        areas_svc.refresh_item(db, item)  # GRPH-3486: new touchpoints can change a suggestion
     if kind == "moved":
         # GRPH-2479. The old name is another item's ref on the remote. Everything that
         # reads `item.branch` — the PR, a reviewer's fetch, `items_on_branch` in the CI
