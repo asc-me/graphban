@@ -2331,7 +2331,7 @@ def _spec_by_slug(db: Session, project_id: str, slug: str, version: str) -> dict
     live_row = next((r for r in rows if r.status == LOCKED and r.spec_state == "live"), None)
     newer = [r for r in rows if r.status == LOCKED
              and _version_key(spec_label(r)) > _version_key(spec_label(doc))]
-    return (to_dict(doc) | {
+    return _attach_public_review(db, project_id, to_dict(doc) | {
         "body": body, "slug": slug, "spec_version": spec_label(doc),
         "version_state": state, "live": state == "live",
         "live_version": spec_label(live_row) if live_row is not None else None,
@@ -2339,6 +2339,24 @@ def _spec_by_slug(db: Session, project_id: str, slug: str, version: str) -> dict
         "diagrams": diagrams_svc.diagram_types(body),
         "alignment": spec_alignment.for_document(db, doc),
     } | citations_svc.cited_by_document(db, doc))
+
+
+def _attach_public_review(db: Session, project_id: str, payload: dict) -> dict:
+    """The Security review section on a system-spec read, without finding details.
+
+    Exports and `get_document` are what leave the box and what an agent reads, so they
+    carry `public_section` (summary, severity, item_id) and never a finding's details.
+    The spec body is left unchanged: a review is not spec text (GRPH-3471).
+    """
+    if payload.get("kind") != SYSTEM_SPEC:
+        return payload
+    slug = (payload.get("slug") or "").strip()
+    if not slug or slug == STACK_SLUG:
+        return payload
+    from app.services import spec_reviews as reviews_svc
+
+    return payload | {"security_review": reviews_svc.public_section(
+        db, project_id=project_id, slug=slug)}
 
 
 def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = "",
@@ -2367,7 +2385,8 @@ def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = 
     if doc is None or doc.project_id != project_id:
         raise errors.NotFound(f"document not found: {doc_id}")
     # GRPH-3008: `cited_by` / `cited_by_state` from the stored citations.
-    return (to_dict(doc) | {"alignment": spec_alignment.for_document(db, doc)}
+    return _attach_public_review(db, project_id, to_dict(doc) | {
+        "alignment": spec_alignment.for_document(db, doc)}
             | citations_svc.cited_by_document(db, doc))
 
 

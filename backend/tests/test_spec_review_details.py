@@ -7,7 +7,10 @@ import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import Item, Membership, Project, User
+from app.models import Item, Membership, Prd, Project, User
+from app.services import box_push
+from app.services import documents as docs
+from app.services import spec_publish
 from app.services import spec_reviews as svc
 
 BODY = ("# Auth flow\n\n## Rules\n- only an admin can delete\n\n```mermaid\nflowchart TD\n"
@@ -71,14 +74,28 @@ def test_details_are_absent_from_every_outgoing_surface(client, auth, pid, spec,
     assert _record(client, auth, pid).status_code == 200, "record failed"
     sec = client.get(_url(spec), headers=auth, params={"project_id": pid}).json()
     assert all("details" in f for f in sec["findings"])  # a writer sees them on the box
-    # exported / published / console report: the public section
+    created = client.post("/api/prds", headers=auth, json={
+        "title": "Auth PRD", "project_id": pid, "template": "standard"})
+    assert created.status_code == 201, created.text
     s = SessionLocal()
     try:
-        public = svc.public_section(s, project_id=pid, slug=spec)
+        # exported spec / what an agent reads
+        exported = docs.get_document(s, pid, slug=spec)
+        # published spec and console push
+        prd = s.get(Prd, (pid, created.json()["id"]))
+        project = s.get(Project, pid)
+        published = spec_publish.spec_payload(s, prd, project)
+        # console report
+        report = box_push.build_box_push(s, with_counts=True)
     finally:
         s.close()
-    assert SECRET not in json.dumps(public)
-    assert all("details" not in f for f in public["findings"])
+    assert SECRET not in json.dumps(exported)
+    section = exported["security_review"]
+    assert section["findings"] and all("details" not in f for f in section["findings"])
+    assert all({"summary", "severity", "item_id"} <= set(f) for f in section["findings"])
+    # spec_payload and the box-push console report do not carry the section yet
+    assert SECRET not in json.dumps(published)
+    assert SECRET not in json.dumps(report)
     # filed ticket
     assert _fixes(pid) and all(SECRET not in t + d for t, d, _, _ in _fixes(pid))
     # a person who can only read
