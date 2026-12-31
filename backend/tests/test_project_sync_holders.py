@@ -206,7 +206,7 @@ def test_full_and_sync_reports_full_before_the_first_holder_push(db, monkeypatch
     for holder in (body, row):
         assert holder["assignee"] == {"id": "u_ada", "name": "Ada Lovelace"}
         assert holder["held_by"] == {
-            "kind": "agent", "label": "opus @ grace-laptop",
+            "kind": "agent", "label": "opus",
             "owner": {"id": "u_grace", "name": "Grace Hopper"}, "agent_kind": "anthropic",
         }
 
