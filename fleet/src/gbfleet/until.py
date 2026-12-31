@@ -130,7 +130,7 @@ from .until_review import (
 from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
     _pr_text_names_item, _pr_label, _merge_sha, _merged_line, _merged_pr_of, _in_base_reason,
-    _already_in_base, _settle_exited, _REFUSED_AT_DONE, _attests_suite, _latest_refusal,
+    _already_in_base, _settle_exited, _adopt_ci_waits, _REFUSED_AT_DONE, _attests_suite, _latest_refusal,
     ci_unattestable, ci_run_in_progress, _name_ci_stuck, ci_stuck_detail, _done_refusals,
     _pr_missing_is_the_only_refusal, _is_pr_url, _linked_pr, _recorded_pr_url, _stamp_link,
     _record_pr, _NO_CHANGE_PHRASES, _evidence_text, _no_change_needed, _no_commits_between,
@@ -1697,6 +1697,7 @@ def _loop(
     progress["ci_held"] = []
     # GRPH-1919: items an exited child left `in_progress`, until they are settled.
     exited: dict[str, dict] = {}
+    ci_waits_adopted = False  # GRPH-3581
     # GRPH-842. One gate for the whole run, not one per spawn: a child spawned seconds ago
     # is not in the kernel's numbers yet, and a fresh reading per seat cannot know that. Its
     # charges expire, so an hour-long loop does not slowly refuse everything.
@@ -2739,6 +2740,9 @@ def _loop(
             wave.cycle.note_skip(item_id, f"held: {why}")
         # GRPH-1919. An item its child left in_progress is not an empty board: it is
         # handed to review once its head is green, or named under the gate holding it.
+        if not ci_waits_adopted:
+            _adopt_ci_waits(planner, exited)
+            ci_waits_adopted = True
         exit_lines, exit_ci_pending = _settle_exited(planner, exited, wave, repo, agent_id)
         for wait_line in exit_lines:
             if wait_line not in waits:

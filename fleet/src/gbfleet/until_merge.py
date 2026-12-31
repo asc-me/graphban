@@ -27,7 +27,7 @@ from . import watcher as watcher_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
 from .client import moved as listed_row_moved
 from .state import repo_key, repo_root, state_root
-from .supervisor import Wave
+from .supervisor import Wave, _ids_with_status, ci_wait
 
 def verified_merges_path(repo: Path | str, state: Path | str | None = None) -> Path:
     """Where GRPH-1645's merge receipts persist between `until` processes.
@@ -362,6 +362,31 @@ def _settle_exited(planner: Graphban, exited: dict[str, dict], wave: Wave, repo:
                          f"{branch} not proposed — {gate}")
             continue
         url = _linked_pr(row)
+        wait = ci_wait(row)
+        holder = str(row.get("claimed_by") or "")
+        if wait and holder not in ("", wait["holder"]):
+            wait = None  # claimed again since: that builder's own run, not this wait
+        if wait:
+            tip = _tip(repo, branch)
+            over = time.time() >= wait["until"]
+            red = next((c for c in propose.red_commits(row)
+                        if _same_commit(wait["head"], c)), "")
+            green = tip and any(_same_commit(tip, c) for c in propose.green_commits(row))
+            if red or (over and not green):
+                why = (f"CI red: suite_green failed at {red[:12]}: {_failing_jobs(row, red)}"
+                       if red else
+                       f"waiting on CI at {wait['head'][:12]} passed its limit with no verdict")
+                if _offer_again(planner, item, holder, why):
+                    exited.pop(item, None)
+                    observe.emit("ci_wait_over", item=item, commit=wait["head"],
+                                 detail=f"{item}: {why}; offered again")
+                    lines.append(f"{item}: {why}; offered again")
+                    continue
+            if not (green and url):
+                pending = pending or not over
+                lines.append(f"{item}: in_progress after its child {seen['child']} exited; "
+                             f"waits on CI at {wait['head'][:12]}")
+                continue
         if not url:
             exited.pop(item, None)
             observe.emit("exited_in_progress", item=item,
@@ -386,6 +411,42 @@ def _settle_exited(planner: Graphban, exited: dict[str, dict], wave: Wave, repo:
         lines.append(f"{item}: in_progress after its child {seen['child']} exited; waits on "
                      f"suite_green at {head[:12] or 'an unread head'} ({url})")
     return lines, pending
+
+
+def _failing_jobs(row: dict, commit: str) -> str:
+    """What the failed `suite_green` at `commit` says failed, newest first."""
+    for ev in reversed(row.get("evidence") or []):
+        if not isinstance(ev, dict) or str(ev.get("commit") or "") != commit:
+            continue
+        for p in ev.get("predicates") or []:
+            if isinstance(p, dict) and p.get("name") == "suite_green" and not p.get("passed"):
+                return str(p.get("detail") or ev.get("detail") or "no job named")
+    return "no job named"
+
+
+def _offer_again(planner: Graphban, item: str, holder: str, why: str) -> bool:
+    """Release an item whose CI wait is over. True when it is back in the queue."""
+    if not holder:
+        return True
+    try:
+        planner.call("release_item", id=item, agent_id=holder, reason=f"gbfleet: {why}")
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("ci_wait_release_refused", item=item,
+                     detail=f"{item}: release after its CI wait was refused: {exc}")
+        return False
+    return True
+
+
+def _adopt_ci_waits(planner: Graphban, exited: dict[str, dict]) -> None:
+    """GRPH-3581. After a restart, pick the CI waits up from the ledger."""
+    for item in sorted(_ids_with_status(planner, "in_progress") or ()):
+        try:
+            row = planner.call("get_item_details", id=item)
+        except (NotPermitted, ToolFailed, ServerUnreachable):
+            continue
+        if ci_wait(row):
+            exited.setdefault(item, {"child": "from an earlier run",
+                                     "branch": str(row.get("branch") or "")})
 
 
 _REFUSED_AT_DONE = "refused at `done` ("
