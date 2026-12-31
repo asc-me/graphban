@@ -1768,7 +1768,9 @@ def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float
     question: `timed_out` when this watcher stopped it, else `exited` (the server reads whether
     it recommended). With `read_exit` (the whole-server watcher, GRPH-3432) a child that ended by
     itself on its harness's own error saying the model is out of quota or signed out is recorded
-    `out_of_quota` or `signed_out` instead, with the reset time if the harness gave one. A record that did not land is kept and posted next cycle; one the server
+    `out_of_quota` or `signed_out` instead, with the reset time if the harness gave one. The
+    server still reads whether the child recommended: a ruling on that version is stored as
+    `recommended` even if this ending was a pause. A record that did not land is kept and posted next cycle; one the server
     refused (4xx) is dropped with a log line. Returns the questions recorded.
 
     A live pid whose start token is missing or not the recorded one is not our child: it is
