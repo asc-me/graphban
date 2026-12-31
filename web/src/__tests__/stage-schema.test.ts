@@ -34,33 +34,108 @@ function serverStages(): string[] {
   return stages;
 }
 
-/** The ticket statuses, `items.STATUSES`. Throws when the list cannot be read. */
-function serverStatuses(): string[] {
-  const src = readFileSync(resolve(backend, "app/services/items.py"), "utf8");
+/** Contents of one Python string literal, or null when `raw` is not one. Both quote styles. */
+function pythonString(raw: string): string | null {
+  const m = raw.match(/^"([^"\\]*)"$|^'([^'\\]*)'$/);
+  if (!m) return null;
+  return m[1] !== undefined ? m[1] : m[2]!;
+}
+
+/** A module-level `NAME = "..."` string. Both quote styles; undefined when it is not one. */
+function moduleString(src: string, name: string): string | undefined {
+  const m = src.match(new RegExp(`^${name} = ("([^"\\\\]*)"|'([^'\\\\]*)')`, "m"));
+  if (!m) return undefined;
+  return m[2] !== undefined ? m[2] : m[3];
+}
+
+/**
+ * Ticket statuses from `items.STATUSES`. Single-quoted entries count: a reader that keeps
+ * only double quotes reports a short list and the page check passes without them.
+ * An entry that is not a string fails the read even when the other entries parsed.
+ */
+function readStatuses(src: string): string[] {
   const m = src.match(/^STATUSES = \[([^\]]*)\]/m);
   if (!m) throw new Error("backend items.py no longer declares STATUSES = [...]");
-  const statuses = [...m[1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]!);
+  const statuses: string[] = [];
+  const unread: string[] = [];
+  for (const tok of m[1]!.matchAll(/"([^"\\]*)"|'([^'\\]*)'|#[^\n]*|([^\s,]+)/g)) {
+    if (tok[1] !== undefined) statuses.push(tok[1]);
+    else if (tok[2] !== undefined) statuses.push(tok[2]);
+    else if (tok[3] !== undefined) unread.push(tok[3]);
+  }
+  if (unread.length > 0) {
+    throw new Error(`cannot read an entry in backend items.STATUSES: ${unread.join(", ")}`);
+  }
   if (statuses.length === 0) throw new Error("backend items.STATUSES reads as empty");
   return statuses;
 }
 
-/** The question states: every constant `waits._open_decision_state` can return, resolved to its
- *  string, so a new one is read without anyone listing it. Throws when any cannot be read. */
-function serverQuestionStates(): string[] {
-  const src = readFileSync(resolve(backend, "app/services/waits.py"), "utf8");
+function serverStatuses(): string[] {
+  return readStatuses(readFileSync(resolve(backend, "app/services/items.py"), "utf8"));
+}
+
+/** Names assigned a string in `_open_decision_state`, so `state = "deferred"; return state` is read. */
+function assignedIn(body: string, src: string): Map<string, string> {
+  const local = new Map<string, string>();
+  const re =
+    /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"\\]*)"|'([^'\\]*)'|([A-Z][A-Z0-9_]+))\s*(?:#.*)?$/gm;
+  for (const a of body.matchAll(re)) {
+    const name = a[1]!;
+    if (a[2] !== undefined) local.set(name, a[2]);
+    else if (a[3] !== undefined) local.set(name, a[3]);
+    else if (a[4] !== undefined) {
+      const value = moduleString(src, a[4]);
+      if (value !== undefined) local.set(name, value);
+    }
+  }
+  return local;
+}
+
+/** One side of a return: a string, `None` (not a state), a constant, or a name assigned above. */
+function readOneState(raw: string, src: string, local: Map<string, string>): string[] {
+  const expr = raw.trim();
+  if (expr === "None") return [];
+  const quoted = pythonString(expr);
+  if (quoted !== null) return [quoted];
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr) && local.has(expr)) return [local.get(expr)!];
+  if (/^[A-Z][A-Z0-9_]+$/.test(expr)) {
+    const value = moduleString(src, expr);
+    if (value !== undefined) return [value];
+  }
+  throw new Error(`cannot read a return in backend waits.py: ${expr}`);
+}
+
+/**
+ * States one `return` yields. In `A if cond else B` only A and B are states; the condition
+ * names none. Anything else left on the line fails the read, even when another return parsed.
+ */
+function readReturned(expr: string, src: string, local: Map<string, string>): string[] {
+  const clean = expr.replace(/#.*$/, "").trim();
+  if (clean === "") throw new Error("cannot read a return in backend waits.py: <empty>");
+  const tern = clean.match(/^(.+?) if (.*) else (.+)$/);
+  if (tern) return [...readOneState(tern[1]!, src, local), ...readOneState(tern[3]!, src, local)];
+  return readOneState(clean, src, local);
+}
+
+/**
+ * Question states `_open_decision_state` can return, resolved to strings. Every `return` is
+ * read. A return that yields nothing recognizable is a list the read cannot take, not a
+ * return to skip.
+ */
+function readQuestionStates(src: string): string[] {
   const body = src.match(/^def _open_decision_state\(.*\n((?:(?:[ \t].*)?\n)+)/m)?.[1];
   if (!body) throw new Error("backend waits.py no longer defines _open_decision_state");
-  const returned = [...body.matchAll(/^\s*return (.+)$/gm)].flatMap((r) =>
-    // In `A if cond else B` only A and B are returned; the condition names no state.
-    [...r[1]!.replace(/ if .+? else /, " ").matchAll(/"([^"]+)"|\b([A-Z][A-Z_]+)\b/g)].map((x) => {
-      if (x[1]) return x[1];
-      const value = src.match(new RegExp(`^${x[2]} = "([^"]+)"`, "m"))?.[1];
-      if (!value) throw new Error(`backend waits.py returns ${x[2]} with no string value`);
-      return value;
-    }),
-  );
+  const local = assignedIn(body, src);
+  const returns = [...body.matchAll(/^\s*return\b(.*)$/gm)];
+  if (returns.length === 0) throw new Error("backend question states read as empty");
+  const returned: string[] = [];
+  for (const r of returns) returned.push(...readReturned(r[1] ?? "", src, local));
   if (returned.length === 0) throw new Error("backend question states read as empty");
   return [...new Set(returned)];
+}
+
+function serverQuestionStates(): string[] {
+  return readQuestionStates(readFileSync(resolve(backend, "app/services/waits.py"), "utf8"));
 }
 
 const ticket = (over: Partial<RoomTicket>) =>
@@ -80,6 +155,57 @@ describe("Live ticket states", () => {
     for (const q of states) {
       expect(ticketStatusState(ticket({ questionState: q as RoomTicket["questionState"] }))).not.toBe(PLAIN_BLOCKED);
     }
+  });
+});
+
+/** A stand-in for `waits.py`: the constants, then `_open_decision_state`, then the next def. */
+function decisionSource(body: string): string {
+  return [
+    'CHECKING = "checking"',
+    'RESPONSE_NEEDED = "response_needed"',
+    "def _open_decision_state(wait: Item) -> str | None:",
+    body,
+    "def _state_with_deps(item):",
+    "    return None",
+    "",
+  ].join("\n");
+}
+
+describe("reading statuses and question states", () => {
+  it("reads a single-quoted status along with the double-quoted ones", () => {
+    expect(readStatuses(`STATUSES = ["backlog", "next", 'paused']\n`)).toEqual(["backlog", "next", "paused"]);
+  });
+
+  it("rejects an entry it cannot read even when other statuses parsed", () => {
+    expect(() => readStatuses(`STATUSES = ["backlog", "next", paused]\n`)).toThrow(/cannot read/);
+  });
+
+  it("reads a question state assigned to a name and then returned", () => {
+    const src = decisionSource(
+      [
+        '    state = "deferred"',
+        "    return state",
+        '    return RESPONSE_NEEDED if d.get("needs_person_at") else CHECKING',
+      ].join("\n"),
+    );
+    expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred", "response_needed"]);
+  });
+
+  it("rejects a return it cannot read even when another return parsed", () => {
+    const src = decisionSource(
+      [
+        '    return RESPONSE_NEEDED if d.get("needs_person_at") else CHECKING',
+        "    return state",
+      ].join("\n"),
+    );
+    expect(() => readQuestionStates(src)).toThrow(/cannot read/);
+  });
+
+  it("does not treat a string in a return condition as a question state", () => {
+    const src = decisionSource(
+      '    return RESPONSE_NEEDED if d.get("needs_person_at") else CHECKING',
+    );
+    expect(readQuestionStates(src).sort()).toEqual(["checking", "response_needed"]);
   });
 });
 
