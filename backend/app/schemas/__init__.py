@@ -2706,6 +2706,17 @@ class RulesFlowOut(BaseModel):
     control: RuleFlowControlOut
 
 
+class ReleaseRecord(BaseModel):
+    """`POST /api/projects/{id}/releases` (GRPH-3489). `commits` are the commit ids in the
+    release, so the server needs no access to the repository."""
+
+    version: str = Field(min_length=1)
+    tag: str = Field(min_length=1)
+    commit: str = Field(min_length=1)
+    published_at: datetime
+    commits: list[str] = Field(default_factory=list)
+
+
 class AreaIn(BaseModel):
     """One area in a project's list (GRPH-3486)."""
     name: str
@@ -2715,3 +2726,4 @@ class AreaIn(BaseModel):
 
 class AreasWrite(BaseModel):
     areas: list[AreaIn]
+

@@ -1980,6 +1980,7 @@ def test_THE_CALL_cli_bump_writes_an_rc_to_pyproject_and_the_lock_and_the_tag_ag
     out = capsys.readouterr().out
     assert out.startswith("graphban-cli 0.8.45rc1")
     assert "git tag cli-v0.8.45rc1" in out
+    assert "python3 scripts/graphban_release.py record cli-v0.8.45rc1" in out
     assert 'version = "0.8.45rc1"' in (repo / "cli/pyproject.toml").read_text()
     lock = (repo / "cli/uv.lock").read_text()
     assert 'name = "graphban-cli"\nversion = "0.8.45rc1"' in lock
@@ -2130,6 +2131,7 @@ def test_THE_CALL_fleet_bump_prints_tagging_the_reviewed_bump_head(tmp_path, cap
     assert "not the merge commit" in out
     assert "git tag fleet-v0.18.2rc1 <bump-head-sha>" in out
     assert "Promotion is the final tag fleet-v0.18.2 on that same commit." in out
+    assert "python3 scripts/graphban_release.py record fleet-v0.18.2rc1" in out
 
 
 def test_tag_step_of_a_final_cut_names_no_promotion():
@@ -2163,3 +2165,150 @@ def test_the_package_runbook_says_a_downgrade_commits_then_removes_a_running_chi
     assert "without salvaging its work" not in flat
     assert "A downgrade with no child running is safe" in flat
     assert "Drain first, then downgrade" in flat
+
+
+# ---- GRPH-3489: a published release is recorded with Graphban --------------------------
+
+def _fake_git(commits_out="c1\nc2\n", rc=0):
+    def run(repo, *args, check=True):
+        if args and args[0] == "rev-list":
+            return subprocess.CompletedProcess(args, rc, commits_out, "boom")
+        return subprocess.CompletedProcess(args, 0, "", "")
+    return run
+
+
+def test_record_published_sends_the_release_commits(capsys):
+    sent = {}
+
+    def record(version, sha, commits, *, published_at):
+        sent.update(version=version, sha=sha, commits=commits, at=published_at)
+        return None
+
+    rel.record_published(REPO, "2026.10.4", "f" * 40, git_run=_fake_git(), record=record)
+    assert sent["commits"] == ["c1", "c2"] and sent["sha"] == "f" * 40
+    assert "recorded 2026.10.4" in capsys.readouterr().out
+
+
+def test_a_failed_record_warns_and_says_how_to_rerun_without_raising(capsys):
+    rel.record_published(REPO, "2026.10.4", "f" * 40, git_run=_fake_git(),
+                         record=lambda *a, **k: "Graphban answered HTTP 500")
+    err = capsys.readouterr().err
+    assert "is published, but Graphban did not record it: Graphban answered HTTP 500" in err
+    assert "graphban_release.py record 2026.10.4" in err
+
+
+def test_a_git_failure_listing_commits_is_also_only_a_warning(capsys):
+    rel.record_published(REPO, "2026.10.4", "f" * 40, git_run=_fake_git(rc=1),
+                         record=lambda *a, **k: None)
+    assert "did not record it" in capsys.readouterr().err
+
+
+def test_record_call_without_a_server_returns_a_reason_not_an_exception():
+    why = rel.record_release_call("1", "a" * 40, [], published_at="2026-01-01T00:00:00Z",
+                                  config=lambda: ("", ""))
+    assert why and "URL" in why
+
+
+def _record_repo(tmp_path: pathlib.Path) -> pathlib.Path:
+    repo = tmp_path / "record"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "rel@test")
+    _git(repo, "config", "user.name", "rel")
+    _git(repo, "config", "commit.gpgsign", "false")
+    return repo
+
+
+def _record_commit(repo: pathlib.Path, name: str) -> str:
+    (repo / name).write_text(name, encoding="utf-8")
+    _git(repo, "add", name)
+    _git(repo, "commit", "-q", "-m", name)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _capture_record():
+    sent = {}
+
+    def record(version, sha, commits, *, published_at):
+        sent.update(version=version, sha=sha, commits=list(commits), at=published_at)
+        return None
+
+    return sent, record
+
+
+def test_cmd_record_of_a_box_tag_sends_only_that_release_range(tmp_path, capsys):
+    repo = _record_repo(tmp_path)
+    first = _record_commit(repo, "a")
+    _git(repo, "tag", "2026.12.1")
+    mid = _record_commit(repo, "b")
+    tip = _record_commit(repo, "c")
+    _git(repo, "tag", "2026.12.2")
+    sent, record = _capture_record()
+    assert rel.cmd_record(repo, "2026.12.2", record=record) == 0
+    assert sent["commits"] == [tip, mid]
+    assert first not in sent["commits"]
+    assert sent["sha"] == tip
+    assert "recorded 2026.12.2" in capsys.readouterr().out
+
+
+def test_cmd_record_of_a_fleet_tag_on_the_bump_head_sends_only_that_range(tmp_path, capsys):
+    """Fleet tags sit on the bump PR head, not on main's squash (GRPH-2667)."""
+    repo = _record_repo(tmp_path)
+    root = _record_commit(repo, "root")
+    base = _record_commit(repo, "base")
+    _git(repo, "checkout", "-q", "-b", "bump1")
+    bump1 = _record_commit(repo, "bump1")
+    _git(repo, "tag", "fleet-v0.1.0rc1")
+    _git(repo, "checkout", "-q", "main")
+    squash = _record_commit(repo, "squash1")
+    landed = _record_commit(repo, "landed")
+    _git(repo, "tag", "2026.12.9")  # a box tag between fleet cuts is not the previous fleet tag
+    _git(repo, "checkout", "-q", "-b", "bump2")
+    bump2 = _record_commit(repo, "bump2")
+    _git(repo, "tag", "fleet-v0.1.0rc2")
+    want = _git(repo, "rev-list", f"{bump1}..{bump2}").splitlines()
+    whole = _git(repo, "rev-list", bump2).splitlines()
+    sent, record = _capture_record()
+    assert rel.cmd_record(repo, "fleet-v0.1.0rc2", record=record) == 0
+    assert sent["commits"] == want
+    assert sent["sha"] == bump2
+    assert root not in sent["commits"] and base not in sent["commits"]
+    assert bump1 not in sent["commits"]
+    assert squash in sent["commits"] and landed in sent["commits"] and bump2 in sent["commits"]
+    assert len(sent["commits"]) < len(whole)
+    assert "recorded fleet-v0.1.0rc2" in capsys.readouterr().out
+
+
+def test_cmd_record_of_a_cli_tag_sends_only_that_release_range(tmp_path, capsys):
+    repo = _record_repo(tmp_path)
+    first = _record_commit(repo, "a")
+    _git(repo, "tag", "cli-v0.1.0")
+    mid = _record_commit(repo, "b")
+    tip = _record_commit(repo, "c")
+    _git(repo, "tag", "cli-v0.1.1")
+    _git(repo, "tag", "fleet-v0.1.0")  # another family is not the previous CLI tag
+    sent, record = _capture_record()
+    assert rel.cmd_record(repo, "cli-v0.1.1", record=record) == 0
+    assert sent["commits"] == [tip, mid]
+    assert first not in sent["commits"]
+    assert sent["sha"] == tip
+    assert "recorded cli-v0.1.1" in capsys.readouterr().out
+
+
+def test_cmd_record_refuses_a_tag_of_no_known_family(tmp_path, capsys):
+    repo = _record_repo(tmp_path)
+    _record_commit(repo, "a")
+    _git(repo, "tag", "nightly")
+    sent, record = _capture_record()
+    assert rel.cmd_record(repo, "nightly", record=record) != 0
+    assert sent == {}
+    err = capsys.readouterr().err
+    assert "not a box, fleet or CLI release tag" in err
+
+
+def test_the_package_runbook_says_fleet_and_cli_recording_is_manual():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert "this step is manual" in text
+    assert "python3 scripts/graphban_release.py record cli-v0.2.0rc1" in text
+    assert "python3 scripts/graphban_release.py record fleet-v0.3.1rc1" in text
+    assert "cannot reach the Graphban server" in text
