@@ -164,6 +164,9 @@ jobs:
               - 'cli/**'
               - 'backend/pyproject.toml'
               - 'fleet/pyproject.toml'
+              # GRPH-3510: test_scan_config reads the repository's own .checkov.yaml, so a PR
+              # that touches only it must run this suite; scripts/scan_ci.py maps it too.
+              - '.checkov.yaml'
               - '.github/workflows/ci.yml'
             fleet:
               - 'fleet/**'

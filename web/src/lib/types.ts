@@ -2299,6 +2299,9 @@ export interface StackScanCategory {
   note?: string | null;
   live?: boolean;
   reported_by?: string | null;
+  /** Config only (GRPH-3510): what the repository chose to leave out. Absent when nothing. */
+  skipped_paths?: string[];
+  skipped_checks?: string[];
   /** Offered on a stale / never-scanned cell only. */
   cta?: StackScanCta | null;
 }
