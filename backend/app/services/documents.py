@@ -1189,6 +1189,7 @@ def accept_spec(
         content_hash=current.content_hash, spec_text_hash=current.spec_text_hash,
         governing=True, created_by=current.created_by,
         accepted_by=person, accepted_commit=at_commit.strip(), relayed_by=relayed_by,
+        approved_by=person,
         spec_state="live")
     _chunk(doc, body)
     doc.content_hash = current.content_hash
@@ -1564,6 +1565,17 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     if bad:
         raise errors.Validation("; ".join(bad), hint=_lock_hold_hint(db, prd))
     stack_state = snapshot_for_approval(db, prd)
+    from app.services import spec_evidence, stack as stack_svc
+
+    # GRPH-3457: the person whose act completed the grill, and the code-graph head at
+    # approval when the map has one known head. Neither refuses anything; empty is 'unknown'.
+    try:
+        with db.begin_nested():
+            approver = spec_evidence.prd_approver(db, prd)
+            head = stack_svc.project_head_sha(db, prd.project_id) or ""
+    except Exception:  # noqa: BLE001 — evidence never holds an approval
+        logger.exception("spec evidence unreadable for %s", prd.id)
+        approver, head = "", ""
     locked = []
     # slug -> the versions this approval's own row already names (base and produced).
     acted: dict[str, set[str]] = {}
@@ -1600,7 +1612,8 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
             version=rows[-1].version + 1, spec_major=nxt_major, spec_minor=0,
             spec_base=base_label, status=LOCKED, content_hash=current.content_hash,
             spec_text_hash=current.spec_text_hash,
-            governing=True, created_by=current.created_by)
+            governing=True, created_by=current.created_by,
+            approved_by=approver, accepted_commit=head)
         _chunk(doc, body)
         doc.content_hash = current.content_hash
         db.add(doc)

@@ -37,7 +37,7 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 PRODUCER_ID = "gban"
 _POST_PATH = "/api/platform/stack/app"
@@ -2947,3 +2947,70 @@ def post_snapshot(url: str, api_key: str, project_id: str) -> dict:
 
     query = urlencode({"project_id": project_id})
     return Client(url, api_key=api_key).call("POST", _SNAPSHOT_PATH + "?" + query)
+
+
+_EVIDENCE_PATH = "/api/specs/evidence"
+_COMMIT_CHECK_PATH = "/api/specs/commit-check"
+
+
+def default_branch_ref(repo: Path) -> str:
+    """The remote default branch: origin/HEAD's target, else origin/main or origin/master.
+    "" when none exists, so the caller can say so rather than call every commit missing."""
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(  # nosec B603 B607 — fixed git argv, no shell
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60)
+
+    done = run("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    if done.returncode == 0 and done.stdout.strip():
+        return done.stdout.strip()
+    for cand in ("origin/main", "origin/master"):
+        if run("rev-parse", "--verify", "--quiet", cand).returncode == 0:
+            return cand
+    return ""
+
+
+def check_commit(repo: Path, commit: str, default_ref: str) -> tuple[str, str]:
+    """`(result, reason)` for one commit: `verified` when it exists and is on the default
+    branch, `not_found` when the repository has no such commit, `not_on_default` otherwise.
+    A commit is never passed to git as an option, so a made-up value cannot become a flag."""
+    sha = (commit or "").strip()
+    if not sha or sha.startswith("-"):
+        return "not_found", "the commit does not exist in the repository"
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(  # nosec B603 B607 — fixed git argv, no shell
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60)
+
+    if run("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
+        return "not_found", "the commit does not exist in the repository"
+    if run("merge-base", "--is-ancestor", sha, default_ref).returncode != 0:
+        return "not_on_default", f"the commit is not on {default_ref}"
+    return "verified", ""
+
+
+def verify_spec_commits(url: str, api_key: str, project_id: str, repo: Path) -> list[dict]:
+    """Check each live spec's recorded commit in `repo` and post what was found. Returns
+    one `{slug, spec_version, commit, result, reason}` per spec that carries a commit; a
+    spec with none is left as the box reports it. Raises `MapError` when the repository
+    has no default branch to check against: that is not a verdict on any commit."""
+    from gban.client import Client
+
+    client = Client(url, api_key=api_key)
+    got = client.call("GET", _EVIDENCE_PATH + "?" + urlencode({"project_id": project_id}))
+    specs = (got or {}).get("specs") or []
+    pending = [s for s in specs if (s.get("commit") or "").strip()]
+    if not pending:
+        return []
+    ref = default_branch_ref(repo)
+    if not ref:
+        raise MapError("no default branch (origin/HEAD, origin/main or origin/master) "
+                       "to check the commits against; fetch origin first")
+    out = []
+    for s in pending:
+        result, reason = check_commit(repo, s["commit"], ref)
+        client.call("POST", _COMMIT_CHECK_PATH, {
+            "project_id": project_id, "slug": s["slug"], "spec_version": s["spec_version"],
+            "commit": s["commit"], "result": result, "reason": reason})
+        out.append({"slug": s["slug"], "spec_version": s["spec_version"],
+                    "commit": s["commit"], "result": result, "reason": reason})
+    return out

@@ -418,6 +418,58 @@ def _green_conflict(git_repo, forge):
     return ledger, merger, gh, sha, head, stable
 
 
+@pytest.mark.parametrize("state", ["pending", "conflict"])
+@pytest.mark.parametrize("outcome", ["off", "unread"])
+def test_watcher_rechecks_the_box_after_ready_before_stable_merge(
+    git_repo, forge, monkeypatch, state, outcome,
+):
+    if state == "conflict":
+        ledger, merger, gh, _, head, _ = _green_conflict(git_repo, forge)
+        row = ledger.items["GRPH-9"]
+        row["evidence"].append(_att("fleet.sign_off", head, ("independent_review", True)))
+    else:
+        gh = forge(_StableGh())
+        ledger, merger = _tick(git_repo, _marked(_clean(git_repo)), gh)
+        row = ledger.items["GRPH-9"]
+        head = _git(git_repo, "rev-parse", "backport/GRPH-9")
+        gh.by_branch["backport/GRPH-9"]["headRefOid"] = head
+        row["evidence"].append(_att("github-actions", head, ("suite_green", True)))
+
+    row["prd_id"] = "GRPH-P1"
+    merger.follow_prd_box = True
+    box = {"watcher_merge": False} if outcome == "off" else {}
+    call = ledger.call
+
+    def read_box(tool, **kw):
+        if tool == "get_prd":
+            return box if "pr ready" in gh.verbs() else {"watcher_merge": True}
+        return call(tool, **kw)
+
+    monkeypatch.setattr(ledger, "call", read_box)
+    merger.asked_at.clear()
+    wave = Wave()
+    merger.tick(wave)
+
+    assert "pr ready" in gh.verbs()
+    assert "pr merge" not in gh.verbs()
+    assert row["backport"]["state"] == state
+    assert row["status"] == "done"
+    if outcome == "off":
+        assert merger.left_to_person == {"GRPH-9"}
+        assert "GRPH-9" not in wave.merged
+    else:
+        assert not merger.left_to_person
+        assert propose_mod.WATCHER_MERGE_UNREAD in wave.merged["GRPH-9"].checked
+        assert wave.merged["GRPH-9"].pending
+
+    box["watcher_merge"] = True
+    merger.asked_at.clear()
+    merger.tick(Wave())
+    assert gh.verbs().count("pr merge") == 1
+    assert row["backport"]["state"] == "on_stable"
+    assert not merger.left_to_person
+
+
 @pytest.mark.parametrize("which", ["missing", "main", "earlier"])
 def test_a_green_conflict_is_not_merged_without_a_sign_off_at_its_head(
     git_repo, forge, which,
