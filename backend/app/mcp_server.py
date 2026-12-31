@@ -4679,6 +4679,12 @@ def tool_update_item(call: ToolCall) -> Any:
     # merger's. Unknown extras stay on `args`; this is the line that applies one.
     _bp_role, _bp_agent = fleet_svc.role_for_call(
         db, api_key=key, agent_id=args.get("agent_id"))
+    if args.get("area") is not None and _bp_role not in ("planner", "*"):
+        # GRPH-3486. Choosing an area is a planner's or a person's call, as removing a
+        # touchpoint is; a builder's suggestion comes from its touchpoints.
+        from app.errors import Validation
+        raise Validation("only a planner or a person can choose an item's area; "
+                         "builders get a suggested one from their touchpoints")
     if args.get("status") == "in_progress":
         items_svc.claim_for_in_progress(db, args["id"], caller)
     if args.get("touchpoints"):

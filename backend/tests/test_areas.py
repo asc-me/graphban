@@ -53,7 +53,7 @@ def _item(client, auth, pid, tps):
 
 
 def test_list_round_trips_and_no_list_behaves_as_before(client, auth, pid):
-    assert client.get(f"/api/projects/{pid}/areas", headers=auth).json() == {"areas": []} or True
+    assert client.get(f"/api/projects/{pid}/areas", headers=auth).json() == {"areas": []}
     created = _item(client, auth, pid, ["web/x.ts"])
     got = _put(client, auth, pid, [{"name": "docs", "kind": "code", "paths": ["docs/"]},
                                    {"name": "auth", "kind": "subject", "paths": ["a/"]}])
@@ -100,8 +100,8 @@ def test_removing_an_area_keeps_it_on_tasks_and_stops_suggesting(client, auth, p
 
 def _migration():
     import importlib.util, pathlib
-    path = pathlib.Path(__file__).parent.parent / "alembic" / "versions" / "0355_project_areas.py"
-    spec = importlib.util.spec_from_file_location("m0355", path)
+    path = pathlib.Path(__file__).parent.parent / "alembic" / "versions" / "0357_project_areas.py"
+    spec = importlib.util.spec_from_file_location("m0357", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -133,3 +133,26 @@ def test_migration_upgrades_seeds_graphban_and_downgrades_on_a_scratch_database(
     run(mod.downgrade)
     assert "project_areas" not in inspect(eng).get_table_names()
     assert "area" not in [c["name"] for c in inspect(eng).get_columns("items")]
+
+
+def test_removed_area_stays_after_a_later_touchpoint_change(client, auth, pid):
+    _put(client, auth, pid, [{"name": "web", "kind": "code", "paths": ["web/"]},
+                             {"name": "docs", "kind": "code", "paths": ["docs/"]}])
+    item = _item(client, auth, pid, ["web/a.ts"])
+    assert item["area"] == "web"
+    _put(client, auth, pid, [{"name": "docs", "kind": "code", "paths": ["docs/"]}])
+    r = client.patch(f"/api/items/{item['id']}", json={"touchpoints": ["web/b.ts"]}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert client.get(f"/api/items/{item['id']}", headers=auth).json()["area"] == "web"
+
+
+def test_suggest_reads_the_path_before_the_symbol_and_counts_a_file_once():
+    from types import SimpleNamespace as NS
+    from app.services.areas import GRAPHBAN_STARTER, suggest
+    areas = [NS(name=a["name"], kind=a["kind"], paths=a["paths"]) for a in GRAPHBAN_STARTER]
+    assert suggest(areas, ["README.md::x"]) == "docs"
+    assert suggest(areas, ["fleet/src/gbfleet/until.py::review_wait"]) == "fleet"
+    assert suggest(areas, ["backend/app/services/fleet.py::claim"]) == "server"
+    assert suggest(areas, ["docs/authoring.md"]) == "docs"
+    web = [NS(name="web", kind="code", paths=["web/"]), NS(name="docs", kind="code", paths=["docs/"])]
+    assert suggest(web, ["web/a.ts::f", "web/a.ts::g", "docs/x.md", "docs/y.md"]) == "docs"

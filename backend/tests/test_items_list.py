@@ -26,6 +26,8 @@ LEAN_FIELDS = {
     "resolution",
     # GRPH-2312: the board routes `done` through owner-close unless the item is signed off.
     "reviewed_by",
+    # GRPH-3486: the board groups and filters by the task's area; a short name or null.
+    "area",
 }
 
 

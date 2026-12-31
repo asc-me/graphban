@@ -17,18 +17,20 @@ from app.models import Item, Project, ProjectArea
 
 KINDS = ("code", "subject")
 
-#: Graphban's own starting list. Seeded by migration 0355 onto the Graphban project.
+#: Graphban's own starting list. Seeded by migration 0357 onto the Graphban project.
 GRAPHBAN_STARTER: list[dict] = [
-    {"name": "fleet", "kind": "code", "paths": ["fleet/", "backend/app/services/fleet*.py",
-                                                  "backend/app/services/drains.py"]},
+    # The fleet's backend files sit under `backend/`, so they get "server": listing them here
+    # would tie with it, and a tie suggests nothing.
+    {"name": "fleet", "kind": "code", "paths": ["fleet/"]},
     {"name": "server", "kind": "code", "paths": ["backend/"]},
     {"name": "web", "kind": "code", "paths": ["web/"]},
     {"name": "CLI", "kind": "code", "paths": ["cli/"]},
     {"name": "release and CI", "kind": "code", "paths": [".github/", "scripts/", "start.sh"]},
     {"name": "docs", "kind": "code", "paths": ["docs/", "README.md", "AGENTS.md"]},
-    {"name": "auth", "kind": "subject", "paths": ["backend/app/security/", "**/*auth*"]},
-    {"name": "memory", "kind": "subject", "paths": ["**/*memory*"]},
-    {"name": "review", "kind": "subject", "paths": ["**/*review*"]},
+    {"name": "auth", "kind": "subject", "paths": ["backend/app/security/", "backend/app/*auth*.py",
+                                                    "backend/tests/*auth*.py"]},
+    {"name": "memory", "kind": "subject", "paths": ["backend/app/*memory*.py", "backend/tests/*memory*.py"]},
+    {"name": "review", "kind": "subject", "paths": ["backend/app/*review*.py", "backend/tests/*review*.py"]},
 ]
 
 
@@ -85,7 +87,9 @@ def _matches(touchpoint: str, path: str) -> bool:
 def suggest(areas: list[ProjectArea], touchpoints) -> str | None:
     """The area these touchpoints point at, or None. A subject wins over a part of the code;
     a tie among the best-scoring areas of the deciding kind gives None, never a guess."""
-    tps = [t for t in (touchpoints or []) if isinstance(t, str)]
+    # `path::symbol` is the file `path`; a file counts once however many symbols name it.
+    tps = list(dict.fromkeys(t.split("::", 1)[0] for t in (touchpoints or [])
+                             if isinstance(t, str)))
     scores: dict[str, tuple[str, int]] = {}
     for area in areas:
         n = sum(1 for t in tps if any(_matches(t, p) for p in (area.paths or [])))
@@ -106,6 +110,8 @@ def refresh_item(db: Session, item: Item) -> None:
     if item.area_chosen:
         return
     areas = list_areas(db, item.project_id)
+    if item.area and item.area not in {a.name for a in areas}:
+        return  # the area was removed from the list: tasks keep it
     if areas:
         item.area = suggest(areas, item.touchpoints)
 
