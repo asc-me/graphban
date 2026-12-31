@@ -10,6 +10,29 @@
   animation: liveTravel var(--duration-travel) var(--ease-out) both;
 }
 
+/* Room cards (GRPH-3518): at least 380px wide, as many per row as fit, one per row on a
+   narrow window. auto-fit lets a room opened alone still span the whole row. */
+.live-rooms-grid {
+  display: grid;
+  gap: 1rem;
+  align-items: start;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+}
+
+/* Alert cards (GRPH-3523): the ticket an alert's "Show room" names is marked for a moment. */
+@keyframes liveTicketMark {
+  0% { box-shadow: 0 0 0 0 var(--color-accent); }
+  25% { box-shadow: 0 0 0 3px var(--color-accent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.live-ticket-marked {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  animation: liveTicketMark 2s ease-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-travel { animation: none; }
+  .live-ticket-marked { animation: none; }
 }

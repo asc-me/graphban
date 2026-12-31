@@ -98,6 +98,9 @@ class RegisterIn(BaseModel):
 
 class RefreshIn(BaseModel):
     refresh_token: str
+    # The web app says so; a browser refresh token that names no session is refused
+    # (GRPH-P167: a sign-in from before sessions existed has no start date).
+    client: str | None = None
 
 
 class TokenOut(BaseModel):
@@ -732,7 +735,7 @@ class ItemCreate(BaseModel):
     #: GRPH-3108: what kind of decision the question asks for, and a short name for what it is about.
     question_kind: str | None = None
     subject: str | None = None
-    #: `feature` / `fix` / `chore` (GRPH-1358). Unset takes the service default — `fix` for a
+    #: `feature` / `fix` / `performance` / `chore` (GRPH-1358). Unset takes the service default — `fix` for a
     #: `bug`-tagged item, otherwise "" (not recorded).
     kind: str | None = None
     #: GRPH-1683. A fix's scope, severity and the PRD item it blocks.
@@ -860,7 +863,7 @@ class ItemOut(ORMModel):
     #: needs a value to bind to whether or not it has been touched.
     reach: str = "repo"
     fidelity: str = "low"
-    #: `feature` / `fix` / `chore`, or "" = not recorded (GRPH-1358). Read per item by the
+    #: `feature` / `fix` / `performance` / `chore`, or "" = not recorded (GRPH-1358). Read per item by the
     #: release script; an empty value means nobody said, not "not a feature".
     kind: str = ""
     created_at: datetime
@@ -2703,6 +2706,17 @@ class RulesFlowOut(BaseModel):
     control: RuleFlowControlOut
 
 
+class ReleaseRecord(BaseModel):
+    """`POST /api/projects/{id}/releases` (GRPH-3489). `commits` are the commit ids in the
+    release, so the server needs no access to the repository."""
+
+    version: str = Field(min_length=1)
+    tag: str = Field(min_length=1)
+    commit: str = Field(min_length=1)
+    published_at: datetime
+    commits: list[str] = Field(default_factory=list)
+
+
 class AreaIn(BaseModel):
     """One area in a project's list (GRPH-3486)."""
     name: str
@@ -2712,3 +2726,4 @@ class AreaIn(BaseModel):
 
 class AreasWrite(BaseModel):
     areas: list[AreaIn]
+

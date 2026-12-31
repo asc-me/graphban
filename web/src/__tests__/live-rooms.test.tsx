@@ -187,7 +187,7 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(plan.getAllByTestId("ticket-status").some((e) => e.getAttribute("data-state") === "blocked_needs_you")).toBe(true);
     // CORE-1 is held, so it is drawn once, with its holder.
     expect(core.getAllByText("CORE-1")).toHaveLength(1);
-    fireEvent.click(core.getByText("Open Core"));
+    fireEvent.click(core.getByRole("button", { name: "Core" }));
     const rows = core.getAllByTestId("queue-row");
     expect(rows.find((r) => r.getAttribute("data-ticket") === "CORE-2")!.querySelector("[data-testid=queue-holder]")!.textContent).toBe("");
     expect(core.getByTestId("queue-backlog")).toHaveTextContent("1 in backlog");
@@ -219,7 +219,7 @@ describe("Live rooms (GRPH-2937)", () => {
     const plan = within(stageCell(core, "plan"));
     expect(plan.getByText("CORE-2")).toBeInTheDocument();
     expect(plan.getByText("CORE-3")).toBeInTheDocument();
-    fireEvent.click(core.getByText("Open Core"));
+    fireEvent.click(core.getByRole("button", { name: "Core" }));
     const queue = core.getAllByTestId("room-queue").find((q) => q.getAttribute("data-stage") === "plan")!;
     expect(within(queue).getByTitle("tickets at this stage")).toHaveTextContent("2");
   });
@@ -361,6 +361,7 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(await counts("Side")).toHaveTextContent("· 0 done today ·");
     expect(await counts("Side")).not.toHaveTextContent("done today not reported");
     expect(await counts("Old")).toHaveTextContent("· done today not reported ·");
+    expect(await counts("Old")).toHaveTextContent("held back not reported");
   });
 
   it("moves a ticket whose stage changed between two polls, travelling only with motion on", async () => {
@@ -407,7 +408,7 @@ describe("Live rooms (GRPH-2937)", () => {
     ]));
     renderLive();
     const core = await roomEl("Core");
-    fireEvent.click(core.getByRole("button", { name: "Open Core" }));
+    fireEvent.click(core.getByRole("button", { name: "Core" }));
     const queue = core.getAllByTestId("room-queue").find((q) => q.getAttribute("data-stage") === "build")!;
     const ids = within(queue).getAllByTestId("queue-row").map((r) => r.getAttribute("data-ticket"));
     expect(ids).toEqual(["CORE-5", "CORE-9", "CORE-3"]);
@@ -435,7 +436,7 @@ describe("Live rooms (GRPH-2937)", () => {
     };
     renderLive();
     const core = await roomEl("Core");
-    fireEvent.click(core.getByRole("button", { name: "Open Core" }));
+    fireEvent.click(core.getByRole("button", { name: "Core" }));
     const queue = core.getAllByTestId("room-queue").find((q) => q.getAttribute("data-stage") === "build")!;
     const ids = within(queue).getAllByTestId("queue-row").map((r) => r.getAttribute("data-ticket"));
     expect(ids).toEqual(["CORE-3", "CORE-5", "CORE-7", "CORE-9"]);
@@ -544,10 +545,14 @@ describe("Live rooms (GRPH-2937)", () => {
     }));
     renderLive();
     const strip = within(await screen.findByRole("region", { name: "Planner strip" }));
+    fireEvent.click(strip.getByRole("button", { name: "Planner detail" }));
     expect(strip.getByText(/shares api.ts with CORE-2/)).toBeInTheDocument();
     expect(strip.getByText("CORE-4")).toBeInTheDocument();
     expect(strip.getByText(/not reported/)).toBeInTheDocument();
-    expect((await roomEl("Core")).getByTestId("room-counts")).toHaveTextContent("1 held");
+    const counts = (await roomEl("Core")).getByTestId("room-counts");
+    const line = counts.textContent?.replace(/\s+/g, " ") ?? "";
+    expect(line).toContain("1 held back");
+    expect(line).not.toMatch(/1 held(?! back)/);
   });
   it("the planner strip says held once, and repeats no kind of held (GRPH-3406)", async () => {
     rooms.rooms[0] = room("core", "Core", board([], {
@@ -561,6 +566,8 @@ describe("Live rooms (GRPH-2937)", () => {
       ],
     }));
     renderLive();
+    const strip = within(await screen.findByRole("region", { name: "Planner strip" }));
+    fireEvent.click(strip.getByRole("button", { name: "Planner detail" }));
     const rows = (await screen.findAllByTestId("planner-held")).map((r) => r.textContent ?? "");
     const row = (id: string) => rows.find((t) => t.includes(id)) ?? "";
     expect(row("CORE-5")).toContain("CORE-5 held: none of its touchpoints is here");
@@ -602,7 +609,7 @@ describe("Live rooms (GRPH-2937)", () => {
     ]));
     renderLive();
     const core = await roomEl("Core");
-    fireEvent.click(core.getByRole("button", { name: "Open Core" }));
+    fireEvent.click(core.getByRole("button", { name: "Core" }));
     const queue = core.getAllByTestId("room-queue").find((q) => q.getAttribute("data-stage") === "build")!;
     const states = Object.fromEntries(within(queue).getAllByTestId("queue-row").map((r) => [
       r.getAttribute("data-ticket"),
@@ -629,7 +636,7 @@ describe("Live rooms (GRPH-2937)", () => {
     // The one a person must answer sits under Needs a person; the rest are notices under their
     // own word. The alerts read cannot say an unstick seat is live, so no alert is handled.
     expect(words).toEqual([
-      ["response_needed", expect.stringMatching(/^Core Pick a schema$/)],
+      ["response_needed", expect.stringMatching(/^Core.*Pick a schema/)],
       ["drain_stuck", expect.stringMatching(/^Drain stuck Core drain wave-a is stuck$/)],
       ["watcher_refused", expect.stringMatching(/^Watcher refused Core watcher refused to start$/)],
     ]);
@@ -795,6 +802,113 @@ describe("Live rooms (GRPH-2937)", () => {
       await waitFor(() => expect(screen.queryByTestId("rooms-not-updating")).toBeNull());
     });
   });
+  describe("Room cards (GRPH-3518)", () => {
+    it("shows the tag and linked projects, and a needs-you border and badge only when a ticket needs a person", async () => {
+      rooms.rooms = [
+        room("core", "Core", board([
+          agent("a1", [holding("CORE-1", "build", { status: "blocked", blocked: true })]),
+        ])),
+        room("side", "Side", board([
+          agent("a2", [holding("SIDE-1", "build", {
+            status: "blocked", blocked: true, question_state: "response_needed",
+          })]),
+        ]), "out"),
+      ];
+      renderLive();
+      const core = await roomEl("Core");
+      const side = await roomEl("Side");
+      const coreCard = screen.getByRole("region", { name: "Room Core" });
+      const sideCard = screen.getByRole("region", { name: "Room Side" });
+      expect(core.getByTestId("room-tag")).toHaveTextContent("CORE");
+      expect(core.getByTestId("room-links")).toHaveTextContent("Linked to SIDE");
+      expect(core.getByTestId("room-linked-to").className).toContain("text-st-next");
+      expect(core.getByTestId("room-counts").className).not.toContain("font-mono");
+      expect(coreCard.querySelector("header")?.className).toContain("border-b");
+      expect(core.getByTestId("stage-row").className).toContain("border-b");
+      // A ticket that is stopped waiting on another ticket needs no person.
+      expect(coreCard.className).not.toContain("border-st-needs_you");
+      expect(core.queryByTestId("room-needs-you")).toBeNull();
+      expect(sideCard.className).toContain("border-st-needs_you");
+      expect(side.getByTestId("room-needs-you")).toHaveTextContent("1 needs you");
+    });
+
+    it("switches one room to PRDs and leaves the others by stage", async () => {
+      rooms.rooms = [
+        room("core", "Core", board([
+          agent("a1", [holding("CORE-1", "build", { prd: "CORE-P1" })]),
+        ])),
+        room("side", "Side", board([
+          agent("a2", [holding("SIDE-1", "build", { prd: "SIDE-P1" })]),
+        ]), "out"),
+      ];
+      renderLive();
+      const core = await roomEl("Core");
+      const side = await roomEl("Side");
+      fireEvent.click(core.getByRole("button", { name: "PRDs and maintenance" }));
+      expect(core.getAllByTestId("room-prd").map((g) => g.getAttribute("data-prd"))).toEqual(["CORE-P1"]);
+      expect(core.getByRole("button", { name: "PRDs and maintenance" })).toHaveAttribute("aria-pressed", "true");
+      expect(side.queryByTestId("room-prd")).toBeNull();
+      expect(side.getByRole("button", { name: "By stage" })).toHaveAttribute("aria-pressed", "true");
+      fireEvent.click(side.getByRole("button", { name: "PRDs and maintenance" }));
+      expect(side.getAllByTestId("room-prd").map((g) => g.getAttribute("data-prd"))).toEqual(["SIDE-P1"]);
+      expect(core.getAllByTestId("room-prd").map((g) => g.getAttribute("data-prd"))).toEqual(["CORE-P1"]);
+    });
+
+    it("view=prd in the address opens Rooms with every room set to PRDs", async () => {
+      rooms.rooms = [
+        room("core", "Core", board([
+          agent("a1", [holding("CORE-1", "build", { prd: "CORE-P1" })]),
+        ])),
+        room("side", "Side", board([
+          agent("a2", [holding("SIDE-1", "build", { prd: "SIDE-P1" })]),
+        ]), "out"),
+      ];
+      renderLive("/live?view=prd");
+      const core = await roomEl("Core");
+      const side = await roomEl("Side");
+      expect(screen.getByRole("tab", { name: "Rooms" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tab", { name: "Agent board" })).toHaveAttribute("aria-selected", "false");
+      expect(core.getByRole("button", { name: "PRDs and maintenance" })).toHaveAttribute("aria-pressed", "true");
+      expect(side.getByRole("button", { name: "PRDs and maintenance" })).toHaveAttribute("aria-pressed", "true");
+      expect(core.getAllByTestId("room-prd").map((g) => g.getAttribute("data-prd"))).toEqual(["CORE-P1"]);
+      expect(side.getAllByTestId("room-prd").map((g) => g.getAttribute("data-prd"))).toEqual(["SIDE-P1"]);
+    });
+
+    it("a collapsed room keeps its header and stage row and renders nothing below them", async () => {
+      rooms.rooms[0] = room("core", "Core", board([
+        agent("a1", [holding("CORE-1", "build")]),
+      ]));
+      renderLive();
+      const core = await roomEl("Core");
+      expect(core.getAllByTestId("stage-cell")).toHaveLength(7);
+      expect(core.queryAllByTestId("room-ticket").length).toBeGreaterThan(0);
+      const collapse = core.getByRole("button", { name: "Collapse" });
+      expect(collapse).toHaveAttribute("aria-expanded", "true");
+      fireEvent.click(collapse);
+      expect(core.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+      expect(core.getByRole("button", { name: "Core" })).toBeInTheDocument();
+      expect(core.getByTestId("room-counts")).toBeInTheDocument();
+      expect(core.getAllByTestId("stage-cell")).toHaveLength(7);
+      expect(core.queryAllByTestId("room-ticket")).toHaveLength(0);
+      expect(core.queryAllByTestId("room-stage")).toHaveLength(0);
+    });
+
+    it("clicking a project name opens that room alone with its queues, and All rooms brings the rest back", async () => {
+      renderLive();
+      const core = await roomEl("Core");
+      await roomEl("Side");
+      fireEvent.click(core.getByRole("button", { name: "Core" }));
+      await waitFor(() => expect(screen.getAllByTestId("live-room")).toHaveLength(1));
+      expect(screen.getAllByTestId("live-room")[0]).toHaveAttribute("data-project", "core");
+      const solo = await roomEl("Core");
+      expect(solo.getAllByTestId("room-queue")).toHaveLength(7);
+      fireEvent.click(screen.getByRole("button", { name: "All rooms" }));
+      await waitFor(() => expect(screen.getAllByTestId("live-room")).toHaveLength(2));
+      expect(screen.queryByRole("button", { name: "All rooms" })).not.toBeInTheDocument();
+      expect((await roomEl("Core")).queryByTestId("room-queue")).toBeNull();
+    });
+  });
+
   describe("Bot theme on Live", () => {
     beforeEach(() => window.localStorage.clear());
     afterEach(() => window.localStorage.clear());

@@ -498,7 +498,8 @@ def _answered_at(item: Item) -> datetime | None:
 
 
 #: The item kinds a signed-off item is split by. An item with no kind (or another value)
-#: counts in `signed_off_items` and in none of the three.
+#: counts in `signed_off_items` and in none of the three. A `performance` item (GRPH-3485)
+#: is one of those: it has no column of its own yet, so it counts in `signed_off_items` only.
 _SIGNED_OFF_KINDS = ("fix", "feature", "chore")
 
 

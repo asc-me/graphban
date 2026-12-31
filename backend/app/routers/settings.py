@@ -771,9 +771,12 @@ class ArbiterSettingIn(BaseModel):
 
 
 def _arbiter_setting_out(db: Session, user: User) -> dict:
+    from app.services import arbiter_pause
+
     return {**arbiter_config.read(db), "choices": arbiter_config.choices(),
             "last_failure": arbiter_config.last_failure(db),
-            "can_change": code_sync.is_box_admin(db, user)}
+            "can_change": code_sync.is_box_admin(db, user),
+            "pause": arbiter_pause.read(db)}
 
 
 @router.get("/arbiter")
@@ -782,6 +785,32 @@ def get_arbiter_setting(db: Session = Depends(get_db), user: User = Depends(get_
     can_change}`; `choices` are the `harness:model` an admin may pick (frontier or S).
     A signed-in person."""
     return _arbiter_setting_out(db, user)
+
+
+
+@router.get("/arbiter/status")
+def get_arbiter_status(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """What the Arbiter page shows (GRPH-3433): the machines, each project the reader may see,
+    how often people agreed and the last failure. A signed-in person only; an API key is
+    refused. Machine names, the server's totals and the last failure are a server admin's: any
+    other person gets the watcher's state and the rows of the projects they can read."""
+    from app.security import authz
+    from app.services import arbiter_status
+
+    bearer = authorization.split(" ", 1)[1] if authorization and \
+        authorization.lower().startswith("bearer ") else ""
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(403, "the Arbiter page is a person's read: an API key cannot make it",
+                      rule_id=ARBITER_SETTING_PERSON_RULE,
+                      hint="read the project's arbiter at GET /api/projects/{id}/arbiter")
+    user = get_current_user(request=request, authorization=authorization, db=db)
+    return arbiter_status.status(db, user, is_admin=code_sync.is_box_admin(db, user),
+                                 readable_ids=authz.readable_project_ids(db, user.id))
 
 
 @router.put("/arbiter")

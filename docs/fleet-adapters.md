@@ -124,7 +124,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc27` | **exactly `0.18.78rc27`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc28` | **exactly `0.18.78rc28`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -1322,6 +1322,14 @@ An item in `review` is treated the same way (GRPH-2841): a sibling that shares i
 spawned, with or without a live reviewer, and the `contention` line names the item, the files and
 the reviewer. Only a path on the project's `plan.review_holds` list (migrations and generated
 files by default) keeps the sibling waiting until the item leaves review.
+
+Before proposing a branch that shares files with trunk commits it lacks, gbfleet merges the
+trunk in. It does not when the head already has a passing `suite_green` and merges with no
+conflict (GRPH-3582): a merge commit would drop that pass and start every check again. The item
+records `kept at its green head`, the PR body says how far behind it is and which files are
+shared, and `--merge` treats that PR as `BEHIND` (below) for as long as the trunk holds commits
+that change its files, whether or not the forge requires branches to be up to date. A merge done
+by hand on the forge is not covered by this check.
 
 With `--merge`, a PR that is `BEHIND` its base is rebased (`gh pr update-branch --rebase`)
 and left for CI to attest the new head before merging. When that PR's new migration has a

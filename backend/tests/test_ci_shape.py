@@ -1036,7 +1036,8 @@ def test_gbagent_instruction_changes_run_the_budget_test(path):
     jobs = _workflow()["jobs"]
     step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "filter")
     assert path in yaml.safe_load(step["with"]["filters"])["instructions"]
-    assert jobs["changes"]["outputs"]["instructions"] == "${{ steps.filter.outputs.instructions }}"
+    assert jobs["changes"]["outputs"]["instructions"] == (
+        "${{ steps.filter.outputs.instructions == 'true' || steps.push_base.outputs.all == 'true' }}")
     job = jobs["fleet-instructions"]
     assert "needs.changes.outputs.instructions == 'true'" in job["if"]
     test_file = "tests/test_gbagent_project_instructions.py"

@@ -74,6 +74,8 @@ NOT_PROJECT_BOUND = {
 CANNOT_REACH = {
     ("GET", "/api/arbiter/wanted"):
         "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
+    ("GET", "/api/arbiter/pause"):
+        "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
     ("POST", "/api/arbiter/starts"):
         "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
     ("POST", "/api/arbiter/tries"):
@@ -87,6 +89,8 @@ CANNOT_REACH = {
     ("DELETE", "/api/settings/arbiter/keys/{key_id}"):
         "settings.arbiter_key_person_only refuses every API key before any project check",
     ("PUT", "/api/settings/arbiter"):
+        "settings.arbiter_person_only refuses every API key before any project check",
+    ("GET", "/api/settings/arbiter/status"):
         "settings.arbiter_person_only refuses every API key before any project check",
     ("PUT", "/api/projects/{project_id}/arbiter"):
         "project.arbiter_person_only refuses keys before looking up the project",

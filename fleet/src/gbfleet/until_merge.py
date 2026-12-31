@@ -1774,6 +1774,16 @@ class MigrationTurns:
     held: list[dict] = field(default_factory=list)
     waits: list[str] = field(default_factory=list)
     poll: list[str] = field(default_factory=list)
+    #: GRPH-3573. Failed renumbers per (item, head, main's migration head).
+    failures: dict = field(default_factory=dict)
+    #: Keys that failed `MIGRATION_GIVE_UP_AFTER` times: not tried again, and no turn kept.
+    gave_up: dict = field(default_factory=dict)
+    #: Rows whose current head still matches a failed renumber on this pass.
+    gave_up_this_pass: set[str] = field(default_factory=set)
+
+
+#: A renumber that fails this many passes in a row for one head gives up the turn.
+MIGRATION_GIVE_UP_AFTER = 3
 
 
 def _remote_heads(repo: Path, remote: str) -> dict[str, str]:
@@ -1864,6 +1874,7 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
     from . import migration_renumber
     from .until_review import _live_on, review_held
     turns.held, turns.waits, turns.poll = [], [], []
+    turns.gave_up_this_pass.clear()
     if not rows or not remote or not base.startswith(remote + "/") or not Path(repo).is_dir():
         return turns
     heads = _remote_heads(repo, remote)
@@ -1881,6 +1892,8 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
     if turns.migration != head:
         turns.item = ""
         turns.migration = head
+        turns.failures.clear()
+        turns.gave_up.clear()
     turns.base = base_sha
     by_id = {str(r.get("id") or ""): r for r in rows}
     if turns.item and _turn_lapsed(planner, repo, turns.item, by_id.get(turns.item)):
@@ -1922,6 +1935,14 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
         busy = (review_spawn_open or review_held(row) or item in under_review
                 or _live_on(live, item, branch))
         refused = bool(getattr(planned, "refused", ""))
+        # GRPH-3573. Before the holder check. A row that already gave up is not put
+        # back into the queue behind whoever took the turn on the pass after.
+        fail_key = (item, sha, turns.migration)
+        if fail_key in turns.gave_up:
+            turns.gave_up_this_pass.add(item)
+            if turns.item == item:
+                turns.item = ""
+            continue
         holder = turns.item if turns.item != item else ""
         if holder and not refused:
             url = _recorded_pr_url(by_id.get(holder) or {})
@@ -1949,6 +1970,25 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
             continue
         if attempt.action == "none":
             continue
+        if attempt.action == "held":
+            count = turns.failures.get(fail_key, 0) + 1
+            turns.failures[fail_key] = count
+            if count >= MIGRATION_GIVE_UP_AFTER:
+                line = (f"{item}: migration renumber failed {count} times for this head "
+                        f"and main's migration head; not retried until one moves: "
+                        f"{attempt.reason}")
+                turns.gave_up[fail_key] = line
+                turns.gave_up_this_pass.add(item)
+                # Named on this pass, which is the one the drain can stall on. Later
+                # passes hit `gave_up` above and do not say it again.
+                turns.waits.append(line)
+                observe.emit("review_migration_gave_up", item=item, commit=sha, detail=line)
+                if turns.item == item:
+                    turns.item = ""
+                continue
+        else:
+            for key in [k for k in turns.failures if k[0] == item]:
+                del turns.failures[key]
         turns.item = item
         turns.held.append(row)
         turns.poll.append(item)

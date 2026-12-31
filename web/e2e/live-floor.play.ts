@@ -25,6 +25,33 @@ test.afterEach(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
+test("room cards sit at least two per row at 1568 with the side panel open, and one per row at 800", async ({ page }) => {
+  for (const width of [1568, 800]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const rooms = page.getByTestId("live-room");
+    await rooms.nth(2).waitFor({ timeout: 120_000 });
+    if (width === 1568) {
+      await expect(page.getByRole("complementary", { name: "Side panel" })).toBeVisible();
+    }
+    const boxes = await rooms.evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { y: r.y, width: r.width };
+      }),
+    );
+    expect(boxes).toHaveLength(3);
+    for (const b of boxes) expect(b.width).toBeGreaterThanOrEqual(380);
+    const firstRow = boxes.filter((b) => Math.abs(b.y - boxes[0]!.y) < 1);
+    if (width === 1568) {
+      expect(firstRow.length).toBeGreaterThanOrEqual(2);
+    } else {
+      expect(firstRow).toHaveLength(1);
+      expect(new Set(boxes.map((b) => Math.round(b.y))).size).toBe(3);
+    }
+  }
+});
+
 test("writes one screenshot of the fixture at 1568px and one at 800px", async ({ page }) => {
   const out = join(tmp, "shots");
   const paths = await shoot(out, { page, origin: LAYOUT_ORIGIN });

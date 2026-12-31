@@ -428,6 +428,15 @@ function renderSessions(rows: Session[]) {
 }
 
 describe("Settings → Sessions (GRPH-P137, GRPH-2719)", () => {
+  it("shows the date each browser sign-in ends, and none for a CLI one (GRPH-P167)", async () => {
+    const ends = "2027-03-31T12:00:00+00:00";
+    renderSessions([{ ...cli, ends_at: null }, { ...browser, ends_at: ends }]);
+    const rows = await screen.findAllByTestId("session-row");
+    expect(within(rows[0]).getByTestId("session-ends")).toHaveTextContent("—");
+    expect(within(rows[1]).getByTestId("session-ends")).toHaveTextContent(
+      new Date(ends).toLocaleDateString());
+  });
+
   it("lists each sign-in with machine, kind and the live keys under it", async () => {
     renderSessions([cli, browser]);
     const rows = await screen.findAllByTestId("session-row");

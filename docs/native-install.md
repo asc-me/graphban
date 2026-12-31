@@ -68,6 +68,20 @@ python3 graphban-<tag>/scripts/graphban_host.py upgrade \
   --root /opt/graphban --release ./graphban-<tag> --sha "$(cat graphban-<tag>/GIT_SHA)"
 ```
 
+## Which address it listens on
+
+`--bind` is the address the API listens on. The default is `127.0.0.1`: only this
+computer can reach it. Pass `--bind 0.0.0.0` for every IPv4 interface, or one
+interface's address, so that other machines can. The installer writes it into the
+unit as `HOST`.
+
+`upgrade` rewrites the unit, so pass `--bind` (and `--port`) again if you did not
+take the default. Settings → This box → Updates **Install** passes neither.
+
+Releases up to 2026.12.93 ignored `HOST` and always listened on `0.0.0.0`. If
+other machines reach your box, upgrade from the command line with
+`--bind 0.0.0.0`.
+
 ## Layout
 
 ```

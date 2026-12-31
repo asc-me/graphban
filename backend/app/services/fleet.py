@@ -1046,7 +1046,7 @@ def list_agents(db: Session, project_id: str | None = None, *,
                 held.setdefault(it.claimed_by, []).append((it, "build"))
             if it.review_claimed_by in mine:
                 held.setdefault(it.review_claimed_by, []).append((it, "review"))
-    assigned = _assigned_for(db, agents)
+    assigned, delegations = _assigned_for(db, agents)
     out = []
     for a in agents:
         state = ("offline" if a.api_key_id in dead_keys
@@ -1089,6 +1089,12 @@ def list_agents(db: Session, project_id: str | None = None, *,
             # Safe to emit. It is the seat's ROW id, never its code — the code is hashed
             # and `list_enrolments` deliberately returns no fragment of it.
             "enrolment_id": a.enrolment_id,
+            # The seat's delegation, so a supervisor can tell THIS child's batch
+            # registrations from another seat that redeemed on the same worktree
+            # (GRPH-3576). None is "no seat, or a seat with no delegation", which is
+            # a different claim from the key being absent — an older server omits it.
+            # Read off the seat `_assigned_for` already loaded. Not a new query.
+            "delegation_id": delegations.get(a.id),
             "dismissed": a.dismissed_at is not None,
             # Derived (GRPH-814): silent for longer than a seat can live, so it cannot return.
             "retired": retired(a),
@@ -1272,8 +1278,12 @@ def roster_view(payload: dict, view: str) -> dict:
             "retired": retired_n}
 
 
-def _assigned_for(db: Session, agents: list[Agent]) -> dict[str, dict]:
-    """`{agent_id: {item, state, reason, held_by}}` for every agent on a bound seat.
+def _assigned_for(db: Session, agents: list[Agent]) -> tuple[dict[str, dict], dict[str, str | None]]:
+    """`({agent_id: {item, state, reason, held_by}}, {agent_id: delegation_id})`.
+
+    The second map is the seat's `delegation_id`, including None when the bound seat
+    names none. Agents with no bound seat are absent from it. `list_agents` emits that
+    as `delegation_id` on the row (GRPH-3576).
 
     Two queries per `_batches` slice of the roster (GRPH-1668), plus one holder lookup
     when a taken row still names a claimant (ghost versus a live hold). `claimed` when
@@ -1284,19 +1294,21 @@ def _assigned_for(db: Session, agents: list[Agent]) -> dict[str, dict]:
     """
     seat_ids = [a.enrolment_id for a in agents if a.enrolment_id]
     if not seat_ids:
-        return {}
+        return {}, {}
     seats = {s.id: s for batch in _batches(seat_ids) for s in db.scalars(select(Enrolment).where(
         Enrolment.id.in_(batch), Enrolment.item_id.isnot(None))).all()}
     if not seats:
-        return {}
+        return {}, {}
     items = {i.id: i for batch in _batches(sorted({s.item_id for s in seats.values()}))
              for i in db.scalars(select(Item).where(Item.id.in_(batch))).all()}
     now = datetime.now(timezone.utc)
     out: dict[str, dict] = {}
+    delegations: dict[str, str | None] = {}
     for a in agents:
         seat = seats.get(a.enrolment_id) if a.enrolment_id else None
         if seat is None:
             continue
+        delegations[a.id] = seat.delegation_id or None
         item = items.get(seat.item_id)
         if item is None:
             out[a.id] = {"item": seat.item_id, "state": "taken", "reason": "missing",
@@ -1311,7 +1323,7 @@ def _assigned_for(db: Session, agents: list[Agent]) -> dict[str, dict]:
                 reason, held_by = refused
             out[a.id] = {"item": item.key, "state": "taken", "reason": reason,
                          "held_by": held_by}
-    return out
+    return out, delegations
 
 
 def dismiss_agent(db: Session, *, agent_id: str, undo: bool = False) -> Agent:
@@ -2361,6 +2373,10 @@ def _release_to_open(db: Session, item: Item, status: str = "next") -> str:
     blocker waits on an open item or a typed wait the row goes `blocked` instead; otherwise
     the blocker clears and its text is kept as a note. Mutates without committing.
     """
+    if status == "next":
+        # GRPH-3485. A held row that never started (`backlog` or `blocked` with a holder) and
+        # has no type is not put in `next` by a release. A row leaving in_progress is.
+        status = items_svc.next_or_held(item)
     current = (item.blocker or "").strip()
     if not current:
         item.status = status
@@ -3474,13 +3490,18 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
         return None
 
     my_vendor = ((me.capabilities or {}).get("vendor") if me else None)
-    if isinstance(my_vendor, str) and my_vendor.strip():
+    # One candidate or none has nothing to prefer between, so no author is read.
+    if len(candidates) > 1 and isinstance(my_vendor, str) and my_vendor.strip():
         # Same folding as the receipt (GRPH-1120). Preferring a `grok` reviewer
         # for an `xai` author would hand same-model review out as the cross-vendor
         # case this sort exists to find.
         mine = canonical_vendor(my_vendor)
         authors = {}
-        for author in db.scalars(select(Agent)).all():
+        # GRPH-3574: only these candidates' authors. The table grows with every child a
+        # drain starts, and reading all of it cost seconds on every claim.
+        built_by = {it.built_by for it in candidates if it.built_by}
+        for author in (a for ids in _batches(sorted(built_by))
+                       for a in db.scalars(select(Agent).where(Agent.id.in_(ids)))):
             declared = (author.capabilities or {}).get("vendor")
             authors[author.id] = (canonical_vendor(declared)
                                   if isinstance(declared, str) and declared.strip()
@@ -5948,6 +5969,10 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     item.claimed_at = None
     db.commit()
     db.refresh(item)
+    # GRPH-3575. A bug reaching `done` confirms its misses, and a later evidence-only save
+    # no longer re-reads them.
+    harness_svc.on_bug_updated(db, item)
+    db.commit()
     # GRPH-1772. This path writes `done` itself, so `update_item`'s release does not run.
     from app.services.waits import release_when_blocking_fix_done
     release_when_blocking_fix_done(db, item)
@@ -6268,6 +6293,10 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     from app.services import observations as observations_svc
     observations_svc.on_bounce(db, item)
     if unmerged:
+        # GRPH-3575. A bug leaving `done` puts its misses back to unconfirmed.
+        from app.services import harness as harness_svc
+        harness_svc.on_bug_updated(db, item)
+        db.commit()
         # GRPH-3268. A done item leaving `done` flags the live versions its PRD produced.
         from app.services import documents as documents_svc
         documents_svc.on_item_status(db, item, "done")
@@ -9875,8 +9904,14 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         # GRPH-2609. Union only. The declared file touchpoint stays: this records what
         # the diff changed, and it does not shrink the reservation (that is a later item).
         # An empty reason is refused in the receipt, before this write.
-        item.touchpoints = items_svc.union_touchpoints(
-            item.touchpoints, _changed_symbol_paths(reason))
+        widened = items_svc.union_touchpoints(item.touchpoints, _changed_symbol_paths(reason))
+        grew = list(widened or []) != list(item.touchpoints or [])
+        item.touchpoints = widened
+        if grew:
+            # GRPH-3585. A save of the bug skips the verdict update unless its own inputs
+            # changed, so widening them here updates the verdicts itself (bugs only).
+            from app.services import harness as harness_svc
+            harness_svc.on_bug_updated(db, item)
         from app.services import areas as areas_svc
         areas_svc.refresh_item(db, item)  # GRPH-3486: new touchpoints can change a suggestion
     if kind == "moved":

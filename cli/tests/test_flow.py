@@ -68,6 +68,17 @@ def _run(monkeypatch, argv, *, reply=PAGE, error=None):
     return main(argv), rec
 
 
+def test_the_kind_filter_takes_performance_and_refuses_an_unknown_type(home, monkeypatch, capsys):
+    """GRPH-3485: `performance` is the fourth type; the parser still refuses a typo."""
+    code, rec = _run(monkeypatch, ["flow", "--kind", "performance"])
+    assert code == 0
+    (_, path, _), = rec.calls
+    assert parse_qs(urlsplit(path).query)["kind"] == ["performance"]
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, ["flow", "--kind", "speed"])
+    assert "performance" in capsys.readouterr().err
+
+
 def test_it_reads_the_pages_endpoint_once_with_the_period_and_filters(home, monkeypatch):
     code, rec = _run(monkeypatch, ["flow", "--start", "2026-11-10", "--end", "2026-11-17",
                                    "--compare", "release", "--at", "2026-11-12",

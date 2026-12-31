@@ -111,6 +111,8 @@ from .until_review import (
     STAFF_EVERY_ROW, REVIEW_RETRY_BACKOFF_S, REVIEW_RETRY_BACKOFF_MAX_S, HOLD_GONE,
     HOLD_UNSTAFFED, HOLD_WITHHELD, _stale_holds, _stale_review_hold, _lift_stale_review_holds,
     _review_waits_on_live, _review_busy, _has_claimed, _child_touches, HOLD_RECHECK_SECONDS,
+    _count_reviewer_exit, _rows_still_reviewable, _reviewer_reviewed, _start_reviewer_run,
+    _note_review_holds, ReviewerRun,
     _exited,
     _offer_merged_for_review, _exited_build_items, _track_exits, _hand_exited_to_review,
     _renew_review_hold, _release_empty_review, _release_empty_branches, review_held,
@@ -1655,6 +1657,14 @@ def _loop(
     mint_deadline = time.monotonic() + mint_budget
     mint_left = mint_tries
     review_fails = 0
+    # GRPH-3540. Failed reviewers are counted per scope: a drain's reviewer is scoped to one
+    # PRD or line, so one scope's reviewers cannot use up another scope's attempts.
+    review_fails_by: dict[str, int] = {}
+    # GRPH-3540. id(child) -> what this run saw of each reviewer it started: its scope, the
+    # rows nobody was reviewing when it started, and who held which review claim while it
+    # ran. A review outcome is credited to the reviewer that made it, read off the items: a
+    # bounce between roster polls leaves neither ever_claimed nor review_items.
+    reviewer_runs: dict[int, ReviewerRun] = {}
     ci_stuck: list[dict] = []
     ci_logged: set[tuple[str, str, str]] = set()  # GRPH-1392: events already logged
     builder_ci_logged: set[tuple[str, str, str]] = set()  # GRPH-1708
@@ -2448,22 +2458,46 @@ def _loop(
                     rows_for_reap = rows_for_reap + _widened(beyond)
             except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
                 watchdog_mod.current.retry("review_rows(reap)", exc)
-                rows_for_reap = []
+                rows_for_reap, beyond = [], []
             unheld_at_reap = [r for r in rows_for_reap
                               if not review_held(r) and not review_hold_withheld(r)
                               and str(r.get("id")) not in stopped]
+            # GRPH-3540. Every review row as just read, this run's or not: an item in it has
+            # not left review, and the holders on it are who is reviewing right now.
+            _note_review_holds(reviewer_runs, children, [*rows_for_reap, *beyond])
+            in_review = {str(r.get("id")): r for r in [*rows_for_reap, *beyond] if r.get("id")}
             for child in finished:
+                reviewer_run = reviewer_runs.get(id(child))
+                child_scope = reviewer_run.scope if reviewer_run is not None else None
+                scope_key = child_scope if child_scope is not None else ""
+                if child_scope is None or drain is None:
+                    scope_unheld = unheld_at_reap
+                else:
+                    scope_unheld = [r for r in unheld_at_reap
+                                    if _scope_of(drain.bind(r)) == child_scope]
                 if child.agent_id is None and wave.adapters.is_dead(child.adapter):
                     # GRPH-2118. Its adapter is dead, not the review: the streak that killed
                     # it is not reviewers failing. The next reviewer starts on a fallback
                     # lane, or `_leave` exits naming the adapter.
-                    review_fails = 0
-                elif unheld_at_reap and not child.held_items:
-                    review_fails += 1
-                    # GRPH-2499. Its refusal is read again before another reviewer starts.
-                    forget_review_reads(review_refused)
-                elif child.held_items:
-                    review_fails = 0
+                    review_fails_by[scope_key] = 0
+                else:
+                    # GRPH-3540. Per scope; a reviewer that did review is not a failure.
+                    # A claim on the roster is not a disposition: sign-off, bounce or pass
+                    # is read off the items, including a bounce the roster never saw, and
+                    # credited to the reviewer that made it, not to the one exiting now.
+                    failing = scope_unheld and not child.held_items
+                    reviewed: bool | None = False
+                    if reviewer_run is not None:
+                        reviewed = _reviewer_reviewed(
+                            planner, reviewer_run,
+                            str(getattr(child, "agent_id", None) or ""), in_review)
+                    _count_reviewer_exit(
+                        review_fails_by, scope_key,
+                        reviewed=reviewed,
+                        scope_unheld=bool(scope_unheld), held=bool(child.held_items))
+                    if failing and not child.held_items and not reviewed:
+                        # GRPH-2499. Its refusal is read again before another reviewer starts.
+                        forget_review_reads(review_refused)
             # READ THE EXIT RECORD BEFORE DROPPING THE CHILD (GRPH-834). `watch_tick` reports
             # exits, but it ran a few lines up — a child that exited in between is in
             # `finished` and was never reported, and the line below removes it from `children`
@@ -2516,6 +2550,7 @@ def _loop(
             # the run `review-unsigned` over an item it was never able to review.
             staff_all = _staff_every_row(planner)
             rows, rows_outside = _split(_review_rows(planner))
+            _note_review_holds(reviewer_runs, children, rows + rows_outside)
             # Capture only this run's rows, before staffing can widen the pass.
             verification = sched.Verification.start(
                 getattr(planner, "project_id", ""), agent_id, base, rows)
@@ -3185,6 +3220,9 @@ def _loop(
         # hold can read as lapsed while that child is still on it, and a second reviewer then
         # takes the claim out from under the first, whose sign_off is refused.
         unheld_review = _unreviewed_rows(rows, live, reviewing_seen)
+        # GRPH-3540. Kept whole: the rows a reviewer started below could claim, before the
+        # PR, CI and ceiling holds narrow what a reviewer is STARTED for.
+        nobody_reviewing = list(unheld_review)
         # GRPH-3527. Held back above; `_pr_opened` below has none of those checks.
         pr_held = [r for r in unheld_review if str(r.get("id")) in no_pr]
         unheld_review = [r for r in unheld_review if r not in pr_held]
@@ -3227,6 +3265,14 @@ def _loop(
             if wait_line not in wave.review_waits:
                 wave.review_waits.append(wait_line)
         if unheld_review and need <= 0 and not review_busy:
+            # GRPH-3573. A renumber that gave up leaves the row outside `held` and
+            # `poll` so this loop can stall on it. The clash is still red — the push
+            # never landed — and `_ci_attested` would bounce that red as a delivery
+            # failure, drop the row from review, and the drain would exit idle.
+            if turns.gave_up_this_pass:
+                unheld_review = [r for r in unheld_review
+                                 if str(r.get("id") or "") not in turns.gave_up_this_pass]
+        if unheld_review and need <= 0 and not review_busy:
             unheld_review, ci_waiting, ci_blocked = _ci_attested(
                 unheld_review, repo, ci_logged, planner=planner, agent_id=agent_id,
                 base=base, observed=verification.checked if verification else None)
@@ -3255,6 +3301,22 @@ def _loop(
                 observe.emit("verification_unread", capacity="unknown", detail=str(exc))
         # GRPH-1387: the gate's reason is kept so the wait below names it, read once per poll
         # and only when this branch would otherwise spawn.
+        # GRPH-3540. A scope whose reviewers failed REVIEWER_FAILS times stops getting
+        # reviewers; the other scopes' rows still do. Its rows stay unsigned and the exit
+        # names them.
+        def _row_scope(row) -> str:
+            return _scope_of(drain.bind(row)) if drain is not None else ""
+        if unheld_review:
+            reviewable = _rows_still_reviewable(
+                unheld_review, review_fails_by, _row_scope, REVIEWER_FAILS)
+            if reviewable:
+                unheld_review = reviewable
+                review_fails = review_fails_by.get(_row_scope(reviewable[0]), 0)
+            else:
+                # Every scope with an unheld row has used its attempts: the old exit/wait.
+                review_fails = REVIEWER_FAILS
+        else:
+            review_fails = 0
         review_gate = None
         if unheld_review and need <= 0 and not review_busy and live:
             review_gate = _room_refusal(wave, room, len(live))
@@ -3320,11 +3382,18 @@ def _loop(
             failover(seat, "", "", review_factory, review_chosen)
             if len(children) > kids:
                 review_spawned.append(children[-1])
+                # Offered: the rows of its scope nobody is reviewing. A row another
+                # reviewer holds is that reviewer's, and its outcome is not this one's.
+                _start_reviewer_run(
+                    reviewer_runs, children[-1], _row_scope(unheld_review[0]),
+                    [r for r in nobody_reviewing
+                     if _row_scope(r) == _row_scope(unheld_review[0])], children)
                 if wanted > 0:
                     observe.emit("review_before_build", detail=_review_before_build(
                         wave, unheld_review, wanted))
             if len(wave.spawned) == before:
-                review_fails += 1
+                _sc = _row_scope(unheld_review[0])
+                review_fails_by[_sc] = review_fails_by.get(_sc, 0) + 1
             continue
 
         # GRPH-2994. An unheld review row this pass did not start a reviewer for is said, with
@@ -3339,7 +3408,9 @@ def _loop(
             if unheld_review and live:
                 for wait_line in _review_waits_on_live(
                         wave, unheld_review, live, review_spawned=review_spawned,
-                        gate=review_gate):
+                        gate=review_gate,
+                        can_take=lambda c, r: id(c) not in reviewer_runs
+                        or reviewer_runs[id(c)].scope == _row_scope(r)):
                     if wait_line not in waits:
                         waits.append(wait_line)
             empty = 0

@@ -20,7 +20,8 @@ import { PlannerDesk } from "./PlannerDesk";
 import { PlannerStrip } from "./PlannerStrip";
 import { PresenceStrip } from "./PresenceStrip";
 import { RoleCounts } from "./RoleCounts";
-import { Rooms } from "./Rooms";
+import type { RoomsView } from "./Room";
+import { Rooms, type RoomReveal } from "./Rooms";
 import { SidePanel } from "./SidePanel";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
@@ -75,19 +76,20 @@ function useMissedPolls(projectIds: string[], queries: PollQuery[]) {
   };
 }
 
-type LiveViewMode = "stage" | "prd" | "agents";
+type LiveViewMode = "rooms" | "agents";
 
 const VIEWS: { id: LiveViewMode; label: string }[] = [
-  { id: "stage", label: "Rooms by stage" },
-  { id: "prd", label: "Rooms by PRD" },
+  { id: "rooms", label: "Rooms" },
   { id: "agents", label: "Agent board" },
 ];
 
 /**
  * Observe Live. GRPH-2937 (PRD GRPH-P144 "Live rooms"): each project in the filter is a room
- * of seven stages, with a planner strip above and the rooms' alerts beside, in two views (by
- * stage, by PRD). The third view is the agent board of PRD-47 S11 — presence strip, planner
- * desk, ticket lanes, per-agent board and stream — kept as it is.
+ * of seven stages, with a planner strip above and the rooms' alerts beside. GRPH-3518 gives
+ * each room its own By stage / PRDs and maintenance choice, so the page keeps two views:
+ * Rooms and the agent board of PRD-47 S11 — presence strip, planner desk, ticket lanes,
+ * per-agent board and stream — kept as it is. An old `view=prd` link opens Rooms with every
+ * room set to PRDs and maintenance.
  */
 export function LiveView() {
   const { activeId, active, projects } = useProjectCtx();
@@ -96,7 +98,12 @@ export function LiveView() {
   const [params, setParams] = useSearchParams();
   const user = params.get("user");
   const viewParam = params.get("view");
-  const view: LiveViewMode = viewParam === "prd" || viewParam === "agents" ? viewParam : "stage";
+  const view: LiveViewMode = viewParam === "agents" ? "agents" : "rooms";
+  const initialRoomView: RoomsView = viewParam === "prd" ? "prd" : "stage";
+  const projectTags = React.useMemo(
+    () => Object.fromEntries(projects.map((p) => [p.id, p.tag])),
+    [projects],
+  );
   const reduced = useReducedMotion();
   const [filter, setFilter] = React.useState<string | null>(null);
   const filterId = filter ?? activeId ?? "";
@@ -183,6 +190,18 @@ export function LiveView() {
   const streamProject = allMode ? activeId : filterId;
   const { data: roomsFeed } = useLiveProjectFeed(streamProject || undefined, intervalMs, !paused && view !== "agents");
   const [ticket, setTicket] = React.useState<string | null>(null);
+  const [reveal, setReveal] = React.useState<RoomReveal | null>(null);
+  const revealSeq = React.useRef(0);
+  function showRoom(projectId: string, ticketId: string) {
+    setHidden((h) => {
+      if (!h.has(projectId)) return h;
+      const next = new Set(h);
+      next.delete(projectId);
+      return next;
+    });
+    revealSeq.current += 1;
+    setReveal({ projectId, ticket: ticketId, nonce: revealSeq.current });
+  }
   const filterLabel = allMode ? null : `${projects.find((p) => p.id === filterId)?.name ?? filterId} and linked`;
 
   const feed = focusId ? focusFeed : projectFeed;
@@ -282,7 +301,7 @@ export function LiveView() {
             aria-selected={view === v.id}
             onClick={() => {
               const next = new URLSearchParams(params);
-              if (v.id === "stage") next.delete("view");
+              if (v.id === "rooms") next.delete("view");
               else next.set("view", v.id);
               setParams(next, { replace: true });
             }}
@@ -340,10 +359,16 @@ export function LiveView() {
               )}
               <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
                 <div className="min-w-0 space-y-4">
-                  <PlannerStrip rooms={rooms.filter((r) => !hidden.has(r.project_id))} />
+                  <PlannerStrip
+                    rooms={rooms.filter((r) => !hidden.has(r.project_id))}
+                    feed={roomsFeed}
+                    fleet={fleet}
+                    servedAt={roomsFeed?.served_at ?? ""}
+                  />
                   <Rooms
                     rooms={rooms}
-                    view={view}
+                    initialView={initialRoomView}
+                    projectTags={projectTags}
                     stale={staleRooms}
                     hidden={hidden}
                     onHide={(id) => setHidden((h) => new Set(h).add(id))}
@@ -355,6 +380,7 @@ export function LiveView() {
                       })
                     }
                     onTicket={setTicket}
+                    reveal={reveal}
                   />
                 </div>
                 <SidePanel
@@ -366,8 +392,8 @@ export function LiveView() {
                   filterLabel={filterLabel}
                   projectId={allMode ? undefined : filterId}
                   ticket={ticket}
-                  onTicket={setTicket}
                   onClearTicket={() => setTicket(null)}
+                  onShowRoom={showRoom}
                 />
               </div>
             </div>

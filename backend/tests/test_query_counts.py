@@ -446,6 +446,9 @@ def _snapshot(client, auth, db, seeded):
     # released the silent holders, so this read is empty. A non-empty list is covered in
     # test_fleet_presence.py.
     assert status.pop("requeued") == []
+    # GRPH-3576 added delegation_id after this snapshot. No seat here carries a delegation.
+    for agent in status["agents"]:
+        assert agent.pop("delegation_id") is None
     return _normalise({
         "measured": dsvc.measured(db, proj, window_days=10_000),
         "finished_by_model": {f"{v}/{m}": c for (v, m), c in sorted(
@@ -530,6 +533,9 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
         # GRPH-2675: ids the offline sweep released on this call. The settle call above
         # already released the silent holders, so this read is empty.
         assert got[part].pop("requeued") == []
+        # GRPH-3576 added delegation_id after this snapshot, as in _snapshot above.
+        for agent in got[part]["agents"]:
+            assert agent.pop("delegation_id") is None
     # GRPH-2844: added after this snapshot, and covered in test_review_siblings.py.
     assert set(got["route"].pop("review_siblings")) == {"building", "rechecks", "undeclared"}
     # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from

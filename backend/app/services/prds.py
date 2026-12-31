@@ -3112,6 +3112,7 @@ def classify_work(db: Session, item: Item, *, force: bool = False) -> "WorkClass
     if row is None:
         row = WorkClassification(item_id=item.id, prd_id=item.prd_id)
         db.add(row)
+    was_unrelated = row.outcome == UNRELATED
     row.prd_id = item.prd_id
     row.outcome = outcome
     row.reasoning = reasoning
@@ -3124,6 +3125,11 @@ def classify_work(db: Session, item: Item, *, force: bool = False) -> "WorkClass
     row.needs_review = (outcome == UNRELATED and confidence < _UNRELATED_FLAG_MIN) or \
                        outcome == UNDECIDABLE
     db.commit()
+    if was_unrelated != (outcome == UNRELATED):
+        # GRPH-3575. A bug ruled unrelated withdraws the misses it wrote, and back.
+        from app.services import harness as harness_svc
+        harness_svc.on_bug_updated(db, item)
+        db.commit()
     db.refresh(row)
     return row
 
@@ -12812,9 +12818,11 @@ def _inherited_note(paths: list[str]) -> str:
 
 #: A piece's own file list: `Files: a.py, b/`, bold or bulleted too (GRPH-2268).
 _FILES_LINE = re.compile(
-    r"^(?:[-*+]\s+)?(?:\*\*|__)?Files(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.+)$", re.IGNORECASE)
-#: A path token: a directory (`a/b/`), a nested file, or a bare filename with an extension.
-_FILES_PATH = re.compile(r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$")
+    r"^(?:[-*+]\s+)?(?:\*\*|__)?Files(?:\*\*|__)?\s*:\s*(?:(?:\*\*|__)(?=\s))?\s*(.+)$", re.IGNORECASE)
+#: A path token: a directory (`a/b/`), a nested file, a bare filename with an extension, or
+#: a root dotfile (`.gitignore`, `.gbagent.toml`) (GRPH-3592).
+_FILES_PATH = re.compile(
+    r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$|^\.[A-Za-z][\w.\-]*$")
 
 
 #: A backend test module. `decompose_rules.py` is a module the section is adding;
@@ -12879,7 +12887,12 @@ def piece_files(text: str) -> list[str]:
             words = entry.strip().split()
             if not words:
                 continue
-            word = words[0].strip("`*_\"'()").rstrip(".:")
+            # The full stop can sit outside the backticks (`x.py`.), so it goes with them.
+            # A leading dot is part of the name.
+            word = words[0].lstrip("`*\"'(").rstrip("`*\"'().:")
+            # `_x_` is emphasis; the underscores of `__init__.py` are the name.
+            while len(word) > 1 and word[0] == word[-1] == "_":
+                word = word[1:-1].strip("`*\"'")
             if word and _FILES_PATH.match(word) and word not in out:
                 out.append(word)
     return out
@@ -12891,7 +12904,8 @@ _TOUCHES_LINE = re.compile(
     re.IGNORECASE)
 #: A `Touches:` entry: a path as `_FILES_PATH` reads it, or a glob over one
 #: (`backend/alembic/versions/*`).
-_TOUCHES_PATH = re.compile(r"^(?:[\w.\-*]+/)+[\w.\-*]*$|^[\w\-*][\w.\-*]*\.[\w*]+$")
+_TOUCHES_PATH = re.compile(
+    r"^(?:[\w.\-*]+/)+[\w.\-*]*$|^[\w\-*][\w.\-*]*\.[\w*]+$|^\.[A-Za-z][\w.\-*]*$")
 
 
 def section_touches(text: str) -> list[str]:

@@ -112,20 +112,23 @@ const CORE: LiveRoom = {
     [
       agent("CORE-A1", "builder-1", [
         holding("CORE-103", "Cache the board read", "build", { prd: "CORE-P1" }),
-      ], {
+      ]),
+      agent("CORE-A2", "builder-2", [
+        holding("CORE-104", "Export the audit log", "review", { status: "review", prd: "CORE-P1" }),
+      ], { model: "sonnet" }),
+      agent("CORE-PLN", "planner-1", [], {
+        role: "planner",
+        last_call: { tool: "delegate", target: "CORE-102", at: SERVED_AT, ok: true },
         delegations: {
           open: 1, claimed: 0, finished: 0, expired: 0, closed: 0, oldest_open_seconds: 120,
           rows: [{
             id: "d1", item: "CORE-102", state: "open", lane: "backend", requested_tier: "cheap",
-            declared_tier: null, declared_model: null, mismatch: false, delegated_by: "CORE-A1",
+            declared_tier: null, declared_model: null, mismatch: false, delegated_by: "CORE-PLN",
             agent_id: null, linked_by: null, outcome: null, closed_reason: null, closed_by: null,
             note: "", created_at: SERVED_AT, claimed_at: null, age_seconds: 120,
           }],
         },
       }),
-      agent("CORE-A2", "builder-2", [
-        holding("CORE-104", "Export the audit log", "review", { status: "review", prd: "CORE-P1" }),
-      ], { model: "sonnet" }),
       // The rooms read sends a `done` ticket only while an agent still holds it: `unheld`
       // never lists one (GRPH-3539).
       agent("CORE-A3", "builder-6", [
@@ -200,13 +203,39 @@ export const LIVE_FIXTURE_ROOMS: LiveRooms = {
 };
 
 const ALERTS: AlertsFeed = {
-  unread: 1,
-  alerts: [{
-    id: "al1", kind: "response_needed", project: "web", project_tag: "WEB",
-    title: "Which sign-in provider should the console use?", impact: "blocks",
-    question: "Which sign-in provider should the console use?", body: "", wait: "WEB-W1",
-    ticket: "WEB-201", prd: "WEB-P1", asked_by: "builder-3", created_at: SERVED_AT, read: false,
-  }],
+  unread: 3,
+  alerts: [
+    {
+      id: "al1", kind: "response_needed", project: "web", project_tag: "WEB",
+      title: "Which sign-in provider should the console use?", impact: "blocks",
+      question: "Which sign-in provider should the console use?",
+      body: "build.choice · builder-3 could not clear it: the choice is yours",
+      wait: "WEB-W1", ticket: "WEB-201", prd: "WEB-P1", asked_by: "builder-3",
+      stage: "build", recommendation: null, created_at: SERVED_AT, read: false,
+    },
+    {
+      id: "al2", kind: "response_needed", project: "core", project_tag: "CORE",
+      title: "Keep the 30-day retention window?", impact: "question",
+      question: "Keep the 30-day retention window?",
+      body: "spec.choice · spec-1 raised it: only a person can decide",
+      wait: "CORE-W1", ticket: "CORE-101", prd: "CORE-P2", asked_by: "spec-1",
+      stage: "spec",
+      recommendation: {
+        text: "Keep 30 days and document the exception.",
+        reason: "The spec already sets the window.",
+        source: "asker",
+      },
+      created_at: SERVED_AT, read: false,
+    },
+    {
+      id: "al3", kind: "response_needed", project: "ops", project_tag: "OPS",
+      title: "Rotate the runner images now?", impact: "question",
+      question: "Rotate the runner images now?",
+      body: "build.choice · builder-4 raised it: the choice is yours",
+      wait: "OPS-W1", ticket: "OPS-301", prd: null, asked_by: "builder-4",
+      stage: "build", recommendation: null, created_at: SERVED_AT, read: false,
+    },
+  ],
 };
 
 const FEED: LiveFeed = {
@@ -214,6 +243,10 @@ const FEED: LiveFeed = {
   retention_days: 7,
   state: "ok",
   rows: [
+    {
+      id: 3, at: "2026-12-31T11:59:45Z", source: "observed", tool: "delegate", target: "CORE-102",
+      ok: true, write: true, agent_id: "CORE-PLN", agent_label: "planner-1",
+    },
     {
       id: 2, at: "2026-12-31T11:59:30Z", source: "observed", tool: "update_item", target: "CORE-104",
       ok: true, write: true, agent_id: "CORE-A2", agent_label: "builder-2",
