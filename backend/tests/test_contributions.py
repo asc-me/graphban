@@ -1,0 +1,176 @@
+"""Contribution methods — stored setting (GRPH-3554, P170).
+
+A repository with no `RepoContribution` row reads as `own`. Each of the four methods
+round-trips; an unknown method is refused by name. `fork` accepts any target repository
+(GitHub's parent link is never consulted) and refuses a target that is the repository
+itself.
+
+Sabotage:
+(a) drop the unknown-method check in `set_contribution` -> the unknown-method test fails.
+(b) drop the self-target check for `fork` -> the self-target test fails.
+(c) make `read` return the stored row's method regardless of absence (or raise on no row)
+    -> the no-row-is-own test fails.
+"""
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import create_engine, inspect, text
+
+from app.errors import Validation
+from app.services import contributions as contrib
+
+_BACKEND = pathlib.Path(__file__).parents[1]
+_MIGRATION = _BACKEND / "alembic" / "versions" / "0365_repo_contributions.py"
+
+REPO = "github.com/acme/app"
+TARGET = "github.com/upstream/project"
+METHODS = ("own", "fork", "follow", "shared")
+
+
+@pytest.fixture()
+def db(client):
+    from app.db import SessionLocal
+
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def test_no_row_reads_as_own(db):
+    assert contrib.row_for(db, "core", REPO) is None
+    setting = contrib.read(db, "core", REPO)
+    assert setting == {
+        "repo": REPO,
+        "method": "own",
+        "target_repo": None,
+        "target_branch": None,
+        "auto_merge": False,
+        "never_sent_paths": [],
+    }
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_each_method_round_trips(db, method):
+    if method == "own":
+        kwargs = dict(target_repo=None, target_branch=None)
+    elif method == "shared":
+        kwargs = dict(target_repo=REPO, target_branch="integration")
+    else:
+        kwargs = dict(target_repo=TARGET, target_branch="trunk")
+    saved = contrib.set_contribution(
+        db, "core", REPO, method=method, auto_merge=True,
+        never_sent_paths=["vendor/", "*.lock", "vendor/"], **kwargs,
+    )
+    db.commit()
+    db.expire_all()
+    setting = contrib.read(db, "core", REPO)
+    assert saved == setting
+    assert setting["method"] == method
+    assert setting["target_repo"] == kwargs["target_repo"]
+    assert setting["target_branch"] == kwargs["target_branch"]
+    assert setting["auto_merge"] is True
+    assert setting["never_sent_paths"] == ["vendor/", "*.lock"]
+
+
+def test_unknown_method_is_refused_by_name(db):
+    with pytest.raises(Validation) as exc:
+        contrib.set_contribution(db, "core", REPO, method="fast-forward")
+    assert "fast-forward" in str(exc.value)
+    assert contrib.read(db, "core", REPO)["method"] == "own"
+
+
+def test_fork_accepts_a_target_github_does_not_list_as_parent(db):
+    # No GitHub lookup happens: any repository other than this one is a valid target.
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo="github.com/someone/entirely-other"
+    )
+    db.commit()
+    assert saved["method"] == "fork"
+    assert saved["target_repo"] == "github.com/someone/entirely-other"
+    assert contrib.read(db, "core", REPO)["target_repo"] == "github.com/someone/entirely-other"
+
+
+def test_fork_refuses_a_target_that_is_the_repository_itself(db):
+    with pytest.raises(Validation) as exc:
+        contrib.set_contribution(
+            db, "core", "https://github.com/Acme/App.git", method="fork",
+            target_repo="git@github.com:acme/app",
+        )
+    assert "itself" in str(exc.value)
+    assert contrib.read(db, "core", REPO)["method"] == "own"
+
+
+def test_fork_normalizes_target_and_repo(db):
+    saved = contrib.set_contribution(
+        db, "core", "https://github.com/Acme/App.git", method="fork",
+        target_repo="git@github.com:Upstream/Project.git",
+    )
+    assert saved["repo"] == REPO
+    assert saved["target_repo"] == TARGET
+    assert contrib.list_for_project(db, "core") == [saved]
+
+
+def test_shared_target_is_the_repository_itself(db):
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="shared", target_branch="integration"
+    )
+    assert saved["target_repo"] == REPO
+    with pytest.raises(Validation):
+        contrib.set_contribution(
+            db, "core", REPO, method="shared", target_repo=TARGET
+        )
+
+
+def test_clear_returns_the_repository_to_own(db):
+    contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo=TARGET
+    )
+    db.commit()
+    cleared = contrib.clear(db, "core", REPO)
+    db.commit()
+    assert cleared["method"] == "own"
+    assert contrib.read(db, "core", REPO)["method"] == "own"
+
+
+# ---- migration --------------------------------------------------------------------------------
+
+def _migration():
+    spec = importlib.util.spec_from_file_location("mig_0365", _MIGRATION)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run(eng, fn):
+    with eng.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            fn()
+
+
+def test_0365_upgrade_and_downgrade_round_trip():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE projects (id VARCHAR PRIMARY KEY)"))
+    mod = _migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert {"project_id", "repo", "method", "target_repo", "target_branch",
+            "auto_merge", "never_sent_paths"} <= cols
+    _run(eng, mod.downgrade)
+    assert "repo_contributions" not in inspect(eng).get_table_names()
+    _run(eng, mod.upgrade)
+
+
+def test_0365_follows_0364():
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory(str(_BACKEND / "alembic"))
+    assert script.get_revision("0365").down_revision == "0364"
