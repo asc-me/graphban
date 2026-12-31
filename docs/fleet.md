@@ -201,6 +201,35 @@ prints it under the service line:
 "stalled (held)" is a drain stall. The existing `stalled (...)` service line is the
 `loop_silent` check (a supervisor that stopped writing) and keeps its own wording.
 
+### A migration number taken on main (GRPH-3528)
+
+CI tests a PR merged with main, so once main takes the migration number a PR in review uses,
+its backend jobs fail on two Alembic heads. On each pass the drain renumbers such a branch
+and pushes it, whether or not CI has failed yet.
+
+- One PR per Alembic head has the turn: one that already chains off the head, else the first
+  clashing one in review order. The others are not renumbered, reviewed or sent back, and
+  each is reported as `waiting for the migration turn`, naming the PR that has it.
+- A signed-off PR keeps the turn until that Alembic head changes or the PR merges. A commit
+  on main that leaves the head where it is does not release it, even when the signed-off
+  item is no longer in the review rows. The turn also passes on when that item is sent
+  back or blocked, or its PR is closed.
+- A red run counts as the clash only when the message of every failed test shows the two
+  heads. Two messages do: Alembic's own error (`CommandError: Multiple head revisions are
+  present`, `MultipleHeads: Multiple heads are present`, `CommandError: The script directory
+  has multiple heads`), and an assertion that lists two or more heads which are all main's
+  head or the branch's new revisions, such as `assert ['0359', '0359'] == ['0359']`. A
+  test's name decides nothing: `test_revision_is_the_single_head_after_0220` failing with
+  `wrong parent` is another failure, and so are a message cut short and an assertion that
+  only says "Multiple heads". Any other failure sends the item back as usual. A red job
+  that names no failed test has to print Alembic's error.
+- A migration file that main and the branch both added at the same path, with different
+  bodies, is the branch's own new migration and is renumbered like any other. The same
+  bytes at the same path are one migration and nothing is rewritten.
+- A branch with a live builder or reviewer is not rewritten.
+- A renumber that cannot be done (a migration that imports another, or an edit of an
+  existing one) sends the item back to its builder with that reason.
+
 ### The drain record (GRPH-P122)
 
 A drain is also a ledger record: one per repo, covering any number of PRDs and lines. A
@@ -544,6 +573,19 @@ once: it only recommends, and the person decides on the Triage page
   against every start with no ending, so two machines cannot both pass it; a refusal is a 409
   (`arbiter.at_start_limit`), uses no try and leaves nothing behind. A start made by an older
   per-project watcher counts towards the limit and is never refused by it.
+- **`--all-projects` (GRPH-3431).** `gbfleet until --on ruling-wanted --all-projects` is the
+  whole-server watcher: no `--repo`, and refused with a reason beside `--project`, `--model`,
+  `--adapter VENDOR:MODEL`, `--request`, `--tier` or any `--on` but `ruling-wanted`. Each cycle
+  (`arbiter_server.cycle`) it records the children that ended (`reap_arbiters`, so a restarted
+  watcher still records the ones it had running), reports itself with
+  `PUT /api/arbiter/watcher` (machine, model, interval), reads `GET /api/arbiter/wanted`, and
+  asks `POST /api/arbiter/starts` for each question in the order given, stopping when the server
+  says the limit is reached. The model is the server's; the start returns the seat and the
+  child's key, so the watcher registers no agent and mints no enrolment. A 409 is "not now": it
+  is logged once, uses no try and starts no child. A child that cannot be spawned after the
+  server recorded its start is recorded as `failed_to_start` in the same cycle. The watcher's
+  key is in neither the child's environment, command line nor files. A server without
+  `/api/arbiter` answers 404 and the watcher says so and starts nothing.
 - **One model for the server (GRPH-3428).** The server setting stores one `harness:model`.
   `GET /api/settings/arbiter` lists `choices`: the packaged tier map's (`fleet_matrix.ROWS`)
   `frontier` and `s` rows on a harness whose child can be limited to the arbiter's tools

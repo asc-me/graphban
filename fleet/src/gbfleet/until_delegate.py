@@ -1545,7 +1545,7 @@ def set_wave_repo(repo: str) -> None:
 def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
               scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
               owner: "sched.CycleOwners | None" = None,
-              leased: dict | None = None, **kw) -> dict:
+              leased: dict | None = None, wave: Wave | None = None, **kw) -> dict:
     """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697, GRPH-2639).
 
     A `--line` wave sends `line_id` and asks the server to filter before the partition.
@@ -1568,21 +1568,37 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
         # GRPH-2690. A drain takes only items that build in its repository.
         kw = {**kw, "repo": _wave_repo["repo"]}
     if scopes is not None:
-        got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **kw))
-        return sched.arrange(planner, got, scopes, ours=ours, owner=owner, leased=leased)
-    scope = dict(_scope(prd))
-    if line:
-        scope["line_id"] = line
-    raw = planner.call("collision_clusters", **scope, **kw)
-    rows = _hold_rows(planner, line) if line else None
-    got = _lift_stale_review_holds(planner, raw, rows)
-    if not line:
-        return got
-    # GRPH-2816. The line's ready items, from the read this already makes: an exit names the
-    # ones no cluster offered, which the clusters alone cannot.
-    return {**_line_clusters(got, rows or {}, line),
-            "line_ready": sorted(i for i, r in (rows or {}).items()
-                                 if r.get("line_id") == line and sched._ready_row(r))}
+        raw = planner.call("collision_clusters", **kw)
+        got = _lift_stale_review_holds(planner, raw)
+        got = sched.arrange(planner, got, scopes, ours=ours, owner=owner, leased=leased)
+    else:
+        scope = dict(_scope(prd))
+        if line:
+            scope["line_id"] = line
+        raw = planner.call("collision_clusters", **scope, **kw)
+        rows = _hold_rows(planner, line) if line else None
+        got = _lift_stale_review_holds(planner, raw, rows)
+        if line:
+            got = _line_clusters(got, rows or {}, line)
+            # GRPH-2816. Name ready items no cluster offered from the same line read.
+            got["line_ready"] = sorted(i for i, r in (rows or {}).items()
+                                       if r.get("line_id") == line and sched._ready_row(r))
+    if wave is not None:
+        _name_framing_ready(got, wave)
+    return got
+
+
+def _name_framing_ready(clusters, wave: Wave) -> None:
+    """GRPH-3530. A decisions-only ticket whose work is done is no builder's: name it once
+    as ready for a planner to close with `update_item(resolution={kind: framing})`."""
+    keys = clusters.get("framing_ready") if isinstance(clusters, dict) else None
+    for key in keys or []:
+        if key in wave.framing_logged:
+            continue
+        wave.framing_logged.add(key)
+        observe.emit("framing_ready_for_planner",
+                     detail=f"{key} is a decisions-only ticket whose work is done: ready "
+                            "for a planner to close as framing, not for a builder")
 
 
 #: Statuses a collision cluster can hold a member in: the claim pool plus `review`, which
@@ -1619,7 +1635,9 @@ def _line_clusters(got: dict | None, rows: dict[str, dict], line: str) -> dict:
                 members.append(i)
         if members:
             out.append({**c, "items": members})
-    return {**(got or {}), "clusters": out, "total": len(out)}
+    framing = [key for key in (got or {}).get("framing_ready") or []
+               if rows.get(key, {}).get("line_id") == line]
+    return {**(got or {}), "clusters": out, "total": len(out), "framing_ready": framing}
 
 
 def _line_keys(planner: Graphban, line: str) -> set[str]:
@@ -2466,6 +2484,7 @@ def _delegate_next(
     batch_cap: int | None = None,
     model_hold: Callable[[str, dict, str], str | None] | None = None,
     lane_tiers: LaneTiers | None = None,
+    wave: Wave | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
 
@@ -2529,7 +2548,7 @@ def _delegate_next(
         owner = sched.CycleOwners(scopes)
     try:
         clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
-                             leased=leased)
+                             leased=leased, wave=wave)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("delegate_skipped", detail=f"collision_clusters: {exc}")
         _missed(getattr(exc, "tool", "") or "collision_clusters", [], exc)
@@ -3382,7 +3401,7 @@ def _wanted_workers(
                 ledger.note_divvy(stopped="no slot: a spend limit stops every scope")
             return 0
     clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
-                         leased=leased)
+                         leased=leased, wave=wave)
     # FREE clusters, not all of them (GRPH-803). An item's lease and its areas are different
     # holds: `claimable` excludes an item somebody claimed and says nothing about one whose
     # files are reserved by an agent working something else. Counting every cluster spawned a

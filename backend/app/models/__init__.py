@@ -5790,6 +5790,10 @@ class Document(Base):
     commit_checked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
     commit_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The shape of the Stack map when this version went live (GRPH-3458): component,
+    # infrastructure and external ids and connections with protocol, never liveness, labels
+    # or provenance. Null: no shape was stored (locked before this, or the map was unreadable).
+    stack_shape: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
