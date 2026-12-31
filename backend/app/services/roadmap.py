@@ -188,7 +188,51 @@ def _flags(prd, items: list, deps: dict[str, list], prds_by_id: dict) -> list[di
     return flags
 
 
-def list_lanes(db: Session, project_id: str | None = None, *, now=None) -> dict:
+def repo_known_public(db: Session, project_id: str | None) -> bool:
+    """Whether the project's repository is KNOWN to be public. The box records no repository
+    visibility, so this is False: a public reply then carries no pull request link or number.
+    The one place to change when visibility is recorded; unknown must stay False."""
+    return False
+
+
+def _delivery(items: list, index, has_releases: bool, show_prs: bool) -> dict:
+    """Delivery of one PRD: tasks, done, released, latest release, and merged pull requests.
+
+    `released` is None when the project has recorded no release: such a project shows merged
+    pull requests and says nothing about releases, never zero released."""
+    from app.services import audit_export, flow_stages
+
+    prs, released, latest = [], 0, None
+    for it in items:
+        if it.status != "done" or not audit_export.is_merged(it):
+            continue
+        sha = audit_export.merge_commit(it)
+        if not sha:
+            state, rel = "unknown", None
+        else:
+            rel = index.first(sha) if has_releases else None
+            state = "released" if rel else "unreleased"
+        if rel is not None:
+            released += 1
+            if latest is None or (rel.published_at, rel.version) > (latest.published_at,
+                                                                     latest.version):
+                latest = rel
+        pr = {"task": it.key, "title": it.title, "type": it.kind, "state": state,
+              "release": rel.version if rel else None}
+        if show_prs:
+            url = flow_stages.waited_pr_url(it)
+            ref = flow_stages._pr_ref(url)
+            if ref:
+                pr["number"], pr["url"] = ref[1], url
+        prs.append(pr)
+    return {"tasks": len(items), "done": sum(1 for i in items if i.status == "done"),
+            "released": released if has_releases else None,
+            "latest_release": latest.version if latest else None,
+            "has_releases": has_releases, "pull_requests": prs}
+
+
+def list_lanes(db: Session, project_id: str | None = None, *, now=None,
+               public: bool = False) -> dict:
     """`{"lanes": [{key, name, prds: [card]}]}` in Now, Next, Later, Shipped order.
 
     A card: `id`, `title`, `status`, `lane`, `rule` (what placed it), `reason` (the state
@@ -241,6 +285,13 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None) -> dict:
             wstmt = wstmt.where(Prd.project_id == project_id)
         prds_by_id.update({p.id: p for p in db.scalars(wstmt)})
 
+    from app.services import releases as releases_svc
+
+    # One release read and one index for the whole board: no query per card.
+    rel_rows = releases_svc.list_releases(db, project_id) if project_id else []
+    index = releases_svc.ReleaseIndex(rel_rows)
+    show_prs = not public or repo_known_public(db, project_id)
+
     lanes: dict[str, list[dict]] = {k: [] for k in LANES}
     for prd in prds:
         items = by_prd.get(prd.id, [])
@@ -256,6 +307,7 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None) -> dict:
             "drain_live": prd.id in live,
             "note": READY_TO_CLOSE if all_done else None,
             "flags": _flags(prd, items, deps, prds_by_id),
+            "delivery": _delivery(items, index, bool(rel_rows), show_prs),
         })
     # Next: a decomposed PRD with nothing started heads the lane; not-decomposed follows.
     lanes["next"].sort(key=lambda c: 0 if c["rule"] == RULE_DECOMPOSED else 1)
@@ -265,13 +317,13 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None) -> dict:
 VIEWS = ("phases", "lanes")
 
 
-def read(db: Session, project_id: str | None, view: str = "phases"):
+def read(db: Session, project_id: str | None, view: str = "phases", *, public: bool = False):
     """What every roadmap route returns: the project route, the public/embed route and the
     hosted `{org}/{path_id}/roadmap` route all read through here, so they read the same
     lanes. `view=phases` is the legacy milestone list the current board renders; `lanes` is
     the PRD lane board. Raises ValueError on any other view."""
     if view == "lanes":
-        return list_lanes(db, project_id=project_id)
+        return list_lanes(db, project_id=project_id, public=public)
     if view == "phases":
         return list_roadmap(db, project_id=project_id)
     raise ValueError(f"view must be one of {', '.join(VIEWS)}")

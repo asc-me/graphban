@@ -207,4 +207,36 @@ describe("GRPH-2347 public roadmap reads the lanes", { timeout: 20_000 }, () => 
     );
     expect(await screen.findByText("Not found", undefined, LANDED)).toBeInTheDocument();
   });
+
+  it("shows released counts and merged pull requests inside the card, with no extra call", async () => {
+    const delivery = {
+      tasks: 8, done: 6, released: 4, latest_release: "2026.12.91", has_releases: true,
+      pull_requests: [
+        { task: "T1", title: "Ship it", type: "feature", state: "released" as const, release: "2026.12.91",
+          number: "5", url: "https://github.com/a/b/pull/5" },
+        { task: "T2", title: "Not out", type: "fix", state: "unreleased" as const, release: null },
+      ],
+    };
+    m.roadmap.mockResolvedValue([]);
+    m.roadmapLanes.mockResolvedValue(lanes([card({ id: "P9", lane: "now", delivery })]));
+    renderRoadmap();
+    expect(await screen.findByText("8 tasks, 6 done, 4 released, latest in 2026.12.91", undefined, LANDED))
+      .toBeInTheDocument();
+    const calls = m.roadmapLanes.mock.calls.length;
+    screen.getByText("8 tasks, 6 done, 4 released, latest in 2026.12.91").click();
+    expect(screen.getByText("released in 2026.12.91")).toBeInTheDocument();
+    expect(screen.getByText("merged, not released")).toBeInTheDocument();
+    expect(screen.getByText("#5")).toHaveAttribute("href", "https://github.com/a/b/pull/5");
+    expect(m.roadmapLanes.mock.calls.length).toBe(calls);
+  });
+
+  it("says nothing about releases when the project recorded none", async () => {
+    const delivery = { tasks: 2, done: 1, released: null, latest_release: null, has_releases: false,
+      pull_requests: [] };
+    m.roadmap.mockResolvedValue([]);
+    m.roadmapLanes.mockResolvedValue(lanes([card({ id: "P8", lane: "now", delivery })]));
+    renderRoadmap();
+    expect(await screen.findByText("2 tasks, 1 done", undefined, LANDED)).toBeInTheDocument();
+    expect(screen.queryByText(/released/)).toBeNull();
+  });
 });
