@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import case, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import SyncOutbox, SyncProject
+from app.models import Item, SyncManifest, SyncOutbox, SyncProject
 
 logger = logging.getLogger("graphban.project_sync_outbox")
 
@@ -351,3 +351,82 @@ def project_queue(db: Session, project_id: str) -> dict:
             queued += 1
     reasons.sort()
     return {"queued": queued, "parked": parked, "reasons": reasons, "backlog_bytes": total}
+
+
+#: GRPH-3444. A row the triage pass queued carries this ahead of the body hash it saw, so the
+#: next pass can tell it from a real change: queuing a record is not a change to the item and
+#: must not start another pass. A real capture overwrites `hash`, which removes the mark.
+TRIAGE_MARK = "triage:"
+
+
+def note_link_change(db: Session, *, project_id: str | None, ends: list[str],
+                     now: datetime | None = None) -> None:
+    """A ticket link was added or removed between `ends` (item ids). Does not commit.
+
+    Both ends are captured as edits: they are the seeds the flush-time pass
+    (`requeue_triage`) walks from, and a removed link can no longer be found from the
+    graph. Cheap: one read for the ends, no triage work in the request."""
+    if not ends:
+        return
+    try:
+        with db.begin_nested():
+            for item in db.scalars(select(Item).where(Item.id.in_(set(ends)))).all():
+                capture(db, project_id=item.project_id, entity_type="item",
+                        entity_id=item.key, change_class=CHANGE_EDIT, action="link",
+                        meta={"ends": sorted(ends)}, now=now)
+    except Exception:  # noqa: BLE001 — capture must not break the write it observes
+        logger.exception("sync outbox link capture failed")
+
+
+def requeue_triage(db: Session, now: datetime) -> int:
+    """Queue each ticket whose `triage` moved because another ticket changed (GRPH-3444).
+
+    Runs in the flush, not in the request that made the change. For every project with a due
+    item row that is a real change (not one this pass queued), the connected tickets are found
+    with one read per level of the chain (`triage.linked_component`), their records are built
+    once, and each whose body hash differs from the one the console confirmed is queued with
+    a newer version. A ticket already waiting is left, since it goes out with its new body.
+    A ticket with no confirmed copy is `backfill`'s. Returns the number queued."""
+    from app.services import keys as keys_svc
+    from app.services import project_sync_payload as payload
+    from app.services import triage as triage_svc
+
+    seeds: dict[str, list[str]] = {}
+    for row in due(db, now):
+        if row.entity_type == "item" and not (row.hash or "").startswith(TRIAGE_MARK):
+            seeds.setdefault(row.project_id, []).append(row.entity_id)
+    queued = 0
+    for project_id, keys in seeds.items():
+        if not payload.triage_facts_sent(db, project_id):
+            continue
+        ids = {i for i in (keys_svc.resolve_item(db, k) for k in keys) if i}
+        component = triage_svc.linked_component(db, ids)
+        others = {it.key for it in db.scalars(select(Item).where(
+            Item.project_id == project_id, Item.id.in_(component - ids))).all()}
+        if not others:
+            continue
+        pending = set(db.scalars(select(SyncOutbox.entity_id).where(
+            SyncOutbox.project_id == project_id, SyncOutbox.entity_type == "item",
+            SyncOutbox.entity_id.in_(others))).all())
+        wanted = sorted(others - pending - set(keys))
+        if not wanted:
+            continue
+        manifests = {m.entity_id: m for m in db.scalars(select(SyncManifest).where(
+            SyncManifest.project_id == project_id, SyncManifest.entity_type == "item",
+            SyncManifest.entity_id.in_(wanted))).all()}
+        wanted = [k for k in wanted if k in manifests]
+        if not wanted:
+            continue
+        records = payload.entities(db, project_id, [("item", k) for k in wanted])
+        for key in wanted:
+            record = records.get(("item", key))
+            if record is None or manifests[key].hash == record["hash"]:
+                continue
+            row = capture(db, project_id=project_id, entity_type="item", entity_id=key,
+                          change_class=CHANGE_EDIT, action="triage", now=now)
+            if row is not None:
+                row.hash = TRIAGE_MARK + record["hash"]
+                queued += 1
+    if queued:
+        db.commit()
+    return queued

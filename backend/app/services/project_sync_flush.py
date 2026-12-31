@@ -33,7 +33,8 @@ from app.services.project_sync_client import (
     CONTRACT, DEFAULT_MAX_DELAY, RELEASE_BEFORE_REQUEST, encode_body, get_contract,
     push_entities,
 )
-from app.services.project_sync_outbox import SYNC_LEVEL_SYNC, due, version_in_range
+from app.services.project_sync_outbox import (
+    SYNC_LEVEL_SYNC, due, requeue_triage, version_in_range)
 from app.services.project_sync_payload import entities as payload_entities
 from app.services import project_sync_lifecycle as lifecycle
 
@@ -612,6 +613,11 @@ def _flush(db: Session, *, now: datetime, transport, state: FlushState | None, r
     if state.not_before is not None and now < state.not_before:
         return 0
 
+    try:
+        requeue_triage(db, now)  # GRPH-3444: tickets whose next step another ticket moved
+    except Exception:  # noqa: BLE001 — a failed pass must not stop the flush
+        logger.warning("triage requeue failed", exc_info=True)
+        db.rollback()
     owed = due(db, now)
     if not owed and not _parked(db):
         return 0

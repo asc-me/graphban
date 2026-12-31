@@ -121,6 +121,33 @@ def _chain_end(ctx, item: Item):
     return cur
 
 
+def linked_component(db: Session, seed_ids, limit: int = 5000) -> set[str]:
+    """Ids of every ticket reachable from `seed_ids` by ticket-to-ticket links, in either
+    direction, seeds included (GRPH-3444).
+
+    A change to one ticket moves the next step of whatever waits on it down a chain, and what
+    is held up by whatever it waited on, so a direct-link read is not enough. One statement
+    per level of the chain. A loop ends at the ticket already visited; `limit` bounds a
+    pathological graph."""
+    from sqlalchemy import or_
+
+    from app.models import Link
+
+    seen = {i for i in seed_ids if i}
+    frontier = set(seen)
+    while frontier and len(seen) < limit:
+        nxt: set[str] = set()
+        for a, b in db.execute(select(Link.a, Link.b).where(
+                Link.type.in_(_AFFECT_LINK_TYPES),
+                or_(Link.a.in_(frontier), Link.b.in_(frontier)))).all():
+            for end in (a, b):
+                if end not in seen:
+                    nxt.add(end)
+        seen |= nxt
+        frontier = nxt
+    return seen
+
+
 def _outpost_of(agent, agent_id: str | None) -> tuple[str, dict | None]:
     """The outpost (the host the agent ran on) and the bot facts a row carries.
 

@@ -291,6 +291,10 @@ def test_a_decision_wait_answer_dirties_the_item_as_a_status_change(db):
         db, project_id="core", title="which store?", status="blocked",
         question="Which store?", options=["redis", "postgres"])
     links_svc.create_link(db, a=original.id, b=wait.id, type_="dependency", project_id="core")
+    # GRPH-3444: a dependency link queues both ends, for the triage pass to walk from.
+    assert {r.entity_id for r in _rows(db)} == {original.key, wait.key}
+    db.query(SyncOutbox).delete()
+    db.commit()
     items_svc.update_item(db, original.id, status="blocked")
     assert _rows(db) == []  # those writes are not audit events
 
