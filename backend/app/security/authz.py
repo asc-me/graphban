@@ -1106,6 +1106,16 @@ def require_prd_key_route(db: Session, key: ApiKey, method: str, path: str, *,
                        "drain posts")
     home = _prd_key_home(db, key)
     # Matched before `_prd_key_named` strips, so only the exact word passes.
+    # A blank on a words field is not that word. `_prd_key_named` drops it
+    # (empty is not named), so this route would accept a value that is not a
+    # ticket. Refuse it here (GRPH-3534).
+    for name, allowed in route.words.items():
+        kind = route.ids.get(name)
+        if not kind:
+            continue
+        for value in prd_key_route_values(name, query, body):
+            if isinstance(value, str) and value not in allowed and not value.strip():
+                refuse(_PRD_KEY_KIND_WORDS[kind].format(ref=value[:80]))
     named = {name: _prd_key_named([
                  v for v in prd_key_route_values(name, query, body)
                  if not (isinstance(v, str) and v in route.words.get(name, ()))])

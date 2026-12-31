@@ -49,7 +49,7 @@ def test_only_the_exact_words_pass(client, two_drains):
     d = two_drains
     outside = _item(client, d["planner_key"], "other PRD's work", ["b.py"], prd_id=d["other"])
     assert WORDS == {"adapter", "push"}
-    for value in ("Adapter", " push", "adapter ", "pushed", "?", outside):
+    for value in ("", "   ", "Adapter", " push", "adapter ", "pushed", "?", outside):
         r = _post(client, d, open_items=_rows("adapter", value))
         assert r.status_code == 403, (value, r.text)
 
