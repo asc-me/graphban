@@ -244,13 +244,19 @@ def _payloads(client, auth, db, proj):
     # GRPH-2844: added after this snapshot, and covered in test_review_siblings.py.
     assert set(fleet.pop("review_siblings")) == {"building", "rechecks", "undeclared"}
     fleet = {k: v for k, v in fleet.items() if k not in drop}
-    return _norm({
+    payloads = {
         "fleet": fleet,
         "live": _strip_p144(get("/api/live")),
         "collapsed_p1": get("/api/fleet/agents/collapsed", offset=0, limit=100),
         "collapsed_orphaned_p2": get("/api/fleet/agents/collapsed", offset=100, limit=100,
                                      kind="orphaned"),
-    }, names)
+    }
+    # GRPH-3576 added delegation_id to every roster row after this snapshot.
+    # These agents have no delegated seats. test_bound_seats.py covers a populated id.
+    for part in ("fleet", "collapsed_p1", "collapsed_orphaned_p2"):
+        for agent in payloads[part]["agents"]:
+            assert agent.pop("delegation_id") is None
+    return _norm(payloads, names)
 
 
 def test_outputs_match_the_pre_change_snapshot(client, auth, db, roster):
