@@ -3521,9 +3521,14 @@ def recorded_merges(directory: Path) -> list[str]:
     return [p.stem[len("review-"):] for p in paths]
 
 
+def _left_mark(directory: Path, item: str) -> Path:
+    return directory / f"review-{item}.left"
+
+
 def clear_merge(directory: Path, item: str) -> None:
     try:
         _merge_record(directory, item).unlink(missing_ok=True)
+        _left_mark(directory, item).unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -3544,6 +3549,10 @@ def merge_hooks(merger, wave, *, directory: Path, log: Callable[[str], None] = p
     every record over, so `directory` is where an item the merger has finished with — merged,
     bounced, blocked, skipped — has its record cleared. Without that clear a dropped item would
     be handed back each cycle and held open for ever.
+
+    GRPH-3529: an item left to a person because its PRD's "Watcher may merge" box is off keeps
+    its record, so a later process merges it once the box is ticked, but it does not hold the
+    loop open. A `.left` mark beside the record keeps a restarted watcher from saying it again.
     """
     reported = {"failures": 0, "disabled": False}
     noted: set[str] = set()
@@ -3562,6 +3571,16 @@ def merge_hooks(merger, wave, *, directory: Path, log: Callable[[str], None] = p
         for line in wave.failures[reported["failures"]:]:
             log(f"watcher: merge {line}")
         reported["failures"] = len(wave.failures)
+        for item in sorted(merger.left_to_person):
+            mark = _left_mark(directory, item)
+            if not mark.exists():
+                log(f"watcher: {item}: merge left to a person: its PRD's \"Watcher may "
+                    f"merge\" box is off")
+                try:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    mark.touch()
+                except OSError:
+                    pass
         for item in sorted(noted - set(merger.watching)):
             clear_merge(directory, item)
             noted.discard(item)
@@ -3570,7 +3589,7 @@ def merge_hooks(merger, wave, *, directory: Path, log: Callable[[str], None] = p
                 reported["disabled"] = True
                 log(f"watcher: merge stopped: {merger.disabled_because}")
             return False
-        return bool(merger.watching)
+        return bool(set(merger.watching) - merger.left_to_person)
 
     return {"merge_note": note, "merge_tick": tick}
 

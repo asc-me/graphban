@@ -264,6 +264,14 @@ def _parser() -> argparse.ArgumentParser:
     stack_export.add_argument("--format", dest="export_format", default="markdown",
                               choices=("markdown", "json"),
                               help="markdown (default) or json")
+    stack_verify = stack_do.add_parser(
+        "verify-specs", help="check each live spec's accepted commit in this repository",
+        description=("Looks each live system spec's accepted commit up in this checkout: it must "
+                     "exist and be on the default branch. Posts the result to "
+                     f"POST {stackmap._COMMIT_CHECK_PATH}; until a run has checked it a spec "
+                     "reads commit_unverified. Reports only. Uses a project-write API key."))
+    stack_verify.add_argument("--repo", default=None,
+                              help="repository to check in (default: the git checkout of the current directory)")
     stack_do.add_parser(
         "snapshot", help="save the current Stack map as the next version",
         description=("Saves the project's current map with "
@@ -2611,8 +2619,10 @@ def cmd_stack(args) -> int:
         return cmd_stack_export(args)
     if args.act == "snapshot":
         return cmd_stack_snapshot(args)
+    if args.act == "verify-specs":
+        return cmd_stack_verify_specs(args)
     if args.act != "map":
-        return _refuse(args, f"`{PROG} stack` has three acts, map, export and snapshot.",
+        return _refuse(args, f"`{PROG} stack` has four acts, map, export, snapshot and verify-specs.",
                        _step(f"{PROG} stack map", "post this checkout's app map"))
     start = Path(args.repo).expanduser() if args.repo else Path.cwd()
     url = config.resolve(args.server, config.URL_ENV, "url")
@@ -2750,6 +2760,42 @@ def cmd_stack_snapshot(args) -> int:
     version = saved.get("spec_version") or saved.get("version") or ""
     out_mod.say(f"{PROG}: saved Stack snapshot {version}".rstrip(), stream=sys.stderr)
     out_mod.machine(json.dumps(saved, indent=2) + "\n")
+    return 0
+
+
+def cmd_stack_verify_specs(args) -> int:
+    """Check each live spec's accepted commit against this repository (GRPH-3457)."""
+    start = Path(args.repo).expanduser() if args.repo else Path.cwd()
+    url = config.resolve(args.server, config.URL_ENV, "url")
+    if not url:
+        return _no_server(args)
+    try:
+        project, how = _writing_project(args, start, url)
+        _project_line(args, project, how)
+    except setup_mod.Unresolved as exc:
+        return _refuse(args, f"`{PROG} stack verify-specs` needs a project: {exc}.",
+                       "pass --project or set $" + config.PROJECT_ENV)
+    except (Unreachable, Refused, NoSession) as exc:
+        return _refuse(args, str(exc), "fix what it names, then run the same command again")
+    key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
+    if not key:
+        key = doctor_mod.resolve_supervisor_key(project, start)
+    if not key:
+        return _no_key(args, note=" The login session is not a key and is not sent.")
+    try:
+        found = stackmap.verify_spec_commits(url, key, project, start)
+    except stackmap.MapError as exc:
+        return _refuse(args, str(exc), "fetch origin, then run the same command again")
+    except Refused as exc:
+        return _refuse(args, str(exc.detail),
+                       "fix what the server names, then run the same command again",
+                       result=f"{PROG}: the server refused the spec commit check (HTTP {exc.status}).")
+    except Unreachable as exc:
+        return _refuse(args, str(exc), "start the server, then run the same command again")
+    for f in found:
+        out_mod.say(f"{PROG}: {f['slug']} {f['spec_version']} {f['result']}"
+                    + (f" ({f['reason']})" if f["reason"] else ""), stream=sys.stderr)
+    out_mod.machine(json.dumps(found, indent=2) + "\n")
     return 0
 
 

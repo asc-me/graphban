@@ -1523,10 +1523,10 @@ def _watch(args, api_key: str) -> int:
 
 
 #: What `until --on review-ready --merge` holds for its merger (GRPH-2359): `up --merge`'s set
-#: plus `bounce`. A watcher's merges are of items no drain owns, so a moved head or a conflict
+#: plus `bounce` and `get_prd` (the PRD's "Watcher may merge" box, GRPH-3529). A watcher's merges are of items no drain owns, so a moved head or a conflict
 #: must go back to its author from here — without `bounce` the merger's refusal left the item
 #: `done` with its PR open and the watcher waiting on it for ever.
-REVIEW_MERGE_TOOLS: frozenset[str] = SPAWN_READS | MERGE_TOOLS | frozenset({"bounce"})
+REVIEW_MERGE_TOOLS: frozenset[str] = SPAWN_READS | MERGE_TOOLS | frozenset({"bounce", "get_prd"})
 
 
 def _review_merge_hooks(args, api_key: str, mint, directory, log=print) -> tuple[dict, Graphban]:
@@ -1549,7 +1549,7 @@ def _review_merge_hooks(args, api_key: str, mint, directory, log=print) -> tuple
         merge_client.close()
         raise
     merger = Merger(repo, merge_client, enabled=True, remote=remote_for(repo),
-                    base=chosen.ref, discover=False)
+                    base=chosen.ref, discover=False, follow_prd_box=True)
     return (watcher_mod.merge_hooks(merger, Wave(), directory=Path(directory), log=log,
                                     agent_id=mint.register),
             merge_client)
