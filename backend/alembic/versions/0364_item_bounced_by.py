@@ -3,15 +3,15 @@
 Nullable and not backfilled: an older bounce recorded no reviewer. Reversible.
 
 Revision ID: 0363
-Revises: 0362
+Revises: 0363
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0363"
-down_revision: Union[str, None] = "0362"
+revision: str = "0364"
+down_revision: Union[str, None] = "0363"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
