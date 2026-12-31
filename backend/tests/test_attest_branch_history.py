@@ -18,9 +18,13 @@ Sabotage (d): drop `commit=args.head` from the call in `scan_ci.main`:
 """
 from __future__ import annotations
 
+import http.client
+import io
+import json
 import pathlib
 import subprocess
 import sys
+import urllib.error
 
 import pytest
 
@@ -265,3 +269,102 @@ def test_a_scan_is_not_attached_through_a_shared_branch_name(repo, monkeypatch, 
     assert f"{THEIRS}: recorded branch is {BRANCH}; attesting it too" in out
     assert f"{OURS}: recorded branch is {BRANCH}, but" in out
     assert written == [THEIRS]
+
+
+# ---- asking the server for one branch (GRPH-3508) ---------------------------------------
+
+_STATUSES = ["in_progress", "review", "done"]
+
+
+def _wire(monkeypatch, answer):
+    """Replace the wire under `_search_items`; `answer(arguments)` is the tool result."""
+    sent: list[dict] = []
+
+    def urlopen(req, timeout):
+        arguments = json.loads(req.data)["params"]["arguments"]
+        sent.append(arguments)
+        return io.BytesIO(json.dumps({"result": answer(arguments)}).encode())
+
+    monkeypatch.setattr(attest_ci.urllib.request, "urlopen", urlopen)
+    return sent
+
+
+def _results(*rows):
+    return {"structuredContent": {"results": list(rows)}}
+
+
+def _refusal(message):
+    return {"isError": True,
+            "structuredContent": {"error": {"code": "validation", "message": message}}}
+
+
+def _ask(**kwargs):
+    return attest_ci.items_on_branch("http://gb.invalid", "k", BRANCH, **kwargs)
+
+
+def test_every_search_sends_the_branch_and_the_script_still_compares_it(monkeypatch):
+    # A server that ignores the filter sends another branch's row too.
+    sent = _wire(monkeypatch, lambda a: _results(_row(OURS), _row(THEIRS, branch="gb/other")))
+
+    assert _ask() == [OURS]
+    assert sent == [{"branch": BRANCH, "status": s, "fields": "full", "limit": 10_000}
+                    for s in _STATUSES]
+
+
+def test_a_server_that_refuses_the_branch_argument_is_asked_without_it(monkeypatch, capsys):
+    sent = _wire(monkeypatch, lambda a: (
+        _refusal("search_items does not take branch") if "branch" in a
+        else _results(_row(OURS))))
+
+    assert _ask() == [OURS]
+    assert [("branch" in a, a["status"]) for a in sent] == [
+        (asked, s) for s in _STATUSES for asked in (True, False)]
+    assert "not read" not in capsys.readouterr().out
+
+
+def _raising(exc):
+    def answer(arguments):
+        raise exc
+    return answer
+
+
+@pytest.mark.parametrize("answer", [
+    _raising(TimeoutError("timed out")),
+    _raising(urllib.error.URLError("connection refused")),
+    _raising(http.client.IncompleteRead(b"")),
+    lambda a: _refusal("search_items does not take limit"),
+    lambda a: _refusal("branch must be a non-empty branch name"),
+    lambda a: {"structuredContent": {}},
+], ids=["timeout", "connection", "cut-off", "other-argument", "other-refusal", "no-results"])
+def test_a_search_that_fails_is_said_not_read(monkeypatch, capsys, answer):
+    sent = _wire(monkeypatch, answer)
+    unread: list = []
+
+    assert _ask(unread=unread) == []
+    assert unread == _STATUSES and len(sent) == 3, "no retry without the filter"
+    out = capsys.readouterr().out
+    for status in _STATUSES:
+        assert f"branch tickets not read for status {status}: " in out
+
+
+def test_one_unread_status_keeps_what_the_others_found(monkeypatch, capsys):
+    def answer(arguments):
+        if arguments["status"] == "done":
+            raise TimeoutError("timed out")
+        return _results(_row(OURS))
+
+    _wire(monkeypatch, answer)
+
+    assert _ask() == [OURS]
+    assert "branch tickets not read for status done" in capsys.readouterr().out
+
+
+def test_a_run_that_found_no_key_says_the_branch_was_not_read(monkeypatch, capsys):
+    _wire(monkeypatch, _raising(TimeoutError("timed out")))
+    monkeypatch.setenv("GRAPHBAN_URL", "http://gb.invalid")
+    monkeypatch.setenv("GRAPHBAN_GATE_KEY", "gb_sk_test")
+
+    assert attest_ci.main(["--commit", "a" * 40, "--branch", BRANCH, "--title", "A split"]) == 0
+
+    assert ("nothing to attest (branch tickets not read for: in_progress, review, done)"
+            in capsys.readouterr().out)

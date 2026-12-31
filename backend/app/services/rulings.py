@@ -31,7 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Agent, ApiKey, Item, Project, Ruling
+from app.models import Agent, ApiKey, ArbiterStart, Item, Project, Ruling
 from app.services import arbiter_config, arbiter_starts
 from app.services import waits as waits_svc
 
@@ -595,17 +595,6 @@ def _has_ruling(db: Session, item: Item, version: str) -> bool:
         Ruling.item_id == item.id, Ruling.question_version == version)).first() is not None
 
 
-def _outside_work(db: Session, item: Item) -> bool:
-    """A question about work filed by `request_review` mints no arbiter key
-    (`arbiter.outside_work_goes_to_person`), so it is never wanted."""
-    from app.models import Link
-    from app.services import outside_review
-
-    about = [item] + list(db.scalars(select(Item).join(Link, Link.a == Item.id).where(
-        Link.type == "dependency", Link.b == item.id)).all())
-    return any(outside_review.filed_by_request_review(it) for it in about)
-
-
 def _asker_model(item: Item) -> str:
     """The asker's model as snapshotted when the question was filed (GRPH-3347), "" when not
     recorded. A question filed before the snapshot, or by a credential rather than a registered
@@ -628,28 +617,59 @@ def wanted(db: Session, project_id: str) -> list[dict]:
     the arbiter is started only for what that left to a person. A question whose current version
     already has a start with no ending is not here either (GRPH-3425); starts that have run
     past their limit are given up first."""
-    arbiter_starts.settle(db, project_id=project_id)
-    running = arbiter_starts.open_question_ids(db, project_id)
-    rows = db.scalars(select(Item).where(Item.project_id == project_id,
+    return [row for _item, row in wanted_rows(db, [project_id])]
+
+
+def wanted_rows(db: Session, project_ids: list[str]) -> list[tuple[Item, dict]]:
+    """`wanted` for any number of projects, as (question item, row) pairs (GRPH-3427).
+
+    Every read is made once for all the projects named, so the statement count does not grow
+    with the questions: the open decisions, the starts with no ending, the recommendations
+    and the work each question is about (`_outside_work`) are each one query."""
+    from app.models import Link
+    from app.services import outside_review
+
+    if not project_ids:
+        return []
+    for pid in project_ids:
+        arbiter_starts.settle(db, project_id=pid)
+    running = {(q, v) for q, v in db.execute(select(
+        ArbiterStart.question_id, ArbiterStart.question_version).where(
+        ArbiterStart.project_id.in_(project_ids), ArbiterStart.open_slot.is_not(None)))}
+    rows = db.scalars(select(Item).where(Item.project_id.in_(project_ids),
                                          Item.decision.is_not(None),
                                          Item.status != "done")).all()
-    out = []
+    cands = []
     for item in rows:
         d = _decision(item)
         if not waits_svc.is_decision_wait(item) or d.get("answer") or not d.get("needs_person_at"):
             continue
         version = question_version(item)
-        if item.id in running and arbiter_starts.open_start(db, item.id, version) is not None:
+        if (item.id, version) in running:
             continue
         tries = _tries(item, version)
-        if len(tries) >= MAX_TRIES or _has_ruling(db, item, version) or _outside_work(db, item):
-            continue
-        if any(t.get("ended") == "failed_to_start" for t in tries):
+        if len(tries) >= MAX_TRIES or any(t.get("ended") == "failed_to_start" for t in tries):
             # GRPH-3214. A start the server refused is refused again while nothing changed;
             # the question is left to the person until it is edited.
             continue
-        out.append({"id": item.key, "question_version": version, "tries": tries,
-                    "asker_model": _asker_model(item)})
+        cands.append((item, version, tries))
+    if not cands:
+        return []
+    ids = [i.id for i, _v, _t in cands]
+    ruled = {(i, v) for i, v in db.execute(select(Ruling.item_id, Ruling.question_version).where(
+        Ruling.item_id.in_(ids)))}
+    about: dict[str, list[Item]] = {i: [] for i in ids}
+    for wait_id, it in db.execute(select(Link.b, Item).join(Item, Link.a == Item.id).where(
+            Link.type == "dependency", Link.b.in_(ids))):
+        about[wait_id].append(it)
+    out = []
+    for item, version, tries in cands:
+        if (item.id, version) in ruled:
+            continue
+        if any(outside_review.filed_by_request_review(it) for it in [item, *about[item.id]]):
+            continue  # `arbiter.outside_work_goes_to_person`: never wanted
+        out.append((item, {"id": item.key, "question_version": version, "tries": tries,
+                           "asker_model": _asker_model(item)}))
     return out
 
 

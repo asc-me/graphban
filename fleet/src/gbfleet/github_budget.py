@@ -341,21 +341,24 @@ def meter(repo: Path | str | None):
     the remaining budget when either allowance is below `LOW_SHARE` (GRPH-2828).
 
     The same line carries the Graphban calls the cycle made, by tool (GRPH-3202):
-    `api_calls` and their sum `api_calls_total`."""
+    `api_calls` and their sum `api_calls_total`. For detail reads it also says
+    why each reached the server (GRPH-3509)."""
     from . import observe
     from .client import CALLS
 
     begin_cycle()
     before = snapshot(repo)
-    made = CALLS.snapshot()
+    made, reasons = CALLS.snapshot()
     try:
         yield
     finally:
         after = snapshot(repo)
-        api = CALLS.since(made, CALLS.snapshot())
+        tools_after, reasons_after = CALLS.snapshot()
+        api = CALLS.since(made, tools_after)
         observe.emit("cycle", **cost_fields(before, after, dict(_calls)),
                      calls_charged=max(0, sum(_calls.values()) - _free), calls_free=_free,
-                     api_calls=api, api_calls_total=sum(api.values()))
+                     api_calls=api, api_calls_total=sum(api.values()),
+                     get_item_details_by_reason=CALLS.since(reasons, reasons_after))
         low = low_fields(after)
         if low is not None:
             observe.emit("github_budget_low", **low)
