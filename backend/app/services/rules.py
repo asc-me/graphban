@@ -517,7 +517,8 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "An arbiter start that ends out_of_quota or signed_out adds no try and pauses its "
          "machine until the reset time, or 30 minutes; POST /api/arbiter/starts then refuses "
          "that machine with a 409 and uses no try. After the time one start is allowed "
-         "(GRPH-3429).",
+         "(GRPH-3429). A start whose question already carries a recommendation is recorded "
+         "as recommended instead, even if that ending is reported (GRPH-3432).",
          "enforced", _src("app/services/arbiter_starts.py", "start_one"), "code",
          risk="standard"),
     Rule("arbiter.not_wanted", "build",
