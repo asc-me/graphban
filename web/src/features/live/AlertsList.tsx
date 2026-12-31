@@ -124,12 +124,35 @@ function ticketsIn(
   return out;
 }
 
+/** The agent holding the ticket, when one is named. `checking` with no holder is not work. */
+function handlerName(ticket: RoomTicket): string | null {
+  if (!ticket.held) return null;
+  const name = ticket.holderLabel.trim();
+  return name || null;
+}
+
+/** Who raised the question: the builder the item records (GRPH-3119). The current holder is
+ *  not the asker. A holding that supplies no builder has an unknown asker. */
+function recordedAsker(room: LiveRoom, ticketId: string): string | null {
+  for (const user of room.board.users) {
+    for (const agent of user.agents) {
+      for (const holding of agent.holdings) {
+        if (holding.id !== ticketId) continue;
+        const label = holding.builder?.label?.trim();
+        if (label) return label;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * The side panel's alerts (GRPH-2941, GRPH-3523, PRD GRPH-P164 "Alert cards"), in two groups:
- * needs a person — an alert that is `response_needed`, or a held ticket whose `question_state`
- * is `response_needed` — and being handled — a held ticket whose `question_state` is
- * `checking`. Each is a card. Every other alert is a notice under its own word, left as
- * GRPH-3401 made them, below the cards.
+ * needs a person — an alert that is `response_needed`, or a ticket whose `question_state`
+ * is `response_needed` — and being handled — a ticket whose `question_state` is `checking`
+ * and a named agent holds. A checking ticket with no holder is neither group: the state
+ * alone does not say an agent is at work. Each group is a card. Every other alert is a
+ * notice under its own word, left as GRPH-3401 made them, below the cards.
  *
  * Only the filter's rooms count, hidden rooms included: hiding a room hides its stages, never
  * what needs a person. A project outside the filter has no row; its alerts that need a
@@ -175,7 +198,7 @@ export function AlertsList({
   const personTickets = ticketsIn(rooms, "response_needed").filter(
     (q) => !named.has(q.ticket.id),
   );
-  const handled = ticketsIn(rooms, "checking");
+  const handled = ticketsIn(rooms, "checking").filter((q) => handlerName(q.ticket));
   const personCount = personAlerts.length + personTickets.length;
   const handledCount = handled.length;
   const nothing = mine.length === 0 && personCount === 0 && handledCount === 0;
@@ -308,12 +331,12 @@ export function AlertsList({
                       variant="handled"
                       projectLabel={q.room.name}
                       stage={q.ticket.stage}
-                      askedBy={q.ticket.builder?.label ?? q.ticket.holderLabel ?? null}
+                      askedBy={recordedAsker(q.room, q.ticket.id)}
                       question={q.ticket.title}
                       onShowRoom={
                         onShowRoom ? () => onShowRoom(q.room.project_id, q.ticket.id) : null
                       }
-                      handledBy={q.ticket.held ? q.ticket.holderLabel : null}
+                      handledBy={handlerName(q.ticket)}
                     />
                   </li>
                 ))}

@@ -141,6 +141,10 @@ describe("Alert cards (GRPH-3523)", () => {
     const card = person.getByTestId("alert-card");
     expect(card).toHaveTextContent("Core");
     expect(card).toHaveTextContent("Spec");
+    expect(card.className).toContain("bg-st-needs_you/");
+    expect(within(card).getByTestId("alert-card-stage").className).not.toContain("uppercase");
+    expect(within(card).getByTestId("alert-show-room").className).toContain("underline");
+    expect(within(card).getByTestId("alert-show-room").className).not.toContain("decoration-dotted");
     expect(card).toHaveTextContent("raised by spec-1");
     expect(card).toHaveTextContent("Which schema?");
     expect(card).toHaveTextContent("spec.choice · spec-1 could not clear it: the choice is yours");
@@ -214,9 +218,68 @@ describe("Alert cards (GRPH-3523)", () => {
     const card = handled.getByTestId("alert-card");
     expect(card).toHaveAttribute("data-variant", "handled");
     expect(card.className).toContain("border-st-unstick");
-    expect(card).toHaveTextContent("unstick-1");
-    expect(card).toHaveTextContent("Nothing for you to do yet.");
+    expect(card.className).toContain("bg-st-unstick/");
+    expect(within(card).getByTestId("alert-card-stage")).toHaveTextContent("Build");
+    expect(within(card).getByTestId("alert-card-stage").className).not.toContain("uppercase");
+    // The holder is the handler. WEB-202 records no builder, so the asker is unknown.
+    expect(within(card).getByTestId("alert-card-asker")).toHaveTextContent("raised by not reported");
+    expect(within(card).getByTestId("alert-card-asker")).not.toHaveTextContent("unstick-1");
+    const working = within(card).getByTestId("alert-handled");
+    expect(working).toHaveTextContent("unstick-1 is working this.");
+    expect(working).toHaveTextContent("Nothing for you to do yet.");
+    expect(working).not.toHaveTextContent("An agent");
+    expect(within(working).getByTestId("agent-face")).toHaveAttribute("data-variant", "unstick");
+    expect(within(card).getByTestId("alert-show-room").className).not.toContain("decoration-dotted");
     expect(within(card).queryByRole("link", { name: "Answer in Triage" })).toBeNull();
+  });
+
+  it("a handled card names the recorded builder as the asker and the holder as the handler", async () => {
+    rooms.rooms[0] = room("core", "Core", board([
+      agent("u1", [holding("CORE-2", "build", {
+        status: "blocked", blocked: true, question_state: "checking",
+        builder: { id: "b3", key: "B3", label: "builder-3", vendor: "anthropic", model: "opus" },
+      })], { label: "unstick-1" }),
+    ]));
+    alerts = [];
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    const card = within(list.getByRole("region", { name: "Being handled" })).getByTestId("alert-card");
+    expect(within(card).getByTestId("alert-card-asker")).toHaveTextContent("raised by builder-3");
+    expect(within(card).getByTestId("alert-handled")).toHaveTextContent("unstick-1 is working this.");
+  });
+
+  it("an unheld blocked ticket with question_state checking is not being handled", async () => {
+    alerts = [];
+    rooms.rooms[0] = {
+      ...room("core", "Core", board([])),
+      unheld: {
+        cap: 20,
+        totals: { spec: { total: 1, backlog: 0 } },
+        tickets: [{
+          id: "CORE-2", title: "No holder", stage: "spec", status: "blocked", blocked: true,
+          question_state: "checking", sort_order: 0, number: 2, kind: "feature", prd: null, line: null,
+        }],
+      },
+    };
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    expect(list.queryByTestId("alert-handled")).toBeNull();
+    expect(list.queryByText(/An agent is working this/)).toBeNull();
+    expect(list.queryByText("No holder")).toBeNull();
+    expect(list.getByTestId("alerts-counts")).toHaveTextContent("0 need you · 0 being handled");
+  });
+
+  it("a checking ticket whose holder has no name is not being handled", async () => {
+    alerts = [];
+    rooms.rooms[0] = room("core", "Core", board([
+      agent("u1", [holding("CORE-2", "build", {
+        status: "blocked", blocked: true, question_state: "checking",
+      })], { label: "   " }),
+    ]));
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    expect(list.queryByTestId("alert-handled")).toBeNull();
+    expect(list.getByTestId("alerts-counts")).toHaveTextContent("0 need you · 0 being handled");
   });
 
   it("with eight alerts that need a person, five cards and Show all 8 render, and the heading counts both groups", async () => {

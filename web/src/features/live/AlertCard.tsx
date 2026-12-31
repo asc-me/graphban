@@ -1,5 +1,6 @@
 import { Link } from "react-router-dom";
 
+import { AgentFace } from "@/components/kit/AgentFace";
 import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import { cn } from "@/lib/cn";
 import type { LiveStage } from "@/lib/types";
@@ -50,72 +51,78 @@ export function AlertCard({
 }: AlertCardProps) {
   const person = variant === "person";
   const tone = person ? "text-st-needs_you" : "text-st-unstick";
+  // A handled card names the agent who holds the ticket. No name is not "an agent".
+  const handler = handledBy?.trim() || null;
   return (
     <article
       data-testid="alert-card"
       data-variant={variant}
       className={cn(
-        "rounded-[11px] border bg-surface-2 p-3",
-        person ? "border-st-needs_you/55" : "border-st-unstick/55",
+        "flex flex-col gap-[7px] rounded-[10px] border px-[11px] py-2.5",
+        person
+          ? "border-st-needs_you/45 bg-st-needs_you/5"
+          : "border-st-unstick/40 bg-st-unstick/5",
         className,
       )}
     >
-      <header className="font-mono text-small">
-        <span data-testid="alert-card-project" className={tone} title={projectTag ?? undefined}>
-          {projectLabel}
+      <header className="flex flex-wrap items-baseline gap-x-2 gap-y-[3px]">
+        <span className="font-mono text-[11px]">
+          <span data-testid="alert-card-project" className={tone} title={projectTag ?? undefined}>
+            {projectLabel}
+          </span>
+          {stage && (
+            <>
+              {" · "}
+              <span data-testid="alert-card-stage" className={tone}>
+                {STAGE_LABEL[stage]}
+              </span>
+            </>
+          )}
         </span>
-        {stage && (
-          <>
-            {" · "}
-            <span data-testid="alert-card-stage" className={cn(tone, "uppercase")}>
-              {STAGE_LABEL[stage]}
-            </span>
-          </>
-        )}{" "}
-        <span data-testid="alert-card-asker" className="text-faint">
-          raised by {askedBy || "not reported"}
+        <span data-testid="alert-card-asker" className="font-mono text-[10.5px] text-muted">
+          raised by {askedBy?.trim() || "not reported"}
         </span>
       </header>
       <p
         data-testid="alert-card-question"
-        className="mt-1.5 line-clamp-2 text-[13px] leading-snug text-fg"
+        className="line-clamp-2 text-[12.5px] leading-[1.45] text-fg"
       >
         {question}
       </p>
       {reason && (
-        <p data-testid="alert-card-reason" className="mt-1 font-mono text-small text-muted">
+        <p data-testid="alert-card-reason" className="font-mono text-[10.5px] text-muted">
           {reason}
         </p>
       )}
       {recommendation && (
         <div
           data-testid="alert-recommendation"
-          className="mt-1.5 rounded-md border border-line-2 bg-surface-1 px-2 py-1 text-small text-fg-2"
+          className="rounded-md border border-line-2 bg-surface-1 px-2 py-1 text-[12px] leading-[1.45] text-fg-2"
         >
-          <span className="text-faint">Recommended: </span>
+          <span className="text-muted">Recommended: </span>
           {recommendation}
         </div>
       )}
-      {!person && (
+      {!person && handler && (
         <div
           data-testid="alert-handled"
-          className="mt-1.5 flex items-start gap-1.5 text-small text-st-unstick"
+          className="flex items-center gap-1.5 text-[12px] leading-[1.45] text-st-unstick"
         >
-          <span aria-hidden="true" className="mt-0.5 inline-block h-2 w-2 rounded-full border border-current" />
+          <AgentFace variant="unstick" vendor="undeclared" model="undeclared" size={15} working />
           <span>
-            <span className="font-medium">{handledBy || "An agent"}</span> is working this.
+            <span className="font-medium">{handler}</span> is working this.
             Nothing for you to do yet.
           </span>
         </div>
       )}
       {(person && triageHref) || onShowRoom ? (
-        <div className="mt-2 flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
           {person && triageHref && (
             <Link
               to={triageHref}
               onClick={onTriageClick}
               data-testid="alert-answer-in-triage"
-              className="rounded-md border border-st-in_progress/50 px-2 py-1 text-small text-st-in_progress hover:bg-st-in_progress/10"
+              className="rounded-md border border-st-in_progress/50 px-2.5 py-1 text-[12px] text-st-in_progress hover:bg-st-in_progress/10"
             >
               Answer in Triage
             </Link>
@@ -125,7 +132,7 @@ export function AlertCard({
               type="button"
               onClick={onShowRoom}
               data-testid="alert-show-room"
-              className="text-small text-muted underline decoration-dotted hover:text-fg"
+              className="px-1 text-[12px] text-[#b7bfc7] underline underline-offset-[3px] hover:text-fg"
             >
               Show room
             </button>
