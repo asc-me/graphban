@@ -1007,6 +1007,56 @@ describe("Updates panel layout pass (design audit)", () => {
     expect(screen.getByTestId("changes-pill").closest("details")).not.toHaveAttribute("open");
   });
 
+  // Produced by scripts/graphban_release.py grouped_lines + highlights_section (GRPH-3490).
+  const GROUPED = [
+    "CalVer cut.", "",
+    "**Highlights**",
+    "* fleet 0.18.12 released (#1359)",
+    "* PRD GRPH-P9: Attached boxes (completes this PRD's tasks)", "",
+    "**Since 2026.12.1**",
+    "**PRD GRPH-P9: Attached boxes** (completes this PRD's tasks)",
+    "- #1347 [feature] [ui] Attached box fetches its own notes (GRPH-1344)",
+    "**Fixes**",
+    "- #1348 [ui] Fix the summary pill (GRPH-1345)",
+    "**Performance**",
+    "- #1349 [api] Speed up the board (GRPH-1346)",
+    "**Other changes**",
+    "- #1359 [fleet 0.18.12] Bump graphban-fleet (GRPH-1347)",
+    "- #1360 [weird-tag] Plain chore",
+    "- #1361 [chore] Untyped neighbour",
+    "**Mystery**",
+    "- #1362 Under a heading the page does not know", "",
+    "**Verify**", "Run it.", "",
+  ].join("\n");
+
+  it("grouped notes: headings, type and area pills, every change visible", async () => {
+    withNotes(GROUPED);
+    renderPage();
+    await screen.findByText("This release");
+    expect(screen.getAllByTestId("release-heading").map((h) => h.textContent)).toEqual([
+      "PRD GRPH-P9: Attached boxes (completes this PRD's tasks)", "Fixes", "Performance", "Other changes", "Mystery",
+    ]);
+    const rows = screen.getAllByTestId("release-call");
+    expect(rows).toHaveLength(7);
+    const row = (pr: string) => rows.find((r) => r.getAttribute("data-pr") === pr)!;
+    expect(pills(row("#1347"))).toEqual(["#1347", "feature", "ui", "GRPH-1344"]);
+    expect(row("#1347").querySelector("[data-tag=area]")).not.toBeNull();
+    expect(pills(row("#1360"))).toEqual(["#1360", "weird-tag"]);
+    expect(row("#1360").querySelector(".u-call-title")!.textContent).toBe("Plain chore");
+    expect(row("#1362")).toHaveTextContent("Under a heading the page does not know");
+    expect(screen.getByText("Run it.")).toBeInTheDocument();
+  });
+
+  it("grouped notes: the collapsed row counts by type, untyped changes count as none", async () => {
+    withNotes(GROUPED);
+    renderPage();
+    await screen.findByText("This release");
+    expect(screen.getAllByTestId("highlight-pill").map((m) => m.textContent)).toEqual([
+      "fleet 0.18.12", "1 feature", "1 fix", "1 performance", "1 chore",
+    ]);
+    expect(screen.getByTestId("changes-pill")).toHaveTextContent("7 changes");
+  });
+
   it("the untagged 2026.11.9 notes render as before: no tag pills, no empty highlight pills", async () => {
     withNotes(UNTAGGED_2026_11_9);
     renderPage();
