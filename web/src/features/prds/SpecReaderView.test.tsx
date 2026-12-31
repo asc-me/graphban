@@ -745,6 +745,50 @@ describe("reading one spec (GRPH-3273)", () => {
     expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "diagram-tab-1");
   }, 20000);
 
+  it("scrolls the selected drawing, not the lead-in, on click and on keyboard", async () => {
+    const lead = Array.from({ length: 12 }, (_, i) => `Lead paragraph ${i} sits before any drawing.`).join("\n\n");
+    const body = [
+      lead,
+      fenceOf("user-flow", "flowchart TD", "  SignIn[SignIn] --> Done"),
+      fenceOf("logic-flow", "flowchart TD", "  Pay[PayInvoice] --> Settled"),
+    ].join("\n\n");
+    const scrolled: Element[] = [];
+    const spy = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+      scrolled.push(this);
+    });
+    try {
+      mocks.specDocument.mockResolvedValue(specDoc({ body }));
+      show("/prds/documents/DOC-S");
+      const panel = await screen.findByRole("tabpanel");
+      await waitFor(() => expect(panel).toHaveTextContent("SignIn"));
+      expect(panel).toHaveTextContent("Lead paragraph 0");
+      // Opening the page does not scroll. The lead stays in the panel, above the drawing.
+      expect(scrolled).toEqual([]);
+
+      await userEvent.click(within(screen.getByTestId("diagram-tabs")).getAllByRole("tab")[1]);
+      await waitFor(() => expect(panel).toHaveTextContent("PayInvoice"));
+      expect(panel).toHaveTextContent("Lead paragraph 0");
+      expect(panel).not.toHaveTextContent("SignIn");
+      const clicked = scrolled.at(-1);
+      expect(clicked?.id).not.toBe("diagram-tabpanel");
+      expect(clicked?.getAttribute("data-testid")).toBe("diagram-canvas");
+      expect(clicked?.textContent ?? "").not.toContain("Lead paragraph");
+      expect(panel.contains(clicked!)).toBe(true);
+
+      scrolled.length = 0;
+      within(screen.getByTestId("diagram-tabs")).getAllByRole("tab")[0].focus();
+      await userEvent.keyboard("{Enter}");
+      await waitFor(() => expect(panel).toHaveTextContent("SignIn"));
+      const keyed = scrolled.at(-1);
+      expect(keyed?.id).not.toBe("diagram-tabpanel");
+      expect(keyed?.getAttribute("data-testid")).toBe("diagram-canvas");
+      expect(keyed?.textContent ?? "").not.toContain("Lead paragraph");
+      expect(panel).toHaveTextContent("Lead paragraph 11");
+    } finally {
+      spy.mockRestore();
+    }
+  }, 20000);
+
   const five: [string, Record<string, unknown>, unknown][] = [
     ["idea", { status: "idea" }, { specs: [] }],
     ["draft", { status: "draft", prd_id: "GRPH-P9" }, { specs: [] }],

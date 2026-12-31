@@ -869,13 +869,20 @@ export function ReferenceReaderView() {
   useOpenAtHeading(!!doc && tab === "preview");
   React.useEffect(() => { setMoves({}); setSaveErr(""); setDiagramTab(0); setDraftPane("preview"); }, [docId]);
   React.useEffect(() => { if (doc?.body) setDraftBody(doc.body); }, [doc?.id, doc?.body]);
-  // Choosing a tab (not opening the page) brings the drawing into view.
+  // Choosing a tab (not opening the page) brings that drawing into view.
+  // The tab panel also holds the prose `bodyShowingDiagram` keeps in front of the fence.
+  // Scrolling the panel puts that lead-in at the top and leaves the drawing below the fold.
   const scrollToDrawing = React.useRef(false);
   function pickDiagram(i: number) { scrollToDrawing.current = i !== diagramTab; setDiagramTab(i); }
   React.useEffect(() => {
     if (!scrollToDrawing.current) return;
+    const panel = document.getElementById("diagram-tabpanel");
+    const drawing = panel?.querySelector<HTMLElement>(
+      "[data-testid='diagram-canvas'], [data-testid='sequence-reader'], [data-testid='mindmap-reader'], [data-testid='mermaid-diagram'], [data-testid='board-reader'], [data-testid='diagram-block'], [data-testid='diagram-editor'], [data-testid='mermaid-pending']",
+    );
+    if (!drawing) return;
     scrollToDrawing.current = false;
-    document.getElementById("diagram-tabpanel")?.scrollIntoView?.({ block: "start" });
+    drawing.scrollIntoView?.({ block: "start" });
   }, [diagramTab]);
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
@@ -1038,7 +1045,7 @@ export function ReferenceReaderView() {
         <TypeMenu key={blocks[shownTab].index} doc={doc} block={blocks[shownTab]} index={shownTab} total={blocks.length}
           editable={canSavePositions} onChange={saveType} />
       )}
-      <div className={cn("min-h-0 flex-1 overflow-y-auto p-5", tab === "preview" && canEditDraft && "flex flex-col")}>
+      <div data-testid="spec-reader-body" className={cn("min-h-0 flex-1 overflow-y-auto p-5", tab === "preview" && canEditDraft && "flex flex-col")}>
         {tab === "preview" ? (
           canEditDraft ? (
             <div className="flex min-h-0 flex-1 flex-col" data-testid="draft-editors">
