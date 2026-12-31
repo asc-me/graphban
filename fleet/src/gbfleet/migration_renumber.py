@@ -274,6 +274,7 @@ def renumber_for_merge(repo: Path, base_rev: str, head_sha: str, branch: str) ->
     pushed, err = _push(repo, sha, branch)
     if not pushed:
         return Attempt("held", reason=f"migration renumber was not pushed: {err}")
+    _follow(repo, branch, head_sha, sha)
     return Attempt("pushed", sha=sha)
 
 
@@ -837,6 +838,18 @@ def _push(repo: Path, sha: str, branch: str) -> tuple[bool, str]:
     if pushed is None or pushed.returncode != 0:
         return False, _last(pushed, "git push failed")
     return True, ""
+
+
+def _follow(repo: Path, branch: str, old: str, new: str) -> None:
+    """Move the local ``branch`` with the push, so rework after a bounce resumes on it (GRPH-3571).
+
+    Only a branch still at ``old`` and checked out nowhere: one with commits of its own,
+    or under a worktree, is left.
+    """
+    from .worktree import _checkout_of
+    if _checkout_of(repo, branch) is None:
+        # The old value makes git refuse when the branch is anywhere else.
+        _run(repo, "update-ref", f"refs/heads/{branch}", new, old)
 
 
 def _run_env(repo: Path | str, env: dict, *args: str) -> subprocess.CompletedProcess | None:
