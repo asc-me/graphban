@@ -4727,7 +4727,7 @@ def search_items(
     db: Session,
     query: str = "",
     status: str | None = None,
-    limit: int = 25,
+    limit: int | None = 25,
     project_id: str | None = None,
     tags: list[str] | None = None,
     prd_id: str | None = None,
@@ -4743,6 +4743,9 @@ def search_items(
     #
     # `light` leaves out the bodies the match does not read; the caller hands the rows it will
     # render to `load_whole` (GRPH-2972). Evidence is never matched on and is most of a row.
+    #
+    # `limit=None` is the whole match set. `changed_since` needs that: a cap that still
+    # reports the page as complete hides every later edit (GRPH-3509).
     #
     # Status/project/PRD/line are simple column filters (SQL); the free-text query and
     # tag matching run in Python so `query` can match a tag too and stay dialect-agnostic
@@ -4816,7 +4819,8 @@ def search_items(
             return False
         return True
 
-    return [it for it in rows if matches(it)][:limit]
+    matched = [it for it in rows if matches(it)]
+    return matched if limit is None else matched[:limit]
 
 
 #: How long a `changed_since` marker is honoured (GRPH-3509). An older one gets the whole scope.

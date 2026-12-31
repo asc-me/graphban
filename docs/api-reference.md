@@ -941,7 +941,11 @@ last answer, `""` the first time. The scope is whatever the other filters match,
 ids in `watch` (at most 1000, this project's only), whatever their status. `watch` needs
 `changed_since`, and neither goes with `hold`.
 
-The answer is never paged (`limit` and `offset` do not apply):
+The answer is never paged (`limit` and `offset` do not apply), and it is not cut at the
+10,000-match cap the ordinary search uses. `total` counts every row of the scope.
+`has_more` is false only then. A caller must not keep a board from an answer whose
+`has_more` is not false: the marker does not cover the rows left out, so a later edit
+to one of them would come back as nothing changed.
 
 | Field | Meaning |
 | --- | --- |

@@ -1119,6 +1119,27 @@ def test_a_server_without_changed_since_is_listed_and_read_as_before(clock):
     assert sum("changed_since" in a for a in project.searches) == 1
 
 
+def test_a_delta_that_says_there_is_more_is_not_kept():
+    """A short `changed_since` answer is not a board. Applying one would cache a
+    scope that never reports an edit past the rows it sent (GRPH-3509)."""
+    row = {"id": "X-0", "status": "next", "version": "v1"}
+    base = {"results": [row], "removed": [], "total": 1, "order": ["X-0"],
+            "marker": "m", "reset": "first"}
+
+    def ask(reply):
+        cache = ItemCache(clock=lambda: 0.0)
+        _, before = cache.delta("q")
+        return cache, cache.looked("q", before, reply, (0, 0.0))
+
+    cache, got = ask({**base, "has_more": True})
+    assert got is None and cache.delta("q")[0]["changed_since"] == ""
+    cache, got = ask({**base, "has_more": False})
+    assert got is not None and cache.delta("q")[0]["changed_since"] == "m"
+    # A reply that does not say whether it is complete is not one.
+    cache, got = ask(base)
+    assert got is None and cache.delta("q")[0]["changed_since"] == ""
+
+
 def test_a_ticket_that_changed_is_read_again_and_the_others_are_not(clock):
     project = Slow()
     client = project.client()

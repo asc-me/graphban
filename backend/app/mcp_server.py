@@ -4805,6 +4805,10 @@ def _merge_filters(args: dict) -> dict:
 #: `changed_since` `watch`: the most ids one call may name.
 WATCH_CAP = 1000
 
+#: How many matches an ordinary `search_items` loads before it pages. Not used for
+#: `changed_since`: that answer is the whole scope (GRPH-3509).
+_SEARCH_MATCH_CAP = 10_000
+
 
 def _delta_args(args: dict) -> tuple[str, list[str]] | None:
     """`search_items`' `changed_since` and `watch` (GRPH-3509), or None when not asked."""
@@ -4827,7 +4831,11 @@ def _delta_args(args: dict) -> tuple[str, list[str]] | None:
 def _changed_page(call: ToolCall, rows: list, delta: tuple[str, list[str]],
                   question: list, shape, lean: bool) -> dict:
     """The `changed_since` answer: the changed rows whole, never paged, the ids that left,
-    and the next marker. Only changed rows are rendered."""
+    and the next marker. Only changed rows are rendered.
+
+    `rows` is the whole scope. A cap here, with `has_more` left false, makes the marker
+    cover only the rows that fit, and an edit past them comes back as nothing changed
+    (GRPH-3509)."""
     db, args, readable, pid = call.db, call.args, call.readable, call.pid
     marker, watch = delta
     have = {i.id for i in rows}
@@ -4850,6 +4858,8 @@ def _changed_page(call: ToolCall, rows: list, delta: tuple[str, list[str]],
                 row["cross_project_waits"] = prioritization.cross_project_waits(ctx, item)
     for row, item in zip(results, shown):
         row["version"] = got["versions"][item.key]
+    # `has_more` is false only because `rows` is the whole scope. A caller that keeps
+    # a board must refuse any other value: the marker would not cover the rows left out.
     out = {"results": results, "total": len(rows), "has_more": False,
            "removed": got["removed"], "marker": got["marker"]}
     if got["order"] is not None:
@@ -4879,13 +4889,17 @@ def tool_search_items(call: ToolCall) -> Any:
     open_statuses = _status_list(args.get("statuses"))
     if open_statuses is None and args.get("cross_project_waits") and not args.get("status"):
         open_statuses = ("next", "backlog", "blocked", "in_progress")
+    # The ordinary search stops at this many matches, then pages. A `changed_since`
+    # read does not: that cap, reported as `has_more: false`, dropped every edit past
+    # it and the client cached the hole (GRPH-3509).
+    delta = _delta_args(args)
     rows = items_svc.search_items(
         db, args.get("query", ""), status=args.get("status"), project_id=pid,
-        tags=args.get("tags"), limit=10_000, prd_id=stored_prd,
+        tags=args.get("tags"), limit=None if delta is not None else _SEARCH_MATCH_CAP,
+        prd_id=stored_prd,
         line_id=stored_line, scopes_union=scope, statuses=open_statuses, light=True,
         **(merge := _merge_filters(args)),
     )
-    delta = _delta_args(args)
     if delta is not None:
         lean = not _full(args)
         shape = _lean_item if lean else (

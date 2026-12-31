@@ -131,6 +131,43 @@ def test_a_watched_done_item_is_reported_and_another_projects_is_not(board, clie
     assert _ids(ask(got["marker"], watch=watch)) == [_key_of(ids[2])]
 
 
+def test_an_edit_past_the_match_cap_is_reported(board):
+    """The whole scope, including one row past the ordinary 10_000 cap, and an edit to
+    that row. A cap that still says has_more=false returns the first 10_000, then an
+    empty answer for the edit (GRPH-3509)."""
+    from sqlalchemy import func, select
+
+    from app import tagging
+    from app.mcp_server import _SEARCH_MATCH_CAP
+    from app.models import Item, Project
+
+    ask, ids, proj, _ = board
+    extra = _SEARCH_MATCH_CAP + 1 - len(ids)
+    with SessionLocal() as db:
+        project = db.get(Project, proj)
+        start = (db.scalar(select(func.max(Item.number)).where(Item.project_id == proj)) or 0) + 1
+        order = (db.scalar(select(func.max(Item.sort_order))) or 0) + 1
+        db.add_all([
+            Item(id=tagging.render(project.tag, "item", n), number=n, project_id=proj,
+                 title=f"past-{n}", status="next", sort_order=order + (n - start))
+            for n in range(start, start + extra)
+        ])
+        db.commit()
+    first = ask(fields="lean")
+    assert first["has_more"] is False and first["total"] == _SEARCH_MATCH_CAP + 1
+    assert len(first["results"]) == first["total"] and len(first["order"]) == first["total"]
+    boundary, beyond = first["order"][_SEARCH_MATCH_CAP - 1], first["order"][_SEARCH_MATCH_CAP]
+    assert boundary in _ids(first) and beyond in _ids(first)
+    with SessionLocal() as db:
+        # `order` is rendered keys. At issue the stored id is that key.
+        item = db.get(Item, beyond)
+        assert item is not None and item.key == beyond
+        items_svc.update_item(db, item.id, title="edited past the cap")
+    second = ask(first["marker"], fields="lean")
+    assert beyond in _ids(second) and boundary not in _ids(second)
+    assert second["has_more"] is False and second["total"] == _SEARCH_MATCH_CAP + 1
+
+
 def test_a_key_of_another_project_cannot_read_the_scope(board, client, auth):
     ask, _, proj, _ = board
     other = _key(client, auth, _project(client, auth, "Outsider"), fleet=True)

@@ -206,7 +206,14 @@ class Board:
 
     def applied(self, reply: dict, at: float) -> "Board | None":
         """This board with `reply` applied, or None when the two do not add up to a whole
-        board: then nothing is answered from it."""
+        board: then nothing is answered from it.
+
+        `has_more` other than false means the server did not send the whole scope. A
+        marker from that answer leaves out later rows, and applying it would cache a
+        board that never reports an edit to them (GRPH-3509). Absent is the same: a
+        reply that does not say it is complete is not one."""
+        if reply.get("has_more") is not False:
+            return None
         rows = {} if reply.get("reset") else dict(self.rows)
         for item in reply.get("removed") or []:
             rows.pop(str(item), None)
