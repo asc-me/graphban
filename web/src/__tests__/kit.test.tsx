@@ -69,8 +69,9 @@ function mockReducedMotion(matches: boolean) {
 function renderWholeKit() {
   return render(
     <div>
-      <AgentFace vendor="claude-code" model="opus" variant="unstick" />
-      <AgentFace vendor="codex" model="gpt-5" variant="escalation" issueType="bug" />
+      <AgentFace vendor="claude-code" model="opus" variant="unstick" working />
+      <AgentFace vendor="codex" model="gpt-5" variant="escalation" issueType="bug" working />
+      <AgentFace vendor="claude-code" model="opus" eyes working />
       {TICKET_STATUS_STATES.map((s) => (
         <TicketStatus key={s} state={s} position={2} />
       ))}
