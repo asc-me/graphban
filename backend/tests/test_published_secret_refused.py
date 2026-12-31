@@ -1,7 +1,7 @@
 """GRPH-3499: a published JWT_SECRET refuses to start unless only this machine can reach it."""
 import logging
 import os
-import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -12,8 +12,8 @@ from app.config import PUBLISHED_JWT_SECRETS, Settings, settings
 from app.security import startup
 
 ROOT = Path(__file__).resolve().parents[2]
-REACHABLE = ["", "0.0.0.0", "192.168.1.20", "10.0.0.5", "example.com"]
-LOOPBACK = ["127.0.0.1", "::1", "localhost", "[::1]"]
+REACHABLE = ["", "0.0.0.0", "192.168.1.20", "10.0.0.5", "example.com", "localhost"]
+LOOPBACK = ["127.0.0.1", "::1", "[::1]"]
 
 
 @pytest.fixture(autouse=True)
@@ -62,21 +62,32 @@ def test_sqlite_skips(monkeypatch):
     startup.check_security()
 
 
-def _ports(env):
-    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
-    out = []
-    for svc in compose["services"].values():
-        for port in svc.get("ports", []):
-            host_ip = port["host_ip"]
-            m = re.fullmatch(r"\$\{BIND_ADDRESS:-([^}]*)\}", host_ip)
-            assert m, host_ip
-            out.append(env.get("BIND_ADDRESS") or m.group(1))
-    return out
+def _rendered_ports(env, *extra):
+    """The ports `docker compose config` renders for the given environment."""
+    clean = {k: v for k, v in os.environ.items() if k not in ("BIND_ADDRESS", "API_PORT", "WEB_PORT")}
+    out = subprocess.run(
+        ["docker", "compose", "-f", str(ROOT / "docker-compose.yml"), *extra, "config", "--format", "json"],
+        env={**clean, **env, "JWT_SECRET": "x" * 40}, capture_output=True, text=True, check=True, cwd=ROOT)
+    import json
+    services = json.loads(out.stdout)["services"]
+    return {n: s.get("ports", []) for n, s in services.items()}
 
 
-def test_compose_publishes_on_bind_address_or_everywhere():
-    assert _ports({}) and set(_ports({})) == {"0.0.0.0"}
-    assert set(_ports({"BIND_ADDRESS": "127.0.0.1"})) == {"127.0.0.1"}
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker compose not available")
+def test_unset_bind_address_names_no_host_address():
+    for name, ports in _rendered_ports({}).items():
+        for port in ports:
+            assert "host_ip" not in port, (name, port)
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker compose not available")
+@pytest.mark.parametrize("bind", ["127.0.0.1", "::1"])
+def test_bind_address_is_where_compose_publishes(bind):
+    seen = [p for ports in _rendered_ports({"BIND_ADDRESS": bind}).values() for p in ports]
+    assert seen and all(p["host_ip"] == bind for p in seen)
+
+
+def test_compose_hands_the_api_the_bind_address():
     api = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]["api"]
     assert api["environment"]["BIND_ADDRESS"] == "${BIND_ADDRESS:-}"
 

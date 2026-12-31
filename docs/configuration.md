@@ -17,7 +17,7 @@ This file is the environment variables only. Screens and per-box choices are in 
 | Var | Default | Notes |
 | --- | --- | --- |
 | `JWT_SECRET` | dev placeholder | **Set a long random value** (≥ 32 bytes): `openssl rand -hex 32`. A value this repository publishes (the placeholder and every example) is refused at start unless `BIND_ADDRESS` is a loopback address. SQLite installs skip the check |
-| `BIND_ADDRESS` | *(empty)* | The address compose publishes the ports on, passed to the API because a container cannot see how its ports are published. Empty publishes on every address and counts as reachable. `127.0.0.1`, `::1` or `localhost` counts as reachable only from this machine: a published `JWT_SECRET` then starts with a warning. It is your statement: a proxy on this machine can still expose a loopback server. An update never changes it |
+| `BIND_ADDRESS` | *(empty)* | The address compose publishes the ports on, passed to the API because a container cannot see how its ports are published. Empty publishes on every address and counts as reachable. `127.0.0.1` or `::1` (an address: compose cannot publish on `localhost`) counts as reachable only from this machine: a published `JWT_SECRET` then starts with a warning. It is your statement: a proxy on this machine can still expose a loopback server. An update never changes it |
 | `ACCESS_TOKEN_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_DAYS` | `14` | Refresh token lifetime |
 | `AGENT_KEY_IDLE_HOURS` | `24` | How long a session-owned agent key may go unused before it is revoked: `12` or `24`, nothing else. `gban` and `gbfleet` renew an idled-out key from the machine's session. Person- and org-owned keys idle out after 30 days, with an alert to the owner 7 days before (GRPH-P137) |

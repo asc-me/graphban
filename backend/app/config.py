@@ -42,8 +42,8 @@ class Settings(BaseSettings):
 
     jwt_secret: str = DEFAULT_JWT_SECRET
     # The address the compose file publishes the ports on, passed to the API because a
-    # container cannot see how its ports are published. A loopback address (127.0.0.1, ::1,
-    # localhost) means only this machine reaches the server; anything else, or unset, means
+    # container cannot see how its ports are published. A loopback address (127.0.0.1 or ::1;
+    # compose cannot publish on a name such as localhost) means only this machine reaches the server; anything else, or unset, means
     # others can. It is the operator's statement: a proxy on this machine can still expose a
     # loopback server (GRPH-3499).
     bind_address: str = ""
@@ -616,7 +616,7 @@ class Settings(BaseSettings):
         """False only when the operator says the server is published on a loopback address.
         Unset, `0.0.0.0` or any network address counts as reachable (GRPH-3499)."""
         value = self.bind_address.strip().strip("\"'").strip().strip("[]").lower()
-        return value not in ("127.0.0.1", "::1", "localhost")
+        return value not in ("127.0.0.1", "::1")
 
     @property
     def jwt_secret_is_published(self) -> bool:

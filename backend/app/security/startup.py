@@ -98,7 +98,7 @@ def check_security() -> None:
             "Either set your own secret: put JWT_SECRET=$(openssl rand -hex 32) in .env "
             "(or run: openssl rand -hex 32, and paste the result), "
             "or, for a local trial that only this machine can reach, add BIND_ADDRESS=127.0.0.1 "
-            "to .env."
+            "to .env (an address, not the name localhost: compose cannot publish on a name)."
         )
 
     message = (
