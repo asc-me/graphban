@@ -3726,6 +3726,8 @@ def _merge_behind(wave: Wave, repo: Path, branch: str, base: str, items: list[st
             "each item is replayed onto it"
         )
         return
+    if _keep_green_head(wave, client, repo, branch, behind, ref, shared, items):
+        return
     refusal = (f"{behind} commit(s) behind {ref}; missed commits also change "
                f"{_shown(shared)}")
     generator, patterns = _regen_config(client)
@@ -3754,6 +3756,40 @@ def _merge_behind(wave: Wave, repo: Path, branch: str, base: str, items: list[st
         # the reviewer will read. Without it that head is known to nobody but git.
         _observe(wave, client, item_id, "trunk merge not recorded",
                  kind="merged_trunk", branch=branch, reason=note, commit=merged.sha or None)
+
+
+def _keep_green_head(wave: Wave, client: Graphban | None, repo: Path, branch: str,
+                     behind: int, ref: str, shared: list, items: list[str]) -> bool:
+    """Leave a head CI already passed where it is (GRPH-3582). True when it was kept.
+
+    A merge commit here moves the head, the `suite_green` on it is lost and every check runs
+    again. The merge is not dropped, only moved: the note is recorded on the item, and the
+    merge step reads it and updates the branch before merging (`propose.kept_green`). So a
+    head is kept only when that note landed. False, and the trunk is merged in as before,
+    for a head with no passing `suite_green`, any conflict (generated files included), or a
+    ledger that cannot be read or written.
+    """
+    if client is None or not items:
+        return False
+    item_id = items[0]
+    try:
+        head = _branch_head(repo, branch)
+        details = client.call("get_item_details", id=item_id)
+        if not head or not isinstance(details, dict) or not any(
+                propose_mod.same_commit(head, c) for c in propose_mod.green_commits(details)):
+            return False
+        if wt_mod.conflicted_paths(repo, ref, branch) != []:
+            return False
+        note = (f"{behind} behind {ref}, shares {_shown(shared)}, merges clean; "
+                f"{propose_mod.KEPT_GREEN} {head[:12]} so its suite_green stands. The merge "
+                "step updates the branch and waits for CI before merging")
+        client.post_observation(item_id=item_id, kind="merged_trunk", branch=branch,
+                                reason=note)
+    except Exception as exc:  # noqa: BLE001 — unread or unrecorded: merge as before
+        _note_once(wave, f"{branch}: green head not kept ({exc})")
+        return False
+    wave.behind_clean[branch] = note
+    return True
 
 
 def _send_back_conflicted(wave: Wave, client: Graphban | None, items: list[str],
@@ -7021,6 +7057,7 @@ class Merger:
             # IS the branch.
             branch=str(item.get("branch") or ""),
             hold=lambda: self._box_hold(item),
+            keep_current=propose_mod.kept_green(item),
         )
         if not got.ok and (got.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
             # GRPH-2588: one drain notice naming the missing credential, not only a
