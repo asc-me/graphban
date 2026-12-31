@@ -27,7 +27,7 @@ from . import watcher as watcher_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
 from .client import moved as listed_row_moved
 from .state import repo_key, repo_root, state_root
-from .supervisor import Wave, _ids_with_status, ci_wait
+from .supervisor import Wave, ci_wait
 
 def verified_merges_path(repo: Path | str, state: Path | str | None = None) -> Path:
     """Where GRPH-1645's merge receipts persist between `until` processes.
@@ -437,16 +437,26 @@ def _offer_again(planner: Graphban, item: str, holder: str, why: str) -> bool:
     return True
 
 
-def _adopt_ci_waits(planner: Graphban, exited: dict[str, dict]) -> None:
-    """GRPH-3581. After a restart, pick the CI waits up from the ledger."""
-    for item in sorted(_ids_with_status(planner, "in_progress") or ()):
-        try:
-            row = planner.call("get_item_details", id=item)
-        except (NotPermitted, ToolFailed, ServerUnreachable):
+def _adopt_ci_waits(planner: Graphban, exited: dict[str, dict], *, prd: str | None = None,
+                    line: str | None = None) -> None:
+    """GRPH-3581. After a restart, pick the CI waits up from the ledger.
+
+    One listing carries the evidence, so no item is read by name to find them: a scoped run
+    must not name another scope's items (GRPH-2615).
+    """
+    args: dict = {"status": "in_progress", "fields": "full", "limit": 10_000}
+    if prd:
+        args["prd_id"] = prd
+    try:
+        got = planner.call("search_items", **args)
+    except (NotPermitted, ToolFailed, ServerUnreachable):
+        return
+    for row in (got.get("results") or []) if isinstance(got, dict) else []:
+        if line and row.get("line_id") != line:
             continue
-        if ci_wait(row):
-            exited.setdefault(item, {"child": "from an earlier run",
-                                     "branch": str(row.get("branch") or "")})
+        if row.get("status") == "in_progress" and ci_wait(row):
+            exited.setdefault(str(row["id"]), {"child": "from an earlier run",
+                                               "branch": str(row.get("branch") or "")})
 
 
 _REFUSED_AT_DONE = "refused at `done` ("

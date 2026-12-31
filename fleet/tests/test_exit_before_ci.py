@@ -141,12 +141,14 @@ def test_a_restarted_drain_waits_then_moves_the_green_item_without_a_second_buil
         if polls["n"] == 3:  # CI answers long after the builder is gone
             items["GRPH-1"]["evidence"].append(_ci(head, True))
 
-    # The shared mock lists no `in_progress` rows; answer that one read from the ledger.
-    monkeypatch.setattr(until_merge, "_ids_with_status", lambda _c, status: {
-        i for i, r in items.items() if r["status"] == status})
     calls: list = []
     workspace = tmp_path / "ws"
     planner, supervisor = _server(workspace, items=items, calls=calls)
+    # The shared mock lists no `in_progress` rows; answer that one read from the ledger.
+    real = planner.call
+    monkeypatch.setattr(planner, "call", lambda tool, **kw: (
+        {"results": [r for r in items.values() if r["status"] == "in_progress"]}
+        if tool == "search_items" and kw.get("status") == "in_progress" else real(tool, **kw)))
 
     run(git_repo, _factory(scripts, "works_then_exits"), planner, supervisor, api_key="k",
         server="http://gb.invalid", adapter="fake", state=state, workspace=workspace,

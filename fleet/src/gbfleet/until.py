@@ -2741,7 +2741,7 @@ def _loop(
         # GRPH-1919. An item its child left in_progress is not an empty board: it is
         # handed to review once its head is green, or named under the gate holding it.
         if not ci_waits_adopted:
-            _adopt_ci_waits(planner, exited)
+            _adopt_ci_waits(planner, exited, prd=prd, line=line)
             ci_waits_adopted = True
         exit_lines, exit_ci_pending = _settle_exited(planner, exited, wave, repo, agent_id)
         for wait_line in exit_lines:
