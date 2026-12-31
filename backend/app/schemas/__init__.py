@@ -609,6 +609,8 @@ class ProjectOut(ORMModel):
     pattern: str = "none"
     visibility: str
     description: str
+    # A benchmark run created this project (GRPH-3513).
+    is_benchmark: bool = False
     share_global_memory: bool
     auto_extract: bool
     mcp_enabled: bool
@@ -676,6 +678,8 @@ class ProjectSummaryOut(BaseModel):
     default_branch: str | None = None
     last_activity_at: datetime | None = None
     archived_at: datetime | None = None
+    # A benchmark run created this project (GRPH-3513).
+    is_benchmark: bool = False
 
 
 class ProjectCreate(BaseModel):
