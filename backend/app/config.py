@@ -57,6 +57,25 @@ class Settings(BaseSettings):
             raise ValueError("AGENT_KEY_IDLE_HOURS accepts 12 or 24")
         return v
 
+    # A browser sign-in ends this many days after it started, however active it is
+    # (GRPH-P167). Checked at refresh, so an access token already issued works up to
+    # `access_token_minutes` more. `gban` sign-ins are not on it.
+    browser_session_max_days: int = 90
+
+    @field_validator("browser_session_max_days", mode="before")
+    @classmethod
+    def _browser_session_max_days(cls, v):
+        msg = "BROWSER_SESSION_MAX_DAYS accepts a whole number of days from 1 to 365"
+        try:
+            if isinstance(v, bool) or (isinstance(v, float) and v != int(v)):
+                raise ValueError
+            n = v if isinstance(v, int) else int(str(v).strip())
+        except (ValueError, TypeError):
+            raise ValueError(msg) from None
+        if not 1 <= n <= 365:
+            raise ValueError(msg)
+        return n
+
     # How long after a PR is linked an item must wait before it can be completed
     # (GRPH-567, PRD-26 §PR cooldown). Long enough that CI has had time to run, so an
     # outcome cannot be recorded before the run it rests on exists.
