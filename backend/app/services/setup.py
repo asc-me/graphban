@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.config import DEFAULT_JWT_SECRET, settings
+from app.config import settings
 from app.models import (ApiKey, CodeNode, ImportRun, Item, Membership, MemoryShard, Project,
                         RuleGuidance, RuleProposal, RuleToggle, User, utcnow)
 
@@ -485,7 +485,7 @@ def instance_posture(db: Session, *, loopback: bool) -> dict:
     The caller is signed in, so an account already exists: open signup is past its first-account
     use (D3)."""
     return {
-        "jwt_secret_set": settings.jwt_secret != DEFAULT_JWT_SECRET,
+        "jwt_secret_set": not settings.jwt_secret_is_published,
         "jwt_secret_strong": not settings.jwt_secret_is_weak,
         "signup_open": settings.signup_mode == "open",
         "secret_encryption_key_set": bool(settings.secret_encryption_key),
