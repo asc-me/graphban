@@ -2748,6 +2748,7 @@ _FLEET_ONLY_ARGS = {
         # manifest has no headroom. The dispatcher accepts it whether or not it was advertised.
         "touchpoints_remove": {"type": "array", "items": {"type": "string"}},
         **_ITEM_REPO_ARG,
+        "area": {"type": "string"},
         # GRPH-1671. Planner-only, so fleet-only for the reason every entry here is.
         "resolution": {
             "type": "object",
@@ -4717,6 +4718,7 @@ def tool_update_item(call: ToolCall) -> Any:
         evidence=args.get("evidence"),
         branch=args.get("branch"),
         repo=args.get("repo"),
+        area=args.get("area"),
         clear_branch=args.get("clear_branch") is True,
         severity=args.get("severity"),
         # Only when sent: a None here would read as "clear the line".

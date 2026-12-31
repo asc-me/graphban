@@ -1,4 +1,4 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -1104,6 +1104,13 @@ export const api = {
     request<{ ok: boolean; started: boolean; tag: string }>("/platform/update-apply", {
       method: "POST",
       body: JSON.stringify({ tag }),
+    }),
+  projectAreas: (projectId: string) =>
+    request<{ areas: ProjectArea[] }>(`/projects/${projectId}/areas`),
+  putProjectAreas: (projectId: string, areas: ProjectArea[]) =>
+    request<{ areas: ProjectArea[] }>(`/projects/${projectId}/areas`, {
+      method: "PUT",
+      body: JSON.stringify({ areas }),
     }),
   gitops: (projectId: string) => request<GitopsView>(`/projects/${projectId}/gitops`),
   updateGitops: (projectId: string, body: GitopsPatch) =>

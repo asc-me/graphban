@@ -778,6 +778,8 @@ class ItemUpdate(BaseModel):
     touchpoints: list[str] | None = None
     #: Paths to take OFF the item's touchpoints (GRPH-1388); `touchpoints` only unions.
     touchpoints_remove: list[str] | None = None
+    #: The task's area (GRPH-3486): a name from the project's list; "" clears it.
+    area: str | None = None
     prd_id: str | None = None
     prd_section: str | None = None
     evidence: list[dict] | None = None  # proof-on-done receipts (AL-53)
@@ -828,6 +830,8 @@ class ItemOut(ORMModel):
     status: str
     tags: list[str]
     touchpoints: list[str] = []
+    #: Suggested from the touchpoints, or chosen (GRPH-3486); null = none.
+    area: str | None = None
     effort: int
     sort_order: int
     blocker: str
@@ -2687,3 +2691,14 @@ class RulesFlowOut(BaseModel):
     stages: list[RuleStageOut]
     edges: list[list[str]]
     control: RuleFlowControlOut
+
+
+class AreaIn(BaseModel):
+    """One area in a project's list (GRPH-3486)."""
+    name: str
+    kind: Literal["code", "subject"] = "code"
+    paths: list[str] = []
+
+
+class AreasWrite(BaseModel):
+    areas: list[AreaIn]
