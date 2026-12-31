@@ -27,7 +27,10 @@ CLASH_LOG = (
     "FAILED tests/a.py::test_a - alembic.util.exc.CommandError: Multiple head revisions\n"
     "ERROR tests/b.py::test_b - alembic.util.exc.CommandError: Mul...\n"
     "2 failed, 1 passed in 1.00s\n")
-OTHER_LOG = CLASH_LOG + "FAILED tests/c.py::test_c - AssertionError: nope\n"
+OTHER_FAILURES = (
+    "FAILED tests/c.py::test_c - AssertionError: nope\n",
+    "FAILED tests/test_api.py::test_create - AssertionError: Multiple heads expected\n",
+)
 
 
 @pytest.fixture
@@ -151,6 +154,14 @@ def test_a_signed_off_holder_keeps_the_turn_until_main_moves(clashing, forge):
     turns = _pass(clashing, forge, _rows("GRPH-2", "GRPH-3"), turns=turns, planner=planner)
     assert _moved(repo, before) == []
 
+    # A commit that does not move the Alembic head. The signed-off holder is not in
+    # these rows; the turn stays with that holder until the head itself changes.
+    (repo / "README.md").write_text("unrelated change")
+    _commit(repo, "unrelated")
+    _push(repo, "main")
+    turns = _pass(clashing, forge, _rows("GRPH-2", "GRPH-3"), turns=turns, planner=planner)
+    assert _moved(repo, before) == []
+
     (versions / "0003_more.py").write_text(_mig("0003", "0002"))
     _commit(repo, "main moved")
     _push(repo, "main")
@@ -175,10 +186,11 @@ def test_the_turn_passes_on(clashing, forge, how):
     assert _moved(repo, before) == ["gb/w-2"]
 
 
-def test_a_red_run_with_another_failure_is_left_to_be_sent_back(clashing, forge, monkeypatch):
+@pytest.mark.parametrize("tail", OTHER_FAILURES)
+def test_a_red_run_with_another_failure_is_left_to_be_sent_back(clashing, forge, monkeypatch, tail):
     repo, _ = clashing
     forge.ci = {"gb/w-1": "red"}
-    forge.logs = {"gb/w-1": OTHER_LOG}
+    forge.logs = {"gb/w-1": CLASH_LOG + tail}
     before, planner, rows = _heads(repo), _Planner(), _rows("GRPH-1")
 
     turns = _pass(clashing, forge, rows, planner=planner)

@@ -1715,8 +1715,12 @@ def _release_if_ci_will_not_run(
 #: What a job log says when the merged tree has two migration heads (GRPH-3528).
 _CLASH_LOG = re.compile(r"Multiple head revisions are present|Multiple heads are present"
                         r"|MultipleHeads|single_head")
-#: A pytest outcome line two migration heads explain. `Mul` is a summary cut to width.
-_CLASH_LINE = re.compile(r"Multiple head|MultipleHeads|CommandError: Mul|single_head")
+#: A pytest outcome line those diagnostics explain. `CommandError: Mul` is the same
+#: CommandError cut to the summary width. A line that merely contains "Multiple head"
+#: — `AssertionError: Multiple heads expected` on some other test — is not one.
+_CLASH_LINE = re.compile(
+    r"Multiple head revisions|Multiple heads are present"
+    r"|MultipleHeads|CommandError: Mul|single_head")
 
 #: In every wait line for a row behind another's renumber. Old ones are dropped each pass.
 MIGRATION_WAIT = "waiting for the migration turn"
@@ -1727,12 +1731,14 @@ class MigrationTurns:
     """What one pass decided about review rows that add migrations (GRPH-3528).
 
     `held` rows are not staffed, read for CI or sent back on this pass. `poll` names those
-    whose new head CI has not answered for. `base` and `item` outlive the pass: the item
-    renumbered onto (or already fitting) that main head, which keeps the turn after it is
-    signed off and until it merges.
+    whose new head CI has not answered for. `base` is the commit a renumber chains off.
+    `migration` is that commit's Alembic head. `item` keeps the turn after it is signed
+    off and leaves the review rows, until `migration` changes or the turn lapses. A
+    commit that does not move the Alembic head does not clear `item`.
     """
 
     base: str = ""
+    migration: str = ""
     item: str = ""
     held: list[dict] = field(default_factory=list)
     waits: list[str] = field(default_factory=list)
@@ -1750,6 +1756,16 @@ def _remote_heads(repo: Path, remote: str) -> dict[str, str]:
         if ref.startswith("refs/heads/"):
             heads[ref[len("refs/heads/"):]] = sha
     return heads
+
+
+def _migration_head(files: dict[str, str]) -> str:
+    """Alembic heads at one tree, joined so two heads are not read as one.
+
+    The same revisions on two commits are the same head. A README commit does not
+    release a migration turn (GRPH-3528).
+    """
+    from . import migration_renumber
+    return ",".join(migration_renumber.heads_of(files))
 
 
 def _versions_of(repo: Path, remote: str, branch: str, sha: str) -> dict[str, str] | None:
@@ -1815,8 +1831,14 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
     base_files = _versions_of(repo, remote, main, base_sha)
     if base_files is None:
         return turns
-    if turns.base != base_sha:
-        turns.base, turns.item = base_sha, ""
+    # The turn follows the Alembic head, not the commit a renumber chains off.
+    # Clearing on any new base SHA drops a signed-off holder that is no longer
+    # in `rows`, and the next clashing PR is renumbered onto the same head.
+    head = _migration_head(base_files)
+    if turns.migration != head:
+        turns.item = ""
+        turns.migration = head
+    turns.base = base_sha
     by_id = {str(r.get("id") or ""): r for r in rows}
     if turns.item and _turn_lapsed(planner, repo, turns.item, by_id.get(turns.item)):
         turns.item = ""
