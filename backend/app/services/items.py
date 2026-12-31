@@ -3609,6 +3609,81 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
     return _close_resolved(db, item, resolution, defer)
 
 
+def _last_build_outcome(evidence) -> str:
+    """The outcome of the newest `gbfleet: build outcome: <x>` note, else ''."""
+    from app.services.fleet import BUILD_OUTCOME_MARKER
+    out = ""
+    for e in (evidence or []):
+        if not isinstance(e, dict):
+            continue
+        detail = str(e.get("detail") or "").strip()
+        if detail.startswith(BUILD_OUTCOME_MARKER):
+            out = (detail[len(BUILD_OUTCOME_MARKER):].split() or [""])[0].strip(":;,.")
+    return out
+
+
+def framing_refusal(db: Session, item: Item) -> ResolutionRefused | None:
+    """The refusal a framing close would raise for `item`, or None when it would be accepted
+    (GRPH-3530). The one check: the close raises it, and a claim sweep asks it so a ticket
+    the planner may close now is not handed to a builder."""
+    from app.services import prds as prds_svc
+    from app.services.fleet import parse_acceptance
+
+    prd = db.get(Prd, item.prd_id) if item.prd_id else None
+    section = (item.prd_section or "").strip()
+    if prd is None or not section:
+        return ResolutionRefused(
+            "not_framing", f"{item.key} is not on a PRD section, so it frames nothing; "
+                           "a framing close is for an item decompose filed for a section")
+    clauses = prds_svc.section_clauses(prd, section)
+    if clauses is None:
+        return ResolutionRefused(
+            "not_framing", f"{prd.key} has no section {section!r} any more, so whether a "
+                           "clause maps to it cannot be read")
+    clauses = [*clauses, *parse_acceptance(item.description or "")[0]]
+    if clauses:
+        return ResolutionRefused(
+            "clause_mapped", f"an acceptance clause maps to {item.key}'s section "
+                             f"{section!r} ({clauses[0]!r}), so it is work and closes by "
+                             "sign-off, not as framing")
+    # A branch the drain recorded for a build that left nothing is not code (GRPH-3530); a PR,
+    # a head commit or a recorded head still is.
+    nothing_built = (_last_build_outcome(item.evidence) == "nothing"
+                     and not recorded_heads(item.evidence))
+    code = [f"{name} {value}" for name, value in (
+        ("PR", item.pr), ("branch", None if nothing_built else item.branch),
+        ("commit", item.head_commit))
+        if (value or "").strip()]
+    if code:
+        return ResolutionRefused(
+            "has_code", f"{item.key} carries code ({', '.join(code)}); a framing item builds "
+                        "nothing, so review it and sign it off instead")
+    dep_ids = list(dict.fromkeys(db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.a == item.id)).all()))
+    deps = [d for d in (db.get(Item, i) for i in dep_ids) if d is not None]
+    if not deps:
+        return ResolutionRefused(
+            "no_dependencies", f"{item.key} depends on no item, so nothing is named as "
+                               "building what it frames; link the items that do first")
+    open_deps = [d for d in deps if not _delivered(d)]
+    if open_deps:
+        return ResolutionRefused(
+            "dependency_not_done",
+            f"{item.key} frames work not yet delivered: "
+            f"{', '.join(_wait_label(d) + ' is ' + d.status for d in open_deps)}")
+    return None
+
+
+def framing_ready_to_close(db: Session, item: Item) -> bool:
+    """Whether the framing close would accept `item` now (GRPH-3530). Cheap tests first: an
+    item with no PRD section, or one a builder holds, is never asked the full check."""
+    if not item.prd_id or not (item.prd_section or "").strip():
+        return False
+    if item.status not in ("backlog", "next") or item.claimed_by:
+        return False
+    return framing_refusal(db, item) is None
+
+
 def _close_framing(db: Session, item: Item, *, reason: str, actor: str, defer) -> Item | None:
     """Close a framing item once the work it frames is done (GRPH-2433).
 
@@ -3626,46 +3701,13 @@ def _close_framing(db: Session, item: Item, *, reason: str, actor: str, defer) -
     owner-close receipt. Unlike a duplicate, the item counts as `delivered`
     (`Item.delivered`): its section was built by the items it names.
     """
-    from app.services import prds as prds_svc
-    from app.services.fleet import parse_acceptance
-
-    prd = db.get(Prd, item.prd_id) if item.prd_id else None
+    refusal = framing_refusal(db, item)
+    if refusal is not None:
+        raise refusal
     section = (item.prd_section or "").strip()
-    if prd is None or not section:
-        raise ResolutionRefused(
-            "not_framing", f"{item.key} is not on a PRD section, so it frames nothing; "
-                           "a framing close is for an item decompose filed for a section")
-    clauses = prds_svc.section_clauses(prd, section)
-    if clauses is None:
-        raise ResolutionRefused(
-            "not_framing", f"{prd.key} has no section {section!r} any more, so whether a "
-                           "clause maps to it cannot be read")
-    clauses = [*clauses, *parse_acceptance(item.description or "")[0]]
-    if clauses:
-        raise ResolutionRefused(
-            "clause_mapped", f"an acceptance clause maps to {item.key}'s section "
-                             f"{section!r} ({clauses[0]!r}), so it is work and closes by "
-                             "sign-off, not as framing")
-    code = [f"{name} {value}" for name, value in (
-        ("PR", item.pr), ("branch", item.branch), ("commit", item.head_commit))
-        if (value or "").strip()]
-    if code:
-        raise ResolutionRefused(
-            "has_code", f"{item.key} carries code ({', '.join(code)}); a framing item builds "
-                        "nothing, so review it and sign it off instead")
     dep_ids = list(dict.fromkeys(db.scalars(select(Link.b).where(
         Link.type == "dependency", Link.a == item.id)).all()))
     deps = [d for d in (db.get(Item, i) for i in dep_ids) if d is not None]
-    if not deps:
-        raise ResolutionRefused(
-            "no_dependencies", f"{item.key} depends on no item, so nothing is named as "
-                               "building what it frames; link the items that do first")
-    open_deps = [d for d in deps if not _delivered(d)]
-    if open_deps:
-        raise ResolutionRefused(
-            "dependency_not_done",
-            f"{item.key} frames work not yet delivered: "
-            f"{', '.join(_wait_label(d) + ' is ' + d.status for d in open_deps)}")
     covering = sorted((d.key for d in deps), key=lambda k: (len(k), k))
     resolution = {
         "kind": "framing",
@@ -5614,6 +5656,10 @@ def _ready_candidates(db: Session, project_id: str | None, lease_seconds: int) -
         # `next` used to make the dependent look free while the dependency was still
         # being built. A free-text blocker is already refused by `_is_claimable`.
         if prio.blocked_by(ctx, it):
+            continue
+        # GRPH-3530. A ticket the framing close would accept builds nothing: a planner
+        # closes it, so no builder is offered it.
+        if framing_ready_to_close(db, it):
             continue
         out.append(it)
     out.sort(key=lambda it: (-prio.score(ctx, it), it.sort_order))

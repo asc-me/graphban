@@ -537,6 +537,24 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
     return clusters
 
 
+def framing_ready_keys(db: Session, project_id: str | None, *, prd_id: str | None = None,
+                       line_id: str | None = None, repo: str | None = None) -> list[str]:
+    """Keys of unclaimed tickets the framing close would accept now (GRPH-3530)."""
+    rows = [it for it in items_svc.list_items(db, project_id=project_id, open_only=True,
+                                              light=True)
+            if it.prd_id and (it.prd_section or "").strip()
+            and it.status in ("backlog", "next") and not it.claimed_by]
+    if prd_id:
+        rows = [it for it in rows if it.prd_id == prd_id]
+    if line_id:
+        rows = [it for it in rows if (it.line_id or "") == line_id]
+    if repo:
+        repos = items_svc.project_repos(db, rows)
+        rows = [it for it in rows if items_svc.builds_in(db, it, repo, repos)]
+    ready = [it for it in rows if items_svc.framing_ready_to_close(db, it)]
+    return sorted(items_svc.rendered_keys(db, [it.id for it in ready]).values())
+
+
 def clusters_for_project(db: Session, project_id: str | None, status: str | None = None,
                          lease_seconds: int = items_svc.DEFAULT_LEASE_SECONDS,
                          prd_id: str | None = None,
@@ -615,6 +633,8 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     # the pool means the partition only contains work that can actually be delegated.
     ctx = prio.context(db, project_id, open_only=True, items=open_items)
     pool = [it for it in pool if it.status in ("in_progress", "review") or prio.ready(ctx, it)]
+    # GRPH-3530. A ticket the framing close would accept is the planner's, never a builder's.
+    pool = [it for it in pool if not items_svc.framing_ready_to_close(db, it)]
     areas, predicted = _areas_for(db, pool, project_id)
     from app.services import fleet as fleet_svc
     hards = fleet_svc.project_hard_areas(db, project_id)

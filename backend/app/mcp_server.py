@@ -5528,6 +5528,11 @@ def tool_collision_clusters(call: ToolCall) -> Any:
     out = [{**c, "items": [keys[i] for i in c.get("items") or [] if i in keys]}
            for c in clusters]
     reply = {"clusters": out, "total": len(out)}
+    # GRPH-3530. Decisions-only tickets a planner may close now: no cluster offers them, so
+    # the drain names them from here, once.
+    reply["framing_ready"] = collision_svc.framing_ready_keys(
+        db, pid, prd_id=_prd_ref(db, pid, args.get("prd_id")), line_id=stored_line,
+        repo=want_repo)
     if args.get("holds"):
         # Only when asked. Every wave polls this tool once a second, and a reservation
         # table on every reply would be paid for by every caller to answer a question
