@@ -206,7 +206,9 @@ describe("GRPH-3238 canvas groups", () => {
       // path is painted in an earlier layer, including paths of later connections.
       expect([...el.children].map((child) => child.tagName)).toEqual(["rect", "text"]);
       expect(bg!.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
-      expect(bg!.getAttribute("class")).toContain("fill-bg");
+      expect(bg!.getAttribute("class")).toContain("fill-surface-2");
+      // Drawn at the widths the layout added up, on every system (GRPH-3580).
+      expect(text.getAttribute("text-rendering")).toBe("geometricPrecision");
       const x = Number(bg!.getAttribute("x"));
       const y = Number(bg!.getAttribute("y"));
       const w = Number(bg!.getAttribute("width"));
@@ -279,7 +281,8 @@ describe("GRPH-3238 canvas groups", () => {
     expect(connections()).toHaveLength(12);
     expectPathsPaintBeforeLabels(canvas);
     // This label has no clear place in its crowded gap, so later connections cross it.
-    // The background hides them only when their paths are painted first.
+    // The background hides them only when their paths are painted first. It stays on its own
+    // line all the same (GRPH-3580): moved off to a clear place, it would name no line.
     for (const name of ["writes and locks"]) {
       const group = connections().find((el) => el.textContent === name);
       expect(group, name).toBeTruthy();
@@ -303,6 +306,59 @@ describe("GRPH-3238 canvas groups", () => {
         (path) => path !== connectionPath(moved) && pathHitsRect(path.getAttribute("d") ?? "", movedRect),
       ),
     ).toHaveLength(0);
+  });
+});
+
+describe("GRPH-3580 a label's background is painted like the ground behind it", () => {
+  const SOURCE = [
+    "flowchart LR",
+    '  subgraph outer["Outer"]',
+    "    a[A]",
+    '    subgraph inner["Inner"]',
+    "      b[B]",
+    "      c[C]",
+    "    end",
+    "  end",
+    "  d[D] -->|outside| e[E]",
+    "  b -->|within| c",
+  ].join("\n");
+  const layersOf = (name: string) => {
+    const group = connections().find((el) => el.textContent === name)!;
+    return [...group.querySelectorAll("rect")].map((el) => ({
+      fill: el.style.fill,
+      opacity: el.getAttribute("fill-opacity"),
+    }));
+  };
+  const frame = (id: string) =>
+    screen.getByTestId("diagram-canvas").querySelector(`[data-canvas-group="${id}"] rect`) as SVGRectElement;
+
+  it("is the panel outside a group and the group's own fill inside one", () => {
+    render(<DiagramCanvas source={SOURCE} />);
+    expect(layersOf("outside")).toEqual([{ fill: "", opacity: null }]);
+    expect(frame("inner").getAttribute("class")).toContain("fill-surface ");
+    expect(layersOf("within")).toEqual([{ fill: "var(--color-surface)", opacity: null }]);
+  });
+
+  it("repeats every tint around it, outermost first, when Show colours the groups", () => {
+    render(<DiagramCanvas source={SOURCE} />);
+    fireEvent.change(screen.getByLabelText("Show"), { target: { value: "group" } });
+    const tint = (id: string) => ({ fill: frame(id).style.fill, opacity: frame(id).getAttribute("fill-opacity") });
+    expect(tint("inner").opacity).toBe("0.18");
+    expect(layersOf("within")).toEqual([{ fill: "", opacity: null }, tint("outer"), tint("inner")]);
+    expect(layersOf("outside")).toEqual([{ fill: "", opacity: null }]);
+  });
+
+  it("matches on both sides of a group's border a label lies across", () => {
+    const name = "a label with far more words than the group around it has room for";
+    render(<DiagramCanvas source={["flowchart TB", '  subgraph g["G"]', `    a[A] -->|${name}| b[B]`, "  end"].join("\n")} />);
+    const span = (el: Element) => [Number(el.getAttribute("x")), Number(el.getAttribute("x")) + Number(el.getAttribute("width"))];
+    const [left, right] = span(frame("g"));
+    const layers = [...connections().find((el) => el.textContent === name)!.querySelectorAll("rect")];
+    expect(layers.map((el) => el.style.fill)).toEqual(["", "var(--color-surface)"]);
+    const [from, to] = span(layers[0]);
+    expect(from < left || to > right, "the label reaches out of the group").toBe(true);
+    // The group's colour stops where the group does.
+    expect(span(layers[1])).toEqual([Math.max(from, left), Math.min(to, right)]);
   });
 });
 

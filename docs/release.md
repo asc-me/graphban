@@ -519,6 +519,13 @@ not current.
 - **Silent apply.** Install acks and detaches `deploy.sh`; through 2026.09.6
   the output was discarded, so a box stuck on the old cut said nothing about
   why. The helper logs it to `deploy.log` beside the socket now.
+- **Install dies on a slow fetch.** The API waited 3 s for the helper's reply, but
+  the helper fetches before it answers; a 9 s fetch showed "refused: TimeoutError"
+  and a helper crash killed `deploy.sh`. The API now waits 120 s for apply, the
+  helper survives a client that hung up, and the unit has `KillMode=process`.
+  An existing install picks up the unit by rerunning `gban server install`
+  (or copy `scripts/graphban-compose-host.service` and run
+  `systemctl --user daemon-reload && systemctl --user restart graphban-compose-host`).
 
 Hand steps, if the script is the thing you do not trust yet:
 

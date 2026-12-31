@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 
+import "@fontsource/ibm-plex-sans/400.css";
+import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
@@ -136,6 +138,10 @@ const view = new URLSearchParams(location.search).get("view");
  * canvas does not draw — on the app's dark page, so a Playwright test can measure the
  * ink Mermaid actually paints. The ER fence carries all three cardinality marks
  * (||, o{, |{), attribute rows and three entities, so every mark kind is measured.
+ *
+ * `?view=canvas-labels` (GRPH-3580): labels of narrow, wide and long text, outside a group
+ * and inside nested ones, in the font the app ships. label-width.play.ts measures that each
+ * background fits its words and cannot be told from what is behind it.
  */
 const WIDE_TABLE = [
   "| Stage | Owner | Input | Output | Tooling | Notes |",
@@ -167,6 +173,18 @@ const MERMAID_CONTRAST_SOURCE = [
   "```",
 ].join("\n");
 
+const CANVAS_LABELS_SOURCE = [
+  "flowchart LR",
+  '  subgraph outer["Outer"]',
+  '    subgraph inner["Inner"]',
+  "      a[A] -->|ill| b[B]",
+  "      b -->|WWW| c[C]",
+  "    end",
+  "  end",
+  "  d[D] -->|mint, adopt, renew, revoke| e[E]",
+  "  e -->|sign in, refresh, sign out| f[F]",
+].join("\n");
+
 createRoot(document.getElementById("root")!).render(
   view === "markdown-table" ? (
     <main className="p-4">
@@ -177,6 +195,14 @@ createRoot(document.getElementById("root")!).render(
       <MemoryRouter initialEntries={["/p/CP/prds/documents/DOC-1"]}>
         <main className="p-6">
           <Markdown source={MERMAID_CONTRAST_SOURCE} />
+        </main>
+      </MemoryRouter>
+    </QueryClientProvider>
+  ) : view === "canvas-labels" ? (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/p/CP/prds/documents/DOC-1"]}>
+        <main className="p-6">
+          <DiagramCanvas source={CANVAS_LABELS_SOURCE} />
         </main>
       </MemoryRouter>
     </QueryClientProvider>
