@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -119,6 +120,7 @@ function needsPerson(id: string, project: string, title: string): AlertRow {
 
 describe("Live side panel (GRPH-2941)", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     alerts = [];
     feed = { served_at: "2026-12-25T12:00:10Z", retention_days: 7, state: "ok", rows: [] };
     rooms = {
@@ -154,7 +156,76 @@ describe("Live side panel (GRPH-2941)", () => {
     expect(person.queryAllByTestId("alert-ticket")).toHaveLength(0);
   });
 
-  it("clicking a ticket id in a room filters the stream to that ticket's events", async () => {
+  it("Ask Graphban and Stream are two tabs; the selected tab is remembered across a reload", async () => {
+    const first = renderLive();
+    const ask = await screen.findByRole("tab", { name: "Ask Graphban" });
+    const streamTab = screen.getByRole("tab", { name: "Stream" });
+    expect(ask).toHaveAttribute("aria-selected", "true");
+    expect(streamTab).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(streamTab);
+    expect(streamTab).toHaveAttribute("aria-selected", "true");
+    expect(ask).toHaveAttribute("aria-selected", "false");
+    first.unmount();
+    renderLive();
+    expect(await screen.findByRole("tab", { name: "Stream" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Ask Graphban" })).toHaveAttribute("aria-selected", "false");
+  });
+
+  it("the selected tab is a filled control and the other is plain text", async () => {
+    renderLive();
+    const ask = await screen.findByRole("tab", { name: "Ask Graphban" });
+    const streamTab = screen.getByRole("tab", { name: "Stream" });
+    expect(ask.className).toContain("border-control");
+    expect(ask.className).toContain("rounded-lg");
+    expect(ask.className).toContain("bg-surface-3");
+    expect(ask.className).not.toMatch(/border-line/);
+    expect(ask.className).not.toContain("border-b");
+    expect(streamTab.className).not.toMatch(/\bborder/);
+  });
+
+  it("the chat and the stream fill the tab area instead of a fixed height", async () => {
+    feed.rows = [row(1, "CORE-1")];
+    renderLive();
+    const chat = await screen.findByRole("region", { name: "Chat" });
+    expect(chat.className).not.toContain("h-96");
+    expect(chat.className).toContain("h-full");
+    expect(screen.getByTestId("side-panel-alerts")).toHaveClass("max-h-[50%]");
+    fireEvent.click(screen.getByRole("tab", { name: "Stream" }));
+    const list = await screen.findByRole("list", { name: "stream" });
+    expect(list.className).not.toContain("max-h-64");
+    expect(list.className).toContain("flex-1");
+  });
+
+  it("the tabs move with the arrow keys and report the selected tab", async () => {
+    const user = userEvent.setup();
+    renderLive();
+    const ask = await screen.findByRole("tab", { name: "Ask Graphban" });
+    const streamTab = screen.getByRole("tab", { name: "Stream" });
+    ask.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(streamTab).toHaveFocus();
+    expect(streamTab).toHaveAttribute("aria-selected", "true");
+    expect(ask).toHaveAttribute("aria-selected", "false");
+    await user.keyboard("{ArrowLeft}");
+    expect(ask).toHaveFocus();
+    expect(ask).toHaveAttribute("aria-selected", "true");
+    expect(streamTab).toHaveAttribute("aria-selected", "false");
+  });
+
+  it("text typed in the chat is still there after switching to Stream and back", async () => {
+    renderLive();
+    const chat = within(await screen.findByRole("region", { name: "Chat" }));
+    const input = chat.getByPlaceholderText("Ask the agent…");
+    fireEvent.change(input, { target: { value: "what is held?" } });
+    expect(input).toHaveValue("what is held?");
+    fireEvent.click(screen.getByRole("tab", { name: "Stream" }));
+    expect(screen.queryByRole("region", { name: "Chat" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Ask Graphban" }));
+    const again = within(await screen.findByRole("region", { name: "Chat" }));
+    expect(again.getByPlaceholderText("Ask the agent…")).toHaveValue("what is held?");
+  });
+
+  it("clicking a ticket id in a room selects Stream and filters it; Show everything clears it", async () => {
     feed.rows = [
       row(1, "CORE-1"),
       row(2, "CORE-2 note"),
@@ -162,19 +233,28 @@ describe("Live side panel (GRPH-2941)", () => {
       row(4, "x CORE-1 status", { tool: "heartbeat" }),
     ];
     renderLive();
-    const stream = within(await screen.findByRole("region", { name: "Stream" }));
-    await waitFor(() => expect(stream.getAllByRole("listitem")).toHaveLength(4));
     const core = within(await screen.findByRole("region", { name: "Room Core" }));
-    fireEvent.click(core.getByRole("button", { name: "Filter the stream to CORE-1" }));
+    const ticket = core.getByRole("button", { name: "Filter the stream to CORE-1" });
+    const streamTab = screen.getByRole("tab", { name: "Stream" });
+    fireEvent.click(ticket);
+    expect(streamTab).toHaveAttribute("aria-selected", "true");
+    const stream = within(await screen.findByRole("region", { name: "Stream" }));
+    await waitFor(() => expect(stream.getAllByRole("listitem")).toHaveLength(2));
     expect(stream.getByTestId("stream-ticket-filter")).toHaveTextContent("Stream filtered to CORE-1");
     const targets = stream.getAllByRole("listitem").map((li) => li.textContent ?? "");
-    expect(targets).toHaveLength(2);
     expect(targets[0]).toContain("CORE-1");
     expect(targets[1]).toContain("x CORE-1 status");
     // CORE-12 is not CORE-1.
     expect(targets.some((t) => t.includes("CORE-12") || t.includes("CORE-2"))).toBe(false);
-    fireEvent.click(stream.getByRole("button", { name: "Clear" }));
-    expect(stream.getAllByRole("listitem")).toHaveLength(4);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Ask Graphban" }));
+    expect(streamTab).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(ticket);
+    expect(streamTab).toHaveAttribute("aria-selected", "true");
+    expect(stream.getByTestId("stream-ticket-filter")).toHaveTextContent("Stream filtered to CORE-1");
+    fireEvent.click(stream.getByRole("button", { name: "Show everything" }));
+    await waitFor(() => expect(stream.getAllByRole("listitem")).toHaveLength(4));
+    expect(stream.queryByTestId("stream-ticket-filter")).not.toBeInTheDocument();
   });
 
   it("with a filter set and one needs-a-person alert outside it, the chat header shows a badge reading 1", async () => {

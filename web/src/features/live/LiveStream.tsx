@@ -29,6 +29,7 @@ export function LiveStreamPanel({
   focusLabel,
   ticket = null,
   onClearTicket,
+  fill = false,
 }: {
   feed: LiveFeed | undefined;
   servedAt: string;
@@ -38,6 +39,8 @@ export function LiveStreamPanel({
   /** A ticket id the stream is filtered to: only that ticket's events show (GRPH-2941). */
   ticket?: string | null;
   onClearTicket?: () => void;
+  /** Fill the surrounding tab and scroll the rows inside it (GRPH-3524). */
+  fill?: boolean;
 }) {
   const [filter, setFilter] = React.useState<StreamFilter>("all");
 
@@ -60,7 +63,7 @@ export function LiveStreamPanel({
   const clock = feed.served_at || servedAt;
 
   return (
-    <div>
+    <div className={cn(fill && "flex min-h-0 flex-1 flex-col")}>
       {focusId && focusLabel && (
         <div className="mb-2 text-[11.5px] text-fg-2">
           Stream filtered to <span className="font-mono">{focusLabel}</span>
@@ -73,7 +76,7 @@ export function LiveStreamPanel({
           </span>
           {onClearTicket && (
             <button type="button" onClick={onClearTicket} className="text-muted underline hover:text-fg-2">
-              Clear
+              Show everything
             </button>
           )}
         </div>
@@ -99,7 +102,13 @@ export function LiveStreamPanel({
           {ticket ? `No ${filter === "all" ? "" : `${filter} `}events for ${ticket} in this stream.` : `No ${filter} in this stream.`}
         </div>
       ) : (
-        <ul className="max-h-64 space-y-0.5 overflow-y-auto border-l border-line-2 pl-2.5" aria-label="stream">
+        <ul
+          className={cn(
+            "space-y-0.5 overflow-y-auto border-l border-line-2 pl-2.5",
+            fill ? "min-h-0 flex-1" : "max-h-64",
+          )}
+          aria-label="stream"
+        >
           {runs.map((run) => (
             <FeedRowView
               key={run.row.id}
