@@ -68,6 +68,9 @@ os.environ["BCRYPT_ROUNDS"] = "4"
 # so it runs with the check off. test_signup_email_domains turns it back on to prove the
 # default blocks.
 os.environ["ALLOW_PLACEHOLDER_EMAILS"] = "true"
+# The suite boots the app on Postgres with the published default secret; only this machine
+# reaches a test run, which is what lets a published secret start (GRPH-3499).
+os.environ["BIND_ADDRESS"] = "127.0.0.1"
 
 
 def _database_per_worker() -> None:
