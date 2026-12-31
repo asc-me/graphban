@@ -60,6 +60,42 @@ def test_free_text_answers(db):
     assert wait.decision["answer"]["text"] == "use sqlite"
 
 
+@pytest.mark.parametrize("home", [True, False])
+def test_each_kind_of_answer_releases_its_waiter_on_a_home_server_and_on_another(
+        db, monkeypatch, home):
+    """A choice, a free text and an accept, pulled as the console serves them, on a server the
+    console calls the project's home and on one it does not."""
+    from app.models import SyncProject
+    from app.services import project_sync_lifecycle as lifecycle
+    from tests.test_triage_console_wire import _Console, _did, _project_name
+
+    db.add(SyncProject(local_project_id="core", cloud_project_id="c-core", console_home=home))
+    db.commit()
+    assert lifecycle.non_home(db.get(SyncProject, "core")) is (not home)
+    chosen, said, accepted = _pair(db), _pair(db, options=()), _pair(db)
+    rulings_svc.recommend(db, accepted[1].id, agent="GRPH-A9", option="postgres",
+                          reason="one store", nothing_recorded=True)
+
+    def served(n, wait, **answer):
+        answer["question_version"] = rulings_svc.sync_question_version_for(db, wait)
+        return {"id": _did(n), "target": {"kind": "item", "item_id": wait.key},
+                "decision": "answer", "answer": answer, "answered_by": "Mo Manager"}
+
+    console = _Console({_project_name(db): [
+        served(1, chosen[1], choice="redis"), served(2, said[1], text="use sqlite"),
+        served(3, accepted[1], accept="arbiter", text="postgres")]}).install(monkeypatch)
+    out = triage.pull_decisions(db, cloud_url="https://c", api_key="k")
+    assert out == {"applied": 3, "refused": 0, "errors": []} and console.refused == []
+    assert [body for _, body in console.posts] == [
+        {"decision_id": _did(n), "outcome": "applied", "reason": ""} for n in (1, 2, 3)]
+    for (original, wait), text in ((chosen, "redis"), (said, "use sqlite"),
+                                   (accepted, "postgres")):
+        db.refresh(original); db.refresh(wait)
+        a = wait.decision["answer"]
+        assert wait.status == "done" and (a["choice"] or a["text"]) == text
+        assert original.status != "blocked"
+
+
 def test_delivery_twice_records_one_answer_and_reports_applied_both_times(db):
     _, wait = _pair(db)
     d = _ans(db, wait, choice="redis")
@@ -94,6 +130,31 @@ def test_already_answered_reports_the_recorded_text(db):
     assert r["answer"] == "postgres"
 
 
+def test_an_answer_here_at_the_same_moment_wins_and_the_console_is_told_its_text(db, monkeypatch):
+    """Answered here after the console's answer was read but before it took the row lock."""
+    original, wait = _pair(db)
+    d = _ans(db, wait, choice="redis")
+    read_own_work = waits.carries_own_work
+
+    def answered_meanwhile(session, item):
+        if session is db:
+            other = SessionLocal()
+            try:
+                waits.answer_wait(other, wait.id, choice="postgres")
+            finally:
+                other.close()
+        return read_own_work(session, item)
+
+    monkeypatch.setattr(waits, "carries_own_work", answered_meanwhile)
+    r = triage.apply_decision(db, d, "core")
+    assert r == {"id": "d1", "result": "refused", "code": "already_answered",
+                 "reason": "already_answered", "answer": "postgres"}
+    db.refresh(wait)
+    a = wait.decision["answer"]
+    assert a["choice"] == "postgres" and not a["by"].get("console")
+    assert not db.scalars(select(Event).where(Event.action == triage.APPLIED_ACTION)).all()
+
+
 def test_an_earlier_version_is_refused_and_changes_nothing(db):
     _, wait = _pair(db)
     d = _ans(db, wait, choice="redis")
@@ -103,6 +164,35 @@ def test_an_earlier_version_is_refused_and_changes_nothing(db):
     assert r["code"] == "question_changed"
     db.refresh(wait)
     assert not wait.decision.get("answer") and wait.status == "blocked"
+
+
+def test_an_earlier_version_whose_option_was_removed_is_question_changed(db):
+    """The edit took away the option the person chose: still an answer to an earlier version,
+    so the version is read before the choice is held against the options."""
+    original, wait = _pair(db)
+    d = _ans(db, wait, choice="redis")
+    waits.set_decision(wait, "Which database?", ["sqlite", "postgres"])
+    db.commit()
+    r = triage.apply_decision(db, d, "core")
+    assert r == {"id": "d1", "result": "refused", "code": "question_changed",
+                 "reason": "question_changed"}
+    db.refresh(wait); db.refresh(original)
+    assert not wait.decision.get("answer") and wait.status == "blocked"
+    assert original.status == "blocked"
+    assert not db.scalars(select(Event).where(Event.action == triage.APPLIED_ACTION)).all()
+    # The same choice against the version that still offers it is `other`, in words.
+    r = triage.apply_decision(db, _ans(db, wait, 2, choice="redis"), "core")
+    assert r["code"] == "other" and "not one of the options" in r["reason"]
+
+
+def test_an_earlier_version_with_nothing_said_is_question_changed(db):
+    _, wait = _pair(db)
+    d = _ans(db, wait)
+    waits.set_decision(wait, "Which database?", ["redis", "postgres"])
+    db.commit()
+    assert triage.apply_decision(db, d, "core")["code"] == "question_changed"
+    r = triage.apply_decision(db, _ans(db, wait, 2), "core")
+    assert r["code"] == "other" and "needs a chosen" in r["reason"]
 
 
 def test_an_item_that_asks_nothing_is_question_changed(db):
@@ -128,14 +218,73 @@ def test_the_name_is_never_linked_to_an_account(db):
     db.refresh(wait)
     by = wait.decision["answer"]["by"]
     assert by == {"user": "Mo Manager", "console": True} and "id" not in by
+    # Neither ledger row of the answer names the account that has this name.
+    rows = db.scalars(select(Event).where(Event.target_id == wait.key, Event.action.in_(
+        ("blocker.answer", triage.APPLIED_ACTION)))).all()
+    assert [(e.actor_type, e.actor_id, e.actor_label) for e in rows] == [
+        ("console", "", "Mo Manager")] * 2
+    feed = [r for r in triage.feed(db, "core")["rows"] if r["id"] == wait.key]
+    assert [r["answered_by"] for r in feed] == ["answered by Mo Manager on the console"]
 
 
 def test_another_project_is_refused_and_changes_nothing(db):
     _, wait = _pair(db)
     r = triage.apply_decision(db, _ans(db, wait, choice="redis"), "other")
-    assert r["reason"] == "wrong_project"
+    assert r == {"id": "d1", "result": "refused", "code": "other",
+                 "reason": f"{wait.key} is not in the project the decision was made for"}
+    db.refresh(wait)
+    assert not wait.decision.get("answer") and wait.status == "blocked"
+    assert not db.scalars(select(Event).where(Event.action == triage.APPLIED_ACTION)).all()
+
+
+@pytest.mark.parametrize("change, words", [
+    ({"target": {"kind": "item", "item_id": "GRPH-99999"}}, "there is no item GRPH-99999"),
+    ({"target": "GRPH-1"}, "names no item"),
+    ({"target": {"kind": "request", "request_id": "r1", "title": "t"}}, "only ever served"),
+    ({"question_version": ""}, "question_version"),
+])
+def test_every_other_answer_refusal_is_other_with_the_reason_in_words(db, change, words):
+    _, wait = _pair(db)
+    r = triage.apply_decision(db, _ans(db, wait, choice="redis", **change), "core")
+    assert r["result"] == "refused" and r["code"] == "other" and words in r["reason"]
+    assert set(r) == {"id", "result", "code", "reason"}
     db.refresh(wait)
     assert not wait.decision.get("answer")
+
+
+def test_the_console_is_told_the_code_and_the_recorded_answer(db, monkeypatch):
+    """`pull_decisions` reports `code` on every refused answer, and `answer` with
+    `already_answered` only."""
+    from tests.test_triage_console_wire import _Console, _did, _project_name
+
+    _, taken = _pair(db)
+    _, stale = _pair(db)
+    _, fresh = _pair(db)
+    _, open_ = _pair(db)
+    elsewhere = items_svc.create_item(db, project_id="web", title="which?", status="blocked",
+                                      question="Which?", options=["a", "b"])
+    rows = [_ans(db, w, choice=c, id=_did(n)) for n, (w, c) in enumerate(
+        [(taken, "redis"), (stale, "redis"), (fresh, "postgres"), (elsewhere, "a"),
+         (open_, "mysql")], start=1)]
+    waits.answer_wait(db, taken.id, choice="postgres")
+    waits.set_decision(stale, "Which database?", ["sqlite", "postgres"])
+    db.commit()
+    console = _Console({_project_name(db): rows}).install(monkeypatch)
+    out = triage.pull_decisions(db, cloud_url="https://c", api_key="k")
+    assert out == {"applied": 1, "refused": 4, "errors": []} and console.refused == []
+    reports = [body for _, body in console.posts]
+    assert reports[0] == {"decision_id": _did(1), "outcome": "refused", "code": "already_answered",
+                          "reason": "already_answered", "answer": "postgres"}
+    assert reports[1] == {"decision_id": _did(2), "outcome": "refused",
+                          "code": "question_changed", "reason": "question_changed"}
+    assert reports[2] == {"decision_id": _did(3), "outcome": "applied", "reason": ""}
+    assert reports[3] == {
+        "decision_id": _did(4), "outcome": "refused", "code": "other",
+        "reason": f"{elsewhere.key} is not in the project the decision was made for"}
+    assert reports[4] == {"decision_id": _did(5), "outcome": "refused", "code": "other",
+                          "reason": "'mysql' is not one of the options: redis, postgres"}
+    db.refresh(elsewhere)
+    assert not elsewhere.decision.get("answer")
 
 
 def test_accept_records_the_console_text_and_settles_when_it_says_the_same(db):
@@ -188,7 +337,19 @@ def test_an_api_key_still_cannot_accept(db):
 
 
 def test_other_decisions_keep_their_refusals(db):
-    r = triage.apply_decision(db, {"id": "x", "target": {"kind": "item", "item_id": "core-1"},
-                                   "decision": "bogus"}, "core")
-    assert r == {"id": "x", "result": "refused", "reason": "unknown_decision"} or r["reason"] in (
-        "unknown_decision", "not_found")
+    """No `code`, and the reason is the short name it always was."""
+    _, wait = _pair(db)
+
+    def at(n, key, kind, **kw):
+        return {"id": f"x{n}", "target": {"kind": "item", "item_id": key}, "decision": kind, **kw}
+
+    for n, (d, project, reason) in enumerate([
+            (at(1, wait.key, "bogus"), "core", "unknown_decision"),
+            (at(2, wait.key, "assign"), "other", "wrong_project"),
+            (at(3, wait.key, "duplicate"), "other", "wrong_project"),
+            (at(4, "GRPH-99999", "defer"), "core", "not_found"),
+            (at(5, wait.key, "accept", move={"from": {}}), "core", "bad_decision"),
+            ({"id": "x6", "target": "nothing", "decision": "accept"}, "core", "bad_decision"),
+    ], start=1):
+        assert triage.apply_decision(db, d, project) == {
+            "id": f"x{n}", "result": "refused", "reason": reason}

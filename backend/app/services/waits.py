@@ -668,12 +668,13 @@ def open_decision_waits(db: Session, project_id: str) -> list[Item]:
 
 
 def _event(db: Session, action: str, items: dict[str, tuple[Item, dict]], *, actor, surface: str,
-           meta: dict | None = None, primary: Item, actor_type: str = "user") -> int:
+           meta: dict | None = None, primary: Item, actor_type: str = "user",
+           label: str = "") -> int:
     from app.models import Event
 
     ev = Event(
         actor_type=actor_type, actor_id=getattr(actor, "id", "") or "",
-        actor_label=getattr(actor, "handle", "") or getattr(actor, "name", "") or "",
+        actor_label=label or getattr(actor, "handle", "") or getattr(actor, "name", "") or "",
         surface=surface, action=f"blocker.{action}", target_type="item",
         target_id=primary.key, project_id=primary.project_id,
         meta={**(meta or {}), "items": {
@@ -898,6 +899,15 @@ def _console_accept_says_the_same(row, choice: str, text: str) -> bool:
     return False
 
 
+def _check_answer_shape(choice: str, text: str, decision: dict) -> None:
+    """An answer says something, and a choice is one of the question's options."""
+    if not choice and not text:
+        raise ValueError("an answer needs a chosen `option` or free `text`")
+    options = decision.get("options") or []
+    if choice and options and choice not in options:
+        raise ValueError(f"{choice!r} is not one of the options: {', '.join(options)}")
+
+
 def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: str | None = None,
                 actor=None, surface: str = "rest", agent: str | None = None,
                 source: dict | None = None, needs_person: bool = False,
@@ -919,7 +929,9 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     `console` is an answer a person gave on the console (GRPH-3447): `{by, version, accept,
     in_transaction}`. The person is recorded as the console named them, marked `console`, and
     never matched to an account here. `version` is the sync question version, checked under the
-    row lock that writes the answer (`QuestionChanged` when it moved). `accept` settles the
+    row lock that writes the answer (`QuestionChanged` when it moved) and BEFORE the choice is
+    held against the options: an answer to an earlier version is refused as that, also when
+    the edit removed the option it chose. `accept` settles the
     arbiter's ruling as accepted only when it is for this version and says the same: the
     recorded text is the recommendation's text or its option, or the recorded choice matches.
     `in_transaction(db)` runs before the commit that records the answer, so a record of the delivery lands with the answer.
@@ -955,11 +967,11 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
         accepted = rulings_svc.accept_target(db, wait, accept_ruling, agent=agent)
         choice, text = accepted.option, accepted.text
     choice, text = (choice or "").strip(), (text or "").strip()
-    if not choice and not text:
-        raise ValueError("an answer needs a chosen `option` or free `text`")
-    options = decision.get("options") or []
-    if choice and options and choice not in options:
-        raise ValueError(f"{choice!r} is not one of the options: {', '.join(options)}")
+    if console is None:
+        _check_answer_shape(choice, text, decision)
+    # A console answer is checked below, under the row lock and AFTER its question version
+    # (GRPH-3447): the options read here may be a later version's, and an answer to an earlier
+    # version is `QuestionChanged` whatever it chose.
 
     dependent_ids = list(dict.fromkeys(db.scalars(
         select(Link.a).where(Link.type == "dependency", Link.b == wait.id)).all()))
@@ -1007,9 +1019,11 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     try:
         if console is not None:
             now = rulings_svc.sync_question_version_for(db, locked)
-            if str(console.get("version") or "") != now:
+            if not is_decision_wait(locked) or str(console.get("version") or "") != now:
                 raise rulings_svc.QuestionChanged(
                     f"the question on {wait.key} changed since the console showed it", now)
+            # The version is this one, so these are the options the person chose from.
+            _check_answer_shape(choice, text, decision)
             if console.get("accept"):
                 row = db.scalars(select(rulings_svc.Ruling).where(
                     rulings_svc.Ruling.item_id == locked.id,
@@ -1027,7 +1041,7 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
                                         "question_version": accepted.question_version}
         settled = rulings_svc.settle(db, locked, answer, accepted=accepted, agent=agent,
                                      says_same=says_same, can_ask=surface != "sync")
-    except rulings_svc.RulingRefused:
+    except (rulings_svc.RulingRefused, ValueError):
         db.rollback()
         raise
     wait.decision = {**decision, "answer": answer, "notify": notify, "notified": []}
@@ -1064,8 +1078,12 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
         # The cloud proposal that answered this wait. The actor type is cloud
         # only for that path; a person answering from the box stays `user`.
         answer_meta["proposal_id"] = proposal_id
+    # A console answer's ledger row names the console as the actor and carries the name it gave
+    # as a label only: no account id, whoever here has that name.
     eid = _event(db, "answer", touched, actor=actor, surface=surface, primary=wait,
-                 meta=answer_meta, actor_type="cloud" if proposal_id else "user")
+                 meta=answer_meta, label=user if console is not None else "",
+                 actor_type="console" if console is not None else
+                 "cloud" if proposal_id else "user")
     alerts_svc.clear_for_item(db, wait.id)
     db.commit()
     db.refresh(wait)

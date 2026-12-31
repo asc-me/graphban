@@ -307,11 +307,16 @@ of the three keys goes out.
 
 A console `answer` decision (`choice`, `text`, `accept`, `question_version`, `answered_by`) on an
 item target is applied through `waits.answer_wait`. The question version
-(`rulings.sync_question_version_for`) is checked under the row lock that writes the answer, and the
-applied event is written in the same commit. The person is recorded as the console named them,
+(`rulings.sync_question_version_for`) is checked under the row lock that writes the answer, before
+the choice is held against the options: an answer to an earlier version is `question_changed` also
+when the edit removed the option it chose. The applied event is written in the same commit. The person is recorded as the console named them,
 marked `console`, and never matched to an account here: pages say "answered by <name> on the
 console". `accept` records the `text` the console sent and settles the arbiter's ruling as accepted
 only when it is for that version and says the same: the text is the recommendation's text or its
 option, or the choice matches. The report is `applied`; `refused` with
 `already_answered` (carrying that answer's text), `question_changed`, or `other` (the reason in
-words). The box names `answer_decision` in `sends`.
+words). Every refused answer carries one of those three as `code`: an item in another project, an
+item this server does not have and a choice that is not an option are each `other`. The other
+decisions report the `reason` they always did and no `code`. The ledger rows of a console answer
+have the console as actor and the name it gave as a label. The box names `answer_decision` in
+`sends`.

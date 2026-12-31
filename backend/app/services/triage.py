@@ -1079,12 +1079,15 @@ def _apply_answer(db: Session, target, decision: dict) -> dict:
         by = by.get("name") or by.get("email") or by.get("id")
     did = str(decision.get("id") or "")
 
+    # A label only: the name the console gave, never an account id here.
+    who = str(by or "").strip() or _author_label(decision)
+
     def record_delivery(session: Session) -> None:
         session.add(Event(
-            actor_type="console", actor_label=_author_label(decision), surface="rest",
+            actor_type="console", actor_label=who, surface="rest",
             action=APPLIED_ACTION, target_type="item", target_id=target.key,
             project_id=target.project_id,
-            meta={"decision_id": did, "decision": "answer", "author": _author_label(decision)}))
+            meta={"decision_id": did, "decision": "answer", "author": who}))
 
     key = target.key
     try:
@@ -1102,6 +1105,8 @@ def _apply_answer(db: Session, target, decision: dict) -> dict:
         fresh = db.get(Item, target.id)
         if fresh is not None and isinstance(fresh.decision, dict) and fresh.decision.get("answer"):
             raise DecisionRefused("already_answered", str(e), _answer_text(fresh))
+        if fresh is None or not waits_svc.is_decision_wait(fresh):
+            raise DecisionRefused("question_changed", f"{key} asks nothing now")
         raise DecisionRefused("other", str(e))
     except ValueError as e:
         db.rollback()
@@ -1360,8 +1365,29 @@ def _check_move(decision: dict, kind: str) -> None:
             f"request, never to a local item by key")
 
 
+#: The codes an `answer` refusal reports (GRPH-3447). Every other reason is `other`.
+ANSWER_CODES = ("already_answered", "question_changed")
+
+
+def _answer_refusal(did: str, reason: str, detail: str = "", answer: str | None = None) -> dict:
+    """The report row of a refused `answer`: always a `code`, and for `other` the reason in words.
+
+    `already_answered` carries the recorded answer's text. A refusal that is neither that nor
+    `question_changed` (another project, no such item, a choice that is not an option) is
+    `other`; `detail` says why, and the bare reason stands in when nothing longer was given.
+    """
+    if reason in ANSWER_CODES:
+        res = {"id": did, "result": "refused", "code": reason, "reason": reason}
+        if reason == "already_answered" and answer is not None:
+            res["answer"] = answer
+        return res
+    words = detail if detail and detail != reason else reason.replace("_", " ")
+    return {"id": did, "result": "refused", "code": "other", "reason": words}
+
+
 def apply_decision(db: Session, decision: dict, project_id: str | None = None) -> dict:
-    """Apply one console decision. Returns the report row: `{id, result, reason?}`.
+    """Apply one console decision. Returns the report row: `{id, result, reason?}`. A refused
+    `answer` also carries `code` (and `answer` when it is `already_answered`).
 
     `target` is the console's object (see `_target_of`); `project_id` is the project the decision
     was pulled for, which is where a routed request's new item lands and outside which an item
@@ -1374,8 +1400,14 @@ def apply_decision(db: Session, decision: dict, project_id: str | None = None) -
     from app.services import events as events_svc
 
     did = str(decision.get("id") or "")
+
+    def refused(reason: str, detail: str = "", answer: str | None = None) -> dict:
+        if decision.get("decision") != "answer":
+            return {"id": did, "result": "refused", "reason": reason}
+        return _answer_refusal(did, reason, detail, answer)
+
     if not did:
-        return {"id": did, "result": "refused", "reason": "bad_decision"}
+        return refused("bad_decision", "a decision carries its id")
     prior = _applied_event(db, did)
     if prior is not None:
         res = {"id": did, "result": "applied"}
@@ -1385,7 +1417,7 @@ def apply_decision(db: Session, decision: dict, project_id: str | None = None) -
         return res
     kind, payload = _target_of(decision)
     if not kind:
-        return {"id": did, "result": "refused", "reason": "bad_decision"}
+        return refused("bad_decision", "the decision names no item this server can read")
     try:
         _check_move(decision, kind)
         if kind == "request":
@@ -1394,19 +1426,13 @@ def apply_decision(db: Session, decision: dict, project_id: str | None = None) -
         else:
             target = _find_target(db, payload)
             if target is None:
-                return {"id": did, "result": "refused", "reason": "not_found"}
+                return refused("not_found", f"there is no item {payload} on this server")
             if project_id is not None and target.project_id != project_id:
-                return {"id": did, "result": "refused", "reason": "wrong_project"}
+                return refused("wrong_project",
+                               f"{payload} is not in the project the decision was made for")
             out = _apply_one(db, target, decision)
     except DecisionRefused as e:
-        if decision.get("decision") != "answer":
-            return {"id": did, "result": "refused", "reason": e.reason}
-        # An answer's refusal also names its code, and `other` says why in words.
-        res = {"id": did, "result": "refused", "code": e.reason,
-               "reason": e.detail if e.reason == "other" else e.reason}
-        if e.answer is not None:
-            res["answer"] = e.answer
-        return res
+        return refused(e.reason, e.detail, e.answer)
     if out.get("recorded"):
         return {"id": did, "result": "applied"}
     events_svc.record(
