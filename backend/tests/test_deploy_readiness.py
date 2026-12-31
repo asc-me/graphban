@@ -38,9 +38,9 @@ def test_request_id_echoed_when_provided(client):
 
 # ---- rate-limit front door (in-process fallback) ------------------------------
 def test_ratelimit_allow_blocks_over_limit():
-    from app.services import ratelimit, spam
+    from app.services import ratelimit
 
-    spam._hits.clear()
+    ratelimit._hits.clear()
     key = "test:ratelimit:key"
     assert ratelimit.allow(key, 2) is True
     assert ratelimit.allow(key, 2) is True

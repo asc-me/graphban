@@ -128,9 +128,9 @@ def create_prd(
         note = "Initial draft."
     # A linked box takes the id from the console allocator. Unlinked, the id is minted
     # and never rewritten (GRPH-2537). `number` still renders the key.
-    from app.services import spec_ids
+    from app.services import spec_id_claims
 
-    prd_id, number, provisional = spec_ids.allocate_for_create(db, project_id)
+    prd_id, number, provisional = spec_id_claims.allocate_for_create(db, project_id)
     prd = Prd(id=prd_id, number=number, project_id=project_id, title=title, status="draft",
               version="v0.1", body=content, linked=[], created_by=created_by,
               spec_id_provisional=provisional,
