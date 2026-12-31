@@ -784,17 +784,22 @@ PRD_KEY_WAVE_TOOLS = frozenset({"retire_wave", "report_utilization"})
 
 
 def require_prd_key_wave(db: Session, key: ApiKey, tool: str, args: dict) -> None:
-    """Refuse a PRD-limited key a wave that is not wholly its PRD's. A wave that names no
-    seat is refused with the same words, so the answer does not show whether it exists."""
+    """Refuse a PRD-limited key a wave that is not wholly its PRD's.
+
+    Seats are read in the key's own project. A same-named wave in another project is
+    not this wave, and must not refuse it. A wave that names no seat here is refused
+    with the same words, so the answer does not show whether it exists.
+    """
     if not key.prd_id or tool not in PRD_KEY_WAVE_TOOLS:
         return
     from app.models import Enrolment
 
     wave = args.get("wave")
-    seats = []
-    if isinstance(wave, str) and wave:
-        seats = list(db.scalars(select(Enrolment).where(Enrolment.wave == wave)).all())
     home = _prd_key_home(db, key)
+    seats = []
+    if isinstance(wave, str) and wave and home[0]:
+        seats = list(db.scalars(select(Enrolment).where(
+            Enrolment.wave == wave, Enrolment.project_id == home[0])).all())
     if not seats or not all(_prd_key_seat_inside(db, home, st) for st in seats):
         raise Refused(
             403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {tool} is refused "

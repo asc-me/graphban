@@ -53,6 +53,28 @@ def test_it_reports_utilization_for_its_own_wave_only(client, drain, mine, their
     _refused(_mcp(client, key, "report_utilization", args), "report_utilization")
 
 
+def test_a_same_named_wave_in_another_project_does_not_refuse_its_own(
+        client, drain, mine, proj, other_proj, db):
+    """Sabotage: drop the project filter in require_prd_key_wave and both calls are refused."""
+    key = drain["plaintext"]
+    planner = _drain_planner(client, db, drain, proj)
+    _seat(db, proj, "w-same", mine["id"], minted_by=planner)
+    _seat(db, other_proj, "w-same", line="L-elsewhere")
+    args = {"agent_id": planner, "kind": "wave_ended_capacity", "count": 1}
+    res = _mcp(client, key, "report_utilization", {**args, "wave": "w-same"})
+    assert "limited to PRD" not in str(res)
+    out = _ok(_mcp(client, key, "retire_wave", {"agent_id": planner, "wave": "w-same"}))
+    assert out["seats_revoked"] == 1
+
+
+def test_the_tool_tells_a_prd_key_to_pass_wave():
+    """Sabotage: drop the `wave` sentence from report_utilization's description."""
+    from app.mcp_server import TOOLS
+
+    text = next(t["description"] for t in TOOLS if t["name"] == "report_utilization")
+    assert "`wave`" in text and "PRD-limited" in text
+
+
 def test_an_unknown_wave_is_refused_like_another_prds(client, drain, theirs, proj, db):
     key = drain["plaintext"]
     planner = _drain_planner(client, db, drain, proj)
