@@ -12,6 +12,10 @@ import { BENCH_ORIGIN, BENCH_PORT, LAYOUT_ORIGIN, LAYOUT_PORT, viteCommand } fro
  * never beside it on a shared CI runner. The `list` reporter prints each test's
  * stdout, which is where the bench logs its measured numbers.
  *
+ * A stalled run must end inside Playwright, before CI's 480s guard kills it (GRPH-3590):
+ * `globalTimeout` reports the tests still running, and `begin-reporter.ts` names each test
+ * as it starts. A full run takes about a minute.
+ *
  * Ports and commands come from `e2e/ports.ts`: each run takes its own ports unless
  * BENCH_PORT / LAYOUT_PORT pin them, and vite runs through `node` because the shell
  * playwright spawns has no pnpm on PATH (GRPH-2179).
@@ -22,7 +26,8 @@ import { BENCH_ORIGIN, BENCH_PORT, LAYOUT_ORIGIN, LAYOUT_PORT, viteCommand } fro
 export default defineConfig({
   testMatch: "e2e/**/*.play.ts",
   timeout: 120_000,
-  reporter: "list",
+  globalTimeout: 420_000,
+  reporter: [["list"], ["./e2e/begin-reporter.ts"]],
   projects: [
     { name: "layout", testIgnore: "e2e/canvas-bench.play.ts" },
     {
