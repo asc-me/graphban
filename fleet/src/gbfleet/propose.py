@@ -1877,6 +1877,20 @@ def reviewed_commit(item: dict) -> str:
     return found
 
 
+#: The words in the supervisor's note that it left a CI-green head behind the trunk
+#: (GRPH-3582). Written by `supervisor._keep_green_head`, read by `kept_green`.
+KEPT_GREEN = "kept at its green head"
+
+
+def kept_green(item: dict) -> bool:
+    """Whether this item's branch was left behind the trunk to keep its `suite_green`."""
+    return any(
+        isinstance(e, dict) and e.get("kind") == "note"
+        and str(e.get("detail") or "").startswith("gbfleet: ")
+        and KEPT_GREEN in str(e.get("detail") or "")
+        for e in item.get("evidence") or [])
+
+
 def green_commits(item: dict) -> set[str]:
     """Every commit some attestation reports `suite_green` PASSED on.
 
@@ -2407,6 +2421,45 @@ def replays_clean(repo: Path, reviewed: str, head: str, base: str, *,
     return bool(made) and made[0].strip() == want
 
 
+def _untested_overlap(repo: Path, base_ref: str, branch: str,
+                      head: str) -> tuple[list[str], str]:
+    """(files `head` and the base commits it lacks both change, why it could not be asked).
+
+    GRPH-3582. The same test that would have merged the trunk in before the proposal
+    (`supervisor._classify_behind`), asked against the base as it is now. A question git
+    cannot answer is a reason, never "no overlap".
+    """
+    from .worktree import changed_paths
+
+    base = f"origin/{base_ref}" if base_ref else "origin/HEAD"
+    unread = f"cannot tell whether {head[:12] or 'the head'} has been tested against {base}"
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True,
+                              timeout=120)
+
+    try:
+        if not head or not Path(repo).is_dir():
+            return [], unread
+        wanted = [f"+refs/heads/{n}:refs/remotes/origin/{n}" for n in (base_ref,) if n]
+        if git("fetch", "-q", "origin", *wanted).returncode != 0:
+            return [], f"{unread}: fetch failed"
+        if branch and not _commit_here(repo, head):
+            git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+        if _contains(repo, head, base):
+            return [], ""
+        fork = git("merge-base", head, base)
+        if fork.returncode != 0:
+            return [], unread
+        missed = changed_paths(repo, fork.stdout.strip(), base)
+        own = changed_paths(repo, fork.stdout.strip(), head)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"{unread}: {exc}"
+    if missed is None or own is None:
+        return [], unread
+    return sorted(set(missed) & set(own)), ""
+
+
 def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: str, head: str,
                    checked: list[str], method: str = "squash") -> Merged:
     """A PR behind its base is rebased and left for CI to run at the new head (GRPH-1389).
@@ -2529,7 +2582,8 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
           covering=(), local_full: bool = False,
           red: set[str] | frozenset[str] = frozenset(),
           branch: str = "",
-          hold: MergeHold | None = None) -> Merged:
+          hold: MergeHold | None = None,
+          keep_current: bool = False) -> Merged:
     """Finish one item's merge, or say exactly which precondition stopped it.
 
     `reviewed` is the commit the sign-off attestation names; `green` is every commit CI has
@@ -2556,6 +2610,11 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     never the reviewed commit, and with no GRPH-1032 exemption: merging main brings in the
     code the scan exists to check. Any other base, or an unset ref, skips it. Nothing here
     calls `scan_status` or reads Stack.
+
+    `keep_current` is `kept_green`: gbfleet left this branch behind the trunk to keep its
+    CI pass (GRPH-3582), so a head missing trunk commits that change its files is treated as
+    BEHIND here, whatever the forge says. This repository's forge does not require a PR to be
+    up to date, and would otherwise merge a result nothing has tested.
 
     `siblings` are the item's other PRs (`pr_receipts`). When the selected PR's head is not
     the reviewed commit, the one sibling at that commit (already MERGED first, else OPEN)
@@ -2602,7 +2661,8 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     got = _merge(repo, item_id, selector, reviewed=reviewed, green=green, paths=paths,
                  release=release, method=method, scans=scans, siblings=tuple(siblings or ()),
                  covering=covering if callable(covering) else tuple(covering or ()),
-                 local_full=local_full, red=frozenset(red), branch=branch, hold=hold)
+                 local_full=local_full, red=frozenset(red), branch=branch, hold=hold,
+                 keep_current=keep_current)
     if got.ok and siblings:
         got = replace(got, closed=_close_superseded(repo, got, siblings))
     return replace(got, release=release_phrase(release))
@@ -2726,7 +2786,8 @@ def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed:
                  green: set[str], paths, release: str, scans, siblings: tuple[str, ...],
                  method: str = "squash", covering=(), local_full: bool = False,
                  red: frozenset[str] = frozenset(),
-                 checked: list[str], miss: Merged | None = None, hold=None) -> Merged:
+                 checked: list[str], miss: Merged | None = None, hold=None,
+                 keep_current: bool = False) -> Merged:
     """Merge the item's sibling PR at `reviewed` in place of the selected `pr`, or hold
     naming every PR checked (`miss` instead, when given). The recursion gets no siblings,
     so it cannot loop (GRPH-1219)."""
@@ -2742,7 +2803,8 @@ def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed:
                       rereview=rereview, reason=why)
     got = _merge(repo, item_id, sibling, reviewed=reviewed, green=green, paths=paths,
                  covering=covering, local_full=local_full, red=red,
-                 release=release, scans=scans, method=method, hold=hold)
+                 release=release, scans=scans, method=method, hold=hold,
+                 keep_current=keep_current)
     # The selected PR is the one we are leaving. Say so whether its head moved or it is
     # simply closed: a closed PR at the reviewed commit still yields to the open sibling.
     why = (f"sibling={sibling} (selected {_pr_ref(pr, selector)} head {head[:12] or '?'}"
@@ -2841,7 +2903,8 @@ def _push_unpushed_descendant(repo: Path, item_id: str, selector: str, url: str,
 def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set[str],
            paths, release: str, scans, siblings: tuple[str, ...] = (),
            method: str = "squash", covering=(), local_full: bool = False,
-           red: frozenset[str] = frozenset(), branch: str = "", hold=None) -> Merged:
+           red: frozenset[str] = frozenset(), branch: str = "", hold=None,
+           keep_current: bool = False) -> Merged:
     checked: list[str] = []
     from . import gitlab_remote
     lab = on_gitlab(repo)
@@ -2936,7 +2999,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             got = _via_sibling(repo, item_id, selector, pr, reviewed=reviewed, green=green,
                                paths=paths, release=release, scans=scans, method=method,
                                siblings=siblings, covering=covering, checked=checked,
-                               local_full=local_full, red=red, hold=hold)
+                               local_full=local_full, red=red, hold=hold,
+                  keep_current=keep_current)
             if got.ok or got.pending:
                 return got
             return replace(got, rereview=False, skipped=True, ok=False, reason=uncovered,
@@ -2955,7 +3019,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             return _via_sibling(repo, item_id, selector, pr, reviewed=reviewed, green=green,
                                 paths=paths, release=release, scans=scans, method=method,
                                 siblings=siblings, covering=covering, checked=checked, miss=not_open,
-                                local_full=local_full, red=red, hold=hold)
+                                local_full=local_full, red=red, hold=hold,
+                  keep_current=keep_current)
         return not_open
     checked.append("open")
     if pr.get("isCrossRepository"):
@@ -2994,7 +3059,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         # PR" is the hold that means none of them is at the commit.
         kw = dict(reviewed=reviewed, green=green, paths=paths, release=release,
                   scans=scans, method=method, covering=covering, checked=checked,
-                  local_full=local_full, red=red, hold=hold)
+                  local_full=local_full, red=red, hold=hold,
+                  keep_current=keep_current)
         known = tuple(siblings)
         sibling_hold = (_via_sibling(repo, item_id, selector, pr, siblings=known, **kw)
                         if known else None)
@@ -3146,6 +3212,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # person reads should name `not_approved`, not only the GitHub word it was mapped to.
     its_word = str(pr.get("mergeStatusDetail") or "").strip()
     its_word = f"; GitLab says {its_word}" if its_word else ""
+    if (keep_current and status not in ("BEHIND", "DIRTY") and mergeable != "CONFLICTING"):
+        untested, why = _untested_overlap(repo, base_ref, str(pr.get("headRefName") or branch),
+                                          head)
+        if why:
+            return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                          reason=why)
+        if untested:
+            status = "BEHIND"
     if status == "BEHIND":
         # GRPH-2608. A stale migration has to be rewritten and pushed BEFORE
         # `pr update-branch`. Rebasing first replays the branch's file beside the
