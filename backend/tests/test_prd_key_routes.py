@@ -350,7 +350,8 @@ def _is_prd_refusal(reply, listed) -> bool:
         body = reply.json()
         return body.get("rule_id") == authz.PRD_KEY_RULE and "limited to PRD" in reply.text
     if reply.status_code == 404:
-        return reply.json().get("detail") in {"no such project", listed.not_found}
+        return reply.json().get("detail") in {
+            "no such project", listed.not_found, listed.item_not_found}
     return False
 
 
@@ -391,6 +392,10 @@ def test_a_foreign_id_in_any_listed_field_is_refused_and_stores_nothing(
                     if reply.status_code != 404:
                         problems.append(f"{where} {name}: a foreign {kind} answers 404 here, "
                                         f"got {reply.status_code}")
+                elif kind == "item" and listed.item_not_found:
+                    if reply.status_code != 404:
+                        problems.append(f"{where} {name}: a foreign item answers 404 here, "
+                                        f"got {reply.status_code}")
                 elif kind != "project" and reply.status_code != 403:
                     problems.append(f"{where} {name}={value!r}: expected the 403 "
                                     f"{authz.PRD_KEY_RULE} refusal, got {reply.status_code}")
@@ -422,7 +427,10 @@ def test_a_foreign_id_in_any_listed_field_is_refused_and_stores_nothing(
             continue
         json, params = own[where]
         reply = _send(client, hdr, where, json, params)
-        assert not _is_prd_refusal(reply, listed), (where, reply.text)
+        # An `item_not_found` route's 404 is also its own answer for an item no wave cut;
+        # test_prd_key_observation_probe.py shows its own cut item is accepted.
+        if not (listed.item_not_found and reply.status_code == 404):
+            assert not _is_prd_refusal(reply, listed), (where, reply.text)
         assert reply.status_code in OWN_STATUS.get(where, {200}), (
             where, reply.status_code, reply.text[:300])
     # Its own requests are what wrote: the walk's snapshot can see a write.

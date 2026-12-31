@@ -135,6 +135,30 @@ def write_service(*, platform: str, root: pathlib.Path, python: pathlib.Path,
     return gsd.unit_path(user_scope=user_scope), text, "unit"
 
 
+def installed_bind(*, platform: str, user_scope: bool) -> tuple[str | None, int | None]:
+    """The `HOST` and `PORT` the installed unit carries, or None for what it lacks."""
+    host: str | None = None
+    port: int | None = None
+    try:
+        if platform == "darwin":
+            path = gs.plist_path(user_domain=user_scope)
+            env = plistlib.loads(path.read_bytes()).get("EnvironmentVariables", {})
+            host, raw = env.get("HOST"), env.get("PORT")
+        else:
+            path = gsd.unit_path(user_scope=user_scope)
+            raw = None
+            for line in path.read_text().splitlines():
+                line = line.strip()
+                if line.startswith("Environment=HOST="):
+                    host = line[len("Environment=HOST="):]
+                elif line.startswith("Environment=PORT="):
+                    raw = line[len("Environment=PORT="):]
+        port = int(raw) if raw else None
+    except (OSError, ValueError, plistlib.InvalidFileException, AttributeError):
+        pass
+    return host or None, port
+
+
 def install_service(kind: str, path: pathlib.Path, payload, *, user_scope: bool) -> int:
     if kind == "plist":
         leaked = gs.secrets_in(plistlib.loads(payload))
@@ -224,9 +248,14 @@ def install(src: pathlib.Path, root: pathlib.Path, sha: str, *,
 
 
 def host_upgrade(root: pathlib.Path, release: pathlib.Path, sha: str, *,
-                 base: str, port: int, host: str, user: str, user_scope: bool,
-                 platform: str, logs: pathlib.Path | None = None,
+                 base: str, port: int | None, host: str | None, user: str,
+                 user_scope: bool, platform: str, logs: pathlib.Path | None = None,
                  venv=ensure_venv) -> int:
+    # An upgrade that is not told otherwise keeps the bind the box was installed with.
+    kept_host, kept_port = installed_bind(platform=platform, user_scope=user_scope)
+    host = host or kept_host or "127.0.0.1"
+    port = port or kept_port or 8000
+    base = base or f"http://{host}:{port}"
     python = root / "venv" / "bin" / "python"
 
     def sync_deps(r: pathlib.Path, current: pathlib.Path) -> int:
@@ -268,8 +297,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--release", default="", help="incoming release for upgrade")
     ap.add_argument("--sha", default="")
     ap.add_argument("--base", default="")
-    ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--bind", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--bind", default=None)
     ap.add_argument("--user", default="")
     ap.add_argument("--logs", default="")
     ap.add_argument("--purge", action="store_true")
@@ -287,7 +316,8 @@ def main(argv: list[str] | None = None) -> int:
     platform = sys.platform
     user = args.user or (getpass.getuser() if user_scope else "graphban")
     logs = pathlib.Path(args.logs) if args.logs else None
-    base = args.base or f"http://{args.bind}:{args.port}"
+    bind = args.bind or "127.0.0.1"
+    port = args.port or 8000
 
     if args.command == "status":
         if platform == "darwin":
@@ -305,14 +335,14 @@ def main(argv: list[str] | None = None) -> int:
             return up.EXIT_MISMATCH
         return host_upgrade(
             root, pathlib.Path(args.release).resolve(), args.sha,
-            base=base, port=args.port, host=args.bind, user=user,
+            base=args.base, port=args.port, host=args.bind, user=user,
             user_scope=user_scope, platform=platform, logs=logs,
         )
 
     src = pathlib.Path(args.src).resolve()
     sha = detect_sha(src, args.sha)
     return install(
-        src, root, sha, port=args.port, host=args.bind, user=user,
+        src, root, sha, port=port, host=bind, user=user,
         user_scope=user_scope, platform=platform, logs=logs,
     )
 

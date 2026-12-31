@@ -347,7 +347,12 @@ export function LiveView() {
               )}
               <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
                 <div className="min-w-0 space-y-4">
-                  <PlannerStrip rooms={rooms.filter((r) => !hidden.has(r.project_id))} />
+                  <PlannerStrip
+                    rooms={rooms.filter((r) => !hidden.has(r.project_id))}
+                    feed={roomsFeed}
+                    fleet={fleet}
+                    servedAt={roomsFeed?.served_at ?? ""}
+                  />
                   <Rooms
                     rooms={rooms}
                     initialView={initialRoomView}
