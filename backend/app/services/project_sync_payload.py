@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import contextmanager
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -238,8 +239,10 @@ class _Bulk:
     ``rendering`` is open and this object holds the rows (the map keeps them weakly).
 
     ``whole`` says ``items`` is the entire project: status history is then one read of the
-    project's item events. A part of the project (one entity, one flush batch) reads only
-    the events of its own items, so a batch does not load the project's whole ledger.
+    project's item events, and links and their far ends are read by project, not by lists
+    of ids, so the number of reads does not grow with the items (GRPH-3442). A part of the
+    project (one entity, one flush batch) reads only the events of its own items, so a
+    batch does not load the project's whole ledger.
     ``versions`` names the ``(type, id)`` records that need a version: their confirmed and
     pending rows are read here too. None reads neither (``entity_hashes`` has no version).
     """
@@ -253,11 +256,24 @@ class _Bulk:
         self.links: dict[str, list] = {}
         endpoints: set[str] = set()
         ids = [item.id for item in items]
+        held = set(ids)
         seen: set[int] = set()
-        for chunk in _chunks(ids):
-            for link in db.scalars(select(Link).where(
-                    Link.a.in_(chunk) | Link.b.in_(chunk)).order_by(Link.id)).all():
-                if link.id in seen:
+        # GRPH-3442: a whole-project build names the project's items by a subquery, not by
+        # a list of ids cut every 500, so 2,000 items cost the reads of 20. A link is found
+        # by its END, whatever project the link row is filed under, so a link to another
+        # project's item is still read.
+        touching = None
+        if whole and project_id:
+            own = select(Item.id).where(Item.project_id == project_id)
+            touching = Link.a.in_(own) | Link.b.in_(own)
+            link_reads = [select(Link).where(touching)]
+        else:
+            link_reads = [select(Link).where(Link.a.in_(chunk) | Link.b.in_(chunk))
+                          for chunk in _chunks(ids)]
+        for read in link_reads:
+            for link in db.scalars(read.order_by(Link.id)).all():
+                # The subquery is read after ``items`` was: keep only links of these items.
+                if link.id in seen or not (link.a in held or link.b in held):
                     continue
                 seen.add(link.id)
                 endpoints.update((link.a, link.b))
@@ -269,14 +285,35 @@ class _Bulk:
         # Every item an endpoint names, kept for the host rule (GRPH-3445): who waits on a question.
         self._item_rows: dict[str, Item] = {item.id: item for item in items}
         missing = endpoints - set(self._refs)
-        for chunk in _chunks(missing):
-            for row in db.scalars(select(Item).where(Item.id.in_(chunk))).all():
-                self._refs[row.id] = row.key
-                self._item_rows[row.id] = row
-        missing = endpoints - set(self._refs)
-        for chunk in _chunks(missing):
-            for row in db.scalars(select(Request).where(Request.id.in_(chunk))).all():
-                self._refs[row.id] = row.key
+        if touching is None:
+            for chunk in _chunks(missing):
+                for row in db.scalars(select(Item).where(Item.id.in_(chunk))).all():
+                    self._refs[row.id] = row.key
+                    self._item_rows[row.id] = row
+            missing = endpoints - set(self._refs)
+            for chunk in _chunks(missing):
+                for row in db.scalars(select(Request).where(Request.id.in_(chunk))).all():
+                    self._refs[row.id] = row.key
+        elif missing:
+            # The far ends these items do not cover (another project's item, a request), in
+            # two reads however many there are: each id and what its key is rendered from.
+            # An item's read also takes what the host rule needs of a ticket waiting on a
+            # question (GRPH-3445): its status, holder and builder, kept as a light row.
+            ends = select(Link.a).where(touching).union(select(Link.b).where(touching))
+            for model, kind in ((Item, "item"), (Request, "request")):
+                columns = [model.id, model.number, Project.tag]
+                if model is Item:
+                    columns += [Item.status, Item.claimed_by, Item.built_by]
+                for stored, number, tag, *more in db.execute(
+                        select(*columns)
+                        .join(Project, Project.id == model.project_id)
+                        .where(model.id.in_(ends))).all():
+                    key = tagging.render(tag, kind, number)
+                    self._refs.setdefault(stored, key)
+                    if more and stored not in self._item_rows:
+                        self._item_rows[stored] = SimpleNamespace(
+                            id=stored, number=number, key=key, status=more[0],
+                            claimed_by=more[1], built_by=more[2])
         # Item before request, as ``render_ref`` tries them; an unknown id stands for itself.
 
         self.events: dict[str, list] = {}
@@ -322,6 +359,14 @@ class _Bulk:
                         into[(row.entity_type, row.entity_id)] = row
 
         self.holders_on = holders_allowed(db, project_id)
+        # GRPH-3442: the `triage` facts, read once for this build and only behind the
+        # `triage_facts` gate at the `full` level. Never on a digest.
+        self.triage: dict[str, dict] = {}
+        self.triage_sent = triage_facts_sent(db, project_id)
+        if self.triage_sent and items:
+            from app.services import triage as triage_svc
+
+            self.triage = triage_svc.sync_facts(db, project_id, items, self.events)
         self.triage_on = self.holders_on and triage_facts_allowed(db, project_id)
         self.share_details = details_shared(db, project_id)
         # GRPH-3445: host and recommendations, behind the second gate. The rulings and the
@@ -492,6 +537,11 @@ def _item_body(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
             body["question"] = question
     if bulk.holders_on if bulk is not None else holders_allowed(db, item.project_id):
         body.update(holders(db, item, bulk))
+    if bulk is not None and bulk.triage_sent and item.id in bulk.triage:
+        facts = dict(bulk.triage[item.id])
+        if "since" in facts:
+            facts["since"] = _iso(facts["since"])
+        body["triage"] = facts
     if bulk.details_on if bulk is not None else detail_fields_allowed(db, item.project_id):
         body.update(item_details(db, item, bulk, body.get("question")))
     return body
@@ -649,6 +699,19 @@ def details_shared(db: Session, project_id: str | None) -> bool:
     if not project_id:
         return False
     return project_sync_lifecycle.details_may_go_out(db.get(SyncProject, project_id))
+
+
+def triage_facts_sent(db: Session, project_id: str | None) -> bool:
+    """May this project's item records carry `triage` (GRPH-3442)? The console listed and
+    stored `triage_facts`, and the project's effective level is `full`."""
+    from app.models import SyncProject
+    from app.services import project_sync_lifecycle as lifecycle
+
+    if not project_id:
+        return False
+    mapping = db.get(SyncProject, project_id)
+    return (lifecycle.effective_sync(mapping) == lifecycle.EFFECTIVE_FULL
+            and lifecycle.triage_facts_on(db, mapping))
 
 
 def agent_hosts(db: Session, project_id: str | None) -> tuple[str, ...]:

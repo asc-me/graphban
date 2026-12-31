@@ -189,3 +189,25 @@ def test_host_is_the_agent_triage_names(db, gates, bulk):
         body = _body(db, wait, bulk)
         assert body.get("host") == want
         assert outpost not in (triage.NO_AGENT, triage.NO_HOST) or "host" not in body
+
+
+def test_a_question_waited_on_from_another_project_names_that_tickets_host(db, gates):
+    """The waiting ticket is in another project, so the whole-project build reads it as a link
+    end only: its holder still decides the host, as Triage reads it, and the build still equals
+    the per-row read."""
+    from app.models import Link, User
+    from app.services import projects as projects_svc
+
+    owner = db.query(User).first()
+    other = projects_svc.create_project(db, name="Other", owner_user_id=owner.id, tag="OTHX")
+    agent = Agent(id="OTHX-R1", project_id=other.id, number=1, label="a",
+                  capabilities={"host": "far-host"})
+    db.add(agent)
+    ticket = items_svc.create_item(db, project_id=other.id, title="t", status="blocked")
+    ticket.claimed_by = agent.id
+    wait = _question(db)
+    db.add(Link(project_id="core", a=ticket.id, b=wait.id, type="dependency", reason="r"))
+    db.commit()
+    row = next(r for r in payload.backfill(db, "core") if r["id"] == wait.key)
+    assert row["body"]["host"] == "far-host"
+    assert _body(db, wait)["host"] == "far-host"

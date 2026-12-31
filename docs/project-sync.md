@@ -255,6 +255,21 @@ console stored `on`). Turning sharing off closes the second at once, before any 
 stored `on` stays until a report of `off` is answered. A 422 naming `triage`, `question`,
 `asked_by`, `host`, `recommendations` or `arbiter` re-reads the choice, reports again and rebuilds.
 
+**`triage` on item records (GRPH-3442).** Behind the `triage_facts` gate at the `full` level only
+(`project_sync_payload.triage_facts_sent`), every open item carries `triage`: `work`, `holds_up`
+(`[]` only when looked for and none found), and, for a ticket the Triage page lists, `view` and
+`next_step` (left out where Triage says "Not recorded"). `since` is the time the ticket's open
+question was asked, else the time of the status change that put the ticket in `blocked`, and is
+left out when neither is recorded. The status change is read from the ticket's open `blocked`
+stage (`flow_stages`), which every status write goes through. A ticket with no such row falls
+back to the audit log: the first row naming `blocked` after the latest row naming another
+status, never the newest one, because an agent's edit of a blocked ticket logs `blocked` again.
+An edit never moves `since`. The facts come from `triage.sync_facts`, read once
+per `_Bulk`. A backfill of 2,000 items makes exactly the reads one of 20 does: a whole-project
+build (`backfill`, `entity_hashes`) finds its links by a subquery on the project's items, not by
+lists of 500 ids, and names their far ends (another project's item, a request) in two reads.
+A link is found by its end, so one filed under another project is still sent. Never on digests.
+
 **`question` on an item record (GRPH-3443).** A ticket that asks one carries
 `question: {text, options, version}`, plus `answer` (the answer's text) once answered; an open
 question has no `answer` key. It rides the asking item's own record behind `triage_facts_on`, on a
