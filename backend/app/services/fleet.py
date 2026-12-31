@@ -6807,10 +6807,15 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
         # An offline holder is released even while that wait is open: a dead builder
         # whose CI never reports must not pin the item past the lease.
         # GRPH-3581. An exited builder's finished push waits for CI, up to the note's limit.
-        if (holder not in revoked_ids and it.status == "in_progress"
-                and items_svc.ci_wait_open(it, now)):
-            continue
-        if items_svc.release_item(db, it.id, holder):
+        # A red suite, or a deadline with no verdict, ends that wait. The release carries
+        # the failing job or the timeout: `fleet_status` often sweeps before the drain
+        # settles the exited child, and a release with no reason hands the item back blank.
+        reason = None
+        if it.status == "in_progress":
+            if holder not in revoked_ids and items_svc.ci_wait_open(it, now):
+                continue
+            reason = items_svc.ci_wait_end_reason(it, now) or None
+        if items_svc.release_item(db, it.id, holder, reason=reason):
             released.append(it.id)
             _record_requeue_event(db, it, holder)
     return released

@@ -112,6 +112,45 @@ def test_red_ci_offers_the_item_again_with_the_failing_jobs(monkeypatch):
     assert "postgres shard 2" in args["reason"]
 
 
+def test_sweep_first_red_is_still_named(monkeypatch):
+    """The claim is already `next` when the drain settles. The job is still written."""
+    row = _row(status="next", claimed_by=None, bounce_reason="",
+               evidence=[_note(HEAD, int(time.time()) + 600),
+                         _ci(HEAD, False, "failed: postgres shard 2")])
+    exited, lines, _, writes = _settle(row, monkeypatch)
+    assert exited == {}
+    assert writes and writes[0][0] == "update_item"
+    assert "postgres shard 2" in writes[0][1]["evidence"][0]["detail"]
+    assert "postgres shard 2" in lines[0]
+
+
+def test_sweep_first_timeout_is_still_named(monkeypatch):
+    row = _row(status="next", claimed_by=None, bounce_reason="",
+               evidence=[_note(HEAD, int(time.time()) - 1)])
+    exited, lines, _, writes = _settle(row, monkeypatch)
+    assert exited == {} and writes and writes[0][0] == "update_item"
+    detail = writes[0][1]["evidence"][0]["detail"]
+    assert "passed its limit" in detail and "waiting on CI" in detail
+    assert "passed its limit" in lines[0]
+
+
+def test_sweep_first_keeps_a_reason_already_recorded(monkeypatch):
+    row = _row(status="next", claimed_by=None,
+               bounce_reason="gbfleet: CI red: suite_green failed at deadbeefcafe: "
+                             "failed: postgres shard 2",
+               evidence=[_note(HEAD, int(time.time()) + 600),
+                         _ci(HEAD, False, "failed: postgres shard 2")])
+    exited, _, _, writes = _settle(row, monkeypatch)
+    assert exited == {} and writes == []
+
+
+def test_a_row_already_in_review_is_not_offered_again(monkeypatch):
+    row = _row(status="review", evidence=[_note(HEAD, int(time.time()) + 600),
+                                          _ci(HEAD, False, "failed: postgres shard 2")])
+    exited, _, _, writes = _settle(row, monkeypatch)
+    assert exited == {} and writes == []
+
+
 def test_a_head_ci_never_reports_is_named_and_offered_after_the_limit(monkeypatch):
     open_row = _row(evidence=[_note(HEAD, int(time.time()) + 600)])
     exited, lines, pending, writes = _settle(open_row, monkeypatch)
