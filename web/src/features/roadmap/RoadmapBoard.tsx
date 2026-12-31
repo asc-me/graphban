@@ -1,7 +1,7 @@
 import { Check } from "lucide-react";
 import * as React from "react";
 
-import type { RoadmapCard, RoadmapFlag, RoadmapLane, RoadmapLanes, RoadmapPhase, RoadmapWait } from "@/lib/types";
+import type { RoadmapCard, RoadmapDelivery, RoadmapFlag, RoadmapLane, RoadmapLanes, RoadmapPhase, RoadmapWait } from "@/lib/types";
 
 /**
  * The roadmap board (GRPH-2347): four lanes built from PRD state — Now, Next, Later,
@@ -96,6 +96,7 @@ function LaneCard({ card, color }: { card: RoadmapCard; color: string }) {
         </span>
       </div>
       {card.note && <div className="mt-1.5 text-small font-medium text-accent">{card.note}</div>}
+      {card.delivery && <Delivery d={card.delivery} />}
       {card.flags.length > 0 && (
         <ul className="mt-2 flex flex-wrap gap-1.5" aria-label="Flags">
           {card.flags.map((f) => (
@@ -111,6 +112,55 @@ function LaneCard({ card, color }: { card: RoadmapCard; color: string }) {
         Rule: {card.rule}
       </div>
     </li>
+  );
+}
+
+function deliverySummary(d: RoadmapDelivery): string {
+  const base = `${d.tasks} tasks, ${d.done} done`;
+  if (!d.has_releases || d.released === null) return base;
+  return `${base}, ${d.released} released${d.latest_release ? `, latest in ${d.latest_release}` : ""}`;
+}
+
+/** Counts, and the merged pull requests behind them. Already in the board's reply: opening
+ * the card makes no further server call. An empty list is counts only — nothing to open. */
+function Delivery({ d }: { d: RoadmapDelivery }) {
+  const summary = deliverySummary(d);
+  if (d.pull_requests.length === 0) {
+    return (
+      <div className="mt-2 text-[12px] text-muted break-words" data-delivery>
+        {summary}
+      </div>
+    );
+  }
+  return (
+    <details className="mt-2 text-[12px] text-muted" data-delivery>
+      <summary className="cursor-pointer break-words">{summary}</summary>
+      <ul className="mt-1 space-y-1" aria-label="Merged pull requests">
+        {d.pull_requests.map((p) => (
+          <li key={p.task} className="break-words">
+            {p.url ? (
+              <a href={p.url} className="text-accent underline" rel="noreferrer">
+                #{p.number}
+              </a>
+            ) : null}{" "}
+            <span className="text-fg">{p.title}</span>{" "}
+            <span className="font-mono text-[10px] uppercase text-faint">{p.type}</span>
+            {d.has_releases ? (
+              <>
+                {" "}
+                <span>
+                  {p.state === "released"
+                    ? `released in ${p.release}`
+                    : p.state === "unreleased"
+                      ? "merged, not released"
+                      : "merged, release unknown"}
+                </span>
+              </>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
