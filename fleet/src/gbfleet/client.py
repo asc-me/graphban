@@ -168,6 +168,14 @@ def _is_arbiter_try(path: str) -> bool:
     return bool(_ARBITER_TRIES_RE.match(path))
 
 
+#: The whole-server arbiter watcher's four routes (GRPH-3427, GRPH-3431): its key reaches these
+#: and nothing else. Deliberately outside `ALLOWED_PATHS`, like the per-project arbiter routes.
+ARBITER_WANTED_PATH = "/api/arbiter/wanted"
+ARBITER_STARTS_PATH = "/api/arbiter/starts"
+ARBITER_SERVER_TRIES_PATH = "/api/arbiter/tries"
+ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
+
+
 def _is_bench_request_act(path: str) -> bool:
     """`/api/bench/requests/<id>/heartbeat|progress`: the id is part of the path (GRPH-2090)."""
     head, _, rest = path.partition(BENCH_REQUESTS_PATH + "/")
@@ -1608,6 +1616,57 @@ class Graphban:
                            "detail": detail, "question_version": question_version, "seat": seat},
                           timeout=timeout, strict=strict)
 
+    def _arbiter_server_call(self, method: str, path: str, body: dict | None = None, *,
+                             timeout: float = 20.0) -> dict:
+        """One call on the whole-server arbiter routes with the watcher's own key. Raises
+        ObservationRefused naming the status (404: a server without `/api/arbiter`; 409: not
+        now) and carrying the reply body."""
+        try:
+            reply = self._client().request(
+                method, self.base_url.rstrip("/") + path, timeout=timeout,
+                **({"json": {k: v for k, v in body.items() if v is not None}}
+                   if body is not None else {}))
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}", restarting=_connection_lost(exc),
+                                     timed_out=_timed_out(exc)) from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{path}: reply was not an object")
+        return parsed
+
+    def get_arbiter_wanted(self) -> dict:
+        """`{max_running, model, wanted: [...]}` across every project (GRPH-3427)."""
+        return self._arbiter_server_call("GET", ARBITER_WANTED_PATH)
+
+    def post_arbiter_start(self, *, question: str, question_version: str, machine: str = "",
+                           model: str = "", harness: str = "") -> dict:
+        """Ask to start one arbiter child: the server records the start and makes the seat and
+        the child's key in one transaction (GRPH-3427). A 409 is "not now"."""
+        return self._arbiter_server_call("POST", ARBITER_STARTS_PATH, {
+            "question": question, "question_version": question_version,
+            "machine": machine or None, "model": model or None, "harness": harness or None})
+
+    def post_arbiter_server_try(self, *, wait: str, model: str, ended: str, detail: str = "",
+                                question_version: str = "", harness: str = "",
+                                seat: str = "") -> dict:
+        """What `post_arbiter_try` does, by question id and not by project."""
+        return self._arbiter_server_call("POST", ARBITER_SERVER_TRIES_PATH, {
+            "wait": wait, "model": model, "harness": harness, "ended": ended, "detail": detail,
+            "question_version": question_version, "seat": seat})
+
+    def put_arbiter_watcher(self, *, machine: str, model: str = "",
+                            check_every_seconds: int = 0) -> dict:
+        """The watcher reports it is running: machine, model and interval."""
+        return self._arbiter_server_call("PUT", ARBITER_WATCHER_PATH, {
+            "machine": machine, "model": model or None,
+            "check_every_seconds": check_every_seconds or None})
+
     def post_gitlab_token(self, *, agent_id: str, drain: str = "", scope: str = "",
                           host: str, host_id: str | None = None,
                           timeout: float = 15.0) -> dict:
@@ -1652,7 +1711,8 @@ class Graphban:
               strict: bool = False) -> dict | None:
         if (path not in ALLOWED_PATHS and not _is_bench_request_act(path)
                 and not _is_review_seat_key_mint(path, payload)
-                and not _is_arbiter_key_mint(path, payload) and not _is_arbiter_try(path)):
+                and not _is_arbiter_key_mint(path, payload) and not _is_arbiter_try(path)
+                and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "
                 "A REST surface on a credential with authority is widened deliberately or "
