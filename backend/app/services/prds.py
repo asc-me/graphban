@@ -8505,13 +8505,14 @@ def names_singular(table: str) -> str:
     return table[:-1] if table.endswith("s") else table
 
 
-def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
+def _table_model_file(described: list[tuple[str, str]], table: str, edges=None) -> str:
     """The model file that defines `table`'s model, or "" when the graph cannot say.
 
     A model file whose entry names the table (`projects`) or its singular (`project`) is
-    it. Otherwise the models package's own module (`models/__init__.py`, `models.py`),
-    when there is exactly one: a model kept in a sibling module (`models/drain.py`) is one
-    whose entry says so.
+    it. When no entry names the table, the file whose `owns` edge defines the class
+    (`Knowledge` for `knowledges`, `ProjectLink` for `project_links`) is it: the class
+    name is matched case-insensitively against `_edge_symbols`. Otherwise the models
+    package's own module (`models/__init__.py`, `models.py`), when there is exactly one.
     """
     models = _one_per_package(p for p, _e in described if _is_model_path(p))
     names = {table, table[:-1] if table.endswith("s") else table}
@@ -8522,14 +8523,17 @@ def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
         return naming[0]
     if naming:
         return ""
-    # The file that defines the model's class, when its entry names it (`models/knowledge.py`
-    # for `Knowledge`), beats the package's `__init__.py`: the model may live in any file.
-    cls = "".join(w.capitalize() for w in names_singular(table).split("_"))
-    defining = _one_per_package((p for p, entry in described
-                                 if _is_model_path(p) and _whole_token(entry, cls)),
-                                among=models)
+    # GRPH-3597. The code map's entry text is the map saying where the table is. When it
+    # does not, the file that defines the class is the `owns` edge, not that entry.
+    cls = "".join(w.capitalize() for w in names_singular(table).split("_")).lower()
+    defining = _one_per_package(
+        (file for file, name in _edge_symbols(edges)
+         if _is_model_path(file) and "." not in name and name.lower() == cls),
+        among=models)
     if len(defining) == 1:
         return defining[0]
+    if defining:
+        return ""
     package = [p for p in models
                if p.rsplit("/", 1)[-1] == "__init__.py" or _node_stem(p) == "models"]
     return package[0] if len(package) == 1 else ""
@@ -8745,7 +8749,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                                     "for this model file names it")
                         continue
                     tables = _migration_tables(described, low)
-                    homes = {t: _table_model_file(described, t) for t in tables}
+                    homes = {t: _table_model_file(described, t, edges) for t in tables}
                     if len(tables) == 1 and all(homes.values()):
                         # GRPH-2514. A file-only graph: no member node and no model entry
                         # names the field, but a migration's entry says which table holds
