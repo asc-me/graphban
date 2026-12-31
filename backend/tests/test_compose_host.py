@@ -296,3 +296,45 @@ def test_compose_forwards_every_vapid_setting_to_the_api():
     for f in fields:
         assert f.upper() in env, f"{f.upper()} is not forwarded in api.environment"
         assert f"${{{f.upper()}:-" in env[f.upper()]
+
+
+def test_unit_keeps_a_running_deploy_alive_when_the_helper_exits():
+    unit = (pathlib.Path(__file__).resolve().parents[2] / "scripts"
+            / "graphban-compose-host.service").read_text()
+    assert "KillMode=process" in unit
+
+
+def test_slow_fetch_does_not_time_out_apply_and_a_hung_up_client_does_not_stop_listen(
+        tmp_path, monkeypatch):
+    from app.services import instance_update as iu
+    sock = tmp_path / "s" / "apply.sock"
+    started = []
+
+    def slow_apply(repo, dest, tag, **kw):
+        time.sleep(0.4)  # stands in for a fetch slower than the client's patience
+        started.append(tag)
+        return {"ok": True, "started": True, "tag": tag}
+
+    real_handle = ch.handle
+    monkeypatch.setattr(ch, "handle", lambda msg, **kw: real_handle(msg, apply=slow_apply, **kw))
+    t = threading.Thread(target=ch.listen, args=(sock, tmp_path, tmp_path / "box"), daemon=True)
+    t.start()
+    for _ in range(200):
+        if sock.exists():
+            try:
+                with socket.socket(socket.AF_UNIX) as probe:
+                    probe.connect(str(sock))
+                break
+            except OSError:
+                pass
+        time.sleep(0.02)
+    # a client that hangs up before the reply (this also triggers one apply)
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(str(sock))
+        s.sendall(b'{"op": "apply", "tag": "2026.12.1"}\n')
+    time.sleep(0.8)
+    # listen still answers, and a slow apply through talk() is not a refusal
+    monkeypatch.setattr(iu, "_APPLY_TIMEOUT", 5.0)
+    got = iu.talk({"op": "apply", "tag": "2026.12.2"}, str(sock), timeout=iu._APPLY_TIMEOUT)
+    assert got["ok"] is True
+    assert started == ["2026.12.1", "2026.12.2"]

@@ -54,6 +54,7 @@ def test_linux_installs_the_shipped_systemd_user_unit_pointed_at_this_install(ho
     assert exec_line.split("=", 1)[1].split()[1] == str(home / "src" / "scripts" / "graphban_compose_host.py")
     assert "Environment=PATH=/opt/homebrew/bin:/usr/bin:/bin" in text, "deploy.sh finds docker/git"
     assert "WantedBy=default.target" in text, "a user unit"
+    assert "KillMode=process" in text, "a helper exit must not kill a running deploy.sh"
     assert ["systemctl", "--user", "enable", "--now", server_mod.HELPER_UNIT] in calls
     assert stat.S_IMODE((home / "apply").stat().st_mode) == 0o700
     assert state.startswith("running")
