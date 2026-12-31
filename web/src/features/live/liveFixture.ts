@@ -203,13 +203,39 @@ export const LIVE_FIXTURE_ROOMS: LiveRooms = {
 };
 
 const ALERTS: AlertsFeed = {
-  unread: 1,
-  alerts: [{
-    id: "al1", kind: "response_needed", project: "web", project_tag: "WEB",
-    title: "Which sign-in provider should the console use?", impact: "blocks",
-    question: "Which sign-in provider should the console use?", body: "", wait: "WEB-W1",
-    ticket: "WEB-201", prd: "WEB-P1", asked_by: "builder-3", created_at: SERVED_AT, read: false,
-  }],
+  unread: 3,
+  alerts: [
+    {
+      id: "al1", kind: "response_needed", project: "web", project_tag: "WEB",
+      title: "Which sign-in provider should the console use?", impact: "blocks",
+      question: "Which sign-in provider should the console use?",
+      body: "build.choice · builder-3 could not clear it: the choice is yours",
+      wait: "WEB-W1", ticket: "WEB-201", prd: "WEB-P1", asked_by: "builder-3",
+      stage: "build", recommendation: null, created_at: SERVED_AT, read: false,
+    },
+    {
+      id: "al2", kind: "response_needed", project: "core", project_tag: "CORE",
+      title: "Keep the 30-day retention window?", impact: "question",
+      question: "Keep the 30-day retention window?",
+      body: "spec.choice · spec-1 raised it: only a person can decide",
+      wait: "CORE-W1", ticket: "CORE-101", prd: "CORE-P2", asked_by: "spec-1",
+      stage: "spec",
+      recommendation: {
+        text: "Keep 30 days and document the exception.",
+        reason: "The spec already sets the window.",
+        source: "asker",
+      },
+      created_at: SERVED_AT, read: false,
+    },
+    {
+      id: "al3", kind: "response_needed", project: "ops", project_tag: "OPS",
+      title: "Rotate the runner images now?", impact: "question",
+      question: "Rotate the runner images now?",
+      body: "build.choice · builder-4 raised it: the choice is yours",
+      wait: "OPS-W1", ticket: "OPS-301", prd: null, asked_by: "builder-4",
+      stage: "build", recommendation: null, created_at: SERVED_AT, read: false,
+    },
+  ],
 };
 
 const FEED: LiveFeed = {
