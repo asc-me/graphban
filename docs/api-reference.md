@@ -934,6 +934,31 @@ is sent.
 
 See [MCP tools](mcp.md) for the tool catalog.
 
+### `search_items` `changed_since` (GRPH-3509)
+
+Not in the tool's advertised schema; a drain sends it. `changed_since` is the `marker` from the
+last answer, `""` the first time. The scope is whatever the other filters match, plus the item
+ids in `watch` (at most 1000, this project's only), whatever their status. `watch` needs
+`changed_since`, and neither goes with `hold`.
+
+The answer is never paged (`limit` and `offset` do not apply), and it is not cut at the
+10,000-match cap the ordinary search uses. `total` counts every row of the scope.
+`has_more` is false only then. A caller must not keep a board from an answer whose
+`has_more` is not false: the marker does not cover the rows left out, so a later edit
+to one of them would come back as nothing changed.
+
+| Field | Meaning |
+| --- | --- |
+| `results` | Only the rows that changed or arrived, with their `version`. |
+| `removed` | Ids that have left the scope. |
+| `order` | Every id in the scope, in drag order. Omitted when unchanged since the marker. |
+| `total` | Rows in the whole scope. |
+| `marker` | Send it next time. |
+| `reset` | Present when the marker was not used, and `results` is then the whole scope: `first`, `unknown`, `expired` (over an hour old) or `scope` (made for other filters or another key). |
+
+Changes are found by comparing each item's `version`, so a lapsed lease or a linked item's
+status change is reported although nothing was written to the item.
+
 ## Public (unauthenticated)
 
 | Method | Path | Purpose |
@@ -1100,6 +1125,7 @@ is not `search_docs`. The search box on that page reads `GET /api/specs/search`,
 | POST | `/api/specs/{slug}/security-review` | JWT (write) | Record a security review (GRPH-3470): `project_id`, `commit`, `sound` and `not_checked`. 422 when either list is missing or empty or the commit is empty (a review always says what was not checked); 404 for an unknown slug. Records the review against the spec's newest version; makes no new version |
 | GET | `/api/specs/{slug}/security-review/findings/{finding_id}/details` | JWT (write) | The details of one finding (GRPH-3471). 403 for a read-only member. The section itself lists each finding's `summary`, `severity` and `item_id`, and carries `details` only for people who can write |
 | POST | `/api/specs/{slug}/security-review/findings/{finding_id}/file` | JWT (write) | File a finding that was not filed automatically as a fix on the maintenance line (GRPH-3471). The ticket carries the summary, never the details. Critical and high findings are filed when the review is recorded (`findings` on the POST: `severity`, `summary`, `details`); the same finding recorded again files nothing new |
+| POST | `/api/specs/{slug}/security-review/findings/{finding_id}/state` | JWT (write) | End a finding (GRPH-3472): `project_id`, `state` (`fixed` with `item_id`, `corrected`, or `accepted` with `reason` and `until`). Accepting is for the project owner or an admin only (403 otherwise, and 403 for an agent); a critical or high finding's `until` is at most 90 days away (422). An accepted risk reads as `open` again after `until`. The POST record also takes `model`, `independent`, `not_true` (quoted statements with `item_id`) and `decisions`; findings take `spec_part`, `confirmation` (test, reading, not confirmed) and `recommendation`. The section adds `changed_sections` when the reviewed version is not the newest |
 | GET | `/api/specs/documents/{doc_id}` | JWT (read) | With `project_id`: one reference document or system-spec idea for the reader (GRPH-2998, GRPH-3257). `id`, `kind` (`reference` or `system_spec`), `title`, `version`, `content_hash`, `created_by`, `body_state` and `body`, the row's `sections` (`heading`, `text`), and `history`: every version of that title or slug, oldest first, each with `id`, `version`, `content_hash`, `created_by` and `current` (true on the newest). A system spec also carries `slug` and `version_state` on the row, and `version_state` and `prd_id` on each history entry: `version_state` is `idea`, `draft`, `approved`, `live` or `superseded`. `body` is the text only when it hashes to the row (`stored`); for `pending` and `unreadable` it is null, never an empty string, and `sections` still carries what the row holds. A version accepted as built also carries `accepted_by` and `accepted_commit`, plus `relayed_by` when an agent relayed the acceptance (GRPH-3269); omitted on every other row. Read-only. 404 for an id that is not a reference document or idea of this project: another project's document, a contract (read through its link) or the preamble |
 | GET | `/api/specs/design-sets/{set_id}` | JWT (read) | Set constraints body and acceptance, plus each screen's prompt state (`none` / `compiled` / `accepted` / `stale`) and why a compile is refused |
 | POST | `/api/specs/design-sets/{set_id}/accept-constraints` | JWT (write) | Accept the stored constraints hash as the person in this session. A later constraints put clears it |
