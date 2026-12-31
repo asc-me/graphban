@@ -1332,7 +1332,7 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 ref: str, out: pathlib.Path, fetch: bool, api_only: bool,
                 dry_run: bool, git_run=None, pack=pack_release, gh_run=gh,
                 scan=scan_release_tree, items=server_item_states,
-                lock_now=time.time) -> int:
+                lock_now=time.time, record=None) -> int:
     """Tag + pack + GitHub Release. Does not merge and does not apply."""
     run = git_run or git
     if fetch:
@@ -1395,7 +1395,8 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
         return _publish_ruled(repo, version, ref=ref, sha=sha, short=short, want=want,
                               tarball=tarball, out=out, existing=existing, rules=rules,
                               where=where, api_only=api_only, dry_run=dry_run, run=run,
-                              pack=pack, gh_run=gh_run, scan=scan, items=items)
+                              pack=pack, gh_run=gh_run, scan=scan, items=items,
+                              record=record)
     finally:
         if mine:
             release_lock(repo, mine, git_run=run)
@@ -1404,7 +1405,7 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
 def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, short: str,
                    want: str, tarball: pathlib.Path, out: pathlib.Path, existing,
                    rules: dict[str, bool], where: str, api_only: bool, dry_run: bool,
-                   run, pack, gh_run, scan, items) -> int:
+                   run, pack, gh_run, scan, items, record=None) -> int:
     """`cmd_publish` under the release lock: the remaining rules, then pack and release.
 
     The tag check runs here, not before the lock, so two sessions cannot both see the tag
@@ -1512,7 +1513,7 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
         print(f"published {version} at {short} as a Beta pre-release")
 
     # Published from here: a record that fails must not undo or fail it (GRPH-3489).
-    record_published(repo, version, sha, git_run=run)
+    record_published(repo, version, sha, git_run=run, record=record)
     check = gh_run(["release", "view", version,
                     "--json", "tagName,assets,isDraft,isPrerelease"])
     body = _gh_json(check) if check.returncode == 0 else None

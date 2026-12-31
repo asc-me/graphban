@@ -22,6 +22,7 @@ python3 scripts/graphban_release.py record fleet-v0.3.1rc1
 
 `fleet-bump` and `cli-bump` print that command. `record` takes the previous tag of
 the same family (box, fleet, or CLI) and refuses a tag of no known family.
+A later `record` uses the tagged commit's date as `published_at`.
 
 A Beta cut is the tag `cli-vX.Y.ZrcN` or `fleet-vX.Y.ZrcN`, and pyproject carries that
 rc version. Bump to the rc with the script, never by hand (GRPH-2663):
@@ -113,7 +114,8 @@ commit on record reads `unknown`, never unreleased or released by a guess.
 
 If recording fails the release stays published. The command prints a warning and
 `python3 scripts/graphban_release.py record <version>` to run it again; repeating a record for the
-same version never makes a second release.
+same version never makes a second release. A later `record` uses the tagged commit's date as
+`published_at`.
 
 Another project's release tool uses the same call. The caller sends the commit list, so a private
 repository or a Graphban server with no access to it still records correctly:
