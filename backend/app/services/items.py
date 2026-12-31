@@ -3611,16 +3611,33 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
     return _close_resolved(db, item, resolution, defer)
 
 
-def _last_build_outcome(evidence) -> str:
-    """The outcome of the newest `gbfleet: build outcome: <x>` note, else ''."""
+def _outcome_branch(detail: str) -> str:
+    """The branch a build-outcome note names: its first backticked token, else ''.
+
+    `_build_outcome_receipt` puts the branch there for every outcome. A later
+    backticked token is a short sha, not another branch."""
+    found = re.search(r"`([^`\s]+)`", detail)
+    return found.group(1) if found else ""
+
+
+def _last_build_outcome(evidence, branch: str | None = None) -> str:
+    """The outcome of the newest `gbfleet: build outcome: <x>` note, else ''.
+
+    Pass `branch` to keep only the notes that name it. A `nothing` recorded for an
+    older branch does not say the branch the item holds now is empty (GRPH-3548).
+    """
     from app.services.fleet import BUILD_OUTCOME_MARKER
+    want = (branch or "").strip()
     out = ""
     for e in (evidence or []):
         if not isinstance(e, dict):
             continue
         detail = str(e.get("detail") or "").strip()
-        if detail.startswith(BUILD_OUTCOME_MARKER):
-            out = (detail[len(BUILD_OUTCOME_MARKER):].split() or [""])[0].strip(":;,.")
+        if not detail.startswith(BUILD_OUTCOME_MARKER):
+            continue
+        if want and _outcome_branch(detail) != want:
+            continue
+        out = (detail[len(BUILD_OUTCOME_MARKER):].split() or [""])[0].strip(":;,.")
     return out
 
 
@@ -6390,6 +6407,11 @@ def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[lis
     if not db.scalar(select(CodeNode.id).where(CodeNode.project_id.in_(projects)).limit(1)):
         return [], False
     if not shared or not dependent.branch or blocker.branch:
+        return [], True
+    # A branch whose newest recorded build outcome for THAT branch is `nothing` holds no
+    # file; one with work, or with no outcome recorded for it, still does (GRPH-3548).
+    # A `nothing` for an older branch is not an outcome for the branch held now.
+    if _last_build_outcome(dependent.evidence, dependent.branch) == "nothing":
         return [], True
     # A touchpoint names a file, a directory (`dir/`) or a symbol (`file::name`), and the code
     # map holds files and symbols (GRPH-2973). A directory is on the base when anything under
