@@ -959,8 +959,18 @@ def feed(db: Session, project_id: str, user: User | None = None) -> dict:
         counts["all"] += 1
     # Only Response Needed is waiting on a person; Checking context is an agent still looking.
     on_person = sum(r.get("question_state") == waits_svc.RESPONSE_NEEDED for r in rows)
+    # GRPH-3433: why no recommendation is coming while the arbiter is on for the project.
+    try:
+        from app.models import Project
+        from app.services import arbiter_status
+
+        no_arbiter = arbiter_status.not_coming(db, db.get(Project, project_id), now)
+    except Exception:  # noqa: BLE001 — the field must not hide the rows
+        logger.warning("triage arbiter state failed", exc_info=True)
+        db.rollback()
+        no_arbiter = None
     return {"rows": rows, "counts": counts, "failed_sources": failed,
-            "waiting_on_person": on_person}
+            "waiting_on_person": on_person, "arbiter_not_coming": no_arbiter}
 
 
 def _needs_you_count(db: Session, project_id: str, now) -> int:

@@ -637,8 +637,9 @@ def wanted_rows(db: Session, project_ids: list[str]) -> list[tuple[Item, dict]]:
 
     if not project_ids:
         return []
-    for pid in project_ids:
-        arbiter_starts.settle(db, project_id=pid)
+    # One statement however many projects; settling every project's stale starts is what each
+    # of them would have done (GRPH-3433).
+    arbiter_starts.settle(db, project_id=project_ids[0] if len(project_ids) == 1 else None)
     running = {(q, v) for q, v in db.execute(select(
         ArbiterStart.question_id, ArbiterStart.question_version).where(
         ArbiterStart.project_id.in_(project_ids), ArbiterStart.open_slot.is_not(None)))}
@@ -1153,7 +1154,14 @@ def _empty_kind(kind: str) -> dict:
 
 
 def summary(db: Session, project_id: str) -> dict:
-    """Per question kind, what was done with the arbiter's recommendations in `project_id`.
+    """The agreement numbers of one project; see `summary_many`."""
+    return summary_many(db, [project_id])[project_id]
+
+
+def summary_many(db: Session, project_ids: list[str]) -> dict[str, dict]:
+    """`summary` for several projects in two statements (GRPH-3433), keyed by project id.
+
+    Per question kind, what was done with the arbiter's recommendations in `project_id`.
 
     - `recommendations`: `recommend` rows on any version; `declined`: `decline` rows, which
       never get an outcome and are counted only there.
@@ -1173,13 +1181,18 @@ def summary(db: Session, project_id: str) -> dict:
     Every kind in `waits.QUESTION_KINDS` is listed; one with no recommendations reads zeros
     and `agreement` None. Two statements: the rulings, then their questions.
     """
-    from statistics import median
-
-    rows = db.scalars(select(Ruling).where(Ruling.project_id == project_id)
-                      .order_by(Ruling.id)).all()
-    ids = sorted({r.item_id for r in rows})
+    all_rows = db.scalars(select(Ruling).where(Ruling.project_id.in_(project_ids))
+                          .order_by(Ruling.id)).all() if project_ids else []
+    ids = sorted({r.item_id for r in all_rows})
     items = {it.id: it for it in db.scalars(select(Item).where(Item.id.in_(ids))).all()} \
         if ids else {}
+    return {pid: _summary_of(pid, [r for r in all_rows if r.project_id == pid], items)
+            for pid in project_ids}
+
+
+def _summary_of(project_id: str, rows: list, items: dict) -> dict:
+    from statistics import median
+
     kinds = {k: _empty_kind(k) for k in waits_svc.QUESTION_KINDS}
     waits: dict[str, list[float]] = {k: [] for k in kinds}
     for r in rows:

@@ -84,6 +84,8 @@ see the switch. An API key cannot turn it on or off: that call is refused by
 `project.arbiter_person_only`. A recommendation is made only while a `gbfleet until --on
 ruling-wanted --project <id>` watcher is running for the project ([fleet.md](fleet.md)).
 
+**Why no recommendation is coming.** While the arbiter is on for the project but no machine can make one, the feed (`GET /api/projects/{id}/triage`) carries `arbiter_not_coming`: `{state, text, resume_at}` with `state` `not_set_up` (no machine has reported), `not_checking_in` (none has checked in for three of its own intervals) or `paused` (the model is out of quota or signed out; `resume_at` is when it tries again). It is `null` while the arbiter is off for the project or a machine is running, and it never names a machine. The Arbiter page reads the full picture at `GET /api/settings/arbiter/status` ([api-reference.md](api-reference.md)).
+
 **What it does.** When the answering child finds no session, PRD, memory or earlier decision
 that settles a question, the question is handed to you, and you are alerted at that moment as
 before. Only then is an arbiter started for it, on a key limited to that one question. The
