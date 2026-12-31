@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { expect } from "@playwright/test";
 
 import { test } from "./harness-test";
+import { fetchHeaders } from "./harness-test";
 import { screenshotTargets, shoot } from "./live-floor/shoot";
 import { LAYOUT_ORIGIN } from "./ports";
 
@@ -58,6 +59,436 @@ test("writes one screenshot of the fixture at 1568px and one at 800px", async ({
   expect(readdirSync(out).sort()).toEqual(["live-1568.png", "live-800.png"]);
   // A PNG's width is the four bytes at offset 16.
   expect(paths.map((p) => readFileSync(p).readUInt32BE(16))).toEqual([1568, 800]);
+});
+
+test("no pill covers its station's name, agent count or another pill, at 380px and full room width", async ({ page }) => {
+  const measure = async () => {
+    const result = await page.evaluate(() => {
+      const hits = (a: DOMRect, b: DOMRect) =>
+        a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const problems: string[] = [];
+      let stations = 0;
+      let pills = 0;
+      for (const room of document.querySelectorAll<HTMLElement>('[data-testid="live-room"]')) {
+        for (const station of room.querySelectorAll<HTMLElement>('[data-testid="station"]')) {
+          stations += 1;
+          const name = station.querySelector<HTMLElement>('[data-testid="station-name"]')!.getBoundingClientRect();
+          const agents = station.querySelector<HTMLElement>('[data-testid="station-agents"]')!.getBoundingClientRect();
+          const list = [...station.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')].map((el) => ({
+            id: el.getAttribute("data-ticket") ?? "?",
+            box: el.getBoundingClientRect(),
+          }));
+          pills += list.length;
+          for (const p of list) {
+            if (hits(p.box, name)) problems.push(`${p.id} covers the name of ${station.getAttribute("data-stage")}`);
+            if (hits(p.box, agents)) problems.push(`${p.id} covers the agent count of ${station.getAttribute("data-stage")}`);
+          }
+          for (let i = 0; i < list.length; i += 1) {
+            for (let j = i + 1; j < list.length; j += 1) {
+              if (hits(list[i]!.box, list[j]!.box)) problems.push(`${list[i]!.id} overlaps ${list[j]!.id}`);
+            }
+          }
+        }
+      }
+      return { problems, stations, pills };
+    });
+    expect(result.problems).toEqual([]);
+    expect(result.stations).toBeGreaterThan(0);
+    expect(result.pills).toBeGreaterThan(0);
+  };
+
+  for (const width of [420, 1568]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+    const widths = await page.getByTestId("live-room").evaluateAll((els) =>
+      els.map((el) => el.getBoundingClientRect().width),
+    );
+    const card = widths.reduce((a, b) => Math.min(a, b));
+    expect(card).toBeGreaterThanOrEqual(380);
+    await measure();
+  }
+
+  // Full room width: open the first room alone.
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await measure();
+});
+
+test("no text inside a pill crosses its rounded outline at 380px and full room width", async ({ page }) => {
+  const measure = async () => {
+    const result = await page.evaluate(() => {
+      const insideRounded = (
+        x: number,
+        y: number,
+        left: number,
+        top: number,
+        right: number,
+        bottom: number,
+        radii: { tl: number; tr: number; br: number; bl: number },
+      ) => {
+        if (x < left || x > right || y < top || y > bottom) return false;
+        const inCorner = (cx: number, cy: number, r: number, xMin: number, xMax: number, yMin: number, yMax: number) => {
+          if (x < xMin || x > xMax || y < yMin || y > yMax) return true;
+          return (x - cx) ** 2 + (y - cy) ** 2 <= r ** 2 + 0.01;
+        };
+        return (
+          inCorner(left + radii.tl, top + radii.tl, radii.tl, left, left + radii.tl, top, top + radii.tl) &&
+          inCorner(right - radii.tr, top + radii.tr, radii.tr, right - radii.tr, right, top, top + radii.tr) &&
+          inCorner(right - radii.br, bottom - radii.br, radii.br, right - radii.br, right, bottom - radii.br, bottom) &&
+          inCorner(left + radii.bl, bottom - radii.bl, radii.bl, left, left + radii.bl, bottom - radii.bl, bottom)
+        );
+      };
+      const parseRadius = (value: string, size: number) => {
+        const n = Number.parseFloat(value);
+        return Number.isFinite(n) ? Math.min(n, size / 2) : 0;
+      };
+      const problems: string[] = [];
+      let pills = 0;
+      let reviewPills = 0;
+      for (const pill of document.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+        pills += 1;
+        if (pill.closest<HTMLElement>('[data-testid="station"]')?.getAttribute("data-stage") === "review") reviewPills += 1;
+        const id = pill.getAttribute("data-ticket") ?? "?";
+        const r = pill.getBoundingClientRect();
+        const cs = getComputedStyle(pill);
+        const border = parseFloat(cs.borderTopWidth) || 0;
+        const left = r.left + border;
+        const top = r.top + border;
+        const right = r.right - border;
+        const bottom = r.bottom - border;
+        const width = right - left;
+        const height = bottom - top;
+        const inset = (value: string, size: number) => Math.max(0, parseRadius(value, size) - border);
+        const radii = {
+          tl: inset(cs.borderTopLeftRadius, Math.min(width, height)),
+          tr: inset(cs.borderTopRightRadius, Math.min(width, height)),
+          br: inset(cs.borderBottomRightRadius, Math.min(width, height)),
+          bl: inset(cs.borderBottomLeftRadius, Math.min(width, height)),
+        };
+        const walker = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT);
+        let node: Node | null;
+        while ((node = walker.nextNode())) {
+          const text = node.nodeValue?.trim() ?? "";
+          const parent = node.parentElement;
+          if (!text || !parent) continue;
+          if (parent.closest('[data-testid="ticket-status"], .sr-only')) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const tr of range.getClientRects()) {
+            if (tr.width <= 0 || tr.height <= 0) continue;
+            for (const [x, y] of [
+              [tr.left, tr.top],
+              [tr.right, tr.top],
+              [tr.right, tr.bottom],
+              [tr.left, tr.bottom],
+            ] as const) {
+              if (!insideRounded(x, y, left, top, right, bottom, radii)) {
+                problems.push(`${id}: "${text}" crosses the pill outline`);
+                break;
+              }
+            }
+          }
+        }
+      }
+      return { problems, pills, reviewPills };
+    });
+    expect(result.problems).toEqual([]);
+    expect(result.pills).toBeGreaterThan(0);
+    expect(result.reviewPills).toBeGreaterThan(0);
+  };
+
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+  const widths = await page.getByTestId("live-room").evaluateAll((els) =>
+    els.map((el) => el.getBoundingClientRect().width),
+  );
+  expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
+  await measure();
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await measure();
+});
+
+test("a pill with a face and a nine-character id is one line tall at 380px and full room width", async ({ page }) => {
+  const measure = async () => {
+    const count = page.locator('[data-testid="room-ticket"][data-ticket="CORE-1030"]').getByTestId("ticket-chip-bounces");
+    await expect(count).toBeVisible();
+    await expect(count).toHaveText("↺2 bounces");
+    await page.evaluate(() => document.fonts.ready);
+    const result = await page.evaluate(() => {
+      const problems: string[] = [];
+      let measured = 0;
+      for (const pill of document.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+        const stage = pill.closest<HTMLElement>('[data-testid="station"]')?.getAttribute("data-stage");
+        if (stage === "review") continue;
+        const idEl = pill.querySelector<HTMLElement>('[data-testid="ticket-chip-id"]');
+        const face = pill.querySelector<HTMLElement>('[data-testid="agent-face"]');
+        const id = idEl?.textContent?.trim() ?? "";
+        if (!idEl || !face || id.length !== 9) continue;
+        measured += 1;
+        const pr = pill.getBoundingClientRect();
+        const ir = idEl.getBoundingClientRect();
+        const fr = face.getBoundingClientRect();
+        const cs = getComputedStyle(pill);
+        const oneLine =
+          Math.max(ir.height, fr.height) +
+          parseFloat(cs.paddingTop) +
+          parseFloat(cs.paddingBottom) +
+          parseFloat(cs.borderTopWidth) +
+          parseFloat(cs.borderBottomWidth) +
+          2;
+        if (pr.height > oneLine) problems.push(`${id}: ${pr.height.toFixed(1)}px tall, one line is ${oneLine.toFixed(1)}px`);
+        const idCenter = (ir.top + ir.bottom) / 2;
+        if (Math.abs(idCenter - (fr.top + fr.bottom) / 2) > 2) {
+          problems.push(`${id}: face and id are not on one line`);
+        }
+        const bounces = pill.querySelector('[data-testid="ticket-chip-bounces"]')?.getBoundingClientRect();
+        if (bounces && (bounces.left < ir.right || Math.abs(idCenter - (bounces.top + bounces.bottom) / 2) > 2)) {
+          problems.push(`${id}: bounce count is not beside the id`);
+        }
+      }
+      return { problems, measured };
+    });
+    expect(result.problems).toEqual([]);
+    expect(result.measured).toBeGreaterThan(0);
+  };
+
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+  await measure();
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await measure();
+});
+
+test("each pill row is centred in its station at 380px and full room width", async ({ page }) => {
+  const measure = async () => {
+    const result = await page.evaluate(() => {
+      const problems: string[] = [];
+      let rows = 0;
+      for (const station of document.querySelectorAll<HTMLElement>('[data-testid="station"]')) {
+        const stage = station.getAttribute("data-stage") ?? "?";
+        const items = [
+          ...station.querySelectorAll<HTMLElement>(
+            '[data-testid="room-ticket"], [data-testid="station-more"]',
+          ),
+        ];
+        if (items.length === 0) continue;
+        const groups = new Map<number, HTMLElement[]>();
+        for (const el of items) {
+          const top = Math.round(el.getBoundingClientRect().top);
+          const key = [...groups.keys()].find((k) => Math.abs(k - top) <= 2) ?? top;
+          groups.set(key, [...(groups.get(key) ?? []), el]);
+        }
+        const sr = station.getBoundingClientRect();
+        for (const group of groups.values()) {
+          rows += 1;
+          const left = Math.min(...group.map((el) => el.getBoundingClientRect().left));
+          const right = Math.max(...group.map((el) => el.getBoundingClientRect().right));
+          const leftGap = left - sr.left;
+          const rightGap = sr.right - right;
+          const ids = group
+            .map((el) => el.getAttribute("data-ticket") ?? el.textContent?.trim() ?? "?")
+            .join(",");
+          // A left-aligned row leaves the free space on the right. Centred, the two gaps match.
+          if (rightGap - leftGap > 4) {
+            problems.push(
+              `${stage} ${ids}: left gap ${leftGap.toFixed(1)}px, right gap ${rightGap.toFixed(1)}px`,
+            );
+          }
+        }
+      }
+      return { problems, rows };
+    });
+    expect(result.problems).toEqual([]);
+    expect(result.rows).toBeGreaterThan(0);
+  };
+
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+  await measure();
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await measure();
+});
+
+test("a pill's state word is visible on keyboard focus", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const pill = page.getByTestId("live-room").nth(2).getByTestId("room-ticket").first();
+  await pill.waitFor({ timeout: 120_000 });
+  await pill.focus();
+  const word = pill.getByTestId("ticket-status");
+  await expect(word).toBeVisible();
+  const box = await word.boundingBox();
+  expect(box?.width ?? 0).toBeGreaterThan(4);
+  expect(box?.height ?? 0).toBeGreaterThan(4);
+});
+
+for (const missing of [false, true]) {
+  const label = missing ? "Done not reported" : "Done 4";
+  test(`${label} clears Learn and its pills on the 380px Core card`, async ({ page }) => {
+    await page.setViewportSize({ width: 420, height: 900 });
+    if (missing) {
+      // The fixture serves reads in memory. Omit the field before the app reads Core.
+      await page.route("**/liveFixture.ts*", async (route) => {
+        const response = await route.fetch({ headers: fetchHeaders(route.request().headers()) });
+        const source = await response.text();
+        await route.fulfill({ response, body: `${source}\ndelete CORE.board.done_today;` });
+      });
+    }
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const core = page.locator('[data-testid="live-room"][data-project="core"]');
+    await expect(core.getByTestId("walkway-done")).toHaveText(`◀ ${label}`);
+    await page.evaluate(() => document.fonts.ready);
+    const bounds = await core.evaluate((room) => {
+      const learn = room.querySelector('[data-testid="station"][data-stage="learn"]')!;
+      const done = room.querySelector('[data-testid="walkway-done"]')!;
+      return {
+        width: room.getBoundingClientRect().width,
+        right: done.getBoundingClientRect().right,
+        learn: learn.getBoundingClientRect().left,
+        pills: [...learn.querySelectorAll('[data-testid="room-ticket"]')].map(
+          (pill) => pill.getBoundingClientRect().left,
+        ),
+        overflow: done.scrollWidth - done.clientWidth,
+      };
+    });
+    expect(bounds.width).toBe(380);
+    expect(bounds.pills.length).toBeGreaterThan(0);
+    expect.soft(bounds.right).toBeLessThanOrEqual(bounds.learn);
+    for (const left of bounds.pills) expect.soft(bounds.right).toBeLessThanOrEqual(left);
+    expect(bounds.overflow).toBeLessThanOrEqual(0);
+  });
+}
+
+test("the dashed walkway runs from In through all seven stations to Done at 380px and full width", async ({ page }) => {
+  const problems = async () =>
+    page.evaluate(() => {
+      const out: string[] = [];
+      const rooms = [...document.querySelectorAll<HTMLElement>('[data-testid="live-room"]')];
+      for (const room of rooms) {
+        const name = room.getAttribute("data-project") ?? "?";
+        const wrap = room.querySelector<HTMLElement>('[data-testid="stations"] > div');
+        const svg = wrap?.querySelector<SVGSVGElement>('svg[data-testid="walkway-path"]');
+        const path = svg?.querySelector("path");
+        if (!wrap || !svg || !path) {
+          out.push(`${name}: no walkway path`);
+          continue;
+        }
+        const box = svg.getBoundingClientRect();
+        const rect = (stage: string) => {
+          const el = wrap.querySelector<HTMLElement>(`[data-testid="station"][data-stage="${stage}"]`);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          const left = r.left - box.left;
+          const top = r.top - box.top;
+          return { left, right: left + r.width, top, bottom: top + r.height, cy: top + r.height / 2 };
+        };
+        const spec = rect("spec")!;
+        const plan = rect("plan")!;
+        const build = rect("build")!;
+        const review = rect("review")!;
+        const merge = rect("merge")!;
+        const release = rect("release")!;
+        const learn = rect("learn")!;
+        const level = (rows: ReturnType<typeof rect>[], label: string) => {
+          const first = rows[0]!;
+          if (rows.some((s) => Math.abs(s!.top - first.top) > 1 || Math.abs(s!.bottom - first.bottom) > 1)) {
+            out.push(`${name}: ${label} stations are not level`);
+          }
+        };
+        level([spec, plan, build, review], "top row");
+        level([merge, release, learn], "bottom row");
+        const segs = [...(path.getAttribute("d") ?? "").matchAll(/M ([\d.-]+) ([\d.-]+) L ([\d.-]+) ([\d.-]+)/g)].map(
+          (m) => ({ x1: Number(m[1]), y1: Number(m[2]), x2: Number(m[3]), y2: Number(m[4]) }),
+        );
+        const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+        const seg = (ax: number, ay: number, bx: number, by: number) =>
+          segs.some(
+            (s) =>
+              (near(s.x1, ax) && near(s.y1, ay) && near(s.x2, bx) && near(s.y2, by)) ||
+              (near(s.x2, ax) && near(s.y2, ay) && near(s.x1, bx) && near(s.y1, by)),
+          );
+        if (
+          !segs.some(
+            (s) =>
+              (near(s.x1, spec.left) && near(s.y1, spec.cy) && s.x2 <= spec.left + 1) ||
+              (near(s.x2, spec.left) && near(s.y2, spec.cy) && s.x1 <= spec.left + 1),
+          )
+        ) {
+          out.push(`${name}: In does not join Spec`);
+        }
+        if (!seg(spec.right, spec.cy, plan.left, plan.cy)) out.push(`${name}: Spec does not join Plan`);
+        if (!seg(plan.right, plan.cy, build.left, build.cy)) out.push(`${name}: Plan does not join Build`);
+        if (!seg(build.right, build.cy, review.left, review.cy)) out.push(`${name}: Build does not join Review`);
+        const bend = segs.find(
+          (s) =>
+            near(s.x1, s.x2) &&
+            near(s.y1, review.bottom) &&
+            near(s.y2, merge.cy) &&
+            s.x1 >= review.left - 1 &&
+            s.x1 <= review.right + 1,
+        );
+        if (!bend) {
+          out.push(`${name}: Review does not bend down to Merge`);
+        } else if (!seg(bend.x1, merge.cy, merge.right, merge.cy)) {
+          out.push(`${name}: the right bend does not join Merge`);
+        }
+        if (!seg(merge.left, merge.cy, release.right, release.cy)) out.push(`${name}: Merge does not join Release`);
+        if (!seg(release.left, release.cy, learn.right, learn.cy)) out.push(`${name}: Release does not join Learn`);
+        if (
+          !segs.some(
+            (s) =>
+              (near(s.x1, learn.left) && near(s.y1, learn.cy) && s.x2 <= 1) ||
+              (near(s.x2, learn.left) && near(s.y2, learn.cy) && s.x1 <= 1),
+          )
+        ) {
+          out.push(`${name}: Learn does not exit to Done`);
+        }
+        if (!wrap.querySelector('[data-testid="walkway-in"]')) out.push(`${name}: no In label`);
+        if (!wrap.querySelector('[data-testid="walkway-done"]')) out.push(`${name}: no Done label`);
+      }
+      return out;
+    });
+
+  for (const width of [420, 1568]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+    await expect.poll(problems, { timeout: 5_000 }).toEqual([]);
+  }
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await expect.poll(problems, { timeout: 5_000 }).toEqual([]);
 });
 
 test("refuses a folder inside the repo, directly or through a symlink, and writes nothing", async ({ page }) => {

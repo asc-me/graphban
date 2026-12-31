@@ -3,7 +3,7 @@
 One front door — :func:`allow` — used by the login guard, the public feedback
 endpoints, and the hosted per-org agent-call cap. Two backends:
 
-- **In-process** (default): the existing sliding-window limiter in ``services.spam``.
+- **In-process** (default): the sliding-window limiter below (:func:`check_rate`).
   Correct for self-host, a single container, and tests; state is per-process, so caps
   are per-instance.
 - **Redis** (``REDIS_URL`` set): a shared fixed-window counter, so a cap holds across
@@ -16,11 +16,39 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import defaultdict, deque
 
 from app.config import settings
-from app.services import spam
 
 logger = logging.getLogger("graphban.ratelimit")
+
+_WINDOW = 60.0  # seconds
+_hits: dict[str, deque] = defaultdict(deque)
+_SWEEP_EVERY = 1000  # evict emptied keys periodically so _hits can't grow unbounded
+_checks = 0
+
+
+def _sweep_stale(now: float) -> None:
+    """Drop keys whose window has fully expired (AL-44 — keys were never freed)."""
+    for k in [k for k, q in _hits.items() if not q or now - q[-1] > _WINDOW]:
+        del _hits[k]
+
+
+def check_rate(key: str, limit: int) -> bool:
+    """Return True if this call is under the limit for `key` in the last minute."""
+    global _checks
+    now = time.monotonic()
+    _checks += 1
+    if _checks % _SWEEP_EVERY == 0:
+        _sweep_stale(now)
+    q = _hits[key]
+    while q and now - q[0] > _WINDOW:
+        q.popleft()
+    if len(q) >= max(1, limit):
+        return False
+    q.append(now)
+    return True
+
 
 _client = None
 _client_resolved = False
@@ -58,7 +86,7 @@ def allow(key: str, limit: int, window: int = 60) -> bool:
             return _redis_allow(client, key, limit, window)
         except Exception:  # noqa: BLE001 — never let a limiter outage block traffic
             logger.exception("redis rate-limit check failed; falling back to in-process")
-    return spam.check_rate(key, limit)
+    return check_rate(key, limit)
 
 
 #: Handle availability lookups allowed per signed-in user per minute (GRPH-1788). A probe
