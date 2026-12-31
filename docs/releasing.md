@@ -229,3 +229,43 @@ sections in this order.
 Beta tag. The bump is a commit of `Formula/gban.rb` in
 [`asc-me/homebrew-tap`](https://github.com/asc-me/homebrew-tap), after that Stable publish.
 A Beta publish leaves the tap where it is.
+
+## Release notes format (GRPH-3490)
+
+`graphban_release.py notes` and `publish` build the CalVer release body from the **tasks**
+(`GRPH-n` in each landing's title), not from GitHub labels. The Updates page reads this
+format. Under `**Since <previous>**`, in this order, each block present only when it has lines:
+
+```
+**Highlights**
+* fleet 0.18.12 released (#1359)
+* PRD GRPH-P9: Attached boxes (completes this PRD's tasks)
+
+**Since 2026.10.3**
+**PRD GRPH-P9: Attached boxes** (completes this PRD's tasks)
+- #1347 [feature] [ui] Attached box fetches its own notes (GRPH-1344)
+**Fixes**
+- #1348 Fix the summary pill (GRPH-1345)
+**Performance**
+**Other changes**
+- #1359 [fleet 0.18.12] Bump graphban-fleet
+**Security**
+```
+
+- **PRD heading**: one per PRD, with its title, then its changes whatever their type. The
+  parenthesis is `completes this PRD's tasks` when no task of the PRD is left unfinished, else
+  `adds to this PRD's tasks`. A task with a PRD and no type has no type tag.
+- **Fixes**, **Performance**: tasks with no PRD, by type. **Other changes**: every other
+  change with no PRD (features, chores, unknown type, no task, or a task the server does not
+  know). Nothing is dropped and no tag is guessed.
+- A change line is `- #<pr> [<package>] [<type>] [<area>] <title>`; tags are omitted when
+  unknown. Area never decides the group. A pull request with several tasks is listed under
+  each task's own heading.
+- **Highlights** are `* ` lines: package releases (`fleet`, `cli`) and one line per PRD, not
+  one per pull request.
+- If the tasks cannot be read the notes publish as the plain `- ` list, and the command
+  prints `could not read the tasks — <why>` on stderr.
+- **Security**: the command asks the person publishing, on the terminal, whether to list the
+  tasks marked `severity: security` under `**Security**`. Anything but yes, or no terminal to
+  ask (CI), leaves the heading out; those fixes then appear as ordinary changes, unmarked,
+  and the command says on stderr that they were not listed, without naming them.
