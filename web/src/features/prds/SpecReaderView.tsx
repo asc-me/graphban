@@ -33,6 +33,7 @@ import {
   useSpecPreamble,
 } from "@/lib/queries";
 
+import { SpecSecurityReview } from "./SpecSecurityReview";
 import { DiagramTextSlot, diagramBlocks, replaceDiagramText } from "./DiagramTextEditor";
 import { DIAGRAM_TYPES, HOW_IT_WORKS, drawingFamily, listedType, typeRefusal, withTag } from "./diagramTypes";
 
@@ -1068,6 +1069,7 @@ export function ReferenceReaderView() {
             aria-labelledby={spec && blocks.length > 1 ? `diagram-tab-${shownTab}` : undefined}>
             <ReferenceBody key={doc.id} doc={spec && doc.body && blocks.length > 1 ? { ...doc, body: bodyShowingDiagram(doc.body, shownTab) } : doc}
               flowSource={{ projectId: activeId, docId: doc.id }} boardMoves={boardMoves} />
+            {spec && doc.slug && <SpecSecurityReview projectId={activeId} slug={doc.slug} />}
             <CitedByList citedBy={doc.cited_by} state={doc.cited_by_state} />
           </div>
           )
