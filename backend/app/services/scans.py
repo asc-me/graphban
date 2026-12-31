@@ -117,6 +117,12 @@ _SUB_PRODUCER_RESULTS = frozenset({"complete", "not_applicable", "incomplete", "
 # How many files a config run read (GRPH-3187, P152 S2). Sent inside `sub_results`, stored
 # with them, and shown on the cell; None when the record does not say (never read as zero).
 FILES_READ = "files_read"
+# What the scanned repository chose to leave out of a config run (GRPH-3510): the paths it
+# skips and the checks it turns off. Sent and stored with `sub_results`, shown on the cell,
+# and never published to the console.
+DISCLOSED = ("skipped_paths", "skipped_checks")
+_MAX_DISCLOSED = 500
+_MAX_DISCLOSED_LEN = 500
 
 # What a complete `secrets` run read (GRPH-3185, P152 S2): the next run reads only the commits
 # added since `last_commit` when the tool, its version and its rules hash are unchanged.
@@ -351,8 +357,8 @@ def _test_counts(raw: object) -> dict[str, int]:
 
 def _config_sub_results(
     raw: object, rows: list[dict], result: str | None,
-) -> tuple[dict[str, str], str, int | None]:
-    """`(sub_results, outcome, files_read)` for a `config` record (GRPH-3159, P152 S1).
+) -> tuple[dict[str, str], str, int | None, dict[str, list[str]]]:
+    """`(sub_results, outcome, files_read, disclosed)` for a `config` record (GRPH-3159, P152 S1).
 
     Each of settings / encryption / logging carries its own producer result. One the caller
     did not name is `complete` when it has a finding (it was read) and `not_read` otherwise —
@@ -360,7 +366,8 @@ def _config_sub_results(
     applies to all three (no tool; no recognised file). The record's own result is derived
     from the three, and a `result` that disagrees with them is refused.
     `sub_results.files_read` (GRPH-3187) is how many files the run read: a non-negative
-    integer, or absent when the record does not say.
+    integer, or absent when the record does not say. `sub_results.skipped_paths` and
+    `.skipped_checks` (GRPH-3510) are lists of strings; `disclosed` holds the non-empty ones.
     """
     if raw is None:
         raw = {}
@@ -377,6 +384,20 @@ def _config_sub_results(
             f"sub_results.{FILES_READ} must be a non-negative integer (got {files_read!r}); "
             "nothing was stored"
         )
+    disclosed: dict[str, list[str]] = {}
+    for key in DISCLOSED:
+        v = raw.pop(key, None)
+        if v is None:
+            continue
+        if not isinstance(v, list) or len(v) > _MAX_DISCLOSED or not all(
+            isinstance(x, str) and x.strip() and len(x) <= _MAX_DISCLOSED_LEN for x in v
+        ):
+            raise ValueError(
+                f"sub_results.{key} must be a list of at most {_MAX_DISCLOSED} non-empty "
+                f"strings of at most {_MAX_DISCLOSED_LEN} characters; nothing was stored"
+            )
+        if v:
+            disclosed[key] = v
     unknown = sorted(set(raw) - set(CONFIG_SUB_RESULTS))
     if unknown:
         raise ValueError(
@@ -422,7 +443,7 @@ def _config_sub_results(
             f"{derived!r} — a sub-result that was not read is never clean. Name each of "
             f"{list(CONFIG_SUB_RESULTS)} in sub_results; nothing was stored"
         )
-    return subs, derived, files_read
+    return subs, derived, files_read, disclosed
 
 
 def record_scan(
@@ -533,8 +554,9 @@ def record_scan(
 
     subs: dict[str, str] | None = None
     files_read: int | None = None
+    disclosed: dict[str, list[str]] = {}
     if cat == CONFIG:
-        subs, outcome, files_read = _config_sub_results(sub_results, rows, result)
+        subs, outcome, files_read, disclosed = _config_sub_results(sub_results, rows, result)
     elif sub_results is not None:
         raise ValueError(f"sub_results are only for the config category, not {cat}")
     else:
@@ -583,7 +605,7 @@ def record_scan(
         note=(note or "").strip(),
         result=outcome,
         sub_results=json.dumps(
-            {**subs, **({FILES_READ: files_read} if files_read is not None else {})},
+            {**subs, **({FILES_READ: files_read} if files_read is not None else {}), **disclosed},
             sort_keys=True,
         ) if subs is not None else "",
         scan_state=state_json,
@@ -622,7 +644,7 @@ def record_scan(
         **({"sub_results": _sub_states(scan, [
             {"severity": _norm_sev(str(r.get("severity") or default_sev)),
              "sub_result": str(r.get("sub_result") or "").strip()} for r in rows
-        ], sha), FILES_READ: files_read} if subs is not None else {}),
+        ], sha), FILES_READ: files_read, **disclosed} if subs is not None else {}),
     }
 
 
@@ -809,6 +831,17 @@ def _stored_files_read(scan: CodeScan) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
+def _stored_disclosed(scan: CodeScan) -> dict[str, list[str]]:
+    """The skipped paths and turned-off checks a config row names; absent ones are left out."""
+    try:
+        raw = json.loads(getattr(scan, "sub_results", "") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: raw[k] for k in DISCLOSED if isinstance(raw.get(k), list) and raw[k]}
+
+
 def _sub_states(scan: CodeScan, findings: list[dict], head_sha: str) -> dict[str, dict]:
     """Each config sub-result's own state and counts by severity (GRPH-3159).
 
@@ -865,6 +898,7 @@ def _state_for_scan(scan: CodeScan | None, findings: list[dict], head_sha: str) 
     if scan is not None and scan.category == CONFIG:
         out["sub_results"] = _sub_states(scan, findings, head_sha)
         out[FILES_READ] = _stored_files_read(scan)
+        out.update(_stored_disclosed(scan))
     if scan is not None and scan.category == SECRETS:
         out["scan_state"] = _stored_scan_state(scan)
     if scan is not None and scan.category == inventory_svc.CATEGORY:
@@ -1484,6 +1518,12 @@ def _merge_category_scans(
             [_sub_states(s, found.get(s.id, []), head_sha) for s in mine])
         said = [n for n in map(_stored_files_read, mine) if n is not None]
         cell[FILES_READ] = sum(said) if said else None
+        rows = [_stored_disclosed(s) for s in mine]
+        for key in DISCLOSED:
+            # `cell` may be one row's own state, so the union replaces what it carried.
+            merged = list(dict.fromkeys(x for r in rows for x in r.get(key, [])))
+            if merged:
+                cell[key] = merged
     return cell
 
 

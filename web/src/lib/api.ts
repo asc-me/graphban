@@ -1609,6 +1609,10 @@ export const api = {
     request<SpecSearch>(
       `/specs/search?project_id=${encodeURIComponent(projectId)}&q=${encodeURIComponent(q)}` +
         (kinds.length ? `&kinds=${encodeURIComponent(kinds.join(","))}` : "")),
+  /** The spec's Security review section (GRPH-3470, GRPH-3472). */
+  specSecurityReview: (projectId: string, slug: string) =>
+    request<SpecSecurityReview>(
+      `/specs/${encodeURIComponent(slug)}/security-review?project_id=${encodeURIComponent(projectId)}`),
   // The Spec reader (GRPH-1319). Writes go to the services that own each record.
   specPrd: (projectId: string, id: string) =>
     request<SpecPrdFacts>(`/specs/prds/${id}?project_id=${encodeURIComponent(projectId)}`),
@@ -2868,3 +2872,39 @@ export interface OAuthConsent {
   default_access: OAuthAccess;
   projects: { id: string; name: string; tag: string; can_write: boolean }[];
 }
+
+export interface SpecSecurityFinding {
+  id: string;
+  severity: "critical" | "high" | "medium" | "low";
+  summary: string;
+  spec_part: string;
+  confirmation: "test" | "reading" | "not confirmed";
+  recommendation: string;
+  state: "open" | "fixed" | "corrected" | "accepted";
+  item_id: string | null;
+  fixed_by_item: string | null;
+  accepted_by: string | null;
+  accepted_reason: string | null;
+  accepted_until: string | null;
+  details?: string;
+}
+
+export type SpecSecurityReview =
+  | { title: string; status: "Not reviewed" }
+  | {
+      title: string;
+      status: "Reviewed";
+      spec_version: string;
+      current_version: string;
+      commit: string;
+      reviewer: string;
+      model: string;
+      independent: boolean;
+      reviewed_at: string | null;
+      sound: string[];
+      not_checked: string[];
+      not_true: { statement: string; item_id: string | null }[];
+      decisions: string[];
+      changed_sections: string[];
+      findings: SpecSecurityFinding[];
+    };
