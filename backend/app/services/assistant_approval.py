@@ -226,7 +226,7 @@ def _capture_prior(db: Session, ctx: at.ToolContext, action: AssistantProposedAc
     if action.tool == "update_item":
         item = db.get(Item, ctx.entity_id)
         if item:
-            return {k: getattr(item, k) for k in action.args if k in ("status", "description", "effort")}
+            return {k: getattr(item, k) for k in action.args if k in at.ITEM_UPDATE_FIELDS}
     elif action.tool == "update_prd":
         prd = db.get(Prd, ctx.entity_id)
         if prd:

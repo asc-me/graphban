@@ -55,6 +55,13 @@ function roomLinks(
   return { to, from };
 }
 
+export interface RoomReveal {
+  projectId: string;
+  ticket: string;
+  /** Changes on every request, so showing the same room twice marks again. */
+  nonce: number;
+}
+
 interface RoomsProps {
   rooms: LiveRoom[];
   initialView: RoomsView;
@@ -67,21 +74,88 @@ interface RoomsProps {
   onShow: (projectId: string) => void;
   /** A ticket id clicked in a room: the side panel's stream filters to it (GRPH-2941). */
   onTicket?: (ticketId: string) => void;
+  /** Bring a room into view and mark one ticket for a moment (GRPH-3523). */
+  reveal?: RoomReveal | null;
 }
 
 /** Each project in the filter is a room card in a grid (GRPH-2937, GRPH-3518). Clicking a
  *  project name opens that room alone at full width with its queues; "All rooms" goes back. */
-export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, onShow, onTicket }: RoomsProps) {
+export function Rooms({
+  rooms,
+  initialView,
+  projectTags,
+  hidden,
+  stale,
+  onHide,
+  onShow,
+  onTicket,
+  reveal,
+}: RoomsProps) {
   const reduced = useReducedMotion();
   const moved = useMovedTickets(rooms);
   const [soloId, setSoloId] = React.useState<string | null>(null);
+  const rootRef = React.useRef<HTMLDivElement>(null);
+  const lastReveal = React.useRef(0);
+  const marked = React.useRef<{ el: HTMLElement; timer: number } | null>(null);
   const shown = rooms.filter((r) => !hidden.has(r.project_id));
   const hiddenRooms = rooms.filter((r) => hidden.has(r.project_id));
   const solo = soloId && shown.some((r) => r.project_id === soloId) ? soloId : null;
   const visible = solo ? shown.filter((r) => r.project_id === solo) : shown;
   const label = (r: LiveRoom) => projectTags?.[r.project_id] ?? r.name;
+
+  React.useEffect(
+    () => () => {
+      if (marked.current) {
+        window.clearTimeout(marked.current.timer);
+        marked.current.el.classList.remove("live-ticket-marked");
+        delete marked.current.el.dataset.marked;
+        marked.current = null;
+      }
+    },
+    [],
+  );
+
+  React.useEffect(() => {
+    if (!reveal || reveal.nonce === lastReveal.current) return;
+    // A room opened alone hides the other rooms: go back to the grid so the room can show.
+    if (solo && solo !== reveal.projectId) {
+      setSoloId(null);
+      return;
+    }
+    const root = rootRef.current;
+    if (!root) return;
+    const roomEl = [...root.querySelectorAll<HTMLElement>('[data-testid="live-room"]')].find(
+      (el) => el.dataset.project === reveal.projectId,
+    );
+    if (!roomEl) return;
+    lastReveal.current = reveal.nonce;
+    if (typeof roomEl.scrollIntoView === "function") {
+      roomEl.scrollIntoView({
+        behavior: reduced ? "auto" : "smooth",
+        block: "center",
+      });
+    }
+    const ticketEl = [...roomEl.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')].find(
+      (el) => el.dataset.ticket === reveal.ticket,
+    );
+    if (!ticketEl) return;
+    if (marked.current) {
+      window.clearTimeout(marked.current.timer);
+      marked.current.el.classList.remove("live-ticket-marked");
+      delete marked.current.el.dataset.marked;
+    }
+    ticketEl.classList.add("live-ticket-marked");
+    ticketEl.dataset.marked = "true";
+    const timer = window.setTimeout(() => {
+      ticketEl.classList.remove("live-ticket-marked");
+      delete ticketEl.dataset.marked;
+      if (marked.current?.el === ticketEl) marked.current = null;
+    }, 2200);
+    marked.current = { el: ticketEl, timer };
+  }, [reveal, solo, hidden, reduced]);
+
   return (
-    <div className="space-y-3">
+    <div ref={rootRef} className="space-y-3">
       {hiddenRooms.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
           <span>Hidden:</span>
@@ -119,6 +193,7 @@ export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, 
               links={roomLinks(r, rooms, label)}
               initialView={initialView}
               open={solo === r.project_id}
+              revealNonce={reveal?.projectId === r.project_id ? reveal.nonce : undefined}
               moved={roomMoved}
               reduced={reduced || !!stale?.has(r.project_id)}
               onOpenAlone={() => setSoloId(r.project_id)}
