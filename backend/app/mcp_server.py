@@ -911,9 +911,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "collision_clusters",
         "description": (
-            "Partition ready work into clusters that provably do not share touch-areas — the "
-            "divvy a planner allocates from. `predicted: true` means the grouping leaned on "
-            "inferred areas rather than declared ones, so treat it as lower confidence."
+            "Cluster ready work by disjoint touch-areas. `predicted: true` signals inferred areas. "
+            "`framing_ready` lists ticket keys a planner can close as framing outside the clusters."
         ),
         "inputSchema": {
             "type": "object",
@@ -2244,7 +2243,10 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
     },
     "collision_clusters": {
         "type": "object",
-        "properties": {"clusters": {"type": "array"}, "total": {"type": "integer"}},
+        "properties": {
+            "clusters": {"type": "array"}, "total": {"type": "integer"},
+            "framing_ready": {"type": "array", "items": {"type": "string"}},
+        },
     },
     "claim_cluster": {
         "type": "object",
@@ -5515,7 +5517,7 @@ def tool_collision_clusters(call: ToolCall) -> Any:
         want_repo = items_svc.normalize_item_repo(args.get("repo"))
     except ValueError as exc:
         raise errors.Validation(str(exc)) from exc
-    clusters = collision_svc.clusters_for_project(
+    clusters, framing = collision_svc.project_divvy(
         db, pid, args.get("status"),
         prd_id=_prd_ref(db, pid, args.get("prd_id")),
         line_id=stored_line, repo=want_repo)
@@ -5524,10 +5526,14 @@ def tool_collision_clusters(call: ToolCall) -> Any:
     # is frozen; the boundary is where they become the tag-rendered form.
     # GRPH-3206: one narrow read for every key. `db.get(Item, i).key` per member was a
     # whole-row select each, description and evidence included, and a project read.
-    keys = items_svc.rendered_keys(db, [i for c in clusters for i in c.get("items") or []])
+    members = [i for c in clusters for i in c.get("items") or []]
+    keys = items_svc.rendered_keys(db, members + sorted(framing))
     out = [{**c, "items": [keys[i] for i in c.get("items") or [] if i in keys]}
            for c in clusters]
     reply = {"clusters": out, "total": len(out)}
+    # GRPH-3530. Decisions-only tickets a planner may close now: no cluster offers them, so
+    # the drain names them from here, once.
+    reply["framing_ready"] = sorted(keys[i] for i in framing if i in keys)
     if args.get("holds"):
         # Only when asked. Every wave polls this tool once a second, and a reservation
         # table on every reply would be paid for by every caller to answer a question
