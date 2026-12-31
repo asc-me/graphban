@@ -60,8 +60,9 @@ same `X.Y.Z` are not a major bump. The gban Homebrew formula lives in
 `release-cli.yml` does not edit that tap.
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
-package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. A
-`performance` item (GRPH-3485) gets no mark, as a `fix` and a `chore` get none. Kinds and
+package's `version =` line. The Since list is grouped by task (GRPH-3490; format in
+docs/releasing.md): a heading per PRD, then Fixes, Performance, Other changes, Security.
+Kinds, PRDs and
 the items-done rule read the ledger over MCP (`POST /api/mcp` with `X-API-Key`), not
 `GET /api/items/{id}` — that route accepts only a user JWT, so an agent key is refused there
 (GRPH-2603). Status is a lean `search_items` (id, title, status). The partial mark is a
@@ -74,13 +75,14 @@ limit covers the project and whose timeout is 60s, not from a page of 100 and no
 `get_item_details` per item. A read that times out once is retried; a read that keeps
 failing still refuses. The server is the one gban already uses: `GRAPHBAN_URL` or `url` in
 `~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
-`~/.graphban/supervisor.json` (a `gb_sk_…` key). Unreadable kinds still publish; the command
-says it could not classify features, and why. A refused key on the items-done rule does not
+`~/.graphban/supervisor.json` (a `gb_sk_…` key). Unreadable tasks still publish, as a plain
+list; the command says it could not read the tasks, and why. A refused key on the items-done rule does not
 publish, and the message says the key was refused.
 """
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import getpass
 import json
@@ -728,6 +730,51 @@ def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -
             for item in wanted}
 
 
+def server_tasks(ids: list[str], *, config=server_config, timeout: float = 10
+                 ) -> tuple[dict[str, dict], set[str]]:
+    """({item_id: {kind, prd_id, area, security}}, prds_with_unfinished_tasks).
+
+    One `fields=full` read, as `server_kinds` makes (same timeout and cap rules). An id the
+    ledger does not contain gets an empty record: the ledger answered, the task is unknown.
+    `prds_with_unfinished_tasks` is every PRD that still has a task not `done`, so a PRD
+    absent from it is one this release completes. Raises KindsUnreadable.
+    """
+    wanted = list(dict.fromkeys(ids))
+    if not wanted:
+        return {}, set()
+    rows = _search_pages(config=config, timeout=max(float(timeout), _FULL_READ_TIMEOUT),
+                         fields="full", need=("id", "kind"))
+    by_id = {str(row.get("id") or ""): row for row in rows}
+    if _stopped_at_cap(rows) and any(item not in by_id for item in wanted):
+        raise KindsUnreadable(
+            f"search_items stopped at {_LEDGER_LIMIT} rows, so a missing id is not "
+            "known to be absent")
+    unfinished = {str(r.get("prd_id") or "") for r in rows
+                  if r.get("prd_id") and str(r.get("status") or "") != "done"}
+    facts: dict[str, dict] = {}
+    for item in wanted:
+        row = by_id.get(item)
+        facts[item] = {} if row is None else {
+            "kind": str(row.get("kind") or ""),
+            "prd_id": str(row.get("prd_id") or ""),
+            "area": str(row.get("area") or ""),
+            "security": str(row.get("severity") or "") == "security",
+        }
+    return facts, unfinished
+
+
+def server_prd_titles(prd_ids: list[str], *, config=server_config, timeout: float = 30
+                      ) -> dict[str, str]:
+    """{prd_id: title} from `get_prd`. A PRD the server does not know is left out."""
+    out: dict[str, str] = {}
+    for prd in dict.fromkeys(prd_ids):
+        got = _mcp_call("get_prd", {"prd_id": prd}, config=config, timeout=timeout,
+                        missing="absent")
+        if isinstance(got, dict) and got.get("title"):
+            out[prd] = str(got["title"])
+    return out
+
+
 def server_item_states(ids: list[str], *, config=server_config,
                        timeout: float = 10) -> dict[str, tuple[str, bool]]:
     """{item_id: (status, partial)} from two lean MCP `search_items` calls.
@@ -902,55 +949,140 @@ def release_lock(repo: pathlib.Path, mine: str, *, git_run=None) -> None:
 
 
 def tag_changes(repo: pathlib.Path, landings: list[tuple[str, str, str]], *,
-                git_run=None, kinds=server_kinds) -> tuple[list[tuple[str, str, str]], str | None]:
-    """([(pr, title, tag)], why_features_unread). tag is "" for an ordinary change.
-
-    `why` is None when every feature mark is known. Otherwise the notes carry the package
-    tags only, and `why` is what the command prints — never a silent absence of `[feature]`.
-    """
-    wanted = list(dict.fromkeys(i for _s, _p, t in landings for i in item_ids(t)))
-    known: dict[str, str] = {}
-    why: str | None = None
-    if wanted:
-        try:
-            known = kinds(wanted)
-        except KindsUnreadable as e:
-            why = str(e)
+                git_run=None) -> list[tuple[str, str, str]]:
+    """[(pr, title, tag)]. tag is the package releases a landing cut, "" for none."""
     out: list[tuple[str, str, str]] = []
     for sha, pr, title in landings:
         marks = [f"{name} {ver}" for name, ver in package_releases(repo, sha, git_run=git_run)]
-        if any(known.get(i) == "feature" for i in item_ids(title)):
-            marks.append("feature")
         out.append((pr, title, "] [".join(marks)))
-    return out, why
+    return out
 
 
-def highlights_section(changes) -> str:
-    """The `**Highlights**` block: package releases, then features. "" when there are none.
+@dataclasses.dataclass
+class TaskFacts:
+    """What the server says about the tasks a release carries, read once.
+
+    `tasks` is {item_id: {kind, prd_id, area, security}} (an empty record = unknown task),
+    `prd_titles` is {prd_id: title}, `unfinished` the PRDs with a task not yet done.
+    """
+    tasks: dict[str, dict]
+    prd_titles: dict[str, str]
+    unfinished: set[str]
+
+
+def read_task_facts(changes: list[tuple[str, str, str]], *, tasks=server_tasks,
+                    prds=server_prd_titles) -> TaskFacts:
+    """Read the tasks named in `changes`. Raises KindsUnreadable."""
+    wanted = list(dict.fromkeys(i for _p, t, _g in changes for i in item_ids(t)))
+    known, unfinished = tasks(wanted) if wanted else ({}, set())
+    prd_ids = sorted({str(f.get("prd_id")) for f in known.values() if f.get("prd_id")})
+    return TaskFacts(known, prds(prd_ids) if prd_ids else {}, set(unfinished))
+
+
+def _line(change: tuple, *extra: str) -> str:
+    pr, title = change[0], change[1]
+    tag = change[2] if len(change) > 2 else ""
+    marks = ([f"[{tag}]"] if tag else []) + [f"[{x}]" for x in extra if x]
+    head = " ".join(x for x in (f"#{pr}" if pr else "", *marks) if x)
+    return f"- {head} {title}" if head else f"- {title}"
+
+
+def prd_heading(prd: str, title: str, completes: bool) -> str:
+    verb = "completes this PRD's tasks" if completes else "adds to this PRD's tasks"
+    return f"**PRD {prd}: {title}** ({verb})"
+
+
+def highlights_section(changes, facts: TaskFacts | None = None) -> str:
+    """The `**Highlights**` block: package releases, then PRDs. "" when there are none.
 
     `* ` bullets, not `- `: the panel counts a release's changes by its `- ` lines, and a box
-    still running the previous panel would count each highlight a second time.
+    still running the previous panel would count each highlight a second time. A PRD is named
+    once however many of its pull requests are in the cut.
     """
     releases: list[str] = []
-    features: list[str] = []
     for change in changes or []:
         if len(change) < 3 or not change[2]:
             continue
         pr, title, tag = change[0], change[1], change[2]
-        ref = f"#{pr} " if pr else ""
+        ref = f"#{pr}" if pr else title
         for mark in tag.split("] ["):
-            if mark == "feature":
-                features.append(f"* Feature: {ref}{title}")
-            else:
-                name, _, ver = mark.partition(" ")
-                releases.append(f"* {name} {ver} released ({ref.strip() or title})")
-    if not releases and not features:
+            name, _, ver = mark.partition(" ")
+            releases.append(f"* {name} {ver} released ({ref})")
+    prds: list[str] = []
+    if facts is not None:
+        for prd in _prd_order(changes, facts):
+            verb = ("completes this PRD's tasks" if prd not in facts.unfinished
+                    else "adds to this PRD's tasks")
+            prds.append(f"* PRD {prd}: {facts.prd_titles.get(prd, prd)} ({verb})")
+    if not releases and not prds:
         return ""
-    return "\n".join(["**Highlights**", *releases, *features]) + "\n"
+    return "\n".join(["**Highlights**", *releases, *prds]) + "\n"
 
 
-def changes_section(previous: str | None, changes: list[tuple] | None) -> str:
-    """The "Since" list. A change is (pr, title) or (pr, title, tag); a tag follows the PR."""
+def _prd_order(changes, facts: TaskFacts) -> list[str]:
+    seen: list[str] = []
+    for change in changes or []:
+        for item in item_ids(change[1]):
+            prd = (facts.tasks.get(item) or {}).get("prd_id") or ""
+            if prd and prd not in seen:
+                seen.append(prd)
+    return seen
+
+
+def grouped_lines(changes: list[tuple], facts: TaskFacts, *, list_security: bool) -> list[str]:
+    """The Since body grouped by PRD, then Fixes, Performance, Other changes, Security.
+
+    Each task is placed by its own facts, so a pull request with several tasks appears under
+    each task's heading. Area never decides the group. A change with no task, or a task the
+    server did not know, is in Other changes: nothing is dropped and no tag is guessed.
+    """
+    prds: dict[str, list[str]] = {}
+    fixes: list[str] = []
+    perf: list[str] = []
+    other: list[str] = []
+    sec: list[str] = []
+
+    def put(bucket: list[str], line: str) -> None:
+        if line not in bucket:
+            bucket.append(line)
+
+    for change in changes:
+        ids = item_ids(change[1])
+        if not ids:
+            put(other, _line(change))
+            continue
+        for item in ids:
+            f = facts.tasks.get(item) or {}
+            kind, area = f.get("kind") or "", f.get("area") or ""
+            if f.get("security") and list_security:
+                put(sec, _line(change, area))
+            elif f.get("prd_id"):
+                put(prds.setdefault(f["prd_id"], []), _line(change, kind, area))
+            elif kind == "fix":
+                put(fixes, _line(change, area))
+            elif kind == "performance":
+                put(perf, _line(change, area))
+            else:
+                # feature, chore, untyped, or an id the server does not know
+                put(other, _line(change))
+    out: list[str] = []
+    for prd in _prd_order(changes, facts):
+        if prd in prds:
+            out += [prd_heading(prd, facts.prd_titles.get(prd, prd), prd not in facts.unfinished),
+                    *prds[prd]]
+    for name, bucket in (("Fixes", fixes), ("Performance", perf),
+                         ("Other changes", other), ("Security", sec)):
+        if bucket:
+            out += [f"**{name}**", *bucket]
+    return out
+
+
+def changes_section(previous: str | None, changes: list[tuple] | None,
+                    facts: TaskFacts | None = None, *, list_security: bool = False) -> str:
+    """The "Since" list. A change is (pr, title) or (pr, title, tag); a tag follows the PR.
+
+    With `facts` the list is grouped (`grouped_lines`); without, it is the plain list.
+    """
     if previous is None:
         return (
             "**Since last release**\n"
@@ -968,21 +1100,42 @@ def changes_section(previous: str | None, changes: list[tuple] | None) -> str:
             f"Nothing landed on first-parent between `{previous}` and this cut.\n"
         )
     lines = [f"**Since {previous}**"]
-    for change in changes:
-        pr, title = change[0], change[1]
-        tag = change[2] if len(change) > 2 else ""
-        head = " ".join(x for x in (f"#{pr}" if pr else "", f"[{tag}]" if tag else "") if x)
-        lines.append(f"- {head} {title}" if head else f"- {title}")
-    highlights = highlights_section(changes)
+    if facts is None:
+        lines += [_line(c) for c in changes]
+    else:
+        lines += grouped_lines(changes, facts, list_security=list_security)
+    highlights = highlights_section(changes, facts)
     return (highlights + "\n" if highlights else "") + "\n".join(lines) + "\n"
 
 
+def ask_security(items: list[tuple[str, str]]) -> bool | None:
+    """Ask the person publishing whether to list `items` as security fixes.
+
+    None when nobody can be asked (no terminal on both stdin and stderr). The names go to
+    that terminal only, never to a log. The prompt is written to stderr: `input(prompt)`
+    writes the prompt to stdout, and `notes` is captured with stdout redirected.
+    """
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return None
+    print("release: this release carries security fixes:", file=sys.stderr)
+    for item, title in items:
+        print(f"  {item} {title}", file=sys.stderr)
+    try:
+        print("List them under Security in the public notes? [y/N] ", end="",
+              file=sys.stderr, flush=True)
+        answer = input()
+    except EOFError:
+        return None
+    return answer.strip().lower() in ("y", "yes")
+
+
 def notes_for(version: str, sha: str, *, previous: str | None = None,
-              changes: list[tuple[str, str]] | None = None) -> str:
+              changes: list[tuple[str, str]] | None = None,
+              facts: TaskFacts | None = None, list_security: bool = False) -> str:
     return (
         f"CalVer cut of Graphban (`YYYY.MM.N`). `/health` reports this as "
         f"`version`; `git_sha` is the exact build (`{sha}`).\n\n"
-        f"{changes_section(previous, changes)}\n"
+        f"{changes_section(previous, changes, facts, list_security=list_security)}\n"
         f"**Artifact**\n"
         f"`{asset_name(version)}` is backend + Alembic, prebuilt `web/dist`, "
         f"`GIT_SHA`, no `.env`. GitHub's source zip is not this tree.\n\n"
@@ -997,7 +1150,8 @@ def notes_for(version: str, sha: str, *, previous: str | None = None,
 
 
 def collect_notes(repo: pathlib.Path, version: str, until: str, sha_short: str, *,
-                  git_run=None, kinds=server_kinds,
+                  git_run=None, tasks=server_tasks, prds=server_prd_titles,
+                  security=ask_security,
                   ) -> tuple[str, str | None, list[tuple] | None]:
     """Notes body plus the previous tag / change list used to build it.
 
@@ -1023,10 +1177,28 @@ def collect_notes(repo: pathlib.Path, version: str, until: str, sha_short: str, 
     landings = list_landings(repo, prev, until, git_run=run)
     changes: list[tuple] | None = None
     if landings is not None:
-        changes, why = tag_changes(repo, landings, git_run=run, kinds=kinds)
-        if why:
-            print(f"release: could not classify features — {why}. The notes carry no "
-                  "[feature] marks; fleet/cli releases are still tagged.", file=sys.stderr)
+        changes = tag_changes(repo, landings, git_run=run)
+        facts: TaskFacts | None = None
+        try:
+            facts = read_task_facts(changes, tasks=tasks, prds=prds)
+        except KindsUnreadable as e:
+            print(f"release: could not read the tasks — {e}. The notes are a plain list "
+                  "with no PRD groups; fleet/cli releases are still tagged.", file=sys.stderr)
+        list_security = False
+        if facts is not None:
+            marked = [(i, t) for _p, t, _g in changes for i in item_ids(t)
+                      if (facts.tasks.get(i) or {}).get("security")]
+            marked = list(dict.fromkeys(marked))
+            if marked:
+                answer = security(marked)
+                list_security = bool(answer)
+                if answer is None:
+                    print("release: security fixes were not listed as security — nobody "
+                          "was there to ask. They appear as ordinary changes.",
+                          file=sys.stderr)
+        body = notes_for(version, sha_short, previous=prev, changes=changes, facts=facts,
+                         list_security=list_security)
+        return body, prev, changes
     body = notes_for(version, sha_short, previous=prev, changes=changes)
     return body, prev, changes
 
