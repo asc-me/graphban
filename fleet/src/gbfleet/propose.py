@@ -2444,6 +2444,16 @@ def _pushed_head(repo: Path, branch: str) -> str:
     return parts[0] if parts else ""
 
 
+def _contains(repo: Path, head: str, base: str) -> bool:
+    """True only when git says `base` is an ancestor of `head`."""
+    try:
+        done = subprocess.run(["git", "merge-base", "--is-ancestor", base, head],
+                              cwd=str(repo), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
 def _renumber_before_merge(repo: Path, item_id: str, selector: str, url: str, pr: dict,
                            head: str, checked: list[str], branch: str) -> Merged | None:
     """Rewrite a stale migration chain onto the base head, or None to keep going (GRPH-2608).
@@ -3079,6 +3089,10 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             tip = _pushed_head(repo, str(pr.get("headRefName") or branch or "").strip())
             if tip:
                 rebase_head = tip
+                # GRPH-3511: the renumber had to merge the base in to restate the range,
+                # so there is nothing left to rebase.
+                if base_ref and _contains(repo, tip, f"origin/{base_ref}"):
+                    return renumbered
         got = _update_branch(repo, item_id, selector, url, base_ref, rebase_head,
                              rebase_checked, method=method)
         if renumbered is not None and got.pending:

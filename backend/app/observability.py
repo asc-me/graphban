@@ -52,6 +52,9 @@ class _JsonFormatter(logging.Formatter):
         extra = getattr(record, "http", None)
         if extra:
             payload["http"] = extra
+        worker = getattr(record, "worker", None)
+        if worker:
+            payload["worker"] = worker
         if record.exc_info:
             payload["exc"] = self.formatException(record.exc_info)
         return json.dumps(payload)

@@ -526,6 +526,15 @@ once: it only recommends, and the person decides on the Triage page
   of the question's two tries and is settled when the wanted list is read, a start is asked
   for or an ending is reported; an ending that arrives after that adds no second try and closes
   no newer start. A question with a running start is not in the wanted list.
+- **One list, at most two at once (GRPH-3427).** The whole-server watcher reads
+  `GET /api/arbiter/wanted` and asks `POST /api/arbiter/starts` for each question in turn; the
+  server does the choosing. Questions holding up a drain come first (the bell's and Triage's
+  rule), then the projects take turns, so one project's ten questions do not queue ahead of
+  another's one. A start makes the seat, the start record and the question-bound key in one
+  transaction. The limit is the server's `max_running` (two by default), checked under a lock
+  against every start with no ending, so two machines cannot both pass it; a refusal is a 409
+  (`arbiter.at_start_limit`), uses no try and leaves nothing behind. A start made by an older
+  per-project watcher counts towards the limit and is never refused by it.
 - Nothing starts while the project's arbiter switch is off. Off is the default; a signed-in
   project owner or admin turns it on from the Triage page, and an API key cannot.
 - The answering child (`--on wait-decision`) still looks for a source first, and the person is

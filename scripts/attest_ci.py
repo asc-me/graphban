@@ -22,6 +22,7 @@ Same trade `web/verify-upstream-reresolution.sh` already makes.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -715,19 +716,31 @@ def bound_keys(*, title: str = "", body: str = "", branch: str = "",
 
 
 def _search_items(url: str, key: str, **arguments) -> list[dict]:
-    """`search_items` rows, or [] when the server cannot be asked."""
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-        "name": "search_items", "arguments": arguments}}).encode()
-    req = urllib.request.Request(
-        url.rstrip("/") + "/api/mcp", data=body,
-        headers={"Content-Type": "application/json", "X-API-Key": key})
+    """`search_items` rows. Raises when the server could not be asked or refused.
+
+    It never answers [] for a failure: that reads as "no item is on this branch"
+    (GRPH-3508).
+    """
+    content = call_tool(url, key, "search_items", arguments)
+    rows = (content or {}).get("results")
+    if not isinstance(rows, list):
+        raise RuntimeError("search_items: the reply carried no results list")
+    return [r for r in rows if isinstance(r, dict)]
+
+
+#: A server older than the `branch` filter (GRPH-3228) names it among what it does not take.
+_BRANCH_REFUSED = re.compile(r"does not take [\w, ]*\bbranch\b")
+
+
+def _rows_for_branch(search, url: str, key: str, branch: str, status: str) -> list[dict]:
+    """One status's rows, filtered by the server where it can be (GRPH-3508)."""
+    args = {"status": status, "fields": "full", "limit": 10_000}
     try:
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
-            payload = json.loads(resp.read().decode())
-        rows = ((payload.get("result") or {}).get("structuredContent") or {}).get("results")
-    except (OSError, ValueError):
-        return []
-    return [r for r in rows or [] if isinstance(r, dict)]
+        return search(url, key, branch=branch, **args)
+    except RuntimeError as e:
+        if not _BRANCH_REFUSED.search(str(e)):
+            raise
+    return search(url, key, **args)
 
 
 #: Supervisor notes that name a commit on the item's own branch: the branch head
@@ -826,12 +839,14 @@ def on_another_history(row: dict, commit: str, base: str = "") -> str:
 
 
 def items_on_branch(url: str, key: str, branch: str, search=None, *, commit: str = "",
-                    base: str = "", dropped: list | None = None) -> list[str]:
+                    base: str = "", dropped: list | None = None,
+                    unread: list | None = None) -> list[str]:
     """Keys of items whose recorded `branch` is this run's head branch (GRPH-1409).
 
     Two items can share one branch and one PR, and a PR title names only one of them. The
-    other then had no run that could ever attest it. Best effort: an unreachable server
-    adds nothing, and the PR text still decides.
+    other then had no run that could ever attest it. Best effort: a status that cannot be
+    read adds nothing and the PR text still decides, but it is printed as "branch tickets
+    not read" and appended to `unread`, so it is not taken for an empty answer (GRPH-3508).
 
     With `commit` (GRPH-2479), an item whose recorded commits are not in that commit's
     history is left out: see `on_another_history`. Each one goes into `dropped` as
@@ -843,7 +858,15 @@ def items_on_branch(url: str, key: str, branch: str, search=None, *, commit: str
     found: list[str] = []
     seen: set[str] = set()
     for status in ("in_progress", "review", "done"):
-        for row in search(url, key, status=status, fields="full", limit=10_000):
+        try:
+            rows = _rows_for_branch(search, url, key, branch, status)
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
+            print(f"::warning title=Branch tickets not read::branch tickets not read for "
+                  f"status {status}: {_one_line(str(e) or repr(e))}")
+            if unread is not None:
+                unread.append(status)
+            continue
+        for row in rows:
             k = str(row.get("id") or "")
             if row.get("branch") != branch or not k or k in seen:
                 continue
@@ -946,10 +969,11 @@ def main(argv: list[str] | None = None) -> int:
     # GRPH-1409: an `Attests:` line is a human's exact answer; without one, the items whose
     # recorded branch this is are attested too, and each one that the text did not name is
     # printed so it is never attested silently.
+    unread: list = []
     if declared(args.title, args.body, args.text, args.branch) is None:
         dropped: list = []
         for extra in items_on_branch(url, key, args.branch, commit=args.commit,
-                                     base=args.base, dropped=dropped):
+                                     base=args.base, dropped=dropped, unread=unread):
             if extra not in keys:
                 print(f"{extra}: recorded branch is {args.branch}, not named in the PR text; "
                       "attesting it too")
@@ -965,7 +989,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{skipped}: only mentioned in the PR body, not attesting it (use `Fixes {skipped}` "
               "or an `Attests:` line to claim it)")
     if not keys:
-        print("no Graphban item key in the branch or PR text — nothing to attest")
+        also = f" (branch tickets not read for: {', '.join(unread)})" if unread else ""
+        print(f"no Graphban item key in the branch or PR text — nothing to attest{also}")
         return 0
 
     commits = covered_commits(args.base, args.commit)

@@ -1798,6 +1798,12 @@ export interface SyncProjectState {
   pending: number;
   last_synced_at: string | null;
   status: SyncProjectStatus;
+  /** GRPH-3438: the sharing setting, readable by a project owner who cannot change it. */
+  share_details?: boolean;
+  /** GRPH-3448: sharing is off here but the console last stored `on`. */
+  share_details_unconfirmed?: boolean;
+  /** What is sent: `full` only when this server and the console both chose full sync. */
+  effective_sync?: "full" | "summaries" | null;
 }
 
 export interface SyncBundle {
@@ -1931,6 +1937,12 @@ export interface LocalSyncProject {
   last_push_at: string | null;
   /** `unknown` is a real result. It is not a success. */
   last_push_result: "ok" | "refused" | "unknown" | null;
+  /** GRPH-3448: the sharing setting (host names, recommendations, arbiter status). */
+  share_details?: boolean;
+  /** Sharing is off here but the console last stored `on`: it has not confirmed deleting. */
+  share_details_unconfirmed?: boolean;
+  /** What is sent: `full` only when this server and the console both chose full sync. */
+  effective_sync?: "full" | "summaries" | null;
 }
 
 export interface SyncBudget {
@@ -2287,6 +2299,9 @@ export interface StackScanCategory {
   note?: string | null;
   live?: boolean;
   reported_by?: string | null;
+  /** Config only (GRPH-3510): what the repository chose to leave out. Absent when nothing. */
+  skipped_paths?: string[];
+  skipped_checks?: string[];
   /** Offered on a stale / never-scanned cell only. */
   cta?: StackScanCta | null;
 }

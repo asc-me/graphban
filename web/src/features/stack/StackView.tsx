@@ -2165,6 +2165,22 @@ function HealthInspector({
                         }`
                       : ""}
               </div>
+              {(
+                [
+                  ["skipped_paths", "Paths the repository skips", cat.skipped_paths],
+                  ["skipped_checks", "Checks the repository turned off", cat.skipped_checks],
+                ] as const
+              ).map(([field, title, values]) =>
+                values?.length ? (
+                  <p
+                    key={field}
+                    data-testid={`stack-health-${field}`}
+                    className="mt-1 break-all text-[11.5px] leading-snug text-amber-200"
+                  >
+                    {title}: <span className="font-mono">{values.join(", ")}</span>
+                  </p>
+                ) : null,
+              )}
               {(cat.note || cta) && (
                 <p className="mt-1.5 flex flex-wrap gap-x-2 gap-y-1 text-[11.5px] leading-snug text-muted">
                   {cat.note && <span>{cat.note}</span>}
