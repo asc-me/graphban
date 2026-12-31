@@ -110,7 +110,7 @@ from .until_notices import (
 from .until_review import (
     STAFF_EVERY_ROW, REVIEW_RETRY_BACKOFF_S, REVIEW_RETRY_BACKOFF_MAX_S, HOLD_GONE,
     HOLD_UNSTAFFED, HOLD_WITHHELD, _stale_holds, _stale_review_hold, _lift_stale_review_holds,
-    _review_waits_on_live, _count_reviewer_exit, _rows_still_reviewable, _review_busy, _has_claimed, _child_touches, HOLD_RECHECK_SECONDS,
+    _review_waits_on_live, _count_reviewer_exit, _rows_still_reviewable, _reviewer_reviewed, _review_busy, _has_claimed, _child_touches, HOLD_RECHECK_SECONDS,
     _exited,
     _offer_merged_for_review, _exited_build_items, _track_exits, _hand_exited_to_review,
     _renew_review_hold, _release_empty_review, _release_empty_branches, review_held,
@@ -1659,6 +1659,10 @@ def _loop(
     # PRD or line, so one scope's reviewers cannot use up another scope's attempts.
     review_fails_by: dict[str, int] = {}
     review_scope_of: dict[int, str] = {}  # id(child) -> the scope its reviewer was started for
+    # GRPH-3540. Review row ids in that scope when the reviewer was spawned. A bounce
+    # between roster polls leaves neither ever_claimed nor review_items, so reap reads
+    # these ids' outcomes instead of the roster.
+    review_rows_of: dict[int, list[str]] = {}
     ci_stuck: list[dict] = []
     ci_logged: set[tuple[str, str, str]] = set()  # GRPH-1392: events already logged
     builder_ci_logged: set[tuple[str, str, str]] = set()  # GRPH-1708
@@ -2471,14 +2475,23 @@ def _loop(
                     review_fails_by[scope_key] = 0
                 else:
                     # GRPH-3540. Per scope; a reviewer that did review is not a failure.
+                    # A claim on the roster is not a disposition: sign-off, bounce or pass
+                    # is read off the items, including a bounce the roster never saw.
                     failing = scope_unheld and not child.held_items
+                    reviewed = False
+                    if child_scope is not None:
+                        still = {str(r.get("id")) for r in rows_for_reap if r.get("id")}
+                        seen = list(review_rows_of.get(id(child), []))
+                        seen += list(getattr(child, "review_items", None) or [])
+                        aid = str(getattr(child, "agent_id", None) or "")
+                        if aid:
+                            seen += list(reviewing_seen.get(aid, ()))
+                        reviewed = _reviewer_reviewed(planner, seen, still)
                     _count_reviewer_exit(
                         review_fails_by, scope_key,
-                        reviewed=child_scope is not None and bool(
-                            getattr(child, "ever_claimed", False) or _has_claimed(child)),
+                        reviewed=reviewed,
                         scope_unheld=bool(scope_unheld), held=bool(child.held_items))
-                    if failing and not child.held_items and not (
-                            child_scope is not None and getattr(child, "ever_claimed", False)):
+                    if failing and not child.held_items and not reviewed:
                         # GRPH-2499. Its refusal is read again before another reviewer starts.
                         forget_review_reads(review_refused)
             # READ THE EXIT RECORD BEFORE DROPPING THE CHILD (GRPH-834). `watch_tick` reports
@@ -3354,6 +3367,9 @@ def _loop(
             if len(children) > kids:
                 review_spawned.append(children[-1])
                 review_scope_of[id(children[-1])] = _row_scope(unheld_review[0])
+                review_rows_of[id(children[-1])] = [
+                    str(r["id"]) for r in rows
+                    if r.get("id") and _row_scope(r) == _row_scope(unheld_review[0])]
                 if wanted > 0:
                     observe.emit("review_before_build", detail=_review_before_build(
                         wave, unheld_review, wanted))

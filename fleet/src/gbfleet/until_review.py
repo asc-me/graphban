@@ -2338,3 +2338,48 @@ def _rows_still_reviewable(rows: list, fails: dict[str, int], row_scope, limit: 
     """The unheld rows whose scope has not used up `limit` failed reviewers (GRPH-3540).
     A scope past the limit stops getting reviewers; other scopes' rows are unaffected."""
     return [r for r in rows if fails.get(row_scope(r), 0) < limit]
+
+
+def _review_disposition(details: dict | None) -> bool:
+    """True when this item was signed off, bounced or passed out of review (GRPH-3540).
+
+    A live review claim is not a disposition: the item is still in `review`. An unread
+    item is not a disposition either — nobody looked, so the reviewer is not credited.
+    """
+    if not isinstance(details, dict):
+        return False
+    status = str(details.get("status") or "")
+    if status == "review" or not status:
+        return False
+    if status == "done" or details.get("reviewed_by"):
+        return True
+    if str(details.get("bounce_reason") or "").strip():
+        return True
+    for entry in details.get("evidence") or []:
+        if not isinstance(entry, dict):
+            continue
+        adapter = str(entry.get("adapter") or "")
+        kind = str(entry.get("kind") or "")
+        if adapter in ("fleet.sign_off", "fleet.bounce") or kind in ("sign_off", "bounce"):
+            return True
+    return False
+
+
+def _reviewer_reviewed(planner: Graphban, item_ids, still_in_review: set[str]) -> bool:
+    """Whether this reviewer signed off, bounced or passed an item (GRPH-3540).
+
+    `ever_claimed` and `review_items` are roster readings. A reviewer that claims and
+    bounces between polls has neither at reap, so the items themselves are read. A claim
+    that is still held is not a disposition.
+    """
+    seen: list[str] = []
+    for raw in item_ids or []:
+        item_id = str(raw or "")
+        if not item_id or item_id in seen:
+            continue
+        seen.append(item_id)
+        if item_id in still_in_review:
+            continue
+        if _review_disposition(_read_item(planner, item_id)):
+            return True
+    return False
