@@ -211,20 +211,23 @@ no CI run waits for it.
 
 ### What one recording costs
 
-About 77 runner-minutes on `graphban-ci`, at most once a day.
+Between about 77 and 100 runner-minutes on `graphban-ci`, at most once a day.
 
 | Part | Runner-minutes | From |
 | --- | --- | --- |
-| the seven shards without coverage | 57.7 | run 53049968055 on `main`, 2026-12-31: seven backend shard jobs, 52.5 of it in the pytest steps |
-| coverage on the pytest steps | about 17 | 32% more: SQLite shard 1/3 with four workers took 202 s without coverage and 268 s with it |
+| the seven shards without coverage | 57.7 | run 53049968055 on `main`, 2026-12-31: the seven backend shard jobs, 52.5 of it in the pytest steps |
+| coverage on the pytest steps | 17 to 40 | SQLite shard 1/3 with four workers, measured twice on 2026-12-31: 202 s without coverage and 268 s with it (32% more), then 174 s and 306 s on a busy host (76% more) |
 | the `due` and `map` jobs | about 2 | a checkout each; `--map-due` and `--record-map` take seconds |
 
-The slowest shard of that run took 613 s in pytest. With coverage that is about 13.5 minutes,
-so the pytest step here is bounded at 20 minutes where `ci.yml` has 15.
+Coverage did not change the memory a shard needs: the largest pytest process peaked at
+705 MB without it and 718 MB with it.
 
-When this ran inside `ci.yml` it cost the same 75 minutes on every backend push to `main` that
-got a run, and that run stayed open until the recording ended. In the 7 days to 2026-12-31,
-450 commits on `main` changed `backend/`.
+The slowest shard of that run took 613 s in pytest. At 76% more that is 18 minutes, so the
+pytest step here is bounded at 25 minutes where `ci.yml` has 15.
+
+When this ran inside `ci.yml` it cost the same on every backend push to `main` that got a
+run, and that run stayed open until the recording ended. In the 7 days to 2026-12-31, 450
+commits on `main` changed `backend/`.
 
 ## A ledger box behind NAT
 

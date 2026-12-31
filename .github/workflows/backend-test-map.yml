@@ -87,7 +87,7 @@ jobs:
     needs: due
     if: needs.due.outputs.due == 'true'
     runs-on: [self-hosted, graphban-ci]
-    timeout-minutes: 35
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -117,17 +117,18 @@ jobs:
       - run: uv pip install -e ".[dev]" -c "$RUNNER_TEMP/lock-constraints.txt"
       - name: The suite's venv equals uv.lock
         run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
-      # Coverage with a context per test is slower than the plain run (see
-      # docs/ci-runners.md), so the bound is 20 minutes where ci.yml has 15, and the
-      # stack-dump watchdog fires at 15 and 18 min.
+      # Coverage with a context per test made this step 32% to 76% slower when measured
+      # (docs/ci-runners.md), and the slowest plain shard on main took 10 minutes. So the
+      # bound is 25 minutes where ci.yml has 15, the stack-dump watchdog fires at 20 and
+      # 23 min, and the job's 40 minutes leave the 15 that checkout and setup have taken.
       - name: pytest with coverage (this shard)
-        timeout-minutes: 20
+        timeout-minutes: 25
         env:
           GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
           COVERAGE_FILE: ${{ runner.temp }}/coverage/coverage.dat
         run: |
           mkdir -p "$RUNNER_TEMP/coverage"
-          scripts/stackdump_watchdog.sh 900,1080 -- .venv/bin/python -m pytest -q -n auto --cov=app --cov-context=test --cov-report=
+          scripts/stackdump_watchdog.sh 1200,1380 -- .venv/bin/python -m pytest -q -n auto --cov=app --cov-context=test --cov-report=
       # Reached only when pytest exited 0. The part is a few hundred kB of JSON; the
       # coverage data it is read from stays on the runner.
       - name: This shard's part of the map
@@ -153,7 +154,7 @@ jobs:
     needs: due
     if: needs.due.outputs.due == 'true'
     runs-on: [self-hosted, graphban-ci]
-    timeout-minutes: 35
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -201,14 +202,14 @@ jobs:
       - name: The suite's venv equals uv.lock
         run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
       - name: pytest with coverage (this shard)
-        timeout-minutes: 20
+        timeout-minutes: 25
         env:
           GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
           COVERAGE_FILE: ${{ runner.temp }}/coverage/coverage.dat
           DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:${{ job.services.db.ports['5432'] }}/graphban_test
         run: |
           mkdir -p "$RUNNER_TEMP/coverage"
-          scripts/stackdump_watchdog.sh 900,1080 -- .venv/bin/python -m pytest -q -n auto --dist worksteal --cov=app --cov-context=test --cov-report=
+          scripts/stackdump_watchdog.sh 1200,1380 -- .venv/bin/python -m pytest -q -n auto --dist worksteal --cov=app --cov-context=test --cov-report=
       - name: This shard's part of the map
         timeout-minutes: 10
         run: >-
