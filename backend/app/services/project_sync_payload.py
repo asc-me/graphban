@@ -393,10 +393,17 @@ class _Bulk:
             host_ids = {a for i in items
                         if (a := _host_agent_id(i, self.askers.get(i.id)))}
             if whole and project_id:
-                for agent in db.scalars(select(Agent).where(Agent.project_id == project_id)):
+                # The agents the project's own items name, by a subquery: one statement however
+                # many items. Not every agent the project ever registered.
+                own = Item.project_id == project_id
+                named = (Agent.id.in_(select(Item.claimed_by).where(own))
+                         | Agent.id.in_(select(Item.built_by).where(own)))
+                for agent in db.scalars(select(Agent).where(named)):
                     self.host_agents[agent.id] = agent
-            for chunk in _chunks(host_ids - set(self.host_agents)):
-                for agent in db.scalars(select(Agent).where(Agent.id.in_(chunk))).all():
+            # What is left: agents only a waiting ticket in another project names.
+            left = host_ids - set(self.host_agents)
+            if left:
+                for agent in db.scalars(select(Agent).where(Agent.id.in_(left))).all():
                     self.host_agents[agent.id] = agent
         self.agent_hosts: tuple[str, ...] = (
             () if self.share_details else agent_hosts(db, project_id))

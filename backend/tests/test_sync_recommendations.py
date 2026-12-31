@@ -211,3 +211,43 @@ def test_a_question_waited_on_from_another_project_names_that_tickets_host(db, g
     row = next(r for r in payload.backfill(db, "core") if r["id"] == wait.key)
     assert row["body"]["host"] == "far-host"
     assert _body(db, wait)["host"] == "far-host"
+
+
+def test_a_finished_lower_numbered_waiter_is_not_the_one_whose_host_is_sent(db, gates):
+    """Triage and the single read skip a finished ticket; so must the whole build."""
+    from app.models import Link
+    from app.services import triage
+
+    done_agent = _agent(db, 20, {"host": "host-done"})
+    live_agent = _agent(db, 21, {"host": "host-live"})
+    wait = _question(db)
+    for n, (agent, status) in enumerate(((done_agent, "done"), (live_agent, "in_progress"))):
+        ticket = items_svc.create_item(db, project_id="core", title=f"w{n}", status="next")
+        ticket.claimed_by = agent.id
+        ticket.status = status
+        db.add(Link(project_id="core", a=ticket.id, b=wait.id, type="dependency", reason="r"))
+    db.commit()
+    row = next(r for r in payload.backfill(db, "core") if r["id"] == wait.key)
+    assert row["body"]["host"] == "host-live" == _body(db, wait)["host"]
+    assert triage.first_dependant([]) is None
+
+
+def test_a_whole_build_reads_only_the_agents_its_items_name(db, gates):
+    from sqlalchemy import event
+
+    named = _agent(db, 30, {"host": "named-host"})
+    _agent(db, 31, {"host": "stranger"})
+    item = _question(db)
+    item.claimed_by = named.id
+    db.commit()
+    key = item.key
+    db.expunge_all()
+    loaded: list[str] = []
+    listen = lambda target, _ctx: loaded.append(target.id)  # noqa: E731
+    event.listen(Agent, "load", listen)
+    try:
+        rows = payload.backfill(db, "core")
+    finally:
+        event.remove(Agent, "load", listen)
+    assert next(r for r in rows if r["id"] == key)["body"]["host"] == "named-host"
+    assert "CORE-R31" not in loaded and "CORE-R30" in loaded
