@@ -40,13 +40,17 @@ def _mixed(db):
     silent = items_svc.create_item(db, title="Silent", project_id=project.id, status="blocked")
     chained = items_svc.create_item(db, title="Chained", project_id=project.id,
                                     status="blocked")
+    asked = items_svc.create_item(db, title="Asked", project_id=project.id, status="blocked",
+                                  tags=["wait:decision"], question="Which store?",
+                                  options=["a", "b"])
+    asked.decision = {**asked.decision, "needs_person_at": "2026-12-29T10:00:00+00:00"}
     db.add(Link(project_id=project.id, a=chained.id, b=plain.id, type="dependency", reason="r"))
     for it in (reasoned, silent, chained):
         db.add(Event(actor_type="user", actor_id="u", actor_label="x", surface="rest",
                      action="update_item", target_type="item", target_id=it.id,
                      project_id=project.id, meta={"status": "blocked"}))
     db.commit()
-    return project, [plain, reasoned, silent, chained]
+    return project, [plain, reasoned, silent, chained, asked]
 
 
 def test_view_and_next_step_equal_the_triage_feed(db, gate_open):
@@ -68,19 +72,28 @@ def test_view_and_next_step_equal_the_triage_feed(db, gate_open):
             assert triage["next_step"] == row["next_step"]
         assert triage["holds_up"] == row["holds_up"]
     assert seen_view
+    listed_views = {rows[item.key]["view"] for item in items if item.key in rows}
+    assert listed_views == {"needs_you", "waiting", "no_reason"}
+    assert rows[items[4].key]["view"] == "needs_you"
     assert records[("item", items[0].key)]["body"]["triage"]["holds_up"] == [
         {"id": items[3].key, "title": "Chained", "status": "blocked"}]
 
 
 def test_since_does_not_move_when_the_description_is_edited(db, gate_open):
     project, items = _mixed(db)
-    blocked = items[1]
-    before = _records(db, project.id, items)[("item", blocked.key)]["body"]["triage"]
-    assert "since" in before
+    blocked, asked = items[1], items[4]
+    before = _records(db, project.id, items)
+    blocked_before = before[("item", blocked.key)]["body"]["triage"]
+    asked_before = before[("item", asked.key)]["body"]["triage"]
+    assert "since" in blocked_before
+    assert "since" in asked_before
+    assert asked_before["since"] == payload._iso(asked.created_at)
     blocked.description = "Edited later.\n"
+    asked.description = "Edited later.\n"
     db.commit()
-    after = _records(db, project.id, items)[("item", blocked.key)]["body"]["triage"]
-    assert after["since"] == before["since"]
+    after = _records(db, project.id, items)
+    assert after[("item", blocked.key)]["body"]["triage"]["since"] == blocked_before["since"]
+    assert after[("item", asked.key)]["body"]["triage"]["since"] == asked_before["since"]
 
 
 def test_without_the_gate_no_triage_key_is_sent(db):
