@@ -379,6 +379,10 @@ def test_the_roster_reads_assigned_from_the_seat_and_the_item(client, key, proj,
     rows = {a["id"]: a for a in _ok(_mcp(client, key, "fleet_status", {}))["agents"]}
     assert rows[child]["assigned"] == {
         "item": item, "state": "claimed", "reason": None, "held_by": None}
+    # GRPH-3576. The seat's delegation, on the row the supervisor already reads. Omit
+    # `delegation_id` from `list_agents` and a same-path takeover is this child's agent.
+    assert rows[child]["delegation_id"] == out["delegation_id"]
+    assert rows[planner]["delegation_id"] is None
     assert rows[planner]["assigned"] is None
     # The lease lapses and a stranger takes the item: the same row now reads taken.
     stored = _stored(db, item)

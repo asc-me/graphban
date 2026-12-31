@@ -29,6 +29,9 @@ from tests.test_cross_tenant import _blocked, tenants  # noqa: F401  (fixture re
 #: neither blocked nor leaked, so it can never count as a pass — an unprobeable route is not a
 #: safe route, and each entry here exists so a real question can be asked.
 PROBE_EXTRA: dict[str, dict] = {
+    # GRPH-3489: `published_at` is a date-time; the generated dummy is not one, so the route
+    # would sit at 422 and never be asked the cross-tenant question.
+    "POST /api/projects/{project_id}/releases": {"published_at": "2026-01-01T00:00:00Z"},
     # `access` is validated in the handler against write/read/none rather than declared as an
     # enum in the schema, so the generated dummy cannot know. One entry, so the route gets
     # asked the question instead of sitting here at 422 looking covered.

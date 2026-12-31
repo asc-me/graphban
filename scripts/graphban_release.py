@@ -60,7 +60,8 @@ same `X.Y.Z` are not a major bump. The gban Homebrew formula lives in
 `release-cli.yml` does not edit that tap.
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
-package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds and
+package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. A
+`performance` item (GRPH-3485) gets no mark, as a `fix` and a `chore` get none. Kinds and
 the items-done rule read the ledger over MCP (`POST /api/mcp` with `X-API-Key`), not
 `GET /api/items/{id}` — that route accepts only a user JWT, so an agent key is refused there
 (GRPH-2603). Status is a lean `search_items` (id, title, status). The partial mark is a
@@ -1211,11 +1212,128 @@ def cmd_notes(repo: pathlib.Path, version: str | None, *,
     return 0
 
 
+def release_tag_family(version: str) -> str | None:
+    """`box`, `fleet`, or `cli` for a Graphban release tag. None: not one of those."""
+    raw = (version or "").strip()
+    if parse_box_version(raw) is not None:
+        return "box"
+    parsed = parse_package_tag(raw)
+    return parsed[0] if parsed else None
+
+
+def previous_release_tag(repo: pathlib.Path, version: str, *, git_run=None) -> str | None:
+    """Highest tag of the same family strictly before `version`. None: first of that family.
+
+    A fleet or CLI tag is not a box version, so `previous_tag` would see no predecessor
+    and the range would become the whole history (GRPH-3489). Unknown families raise
+    rather than sending every commit.
+    """
+    family = release_tag_family(version)
+    if family is None:
+        raise RuntimeError(
+            f"{version} is not a box, fleet or CLI release tag — not recording")
+    if family == "box":
+        run = git_run or git
+        return previous_tag(version, existing_tags(
+            repo, git_run=run, include_patches=named_patch(version)))
+    return previous_package_tag(repo, version, git_run=git_run)
+
+
+def release_commits(repo: pathlib.Path, version: str, sha: str, *, git_run=None) -> list[str]:
+    """The commit ids in this release: everything reachable from `sha` that the previous
+    tag of the same family does not reach (all of it for the first). Raises RuntimeError
+    when git cannot say, or when `version` is not a box, fleet or CLI tag."""
+    run = git_run or git
+    prev = previous_release_tag(repo, version, git_run=run)
+    spec = sha if prev is None else f"refs/tags/{prev}..{sha}"
+    got = run(repo, "rev-list", spec, check=False)
+    if got.returncode != 0:
+        raise RuntimeError(f"git rev-list {spec} failed: {(got.stderr or got.stdout).strip()}")
+    return [c.strip() for c in (got.stdout or "").splitlines() if c.strip()]
+
+
+def record_release_call(version: str, sha: str, commits: list[str], *, published_at: str,
+                        config=server_config, timeout: float = 30) -> str | None:
+    """Tell Graphban this release is published (GRPH-3489).
+
+    `POST /api/projects/{project}/releases` with the agent key. Returns None when recorded,
+    else a one-line reason. Never raises: a release that is published stays published.
+    """
+    try:
+        url, key = config()
+        project = _gban_project()
+        if not url:
+            return "no Graphban URL (set GRAPHBAN_URL or `gban login`)"
+        if not key:
+            return no_key_reason()
+        if not project:
+            return "no project (set GRAPHBAN_PROJECT or `gban setup`)"
+        base = url[:-4] if url.endswith("/api") else url
+        body = json.dumps({"version": version, "tag": version, "commit": sha,
+                           "published_at": published_at, "commits": commits}).encode()
+        req = urllib.request.Request(
+            f"{base}/api/projects/{project}/releases", data=body, method="POST",
+            headers={"X-API-Key": key, "Content-Type": "application/json",
+                     "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout):
+            return None
+    except urllib.error.HTTPError as e:
+        return f"Graphban answered HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001 - recording must never fail the publish
+        return str(e)[:200] or type(e).__name__
+
+
+def record_published(repo: pathlib.Path, version: str, sha: str, *, git_run=None,
+                     record=None, now=None) -> None:
+    """Record a release that has just been published; say so, and how to rerun, if it fails."""
+    published_at = (now or (lambda: dt.datetime.now(dt.timezone.utc)))().isoformat()
+    try:
+        commits = release_commits(repo, version, sha, git_run=git_run)
+        why = (record or record_release_call)(version, sha, commits, published_at=published_at)
+    except Exception as e:  # noqa: BLE001
+        why = str(e)
+    if why is None:
+        print(f"recorded {version} with Graphban")
+        return
+    print(f"WARNING: {version} is published, but Graphban did not record it: {why}",
+          file=sys.stderr)
+    print(f"  record it later: python3 scripts/graphban_release.py record {version}",
+          file=sys.stderr)
+
+
+def record_step(tag: str) -> str:
+    """The manual Graphban record after a fleet or CLI tag is published."""
+    return (f"Record it with Graphban (manual — the PyPI workflow has no Graphban key): "
+            f"python3 scripts/graphban_release.py record {tag}")
+
+
+def cmd_record(repo: pathlib.Path, version: str, *, git_run=None, record=None) -> int:
+    """Record an already published release (the rerun of a failed record)."""
+    run = git_run or git
+    if release_tag_family(version) is None:
+        return _fail(f"{version} is not a box, fleet or CLI release tag — not recording")
+    got = run(repo, "rev-parse", "--verify", f"refs/tags/{version}^{{commit}}", check=False)
+    if got.returncode != 0:
+        return _fail(f"no tag {version} here — git fetch --tags, then rerun")
+    sha = got.stdout.strip()
+    when = run(repo, "log", "-1", "--format=%cI", sha, check=False)
+    published = (when.stdout or "").strip() or dt.datetime.now(dt.timezone.utc).isoformat()
+    try:
+        commits = release_commits(repo, version, sha, git_run=run)
+    except RuntimeError as e:
+        return _fail(str(e))
+    why = (record or record_release_call)(version, sha, commits, published_at=published)
+    if why:
+        return _fail(f"Graphban did not record {version}: {why}")
+    print(f"recorded {version} with Graphban")
+    return 0
+
+
 def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 ref: str, out: pathlib.Path, fetch: bool, api_only: bool,
                 dry_run: bool, git_run=None, pack=pack_release, gh_run=gh,
                 scan=scan_release_tree, items=server_item_states,
-                lock_now=time.time) -> int:
+                lock_now=time.time, record=None) -> int:
     """Tag + pack + GitHub Release. Does not merge and does not apply."""
     run = git_run or git
     if fetch:
@@ -1278,7 +1396,8 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
         return _publish_ruled(repo, version, ref=ref, sha=sha, short=short, want=want,
                               tarball=tarball, out=out, existing=existing, rules=rules,
                               where=where, api_only=api_only, dry_run=dry_run, run=run,
-                              pack=pack, gh_run=gh_run, scan=scan, items=items)
+                              pack=pack, gh_run=gh_run, scan=scan, items=items,
+                              record=record)
     finally:
         if mine:
             release_lock(repo, mine, git_run=run)
@@ -1287,7 +1406,7 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
 def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, short: str,
                    want: str, tarball: pathlib.Path, out: pathlib.Path, existing,
                    rules: dict[str, bool], where: str, api_only: bool, dry_run: bool,
-                   run, pack, gh_run, scan, items) -> int:
+                   run, pack, gh_run, scan, items, record=None) -> int:
     """`cmd_publish` under the release lock: the remaining rules, then pack and release.
 
     The tag check runs here, not before the lock, so two sessions cannot both see the tag
@@ -1394,6 +1513,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
                          + (created.stderr or created.stdout).strip())
         print(f"published {version} at {short} as a Beta pre-release")
 
+    # Published from here: a record that fails must not undo or fail it (GRPH-3489).
+    record_published(repo, version, sha, git_run=run, record=record)
     check = gh_run(["release", "view", version,
                     "--json", "tagName,assets,isDraft,isPrerelease"])
     body = _gh_json(check) if check.returncode == 0 else None
@@ -2150,7 +2271,8 @@ def tag_step(version: str) -> str:
             f"head commit), not the merge commit: git tag fleet-v{version} <bump-head-sha> "
             f"&& git push origin fleet-v{version}. The merge commit also carries whatever "
             f"backend change merged after the CalVer stamp, which check-fleet-tag refuses; "
-            f"the bump head is what passed review.{promo}")
+            f"the bump head is what passed review.{promo} "
+            f"{record_step(f'fleet-v{version}')}")
 
 
 def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) -> int:
@@ -2209,6 +2331,7 @@ def cmd_cli_bump(repo: pathlib.Path, version: str) -> int:
     print()
     print(f"Commit, open a PR, merge to main, then: git tag cli-v{version} && "
           f"git push origin cli-v{version}")
+    print(record_step(f"cli-v{version}"))
     return 0
 
 
@@ -3826,6 +3949,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("next", help="print the next YYYY.MM.N")
 
+    p_record = sub.add_parser(
+        "record", help="record a published box, fleet or CLI release with Graphban")
+    p_record.add_argument("version")
+
     p_patch = sub.add_parser(
         "patch",
         help="next patch of origin/stable: box YYYY.MM.N.P, or fleet/cli X.Y.Z.postN")
@@ -3976,6 +4103,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_v1_ready(repo, ref=args.ref, fetch=not args.no_fetch, now=time.time(),
                             named_logs=args.drain_log or None, line=args.line,
                             project=args.project)
+    if args.cmd == "record":
+        return cmd_record(repo, args.version)
     if args.cmd == "notes":
         return cmd_notes(
             repo, args.version or None,

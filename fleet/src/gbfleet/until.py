@@ -3265,6 +3265,14 @@ def _loop(
             if wait_line not in wave.review_waits:
                 wave.review_waits.append(wait_line)
         if unheld_review and need <= 0 and not review_busy:
+            # GRPH-3573. A renumber that gave up leaves the row outside `held` and
+            # `poll` so this loop can stall on it. The clash is still red — the push
+            # never landed — and `_ci_attested` would bounce that red as a delivery
+            # failure, drop the row from review, and the drain would exit idle.
+            if turns.gave_up_this_pass:
+                unheld_review = [r for r in unheld_review
+                                 if str(r.get("id") or "") not in turns.gave_up_this_pass]
+        if unheld_review and need <= 0 and not review_busy:
             unheld_review, ci_waiting, ci_blocked = _ci_attested(
                 unheld_review, repo, ci_logged, planner=planner, agent_id=agent_id,
                 base=base, observed=verification.checked if verification else None)

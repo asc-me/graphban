@@ -41,8 +41,10 @@ describe("Live fixture (GRPH-3512)", () => {
     expect(coreLine).toBe("6 in flight · 4 done today · 2 bounces · 1 held back");
     expect(within(screen.getByRole("region", { name: "Room Web Console" }))
       .getByTestId("room-counts")).toHaveTextContent("held back not reported");
-    // The alert the needs-a-person ticket raised.
-    await waitFor(() => expect(screen.getByTestId("live-alert")).toHaveAttribute("data-project", "web"));
+    // The alerts the needs-a-person tickets raised.
+    await waitFor(() =>
+      expect(screen.getAllByTestId("live-alert").some((el) => el.getAttribute("data-project") === "web")).toBe(true),
+    );
   });
 
   it("holds one ticket at each stage but Release", () => {

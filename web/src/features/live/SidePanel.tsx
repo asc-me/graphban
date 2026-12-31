@@ -1,4 +1,7 @@
 import { AgentChat } from "@/components/shell/AgentSidebar";
+import { useProjectCtx } from "@/features/ProjectContext";
+import { useConfig } from "@/lib/queries";
+import { projectPath, rememberProjectTag } from "@/lib/routes";
 import type { AlertRow, LiveFeed, LiveRoom } from "@/lib/types";
 
 import { AlertsList, outsideNeedsPerson } from "./AlertsList";
@@ -15,8 +18,9 @@ interface SidePanelProps {
   /** The project the chat and stream read: the filter's project. */
   projectId?: string;
   ticket: string | null;
-  onTicket: (id: string) => void;
   onClearTicket: () => void;
+  /** Bring a ticket's room into view and mark that ticket for a moment. */
+  onShowRoom?: (projectId: string, ticketId: string) => void;
 }
 
 /**
@@ -33,12 +37,30 @@ export function SidePanel({
   filterLabel,
   projectId,
   ticket,
-  onTicket,
   onClearTicket,
+  onShowRoom,
 }: SidePanelProps) {
+  const { projects } = useProjectCtx();
+  const { data: config } = useConfig();
+  const hosted = config?.hosted_mode ?? false;
+  const tagOf = (projectId: string) => projects.find((p) => p.id === projectId)?.tag ?? null;
+  const triageHref = (projectId: string, itemId: string) => {
+    const tag = tagOf(projectId);
+    const base = hosted && tag ? projectPath(tag, "triage") : "/triage";
+    return `${base}?item=${encodeURIComponent(itemId)}`;
+  };
   return (
     <aside aria-label="Side panel" className="space-y-4">
-      <AlertsList rooms={rooms} alerts={alerts} onTicket={onTicket} />
+      <AlertsList
+        rooms={rooms}
+        alerts={alerts}
+        triageHref={triageHref}
+        onTriageClick={(projectId) => {
+          const tag = tagOf(projectId);
+          if (tag) rememberProjectTag(tag);
+        }}
+        onShowRoom={onShowRoom}
+      />
       <section
         aria-label="Stream"
         className="rounded-[11px] border border-line-2 bg-surface-2 p-3.5"

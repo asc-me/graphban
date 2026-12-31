@@ -119,7 +119,21 @@
   color: var(--color-fg);
 }
 
+/* Alert cards (GRPH-3523): the ticket an alert's "Show room" names is marked for a moment. */
+@keyframes liveTicketMark {
+  0% { box-shadow: 0 0 0 0 var(--color-accent); }
+  25% { box-shadow: 0 0 0 3px var(--color-accent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.live-ticket-marked {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  animation: liveTicketMark 2s ease-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-travel { animation: none; }
   .live-station-bar { animation: none; }
+  .live-ticket-marked { animation: none; }
 }

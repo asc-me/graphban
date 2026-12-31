@@ -158,21 +158,41 @@ def keep(wave, children, client, *, now: float | None = None) -> None:
             got = getattr(child, "assigned", None)
             if isinstance(got, dict) and got.get("state") == "claimed" and got.get("item"):
                 held = [str(got["item"])]
-        if not held:
+        pairs = [(item, agent_id) for item in held]
+        ids = _batch_ids(child)
+        holders = getattr(child, "batch_holders", None)
+        if ids and holders is not None:
+            # GRPH-3576. A batched child is several agents, one per seat it redeemed. Each
+            # of its items is extended under the agent holding it, and one no agent of this
+            # child holds any more is not extended.
+            pairs = ([p for p in pairs if p[0] not in ids]
+                     + [(item, holders[item]) for item in ids if item in holders])
+        if not pairs:
             continue
         last = float(getattr(child, "lease_kept_at", 0.0) or 0.0)
         if last > 0 and (moment - last) < interval:
             continue
         commit = branch_commit(child)
-        for item_id in held:
+        current = _checked_out(child) if ids else None
+        for item_id, holder in pairs:
             payload = {
                 "item_id": item_id,
                 "kind": "lease",
                 "branch": child.branch,
-                "agent_id": agent_id,
+                "agent_id": holder,
             }
-            if commit:
-                payload["commit"] = commit
+            sha = commit
+            if item_id in ids:
+                # Each batch item has a branch of its own, and the worktree is on one of
+                # them. HEAD is that item's commit and nobody else's.
+                if current == child.branch and item_id == ids[0]:
+                    pass
+                elif current and wt_mod.batch_item_on(child.branch, current) == item_id:
+                    payload["branch"] = current
+                else:
+                    sha = None
+            if sha:
+                payload["commit"] = sha
             try:
                 reply = _post_lease(client, payload)
             except Exception as exc:  # noqa: BLE001 — a wave is not broken by a missed beat
@@ -187,6 +207,124 @@ def keep(wave, children, client, *, now: float | None = None) -> None:
             else:
                 _lapsed(child).discard(item_id)
         child.lease_kept_at = moment
+
+
+def _batch_ids(child) -> list[str]:
+    """The items of a batched child, seed first; empty for a child with one item."""
+    ids = [str(i) for i, _ in tuple(getattr(child, "batch", None) or ()) if i]
+    return ids if len(ids) > 1 else []
+
+
+def _checked_out(child) -> str | None:
+    """The branch the child's worktree is on. None when it cannot be read."""
+    worktree = getattr(child, "worktree", None)
+    if worktree is None:
+        return None
+    try:
+        return wt_mod._git(worktree, "rev-parse", "--abbrev-ref", "HEAD").strip() or None
+    except Exception:  # noqa: BLE001 — unread is no branch
+        return None
+
+
+def _batch_delegations(child) -> set[str]:
+    """Delegation ids this child's batch seats were minted under. Empty when unrecorded."""
+    return {str(d) for _item, d in tuple(getattr(child, "batch", None) or ()) if d}
+
+
+def _batch_seats(child) -> set[str]:
+    """The enrolment this child matched at registration, when it has one."""
+    seat = getattr(child, "seat_id", None)
+    return {str(seat)} if seat else set()
+
+
+def _childs_agents(child, roster: dict) -> set[str]:
+    """Every agent this child registered: its seats, not every row on its worktree (GRPH-3576).
+
+    Offline rows count: a lapsed presence is what this keeps from releasing live work.
+    A recent registration on the same path is not enough. Another seat can redeem there
+    and take an item; extending that claim keeps the new holder and hides the loss.
+    When this child knows its batch's delegation ids and the roster carries
+    `delegation_id`, a row counts only if that id is one of them, or its `enrolment_id`
+    is a seat this child already matched. A roster that does not carry the field cannot
+    say which seat a row redeemed — a fixture or a server from before it — and the path
+    rule remains for that roster.
+    """
+    from . import spawn
+
+    here = spawn._resolved(str(child.worktree))
+    since = spawn._started_wall(child) - spawn._REGISTRATION_SLACK
+    mine = {child.agent_id} if child.agent_id else set()
+    delegations = _batch_delegations(child)
+    seats = _batch_seats(child)
+    candidates = []
+    for agent in roster.get("agents") or []:
+        if not agent.get("id") or agent.get("retired") or agent.get("dismissed"):
+            continue
+        if spawn._resolved(str(agent.get("worktree") or "")) != here:
+            continue
+        registered = spawn._registered_at(agent)
+        if registered is not None and registered < since:
+            continue
+        candidates.append(agent)
+    # The field has to be on the row. A missing key is "the server did not say", which
+    # is not "this row is someone else's seat".
+    identified = bool(delegations) and any("delegation_id" in agent for agent in candidates)
+    for agent in candidates:
+        if not identified:
+            mine.add(agent["id"])
+            continue
+        delegation = str(agent.get("delegation_id") or "")
+        enrolment = str(agent.get("enrolment_id") or "")
+        if (delegation and delegation in delegations) or (enrolment and enrolment in seats):
+            mine.add(agent["id"])
+    return mine
+
+
+def note_batch_holders(children, client, roster: dict | None) -> None:
+    """Read which of a batched child's agents holds each of its items (GRPH-3576).
+
+    An item that left the child's agents and is back in `next`, or is claimed by somebody
+    else, was taken from under a live builder: say so here, in the drain that owns it. The
+    server's `requeued` list only reaches whoever made the read that swept. An unread roster
+    or item changes nothing.
+    """
+    from . import spawn
+
+    if not isinstance(roster, dict):
+        return
+    for child in children:
+        ids = _batch_ids(child)
+        if not ids or not getattr(child, "running", False):
+            continue
+        mine = _childs_agents(child, roster)
+        held: dict[str, str] = {}
+        for agent in roster.get("agents") or []:
+            if agent.get("id") in mine:
+                for hold in spawn.build_holdings(agent):
+                    if hold.get("id") in ids:
+                        held[hold["id"]] = agent["id"]
+        for item_id, holder in (child.batch_holders or {}).items():
+            if item_id in held:
+                continue
+            try:
+                got = client.call("get_item_details", id=item_id)
+                status = got["status"]
+                claimer = got.get("claimed_by") or ""
+            except Exception:  # noqa: BLE001 — unread is not moved
+                held[item_id] = holder
+                continue
+            if status == "in_progress" and (not claimer or claimer in mine):
+                held[item_id] = holder  # lapsed, or unlisted: the lease post says which
+                continue
+            _lapsed(child).discard(item_id)
+            if status == "next" or status == "in_progress":
+                now_at = f"claimed by {claimer}" if claimer else "back in next"
+                observe.emit(
+                    "batch_item_requeued_live_child", item=item_id, agent=holder,
+                    pid=getattr(child.process, "pid", None), branch=child.branch,
+                    detail=f"{item_id}: {now_at} while the child that held it as {holder} "
+                           f"(pid {getattr(child.process, 'pid', None)}) is still running")
+        child.batch_holders = held
 
 
 def _lapsed(child) -> set:

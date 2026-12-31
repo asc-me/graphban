@@ -249,6 +249,23 @@ def test_decline_creates_nothing_and_first_decision_wins(world):
     assert db.query(Item).filter(Item.title == "Nope").count() == 0
 
 
+def test_a_suggestion_asking_for_next_is_filed_whether_or_not_it_names_a_type(world):
+    """GRPH-3485, through `file_suggestion` itself. No type: filed and held in backlog, never
+    refused and never given a guessed type. A named type: filed in `next` as asked."""
+    db, a, b, link = _linked(world)
+    bare = S.suggest(db, _a(), link.id, {"title": "Suggested untyped", "status": "next"})
+    out = S.file_suggestion(db, _b(), link.id, bare["id"])
+    assert out["outcome"]["outcome"] == "filed", out
+    held = db.scalar(select(Item).where(Item.title == "Suggested untyped"))
+    assert (held.status, held.kind, held.project_id) == ("backlog", "", "pb")
+    typed = S.suggest(db, _a(), link.id, {"title": "Suggested typed", "status": "next",
+                                          "kind": "performance"})
+    out = S.file_suggestion(db, _b(), link.id, typed["id"])
+    assert out["outcome"]["outcome"] == "filed", out
+    filed = db.scalar(select(Item).where(Item.title == "Suggested typed"))
+    assert (filed.status, filed.kind) == ("next", "performance")
+
+
 def test_validation_failure_carries_create_item_refusal(world):
     db, a, b, link = _linked(world)
     m = S.suggest(db, _a(), link.id, {"title": "Bad", "status": "bogus"})
