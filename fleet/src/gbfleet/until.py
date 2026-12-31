@@ -2742,7 +2742,8 @@ def _loop(
                     continue
                 # The blocker goes too (GRPH-950), or the server keeps refusing an item this
                 # loop has stopped refusing. The re-check below writes it back if still missing.
-                _lift(planner, item_id)
+                if not _lift(planner, item_id):
+                    continue
                 held.pop(item_id, None)
                 delegated.discard(item_id)
                 observe.emit("hold_lifted", item=item_id,
@@ -2916,6 +2917,11 @@ def _loop(
                 # waiting out the pin is the work of this tick.
                 build_waits = True
                 wd.progress("pinned")
+            if seed is None and flags.get("moved"):
+                # GRPH-3546. The item changed between the listing and the write. The next
+                # pass lists it again, so this tick is a wait, not idle and not a stall.
+                build_waits = True
+                wd.progress("moved")
             if seed is None and "touchpoints_missing" in flags:
                 # GRPH-3207. This pass read the ready work and could start none of it, so
                 # its seat may go to a review: the review branch below runs at `need <= 0`.
@@ -3576,6 +3582,8 @@ def _note_delegation(wave: Wave, flags: dict) -> None:
     for row in flags.get("touchpoints_missing") or ():
         ledger.note_skip(row["item"], "held: "
                          + outcome_mod.touchpoints_name_no_file(row.get("paths") or []))
+    for item in flags.get("moved") or ():
+        ledger.note_skip(item, "held: it changed on the server after this pass listed it")
     for item in flags.get("lease_refused") or ():
         ledger.note_skip(item, "held: this host was not granted its cluster's lease")
 

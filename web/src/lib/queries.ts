@@ -4,7 +4,7 @@ import * as React from "react";
 import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
-import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
+import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, ProjectArea, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
 import type { TriageFeed } from "./types";
 
 export const keys = {
@@ -1734,6 +1734,22 @@ export function useGitHubAppDisconnect() {
   return useMutation({
     mutationFn: () => api.githubAppDisconnect(),
     onSuccess: (data) => qc.setQueryData(keys.githubApp, data),
+  });
+}
+
+export function useProjectAreas(projectId: string) {
+  return useQuery({
+    queryKey: ["project-areas", projectId] as const,
+    queryFn: () => api.projectAreas(projectId),
+    enabled: !!projectId,
+  });
+}
+
+export function usePutProjectAreas(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (areas: ProjectArea[]) => api.putProjectAreas(projectId, areas),
+    onSuccess: (data) => qc.setQueryData(["project-areas", projectId], data),
   });
 }
 
