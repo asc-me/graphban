@@ -131,7 +131,7 @@ export function ItemDetailPanel({
             Type
             <select
               data-testid="item-kind"
-              className="rounded border border-line bg-transparent px-1 py-0.5"
+              className="rounded border border-control bg-transparent px-1 py-0.5"
               value={item.kind ?? ""}
               onChange={(e) => setKind(e.target.value as ItemKind)}
             >
