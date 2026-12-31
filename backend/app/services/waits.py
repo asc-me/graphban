@@ -760,6 +760,8 @@ def answered_by_line(answer: dict) -> str:
     src = answer.get("source")
     if by.get("agent") and src:
         return f"answered from {src.get('kind')} by {by['agent']}"
+    if by.get("console"):
+        return f"answered by {by.get('user') or 'a person'} on the console"
     return f"answered by {by.get('user') or 'a person'}"
 
 
@@ -879,7 +881,7 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
                 source: dict | None = None, needs_person: bool = False,
                 proposal_id: str | None = None, defer=None,
                 accept_ruling: int | None = None, shown_version: str | None = None,
-                says_same: bool | None = None) -> dict:
+                says_same: bool | None = None, console: dict | None = None) -> dict:
     """Record the answer on a decision wait, mark it done, and release what waited on it.
 
     An item that asks its own question (`carries_own_work`) is not marked done: the answer is
@@ -891,6 +893,13 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
 
     `defer` schedules the judge and the lesson extractor that `done` triggers. A request handler
     must pass one: inline, the caller times out on an answer that was recorded (GRPH-3080).
+
+    `console` is an answer a person gave on the console (GRPH-3447): `{by, version, accept,
+    in_transaction}`. The person is recorded as the console named them, marked `console`, and
+    never matched to an account here. `version` is the sync question version, checked under the
+    row lock that writes the answer (`QuestionChanged` when it moved). `accept` settles the
+    arbiter's ruling as accepted only when it is for this version and says the same.
+    `in_transaction(db)` runs before the commit that records the answer, so a record of the delivery lands with the answer.
     """
     from sqlalchemy import select
 
@@ -951,7 +960,11 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
         notify.append(wait.claimed_by)
 
     user = getattr(actor, "handle", "") or getattr(actor, "name", "") or ""
-    if agent:
+    if console is not None:
+        user = str(console.get("by") or "").strip() or "the console"
+        answer = {"choice": choice, "text": text, "by": {"user": user, "console": True},
+                  "at": int(utcnow().timestamp())}
+    elif agent:
         answer = {"choice": choice, "text": text, "by": {"agent": agent, "user": user},
                   "source": src, "at": int(utcnow().timestamp())}
     else:
@@ -969,8 +982,22 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     from app.services import rulings as rulings_svc
 
     try:
+        if console is not None:
+            now = rulings_svc.sync_question_version_for(db, locked)
+            if str(console.get("version") or "") != now:
+                raise rulings_svc.QuestionChanged(
+                    f"the question on {wait.key} changed since the console showed it", now)
+            if console.get("accept"):
+                row = db.scalars(select(rulings_svc.Ruling).where(
+                    rulings_svc.Ruling.item_id == locked.id,
+                    rulings_svc.Ruling.question_version == rulings_svc.question_version(locked),
+                    rulings_svc.Ruling.kind == "recommend")).first()
+                if row is not None and (row.text or "").strip() == text and (
+                        not choice or (row.option or "") == choice):
+                    accepted = row
         if accepted is not None:
-            rulings_svc.check_version(locked, accepted, shown_version)
+            if console is None:
+                rulings_svc.check_version(locked, accepted, shown_version)
             answer["recommendation"] = {"id": accepted.id,
                                         "question_version": accepted.question_version}
         settled = rulings_svc.settle(db, locked, answer, accepted=accepted, agent=agent,
@@ -979,6 +1006,11 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
         db.rollback()
         raise
     wait.decision = {**decision, "answer": answer, "notify": notify, "notified": []}
+    if console is not None and console.get("in_transaction"):
+        # Before `update_item`, which commits: the answer and the record of its delivery are one
+        # commit, so a stop between them cannot leave an answer the next delivery would call
+        # someone else's.
+        console["in_transaction"](db)
     # Through `update_item`, the one gated writer of `done`: it clears a typed wait without an
     # attestation and releases its dependents (`release_waiters`).
     from app.services import items as items_svc

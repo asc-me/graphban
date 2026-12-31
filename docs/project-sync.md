@@ -284,3 +284,15 @@ stands in for either; an unknown value is left out, never sent empty. The label 
 shortened label, or `agent` when the row is gone; no agent id, seat id, key name or email is
 sent. An answered question carries no `asked_by`. At summaries, or without the capability, none
 of the three keys goes out.
+
+## Answers given on the console (GRPH-3447)
+
+A console `answer` decision (`choice`, `text`, `accept`, `question_version`, `answered_by`) on an
+item target is applied through `waits.answer_wait`. The question version
+(`rulings.sync_question_version_for`) is checked under the row lock that writes the answer, and the
+applied event is written in the same commit. The person is recorded as the console named them,
+marked `console`, and never matched to an account here: pages say "answered by <name> on the
+console". `accept` records the `text` the console sent and settles the arbiter's ruling as accepted
+only when it is for that version and says the same. The report is `applied`; `refused` with
+`already_answered` (carrying that answer's text), `question_changed`, or `other` (the reason in
+words). The box names `answer_decision` in `sends`.

@@ -165,3 +165,6 @@ so that a later decision about that can rest on them.
 ## Related
 
 [requests-and-feedback.md](requests-and-feedback.md), [fleet.md](fleet.md), [tracker.md](tracker.md).
+
+An answer given on the console shows as "answered by <name> on the console"; the name is not linked
+to a user here (GRPH-3447, see `project-sync.md`).

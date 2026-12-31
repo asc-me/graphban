@@ -911,17 +911,19 @@ DECISIONS_FEATURE_PATH = "/api/sync/triage-decisions"
 # `duplicate` carries `duplicate_of: {item_id}`; `assign` carries `assignee: {id, name}`, a PERSON
 # from the list `push_assignable_people` sent — not the team tag `assign_team` writes.
 DECISION_TYPES = ("accept", "decline", "defer", "duplicate", "assign", "moved",
-                  "duplicate_of", "park", "assign_team")
+                  "duplicate_of", "park", "assign_team", "answer")
 PEOPLE_FEATURE_PATH = "/api/sync/assignable-people"
 APPLIED_ACTION = "triage_decision_applied"
 _TIMEOUT = 30.0
 
 
 class DecisionRefused(Exception):
-    def __init__(self, reason: str, detail: str = ""):
+    def __init__(self, reason: str, detail: str = "", answer: str | None = None):
         super().__init__(detail or reason)
         self.reason = reason
         self.detail = detail or reason
+        #: The recorded answer's text, carried by `already_answered` only.
+        self.answer = answer
 
 
 def _author_label(decision: dict) -> str:
@@ -991,6 +993,8 @@ def _apply_one(db: Session, target, decision: dict) -> dict:
     reason = str(decision.get("note") or decision.get("reason") or "")
     if kind not in DECISION_TYPES:
         raise DecisionRefused("unknown_decision", f"unknown decision {kind!r}")
+    if kind == "answer":
+        return _apply_answer(db, target, decision)
     _check_unmoved(target, decision)
     is_req = isinstance(target, Request)
     try:
@@ -1035,6 +1039,74 @@ def _apply_one(db: Session, target, decision: dict) -> dict:
         db.rollback()
         raise DecisionRefused("refused", str(e))
     return {"decision": kind}
+
+
+def _answer_text(item: Item) -> str:
+    a = (item.decision or {}).get("answer") if isinstance(item.decision, dict) else None
+    a = a if isinstance(a, dict) else {}
+    return str(a.get("text") or a.get("choice") or "")
+
+
+def _apply_answer(db: Session, target, decision: dict) -> dict:
+    """An answer a person gave on the console (GRPH-3447), applied through `waits.answer_wait`.
+
+    The payload (`choice`, `text`, `accept`, `question_version`, `answered_by`) is read flat or
+    under `answer`. The report's `already_answered` carries the recorded text; a different
+    question version, or an item that asks nothing now, is `question_changed`; anything else
+    `answer_wait` refuses is `other`. The applied event is written in the answer's transaction.
+    """
+    from app.models import Event
+    from app.services import rulings as rulings_svc
+    from app.services import waits as waits_svc
+
+    if isinstance(target, Request):
+        raise DecisionRefused("unsupported_target", "an answer is an item decision")
+    body = decision.get("answer") if isinstance(decision.get("answer"), dict) else decision
+
+    def field(name):
+        v = body.get(name, decision.get(name))
+        return v if isinstance(v, str) else ""
+
+    version = field("question_version")
+    if not version:
+        raise DecisionRefused("other", "an answer carries the question_version it was given for")
+    if isinstance(target.decision, dict) and target.decision.get("answer"):
+        raise DecisionRefused("already_answered", "already answered", _answer_text(target))
+    if not waits_svc.is_decision_wait(target):
+        raise DecisionRefused("question_changed", f"{target.key} asks nothing now")
+    by = decision.get("answered_by")
+    if isinstance(by, dict):
+        by = by.get("name") or by.get("email") or by.get("id")
+    did = str(decision.get("id") or "")
+
+    def record_delivery(session: Session) -> None:
+        session.add(Event(
+            actor_type="console", actor_label=_author_label(decision), surface="rest",
+            action=APPLIED_ACTION, target_type="item", target_id=target.key,
+            project_id=target.project_id,
+            meta={"decision_id": did, "decision": "answer", "author": _author_label(decision)}))
+
+    key = target.key
+    try:
+        waits_svc.answer_wait(
+            db, target.id, choice=field("choice") or None, text=field("text") or None,
+            surface="sync", defer=None,
+            console={"by": str(by or ""), "version": version,
+                     "accept": bool(body.get("accept", decision.get("accept"))),
+                     "in_transaction": record_delivery})
+    except rulings_svc.QuestionChanged as e:
+        db.rollback()
+        raise DecisionRefused("question_changed", str(e))
+    except waits_svc.ActionRefused as e:
+        db.rollback()
+        fresh = db.get(Item, target.id)
+        if fresh is not None and isinstance(fresh.decision, dict) and fresh.decision.get("answer"):
+            raise DecisionRefused("already_answered", str(e), _answer_text(fresh))
+        raise DecisionRefused("other", str(e))
+    except ValueError as e:
+        db.rollback()
+        raise DecisionRefused("other", str(e))
+    return {"decision": "answer", "recorded": True, "key": key}
 
 
 def _apply_duplicate(db: Session, target, decision: dict) -> None:
@@ -1327,7 +1399,16 @@ def apply_decision(db: Session, decision: dict, project_id: str | None = None) -
                 return {"id": did, "result": "refused", "reason": "wrong_project"}
             out = _apply_one(db, target, decision)
     except DecisionRefused as e:
-        return {"id": did, "result": "refused", "reason": e.reason}
+        if decision.get("decision") != "answer":
+            return {"id": did, "result": "refused", "reason": e.reason}
+        # An answer's refusal also names its code, and `other` says why in words.
+        res = {"id": did, "result": "refused", "code": e.reason,
+               "reason": e.detail if e.reason == "other" else e.reason}
+        if e.answer is not None:
+            res["answer"] = e.answer
+        return res
+    if out.get("recorded"):
+        return {"id": did, "result": "applied"}
     events_svc.record(
         db, actor_type="console", actor_label=_author_label(decision), surface="rest",
         action=APPLIED_ACTION, target_type="request" if isinstance(target, Request) else "item",
@@ -1376,6 +1457,10 @@ def pull_decisions(db: Session, *, cloud_url: str, api_key: str) -> dict:
             # 422 `decision_id is required`, so a refusal it never hears about stays pending.
             report = {"decision_id": r["id"], "outcome": outcome,
                       "reason": reason if outcome == "refused" else ""}
+            if outcome == "refused" and r.get("code"):
+                report["code"] = r["code"]
+                if r.get("answer") is not None:
+                    report["answer"] = r["answer"]
             if outcome == "applied" and r.get("created_item_id"):
                 report["created_item_id"] = r["created_item_id"]
             try:
