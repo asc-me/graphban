@@ -2003,3 +2003,10 @@ def test_the_tool_description_states_the_piece_key_form():
 
     tool = next(t for t in TOOLS if t["name"] == "decompose_prd")
     assert '"<section> - <piece heading>"' in tool["description"]
+
+
+def test_a_table_model_is_placed_in_the_file_that_defines_it():
+    from app.services import prds as prd_svc
+    described = [("backend/app/models/__init__.py", "The models package."),
+                 ("backend/app/models/knowledge.py", "Defines Knowledge, the knowledge table.")]
+    assert prd_svc._table_model_file(described, "knowledges") == "backend/app/models/knowledge.py"

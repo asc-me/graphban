@@ -8501,6 +8501,10 @@ def _one_per_package(paths, among=None) -> list[str]:
     return sorted({f"{p}/__init__.py" if f"{p}/__init__.py" in files else p for p in have})
 
 
+def names_singular(table: str) -> str:
+    return table[:-1] if table.endswith("s") else table
+
+
 def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
     """The model file that defines `table`'s model, or "" when the graph cannot say.
 
@@ -8518,6 +8522,14 @@ def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
         return naming[0]
     if naming:
         return ""
+    # The file that defines the model's class, when its entry names it (`models/knowledge.py`
+    # for `Knowledge`), beats the package's `__init__.py`: the model may live in any file.
+    cls = "".join(w.capitalize() for w in names_singular(table).split("_"))
+    defining = _one_per_package((p for p, entry in described
+                                 if _is_model_path(p) and _whole_token(entry, cls)),
+                                among=models)
+    if len(defining) == 1:
+        return defining[0]
     package = [p for p in models
                if p.rsplit("/", 1)[-1] == "__init__.py" or _node_stem(p) == "models"]
     return package[0] if len(package) == 1 else ""
