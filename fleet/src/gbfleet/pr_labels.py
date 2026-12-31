@@ -149,6 +149,6 @@ def tasks_for(client: object, items: Iterable[str]) -> list[dict]:
                     titles[prd] = _text(got.get("title"))
                 task["prd_title"] = titles[prd]
             out.append(task)
-        except Exception:  # noqa: BLE001 - a label is never worth a failed wave
+        except Exception:  # noqa: BLE001  # nosec B112 - a label is never worth a failed wave
             continue
     return out
