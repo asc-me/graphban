@@ -3112,6 +3112,7 @@ def classify_work(db: Session, item: Item, *, force: bool = False) -> "WorkClass
     if row is None:
         row = WorkClassification(item_id=item.id, prd_id=item.prd_id)
         db.add(row)
+    was_unrelated = row.outcome == UNRELATED
     row.prd_id = item.prd_id
     row.outcome = outcome
     row.reasoning = reasoning
@@ -3124,6 +3125,11 @@ def classify_work(db: Session, item: Item, *, force: bool = False) -> "WorkClass
     row.needs_review = (outcome == UNRELATED and confidence < _UNRELATED_FLAG_MIN) or \
                        outcome == UNDECIDABLE
     db.commit()
+    if was_unrelated != (outcome == UNRELATED):
+        # GRPH-3575. A bug ruled unrelated withdraws the misses it wrote, and back.
+        from app.services import harness as harness_svc
+        harness_svc.on_bug_updated(db, item)
+        db.commit()
     db.refresh(row)
     return row
 
