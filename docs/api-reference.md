@@ -139,7 +139,7 @@ Five public surfaces are mounted on the org host: `/{path_id}/feedback`,
 | POST | `/api/projects/{id}/unarchive` | JWT (owner or admin, person only) | Bring an archived project back; same gates as archive. Audited as `unarchive_project` (GRPH-1955) |
 | DELETE | `/api/projects/{id}` | JWT (admin only, person only) | Permanently delete the project and everything scoped to it — the data is wiped, and the project's id and tag can be issued again to a new project. Admin only (GRPH-2500): the caller must hold owner or admin on the project AND be an admin of the deployment (hosted: an owner or admin of the project's org, or a platform operator; self-host: the box operator, or someone the operator made owner/admin of a project the operator owns). A project owner who is not one is 403 `project.delete_needs_admin`, told to archive instead. Deletes: its items, PRDs, memory, keys scoped to it, events, and the rows that hold its id without a foreign key (search chunks, sync state, alerts, watcher reports). Not reversible; archive is the reversible one. Returns `{deleted: true, id, tag, cloud_project_id}`. `cloud_project_id` is null unless the project was mapped to a linked console; when set, the console still holds its copy, which a local delete does not reach. Kept on purpose: LLM cost spans, and the `spec_publish` rows the next sync uses to withdraw published specs. An agent key is 403 `project.archive_person_only`; another member is 403 `project.delete_needs_admin`; a person with no seat is 404. Audited as `delete_project` on no project (GRPH-2421) |
 | GET | `/api/projects/{id}/members` | JWT | List members (role/access) |
-| GET | `/api/projects/{id}/audit-export` | JWT (read) | Auditor export (GRPH-P97 §4): `?start=&end=` (ISO 8601; `end` exclusive, `start` before `end` or 422) and `format=json\|csv` (default json). One row per change MERGED in the range by merge time — GitHub's merged-at from the CI pull's `forge:` note, else the end of the item's last `waiting_to_merge` flow stage. Each row: item, PR, merge commit; builder and reviewer agents and the users they resolve to; `agent_independence`, `person_independence` and the sign-off's `reviewer_diversity` predicate; every attestation with its `commit` and `run_ref`; the security scans recorded at the merge commit. Anything the box has no record of is `{data_missing: true, reason}`, never blank. A merged change with no recorded merge time is never dropped: it is listed in the separate `merge_time_unknown` section (CSV: `section=merge_time_unknown`), whatever the range. CSV and JSON carry the same changes; the CSV opens with two `#` lines (the notice and the range). The export is evidence, not an attestation of compliance: no verdict, total or percentage |
+| GET | `/api/projects/{id}/audit-export` | JWT (read) | Auditor export (GRPH-P97 §4): `?start=&end=` (ISO 8601; `end` exclusive, `start` before `end` or 422) and `format=json\|csv` (default json). One row per change MERGED in the range by merge time — GitHub's merged-at from the CI pull's `forge:` note, else the end of the item's last `waiting_to_merge` flow stage. Each row: item, PR, merge commit (gbfleet's merge receipt, else an owner close's, else the `merge_commit_sha` GitHub gave when the CI pull read the merged pull request, recorded with the `forge:` note at no extra call; tasks merged on GitHub before that was recorded have no commit and read as unknown — they are not back-filled, so no guess and no extra GitHub calls are spent on them); builder and reviewer agents and the users they resolve to; `agent_independence`, `person_independence` and the sign-off's `reviewer_diversity` predicate; every attestation with its `commit` and `run_ref`; the security scans recorded at the merge commit. Anything the box has no record of is `{data_missing: true, reason}`, never blank. A merged change with no recorded merge time is never dropped: it is listed in the separate `merge_time_unknown` section (CSV: `section=merge_time_unknown`), whatever the range. CSV and JSON carry the same changes; the CSV opens with two `#` lines (the notice and the range). The export is evidence, not an attestation of compliance: no verdict, total or percentage |
 | GET | `/api/projects/{id}/triage` | JWT | Unified triage inbox: untriaged requests (bug/feature/enhancement, with likely duplicate and suggested PRD), blocked items (decision question/options or `waiting_on`) and unanswered collision clusters (`id` keyed by member set, `risk` serialize\|blocked), and pending PRD link requests addressed to this project (`can_decide`: whether the caller may accept or decline). Every row carries its `view` (needs_you/waiting/no_reason/receipt — the approved design, GRPH-3344); a needs-you row also its `group` (drain/blocks/questions/other), and every row `rank_reason`, `next_step`, `issue`, `work` (feature/maintenance/not_filed), `prd`, `affects` (recorded links to another PRD's tickets, absent when none), `holds_up` (with status) and `outpost` (the agent's host; "Host not recorded" / "No agent has worked on this"). Needs-you rows sort first, grouped, oldest first within a group; `counts` per view (needs_you/waiting/no_reason/all) — the same Needs-you number `triage_waiting` returns. Snoozed and decided rows are absent. A failing source is named in `failed_sources` while the others still return |
 | GET | `/api/projects/{id}/gitops` | JWT | Live delivery contract (fetches the org when this box is linked). Unset is unmeasured, not `main` |
 | PATCH | `/api/projects/{id}/gitops` | JWT | Project overlay / local columns. Omit = no change; JSON `null` = clear. Linked self-host is **403** |
@@ -933,6 +933,31 @@ is sent.
 | POST | `/api/mcp` | MCP | JSON-RPC 2.0 — `initialize` / `tools/list` / `tools/call` |
 
 See [MCP tools](mcp.md) for the tool catalog.
+
+### `search_items` `changed_since` (GRPH-3509)
+
+Not in the tool's advertised schema; a drain sends it. `changed_since` is the `marker` from the
+last answer, `""` the first time. The scope is whatever the other filters match, plus the item
+ids in `watch` (at most 1000, this project's only), whatever their status. `watch` needs
+`changed_since`, and neither goes with `hold`.
+
+The answer is never paged (`limit` and `offset` do not apply), and it is not cut at the
+10,000-match cap the ordinary search uses. `total` counts every row of the scope.
+`has_more` is false only then. A caller must not keep a board from an answer whose
+`has_more` is not false: the marker does not cover the rows left out, so a later edit
+to one of them would come back as nothing changed.
+
+| Field | Meaning |
+| --- | --- |
+| `results` | Only the rows that changed or arrived, with their `version`. |
+| `removed` | Ids that have left the scope. |
+| `order` | Every id in the scope, in drag order. Omitted when unchanged since the marker. |
+| `total` | Rows in the whole scope. |
+| `marker` | Send it next time. |
+| `reset` | Present when the marker was not used, and `results` is then the whole scope: `first`, `unknown`, `expired` (over an hour old) or `scope` (made for other filters or another key). |
+
+Changes are found by comparing each item's `version`, so a lapsed lease or a linked item's
+status change is reported although nothing was written to the item.
 
 ## Public (unauthenticated)
 
