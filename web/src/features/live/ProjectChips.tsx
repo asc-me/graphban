@@ -18,9 +18,11 @@ interface ProjectChipsProps {
 
 /**
  * Project chips below the header (GRPH-3525, PRD GRPH-P164 "Project chips and header"):
- * one chip per project in the filter shows or hides its room. The chip reports its state
- * with aria-pressed, keeps the needs-you square mark while its room is hidden, and "Show
- * all" appears whenever any room is hidden. This replaces the old "Hidden:" row.
+ * one chip per project in the filter shows or hides its room. Ends are fully round, as
+ * the live-floor picture draws them. The chip reports its state with aria-pressed, keeps
+ * the needs-you square while its room is hidden, and says "needs a person" in text a
+ * screen reader can hear — the square itself is only the mark. "Show all" appears
+ * whenever any room is hidden. This replaces the old "Hidden:" row.
  */
 export function ProjectChips({ rooms, hidden, onToggle, onShowAll }: ProjectChipsProps) {
   const anyHidden = rooms.some((r) => hidden.has(r.project_id));
@@ -38,7 +40,7 @@ export function ProjectChips({ rooms, hidden, onToggle, onShowAll }: ProjectChip
               onClick={() => onToggle(r.project_id)}
               title={hiddenRoom ? `Show ${r.name}` : `Hide ${r.name}`}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px]",
+                "inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[12px]",
                 hiddenRoom
                   ? "border-control text-muted"
                   : "border-line-2 text-fg-2 hover:border-control-hover",
@@ -52,6 +54,7 @@ export function ProjectChips({ rooms, hidden, onToggle, onShowAll }: ProjectChip
                 />
               )}
               <span className={cn(hiddenRoom && "opacity-60")}>{r.name}</span>
+              {needsPerson(r) && <span className="sr-only">needs a person</span>}
             </button>
           );
         })}

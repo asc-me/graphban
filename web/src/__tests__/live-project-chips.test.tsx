@@ -144,7 +144,7 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
     renderLive();
     await roomEl("Core");
     await roomEl("Side");
-    const coreChip = chips().getByRole("button", { name: "Core" });
+    const coreChip = chips().getByRole("button", { name: /^Core/ });
     const sideChip = chips().getByRole("button", { name: "Side" });
     expect(coreChip).toHaveAttribute("aria-pressed", "true");
     expect(sideChip).toHaveAttribute("aria-pressed", "true");
@@ -154,15 +154,15 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
 
     fireEvent.click(coreChip);
     await waitFor(() => expect(screen.queryByRole("region", { name: "Room Core" })).not.toBeInTheDocument());
-    expect(chips().getByRole("button", { name: "Core" })).toHaveAttribute("aria-pressed", "false");
+    expect(chips().getByRole("button", { name: /^Core/ })).toHaveAttribute("aria-pressed", "false");
     // The room is hidden, yet its needs-you mark stays on the chip.
-    expect(within(chips().getByRole("button", { name: "Core" })).getByTestId("project-chip-needs-you"))
+    expect(within(chips().getByRole("button", { name: /^Core/ })).getByTestId("project-chip-needs-you"))
       .toBeInTheDocument();
 
     const showAll = chips().getByRole("button", { name: "Show all" });
     fireEvent.click(showAll);
     await roomEl("Core");
-    expect(chips().getByRole("button", { name: "Core" })).toHaveAttribute("aria-pressed", "true");
+    expect(chips().getByRole("button", { name: /^Core/ })).toHaveAttribute("aria-pressed", "true");
     expect(chips().queryByRole("button", { name: "Show all" })).toBeNull();
   });
 
@@ -184,6 +184,22 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
     expect(chips().getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("a chip whose project needs a person says so to a screen reader, also while its room is hidden", async () => {
+    renderLive();
+    await roomEl("Core");
+    const shown = chips().getByRole("button", { name: /^Core/ });
+    expect(shown.className).toContain("rounded-full");
+    expect(shown).toHaveAccessibleName(/needs a person/);
+    expect(chips().getByRole("button", { name: "Side" })).not.toHaveAccessibleName(/needs a person/);
+
+    fireEvent.click(shown);
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Room Core" })).not.toBeInTheDocument());
+    const hidden = chips().getByRole("button", { name: /^Core/ });
+    expect(hidden).toHaveAttribute("aria-pressed", "false");
+    expect(hidden).toHaveAccessibleName(/needs a person/);
+    expect(within(hidden).getByTestId("project-chip-needs-you")).toBeInTheDocument();
+  });
+
   it("Show all brings every room back after one was opened alone", async () => {
     renderLive();
     await roomEl("Core");
@@ -200,7 +216,7 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
     await roomEl("Core");
     await roomEl("Side");
     expect(chips().getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "true");
-    expect(chips().getByRole("button", { name: "Core" })).toHaveAttribute("aria-pressed", "true");
+    expect(chips().getByRole("button", { name: /^Core/ })).toHaveAttribute("aria-pressed", "true");
     expect(screen.queryByRole("button", { name: "All rooms" })).not.toBeInTheDocument();
     expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project")).sort()).toEqual(["core", "side"]);
   });
