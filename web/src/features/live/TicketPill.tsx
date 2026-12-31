@@ -58,7 +58,7 @@ export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
 
   const content = (
     <>
-      <span className="flex max-w-full flex-wrap items-center justify-center gap-x-1 gap-y-0.5">
+      <span className="live-pill-main flex max-w-full flex-wrap items-center justify-center">
         {waiting ? (
           <span
             data-testid="ticket-pill-waiting"
@@ -112,8 +112,12 @@ export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
     </>
   );
 
+  // A Review pill carries the builder-to-reviewer pair on a second line; a multi-line pill
+  // takes small rounded corners so its text never crosses a full-radius bottom curve.
+  const multiLine = t.stage === "review";
   const classes = cn(
-    "live-pill group relative inline-flex max-w-full flex-col items-center gap-0.5 rounded-full border bg-surface-1 px-1 py-0.5",
+    "live-pill group relative inline-flex max-w-full flex-col items-center gap-0.5 border bg-surface-1 py-1",
+    multiLine ? "rounded-md" : "rounded-full",
     "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
     tone,
     travel && "live-travel",

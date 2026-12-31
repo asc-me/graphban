@@ -130,9 +130,9 @@ export function Stations({
           data-stage={s}
           aria-label={`${STAGE_LABEL[s]} station`}
           className={cn(
-            "live-station flex min-h-[112px] flex-col rounded-[10px] border bg-surface-1",
+            "live-station flex h-full min-h-[112px] flex-col rounded-[10px] border bg-surface-1",
             release
-              ? "border-dashed border-line-2"
+              ? "border-dashed border-line-3"
               : needsYou
                 ? "border-st-needs_you"
                 : "border-line-2",
@@ -195,18 +195,18 @@ export function Stations({
           <path
             d={route}
             fill="none"
-            stroke="var(--color-line-hover)"
-            strokeWidth={1}
-            strokeDasharray="4 4"
+            stroke="var(--color-line-3)"
+            strokeWidth={2}
+            strokeDasharray="2 2"
           />
         </svg>
         <div
           data-testid="stations-top"
-          className="relative z-10 flex items-stretch gap-2"
+          className="relative z-10 flex items-stretch gap-1.5"
         >
           <span
             data-testid="walkway-in"
-            className="w-4 shrink-0 self-center text-center font-mono text-[10px] uppercase tracking-wide text-faint"
+            className="w-3 shrink-0 self-center text-center font-mono text-[10px] uppercase tracking-wide text-faint"
           >
             In
           </span>
@@ -214,7 +214,7 @@ export function Stations({
         </div>
         <div
           data-testid="stations-bottom"
-          className="relative z-10 mt-2 flex flex-row-reverse items-stretch gap-2 px-[18%]"
+          className="relative z-10 mt-2 flex flex-row-reverse items-stretch gap-1.5 px-[14%]"
         >
           {BOTTOM.map((s) => station(s))}
           <span

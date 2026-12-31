@@ -138,11 +138,24 @@ describe("Room stations (GRPH-3519)", () => {
     expect(onOpenAlone).toHaveBeenCalledTimes(1);
   });
 
-  it("draws Release empty with a dashed outline", () => {
+  it("draws Release empty with a visible dashed outline", () => {
     renderStations([ticket({ id: "CORE-9", stage: "release" })]);
     const release = station("release");
     expect(release.className).toContain("border-dashed");
+    expect(release.className).toContain("border-line-3");
     expect(within(release).queryAllByTestId("room-ticket")).toHaveLength(0);
+  });
+
+  it("uses small rounded corners for a multi-line Review pill and full round ends otherwise", () => {
+    renderStations([
+      ticket({ id: "CORE-12", stage: "review", status: "review" }),
+      ticket({ id: "CORE-13", stage: "build" }),
+    ]);
+    const review = within(station("review")).getByTestId("room-ticket");
+    const build = within(station("build")).getByTestId("room-ticket");
+    expect(review.className).toContain("rounded-md");
+    expect(review.className).not.toContain("rounded-full");
+    expect(build.className).toContain("rounded-full");
   });
 
   it("shows Done N from the read's done-today count, and says not reported when absent", () => {

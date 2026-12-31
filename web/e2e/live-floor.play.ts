@@ -118,6 +118,156 @@ test("no pill covers its station's name, agent count or another pill, at 380px a
   await measure();
 });
 
+test("no text inside a pill crosses its rounded outline at 380px and full room width", async ({ page }) => {
+  const measure = async () => {
+    const result = await page.evaluate(() => {
+      const insideRounded = (
+        x: number,
+        y: number,
+        left: number,
+        top: number,
+        right: number,
+        bottom: number,
+        radii: { tl: number; tr: number; br: number; bl: number },
+      ) => {
+        if (x < left || x > right || y < top || y > bottom) return false;
+        const inCorner = (cx: number, cy: number, r: number, xMin: number, xMax: number, yMin: number, yMax: number) => {
+          if (x < xMin || x > xMax || y < yMin || y > yMax) return true;
+          return (x - cx) ** 2 + (y - cy) ** 2 <= r ** 2 + 0.01;
+        };
+        return (
+          inCorner(left + radii.tl, top + radii.tl, radii.tl, left, left + radii.tl, top, top + radii.tl) &&
+          inCorner(right - radii.tr, top + radii.tr, radii.tr, right - radii.tr, right, top, top + radii.tr) &&
+          inCorner(right - radii.br, bottom - radii.br, radii.br, right - radii.br, right, bottom - radii.br, bottom) &&
+          inCorner(left + radii.bl, bottom - radii.bl, radii.bl, left, left + radii.bl, bottom - radii.bl, bottom)
+        );
+      };
+      const parseRadius = (value: string, size: number) => {
+        const n = Number.parseFloat(value);
+        return Number.isFinite(n) ? Math.min(n, size / 2) : 0;
+      };
+      const problems: string[] = [];
+      let pills = 0;
+      let reviewPills = 0;
+      for (const pill of document.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+        pills += 1;
+        if (pill.closest<HTMLElement>('[data-testid="station"]')?.getAttribute("data-stage") === "review") reviewPills += 1;
+        const id = pill.getAttribute("data-ticket") ?? "?";
+        const r = pill.getBoundingClientRect();
+        const cs = getComputedStyle(pill);
+        const border = parseFloat(cs.borderTopWidth) || 0;
+        const left = r.left + border;
+        const top = r.top + border;
+        const right = r.right - border;
+        const bottom = r.bottom - border;
+        const width = right - left;
+        const height = bottom - top;
+        const inset = (value: string, size: number) => Math.max(0, parseRadius(value, size) - border);
+        const radii = {
+          tl: inset(cs.borderTopLeftRadius, Math.min(width, height)),
+          tr: inset(cs.borderTopRightRadius, Math.min(width, height)),
+          br: inset(cs.borderBottomRightRadius, Math.min(width, height)),
+          bl: inset(cs.borderBottomLeftRadius, Math.min(width, height)),
+        };
+        const walker = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT);
+        let node: Node | null;
+        while ((node = walker.nextNode())) {
+          const text = node.nodeValue?.trim() ?? "";
+          const parent = node.parentElement;
+          if (!text || !parent) continue;
+          if (parent.closest('[data-testid="ticket-status"], .sr-only')) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const tr of range.getClientRects()) {
+            if (tr.width <= 0 || tr.height <= 0) continue;
+            for (const [x, y] of [
+              [tr.left, tr.top],
+              [tr.right, tr.top],
+              [tr.right, tr.bottom],
+              [tr.left, tr.bottom],
+            ] as const) {
+              if (!insideRounded(x, y, left, top, right, bottom, radii)) {
+                problems.push(`${id}: "${text}" crosses the pill outline`);
+                break;
+              }
+            }
+          }
+        }
+      }
+      return { problems, pills, reviewPills };
+    });
+    expect(result.problems).toEqual([]);
+    expect(result.pills).toBeGreaterThan(0);
+    expect(result.reviewPills).toBeGreaterThan(0);
+  };
+
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+  const widths = await page.getByTestId("live-room").evaluateAll((els) =>
+    els.map((el) => el.getBoundingClientRect().width),
+  );
+  expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
+  await measure();
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await measure();
+});
+
+test("a pill with a face and a nine-character id is one line tall at 380px and full room width", async ({ page }) => {
+  const measure = async () => {
+    const result = await page.evaluate(() => {
+      const problems: string[] = [];
+      let measured = 0;
+      for (const pill of document.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+        const stage = pill.closest<HTMLElement>('[data-testid="station"]')?.getAttribute("data-stage");
+        if (stage === "review") continue;
+        const idEl = pill.querySelector<HTMLElement>('[data-testid="ticket-chip-id"]');
+        const face = pill.querySelector<HTMLElement>('[data-testid="agent-face"]');
+        const id = idEl?.textContent?.trim() ?? "";
+        if (!idEl || !face || id.length !== 9) continue;
+        measured += 1;
+        const pr = pill.getBoundingClientRect();
+        const ir = idEl.getBoundingClientRect();
+        const fr = face.getBoundingClientRect();
+        const cs = getComputedStyle(pill);
+        const oneLine =
+          Math.max(ir.height, fr.height) +
+          parseFloat(cs.paddingTop) +
+          parseFloat(cs.paddingBottom) +
+          parseFloat(cs.borderTopWidth) +
+          parseFloat(cs.borderBottomWidth) +
+          2;
+        if (pr.height > oneLine) problems.push(`${id}: ${pr.height.toFixed(1)}px tall, one line is ${oneLine.toFixed(1)}px`);
+        if (Math.abs((ir.top + ir.bottom) / 2 - (fr.top + fr.bottom) / 2) > 2) {
+          problems.push(`${id}: face and id are not on one line`);
+        }
+      }
+      return { problems, measured };
+    });
+    expect(result.problems).toEqual([]);
+    expect(result.measured).toBeGreaterThan(0);
+  };
+
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+  await measure();
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await measure();
+});
+
 test("a pill's state word is visible on keyboard focus", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 900 });
   await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
@@ -161,6 +311,14 @@ test("the dashed walkway runs from In through all seven stations to Done at 380p
         const merge = rect("merge")!;
         const release = rect("release")!;
         const learn = rect("learn")!;
+        const level = (rows: ReturnType<typeof rect>[], label: string) => {
+          const first = rows[0]!;
+          if (rows.some((s) => Math.abs(s!.top - first.top) > 1 || Math.abs(s!.bottom - first.bottom) > 1)) {
+            out.push(`${name}: ${label} stations are not level`);
+          }
+        };
+        level([spec, plan, build, review], "top row");
+        level([merge, release, learn], "bottom row");
         const segs = [...(path.getAttribute("d") ?? "").matchAll(/M ([\d.-]+) ([\d.-]+) L ([\d.-]+) ([\d.-]+)/g)].map(
           (m) => ({ x1: Number(m[1]), y1: Number(m[2]), x2: Number(m[3]), y2: Number(m[4]) }),
         );
