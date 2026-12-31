@@ -437,6 +437,41 @@ describe("Settings → Sessions (GRPH-P137, GRPH-2719)", () => {
       new Date(ends).toLocaleDateString());
   });
 
+  const endsIn = (days: number) => new Date(Date.now() + days * 86400_000).toISOString();
+  const endsCell = async (over: Partial<Session>) => {
+    renderSessions([{ ...browser, ...over }]);
+    return within((await screen.findAllByTestId("session-row"))[0]).getByTestId("session-ends");
+  };
+
+  it("a browser sign-in with no keys shows only its end date, even close to it (GRPH-3584)", async () => {
+    const ends = endsIn(3);
+    const cell = await endsCell({ live_keys: 0, ends_at: ends });
+    expect(cell.textContent).toBe(new Date(ends).toLocaleDateString());
+  });
+
+  it("a browser sign-in with keys says how many end with it and when, unmarked before 14 days (GRPH-3584)", async () => {
+    const ends = endsIn(15);
+    const cell = await endsCell({ live_keys: 3, ends_at: ends });
+    expect(cell).toHaveTextContent(`3 keys end with it on ${new Date(ends).toLocaleDateString()}`);
+    expect(cell).not.toHaveTextContent("Needs attention");
+    expect(cell).not.toHaveTextContent("gban setup");
+  });
+
+  it("inside 14 days the row says in words it needs attention, and what to do (GRPH-3584)", async () => {
+    const ends = endsIn(13);
+    const cell = await endsCell({ live_keys: 1, ends_at: ends });
+    expect(cell).toHaveTextContent(`1 key ends with it on ${new Date(ends).toLocaleDateString()}`);
+    expect(cell).toHaveTextContent("Needs attention: ends within 14 days.");
+    expect(cell).toHaveTextContent("Sign in again and run gban setup on that machine for a new key.");
+    expect(cell).toHaveTextContent("sign out this session first");
+  });
+
+  it("a sign-in that already ended does not say its keys are still to end (GRPH-3584)", async () => {
+    const ends = endsIn(-1);
+    const cell = await endsCell({ live_keys: 2, ends_at: ends, state: "max_age" });
+    expect(cell.textContent).toBe(new Date(ends).toLocaleDateString());
+  });
+
   it("lists each sign-in with machine, kind and the live keys under it", async () => {
     renderSessions([cli, browser]);
     const rows = await screen.findAllByTestId("session-row");
