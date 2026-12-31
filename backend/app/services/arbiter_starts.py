@@ -168,6 +168,30 @@ def open_count(db: Session) -> int:
         ArbiterStart.open_slot.is_not(None))) or 0
 
 
+def _check_model(db: Session, model: str, harness: str) -> None:
+    """Refuse, before any key is made, a start whose server model is not chosen or no longer
+    frontier or S, or whose model the watcher says it runs is not (GRPH-3428). A 409 that uses
+    no try: it is about the watcher's setup, not the question."""
+    from app.errors import Refused
+
+    hint = ("a server admin chooses the model at PUT /api/settings/arbiter; no try was used")
+    stored = arbiter_config.read(db)["model"]
+    if not stored.strip():
+        raise Refused(409, "no arbiter model is chosen for the server; choose one at "
+                      "PUT /api/settings/arbiter; no arbiter key was minted",
+                      rule_id="arbiter.model_not_chosen", hint=hint)
+    problem = arbiter_config.model_problem(stored)
+    if problem is None:
+        if not (model or "").strip():
+            problem = ("", "the start names no model; the watcher says which model it will "
+                       "run, and the tier map must place it at frontier or S")
+        else:
+            problem = arbiter_config.model_problem(f"{harness}:{model}")
+    if problem is not None:
+        raise Refused(409, problem[1] + "; no arbiter key was minted",
+                      rule_id="arbiter.model_below_frontier", hint=hint)
+
+
 def start_one(db: Session, *, user_id: str, question_ref: str, version: str, machine: str = "",
               model: str = "", harness: str = "") -> dict:
     """Start an arbiter on one question version in ONE transaction (GRPH-3427): check the
@@ -205,6 +229,7 @@ def start_one(db: Session, *, user_id: str, question_ref: str, version: str, mac
                           "has a recommendation, is running, or is out of tries",
                           rule_id="arbiter.not_wanted",
                           hint="read the wanted list again")
+        _check_model(db, model, harness)
         limit = arbiter_config.read(db)["max_running"]
         if open_count(db) >= limit:
             raise Refused(409, f"{limit} arbiters are already running; no arbiter key was minted",
@@ -218,9 +243,16 @@ def start_one(db: Session, *, user_id: str, question_ref: str, version: str, mac
             label="arbiter", arbiter_seat=seat.id, question=question.key, machine=machine,
             model=model, harness=harness, commit=False)
         db.commit()
+    except Refused as e:
+        db.rollback()
+        if e.rule_id in ("arbiter.model_not_chosen", "arbiter.model_below_frontier"):
+            arbiter_config.set_last_failure(db, str(e.detail))
+        raise
     except BaseException:
         db.rollback()
         raise
-    return {"seat_id": seat.id, "enrolment_code": code, "key": plaintext, "key_id": row.id,
+    if arbiter_config.last_failure(db):
+        arbiter_config.set_last_failure(db, "")
+    return {"model": arbiter_config.read(db)["model"], "seat_id": seat.id, "enrolment_code": code, "key": plaintext, "key_id": row.id,
             "question": question.key, "question_version": version, "project_id": project.id,
             "standards": bool(project.arbiter_standards), "expires_at": row.expires_at}

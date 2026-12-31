@@ -535,6 +535,18 @@ once: it only recommends, and the person decides on the Triage page
   against every start with no ending, so two machines cannot both pass it; a refusal is a 409
   (`arbiter.at_start_limit`), uses no try and leaves nothing behind. A start made by an older
   per-project watcher counts towards the limit and is never refused by it.
+- **One model for the server (GRPH-3428).** The server setting stores one `harness:model`.
+  `GET /api/settings/arbiter` lists `choices`: the packaged tier map's (`fleet_matrix.ROWS`)
+  `frontier` and `s` rows on a harness whose child can be limited to the arbiter's tools
+  (today `claude`; the server's copy sits beside a test that fails when it differs from the
+  watcher's `ARBITER_GRANT_VENDORS`). Project overrides of the tier map do not count. Saving
+  anything else is a 422 naming it; only a signed-in server admin can save. The wanted list
+  and the start reply carry the chosen `model`, so the watcher never picks one. A start is a
+  409 before a key is made, uses no try and stores its reason as `last_failure` when no model
+  is chosen (`arbiter.model_not_chosen`), or the stored model, or the one the start says the
+  watcher will run, is not at frontier or S (`arbiter.model_below_frontier`) - a release that
+  drops the model from the tier map stops starts, and no other model is used. Per-project
+  watchers keep working as before.
 - Nothing starts while the project's arbiter switch is off. Off is the default; a signed-in
   project owner or admin turns it on from the Triage page, and an API key cannot.
 - The answering child (`--on wait-decision`) still looks for a source first, and the person is
