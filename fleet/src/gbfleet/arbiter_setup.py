@@ -15,6 +15,7 @@ from __future__ import annotations
 import getpass
 import os
 import socket
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -26,6 +27,8 @@ from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachabl
 
 NAME = "arbiter"
 _CLAUDE_TOKENS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+#: macOS Keychain item Claude Code writes; a signed-in Mac often has no credentials file.
+_CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 
 
 def read_key(*, stdin=None, prompt: Callable[[str], str] = getpass.getpass) -> str:
@@ -36,15 +39,68 @@ def read_key(*, stdin=None, prompt: Callable[[str], str] = getpass.getpass) -> s
     return prompt("Arbiter watcher key (hidden): ").strip()
 
 
+def _claude_credentials_file(home: Path) -> Path:
+    return home / ".claude" / ".credentials.json"
+
+
+def _claude_env_token() -> bool:
+    return any(os.environ.get(k) for k in _CLAUDE_TOKENS)
+
+
+def _claude_keychain_item_present() -> bool | None:
+    """Whether the Claude Code Keychain item exists. Exit code only; the secret is never read.
+
+    None: `security` could not be asked (missing binary, timeout, locked Keychain prompt).
+    """
+    try:
+        done = subprocess.run(
+            ["security", "find-generic-password", "-s", _CLAUDE_KEYCHAIN_SERVICE],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.returncode == 0
+
+
 def signed_in(vendor: str, home: Path | None = None) -> bool | None:
     """Whether `vendor` has a login this machine can carry. None: not something we can read."""
+    asked_home = home
     home = home or Path.home()
     if vendor == "claude":
-        return (any(os.environ.get(k) for k in _CLAUDE_TOKENS)
-                or (home / ".claude" / ".credentials.json").is_file())
+        if _claude_env_token() or _claude_credentials_file(home).is_file():
+            return True
+        # On macOS a signed-in Claude Code keeps the login in the Keychain and writes no
+        # .credentials.json. Ask only for the real home: a test home is not that Keychain.
+        if sys.platform == "darwin" and (
+                asked_home is None or home.resolve() == Path.home().resolve()):
+            found = _claude_keychain_item_present()
+            if found is None:
+                return None
+            return found
+        return False
     if vendor == "codex":
         return (home / ".codex" / "auth.json").is_file() or bool(os.environ.get("OPENAI_API_KEY"))
     return None
+
+
+def env_only_claude_login(home: Path | None = None) -> bool:
+    """True when Claude's only login evidence is a token in this process's environment.
+
+    The installed service does not inherit the setup shell, so that token will not be there
+    when the watcher later starts a child.
+    """
+    home = home or Path.home()
+    if not _claude_env_token():
+        return False
+    if _claude_credentials_file(home).is_file():
+        return False
+    if sys.platform == "darwin" and _claude_keychain_item_present() is True:
+        return False
+    return True
 
 
 def per_project_services() -> list[str]:
@@ -103,6 +159,11 @@ def setup(server: str, key: str, *, out=None,
         why = (harness_check or _check_harness)(vendor, model)
         if why:
             return _fail(out, why)
+        if harness_check is None and vendor == "claude" and env_only_claude_login():
+            print("WARNING claude's login is only in this shell's environment "
+                  f"({' or '.join(_CLAUDE_TOKENS)}); the installed service does not inherit "
+                  "it. Sign in with `claude` so the login is on disk or in the Keychain, "
+                  "or the watcher will start signed out.", file=out)
 
         others = per_project_services()
         try:

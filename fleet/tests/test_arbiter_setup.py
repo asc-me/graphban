@@ -8,6 +8,9 @@ rename the service per call and `test_running_twice_*` fails; skip `put_arbiter_
 from __future__ import annotations
 
 import io
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -125,6 +128,68 @@ def test_signed_in_reads_the_login(tmp_path, monkeypatch):
     (tmp_path / ".claude" / ".credentials.json").write_text("{}")
     assert arbiter_setup.signed_in("claude", tmp_path) is True
     assert arbiter_setup.signed_in("grok", tmp_path) is None
+
+
+def test_signed_in_on_darwin_asks_the_keychain(tmp_path, monkeypatch):
+    """A signed-in Mac has no .credentials.json; the Keychain item is the login."""
+    for k in arbiter_setup._CLAUDE_TOKENS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    calls = []
+
+    def present(cmd, **kw):
+        calls.append((cmd, kw))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(arbiter_setup.subprocess, "run", present)
+    assert arbiter_setup.signed_in("claude") is True
+    assert calls and calls[0][0] == [
+        "security", "find-generic-password", "-s", "Claude Code-credentials"]
+    assert "-w" not in calls[0][0]
+    assert calls[0][1].get("stdout") is subprocess.DEVNULL
+    assert calls[0][1].get("stderr") is subprocess.DEVNULL
+
+    def missing(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 44)
+
+    monkeypatch.setattr(arbiter_setup.subprocess, "run", missing)
+    assert arbiter_setup.signed_in("claude") is False
+
+    def cannot_ask(cmd, **kw):
+        raise OSError("security missing")
+
+    monkeypatch.setattr(arbiter_setup.subprocess, "run", cannot_ask)
+    assert arbiter_setup.signed_in("claude") is None
+
+
+def test_signed_in_on_linux_does_not_ask_the_keychain(tmp_path, monkeypatch):
+    for k in arbiter_setup._CLAUDE_TOKENS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    def boom(cmd, **kw):
+        raise AssertionError(f"linux must not call {cmd}")
+
+    monkeypatch.setattr(arbiter_setup.subprocess, "run", boom)
+    assert arbiter_setup.signed_in("claude") is False
+
+
+def test_env_token_login_warns_the_service_does_not_inherit(tmp_path, monkeypatch):
+    for k in arbiter_setup._CLAUDE_TOKENS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-not-a-real-key")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr("gbfleet.adapters.resolve", lambda vendor: None)
+    out = io.StringIO()
+    code = arbiter_setup.setup("http://box.invalid", KEY, out=out, client_factory=FakeClient,
+                               machine="m1")
+    text = out.getvalue()
+    assert code == 0, text
+    assert "does not inherit" in text
+    assert "ANTHROPIC_API_KEY" in text
+    assert "sk-test-not-a-real-key" not in text
 
 
 def test_running_twice_leaves_one_service_with_the_newer_key():
