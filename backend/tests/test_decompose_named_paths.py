@@ -261,3 +261,9 @@ def test_a_files_line_keeps_the_underscores_of_a_name():
     assert prd_svc.piece_files("Files: __init__.py, _helpers.py, _a.py_") == [
         "__init__.py", "_helpers.py", "a.py"]
     assert prd_svc.piece_files("**Files:** __init__.py") == ["__init__.py"]
+
+
+def test_a_touches_line_keeps_a_root_dotfile():
+    """GRPH-3592. The `Touches:` pattern had the same gap as the `Files:` one."""
+    assert prd_svc.section_touches("Touches: `.gbagent.toml`, `.gitignore`.") == [
+        ".gbagent.toml", ".gitignore"]

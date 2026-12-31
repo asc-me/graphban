@@ -12904,7 +12904,8 @@ _TOUCHES_LINE = re.compile(
     re.IGNORECASE)
 #: A `Touches:` entry: a path as `_FILES_PATH` reads it, or a glob over one
 #: (`backend/alembic/versions/*`).
-_TOUCHES_PATH = re.compile(r"^(?:[\w.\-*]+/)+[\w.\-*]*$|^[\w\-*][\w.\-*]*\.[\w*]+$")
+_TOUCHES_PATH = re.compile(
+    r"^(?:[\w.\-*]+/)+[\w.\-*]*$|^[\w\-*][\w.\-*]*\.[\w*]+$|^\.[A-Za-z][\w.\-*]*$")
 
 
 def section_touches(text: str) -> list[str]:
