@@ -248,3 +248,16 @@ project's entities (`_resume`). Two gates, open only after that 200:
 console stored `on`). Turning sharing off closes the second at once, before any report; the
 stored `on` stays until a report of `off` is answered. A 422 naming `triage`, `question`,
 `asked_by`, `host`, `recommendations` or `arbiter` re-reads the choice, reports again and rebuilds.
+
+## Agent labels without their host (GRPH-3439)
+
+Unless the project's sharing setting (`share_details`, GRPH-3438) is on, every agent label
+sent to the console goes through `project_sync_payload.short_agent_label`: everything from
+`@` on is dropped, and so is any host an agent registered with (`capabilities.host`), wherever
+it appears. Nothing left means `agent`. It applies to `held_by.label` (`holders`, in item
+records and digests) and to each agent `actor` in `status_history` (`_display_actor`); a
+person's name is never shortened. `asked_by` must use it too. With sharing on, labels go as
+registered. After an upgrade `_resume` queues the items whose body hash changed, once.
+
+The Live snapshot has no sender today and none is built here. When it is built, its labels
+must use `short_agent_label`.
