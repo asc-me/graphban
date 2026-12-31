@@ -289,7 +289,7 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
     expect(chips().getByRole("button", { name: "Bench Lab" })).toHaveAttribute("aria-pressed", "false");
   });
 
-  it("with benchmark projects hidden, a room linked to one shows its name as a clickable link", async () => {
+  it.each(["Core and linked", "All projects"])("shows a clickable benchmark link in %s", async (filter) => {
     vi.mocked(api.liveRooms).mockImplementation(async (id?: string) => {
       if (id === "core") {
         return {
@@ -303,10 +303,23 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
       return selfRooms(id ?? "core");
     });
     renderLive();
-    const core = await roomEl("Core");
+    await roomEl("Core");
+    if (filter === "All projects") {
+      fireEvent.change(screen.getByLabelText("Project filter"), { target: { value: "__all__" } });
+      const side = await roomEl("Side");
+      expect(side.queryByTestId("room-links")).toBeNull();
+      expect(screen.queryByRole("region", { name: "Room Bench Lab" })).toBeNull();
+      expect(chips().queryByRole("button", { name: "Bench Lab" })).toBeNull();
+      expect(vi.mocked(api.liveRooms).mock.calls.map(([id]) => id)).not.toContain("bench");
+    }
     expect(screen.getByLabelText("Show benchmark projects")).not.toBeChecked();
+    const core = await roomEl("Core");
     const link = within(core.getByTestId("room-links")).getByRole("button", { name: "BNCH" });
     fireEvent.click(link);
+    if (filter === "All projects") {
+      expect(screen.getByLabelText("Project filter")).toHaveValue("bench");
+      await waitFor(() => expect(vi.mocked(api.liveRooms).mock.calls.map(([id]) => id)).toContain("bench"));
+    }
     await waitFor(() =>
       expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project"))).toEqual(["bench"]),
     );

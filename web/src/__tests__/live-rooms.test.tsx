@@ -595,6 +595,13 @@ describe("Live rooms (GRPH-2937)", () => {
     await waitFor(() => expect(vi.mocked(api.liveRooms).mock.calls.map((c) => c[0])).toContain("side"));
     await waitFor(() => expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project")))
       .toEqual(["core", "side"]));
+    const core = await roomEl("Core");
+    const side = await roomEl("Side");
+    expect(core.getByTestId("room-linked-to")).toHaveTextContent("Linked to SIDE");
+    expect(side.getByTestId("room-linked-from")).toHaveTextContent("Linked from CORE");
+    fireEvent.click(core.getByRole("button", { name: "SIDE" }));
+    expect(screen.getByLabelText("Project filter")).toHaveValue("__all__");
+    expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project"))).toEqual(["side"]);
   });
 
   const alert = (over: Partial<AlertRow>): AlertRow => ({

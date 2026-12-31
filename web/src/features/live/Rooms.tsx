@@ -59,6 +59,9 @@ function roomLinks(
 
 interface RoomsProps {
   rooms: LiveRoom[];
+  /** Full reads by home project in All projects, including links outside the grid. */
+  roomReads: Map<string, LiveRoom[]>;
+  onSelectProject: (projectId: string) => void;
   initialView: RoomsView;
   /** Project id -> tag, from the project read. */
   projectTags?: Record<string, string>;
@@ -76,7 +79,9 @@ interface RoomsProps {
 
 /** Each project in the filter is a room card in a grid (GRPH-2937, GRPH-3518). Clicking a
  *  project name opens that room alone at full width with its queues; "All rooms" goes back. */
-export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, onShow, showAllEpoch, onTicket }: RoomsProps) {
+export function Rooms({
+  rooms, roomReads, onSelectProject, initialView, projectTags, hidden, stale, onHide, onShow, showAllEpoch, onTicket,
+}: RoomsProps) {
   const reduced = useReducedMotion();
   const moved = useMovedTickets(rooms);
   const [soloId, setSoloId] = React.useState<string | null>(null);
@@ -91,10 +96,12 @@ export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, 
   const solo = soloId && shown.some((r) => r.project_id === soloId) ? soloId : null;
   const visible = solo ? shown.filter((r) => r.project_id === solo) : shown;
   const label = (r: LiveRoom) => projectTags?.[r.project_id] ?? r.name;
-  // Following a link to another room opens it alone, even if it was hidden.
+  // Open a room already in the grid alone. A link outside it (e.g. a benchmark)
+  // selects that project explicitly, so only the click starts its rooms read.
   function openRoom(projectId: string) {
     if (hidden.has(projectId)) onShow(projectId);
     if (rooms.some((r) => r.project_id === projectId)) setSoloId(projectId);
+    else onSelectProject(projectId);
   }
   return (
     <div className="space-y-3">
@@ -117,7 +124,7 @@ export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, 
               key={r.project_id}
               room={r}
               tag={projectTags?.[r.project_id] ?? r.project_id.toUpperCase()}
-              links={roomLinks(r, rooms, label)}
+              links={roomLinks(r, roomReads.get(r.project_id) ?? rooms, label)}
               initialView={initialView}
               open={solo === r.project_id}
               moved={roomMoved}

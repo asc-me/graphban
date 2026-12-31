@@ -177,8 +177,16 @@ export function LiveView() {
     view !== "agents" && allMode,
     paused,
   );
-  const rooms: LiveRoom[] = allMode
-    ? roomsAll.flatMap((q) => q.data?.rooms.filter((r) => r.direction === "self") ?? [])
+  // Each read describes links relative to its own project. Keep those links for the
+  // headers even when All projects draws only the self room from each read.
+  const roomReads = new Map<string, LiveRoom[]>();
+  if (allMode) {
+    for (const { data } of roomsAll) {
+      if (data) roomReads.set(data.project_id, data.rooms);
+    }
+  }
+  const rooms = allMode
+    ? [...roomReads.values()].flatMap((read) => read.filter((r) => r.direction === "self"))
     : roomsOne.data?.rooms ?? [];
   // Pending, not only fetching: before the project resolves the read has not started, and an
   // empty room list then would read as "no rooms" rather than "not loaded yet".
@@ -241,6 +249,10 @@ export function LiveView() {
   const { data: roomsFeed } = useLiveProjectFeed(streamProject || undefined, intervalMs, !paused && view !== "agents");
   const [ticket, setTicket] = React.useState<string | null>(null);
   const filterLabel = allMode ? null : `${projects.find((p) => p.id === filterId)?.name ?? filterId} and linked`;
+  function selectProject(id: string) {
+    setFilter(id);
+    setTicket(null);
+  }
 
   const feed = focusId ? focusFeed : projectFeed;
   const lanes = React.useMemo(
@@ -283,10 +295,7 @@ export function LiveView() {
               <LiveFilter
                 value={filterId}
                 projects={projects}
-                onChange={(v) => {
-                  setFilter(v);
-                  setTicket(null);
-                }}
+                onChange={selectProject}
                 showBenchmark={showBenchmark}
                 onShowBenchmarkChange={setShowBenchmark}
               />
@@ -422,6 +431,8 @@ export function LiveView() {
                   />
                   <Rooms
                     rooms={rooms}
+                    roomReads={roomReads}
+                    onSelectProject={selectProject}
                     initialView={initialRoomView}
                     projectTags={projectTags}
                     stale={staleRooms}
