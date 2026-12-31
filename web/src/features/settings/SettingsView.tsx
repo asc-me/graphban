@@ -27,6 +27,7 @@ import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
 import { ProjectAreasPanel } from "@/features/settings/ProjectAreasPanel";
 import { ProjectReposPanel } from "@/features/settings/ProjectReposPanel";
 import { CloudTag } from "@/components/shell/CloudTag";
+import { ArbiterPanel } from "@/features/settings/ArbiterPanel";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { prefersReducedMotion } from "@/features/onboarding/WizardGraphic";
 import { copyText } from "@/lib/clipboard";
@@ -55,6 +56,8 @@ const SELF_HOST_NAV: { group: string; items: { to: string; label: string; end?: 
     items: [
       { to: settingsPath("deployment/providers"), label: "AI providers" },
       { to: settingsPath("deployment/sync"), label: "Cloud / Sync" },
+      // Who recommends answers to questions that reach a person (GRPH-3435).
+      { to: settingsPath("deployment/arbiter"), label: "Arbiter" },
       { to: settingsPath("deployment/https"), label: "HTTPS" },
       { to: settingsPath("deployment/gitops"), label: "Gitops" },
       // One App for the whole box, owned by the org rather than by a project or by Graphban
@@ -143,6 +146,7 @@ function SelfHostPane({ pathname }: { pathname: string }) {
       </>
     );
   }
+  if (pathname.startsWith(settingsPath("deployment/arbiter"))) return <ArbiterPanel />;
   if (pathname.startsWith(settingsPath("deployment/https"))) return <HttpsPanel />;
   if (pathname.startsWith(settingsPath("deployment/github"))) return <GitHubAppPanel />;
   if (pathname.startsWith(settingsPath("deployment/installations"))) return <InstallationsSection />;
