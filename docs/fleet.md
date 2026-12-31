@@ -20,6 +20,20 @@ It has two tabs: **Fleet management** and **Harness config**.
 - **Ready work**: non-colliding work and why anything held back is waiting.
 - Prompt snippets and install steps for an all-in-one agent or planner, and supervisor setup.
 
+### Labels on the pull request (GRPH-3487)
+
+When gbfleet opens a pull request, on the `gh` route and on the REST route, it labels it from
+the tasks it carries: `type: fix`, the PRD id (described with the PRD's title, shortened to
+GitHub's 100-character limit) and `area: web`, one label per distinct value. A fact the task
+does not record adds no label. A missing label is created once; an existing one is reused.
+A task with `severity: security` gets these labels and nothing that says it is a security fix:
+not in a label, label description, title, body, branch name or comment.
+
+Labels never hold up work. If GitHub refuses one or the call allowance is spent, the pull
+request still opens and the drain log prints `labels missing: <names> (<reason>)`. A task
+the drain cannot read, or a client that may not call `get_item_details`, is named in that
+same log line. Creating a label that another drain just created is treated as success.
+
 ### Which key supervises a wave
 
 A supervisor (`gbfleet up` / `until`) records each child's base, lease and PR on
@@ -787,3 +801,7 @@ and macOS, and handed to CreateProcess as is on Windows. For
 pipes or redirects, ask for the shell yourself: `--on-notify "sh -c 'jq .outcome >> ~/drains.log'"`.
 
 Fleet shows only what is running: live agents, and running drains in the Wave tab, each linking to its report on the Runs page. Counts read "online now" and "seen this week"; there is no lifetime agent total.
+
+## A review runs on a different key than the build (GRPH-P168)
+
+The project setting `review_key_rule` is `advise` (default) or `enforce`. At `enforce`, a reviewer on the same API key as any author of the item, or on the renewed form of that key, is refused at `claim_review` and at `sign_off`; two seats on one key no longer make it independent. The refusal names the rule and says to get a review key (a drain mints one per reviewer). At `advise` nothing is refused that is accepted today.

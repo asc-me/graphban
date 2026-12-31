@@ -15,13 +15,16 @@ import datetime as dt
 import json
 import os
 import pathlib
+import pty
 import re
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 
 import pytest
 
@@ -402,26 +405,42 @@ def history(tmp_path: pathlib.Path) -> pathlib.Path:
     return src
 
 
-KINDS = {"GRPH-1344": "feature", "GRPH-1345": "fix"}
+def _tasks(table, unfinished=()):
+    def tasks(ids):
+        return {i: dict(table.get(i, {})) for i in ids}, set(unfinished)
+    return tasks
 
 
-def test_THE_CALL_since_lines_are_tagged_and_highlights_lead(tmp_path, capsys):
+TABLE = {
+    "GRPH-1344": {"kind": "feature", "prd_id": "GRPH-P9", "area": "ui"},
+    "GRPH-1345": {"kind": "fix"},
+}
+
+
+def _since(body, prev=VER):
+    return body[body.index(f"**Since {prev}**"):].split("\n\n")[0].splitlines()[1:]
+
+
+def test_THE_CALL_since_is_grouped_by_prd_then_type(tmp_path, capsys):
     src = history(tmp_path)
-    asked: list[list[str]] = []
+    asked = []
 
-    def kinds(ids):
+    def tasks(ids):
         asked.append(list(ids))
-        return {i: KINDS.get(i, "") for i in ids}
+        return _tasks(TABLE)(ids)
 
-    body, prev, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", kinds=kinds)
+    body, prev, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=tasks,
+                                      prds=lambda ids: {"GRPH-P9": "Attached boxes"})
     assert prev == VER
     assert asked == [["GRPH-1344", "GRPH-1345"]]
-    since = body[body.index(f"**Since {VER}**"):].split("\n\n")[0].splitlines()[1:]
-    assert since == [
+    assert _since(body) == [
+        "**PRD GRPH-P9: Attached boxes** (completes this PRD's tasks)",
+        "- #1347 [feature] [ui] Attached box fetches its own notes (GRPH-1344)",
+        "**Fixes**",
+        "- #1348 Fix the summary pill (GRPH-1345)",
+        "**Other changes**",
         "- #1359 [fleet 0.18.12] Bump graphban-fleet",
         "- #1360 [cli 0.9.0] Ship gban",
-        "- #1347 [feature] Attached box fetches its own notes (GRPH-1344)",
-        "- #1348 Fix the summary pill (GRPH-1345)",
         "- #1361 cli: pin click",
     ]
     hl = body[body.index("**Highlights**"):body.index(f"**Since {VER}**")]
@@ -429,38 +448,167 @@ def test_THE_CALL_since_lines_are_tagged_and_highlights_lead(tmp_path, capsys):
         "**Highlights**",
         "* fleet 0.18.12 released (#1359)",
         "* cli 0.9.0 released (#1360)",
-        "* Feature: #1347 Attached box fetches its own notes (GRPH-1344)",
+        "* PRD GRPH-P9: Attached boxes (completes this PRD's tasks)",
     ]
-    # Highlights are not `- ` lines, so "N changes" on any panel still counts five.
-    assert sum(1 for line in body.splitlines() if line.startswith("- ")) == 5
-    assert "could not classify" not in capsys.readouterr().err
+    assert "could not read" not in capsys.readouterr().err
 
 
-def test_no_highlights_block_when_nothing_is_a_release_or_feature(tmp_path):
+def test_a_prd_with_unfinished_tasks_says_it_adds_and_an_untyped_task_has_no_type_tag(tmp_path):
+    src = history(tmp_path)
+    table = {"GRPH-1344": {"prd_id": "GRPH-P9"}, "GRPH-1345": {"kind": "performance"}}
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234",
+                                   tasks=_tasks(table, {"GRPH-P9"}), prds=lambda ids: {})
+    lines = _since(body)
+    assert lines[0] == "**PRD GRPH-P9: GRPH-P9** (adds to this PRD's tasks)"
+    assert lines[1] == "- #1347 Attached box fetches its own notes (GRPH-1344)"
+    assert "**Performance**" in lines
+    assert "- #1348 Fix the summary pill (GRPH-1345)" in lines
+
+
+def test_a_pull_request_with_two_tasks_is_listed_under_each(tmp_path):
     src = make_repo(tmp_path)
     _git(src, "tag", "-a", VER, "-m", VER)
-    _land(src, "Fix the summary pill (GRPH-1345) (#1348)", {"b.txt": "b\n"})
+    _land(src, "Both (GRPH-1344, GRPH-1345) (#1400)", {"b.txt": "b\n"})
     body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234",
-                                   kinds=lambda ids: {i: "fix" for i in ids})
-    assert "**Highlights**" not in body
-    assert "- #1348 Fix the summary pill (GRPH-1345)" in body
+                                   tasks=_tasks(TABLE), prds=lambda ids: {"GRPH-P9": "T"})
+    lines = _since(body)
+    assert lines.count("- #1400 [feature] [ui] Both (GRPH-1344, GRPH-1345)") == 1
+    assert lines.index("**Fixes**") == lines.index("- #1400 Both (GRPH-1344, GRPH-1345)") - 1
 
 
-def test_unreadable_kinds_still_produce_notes_and_the_command_says_why(tmp_path, capsys):
+def test_a_fix_and_a_chore_in_one_pull_request_each_reach_their_heading(tmp_path):
+    src = make_repo(tmp_path)
+    _git(src, "tag", "-a", VER, "-m", VER)
+    _land(src, "Both kinds (GRPH-1, GRPH-2) (#1403)", {"b.txt": "b\n"})
+    table = {"GRPH-1": {"kind": "fix"}, "GRPH-2": {"kind": "chore"}}
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234",
+                                   tasks=_tasks(table), prds=lambda ids: {})
+    lines = _since(body)
+    fixes_at, other_at = lines.index("**Fixes**"), lines.index("**Other changes**")
+    line = "- #1403 Both kinds (GRPH-1, GRPH-2)"
+    assert line in lines[fixes_at:other_at]
+    assert line in lines[other_at:]
+
+
+def test_a_change_with_no_task_or_an_unknown_task_is_kept_untagged(tmp_path):
+    src = make_repo(tmp_path)
+    _git(src, "tag", "-a", VER, "-m", VER)
+    _land(src, "Unknown (GRPH-7777) (#1401)", {"b.txt": "b\n"})
+    _land(src, "No task (#1402)", {"c.txt": "c\n"})
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234",
+                                   tasks=_tasks({}), prds=lambda ids: {})
+    assert _since(body) == ["**Other changes**", "- #1401 Unknown (GRPH-7777)",
+                            "- #1402 No task"]
+
+
+def test_unreadable_tasks_publish_a_plain_list_and_the_command_says_why(tmp_path, capsys):
     src = history(tmp_path)
 
     def down(ids):
         raise rel.KindsUnreadable("http://box:8080 unreachable for GRPH-1344: refused")
 
-    body, _, changes = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", kinds=down)
+    body, _, changes = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=down)
     err = capsys.readouterr().err
-    assert "could not classify features" in err
+    assert "could not read the tasks" in err
     assert "http://box:8080 unreachable for GRPH-1344: refused" in err
     assert changes is not None and len(changes) == 5
-    assert "[feature]" not in body
-    # Package releases come from git, not the server, so they are still marked.
-    assert "- #1359 [fleet 0.18.12] Bump graphban-fleet" in body
+    assert _since(body)[0] == "- #1359 [fleet 0.18.12] Bump graphban-fleet"
+    assert "**PRD" not in body and "**Other changes**" not in body
     assert "**Highlights**" in body
+
+
+SEC = {"GRPH-1345": {"kind": "fix", "security": True}}
+
+
+def test_security_fixes_are_listed_only_when_the_publisher_says_so(tmp_path):
+    src = history(tmp_path)
+    asked = []
+
+    def yes(items):
+        asked.append(items)
+        return True
+
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=_tasks(SEC),
+                                   prds=lambda i: {}, security=yes)
+    assert asked == [[("GRPH-1345", "Fix the summary pill (GRPH-1345)")]]
+    assert "**Security**\n- #1348 Fix the summary pill (GRPH-1345)" in body
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=_tasks(SEC),
+                                   prds=lambda i: {}, security=lambda items: False)
+    assert "**Security**" not in body and "**Fixes**\n- #1348" in body
+
+
+def test_no_one_to_ask_leaves_security_out_and_names_no_fix(tmp_path, capsys):
+    src = history(tmp_path)
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=_tasks(SEC),
+                                   prds=lambda i: {}, security=lambda items: None)
+    err = capsys.readouterr().err
+    assert "**Security**" not in body and "ecurity" not in body.replace("security", "")
+    assert "were not listed as security" in err
+    assert "GRPH-1345" not in err and "summary pill" not in err
+    assert "- #1348 Fix the summary pill (GRPH-1345)" in body
+
+
+def test_ask_security_has_no_answer_without_a_terminal(monkeypatch):
+    monkeypatch.setattr(rel.sys.stdin, "isatty", lambda: False, raising=False)
+    assert rel.ask_security([("GRPH-1", "t")]) is None
+
+
+def _ask_security_redirected_stdout(answer: str) -> tuple[bytes, bytes, int]:
+    """stdin and stderr on a pty, stdout captured — the `notes "$(…)"` case."""
+    master, slave = pty.openpty()
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(REPO / 'scripts')!r})\n"
+        "import graphban_release as rel\n"
+        "ok = rel.ask_security([('GRPH-1', 'secret title')])\n"
+        "raise SystemExit(0 if ok is True else 1 if ok is False else 2)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=slave, stdout=subprocess.PIPE, stderr=slave,
+    )
+    os.close(slave)
+    seen = b""
+    deadline = time.time() + 5
+    try:
+        while b"[y/N]" not in seen and time.time() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seen += chunk
+        os.write(master, answer.encode())
+        stdout, _ = proc.communicate(timeout=5)
+        while True:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if not ready:
+                break
+            try:
+                chunk = os.read(master, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seen += chunk
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        os.close(master)
+    return stdout, seen, proc.returncode
+
+
+@pytest.mark.parametrize("answer,code", [("n\n", 1), ("y\n", 0)])
+def test_ask_security_prompt_stays_off_stdout_when_stdout_is_redirected(answer, code):
+    stdout, tty, got = _ask_security_redirected_stdout(answer)
+    assert stdout == b""
+    assert b"[y/N]" in tty
+    assert got == code
 
 
 def test_the_notes_command_names_a_missing_server_config(tmp_path, capsys, monkeypatch):
@@ -471,7 +619,7 @@ def test_the_notes_command_names_a_missing_server_config(tmp_path, capsys, monke
     assert rel.cmd_notes(src, "2026.10.4", ref="HEAD", fetch=False) == 0
     out = capsys.readouterr()
     assert "**Since 2026.10.3**" in out.out
-    assert "could not classify features — no Graphban URL" in out.err
+    assert "could not read the tasks — no Graphban URL" in out.err
 
 
 def _mcp_ok(item: str, **fields) -> dict:
