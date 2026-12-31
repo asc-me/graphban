@@ -265,6 +265,27 @@ counts the ledger's `question.edit` events (text or options changed) and `blocke
 of an answer. Ledger rows are not restored by `waits.undo`, so the version never comes back.
 A question with none of those has the bare digest, so earlier rulings still match.
 
+## Host and recommendations on item records (GRPH-3445)
+
+Behind `lifecycle.detail_fields_on` (sharing on, console stored `on`), an item record may carry
+`host` and `recommendations` (keys in graphban-control `docs/contract.md`, GBC-P37).
+
+- `host` is `projects.outpost_host` of the asking agent (`decision.asked_by`) for a question,
+  otherwise of the holder or last builder. Triage's "Host not recorded" and "No agent has worked
+  on this" are never sent; with no host the key is absent.
+- `recommendations` needs the question (the `triage_facts` gate) and has at most one entry per
+  `from`: `asker` (`decision.asker_recommendation`; no `based_on`, it stores no basis) and
+  `arbiter` (the `recommend` ruling whose `question_version` is the question's current digest;
+  one for an earlier version is not sent). `answer` is the option or text, `why` the stored
+  reason, with "Goes against the project's purpose: …" at its end when a `purpose_conflict` was
+  recorded; `based_on` is the sources, or the sentence that nothing was recorded.
+- **Answer-first.** An arbiter recommendation drawn to be answered first is not in the record at
+  all until the question is answered (same rule as `rulings.to_dict`). While it is held back,
+  `recommendations` carries the asker's entry only, and is absent (never `[]`) when there is
+  none. It is also absent when every stored recommendation is for an earlier version.
+- Rulings and the agents a host is read from are fetched once per build in `_Bulk`, only when the
+  gate is open.
+
 ## Agent labels without their host (GRPH-3439)
 
 Unless the project's sharing setting (`share_details`, GRPH-3438) is on, every agent label

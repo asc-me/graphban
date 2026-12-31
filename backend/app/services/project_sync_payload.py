@@ -321,6 +321,20 @@ class _Bulk:
         self.holders_on = holders_allowed(db, project_id)
         self.triage_on = self.holders_on and triage_facts_allowed(db, project_id)
         self.share_details = details_shared(db, project_id)
+        # GRPH-3445: host and recommendations, behind the second gate. The rulings and the
+        # agents a host is read from are fetched here, once per build.
+        self.details_on = detail_fields_allowed(db, project_id)
+        self.rulings: dict[str, list] = {}
+        self.host_agents: dict[str, object] = {}
+        if self.details_on:
+            from app.services import rulings as rulings_svc
+
+            by_id = {i.id: i for i in items}
+            for chunk in _chunks(list(by_id)):
+                self.rulings.update(rulings_svc.rows_for(db, [by_id[i] for i in chunk]))
+            for chunk in _chunks({_host_agent_id(i) for i in items} - {""}):
+                for agent in db.scalars(select(Agent).where(Agent.id.in_(chunk))).all():
+                    self.host_agents[agent.id] = agent
         self.agent_hosts: tuple[str, ...] = (
             () if self.share_details else agent_hosts(db, project_id))
         self.people: dict[str, User] = {}
@@ -447,7 +461,119 @@ def _item_body(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
             body["question"] = question
     if bulk.holders_on if bulk is not None else holders_allowed(db, item.project_id):
         body.update(holders(db, item, bulk))
+    if bulk.details_on if bulk is not None else detail_fields_allowed(db, item.project_id):
+        body.update(item_details(db, item, bulk, body.get("question")))
     return body
+
+
+def detail_fields_allowed(db: Session, project_id: str | None) -> bool:
+    """May item records carry ``host`` and ``recommendations``? The sharing setting is on and
+    the console stored ``on`` for it (``lifecycle.detail_fields_on``)."""
+    from app.models import SyncProject
+    from app.services import project_sync_lifecycle
+
+    if not project_id:
+        return False
+    return project_sync_lifecycle.detail_fields_on(db, db.get(SyncProject, project_id))
+
+
+def _host_agent_id(item: Item) -> str:
+    """The agent whose host the record names: the asker for a question, otherwise the last
+    builder (the holder, else who built it), as Triage picks it."""
+    decision = item.decision if isinstance(item.decision, dict) else {}
+    asker = str(decision.get("asked_by") or "").strip() if decision.get("question") else ""
+    return asker or (item.claimed_by or "").strip() or (item.built_by or "").strip()
+
+
+def _host_of(db: Session, item: Item, bulk: "_Bulk | None") -> str:
+    """The host by ``projects.outpost_host``, Triage's rule. "" when no agent or no host is
+    recorded: Triage's words for those ("Host not recorded") are never sent."""
+    from app.models import Agent
+    from app.services import projects as projects_svc
+
+    agent_id = _host_agent_id(item)
+    if not agent_id:
+        return ""
+    agent = bulk.host_agents.get(agent_id) if bulk is not None else db.get(Agent, agent_id)
+    if agent is None:
+        return ""
+    caps = agent.capabilities if isinstance(agent.capabilities, dict) else {}
+    return projects_svc.outpost_host(caps.get("host"), agent.label or "")
+
+
+def _based_on(row) -> str:
+    parts = [f"{s.get('kind', '')} {s.get('ref', '')}".strip()
+             for s in (row.sources or []) if isinstance(s, dict)]
+    return ", ".join(p for p in parts if p) or (row.nothing_recorded or "")
+
+
+def item_details(db: Session, item: Item, bulk: "_Bulk | None", question: dict | None) -> dict:
+    """``host`` and ``recommendations`` for one item, each only when there is something to say.
+
+    An arbiter recommendation chosen to be answered first is left out until the question is
+    answered (``rulings.to_dict``'s rule), and nothing else in the record carries it. While
+    one is held back, ``recommendations`` is sent only if the asker made one: an empty list
+    would say there are none. It is also left out when every stored recommendation is for
+    another version of the question."""
+    from app.services import rulings as rulings_svc
+
+    out: dict = {}
+    host = _host_of(db, item, bulk)
+    if host:
+        out["host"] = host
+    if question is None:
+        return out
+    decision = item.decision if isinstance(item.decision, dict) else {}
+    version = question["version"]
+    recs: list[dict] = []
+    asked = decision.get("asker_recommendation")
+    if isinstance(asked, dict):
+        answer = str(asked.get("option") or asked.get("text") or "").strip()
+        if answer:
+            rec = {"from": "asker", "answer": answer, "version": version}
+            why = str(asked.get("reason") or "").strip()
+            if why:
+                rec["why"] = why
+            for key, stored in (("model", "asker_model"), ("harness", "asker_harness")):
+                value = str(decision.get(stored) or "").strip()
+                if value:
+                    rec[key] = _short(value)
+            recs.append(rec)
+    rows = (bulk.rulings.get(item.id, []) if bulk is not None
+            else rulings_svc.rows_for(db, [item]).get(item.id, []))
+    digest = rulings_svc.question_version(item)
+    answered = item.status == "done" or bool(decision.get("answer"))
+    current = [r for r in rows if r.question_version == digest]
+    hidden = False
+    for row in current:
+        if row.kind != "recommend":
+            continue
+        if row.answer_first and not answered:
+            hidden = True
+            continue
+        answer = str(row.option or row.text or "").strip()
+        if not answer:
+            continue
+        rec = {"from": "arbiter", "answer": answer, "version": version}
+        why = str(row.reason or "").strip()
+        if (row.purpose_conflict or "").strip():
+            why = (f"{why} Goes against the project's purpose: "
+                   f"{row.purpose_conflict.strip()}").strip()
+        if why:
+            rec["why"] = why
+        based_on = _based_on(row)
+        if based_on:
+            rec["based_on"] = based_on
+        for key in ("model", "harness"):
+            value = str(getattr(row, key) or "").strip()
+            if value:
+                rec[key] = _short(value)
+        recs.append(rec)
+        break
+    stale_only = bool(rows) and not current
+    if recs or not (hidden or stale_only):
+        out["recommendations"] = recs
+    return out
 
 
 def question_of(item: Item, events=None, db: Session | None = None) -> dict | None:
