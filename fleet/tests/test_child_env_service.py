@@ -88,3 +88,27 @@ def test_a_read_of_the_scheduler_is_not_refused(monkeypatch):
     assert not _scheduler_mutation(["systemctl", "--user", "is-active", "u"])
     assert _scheduler_mutation(["launchctl", "bootstrap", "gui/501", "/p"])
     assert _scheduler_mutation(["systemctl", "--user", "enable", "--now", "u"])
+
+
+@pytest.mark.parametrize("cmd", [
+    ["schtasks", "/Create", "/TN", "gbfleet-x", "/XML", "x.xml", "/F"],
+    ["schtasks", "/Run", "/TN", "gbfleet-x"],
+    ["schtasks", "/Change", "/TN", "gbfleet-x", "/DISABLE"],
+    ["schtasks", "/End", "/TN", "gbfleet-x"],
+    ["schtasks", "/Delete", "/TN", "gbfleet-x", "/F"],
+    ["SCHTASKS.EXE", "/create"],
+    [r"C:\Windows\System32\schtasks.exe", "/DELETE"],
+])
+def test_an_unstubbed_schtasks_mutation_is_refused(cmd):
+    with pytest.raises(SchedulerRefused):
+        service._run(cmd)
+
+
+def test_a_schtasks_query_is_not_refused():
+    from conftest import _scheduler_mutation
+
+    assert not _scheduler_mutation(["schtasks", "/Query", "/TN", "gbfleet-x", "/V"])
+    # Through the guard itself: the task does not exist (or there is no schtasks here), so
+    # this is an exit code and never a refusal.
+    code, _out = service._run(["schtasks", "/Query", "/TN", "gbfleet-no-such-task-3533"])
+    assert code != 0
