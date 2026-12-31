@@ -21,7 +21,7 @@ services:
     volumes:
       - agentledger_pgdata:/var/lib/postgresql/data
     ports:
-      - "${DB_PORT:-5432}:5432"
+      - {target: 5432, published: "${DB_PORT:-5432}", host_ip: "${BIND_ADDRESS:-0.0.0.0}"}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentledger}"]
       interval: 5s
@@ -50,6 +50,9 @@ services:
       WORKER_HEALTHCHECK_TIMEOUT_SECONDS: ${WORKER_HEALTHCHECK_TIMEOUT_SECONDS:-15}
       # Days a browser sign-in lasts from the day it started, 1 to 365 (GRPH-P167).
       BROWSER_SESSION_MAX_DAYS: ${BROWSER_SESSION_MAX_DAYS:-90}
+      # The address the ports below are published on; the API cannot see that itself, and
+      # refuses a published JWT_SECRET unless this is a loopback address (GRPH-3499).
+      BIND_ADDRESS: ${BIND_ADDRESS:-}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me-in-production-0123456789abcdef}
       # One proxy in front (Caddy), so the rate limiter reads one hop from the RIGHT of
       # X-Forwarded-For — what Caddy actually observed, rather than the client-supplied
@@ -160,7 +163,7 @@ services:
       db:
         condition: service_healthy
     ports:
-      - "${API_PORT:-8000}:8000"
+      - {target: 8000, published: "${API_PORT:-8000}", host_ip: "${BIND_ADDRESS:-0.0.0.0}"}
 
   web:
     restart: unless-stopped
@@ -171,10 +174,10 @@ services:
     depends_on:
       - api
     ports:
-      - "${WEB_PORT:-8080}:80"
+      - {target: 80, published: "${WEB_PORT:-8080}", host_ip: "${BIND_ADDRESS:-0.0.0.0}"}
       # The box's HTTPS listener (GRPH-1635). Serves the certificate the API's box CA writes
       # into the shared `box_tls` volume; the Caddy admin API is NOT published.
-      - "${WEB_HTTPS_PORT:-8443}:8443"
+      - {target: 8443, published: "${WEB_HTTPS_PORT:-8443}", host_ip: "${BIND_ADDRESS:-0.0.0.0}"}
     volumes:
       - box_tls:/etc/graphban/tls:ro
 

@@ -82,6 +82,8 @@ def _boot(monkeypatch, value: str, *, required: bool) -> None:
     monkeypatch.setattr(settings, "hosted_mode", False)
     monkeypatch.setattr(settings, "require_strong_secret", required)
     monkeypatch.setattr(settings, "jwt_secret", value)
+    # Only this machine reaches it: a published value then warns (GRPH-3499).
+    monkeypatch.setattr(settings, "bind_address", "127.0.0.1")
     check_security()
 
 
