@@ -116,13 +116,13 @@ export function SidePanel({
   return (
     <aside
       aria-label="Side panel"
-      className="flex flex-col gap-4 lg:sticky lg:top-4 lg:h-[calc(100vh-10rem)] lg:max-h-[calc(100vh-10rem)] lg:min-h-0"
+      className="flex h-[calc(100vh-10rem)] min-h-0 flex-col gap-4 lg:sticky lg:top-4"
     >
       {/* Long alerts stop at half the panel and scroll. Short alerts stay their own height
           so the unused part of that half goes to the tabs (GRPH-3524). */}
       <div
         data-testid="side-panel-alerts"
-        className="overflow-y-auto lg:max-h-[50%] lg:min-h-0 lg:shrink-0"
+        className="max-h-[50%] min-h-0 shrink-0 overflow-y-auto"
       >
         <AlertsList
           rooms={rooms}
@@ -135,7 +135,7 @@ export function SidePanel({
           onShowRoom={onShowRoom}
         />
       </div>
-      <div className="flex min-h-0 flex-col lg:flex-1">
+      <div className="flex min-h-0 flex-1 flex-col">
         <div
           role="tablist"
           aria-label="Side panel views"

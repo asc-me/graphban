@@ -189,7 +189,7 @@ describe("Live side panel (GRPH-2941)", () => {
     const chat = await screen.findByRole("region", { name: "Chat" });
     expect(chat.className).not.toContain("h-96");
     expect(chat.className).toContain("h-full");
-    expect(screen.getByTestId("side-panel-alerts").className).toContain("lg:max-h-[50%]");
+    expect(screen.getByTestId("side-panel-alerts")).toHaveClass("max-h-[50%]");
     fireEvent.click(screen.getByRole("tab", { name: "Stream" }));
     const list = await screen.findByRole("list", { name: "stream" });
     expect(list.className).not.toContain("max-h-64");

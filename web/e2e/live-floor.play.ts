@@ -82,78 +82,70 @@ async function showTwentyAlerts(page: Page) {
   });
 }
 
-test("with 20 alerts in a 700px tall window, both Ask Graphban and Stream tabs stay on screen", async ({ page }) => {
-  await showTwentyAlerts(page);
-  await page.setViewportSize({ width: 1568, height: 700 });
-  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
-  const ask = page.getByRole("tab", { name: "Ask Graphban" });
-  const stream = page.getByRole("tab", { name: "Stream" });
-  await ask.waitFor({ timeout: 120_000 });
-  const showAll = page.getByRole("button", { name: /^Show all \d+$/ });
-  await showAll.click();
-  for (const tab of [ask, stream]) {
-    await expect(tab).toBeVisible();
-    const box = await tab.boundingBox();
-    expect(box).not.toBeNull();
-    expect(box!.y).toBeGreaterThanOrEqual(0);
-    expect(box!.y + box!.height).toBeLessThanOrEqual(700);
-  }
-  const alerts = page.getByTestId("side-panel-alerts");
-  const overflows = await alerts.evaluate((el) => el.scrollHeight > el.clientHeight);
-  expect(overflows).toBe(true);
-});
-
-test("with 20 alerts, one full card shows, the tab row stays put, and the panel ends inside the window at 700px and 900px", async ({ page }) => {
-  await showTwentyAlerts(page);
+for (const width of [1568, 800]) {
   for (const height of [700, 900]) {
-    await page.setViewportSize({ width: 1568, height });
-    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
-    const ask = page.getByRole("tab", { name: "Ask Graphban" });
-    await ask.waitFor({ timeout: 120_000 });
-    await page.getByRole("button", { name: /^Show all \d+$/ }).click();
+    test(`20 alerts scroll independently and tabs stay in place at ${width}×${height}`, async ({ page }) => {
+      await showTwentyAlerts(page);
+      await page.setViewportSize({ width, height });
+      await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+      const panel = page.getByRole("complementary", { name: "Side panel" });
+      const ask = panel.getByRole("tab", { name: "Ask Graphban" });
+      const stream = panel.getByRole("tab", { name: "Stream" });
+      const alerts = panel.getByTestId("side-panel-alerts");
+      await ask.waitFor({ timeout: 120_000 });
+      await panel.getByRole("button", { name: /^Show all \d+$/ }).click();
+      // Below lg the panel follows the rooms. Bring it into view once, before checking either tab.
+      if (width === 800) {
+        await panel.evaluate((el) => el.scrollIntoView({ block: "start" }));
+      }
+      const pageY = await page.evaluate(() => window.scrollY);
+      if (width === 1568) expect(pageY).toBe(0);
 
-    const alerts = page.getByTestId("side-panel-alerts");
-    await alerts.evaluate((el) => {
-      el.scrollTop = 0;
+      const panelBox = (await panel.boundingBox())!;
+      expect(panelBox.height).toBeLessThanOrEqual(height);
+      // The browser rounds scroll offsets to whole pixels even when the rooms end on a half pixel.
+      if (width === 800) expect(Math.abs(panelBox.y)).toBeLessThanOrEqual(1);
+      else expect(panelBox.y).toBeGreaterThanOrEqual(0);
+      expect(panelBox.y + panelBox.height).toBeLessThanOrEqual(height);
+      for (const tab of [ask, stream]) {
+        await expect(tab).toBeInViewport({ ratio: 1 });
+      }
+
+      await alerts.evaluate((el) => {
+        el.scrollTop = 0;
+      });
+      const card = alerts.getByTestId("alert-card").first();
+      await expect(card).toBeInViewport({ ratio: 1 });
+      const cardBox = (await card.boundingBox())!;
+      const alertsBox = (await alerts.boundingBox())!;
+      expect(cardBox.height).toBeGreaterThan(80);
+      expect(cardBox.y).toBeGreaterThanOrEqual(alertsBox.y - 1);
+      expect(cardBox.y + cardBox.height).toBeLessThanOrEqual(alertsBox.y + alertsBox.height + 1);
+      expect(alertsBox.height).toBeGreaterThanOrEqual(panelBox.height / 2 - 1);
+
+      const row = panel.getByRole("tablist", { name: "Side panel views" });
+      const askY = (await row.boundingBox())!.y;
+      await alerts.hover();
+      await page.mouse.wheel(0, 120);
+      await expect.poll(() => alerts.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      expect(await page.evaluate(() => window.scrollY)).toBe(pageY);
+      expect((await row.boundingBox())!.y).toBe(askY);
+
+      await stream.click();
+      await expect(stream).toHaveAttribute("aria-selected", "true");
+      expect(await page.evaluate(() => window.scrollY)).toBe(pageY);
+      const streamY = (await row.boundingBox())!.y;
+      expect(Math.abs(streamY - askY), `tab row moved from ${askY} to ${streamY}`).toBeLessThanOrEqual(1);
+      const streamAlerts = (await alerts.boundingBox())!;
+      expect(Math.abs(streamAlerts.height - alertsBox.height)).toBeLessThanOrEqual(1);
+      const panelOnStream = (await panel.boundingBox())!;
+      expect(panelOnStream.y + panelOnStream.height).toBeLessThanOrEqual(height);
+      await ask.click();
+      expect(await page.evaluate(() => window.scrollY)).toBe(pageY);
+      expect((await row.boundingBox())!.y).toBe(askY);
     });
-    const card = alerts.getByTestId("alert-card").first();
-    await expect(card).toBeVisible();
-    const cardBox = await card.boundingBox();
-    const alertsBox = await alerts.boundingBox();
-    const panel = page.getByRole("complementary", { name: "Side panel" });
-    const panelBox = await panel.boundingBox();
-    expect(cardBox, "alert card").not.toBeNull();
-    expect(alertsBox, "alerts area").not.toBeNull();
-    expect(panelBox, "side panel").not.toBeNull();
-    expect(
-      cardBox!.y + cardBox!.height,
-      `a ${cardBox!.height}px card must sit inside the ${alertsBox!.height}px alerts area`,
-    ).toBeLessThanOrEqual(alertsBox!.y + alertsBox!.height + 1);
-    expect(cardBox!.y).toBeGreaterThanOrEqual(alertsBox!.y - 1);
-    expect(cardBox!.height).toBeGreaterThan(80);
-    expect(
-      alertsBox!.height,
-      `alerts ${alertsBox!.height}px should be at least half of the ${panelBox!.height}px panel`,
-    ).toBeGreaterThanOrEqual(panelBox!.height / 2 - 1);
-
-    const row = page.getByRole("tablist", { name: "Side panel views" });
-    const askY = (await row.boundingBox())!.y;
-    await page.getByRole("tab", { name: "Stream" }).click();
-    const streamY = (await row.boundingBox())!.y;
-    expect(Math.abs(streamY - askY), `tab row moved from ${askY} to ${streamY}`).toBeLessThanOrEqual(1);
-    const streamAlerts = await alerts.boundingBox();
-    expect(Math.abs(streamAlerts!.height - alertsBox!.height)).toBeLessThanOrEqual(1);
-
-    expect(panelBox!.y).toBeGreaterThanOrEqual(0);
-    expect(
-      panelBox!.y + panelBox!.height,
-      `panel ends at ${panelBox!.y + panelBox!.height} in a ${height}px window`,
-    ).toBeLessThanOrEqual(height);
-    // The stream tab must not push the panel down either.
-    const panelOnStream = await panel.boundingBox();
-    expect(panelOnStream!.y + panelOnStream!.height).toBeLessThanOrEqual(height);
   }
-});
+}
 
 test("ticket click selects Stream, Show everything clears it, the tab reloads, and chat text survives a switch", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 900 });
