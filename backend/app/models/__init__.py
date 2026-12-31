@@ -5780,6 +5780,16 @@ class Document(Base):
     # The credential that relayed the acceptance (GRPH-3269): an agent passing on a real
     # member's act. Empty when the person accepted signed in — no relay happened.
     relayed_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The person whose act locked this version (GRPH-3457): `user:<id>`, for a PRD's approval
+    # the person whose answer completed the grill. Empty: nobody could be named, which the
+    # evidence reports as `unknown`, never as independent. Rows locked before this read empty.
+    approved_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    # What the CLI found when it checked `accepted_commit` against the repository, and when:
+    # "" (no run has checked), `verified`, `not_found`, or `not_on_default`.
+    commit_check: Mapped[str] = mapped_column(String, default="", server_default="")
+    commit_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
+    commit_reason: Mapped[str] = mapped_column(String, default="", server_default="")
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)

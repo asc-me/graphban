@@ -15,13 +15,14 @@ from sqlalchemy.orm import Session
 
 from app import errors
 from app.db import get_db
-from app.models import DesignSet, User
+from app.models import ApiKey, DesignSet, User
 from app.security import authz
-from app.security.deps import get_current_user
+from app.security.deps import get_current_user, get_user_or_agent_key
 from app.services import design_sets as design_svc
 from app.services import diagram_edit as diagram_svc
 from app.services import documents as docs_svc
 from app.services import prds as prd_svc
+from app.services import spec_evidence as evidence_svc
 from app.services import spec_reviews as reviews_svc
 from app.services import specs as specs_svc
 
@@ -239,6 +240,47 @@ def accept_spec(body: AcceptIn, db: Session = Depends(get_db),
     return _call(docs_svc.accept_spec, db, project_id=body.project_id, slug=body.slug,
                  accepted_by=f"user:{user.id}", at_commit=body.commit,
                  actor=f"user:{user.id}")
+
+
+def _require_access(db: Session, who: User | ApiKey, project_id: str, write: bool) -> None:
+    """A person, or the project's API key: the CLI that has the repository is a key."""
+    if isinstance(who, ApiKey):
+        ids = authz.key_writable_ids(db, who) if write else authz.key_readable_ids(db, who)
+        if project_id not in ids:
+            raise HTTPException(404, "project not found")
+        return
+    (authz.require_writable if write else authz.require_readable)(db, who.id, project_id)
+
+
+@router.get("/evidence")
+def spec_evidence(project_id: str, db: Session = Depends(get_db),
+                  who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Who wrote each live system spec, who approved it, and against which commit
+    (GRPH-3457). One row per live spec with its `status`: `unreadable`, `unknown`,
+    `by_author`, `commit_unverified` or `verified`. Reports only; nothing is refused."""
+    _require_access(db, who, project_id, write=False)
+    return {"specs": evidence_svc.live_specs(db, project_id)}
+
+
+class CommitCheckIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str
+    slug: str
+    spec_version: str
+    commit: str
+    # verified | not_found | not_on_default — what the CLI found in the repository.
+    result: str
+    reason: str = ""
+
+
+@router.post("/commit-check")
+def commit_check(body: CommitCheckIn, db: Session = Depends(get_db),
+                 who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Record the CLI's check of a version's accepted commit against the repository."""
+    _require_access(db, who, body.project_id, write=True)
+    return _call(evidence_svc.record_commit_check, db, project_id=body.project_id,
+                 slug=body.slug, spec_version=body.spec_version, commit=body.commit,
+                 result=body.result, reason=body.reason)
 
 
 class PreambleIn(BaseModel):

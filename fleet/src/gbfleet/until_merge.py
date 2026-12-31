@@ -3499,10 +3499,10 @@ def _apply_builder_ci_blockers(
     return waits, pending, reopened
 
 
-def advance_stable_backport(repo, item, *, green, main_commit: str = ""):
+def advance_stable_backport(repo, item, *, green, main_commit: str = "", hold=None):
     """Cherry-pick a merged fix onto `stable` (GRPH-2622). See `propose.advance_backport`."""
     from .propose import advance_backport
-    return advance_backport(repo, item, green=green, main_commit=main_commit)
+    return advance_backport(repo, item, green=green, main_commit=main_commit, hold=hold)
 
 
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name

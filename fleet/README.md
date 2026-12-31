@@ -726,6 +726,16 @@ one that finds an earlier watcher's reviewer still running stays up and merges o
 reviewer exits. An item no reviewer of the watcher took has no record and is never merged by
 it. Without `--merge` it records nothing and merges nothing.
 
+It follows the PRD page's "Watcher may merge" box (GRPH-3529). The box is read again before
+each merge, so ticking or unticking it after the sign-off is respected. While it is off the
+item is still reviewed and signed off, but the watcher does not push to, rebase, bounce or
+merge its PR: it logs once that the merge was left to a person, and does not stay up for that
+item alone. The merge record stays, so a later watcher process merges once the box is ticked,
+and records a merge a person made. An auto-merge already armed on the PR
+is not withdrawn: GitHub still completes it. If the box cannot be read, nothing is merged and it is asked
+again on a later cycle. An item with no PRD, such as one on a maintenance line, is merged as
+described above.
+
 A dependency whose commit this clone has never seen is reported and **not** acted on — that is
 an unknown, not an absence, and refusing on it would stop every wave on a fresh clone. The
 base is fetched once per wave first, or a stale remote-tracking ref would measure everything
