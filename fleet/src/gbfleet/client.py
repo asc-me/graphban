@@ -563,14 +563,18 @@ class CallCount:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._by_tool: dict[str, int] = {}
+        self._by_reason: dict[str, int] = {}
 
-    def add(self, tool: str) -> None:
+    def add(self, tool: str, reason: str = "") -> None:
         with self._lock:
             self._by_tool[tool] = self._by_tool.get(tool, 0) + 1
+            if tool == ITEM_READ:
+                self._by_reason[reason] = self._by_reason.get(reason, 0) + 1
 
-    def snapshot(self) -> dict[str, int]:
+    def snapshot(self) -> tuple[dict[str, int], dict[str, int]]:
+        """Take both counts at the same instant, even with another caller on a thread."""
         with self._lock:
-            return dict(self._by_tool)
+            return dict(self._by_tool), dict(self._by_reason)
 
     @staticmethod
     def since(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
@@ -789,6 +793,7 @@ class Graphban:
             arguments = {**arguments, "project_id": self.project_id}
         cache = self.item_cache
         shared_listing = False
+        reason = "decision" if fresh else ""
         if not fresh:
             known = self.reads.get(tool, arguments)
             if known is not None:
@@ -796,14 +801,14 @@ class Graphban:
             # Across ticks (GRPH-2795): the answer held from an earlier one, while a list
             # row read since says the item's version has not moved.
             if tool == item_cache_mod.DETAILS:
-                held = cache.answer(arguments)
+                held, reason = cache.answer(arguments)
                 if held is None and self.reads.active:
                     # GRPH-3509. A look at what changed vouches for every unchanged
                     # ticket at once, where a read answers for one.
                     listing = item_cache_mod.listing_arguments(arguments)
                     if cache.worth_looking(_question(listing), arguments):
                         self._pass_rows(listing)
-                        held = cache.answer(arguments)
+                        held, reason = cache.answer(arguments)
                 if held is not None:
                     self.reads.put(tool, arguments, held, self.reads.stamp)
                     return held
@@ -829,7 +834,7 @@ class Graphban:
             }) == _question(item_cache_mod.listing_arguments(arguments))
         stamp = self.reads.stamp
 
-        CALLS.add(tool)
+        CALLS.add(tool, reason)
         # Per thread, for `item_heard`: whether this thread's last read reached the server.
         self._fresh.sent = getattr(self._fresh, "sent", 0) + 1
         started = time.perf_counter()
@@ -870,7 +875,7 @@ class Graphban:
                             if isinstance(r, dict) and r.get("id"))
                 elif structured.get("requeued"):
                     # A roster read whose sweep freed claims: a read that wrote (GRPH-2675).
-                    cache.distrust()
+                    cache.distrust(write=True)
                 return structured
             raise ProtocolError(f"{tool}: reply carried no structuredContent")
         finally:
@@ -1675,7 +1680,7 @@ class Graphban:
             return None
         finally:
             if path in item_cache_mod.ITEM_POSTS:
-                self.item_cache.distrust()
+                self.item_cache.distrust(write=True)
         if reply.status_code >= 400:
             if strict:
                 raise ObservationRefused(

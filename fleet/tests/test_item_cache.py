@@ -594,6 +594,44 @@ def test_the_pass_result_line_carries_its_calls_by_tool(monkeypatch):
     assert CALLS.since({"a": 1}, {"a": 3, "b": 1}) == {"a": 2, "b": 1}
 
 
+def test_cycle_counts_detail_reads_by_reason(clock, monkeypatch):
+    cycles = []
+    monkeypatch.setattr(observe, "emit", lambda event, **fields: cycles.append(fields))
+    monkeypatch.setattr(github_budget, "snapshot", lambda _repo: None)
+    project = Project(3)
+    client = project.client()
+    client.call("get_item_details", id="X-0")
+    client.call("search_items", status="backlog")
+
+    with github_budget.meter(None):
+        client.call("get_item_details", id="X-0")  # cache hit
+        client.call("get_item_details", id="X-0", include_brief=True)
+        client_mod.item_now(client, "X-0")
+        client.call("get_item_details", id="X-1")
+        client.call("get_item_details", id="X-1")  # no matching list row
+        clock[0] += TRUST_S + 1
+        client.call("get_item_details", id="X-0")
+        client.call("search_items", status="backlog")
+        client.call("update_item", id="X-0", status="blocked")
+        client.call("get_item_details", id="X-0")
+        client.call("get_item_details", id="X-0")  # the write has now been seen
+        client.call("update_item", id="X-0", status="next")
+        client.call("search_items", status="next")
+        client.call("get_item_details", id="X-0")  # fresh row, changed version
+    with github_budget.meter(None):
+        client.call("get_item_details", id="X-2")
+
+    first, second = cycles
+    reasons = first["get_item_details_by_reason"]
+    assert reasons == {
+        "brief": 1, "decision": 1, "first_read": 1,
+        "no_list_row": 2, "list_too_old": 1, "write_since": 2,
+    }
+    assert sum(reasons.values()) == first["api_calls"]["get_item_details"] == 8
+    assert second["get_item_details_by_reason"] == {"first_read": 1}
+    assert second["api_calls"] == {"get_item_details": 1}
+
+
 # -- GRPH-3202: a decision taken from the shared listing reads the item first ----------------
 #
 # Several drains on two machines share a line, so an item changing under a pass is the normal

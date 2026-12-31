@@ -259,6 +259,8 @@ class ItemCache:
         self._answers: dict[tuple[str, str], tuple[str, dict]] = {}
         #: item id -> (version on the newest list row, when that page was asked for)
         self._listed: dict[str, tuple[str, float]] = {}
+        #: A write invalidated this item's row or named it since its last read.
+        self._written: set[str] = set()
         #: (project the read named, item id) -> when the server said it names no item
         self._absent: dict[tuple[str, str], float] = {}
         #: Moves on every loss of trust. A page asked for before a write and answered after it
@@ -289,27 +291,29 @@ class ItemCache:
         `version` does not cover what the brief says about the project."""
         return arguments.get("include_brief") is False
 
-    def answer(self, arguments: dict[str, Any]) -> dict | None:
-        """The held answer, when a list row still vouches for it. None: read the server."""
+    def answer(self, arguments: dict[str, Any]) -> tuple[dict | None, str]:
+        """The held answer or the reason to read the server (GRPH-3509)."""
         if not self.holds(arguments):
-            return None
+            return None, "brief"
         key = self._key(arguments)
         with self._lock:
             held, row = self._answers.get(key), self._listed.get(key[0])
             if held is None:
-                return None
+                return None, "first_read"
             now = self._clock()
             if row is not None and now - row[1] <= TRUST_S:
                 # A row read since vouches, or says the item moved.
                 if row[0] != held[0]:
-                    return None
+                    return None, "write_since" if key[0] in self._written else "no_list_row"
             else:
                 done = self._done.get(key[0])
                 if done is None or done[0] != held[0] or now - done[1] > DONE_TRUST_S:
-                    return None
+                    if row is not None:
+                        return None, "list_too_old"
+                    return None, "write_since" if key[0] in self._written else "no_list_row"
             # A copy: callers edit what they were handed, and a shared dict would carry one
             # caller's edit into the next one's "server" answer.
-            return copy.deepcopy(held[1])
+            return copy.deepcopy(held[1]), ""
 
     def store(self, arguments: dict[str, Any], reply: dict) -> None:
         if not self.holds(arguments):
@@ -322,6 +326,7 @@ class ItemCache:
                 self._done.pop(key[0], None)
                 return
             self._answers[key] = (version, copy.deepcopy(reply))
+            self._written.discard(key[0])
             links = reply.get("links")
             if reply.get("status") == "done" and isinstance(links, list) and not links:
                 self._done[key[0]] = (version, self._clock())
@@ -413,7 +418,7 @@ class ItemCache:
                 return False
             return True
 
-    def distrust(self, item: str | None = None) -> None:
+    def distrust(self, item: str | None = None, *, write: bool = False) -> None:
         """No list row read so far vouches for `item` (every item when None). The answers stay:
         the next page may show their version unchanged.
 
@@ -422,21 +427,26 @@ class ItemCache:
         with self._lock:
             self._epoch += 1
             if item is None:
+                if write:
+                    self._written.update(self._listed)
                 self._listed.clear()
             else:
+                if write:
+                    self._written.add(item)
                 self._listed.pop(item, None)
                 self._done.pop(item, None)
 
     def wrote(self, tool: str, arguments: dict[str, Any]) -> None:
         if tool == "heartbeat":
             if arguments.get("id"):
-                self.distrust(str(arguments["id"]))
+                self.distrust(str(arguments["id"]), write=True)
             return
         named = _named(arguments)
         with self._lock:
+            self._written.update(named)
             for item in named:
                 self._done.pop(item, None)
-        self.distrust()
+        self.distrust(write=True)
 
 
 _shared: dict[tuple, ItemCache] = {}
