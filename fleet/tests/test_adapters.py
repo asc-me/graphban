@@ -156,6 +156,7 @@ CONFINEMENT: dict[str, str | None] = {
     "grok": None,           # project-scoped .grok/config.toml inside the worktree
     "gbagent": None,        # first-party: reads one server out of the file, merges no global
     "agy": None,            # workspace .agents/mcp_config.json; no allowlist flag on 1.3.5
+    "opencode": None,       # no flag: operator servers disabled by name (test_opencode_adapter.py)
     "dsh": None,            # --patch overlay; profile/home cordis.patch.yml still load
 }
 

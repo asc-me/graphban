@@ -1053,6 +1053,7 @@ from .cursor import CursorAgent  # noqa: E402
 from .dsh import Dsh  # noqa: E402
 from .gbagent import GbAgent  # noqa: E402
 from .grok import Grok  # noqa: E402
+from .opencode import OpenCode  # noqa: E402
 from .qwen_code import QwenCode  # noqa: E402
 
 #: Only vendors whose flags and version strings were read off a real binary. A fabricated
@@ -1064,7 +1065,8 @@ from .qwen_code import QwenCode  # noqa: E402
 #: change nothing about how the fleet is arbitrated.
 ADAPTERS: dict[str, Adapter] = {
     a.name: a for a in (
-        Agy(), ClaudeCode(), Codex(), CursorAgent(), Dsh(), GbAgent(), Grok(), QwenCode(),
+        Agy(), ClaudeCode(), Codex(), CursorAgent(), Dsh(), GbAgent(), Grok(), OpenCode(),
+        QwenCode(),
     )
 }
 
