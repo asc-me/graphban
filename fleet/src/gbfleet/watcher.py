@@ -2889,9 +2889,10 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
         elif drain_running(directory, f"review-{iid}"):
             log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
         elif (left := idle_backoff_left(directory, iid, row)):
-            log(f"watcher: {iid} skipped: its last reviewer exited 0 and left it unchanged "
-                f"(nothing claimed, signed off or bounced); backing off {left:.0f}s or until "
-                "the item changes")
+            found = ("left the item unchanged (nothing claimed, signed off or bounced)"
+                     if _say_unchanged(directory, iid) else "finished")
+            log(f"watcher: {iid} skipped: its last reviewer exited 0 and {found}; backing off "
+                f"{left:.0f}s or until the item changes")
         elif (left := launch_failed_recently(directory, iid)):
             log(f"watcher: {iid} skipped: its last reviewer failed to launch; next try in "
                 f"{left:.0f}s")
@@ -3444,6 +3445,20 @@ def idle_backoff_left(directory: Path, item: str, row: dict, *,
     return max(0.0, left)
 
 
+def _say_unchanged(directory: Path, item: str) -> bool:
+    """True the first time it is asked in a back-off. The `.told` file holds the `.idle` mark
+    already reported, so a restarted watcher does not report it again (GRPH-3482)."""
+    said = directory / f"review-{item}.told"
+    try:
+        mark = (directory / f"review-{item}.idle").read_text()
+        if said.exists() and said.read_text() == mark:
+            return False
+        said.write_text(mark)
+    except OSError:
+        pass
+    return True
+
+
 def note_exit(directory: Path, item: str, returncode: int, ran_for: float,
               log: Callable[[str], None] = print, *, now: float | None = None) -> None:
     """Record a reviewer's exit. One that died early and non-zero marks the item so the
@@ -3463,8 +3478,8 @@ def note_exit(directory: Path, item: str, returncode: int, ran_for: float,
         try:
             fp = (directory / f"review-{item}.seen").read_text()
             idle.write_text(f"{time.time() if now is None else now} {fp}")
-            log(f"watcher: {item}'s reviewer exited 0 and left the item unchanged; no new seat "
-                f"for it for {IDLE_BACKOFF_SEC}s unless it changes")
+            log(f"watcher: {item}'s reviewer finished; it is started again only if the item "
+                f"changes or the {IDLE_BACKOFF_SEC}s back-off ends")
         except OSError:
             pass
 
