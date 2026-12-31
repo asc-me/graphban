@@ -568,6 +568,30 @@ def earlier_answer(item: Item) -> dict:
             "answer": d.get("answer")}
 
 
+def _note_question_edit(item: Item, before: dict | None, question: str, opts: list) -> None:
+    """Record that a question already on the item changed text or options (GRPH-3443).
+
+    The sync version climbs on these events (`rulings.sync_question_version`). They are ledger
+    rows, so an undo that restores the item's snapshot cannot take the count back. A question
+    filed fresh (no earlier one) writes nothing: its version starts at the digest.
+    """
+    from sqlalchemy.orm import object_session
+
+    if not before or not before.get("question"):
+        return
+    old = (str(before.get("question") or ""), [str(o) for o in (before.get("options") or [])])
+    if old == (question, [str(o) for o in opts]):
+        return
+    db = object_session(item)
+    if db is None or not item.id:
+        return
+    from app.models import Event
+
+    db.add(Event(actor_type="system", actor_id="", actor_label="", surface="service",
+                 action="question.edit", target_type="item", target_id=item.key,
+                 project_id=item.project_id, meta={}))
+
+
 def set_decision(item: Item, question: str | None, options: list | None, *,
                  question_kind: str | None = None, subject: str | None = None,
                  asked_by: str | None = None, asker_model: str | None = None,
@@ -596,7 +620,9 @@ def set_decision(item: Item, question: str | None, options: list | None, *,
         return
     if opts and not question:
         raise ValueError("`options` need a `question`")
+    before = item.decision if isinstance(item.decision, dict) else None
     item.decision = {"question": question, "options": opts}
+    _note_question_edit(item, before, question, opts)
     if (issue or "").strip():
         item.decision["issue"] = issue.strip()
     rec = check_recommendation(opts, recommended, recommended_text, recommended_reason)
