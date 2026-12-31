@@ -1932,6 +1932,13 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
         busy = (review_spawn_open or review_held(row) or item in under_review
                 or _live_on(live, item, branch))
         refused = bool(getattr(planned, "refused", ""))
+        # GRPH-3573. Before the holder check. A row that already gave up is not put
+        # back into the queue behind whoever took the turn on the pass after.
+        fail_key = (item, sha, turns.migration)
+        if fail_key in turns.gave_up:
+            if turns.item == item:
+                turns.item = ""
+            continue
         holder = turns.item if turns.item != item else ""
         if holder and not refused:
             url = _recorded_pr_url(by_id.get(holder) or {})
@@ -1943,13 +1950,6 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
             if key not in logged:
                 logged.add(key)
                 observe.emit("review_migration_waits", item=item, commit=sha, detail=line)
-            continue
-        fail_key = (item, sha, turns.migration)
-        if fail_key in turns.gave_up:
-            # GRPH-3573. Failed enough times for this head and main head: not tried again
-            # until one moves, and it does not hold the turn, so the next PR is renumbered.
-            if turns.item == item:
-                turns.item = ""
             continue
         if busy:
             # Not rewritten under somebody. It keeps its place in the order.
@@ -1970,9 +1970,13 @@ def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict
             count = turns.failures.get(fail_key, 0) + 1
             turns.failures[fail_key] = count
             if count >= MIGRATION_GIVE_UP_AFTER:
-                line = (f"migration renumber failed {count} times for this head and "
-                        f"main's migration head; not retried until one moves: {attempt.reason}")
+                line = (f"{item}: migration renumber failed {count} times for this head "
+                        f"and main's migration head; not retried until one moves: "
+                        f"{attempt.reason}")
                 turns.gave_up[fail_key] = line
+                # Named on this pass, which is the one the drain can stall on. Later
+                # passes hit `gave_up` above and do not say it again.
+                turns.waits.append(line)
                 observe.emit("review_migration_gave_up", item=item, commit=sha, detail=line)
                 if turns.item == item:
                     turns.item = ""
