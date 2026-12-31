@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -130,13 +131,20 @@ def _missing(labels: list[Label], why: str) -> str:
     return "labels missing: " + ", ".join(lb.name for lb in labels) + f" ({why})"
 
 
-def tasks_for(client: object, items: Iterable[str]) -> tuple[list[dict], str]:
+def tasks_for(client: object, items: Iterable[str], *,
+              cache: dict | None = None, fetch_titles: bool = True,
+              deadline: float | None = None, now: Callable[[], float] | None = None
+              ) -> tuple[list[dict], str]:
     """The tasks `items` name, read from the server, each with its PRD's title.
 
     Returns `(tasks, note)`. `note` is "" when every named task was read. A client
     that may not call `get_item_details`, or a task that cannot be read, still
     returns the tasks that were read and a note naming what is missing and why:
     labels never hold up work, and the drain log has to say so.
+
+    `cache` is one pass's reads: each task id is fetched at most once. `fetch_titles`
+    is for opening a pull request, where the PRD label is about to be created. A
+    keep-current pass reads a title only when that label has to be created.
     """
     ids = [str(item) for item in items if item]
     if not ids:
@@ -146,20 +154,35 @@ def tasks_for(client: object, items: Iterable[str]) -> tuple[list[dict], str]:
         why = ("no client to read the tasks" if client is None
                else "this credential may not call get_item_details")
         return [], f"labels missing: {', '.join(ids)} ({why})"
+    clock = now or time.monotonic
+    store = cache if cache is not None else {}
+    titles: dict[str, str] = store.setdefault("_prd_titles", {})
     out: list[dict] = []
-    titles: dict[str, str] = {}
     unread: list[str] = []
     for item in ids:
-        try:
-            task = dict(client.call("get_item_details", id=item) or {})  # type: ignore[attr-defined]
-        except Exception as exc:  # noqa: BLE001  # nosec B112 - a label is never worth a failed wave
-            unread.append(f"{item} ({exc})")
+        if deadline is not None and clock() >= deadline:
+            unread.append(f"{item} (pass time limit)")
             continue
-        if not task:
-            unread.append(f"{item} (empty)")
-            continue
+        if item in store and item != "_prd_titles":
+            held = store[item]
+            if held is None:
+                unread.append(f"{item} (cached unread)")
+                continue
+            task = dict(held)
+        else:
+            try:
+                task = dict(client.call("get_item_details", id=item) or {})  # type: ignore[attr-defined]
+            except Exception as exc:  # noqa: BLE001  # nosec B112 - a label is never worth a failed wave
+                store[item] = None
+                unread.append(f"{item} ({exc})")
+                continue
+            if not task:
+                store[item] = None
+                unread.append(f"{item} (empty)")
+                continue
+            store[item] = dict(task)
         prd = _text(task.get("prd_id"))
-        if prd and "get_prd" in allowed and "prd_title" not in task:
+        if fetch_titles and prd and "get_prd" in allowed and "prd_title" not in task:
             try:
                 if prd not in titles:
                     got = client.call("get_prd", prd_id=prd) or {}  # type: ignore[attr-defined]
@@ -215,32 +238,81 @@ def _delete(run: Run, number: int, name: str) -> str:
     return ""
 
 
-def reconcile(run: Run, client: object, rows: Iterable[dict], project: str = "") -> list[str]:
+def reconcile(run: Run, client: object, rows: Iterable[dict], project: str = "",
+              *, state: dict | None = None, deadline: float | None = None,
+              now: Callable[[], float] | None = None) -> list[str]:
     """Make each open pull request's labels match the tasks it names. Returns log lines.
 
     Works from the listing the pass already read: GitHub is called only for a row whose
     managed labels differ from the wanted ones. A row that names no task of this project,
     or whose labels the listing did not carry, is left alone. Nothing here raises.
+
+    `state` is one drain's memory across passes: task reads already made this pass, and
+    the row to resume from when `deadline` stops the pass early. Each task is read at
+    most once per pass. A PRD title is read only when its label has to be created.
     """
+    clock = now or time.monotonic
+    held = state if state is not None else {}
+    cache: dict = held.setdefault("cache", {})
+    listing = list(rows)
+    start = int(held.get("cursor") or 0)
+    if start < 0 or start >= len(listing):
+        start = 0
     notes: list[str] = []
-    for row in rows:
+    finished = True
+    for i, row in enumerate(listing):
+        if i < start:
+            continue
+        if deadline is not None and clock() >= deadline:
+            held["cursor"] = i
+            finished = False
+            break
         try:
-            note = _one(run, client, row, project)
+            note = _one(run, client, row, project, cache=cache, deadline=deadline, now=clock)
         except Exception as exc:  # noqa: BLE001  # nosec B112 - a label never stops the drain
             note = f"labels not checked ({exc})"
         if note:
             notes.append(f"{row.get('url') or row.get('number')} {note}")
+    else:
+        held["cursor"] = 0
+    held["done"] = finished
+    if finished:
+        held["cache"] = {}
     return notes
 
 
-def _one(run: Run, client: object, row: dict, project: str) -> str:
+def _prd_titles_for(client: object, labels: list[Label], cache: dict) -> list[Label]:
+    """Fill a PRD label's description, reading each PRD at most once in this pass."""
+    allowed = getattr(client, "allowed", frozenset()) or frozenset()
+    if client is None or "get_prd" not in allowed:
+        return labels
+    titles: dict[str, str] = cache.setdefault("_prd_titles", {})
+    out: list[Label] = []
+    for label in labels:
+        if not _PRD.match(label.name) or label.description:
+            out.append(label)
+            continue
+        if label.name not in titles:
+            try:
+                got = client.call("get_prd", prd_id=label.name) or {}  # type: ignore[attr-defined]
+                titles[label.name] = _text(got.get("title"))
+            except Exception:  # noqa: BLE001  # nosec B110 - the id still labels; the title is optional
+                titles[label.name] = ""
+        out.append(Label(label.name, shorten(titles[label.name])))
+    return out
+
+
+def _one(run: Run, client: object, row: dict, project: str, *,
+         cache: dict, deadline: float | None, now: Callable[[], float]) -> str:
     if not isinstance(row, dict) or type(row.get("number")) is not int:
         return ""
     current = label_names(row)
     ids = named_items(row)
     if current is None or not ids:
         return ""
-    tasks, note = tasks_for(client, ids)
+    tasks, note = tasks_for(client, ids, cache=cache, fetch_titles=False,
+                            deadline=deadline, now=now)
+    unread = bool(note)
     if project:
         tasks = [t for t in tasks if not _text(t.get("project_id")) or _text(t.get("project_id")) == project]
     if not tasks:
@@ -250,12 +322,17 @@ def _one(run: Run, client: object, row: dict, project: str) -> str:
     names = {lb.name.lower() for lb in wanted}
     have = {c.lower() for c in current}
     add = [lb for lb in wanted if lb.name.lower() not in have]
-    drop = [c for c in current if managed(c, prefixes) and c.lower() not in names]
+    # A partial read cannot name every wanted label, so dropping from it would delete
+    # the unread task's labels and the next pass would put them back.
+    drop = ([] if unread else
+            [c for c in current if managed(c, prefixes) and c.lower() not in names])
     problems: list[str] = []
     if note:
         problems.append(note)
     if not add and not drop:
         return "; ".join(problems)
+    if add:
+        add = _prd_titles_for(client, add, cache)
     number = row["number"]
     try:
         for name in drop:

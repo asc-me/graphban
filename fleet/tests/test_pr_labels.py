@@ -349,4 +349,110 @@ def test_label_pass_never_raises(monkeypatch):
         raise RuntimeError("nope")
     monkeypatch.setattr(supervisor.propose_mod, "open_prs", boom)
     monkeypatch.setattr(supervisor, "_label_pass_at", None)
+    supervisor._label_state.clear()
     supervisor._keep_pr_labels([], _Client({}))
+
+
+class _Counting(_Client):
+    def __init__(self, tasks):
+        super().__init__(tasks)
+        self.calls: list[tuple[str, str]] = []
+        self.project_id = "agentledger"
+
+    def call(self, tool, **kw):
+        self.calls.append((tool, str(kw.get("id") or kw.get("prd_id") or "")))
+        return super().call(tool, **kw)
+
+
+def test_unread_second_task_does_not_drop_its_labels():
+    run, calls = _runner()
+    t2 = {"id": "GRPH-2", "kind": "feature", "prd_id": "GRPH-P8", "area": "fleet"}
+    row = _row(["type: fix", "type: feature", "GRPH-P9", "GRPH-P8", "area: web", "area: fleet"],
+               title="GRPH-1 and GRPH-2")
+    notes = pr_labels.reconcile(run, _Client({"GRPH-1": T1}), [row])
+    assert notes and "GRPH-2" in notes[0]
+    assert not any("DELETE" in c for c in calls)
+
+
+def test_keep_pr_labels_leaves_a_readable_other_project_task(monkeypatch):
+    seen: list[Path] = []
+    gh_calls: list = []
+
+    def listing(repo):
+        seen.append(Path(repo))
+        return [_row([], title="SA-1: other project")]
+
+    client = _Counting({"SA-1": {"id": "SA-1", "kind": "fix", "prd_id": "SA-P1",
+                                 "area": "web", "project_id": "super-arc"}})
+    monkeypatch.setattr(supervisor.propose_mod, "on_gitlab", lambda repo: False)
+    monkeypatch.setattr(supervisor.propose_mod, "open_prs", listing)
+    monkeypatch.setattr(supervisor.propose_mod, "_gh",
+                        lambda *a, **k: gh_calls.append(a) or subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(supervisor, "_label_pass_at", None)
+    supervisor._label_state.clear()
+    supervisor._keep_pr_labels([], client, repo=Path("/drain/repo"))
+    assert seen == [Path("/drain/repo")]
+    assert gh_calls == []
+    assert ("get_item_details", "SA-1") in client.calls
+
+
+def test_unchanged_pass_reads_each_task_once_and_no_prd(monkeypatch):
+    rows = [{"number": n, "url": f"u{n}", "title": "GRPH-1: x", "body": "",
+             "labels": [{"name": x} for x in ["type: fix", "GRPH-P9", "area: web"]]}
+            for n in range(1, 36)]
+    client = _Counting({"GRPH-1": {**T1, "project_id": "agentledger"}})
+    run, gh = _runner()
+    notes = pr_labels.reconcile(run, client, rows, "agentledger")
+    assert notes == [] and gh == []
+    assert client.calls == [("get_item_details", "GRPH-1")]
+
+
+def test_label_pass_stops_at_the_time_limit_and_resumes():
+    clock = {"t": 0.0}
+
+    def now():
+        return clock["t"]
+
+    class Slow(_Counting):
+        def call(self, tool, **kw):
+            clock["t"] += 10
+            return super().call(tool, **kw)
+
+    t2 = {"id": "GRPH-2", "kind": "feature", "prd_id": "GRPH-P8", "area": "fleet",
+          "project_id": "agentledger"}
+    client = Slow({"GRPH-1": {**T1, "project_id": "agentledger"}, "GRPH-2": t2})
+    rows = [
+        _row(["type: fix", "GRPH-P9", "area: web"], title="GRPH-1: a"),
+        {"number": 6, "url": "u6", "title": "GRPH-2: b", "body": "",
+         "labels": [{"name": n} for n in ["type: feature", "GRPH-P8", "area: fleet"]]},
+    ]
+    run, _ = _runner()
+    state: dict = {}
+    pr_labels.reconcile(run, client, rows, "agentledger", state=state, deadline=5.0, now=now)
+    assert state["done"] is False and state["cursor"] == 1
+    assert [c for c in client.calls if c[0] == "get_item_details"] == [("get_item_details", "GRPH-1")]
+    clock["t"] = 0.0
+    pr_labels.reconcile(run, client, rows, "agentledger", state=state, deadline=50.0, now=now)
+    assert state["done"] is True
+    assert ("get_item_details", "GRPH-2") in client.calls
+
+
+def test_idle_pass_with_no_children_uses_the_drain_repo(monkeypatch):
+    seen: list[Path] = []
+
+    def listing(repo):
+        seen.append(Path(repo))
+        return []
+
+    monkeypatch.setattr(supervisor.propose_mod, "on_gitlab", lambda repo: False)
+    monkeypatch.setattr(supervisor.propose_mod, "open_prs", listing)
+    monkeypatch.setattr(supervisor, "_label_pass_at", None)
+    supervisor._label_state.clear()
+    supervisor._keep_pr_labels([], _Counting({}), repo=Path("/drain/repo"))
+    assert seen == [Path("/drain/repo")]
+    import inspect
+    idle = inspect.getsource(supervisor._wait_out).rsplit("sleep(poll)", 1)[1]
+    assert "_keep_pr_labels(" in idle
+    assert "watch_tick(" not in idle
+    from gbfleet.until import hold_cycles
+    assert "on_idle" in inspect.getsource(hold_cycles)

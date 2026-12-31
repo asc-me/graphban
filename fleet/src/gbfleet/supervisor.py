@@ -1200,7 +1200,8 @@ def up(
         try:
             refill()
             _wait_out(wave, children, limits, client, poll=poll, sleep=sleep, debug=debug,
-                      persist=persist, merger=merger, base_branch=base, refill=refill)
+                      persist=persist, merger=merger, base_branch=base, refill=refill,
+                      repo=repo)
         except ToolFailed as exc:
             # GRPH-1669. `fleet_status` (registration wait or watch tick) answered with an
             # error. Stop with one FAILED line, and stop the children too: falling through to
@@ -3155,6 +3156,7 @@ def watch_tick(
     persist: Callable[[], None] | None = None,
     base_branch: str = "",
     scope_prd: str | None = None,
+    repo: Path | None = None,
 ) -> None:
     """One pass of the watch loop: keep the lease, then wall-clock, output, disowned.
 
@@ -3227,7 +3229,7 @@ def watch_tick(
     # that exits during this tick is still the reap's.
     _propose_on_push(wave, children, client, base_branch=base_branch)
     _report_exits(children, client, wave)
-    _keep_pr_labels(children, client)
+    _keep_pr_labels(children, client, repo=repo)
     # GRPH-1530. Each drain pass, not a separate command: a blocker that names
     # only done items is cleared here, and one that names a person or a decision
     # is left. A client that cannot write skips the read.
@@ -3241,36 +3243,52 @@ def watch_tick(
 
 #: GRPH-3488. Seconds between label passes: the open listing is one conditional GET.
 LABEL_PASS_S = 60.0
+#: Seconds one pass may spend on Graphban reads and GitHub writes. watch_tick also stops
+#: overrunning children, so a slow server must not hold that up.
+LABEL_PASS_BUDGET_S = 5.0
 _label_pass_at: float | None = None
+_label_state: dict = {}
 
 
-def _keep_pr_labels(children: Sequence[Child], client: Graphban | None) -> None:
+def _keep_pr_labels(children: Sequence[Child], client: Graphban | None,
+                    repo: Path | None = None) -> None:
     """Make the labels on open pull requests follow their tasks (GRPH-3488).
 
     Reads the open listing once per `LABEL_PASS_S` (a 304 costs no quota), and calls GitHub
     again only for a pull request whose labels differ. Reported in the drain log, never fatal:
     nothing here can delay proposing, reviewing or merging.
+
+    `repo` is the drain's `--repo`. With no children the old fallback was `Path.cwd()`, which
+    may not be the repository.
     """
     global _label_pass_at
     if client is None:
         return
     now = time.monotonic()
-    if _label_pass_at is not None and now - _label_pass_at < LABEL_PASS_S:
+    incomplete = _label_state.get("done") is False
+    if (not incomplete and _label_pass_at is not None
+            and now - _label_pass_at < LABEL_PASS_S):
         return
+    if not incomplete:
+        _label_state.clear()
     _label_pass_at = now
     try:
         from . import pr_labels
         from .state import repo_root
 
-        repo = _repo_of(children[0]) if children else repo_root(Path.cwd())
+        if repo is None:
+            repo = _repo_of(children[0]) if children else repo_root(Path.cwd())
         if propose_mod.on_gitlab(repo):
             return
         rows = propose_mod.open_prs(repo)
         if not rows:
+            _label_state["done"] = True
+            _label_state["cursor"] = 0
             return
-        project = ""
+        project = str(getattr(client, "project_id", "") or "")
+        deadline = now + LABEL_PASS_BUDGET_S
         for line in pr_labels.reconcile(lambda *a: propose_mod._gh(repo, *a), client, rows,
-                                        project):
+                                        project, state=_label_state, deadline=deadline):
             print(f"gbfleet: {line}", flush=True)
     except Exception as exc:  # noqa: BLE001 — a label is never worth a stopped drain
         print(f"gbfleet: labels not checked ({exc})", flush=True)
@@ -7999,6 +8017,7 @@ def _wait_out(
     merger: "Merger | None" = None,
     base_branch: str = "",
     refill: Callable[[], bool] | None = None,
+    repo: Path | None = None,
 ) -> None:
     """Wait for children to exit on their own, stopping any that overrun or outlive their claim.
 
@@ -8030,7 +8049,7 @@ def _wait_out(
             if wave.lock is not None:
                 wave.lock.touch()
             watch_tick(wave, children, limits, client, debug=debug, persist=persist,
-                       base_branch=base_branch)
+                       base_branch=base_branch, repo=repo)
             if merger is not None:
                 merger.tick(wave)
             # A child may have exited inside that tick. Take the free slot now,
@@ -8043,6 +8062,9 @@ def _wait_out(
         # Nothing is running. Reap before the next refill, and do not watch_tick.
         if not any(child.running for child in children):
             _reap_all(wave, children, client=client, base_branch=base_branch)
+            # GRPH-3488. Finished pull requests sit here, with nothing to build. Labels
+            # still follow the task; this is not `watch_tick`, which would steal the reap.
+            _keep_pr_labels(children, client, repo=repo)
         if refill is None or not refill():
             break
 

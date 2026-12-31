@@ -77,7 +77,7 @@ from .supervisor import (
     ResumeBlocked, Wave, WaveBase, _reap_all, _rooted, _report_exits, _start, awaiting_own_ci,
     item_status,
     publish_salvaged, reap_stragglers, record_server_error, resolve_wave_base, seats_refusal,
-    seats_unrecordable, server_failed, watch_tick, clear_stale_blockers, removed_link_status,
+    seats_unrecordable, server_failed, watch_tick, _keep_pr_labels, clear_stale_blockers, removed_link_status,
     sync_cross_project_waits,
 )
 
@@ -1029,7 +1029,8 @@ def run(
                     _cycle, children=children, progress=progress,
                     interval=hold_for,
                     waker=events_mod.Waker(events, sleep=sleep, clock=clock),
-                    on_hold=_held, on_wake=_woke)
+                    on_hold=_held, on_wake=_woke,
+                    on_idle=lambda: _keep_pr_labels([], planner, repo=repo))
             except ToolFailed as exc:
                 # GRPH-1669. A roster read (`fleet_status`) answered with a tool error.
                 # Stop the children this wave started and reap them — salvage and publish
@@ -1053,7 +1054,7 @@ def run(
                     + (f", waiting for {live_n} live child(ren) to finish" if live_n else "")))
                 waited = _drain_live(wave, children, persist, planner, supervisor,
                                      limits, poll, sleep, debug, chosen_base.ref,
-                                     prd=prd, line=line, drain=view)
+                                     prd=prd, line=line, drain=view, repo=repo)
                 if exc.reason == "cap":
                     # GRPH-2428. A pass that spent every child slot is a pass like any other.
                     _count_pass(planner, mark.since(wave), stall_path, stall, progress,
@@ -1195,6 +1196,7 @@ def hold_cycles(
     interval: float, waker: "events_mod.Waker",
     on_hold: Callable[[Report], float | None] | None = None,
     on_wake: Callable[["events_mod.Wake"], None] | None = None,
+    on_idle: Callable[[], None] | None = None,
 ) -> Report:
     """Run cycles until one ends with nothing in flight (GRPH-2444).
 
@@ -1226,6 +1228,9 @@ def hold_cycles(
             f"not exiting on {result.reason}: {', '.join(why)}; waiting on events "
             f"(poll interval {interval:.0f}s)"))
         owed = float((on_hold(result) if on_hold is not None else 0) or 0)
+        # GRPH-3488. A held cycle has nothing to build; finished pull requests sit here.
+        if on_idle is not None:
+            on_idle()
         if owed:
             observe.emit("fruitless_backoff", detail=(
                 f"the cycle's children claimed nothing; the next one starts no sooner "
@@ -1295,7 +1300,7 @@ def _add_stages(total: dict, got: dict) -> dict:
 
 def _drain_live(wave, children, persist, planner, supervisor, limits, poll, sleep, debug,
                 base, *, prd: str | None = None, line: str | None = None,
-                drain=None) -> int:
+                drain=None, repo: Path | None = None) -> int:
     """After a cap exit, keep reaping until no spawned child is running (GRPH-1438).
 
     Returns how many live children it waited for. Reaping publishes each child's branch, the
@@ -1308,7 +1313,7 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
         reads.begin()
         try:
             watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
-                       base_branch=base)
+                       base_branch=base, repo=repo)
         except (ToolFailed, ServerUnreachable, NotPermitted) as exc:
             observe.emit("drain_retry", detail=str(exc))
         note_removed_links(wave, planner)
@@ -2423,7 +2428,7 @@ def _loop(
         # `update_item` is on the planner. Passing supervisor here opened the PR and
         # then logged "PR opened but not recorded" on every item.
         watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
-                   base_branch=base, scope_prd=prd)
+                   base_branch=base, scope_prd=prd, repo=repo)
         note_removed_links(wave, planner)
         note_cross_project_waits(
             wave, planner, **wait_pass_kwargs(prd=prd, line=line, drain=drain))
