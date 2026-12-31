@@ -21,7 +21,7 @@ import { PlannerStrip } from "./PlannerStrip";
 import { PresenceStrip } from "./PresenceStrip";
 import { RoleCounts } from "./RoleCounts";
 import type { RoomsView } from "./Room";
-import { Rooms } from "./Rooms";
+import { Rooms, type RoomReveal } from "./Rooms";
 import { SidePanel } from "./SidePanel";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
@@ -190,6 +190,18 @@ export function LiveView() {
   const streamProject = allMode ? activeId : filterId;
   const { data: roomsFeed } = useLiveProjectFeed(streamProject || undefined, intervalMs, !paused && view !== "agents");
   const [ticket, setTicket] = React.useState<string | null>(null);
+  const [reveal, setReveal] = React.useState<RoomReveal | null>(null);
+  const revealSeq = React.useRef(0);
+  function showRoom(projectId: string, ticketId: string) {
+    setHidden((h) => {
+      if (!h.has(projectId)) return h;
+      const next = new Set(h);
+      next.delete(projectId);
+      return next;
+    });
+    revealSeq.current += 1;
+    setReveal({ projectId, ticket: ticketId, nonce: revealSeq.current });
+  }
   const filterLabel = allMode ? null : `${projects.find((p) => p.id === filterId)?.name ?? filterId} and linked`;
 
   const feed = focusId ? focusFeed : projectFeed;
@@ -368,6 +380,7 @@ export function LiveView() {
                       })
                     }
                     onTicket={setTicket}
+                    reveal={reveal}
                   />
                 </div>
                 <SidePanel
@@ -379,8 +392,8 @@ export function LiveView() {
                   filterLabel={filterLabel}
                   projectId={allMode ? undefined : filterId}
                   ticket={ticket}
-                  onTicket={setTicket}
                   onClearTicket={() => setTicket(null)}
+                  onShowRoom={showRoom}
                 />
               </div>
             </div>

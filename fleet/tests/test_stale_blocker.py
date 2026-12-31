@@ -669,3 +669,65 @@ def test_a_real_client_remembers_the_not_found_the_server_sent():
             allowed=frozenset({"search_items", "update_item", "get_item_details"}))
         assert clear_stale_blockers(client) == []
     assert asked == ["PRD-10"]
+
+
+# ---- GRPH-3485: the server refuses a new task with no type on its way to `next` -----------
+
+_NO_TYPE = ("a task needs a type before it moves to next: set kind to one of "
+            "feature, fix, performance, chore")
+
+
+class _TypeChecking(_Client):
+    """Answers a move to `next` as the server does for a new task with no type."""
+
+    def __init__(self, *args, refusal=_NO_TYPE, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.refusal = refusal
+        self.sent = []
+
+    def call(self, tool, **kwargs):
+        if tool == "update_item":
+            self.sent.append(kwargs)
+            if kwargs.get("status") == "next":
+                raise ToolFailed("update_item", "invalid", self.refusal)
+        return super().call(tool, **kwargs)
+
+
+def _stale(client_type=_TypeChecking, **kwargs):
+    return client_type(
+        rows=[{"id": "GRPH-1686", "status": "blocked", "blocker": "needs GRPH-1685",
+               "tags": []}],
+        details={"GRPH-1685": {"id": "GRPH-1685", "status": "done"}},
+        **kwargs,
+    )
+
+
+def test_a_cleared_blocker_on_a_task_with_no_type_lands_in_backlog():
+    """The pass cannot name a type. It clears the stale blocker and leaves the task in
+    backlog; it does not stop, and it does not send a kind."""
+    client = _stale()
+    assert clear_stale_blockers(client) == ["GRPH-1686"]
+    assert [w["status"] for w in client.sent] == ["next", "backlog"]
+    assert len(client.updates) == 1
+    landed = client.updates[0]
+    assert (landed["status"], landed["blocker"]) == ("backlog", "")
+    assert "kind" not in landed
+    assert landed["evidence"][0]["detail"] == "blocker cleared: GRPH-1685 done"
+
+
+def test_another_refusal_of_the_clear_is_still_raised():
+    client = _stale(refusal="GRPH-1686 cannot move from blocked to next: its blocker waits")
+    with pytest.raises(ToolFailed, match="its blocker waits"):
+        clear_stale_blockers(client)
+    assert [w["status"] for w in client.sent] == ["next"]
+    assert client.updates == []
+
+
+def test_the_cross_project_mark_clears_into_backlog_on_a_task_with_no_type():
+    client = _TypeChecking(
+        rows=[{"id": "GRPH-9", "status": "blocked", "blocker": _MARK, "tags": []}],
+        details={"GRPH-9": {"brief": {"cross_project_waits": []}}},
+    )
+    sync_cross_project_waits(client)
+    assert [w["status"] for w in client.sent] == ["next", "backlog"]
+    assert (client.updates[0]["status"], client.updates[0]["blocker"]) == ("backlog", "")
