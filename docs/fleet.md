@@ -201,6 +201,35 @@ prints it under the service line:
 "stalled (held)" is a drain stall. The existing `stalled (...)` service line is the
 `loop_silent` check (a supervisor that stopped writing) and keeps its own wording.
 
+### A migration number taken on main (GRPH-3528)
+
+CI tests a PR merged with main, so once main takes the migration number a PR in review uses,
+its backend jobs fail on two Alembic heads. On each pass the drain renumbers such a branch
+and pushes it, whether or not CI has failed yet.
+
+- One PR per Alembic head has the turn: one that already chains off the head, else the first
+  clashing one in review order. The others are not renumbered, reviewed or sent back, and
+  each is reported as `waiting for the migration turn`, naming the PR that has it.
+- A signed-off PR keeps the turn until that Alembic head changes or the PR merges. A commit
+  on main that leaves the head where it is does not release it, even when the signed-off
+  item is no longer in the review rows. The turn also passes on when that item is sent
+  back or blocked, or its PR is closed.
+- A red run counts as the clash only when the message of every failed test shows the two
+  heads. Two messages do: Alembic's own error (`CommandError: Multiple head revisions are
+  present`, `MultipleHeads: Multiple heads are present`, `CommandError: The script directory
+  has multiple heads`), and an assertion that lists two or more heads which are all main's
+  head or the branch's new revisions, such as `assert ['0359', '0359'] == ['0359']`. A
+  test's name decides nothing: `test_revision_is_the_single_head_after_0220` failing with
+  `wrong parent` is another failure, and so are a message cut short and an assertion that
+  only says "Multiple heads". Any other failure sends the item back as usual. A red job
+  that names no failed test has to print Alembic's error.
+- A migration file that main and the branch both added at the same path, with different
+  bodies, is the branch's own new migration and is renumbered like any other. The same
+  bytes at the same path are one migration and nothing is rewritten.
+- A branch with a live builder or reviewer is not rewritten.
+- A renumber that cannot be done (a migration that imports another, or an edit of an
+  existing one) sends the item back to its builder with that reason.
+
 ### The drain record (GRPH-P122)
 
 A drain is also a ledger record: one per repo, covering any number of PRDs and lines. A
