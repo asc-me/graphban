@@ -231,3 +231,81 @@ def test_the_watchdog_dumps_a_running_pytest_and_keeps_its_exit_status(tmp_path)
     assert out.returncode == 1, out.stdout + out.stderr     # pytest's own failure, passed through
     assert "running: test_short.py::test_short_park" in out.stdout, out.stdout
     assert "test_short_park" in out.stdout.split("running:", 1)[1], out.stdout
+
+
+#: Prints progress with no newline, as `pytest -q` does, then waits for the file named by its
+#: first argument (60 s at most, so a watchdog that never fires ends the test instead of
+#: hanging it) and exits 7.
+_WAITS = ('printf "....."; n=0; while [ ! -e "$1" ] && [ "$n" -lt 600 ]; '
+          'do sleep 0.1; n=$((n + 1)); done; exit 7')
+
+
+def test_the_watchdog_prints_the_host_load_at_the_start_and_warns_at_each_offset(tmp_path):
+    """GRPH-3198: a run still going at an offset is slow or wedged. The watchdog prints the
+    host's load when the command starts, and at the offset a warning and the load again,
+    before the stacks. Each starts its own line although the command's progress did not end
+    one: GitHub reads `::warning` and `::group::` only at the start of a line.
+
+    The command ends when the test has read the dump's header, not after a guessed time.
+
+    Sabotage: in scripts/stackdump_watchdog.sh drop `host_load "$at" warn` or its `warn`,
+    drop `host_load 0`, or take the `\\n` out of `host_load`'s printf.
+    """
+    done = tmp_path / "done"
+    env = {**os.environ, stackdump.ENV_DIR: str(tmp_path / "dumps")}
+    proc = subprocess.Popen(
+        [str(BACKEND / "scripts" / "stackdump_watchdog.sh"), "1", "--", "sh", "-c", _WAITS,
+         "sh", str(done)],
+        cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = []
+    for line in proc.stdout:
+        lines.append(line.rstrip("\n"))
+        if "::group::stackdump at 1s" in line:
+            done.touch()
+    assert proc.wait(timeout=60) == 7, lines        # the command's own status, passed through
+
+    def at(start: str) -> int:
+        found = [i for i, line in enumerate(lines) if line.startswith(start)]
+        assert len(found) == 1, (start, lines)
+        return found[0]
+
+    order = [at("::group::host load at 0s on "), at("....."),
+             at("::warning title=Slow test run::Still running after 1s on "),
+             at("::group::host load at 1s on "), at("::group::stackdump at 1s")]
+    assert order == sorted(order), (order, lines)
+    assert lines[order[1]] == ".....", lines        # the warning did not join the progress line
+    assert sum(line.startswith("::warning") for line in lines) == 1, lines
+
+
+def test_a_run_that_ends_before_the_first_offset_gets_no_slow_warning(tmp_path):
+    env = {**os.environ, stackdump.ENV_DIR: str(tmp_path / "dumps")}
+    out = subprocess.run(
+        [str(BACKEND / "scripts" / "stackdump_watchdog.sh"), "600", "--", "true"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "::group::host load at 0s on " in out.stdout, out.stdout
+    assert "::warning" not in out.stdout and "stackdump at" not in out.stdout, out.stdout
+
+
+def test_a_watchdog_whose_wait_was_killed_prints_no_dump_and_no_warning(tmp_path):
+    """When the command ends, the watchdog's `sleep` is killed first and the watchdog itself
+    a moment later. In between it used to carry on to the offset: a stack-dump header at the
+    end of a run that had finished, and with GRPH-3198 a `Slow test run` warning on it.
+
+    The `sleep` here fails at once, as a killed one does, while the command is still running.
+
+    Sabotage: drop `|| exit 0` from the watchdog's `sleep`.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sleep").write_text("#!/bin/sh\nexit 143\n")
+    (bin_dir / "sleep").chmod(0o755)
+    env = {**os.environ, stackdump.ENV_DIR: str(tmp_path / "dumps"),
+           "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    out = subprocess.run(
+        [str(BACKEND / "scripts" / "stackdump_watchdog.sh"), "540,690", "--",
+         sys.executable, "-c", "import time; time.sleep(1)"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "::group::host load at 0s on " in out.stdout, out.stdout
+    assert "::warning" not in out.stdout and "stackdump at" not in out.stdout, out.stdout

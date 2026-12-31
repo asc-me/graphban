@@ -1720,3 +1720,123 @@ def test_a_kernel_log_that_cannot_be_read_is_not_reported_as_no_oom(err, code, t
     said = _run_oom_step("backend-postgres", tmp_path, err=err, code=code)
     assert "could not be read" in said and err.strip() in said, said
     assert "::warning" not in said, said
+
+
+# --- GRPH-3198: what the host was doing while a test run was slow ---------------------------
+#
+# Shard 2/3 of run 52134373601 on rog-om-01-ci-3 was stopped at its 15-minute limit with every
+# test passed, and nothing in its log described the host. scripts/host_load.sh prints that,
+# and the stack-dump watchdog calls it (tests/test_stackdump.py holds the call).
+
+_CI_1 = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/actions-runner-rog-om-01-ci-1.service"
+_CI_3 = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/actions-runner-rog-om-01-ci-3.service"
+_BUSY_NEIGHBOUR = (f" 78.1 {_CI_3}\n" * 5 + " 12.0 0::/system.slice/docker-abc.scope\n"
+                   + f" 92.5 {_CI_1}\n" * 16 + "  0.0 0::/\n")
+_PRESSURE = "some avg10={} avg60={} avg300=9.99 total=1\nfull avg10=7.77 avg60=7.77 avg300=7.77 total=1\n"
+_HOST_FILES = {
+    "proc/loadavg": "31.20 26.01 18.40 37/2101 991234\n",
+    "proc/pressure/cpu": _PRESSURE.format("45.10", "40.00"),
+    "proc/pressure/memory": _PRESSURE.format("0.00", "0.00"),
+    "proc/pressure/io": _PRESSURE.format("1.20", "0.90"),
+    "proc/meminfo": ("MemTotal:       38912000 kB\nMemFree:         1000000 kB\n"
+                     "MemAvailable:   21538816 kB\nSwapCached:            0 kB\n"
+                     "SwapTotal:       8387584 kB\nSwapFree:        7863296 kB\n"),
+    "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": "powersave\n",
+    "sys/devices/system/cpu/cpu1/cpufreq/scaling_governor": "powersave\n",
+    "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq": "3400000\n",
+    "sys/devices/system/cpu/cpu1/cpufreq/scaling_cur_freq": "1200000\n",
+    "sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq": "5100000\n",
+    "sys/devices/system/cpu/cpu1/cpufreq/cpuinfo_max_freq": "5100000\n",
+}
+
+
+def _host_load(tmp_path: Path, *args: str, files: dict[str, str] | None = None,
+               ps: str | None = _BUSY_NEIGHBOUR, workers: str | None = "4") -> str:
+    """Run scripts/host_load.sh against a host made of `files`, with a `ps` that answers `ps`
+    (`None`: it fails) and refuses any other question than cpu and cgroup per process."""
+    root = tmp_path / "root"
+    for name, text in (_HOST_FILES if files is None else files).items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    root.mkdir(exist_ok=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (tmp_path / "ps.out").write_text(ps or "")
+    stubs = {
+        "uname": "echo rog-om-01\n",
+        "nproc": "echo 16\n",
+        "ps": ('[ "$*" = "-eo pcpu=,cgroup=" ] || { echo "asked: $*" >&2; exit 64; }\n'
+               + (f'cat "{tmp_path}/ps.out"\n' if ps is not None else "exit 1\n")),
+    }
+    for name, body in stubs.items():
+        (bin_dir / name).write_text("#!/usr/bin/env bash\n" + body)
+        (bin_dir / name).chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+           "HOST_LOAD_ROOT": str(root), "RUNNER_NAME": "rog-om-01-ci-3"}
+    env.pop("PYTEST_XDIST_AUTO_NUM_WORKERS", None)
+    if workers is not None:
+        env["PYTEST_XDIST_AUTO_NUM_WORKERS"] = workers
+    done = subprocess.run(["bash", "scripts/host_load.sh", *args], cwd=REPO / "backend", env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stderr == "", done.stderr
+    return done.stdout
+
+
+def test_a_slow_run_prints_what_the_host_was_doing(tmp_path):
+    """Load against cores, pressure, memory and swap, the cpu frequency, this job's worker
+    bound, and cpu per cgroup: 16 processes of the runner next door outrank this job's 5.
+
+    Sabotage: drop any `echo` of a reading from scripts/host_load.sh, or its `sort -rn`.
+    """
+    said = _host_load(tmp_path, "540").splitlines()
+    assert said[0] == "::group::host load at 540s on rog-om-01 (runner rog-om-01-ci-3)", said
+    assert said[-1] == "::endgroup::", said
+    assert "load average, 1, 5 and 15 min: 31.20 26.01 18.40; cores: 16" in said, said
+    assert ("pressure, percent of the last 10s and 60s some task waited: cpu 45.10 and 40.00; "
+            "memory 0.00 and 0.00; io 1.20 and 0.90") in said, said
+    assert "memory: 21034 MiB available of 38000 MiB; swap 512 MiB used of 8191 MiB" in said, said
+    assert ("cpu frequency: governor powersave; now 1200 to 3400 MHz; maximum 5100 MHz"
+            in said), said
+    assert "workers for `pytest -n auto` in this job: PYTEST_XDIST_AUTO_NUM_WORKERS=4" in said
+    units = said[said.index(
+        "cpu by cgroup, percent of one core and process count, busiest first:") + 1:-1]
+    assert units == ["  1480.0 16 actions-runner-rog-om-01-ci-1.service",
+                     "  390.5 5 actions-runner-rog-om-01-ci-3.service",
+                     "  12.0 1 docker-abc.scope", "  0.0 1 /"], units
+
+
+def test_a_slow_run_warns_with_the_host_the_runner_and_the_load(tmp_path):
+    """`warn` puts a GitHub warning first, so a run nearing its limit shows on the run's page
+    and not only inside a folded log group. Without `warn` there is none: the reading at the
+    start of every run is not a finding.
+
+    Sabotage: drop the `warn` branch from scripts/host_load.sh, or print it without the test.
+    """
+    said = _host_load(tmp_path, "540", "warn").splitlines()
+    assert said[0].startswith(
+        "::warning title=Slow test run::Still running after 540s on rog-om-01 (runner "
+        "rog-om-01-ci-3): load average 31.20 26.01 18.40 on 16 cores."), said[0]
+    assert "docs/ci-runners.md" in said[0], said[0]
+    assert said[1] == "::group::host load at 540s on rog-om-01 (runner rog-om-01-ci-3)", said
+    (tmp_path / "quiet").mkdir()
+    assert "::warning" not in _host_load(tmp_path / "quiet", "0")
+
+
+def test_a_host_reading_that_cannot_be_taken_says_so(tmp_path):
+    """No /proc, no /sys and a `ps` that fails (a macOS seat, a container without PSI): every
+    reading says it was not read. An empty line would read as an idle host.
+
+    Sabotage: drop a `could not be read` fallback from scripts/host_load.sh.
+    """
+    said = _host_load(tmp_path, "540", "warn", files={}, ps=None, workers=None).splitlines()
+    unread = "could not be read"
+    assert f"load average {unread} on 16 cores" in said[0], said[0]
+    assert f"load average, 1, 5 and 15 min: {unread}; cores: 16" in said, said
+    assert (f"pressure, percent of the last 10s and 60s some task waited: cpu {unread}; "
+            f"memory {unread}; io {unread}") in said, said
+    assert f"memory: {unread}" in said, said
+    assert f"cpu frequency: {unread}" in said, said
+    assert said[-2] == f"  {unread}", said
+    assert ("workers for `pytest -n auto` in this job: PYTEST_XDIST_AUTO_NUM_WORKERS=not set, "
+            "so one per core") in said, said
