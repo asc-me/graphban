@@ -83,7 +83,7 @@ TOOLS: dict[str, tuple[str, ...]] = {
 }
 
 #: Files outside the four prefixes that touch a component, mirroring CI's `paths-filter`
-#: (`.github/workflows/ci.yml`, the `backend` and `fleet` filters). Shared with the tests on purpose.
+#: (`.github/workflows/ci.yml`, the `backend`, `fleet` and `cli` filters). Shared with the tests on purpose.
 MAPPED: tuple[tuple[str, str], ...] = (
     (".github/workflows/ci.yml", "backend/"),
     # Runs shell on our self-hosted runners; scanned like ci.yml (docs/ci-runners.md).
@@ -103,6 +103,9 @@ MAPPED: tuple[tuple[str, str], ...] = (
     # GRPH-2991: the commands gbfleet runs in a child's worktree. The fleet suite reads it
     # (test_worktree_setup), so CI's `fleet` filter names it too.
     (".gbagent.toml", "fleet/"),
+    # GRPH-3510: what `gban scan` skips here. The cli suite reads it (test_scan_config), so CI's
+    # `cli` filter names it too.
+    (".checkov.yaml", "cli/"),
 )
 
 #: Files that touch nothing. Anything else outside the prefixes is never-run "no component
@@ -241,8 +244,9 @@ FLEET_READERS = {
     # `outside_review`: the watcher's seat and seat-key mint against the real server (GRPH-3053).
     # `rulings`: the ruling-wanted watcher's whole start against the real server (GRPH-3110).
     # `red_hold_bounce`: the real server's held row through the drain's CI gate (GRPH-3211).
+    # `arbiter_model`: the server's grant-harness copy against the watcher's (GRPH-3428).
     "fleet/src/gbfleet/watcher.py": ("deploy_docs", "outside_review", "rulings",
-                                     "red_hold_bounce"),
+                                     "red_hold_bounce", "arbiter_model"),
     "fleet/src/gbfleet/until_merge.py": ("red_hold_bounce",),
     "fleet/src/gbfleet/until_review.py": ("red_hold_bounce",),
     "fleet/src/gbagent/coord.py": ("agent_calls",),

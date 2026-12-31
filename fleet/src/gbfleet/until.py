@@ -119,6 +119,7 @@ from .until_review import (
     MISSING_PR_MARK, missing_pr_line,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
+    propose_unlinked_reviews,
     _return_unfinished_blocks,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
     record_rechecks, RecheckState, MergeRebases, merge_rebases_path,
@@ -138,6 +139,7 @@ from .until_merge import (
     EXTERNAL_RED_HOLD_AFTER, EXTERNAL_HOLD_MARK, external_hold_text, _lift_external_hold,
     _external_cycles, _hold_external_red, _take_external_red, _note_branch_mismatch,
     review_ci_branch, _release_if_ci_will_not_run, _ci_attested, _TRANSPORT_ERROR,
+    MIGRATION_WAIT, MigrationTurns, migration_turns,
     transport_flake_jobs,
     _rerun_transport_flake, _ANSI, _JOB_ID, _FAILED_LINE, _TALLY_COUNTS, _TALLY_LINE,
     _TIMEOUT_LINE, _CANCELED_LINE, job_killed, _LOG_STAMP, _VITEST_FAIL, _VITEST_ERROR,
@@ -1967,6 +1969,7 @@ def _loop(
     rebased = RebaseState()
     #: GRPH-2843. The recheck entries this run already wrote for a resolved rebase.
     rechecks = RecheckState()
+    turns = MigrationTurns()
     #: GRPH-2844. Per merge: siblings rebased, clean, conflicted and resolved, in the log.
     merge_counts = MergeRebases(rebase_log)
     #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
@@ -2536,6 +2539,17 @@ def _loop(
             record_rechecks(planner, repo, base, rows, remote=remote, agent_id=agent_id,
                             state=rechecks)
             merge_counts.resolved(repo, rows, wave.merged, remote=remote)
+            # GRPH-3528. A migration number main has taken is renumbered here, one PR per main
+            # head, before the red it causes can send the row back. Held rows sit this pass out.
+            migration_turns(
+                planner, repo, base, remote, rows, turns=turns, live=live,
+                under_review=_reviewed_by_live_child(live, reviewing_seen),
+                review_spawn_open=_review_busy(live, review_spawned),
+                stopped=stopped, logged=ci_logged, agent_id=agent_id)
+            turn_ids = {str(r.get("id")) for r in turns.held}
+            rows = [r for r in rows if str(r.get("id")) not in turn_ids]
+            wave.review_waits[:] = [w for w in wave.review_waits if MIGRATION_WAIT not in w]
+            wave.review_waits.extend(turns.waits)
             # GRPH-1830. A blocker on a review row, or NOT YET twice on an unchanged head: the
             # server withholds it from `claim_review`, so a reviewer spawned for it can only
             # exit holding nothing. It waits on a person and starts no review child.
@@ -2601,6 +2615,16 @@ def _loop(
                        + [str(r["id"]) for r in stopped_rows])
             outside = [str(r["id"]) for r in rows_outside]
             waits = _wait_ids(planner)
+            waits.extend(w for w in turns.waits if w not in waits)
+            # GRPH-3527. A review row with no PR and no child building it gets one now,
+            # whatever else this pass staffs. `no_pr` may not be opened or reviewed.
+            no_pr = propose_unlinked_reviews(
+                planner, wave, rows + ci_stuck + missing_pr + turns.held, repo, base, live, ci_logged,
+                waits, agent_id=agent_id)
+            for rid in sorted(no_pr):
+                wait_line = f"{rid}: review waits on its PR being opened"
+                if wait_line not in wave.review_waits:
+                    wave.review_waits.append(wait_line)
             for wait_line in (gone_waits + [needs_person_line(r) for r in needs_person]
                               + [withheld_line(rid, why)
                                  for rid, why in sorted(withheld.items())]
@@ -2824,6 +2848,7 @@ def _loop(
             flags: dict = {}
             seed, code, want = _delegate_next(planner, agent_id, wave_name, delegated,
                                               request, prd, repo, base, line=line, held=held,
+                                              wave=wave,
                                               merger=merger, bound_out=flags,
                                               live=live, owners=owners,
                                               skip=cooled | set(stopped),
@@ -3154,6 +3179,9 @@ def _loop(
         # hold can read as lapsed while that child is still on it, and a second reviewer then
         # takes the claim out from under the first, whose sign_off is refused.
         unheld_review = _unreviewed_rows(rows, live, reviewing_seen)
+        # GRPH-3527. Held back above; `_pr_opened` below has none of those checks.
+        pr_held = [r for r in unheld_review if str(r.get("id")) in no_pr]
+        unheld_review = [r for r in unheld_review if r not in pr_held]
         if drain is not None:
             # GRPH-2400. A scope at its own spend ceiling gets no new seat, and a reviewer's
             # seat is one: its review rows wait for the window, named, and the other scopes'
@@ -3166,7 +3194,7 @@ def _loop(
             unheld_review = [r for r in unheld_review
                              if _scope_of(drain.bind(r)) not in ceilinged]
         ci_waiting: list[dict] = []
-        pr_waiting: list[dict] = []
+        pr_waiting: list[dict] = list(pr_held)
         # GRPH-1730: a pushed review row with no linked PR is opened here, before a
         # reviewer is spawned. `gh pr create` dying on a rate limit used to be the last
         # try, and every later reviewer was refused `pr_missing` for the same head.
@@ -3182,9 +3210,10 @@ def _loop(
             unheld_review = _return_unfinished_blocks(
                 planner, unheld_review, repo, waits, agent_id)
         if unheld_review and need <= 0:
-            unheld_review, pr_waiting = _pr_opened(
+            unheld_review, unopened = _pr_opened(
                 unheld_review, repo, base, ci_logged, planner=planner,
                 agent_id=agent_id)
+            pr_waiting += unopened
         for row in pr_waiting:
             wait_line = f"{row.get('id')}: review waits on its PR being opened"
             if wait_line not in waits:
@@ -3277,7 +3306,7 @@ def _loop(
             # The empty item is deliberate: the seat reviews whatever claim_review
             # hands it. The unlinked rows are not among those. The skip is the same
             # list, named in the instruction; the withhold is what enforces it.
-            waiting_ids = tuple(str(r.get("id")) for r in pr_waiting if r.get("id"))
+            waiting_ids = tuple(str(r.get("id")) for r in pr_waiting + turns.held if r.get("id"))
             if waiting_ids:
                 seat = replace(seat, review_skip=waiting_ids)
             for row in unheld_review:
@@ -3311,7 +3340,7 @@ def _loop(
             sleep(poll)
             continue
 
-        if ci_waiting or pr_waiting:
+        if ci_waiting or pr_waiting or turns.poll:
             # GRPH-1392: CI is still running at these heads. That is a wait, not unsigned
             # work: keep polling until it settles, then the branch above spawns (green) or
             # blocks (red). CI finishes on its own, so this is bounded.

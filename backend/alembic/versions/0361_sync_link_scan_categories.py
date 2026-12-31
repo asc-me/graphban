@@ -1,15 +1,15 @@
 """sync_link.scan_categories: what the latest box-push receipt advertised (GRPH-3407).
 
-Revision ID: 0357
-Revises: 0356
+Revision ID: 0361
+Revises: 0360
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0357"
-down_revision: Union[str, None] = "0356"
+revision: str = "0361"
+down_revision: Union[str, None] = "0360"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -97,11 +97,17 @@ _PR_REF = re.compile(
 MERGE_NOTE_PREFIX = "merge/"
 
 
-def forge_note(number: str, state: str, at: datetime) -> str:
+_FORGE_COMMIT = re.compile(r" — merge commit ([0-9a-fA-F]{7,64}) \(GitHub's answer\)")
+
+
+def forge_note(number: str, state: str, at: datetime, commit: str = "") -> str:
     """The note the CI pull writes when GitHub says a recorded PR merged or closed."""
     when = _aware(at).astimezone(timezone.utc).isoformat(timespec="seconds").replace(
         "+00:00", "Z")
-    return (f"forge: pull request #{number} {_FORGE_WORDS[state]} on GitHub at {when} — "
+    sha = str(commit or "").strip()
+    named = (f" — merge commit {sha} (GitHub's answer)"
+             if state == FORGE_MERGED and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha) else "")
+    return (f"forge: pull request #{number} {_FORGE_WORDS[state]} on GitHub at {when}{named} — "
             "read from GitHub, not a drain merge receipt")
 
 
@@ -141,7 +147,24 @@ def _pr_ref(url) -> tuple[str, str] | None:
 
 
 def forge_outcome(item) -> tuple[str, datetime] | None:
-    """`(merged|closed, when)` from the newest `forge:` note about the pull request `item`
+    found = _forge_match(item)
+    return None if found is None else (found[0], found[1])
+
+
+def forge_commit(item) -> str:
+    """The merge commit GitHub gave with the newest matching `forge: ... merged` note, or "".
+
+    Only a merged answer carries one, and only the commit GitHub itself sent is read.
+    """
+    found = _forge_match(item)
+    if found is None or found[0] != FORGE_MERGED:
+        return ""
+    m = _FORGE_COMMIT.search(str(found[2].get("detail") or ""))
+    return m.group(1).lower() if m else ""
+
+
+def _forge_match(item):
+    """`(merged|closed, when, note)` from the newest `forge:` note about the pull request `item`
     records now, or None.
 
     A note about another pull request — the one the item had before it was reopened — says
@@ -166,7 +189,7 @@ def forge_outcome(item) -> tuple[str, datetime] | None:
             when = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
         except ValueError:
             continue
-        found = (FORGE_MERGED if m.group(2) == "merged" else FORGE_CLOSED, _aware(when))
+        found = (FORGE_MERGED if m.group(2) == "merged" else FORGE_CLOSED, _aware(when), e)
     return found
 
 

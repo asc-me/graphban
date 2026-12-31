@@ -306,7 +306,22 @@ class _FakeConsole:
         self.other: list[str] = []
         self.boxes: list[dict] = []
         self.box = (200, {"record": "box_push", "capabilities": list(_ALL_SCAN_CAPS)})
+        self.box_requests: list[tuple[str, dict]] = []  # each box push's url and headers
         self.paths: list[str] = []  # every request, in the order it was made
+        # What the token reaches, under the console's own names (not the box's).
+        self.projects = [{"id": "c1", "tag": "CC", "name": "Console Core"},
+                         {"id": "c2", "tag": "CS", "name": "Console Side"},
+                         {"id": "c9", "tag": "CN", "name": "Never Linked"}]
+        self.projects_status = 200
+        self.config: dict = {}
+
+    def get(self, url, headers=None, timeout=None, **kw):
+        import httpx
+
+        req = httpx.Request("GET", url)
+        if url.endswith("/api/sync/projects"):
+            return httpx.Response(self.projects_status, json={"projects": self.projects}, request=req)
+        return httpx.Response(200, json=self.config, request=req)
 
     def post(self, url, json=None, content=None, headers=None, timeout=None, **kw):
         import httpx
@@ -315,6 +330,7 @@ class _FakeConsole:
         self.paths.append(req.url.path)
         if url.endswith("/api/sync/box-push"):
             self.boxes.append(json)
+            self.box_requests.append((url, dict(headers or {})))
             if isinstance(self.box, Exception):
                 raise self.box
             code, body = self.box
@@ -341,8 +357,7 @@ def console(monkeypatch):
 
     f = _FakeConsole()
     monkeypatch.setattr(httpx, "post", f.post)
-    monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Response(
-        200, json={"projects": []}, request=httpx.Request("GET", url)))
+    monkeypatch.setattr(httpx, "get", f.get)
     return f
 
 
@@ -473,6 +488,7 @@ def test_a_sync_key_box_sends_from_the_sync_tail(db, console, monkeypatch):
     link = db.get(SyncLink, "instance") or SyncLink(id="instance")
     link.cloud_url = _CONSOLE
     link.api_key_enc = secrets.encrypt("gb_key")
+    link.token_enc = ""
     db.add(link)
     db.commit()
     out = code_sync._sync_tail(db, _CONSOLE, "gb_key", project_id="core")
@@ -993,12 +1009,14 @@ def test_a_normal_hourly_resend_builds_and_sends_once(mapped, console, monkeypat
 
 # ---- GRPH-3407: the running sync learns what the console advertises ----------------------
 
-def _keyed(db):
+def _key_only(db):
+    """An API-key link with no deployment token, as before device sign-in."""
     from app.models import SyncLink
     from app.security import secrets
 
     link = db.get(SyncLink, "instance")
     link.api_key_enc = secrets.encrypt("gb_key")
+    link.token_enc = ""
     db.commit()
 
 
@@ -1046,7 +1064,6 @@ _BOX_PATH = "/api/sync/box-push"
 def test_the_running_sync_pushes_the_box_then_sends_the_repository(mapped, console, run_pass):
     from app.services import box_push
 
-    _keyed(mapped)
     _record_repo_categories(mapped)
     assert box_push.scan_categories_seen(mapped) == frozenset()  # no manual sync has ever run
     run_pass(0)
@@ -1062,7 +1079,6 @@ def test_the_running_sync_pushes_the_box_then_sends_the_repository(mapped, conso
 
 
 def test_the_running_sync_makes_at_most_one_box_push_an_hour(mapped, console, run_pass):
-    _keyed(mapped)
     for minutes, pushes in ((0, 1), (1, 1), (30, 1), (59, 1), (60, 2), (61, 2), (119, 2),
                             (120, 3)):
         run_pass(minutes)
@@ -1080,7 +1096,6 @@ def _box_answers():
 @pytest.mark.parametrize("how", ["raises", "refused", "server_error"])
 def test_a_failed_or_refused_box_push_still_lets_the_stack_report_go(
         mapped, console, run_pass, how):
-    _keyed(mapped)
     _record_repo_categories(mapped)
     console.box = _box_answers()[how]
     run_pass(0)
@@ -1096,7 +1111,6 @@ def test_a_box_push_that_fails_after_a_good_one_keeps_the_report_going(
         mapped, console, run_pass):
     import httpx
 
-    _keyed(mapped)
     _record_repo_categories(mapped)
     run_pass(0)
     n = len(console.sent)
@@ -1108,25 +1122,155 @@ def test_a_box_push_that_fails_after_a_good_one_keeps_the_report_going(
     assert set(_repo(resent["c1"])["categories"]) == set(pub.REPOSITORY_CATEGORIES)
 
 
-def test_the_running_sync_box_push_body_equals_the_manual_one(mapped, console, run_pass):
+def test_a_key_links_running_box_push_body_equals_the_manual_one(mapped, console, run_pass):
     from app.models import Project
     from app.services import box_push, code_sync
 
-    _keyed(mapped)
+    _key_only(mapped)
     mapped.get(Project, "side").publish_stack_health = False  # a switch away from its default
     mapped.commit()
     run_pass(0)
     assert len(console.boxes) == 1
-    assert set(console.paths) == {_BOX_PATH, pub.STACK_PATH} and console.other == []
+    assert set(console.paths) == {_BOX_PATH} and console.other == []
     box_push.reset_refusal()
     code_sync._push_box_on_sync(mapped, _CONSOLE, "gb_key")
     assert len(console.boxes) == 2 and console.boxes[0] == console.boxes[1]
-    assert console.boxes[0]["projects"]
+    assert {p["project"] for p in console.boxes[0]["projects"]} >= {"Side"}  # the box's names
+    assert console.box_requests[0][1]["X-API-Key"] == "gb_key"
+
+
+def _secret_project(db):
+    from app.models import Project
+
+    db.add(Project(id="secret", name="MARKER-UNLINKED", tag="SECR"))
+    db.commit()
+
+
+def test_a_signed_in_box_pushes_its_linked_projects_only_under_the_consoles_names(
+        mapped, console, run_pass):
+    _secret_project(mapped)
+    run_pass(0)
+    [body] = console.boxes
+    assert [p["project"] for p in body["projects"]] == ["Console Core", "Console Side"]
+    assert "MARKER-UNLINKED" not in json.dumps(body)
+    [(url, headers)] = console.box_requests
+    assert url == f"{_CONSOLE}{_BOX_PATH}"  # the console the stack report goes to
+    assert headers["Authorization"].startswith("Bearer gb_dep_") and "X-API-Key" not in headers
+
+
+def test_a_signed_in_box_uses_its_token_even_when_a_key_is_stored_too(mapped, console, run_pass):
+    from app.models import SyncLink
+    from app.security import secrets
+
+    mapped.get(SyncLink, "instance").api_key_enc = secrets.encrypt("gb_key")
+    mapped.commit()
+    _secret_project(mapped)
+    run_pass(0)
+    [body] = console.boxes
+    assert "MARKER-UNLINKED" not in json.dumps(body)
+    assert "X-API-Key" not in console.box_requests[0][1]
+
+
+def _every_rule_has_a_level(monkeypatch):
+    """The test box has no rule library: give it one rule, on and observing."""
+    from app.services import box_push, rule_toggles
+
+    rule = rule_toggles.LibraryRule(id="tests_first", stage="review", title="t", summary="s",
+                                    enforcement="enforced", enforcer=None, default_on=True)
+    monkeypatch.setattr(rule_toggles, "LIBRARY", {rule.id: rule})
+    monkeypatch.setattr(rule_toggles, "resolve", lambda db, rid, pid: {"on": {"value": True}})
+    monkeypatch.setattr(box_push.rules_svc, "levels_in_force",
+                        lambda db, pid: {rule.id: "observe"})
+
+
+def test_what_a_linked_push_carries_is_exactly_this(mapped, console, run_pass, monkeypatch):
+    from app.models import PrimitiveGapCount
+
+    _every_rule_has_a_level(monkeypatch)
+    console.config = {"features": ["box_push_counts", "box_push_publication"]}
+    console.box = (200, {"capabilities": ["box_build", "rule_level", *_ALL_SCAN_CAPS]})
+    mapped.add(PrimitiveGapCount(project_id="core", stage="review", label="MARKER-GAP", count=2))
+    mapped.commit()
+    run_pass(0)
+    run_pass(60)  # the second push follows a receipt that opened `build` and `level`
+    body = console.boxes[1]
+    assert set(body) == {"record", "projects", "build", "failing"}
+    for p in body["projects"]:
+        assert set(p) == {"project", "rules", "counts", "publishing"}
+        assert set(p["counts"]) == {"items", "open_claims", "active_agents"}
+        assert set(p["publishing"]) == {"specs", "item_digests"}
+    assert any("level" in r for p in body["projects"] for r in p["rules"])
+    assert "MARKER-GAP" not in json.dumps(console.boxes)
+
+
+def test_a_linked_push_opens_no_other_kind_of_record(mapped, console, run_pass):
+    from app.services import box_push
+
+    console.box = (200, {"capabilities": [
+        *_ALL_SCAN_CAPS, "triage_facts", "detail_sharing", "assignable_self", "work_summary",
+        "work_summary_v2", "proposal_item_id"]})
+    run_pass(0)
+    assert box_push.scan_categories_seen(mapped) == frozenset(pub.REPOSITORY_CATEGORIES)
+    assert box_push.group_capabilities(mapped) == (False, False)
+    assert not (box_push.assignable_self_seen() or box_push.work_summary_seen()
+                or box_push.proposal_item_seen())
+
+
+@pytest.mark.parametrize("how", ["unreached", "same_name"])
+def test_a_linked_project_the_console_cannot_place_is_left_out(mapped, console, run_pass, how):
+    if how == "unreached":
+        console.projects = [p for p in console.projects if p["id"] != "c2"]
+    else:
+        console.projects[2]["name"] = "Console Side"
+    run_pass(0)
+    assert [[p["project"] for p in b["projects"]] for b in console.boxes] == [["Console Core"]]
+
+
+@pytest.mark.parametrize("how", ["no_answer", "none_reached"])
+def test_without_a_console_name_nothing_is_pushed_and_the_report_still_goes(
+        mapped, console, run_pass, how):
+    if how == "no_answer":
+        console.projects_status = 500
+    else:
+        console.projects = []
+    run_pass(0)
+    assert console.boxes == []
+    assert sorted(c for c, _, _ in console.sent) == ["c1", "c2"]
+
+
+def test_naming_the_push_changes_no_project_setting(mapped, console, run_pass):
+    from app.models import SyncProject
+
+    for p in console.projects:
+        p.update(sync="full", home=False)
+    run_pass(0)
+    mapped.expire_all()
+    row = mapped.get(SyncProject, "core")
+    assert (row.console_sync, row.console_home, row.cloud_project_tag) == (None, None, "")
+
+
+def test_another_sign_in_starts_from_what_its_own_console_accepts(
+        mapped, console, run_pass, monkeypatch):
+    from app.models import SyncLink
+    from app.security import secrets
+
+    _every_rule_has_a_level(monkeypatch)
+    console.box = (200, {"capabilities": ["box_build", "rule_level"]})
+    run_pass(0)
+    link = mapped.get(SyncLink, "instance")
+    link.console_url = link.cloud_url = "https://other.example"
+    link.token_enc = secrets.encrypt("gb_dep_another")
+    mapped.commit()
+    run_pass(60)
+    assert "build" not in console.boxes[1]  # that console has not said it takes one
+    assert not any("level" in r for p in console.boxes[1]["projects"] for r in p["rules"])
+    run_pass(120)
+    assert "build" in console.boxes[2]
+    assert any("level" in r for p in console.boxes[2]["projects"] for r in p["rules"])
 
 
 def test_a_newly_advertised_category_is_sent_after_the_five_minute_limit(
         mapped, console, run_pass):
-    _keyed(mapped)
     _record_repo_categories(mapped)
     console.box = (200, {"capabilities": []})
     run_pass(0)
@@ -1144,10 +1288,11 @@ def test_a_newly_advertised_category_is_sent_after_the_five_minute_limit(
     assert len(console.sent) == n + 1  # sent once, not on every later pass
 
 
-def test_a_dropped_category_an_unlink_and_a_new_console_stop_it_being_sent(mapped):
-    from app.services import box_push, code_sync
+def test_a_dropped_category_an_unlink_and_a_new_console_stop_it_being_sent(mapped, monkeypatch):
+    from app.services import box_push, code_sync, link_device
+    from tests.test_sync_capabilities import _approve_poll, _pending_signin
 
-    for change in ("drop", "unlink", "relink"):
+    for change in ("drop", "signin", "unlink", "relink"):
         _record_repo_categories(mapped)
         _receipt(["scan_secrets"], mapped)
         assert box_push.scan_categories_seen(mapped) == {"secrets"}
@@ -1155,6 +1300,11 @@ def test_a_dropped_category_an_unlink_and_a_new_console_stop_it_being_sent(mappe
             _receipt([], mapped)
         elif change == "unlink":
             code_sync.clear_link(mapped)
+        elif change == "signin":
+            _pending_signin(mapped, "https://new.example")
+            _approve_poll(monkeypatch)
+            assert link_device.poll(mapped)["status"] == "approved"
+            mapped.expire_all()
         else:
             code_sync.set_link(mapped, cloud_url="https://other.example", api_key="k2")
         assert box_push.scan_categories_seen(mapped) == frozenset()

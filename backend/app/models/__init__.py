@@ -3138,6 +3138,13 @@ class SpecReview(Base):
     reviewer: Mapped[str] = mapped_column(String, default="", server_default="")
     sound: Mapped[list] = mapped_column(JSON)
     not_checked: Mapped[list] = mapped_column(JSON)
+    # GRPH-3472: what was reviewed, statements that are not true, decisions for the owner,
+    # and each section's hash at review time (so a later version names what changed).
+    model: Mapped[str] = mapped_column(String, default="", server_default="")
+    independent: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    not_true: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    decisions: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    section_hashes: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -3161,6 +3168,16 @@ class SpecFinding(Base):
     details: Mapped[str] = mapped_column(String, default="", server_default="")
     fingerprint: Mapped[str] = mapped_column(String)
     item_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # GRPH-3472: where in the spec, how it was confirmed, what to do, and how it ended.
+    spec_part: Mapped[str] = mapped_column(String, default="", server_default="")
+    confirmation: Mapped[str] = mapped_column(String, default="not confirmed",
+                                              server_default="not confirmed")
+    recommendation: Mapped[str] = mapped_column(String, default="", server_default="")
+    state: Mapped[str] = mapped_column(String, default="open", server_default="open")
+    fixed_by_item: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -5767,6 +5784,20 @@ class Document(Base):
     # The credential that relayed the acceptance (GRPH-3269): an agent passing on a real
     # member's act. Empty when the person accepted signed in — no relay happened.
     relayed_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The person whose act locked this version (GRPH-3457): `user:<id>`, for a PRD's approval
+    # the person whose answer completed the grill. Empty: nobody could be named, which the
+    # evidence reports as `unknown`, never as independent. Rows locked before this read empty.
+    approved_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    # What the CLI found when it checked `accepted_commit` against the repository, and when:
+    # "" (no run has checked), `verified`, `not_found`, or `not_on_default`.
+    commit_check: Mapped[str] = mapped_column(String, default="", server_default="")
+    commit_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
+    commit_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The shape of the Stack map when this version went live (GRPH-3458): component,
+    # infrastructure and external ids and connections with protocol, never liveness, labels
+    # or provenance. Null: no shape was stored (locked before this, or the map was unreadable).
+    stack_shape: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -6253,6 +6284,9 @@ class ArbiterSetting(Base):
     model: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
     max_running: Mapped[int] = mapped_column(Integer, default=2, server_default="2",
                                              nullable=False)
+    #: Why the last start was refused for its model (GRPH-3428); empty when none.
+    last_failure: Mapped[str] = mapped_column(String, default="", server_default="",
+                                              nullable=False)
 
 
 class ArbiterWatcherReport(Base):

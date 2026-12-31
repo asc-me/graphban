@@ -31,7 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Agent, ApiKey, Item, Project, Ruling
+from app.models import Agent, ApiKey, ArbiterStart, Item, Project, Ruling
 from app.services import arbiter_config, arbiter_starts
 from app.services import waits as waits_svc
 
@@ -512,6 +512,7 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
         flag_modified(wait, "decision")
     # GRPH-3425. The recommendation closes the start it came from.
     arbiter_starts.close(db, wait.id, version, ending="recommended")
+    queue_for_sync(db, wait)
     db.commit()
     return {"wait": wait.key, "ruling": to_dict(row, version), "rulings": for_item(db, wait)}
 
@@ -595,17 +596,6 @@ def _has_ruling(db: Session, item: Item, version: str) -> bool:
         Ruling.item_id == item.id, Ruling.question_version == version)).first() is not None
 
 
-def _outside_work(db: Session, item: Item) -> bool:
-    """A question about work filed by `request_review` mints no arbiter key
-    (`arbiter.outside_work_goes_to_person`), so it is never wanted."""
-    from app.models import Link
-    from app.services import outside_review
-
-    about = [item] + list(db.scalars(select(Item).join(Link, Link.a == Item.id).where(
-        Link.type == "dependency", Link.b == item.id)).all())
-    return any(outside_review.filed_by_request_review(it) for it in about)
-
-
 def _asker_model(item: Item) -> str:
     """The asker's model as snapshotted when the question was filed (GRPH-3347), "" when not
     recorded. A question filed before the snapshot, or by a credential rather than a registered
@@ -628,28 +618,59 @@ def wanted(db: Session, project_id: str) -> list[dict]:
     the arbiter is started only for what that left to a person. A question whose current version
     already has a start with no ending is not here either (GRPH-3425); starts that have run
     past their limit are given up first."""
-    arbiter_starts.settle(db, project_id=project_id)
-    running = arbiter_starts.open_question_ids(db, project_id)
-    rows = db.scalars(select(Item).where(Item.project_id == project_id,
+    return [row for _item, row in wanted_rows(db, [project_id])]
+
+
+def wanted_rows(db: Session, project_ids: list[str]) -> list[tuple[Item, dict]]:
+    """`wanted` for any number of projects, as (question item, row) pairs (GRPH-3427).
+
+    Every read is made once for all the projects named, so the statement count does not grow
+    with the questions: the open decisions, the starts with no ending, the recommendations
+    and the work each question is about (`_outside_work`) are each one query."""
+    from app.models import Link
+    from app.services import outside_review
+
+    if not project_ids:
+        return []
+    for pid in project_ids:
+        arbiter_starts.settle(db, project_id=pid)
+    running = {(q, v) for q, v in db.execute(select(
+        ArbiterStart.question_id, ArbiterStart.question_version).where(
+        ArbiterStart.project_id.in_(project_ids), ArbiterStart.open_slot.is_not(None)))}
+    rows = db.scalars(select(Item).where(Item.project_id.in_(project_ids),
                                          Item.decision.is_not(None),
                                          Item.status != "done")).all()
-    out = []
+    cands = []
     for item in rows:
         d = _decision(item)
         if not waits_svc.is_decision_wait(item) or d.get("answer") or not d.get("needs_person_at"):
             continue
         version = question_version(item)
-        if item.id in running and arbiter_starts.open_start(db, item.id, version) is not None:
+        if (item.id, version) in running:
             continue
         tries = _tries(item, version)
-        if len(tries) >= MAX_TRIES or _has_ruling(db, item, version) or _outside_work(db, item):
-            continue
-        if any(t.get("ended") == "failed_to_start" for t in tries):
+        if len(tries) >= MAX_TRIES or any(t.get("ended") == "failed_to_start" for t in tries):
             # GRPH-3214. A start the server refused is refused again while nothing changed;
             # the question is left to the person until it is edited.
             continue
-        out.append({"id": item.key, "question_version": version, "tries": tries,
-                    "asker_model": _asker_model(item)})
+        cands.append((item, version, tries))
+    if not cands:
+        return []
+    ids = [i.id for i, _v, _t in cands]
+    ruled = {(i, v) for i, v in db.execute(select(Ruling.item_id, Ruling.question_version).where(
+        Ruling.item_id.in_(ids)))}
+    about: dict[str, list[Item]] = {i: [] for i in ids}
+    for wait_id, it in db.execute(select(Link.b, Item).join(Item, Link.a == Item.id).where(
+            Link.type == "dependency", Link.b.in_(ids))):
+        about[wait_id].append(it)
+    out = []
+    for item, version, tries in cands:
+        if (item.id, version) in ruled:
+            continue
+        if any(outside_review.filed_by_request_review(it) for it in [item, *about[item.id]]):
+            continue  # `arbiter.outside_work_goes_to_person`: never wanted
+        out.append((item, {"id": item.key, "question_version": version, "tries": tries,
+                           "asker_model": _asker_model(item)}))
     return out
 
 
@@ -762,6 +783,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                 wait.decision = d
                 flag_modified(wait, "decision")
             arbiter_starts.note_launch(db, wait.id, version, seat, model=model, harness=detail)
+            queue_for_sync(db, wait)
             db.commit()
             return {"wait": wait.key, "try": None, "working": working, "left_to_person": None}
         # GRPH-3425. The ending closes the start it names. One that arrives after its start
@@ -769,6 +791,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
         closed = arbiter_starts.close(db, wait.id, version, seat=seat, ending=ended,
                                       gave_up=_gave_up)
         if closed == "late":
+            queue_for_sync(db, wait)
             db.commit()
             left = _decision(wait).get("arbiter_left_to_person") or {}
             return {"wait": wait.key, "try": None, "late": True,
@@ -813,6 +836,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                                            "reason": LEFT_TO_PERSON.format(n=entry["n"])}
         wait.decision = d
         flag_modified(wait, "decision")
+        queue_for_sync(db, wait)
         db.commit()
     except Exception:
         db.rollback()
@@ -902,6 +926,62 @@ def working_state(db: Session | None, item: Item, *, now=None) -> dict | None:
     return {"question_version": version, "phase": phase, "started_at": w.get("started_at"),
             "model": w.get("model") or "", "harness": w.get("harness") or "",
             "limit_seconds": int(limit)}
+
+
+# ---- the arbiter's status on a synced item record (GRPH-3446) -----------------------------------
+
+#: The statuses an item record's `arbiter` may carry.
+SYNC_STATUSES = ("off", "looking", "writing", "answered", "left_to_you",
+                 "hidden_until_you_answer", "not_answered")
+
+
+def sync_status(db: Session, item: Item, rows: list[Ruling], *, arbiter_on: bool,
+                now=None) -> str:
+    """The arbiter's status on a question for the console, from what is stored now.
+
+    `rows` are the item's rulings. Order: a recommendation to be answered first (while the
+    question is open) is `hidden_until_you_answer`; any other recommendation for this version
+    is `answered`; a decline, or the last try ending with nothing, is `left_to_you`; then `off`
+    when the arbiter is off for the project; then a live attempt (`working_state`, which
+    carries its own limit) as `looking` or `writing`. Anything else, including an attempt past
+    its limit, is `not_answered`. Nothing is stored: an attempt that dies simply stops reading
+    as live."""
+    version = question_version(item)
+    current = [r for r in rows if r.question_version == version]
+    answered = _answered(item) or item.status == "done"
+    if any(r.kind == "recommend" and r.answer_first and not answered for r in current):
+        return "hidden_until_you_answer"
+    if any(r.kind == "recommend" for r in current):
+        return "answered"
+    if any(r.kind == "decline" for r in current):
+        return "left_to_you"
+    left = _decision(item).get("arbiter_left_to_person")
+    if isinstance(left, dict) and left.get("question_version") == version:
+        return "left_to_you"
+    if not arbiter_on:
+        return "off"
+    live = working_state(db, item, now=now)
+    if live is not None:
+        return live["phase"]
+    return "not_answered"
+
+
+def queue_for_sync(db: Session, item: Item) -> None:
+    """Queue the item's record for the console after the arbiter's status on it may have
+    moved (a start, looking to writing, a ruling, a decline, an ending). Does not commit.
+    The flush drops a send whose body the console already holds, so a call that changes
+    nothing costs nothing."""
+    from app.services import project_sync_outbox as outbox
+
+    try:
+        with db.begin_nested():
+            outbox.capture(db, project_id=item.project_id, entity_type="item",
+                           entity_id=item.key, change_class=outbox.CHANGE_STATUS,
+                           action="arbiter.status", meta={"item": item.key})
+    except Exception:  # noqa: BLE001 — the sync must never break the arbiter's own write
+        import logging
+
+        logging.getLogger("graphban.rulings").exception("arbiter status capture failed")
 
 
 # ---- the person's answer (GRPH-P153 "The person's answer", GRPH-3111) --------------------------

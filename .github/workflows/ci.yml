@@ -164,6 +164,9 @@ jobs:
               - 'cli/**'
               - 'backend/pyproject.toml'
               - 'fleet/pyproject.toml'
+              # GRPH-3510: test_scan_config reads the repository's own .checkov.yaml, so a PR
+              # that touches only it must run this suite; scripts/scan_ci.py maps it too.
+              - '.checkov.yaml'
               - '.github/workflows/ci.yml'
             fleet:
               - 'fleet/**'
@@ -364,7 +367,7 @@ jobs:
   backend-postgres:
     # Proves what SQLite cannot: the full Alembic chain from empty, and the real
     # pgvector `<=>` search path (see AL-57 — ivfflat recall bug this job caught).
-    name: Backend tests (Postgres + pgvector) (${{ matrix.shard }}/3)
+    name: Backend tests (Postgres + pgvector) (${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.backend == 'true' && needs.changes.outputs.stamp_only != 'true'
     runs-on: [self-hosted, graphban-ci]
@@ -380,15 +383,16 @@ jobs:
     # matrix leg, so one wedged shard cannot spend another's budget. The stackdump watchdog
     # (GRPH-2384) still fires at 9 and 11.5 min, before the step's 15-minute bound.
     timeout-minutes: 30
-    # Three runners, one third of the test FILES each (tests/sharding.py packs them by measured
-    # time). The three shards run in parallel on separate self-hosted runners. A
+    # Four jobs, one quarter of the test FILES each (tests/sharding.py packs them by measured
+    # time), run in parallel on the self-hosted runners. Three shards had grown to nearly the
+    # whole 15-minute pytest bound, so green runs were cancelled and read red (GRPH-3531). A
     # shard is not a full run, so the every-tool ratchet (GRPH-495) is left to
     # backend-sqlite-ratchet, which merges every SQLite shard's observations. `ci.needs` sees
     # one result for the matrix: any shard failing fails it.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     defaults:
       run:
         working-directory: backend
@@ -417,7 +421,7 @@ jobs:
           --tmpfs /var/lib/postgresql/data:rw,size=2048m
           --shm-size 1g
     env:
-      GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/3
+      GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/4
       # `-n auto` would start one worker per core (16 here). Several jobs share a host, and
       # 16 workers each cloning a database exhausts Postgres's lock table ("out of shared
       # memory"). Four is what the 4-core hosted runners gave this suite, and what the

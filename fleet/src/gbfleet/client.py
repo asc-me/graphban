@@ -168,6 +168,14 @@ def _is_arbiter_try(path: str) -> bool:
     return bool(_ARBITER_TRIES_RE.match(path))
 
 
+#: The whole-server arbiter watcher's four routes (GRPH-3427, GRPH-3431): its key reaches these
+#: and nothing else. Deliberately outside `ALLOWED_PATHS`, like the per-project arbiter routes.
+ARBITER_WANTED_PATH = "/api/arbiter/wanted"
+ARBITER_STARTS_PATH = "/api/arbiter/starts"
+ARBITER_SERVER_TRIES_PATH = "/api/arbiter/tries"
+ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
+
+
 def _is_bench_request_act(path: str) -> bool:
     """`/api/bench/requests/<id>/heartbeat|progress`: the id is part of the path (GRPH-2090)."""
     head, _, rest = path.partition(BENCH_REQUESTS_PATH + "/")
@@ -563,14 +571,18 @@ class CallCount:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._by_tool: dict[str, int] = {}
+        self._by_reason: dict[str, int] = {}
 
-    def add(self, tool: str) -> None:
+    def add(self, tool: str, reason: str = "") -> None:
         with self._lock:
             self._by_tool[tool] = self._by_tool.get(tool, 0) + 1
+            if tool == ITEM_READ:
+                self._by_reason[reason] = self._by_reason.get(reason, 0) + 1
 
-    def snapshot(self) -> dict[str, int]:
+    def snapshot(self) -> tuple[dict[str, int], dict[str, int]]:
+        """Take both counts at the same instant, even with another caller on a thread."""
         with self._lock:
-            return dict(self._by_tool)
+            return dict(self._by_tool), dict(self._by_reason)
 
     @staticmethod
     def since(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
@@ -789,6 +801,7 @@ class Graphban:
             arguments = {**arguments, "project_id": self.project_id}
         cache = self.item_cache
         shared_listing = False
+        reason = "decision" if fresh else ""
         if not fresh:
             known = self.reads.get(tool, arguments)
             if known is not None:
@@ -796,7 +809,14 @@ class Graphban:
             # Across ticks (GRPH-2795): the answer held from an earlier one, while a list
             # row read since says the item's version has not moved.
             if tool == item_cache_mod.DETAILS:
-                held = cache.answer(arguments)
+                held, reason = cache.answer(arguments)
+                if held is None and self.reads.active:
+                    # GRPH-3509. A look at what changed vouches for every unchanged
+                    # ticket at once, where a read answers for one.
+                    listing = item_cache_mod.listing_arguments(arguments)
+                    if cache.worth_looking(_question(listing), arguments):
+                        self._pass_rows(listing)
+                        held, reason = cache.answer(arguments)
                 if held is not None:
                     self.reads.put(tool, arguments, held, self.reads.stamp)
                     return held
@@ -817,11 +837,12 @@ class Graphban:
                              "sent"),
                     hint="the next pass lists it again and decides on what it says then")
         if tool == item_cache_mod.LIST:
-            shared_listing = _question(arguments) == _question(
-                item_cache_mod.listing_arguments(arguments))
+            shared_listing = _question({
+                k: v for k, v in arguments.items() if k not in ("changed_since", "watch")
+            }) == _question(item_cache_mod.listing_arguments(arguments))
         stamp = self.reads.stamp
 
-        CALLS.add(tool)
+        CALLS.add(tool, reason)
         # Per thread, for `item_heard`: whether this thread's last read reached the server.
         self._fresh.sent = getattr(self._fresh, "sent", 0) + 1
         started = time.perf_counter()
@@ -862,7 +883,7 @@ class Graphban:
                             if isinstance(r, dict) and r.get("id"))
                 elif structured.get("requeued"):
                     # A roster read whose sweep freed claims: a read that wrote (GRPH-2675).
-                    cache.distrust()
+                    cache.distrust(write=True)
                 return structured
             raise ProtocolError(f"{tool}: reply carried no structuredContent")
         finally:
@@ -873,25 +894,51 @@ class Graphban:
     def _from_pass_listing(self, arguments: dict) -> dict | None:
         """The answer to a status/tag `search_items` from this pass's one open listing, or
         None to ask the server the question itself (the listing failed, or was not whole)."""
-        cache = self.item_cache
-        asked = item_cache_mod.listing_arguments(arguments)
-        question = _question(asked)
-        epoch, now = cache.epoch, cache.now()
-        held, rows = self.reads.listing(question, epoch, now)
-        if not held:
-            try:
-                reply = self.call(item_cache_mod.LIST, **asked)
-            except (ToolFailed, ProtocolError):
-                # Not the caller's question: theirs is asked as it always was.
-                return None
-            rows = item_cache_mod.complete(reply)
-            self.reads.put_listing(question, epoch, now, rows)
+        rows = self._pass_rows(item_cache_mod.listing_arguments(arguments))
         if rows is None:
             return None
         page = item_cache_mod.from_listing(rows, arguments)
         named = {r.get("id") for r in page["results"]}
         self.reads.hand(r for r in rows if r.get("id") in named)
         return page
+
+    def _pass_rows(self, asked: dict) -> list[dict] | None:
+        """The pass's one listing of open items, asked when it is not held. None when the
+        listing failed or was not whole."""
+        cache = self.item_cache
+        question = _question(asked)
+        epoch, now = cache.epoch, cache.now()
+        held, rows = self.reads.listing(question, epoch, now)
+        if held:
+            return rows
+        try:
+            rows = self._look(asked, question)
+        except (ToolFailed, ProtocolError):
+            # Not the caller's question: theirs is asked as it always was.
+            return None
+        self.reads.put_listing(question, epoch, now, rows)
+        return rows
+
+    def _look(self, asked: dict, question: str) -> list[dict] | None:
+        """The listing as `changed_since` gives it (GRPH-3509), or whole from a server
+        without it."""
+        cache = self.item_cache
+        delta = cache.delta(question)
+        if delta is not None:
+            extra, before = delta
+            began = cache.begin()
+            try:
+                reply = self.call(item_cache_mod.LIST, **asked, **extra)
+            except ToolFailed as exc:
+                if exc.code != "validation" or "changed_since" not in str(exc):
+                    raise
+                cache.no_delta()
+            else:
+                if "marker" in reply:
+                    return cache.looked(question, before, reply, began)
+                # A server that ignored the argument answered with the whole board.
+                return item_cache_mod.complete(reply)
+        return item_cache_mod.complete(self.call(item_cache_mod.LIST, **asked))
 
     def listed_row_now(self, row: dict) -> dict | None:
         """`row` as a site may re-decide on it. The row itself when the server answered it
@@ -1569,6 +1616,57 @@ class Graphban:
                            "detail": detail, "question_version": question_version, "seat": seat},
                           timeout=timeout, strict=strict)
 
+    def _arbiter_server_call(self, method: str, path: str, body: dict | None = None, *,
+                             timeout: float = 20.0) -> dict:
+        """One call on the whole-server arbiter routes with the watcher's own key. Raises
+        ObservationRefused naming the status (404: a server without `/api/arbiter`; 409: not
+        now) and carrying the reply body."""
+        try:
+            reply = self._client().request(
+                method, self.base_url.rstrip("/") + path, timeout=timeout,
+                **({"json": {k: v for k, v in body.items() if v is not None}}
+                   if body is not None else {}))
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}", restarting=_connection_lost(exc),
+                                     timed_out=_timed_out(exc)) from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{path}: reply was not an object")
+        return parsed
+
+    def get_arbiter_wanted(self) -> dict:
+        """`{max_running, model, wanted: [...]}` across every project (GRPH-3427)."""
+        return self._arbiter_server_call("GET", ARBITER_WANTED_PATH)
+
+    def post_arbiter_start(self, *, question: str, question_version: str, machine: str = "",
+                           model: str = "", harness: str = "") -> dict:
+        """Ask to start one arbiter child: the server records the start and makes the seat and
+        the child's key in one transaction (GRPH-3427). A 409 is "not now"."""
+        return self._arbiter_server_call("POST", ARBITER_STARTS_PATH, {
+            "question": question, "question_version": question_version,
+            "machine": machine or None, "model": model or None, "harness": harness or None})
+
+    def post_arbiter_server_try(self, *, wait: str, model: str, ended: str, detail: str = "",
+                                question_version: str = "", harness: str = "",
+                                seat: str = "") -> dict:
+        """What `post_arbiter_try` does, by question id and not by project."""
+        return self._arbiter_server_call("POST", ARBITER_SERVER_TRIES_PATH, {
+            "wait": wait, "model": model, "harness": harness, "ended": ended, "detail": detail,
+            "question_version": question_version, "seat": seat})
+
+    def put_arbiter_watcher(self, *, machine: str, model: str = "",
+                            check_every_seconds: int = 0) -> dict:
+        """The watcher reports it is running: machine, model and interval."""
+        return self._arbiter_server_call("PUT", ARBITER_WATCHER_PATH, {
+            "machine": machine, "model": model or None,
+            "check_every_seconds": check_every_seconds or None})
+
     def post_gitlab_token(self, *, agent_id: str, drain: str = "", scope: str = "",
                           host: str, host_id: str | None = None,
                           timeout: float = 15.0) -> dict:
@@ -1613,7 +1711,8 @@ class Graphban:
               strict: bool = False) -> dict | None:
         if (path not in ALLOWED_PATHS and not _is_bench_request_act(path)
                 and not _is_review_seat_key_mint(path, payload)
-                and not _is_arbiter_key_mint(path, payload) and not _is_arbiter_try(path)):
+                and not _is_arbiter_key_mint(path, payload) and not _is_arbiter_try(path)
+                and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "
                 "A REST surface on a credential with authority is widened deliberately or "
@@ -1641,7 +1740,7 @@ class Graphban:
             return None
         finally:
             if path in item_cache_mod.ITEM_POSTS:
-                self.item_cache.distrust()
+                self.item_cache.distrust(write=True)
         if reply.status_code >= 400:
             if strict:
                 raise ObservationRefused(

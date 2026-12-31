@@ -939,8 +939,26 @@ def report_status(db: Session, agent: Agent, status: str | None,
     agent.status_text = text
     agent.status_files = paths
     agent.status_at = datetime.now(timezone.utc)
+    if changed:
+        _queue_arbiter_writing(db, agent, text)
     db.commit()
     return changed
+
+
+def _queue_arbiter_writing(db: Session, agent: Agent, text: str) -> None:
+    """An arbiter child saying it is writing moves its question from looking to writing on the
+    synced record (GRPH-3446): queue that item. Anyone else's status is none of its business."""
+    from app.models import ApiKey
+    from app.services import rulings as rulings_svc
+
+    if not text.lower().startswith(rulings_svc.WRITING_STATUS_PREFIX) or not agent.api_key_id:
+        return
+    key = db.get(ApiKey, agent.api_key_id)
+    if key is None or not key.arbiter_question_id:
+        return
+    question = db.get(Item, key.arbiter_question_id)
+    if question is not None:
+        rulings_svc.queue_for_sync(db, question)
 
 
 def status_state(agent: Agent, *, ttl_seconds: int | None = None,
@@ -7655,7 +7673,7 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    session_id: str | None = None, asking_key=None,
                    review_seat: str = "", review_item: str = "",
                    arbiter_seat: str = "", question: str = "", machine: str = "",
-                   model: str = "", harness: str = "") -> tuple:
+                   model: str = "", harness: str = "", commit: bool = True) -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `session_id` is the signed-in session that asked and becomes the key's owner.
@@ -7794,8 +7812,11 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     if arbiter is not None:
         row.arbiter_seat_id = arbiter.id
         row.arbiter_question_id = bound_question.id
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()  # GRPH-3427: the caller's transaction commits the key with its other rows
     return row, plaintext
 
 
@@ -7817,8 +7838,12 @@ def issue_enrolment(db: Session, *, project_id: str, role: str, wave: str | None
                     line_id: str | None = None,
                     review_only: bool = False,
                     bound_only: bool = False,
-                    batch_of: str | None = None) -> tuple[Enrolment, str]:
+                    batch_of: str | None = None,
+                    commit: bool = True) -> tuple[Enrolment, str]:
     """Mint one SEAT and return (row, plaintext). The code is shown once.
+
+    `commit=False` (GRPH-3427) flushes instead, so the seat is written in the caller's
+    transaction with the rows that go with it.
 
     One seat per agent, never one per role: two agents redeeming the same code would share an
     enrolment and therefore fail `independent`, so a wave that looked correctly provisioned
@@ -7885,8 +7910,11 @@ def issue_enrolment(db: Session, *, project_id: str, role: str, wave: str | None
         db, project_id=project_id, wave=wave, minted_by=minted_by, issued_by=issued_by,
         prd_id=prd_id, line_id=line_id).id
     db.add(row)
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
     return row, code
 
 

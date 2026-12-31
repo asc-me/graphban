@@ -96,11 +96,10 @@ def test_it_reports_and_a_second_report_replaces_the_first(client, auth, db):
     assert all(r.last_checked_at for r in rows)
 
 
-def test_list_start_and_try_answer_501_until_built(client, auth):
+def test_list_answers_for_the_watcher_key(client, auth):
     h = {"X-API-Key": _make(client, auth)["plaintext"]}
-    assert client.get("/api/arbiter/questions", headers=h).status_code == 501
-    assert client.post("/api/arbiter/starts", headers=h).status_code == 501
-    assert client.post("/api/arbiter/tries", headers=h).status_code == 501
+    assert client.get("/api/arbiter/wanted", headers=h).json()["wanted"] == []
+    assert client.get("/api/arbiter/questions", headers=h).status_code == 403
 
 
 def test_every_registered_route_outside_its_four_calls_is_refused(client, auth):

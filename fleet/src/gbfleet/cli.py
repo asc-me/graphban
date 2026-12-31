@@ -520,6 +520,12 @@ def build_parser() -> argparse.ArgumentParser:
              "arbiter, on a key limited to the question, for each question already handed to "
              "a person while the project's arbiter switch is on (GRPH-3110)")
     until.add_argument(
+        "--all-projects", action="store_true",
+        help="with --on ruling-wanted only: one watcher for every project on the server. It "
+             "needs no --repo, takes the arbiter model from the server, and starts a child per "
+             "wanted question in the server's order until the server's limit is reached "
+             "(GRPH-3431). Not with --project or --model")
+    until.add_argument(
         "--include-unopted", action="store_true",
         help="with --on prd-approved: also take approved PRDs with open work that have not "
              "been opted in to a standing watcher, on the same terms as opted-in ones (one "
@@ -1340,6 +1346,26 @@ def _restart_wait(client: Graphban) -> RestartWait:
                        timeouts=True)
 
 
+def _watch_all_projects(args, api_key: str) -> int:
+    """`--on ruling-wanted --all-projects` (GRPH-3431): the whole-server arbiter watcher."""
+    from . import arbiter_server
+
+    client = Graphban(base_url=args.server, api_key=api_key,
+                      allowed=watcher_mod.WATCHER_TOOLS)
+    raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
+    every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
+    template = [a for a in (args.argv or []) if a != "--"]
+    try:
+        return arbiter_server.run(
+            client, directory=watcher_mod.state_dir(args.on), server=args.server,
+            watcher_key=api_key, template=template, binary=args.binary, every=every)
+    except (ToolFailed, NotPermitted, ServerUnreachable, ObservationRefused) as exc:
+        print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+
+
 def _watch(args, api_key: str) -> int:
     """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
 
@@ -1523,10 +1549,10 @@ def _watch(args, api_key: str) -> int:
 
 
 #: What `until --on review-ready --merge` holds for its merger (GRPH-2359): `up --merge`'s set
-#: plus `bounce`. A watcher's merges are of items no drain owns, so a moved head or a conflict
+#: plus `bounce` and `get_prd` (the PRD's "Watcher may merge" box, GRPH-3529). A watcher's merges are of items no drain owns, so a moved head or a conflict
 #: must go back to its author from here — without `bounce` the merger's refusal left the item
 #: `done` with its PR open and the watcher waiting on it for ever.
-REVIEW_MERGE_TOOLS: frozenset[str] = SPAWN_READS | MERGE_TOOLS | frozenset({"bounce"})
+REVIEW_MERGE_TOOLS: frozenset[str] = SPAWN_READS | MERGE_TOOLS | frozenset({"bounce", "get_prd"})
 
 
 def _review_merge_hooks(args, api_key: str, mint, directory, log=print) -> tuple[dict, Graphban]:
@@ -1549,7 +1575,7 @@ def _review_merge_hooks(args, api_key: str, mint, directory, log=print) -> tuple
         merge_client.close()
         raise
     merger = Merger(repo, merge_client, enabled=True, remote=remote_for(repo),
-                    base=chosen.ref, discover=False)
+                    base=chosen.ref, discover=False, follow_prd_box=True)
     return (watcher_mod.merge_hooks(merger, Wave(), directory=Path(directory), log=log,
                                     agent_id=mint.register),
             merge_client)
@@ -1845,6 +1871,9 @@ def _until(args) -> int:
         return 2
     api_key = _adopt_service_key(args, api_key)
 
+    if args.all_projects and not args.on:
+        print("gbfleet until: --all-projects needs --on ruling-wanted", file=sys.stderr)
+        return 2
     if args.strict_spend and not args.on:
         print("gbfleet until: --strict-spend needs --on: it changes a standing watcher's "
               "spend hold, and a plain drain has none", file=sys.stderr)
@@ -1858,6 +1887,23 @@ def _until(args) -> int:
             print(f"gbfleet until: {problem}", file=sys.stderr)
             return 2
         args.on = args.on[0]
+        if args.all_projects:
+            why = None
+            if args.on != watcher_mod.RULING_WANTED:
+                why = "--all-projects applies only to --on ruling-wanted"
+            elif args.project:
+                why = ("--all-projects and --project cannot be combined: one is every project "
+                       "on the server, the other is one")
+            elif args.model or ":" in args.adapter or args.request or args.tier:
+                why = ("--all-projects takes the arbiter model from the server (the admin's "
+                       "setting); --model, --adapter VENDOR:MODEL, --request and --tier cannot "
+                       "name one")
+            elif args.prd or args.line is not None or args.drain:
+                why = "--on cannot be combined with --prd, --line or --drain"
+            if why:
+                print(f"gbfleet until: {why}", file=sys.stderr)
+                return 2
+            return _watch_all_projects(args, api_key)
         if args.include_unopted and args.on != watcher_mod.PRD_APPROVED:
             print(f"gbfleet until: --include-unopted applies only to --on "
                   f"{watcher_mod.PRD_APPROVED}", file=sys.stderr)

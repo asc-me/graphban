@@ -90,7 +90,9 @@ def set_link(db: Session, *, cloud_url: str, api_key: str, org: str = "") -> Syn
 
 def forget_capabilities(db: Session, link: SyncLink) -> None:
     """Another console may not list what the last one did, and holds no report from this box
-    (GRPH-3440): forget both capabilities and what each project last reported."""
+    (GRPH-3440): forget both capabilities, the scan categories (GRPH-3407) and what each
+    project last reported. Every path to another console calls this."""
+    link.scan_categories = ""
     link.triage_facts_seen = False
     link.detail_sharing_seen = False
     for mapping in db.scalars(select(SyncProject)).all():
@@ -478,6 +480,23 @@ def console_projects(db: Session) -> dict:
         db, [{"id": str(r["id"]), **{k: r[k] for k in ("sync", "home") if k in r}}
              for r in listed])
     return {"status": "ok", "projects": projects}
+
+
+def console_project_names(db: Session) -> dict[str, str] | None:
+    """Cloud project id -> the exact name the console holds, for the projects this box's token
+    reaches; None when the console did not answer with a list. Unlike `console_projects` it
+    stores nothing: naming a push must not change a project's tag or sync choice."""
+    base, headers = _console_auth(db)
+    try:
+        resp = _send("GET", f"{base}/api/sync/projects", headers, timeout=_ORG_TIMEOUT)
+        data = resp.json()
+    except (ConsoleRefused, ConsoleUnknown, ValueError):
+        return None
+    rows = data.get("projects") if isinstance(data, dict) else None
+    if resp.status_code != 200 or not isinstance(rows, list):
+        return None
+    return {str(r["id"]): r["name"] for r in rows
+            if isinstance(r, dict) and r.get("id") and isinstance(r.get("name"), str) and r["name"]}
 
 
 def _refresh_tags(db: Session, tags: dict[str, str]) -> None:

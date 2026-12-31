@@ -7,19 +7,22 @@ record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
 `documents.link_spec`, `documents.unlink_spec`, `documents.accept_spec` and
 `diagram_edit.start_flow`.
 """
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from app import errors
 from app.db import get_db
-from app.models import DesignSet, User
+from app.models import ApiKey, DesignSet, User
 from app.security import authz
-from app.security.deps import get_current_user
+from app.security.deps import get_current_user, get_user_or_agent_key
 from app.services import design_sets as design_svc
 from app.services import diagram_edit as diagram_svc
 from app.services import documents as docs_svc
 from app.services import prds as prd_svc
+from app.services import spec_evidence as evidence_svc
 from app.services import spec_reviews as reviews_svc
 from app.services import specs as specs_svc
 
@@ -239,6 +242,47 @@ def accept_spec(body: AcceptIn, db: Session = Depends(get_db),
                  actor=f"user:{user.id}")
 
 
+def _require_access(db: Session, who: User | ApiKey, project_id: str, write: bool) -> None:
+    """A person, or the project's API key: the CLI that has the repository is a key."""
+    if isinstance(who, ApiKey):
+        ids = authz.key_writable_ids(db, who) if write else authz.key_readable_ids(db, who)
+        if project_id not in ids:
+            raise HTTPException(404, "project not found")
+        return
+    (authz.require_writable if write else authz.require_readable)(db, who.id, project_id)
+
+
+@router.get("/evidence")
+def spec_evidence(project_id: str, db: Session = Depends(get_db),
+                  who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Who wrote each live system spec, who approved it, and against which commit
+    (GRPH-3457). One row per live spec with its `status`: `unreadable`, `unknown`,
+    `by_author`, `commit_unverified` or `verified`. Reports only; nothing is refused."""
+    _require_access(db, who, project_id, write=False)
+    return {"specs": evidence_svc.live_specs(db, project_id)}
+
+
+class CommitCheckIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str
+    slug: str
+    spec_version: str
+    commit: str
+    # verified | not_found | not_on_default — what the CLI found in the repository.
+    result: str
+    reason: str = ""
+
+
+@router.post("/commit-check")
+def commit_check(body: CommitCheckIn, db: Session = Depends(get_db),
+                 who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Record the CLI's check of a version's accepted commit against the repository."""
+    _require_access(db, who, body.project_id, write=True)
+    return _call(evidence_svc.record_commit_check, db, project_id=body.project_id,
+                 slug=body.slug, spec_version=body.spec_version, commit=body.commit,
+                 result=body.result, reason=body.reason)
+
+
 class PreambleIn(BaseModel):
     project_id: str
     body: str
@@ -291,6 +335,33 @@ class ReviewIn(BaseModel):
     sound: list[str] = []
     not_checked: list[str] = []
     findings: list[dict] = []
+    model: str = ""
+    independent: bool = False
+    not_true: list = []
+    decisions: list[str] = []
+
+
+class FindingStateIn(BaseModel):
+    project_id: str
+    state: str
+    item_id: str = ""
+    reason: str = ""
+    until: datetime | None = None
+
+
+@router.post("/{slug}/security-review/findings/{finding_id}/state")
+def set_security_finding_state(slug: str, finding_id: str, body: FindingStateIn,
+                               db: Session = Depends(get_db),
+                               user: User = Depends(get_current_user)):
+    """End a finding: fixed, spec corrected, or risk accepted (owner or admin only)."""
+    authz.require_writable(db, user.id, body.project_id)
+    try:
+        return _call(reviews_svc.set_finding_state, db, project_id=body.project_id, slug=slug,
+                     finding_id=finding_id, state=body.state, actor=f"user:{user.id}",
+                     role=authz.project_role(db, user.id, body.project_id),
+                     item_id=body.item_id, reason=body.reason, until=body.until)
+    except reviews_svc.NotPermitted as e:
+        raise HTTPException(403, str(e)) from e
 
 
 @router.get("/{slug}/security-review")
@@ -330,4 +401,6 @@ def record_security_review(slug: str, body: ReviewIn, db: Session = Depends(get_
     authz.require_writable(db, user.id, body.project_id)
     return _call(reviews_svc.record_review, db, project_id=body.project_id, slug=slug,
                  commit=body.commit, sound=body.sound, not_checked=body.not_checked,
-                 findings=body.findings, reviewer=f"user:{user.id}")
+                 findings=body.findings, reviewer=f"user:{user.id}",
+                 model=body.model, independent=body.independent, not_true=body.not_true,
+                 decisions=body.decisions)

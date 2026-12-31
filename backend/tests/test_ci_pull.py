@@ -2210,6 +2210,35 @@ def _w2m_hours(page):
                 if s["stage"] == "waiting_to_merge")
 
 
+def test_a_pr_merged_on_github_records_github_merge_commit_with_no_extra_call(db, monkeypatch):
+    from app.services import audit_export as ax
+    from app.services import flow_stages as fs
+
+    item = _waiting(db)
+    merged_at = (utcnow() - timedelta(days=1)).replace(microsecond=0)
+    body = dict(_merged_body(merged_at), merge_commit_sha="c0ffee" * 6 + "abcd")
+    calls = _github(monkeypatch, _pulls({"3035": _Resp(200, body)}))
+    ci_pull.run_once(db, now=1000.0)
+    assert len(calls) == 1
+    db.expire_all()
+    it = db.get(type(item), item.id)
+    assert ax.merge_commit(it) == "c0ffee" * 6 + "abcd"
+    assert fs.forge_commit(it) == "c0ffee" * 6 + "abcd"
+
+
+def test_a_pr_closed_without_merging_records_no_merge_commit(db, monkeypatch):
+    from app.services import audit_export as ax
+
+    item = _waiting(db)
+    at = (utcnow() - timedelta(days=1)).replace(microsecond=0)
+    body = {"state": "closed", "merged_at": None, "merge_commit_sha": "ab" * 20,
+            "closed_at": at.isoformat().replace("+00:00", "Z")}
+    _github(monkeypatch, _pulls({"3035": _Resp(200, body)}))
+    ci_pull.run_once(db, now=1000.0)
+    db.expire_all()
+    assert ax.merge_commit(db.get(type(item), item.id)) == ""
+
+
 def test_a_pr_merged_by_a_person_closes_the_wait_at_merged_at(db, monkeypatch):
     from app.services import fleet as fleet_svc
     from app.services import flow_stages as fs
