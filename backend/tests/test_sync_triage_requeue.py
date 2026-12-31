@@ -2,15 +2,18 @@
 
 Sabotage: walk only direct links in `triage.linked_component` and
 `test_finishing_a_queues_c_through_b` fails; drop the `TRIAGE_MARK` check in `requeue_triage`
-and `test_a_queued_record_does_not_start_another_pass` fails.
+and `test_a_queued_record_does_not_start_another_pass` fails; read each ticket's links
+separately in `linked_component` (one `Item` get and one link query per ticket) and
+`test_reads_grow_by_at_most_one_per_chain_level` fails.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
+from app.db import engine
 from app.models import SyncManifest, SyncOutbox, SyncProject
 from app.services import items as items_svc
 from app.services import links as links_svc
@@ -41,6 +44,23 @@ def _chain(db, tag="TRQ"):
     return project.id, a, b, c, d
 
 
+def _level_chain(db, levels, tag):
+    """A linear dependency chain of `levels` hops (`levels + 1` tickets)."""
+    project, _prd, _line = _project(db, tag)
+    db.add(SyncProject(local_project_id=project.id, cloud_project_id="c",
+                       sync_level=outbox.SYNC_LEVEL_SYNC))
+    db.commit()
+    tickets = [
+        items_svc.create_item(db, title=f"T{i}", project_id=project.id,
+                              status="next" if i == 0 else "blocked")
+        for i in range(levels + 1)
+    ]
+    for i in range(1, len(tickets)):
+        links_svc.create_link(db, a=tickets[i].id, b=tickets[i - 1].id,
+                              project_id=project.id)
+    return project.id, tickets
+
+
 def _confirm_all(db, project_id, items):
     """The console holds each ticket's current body; nothing is waiting."""
     db.query(SyncOutbox).delete()
@@ -66,15 +86,58 @@ def _finish(db, a):
     db.commit()
 
 
+def _triage_pair(record):
+    body = (record or {}).get("body") or {}
+    triage = body.get("triage") or {}
+    held = tuple((h.get("id"), h.get("status")) for h in (triage.get("holds_up") or []))
+    return triage.get("next_step"), held
+
+
+def _selects_during(fn) -> int:
+    seen = {"n": 0}
+
+    def hook(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            seen["n"] += 1
+
+    event.listen(engine, "before_cursor_execute", hook)
+    try:
+        fn()
+    finally:
+        event.remove(engine, "before_cursor_execute", hook)
+    return seen["n"]
+
+
+def test_finishing_a_queues_each_ticket_whose_next_step_or_holds_up_changed(db):
+    """Finishing a ticket queues each ticket whose next step or `holds_up` changed, and no others."""
+    pid, a, b, c, d = _chain(db, "TRQ1")
+    items = [a, b, c, d]
+    _confirm_all(db, pid, items)
+    before = payload.entities(db, pid, _refs(items))
+    _finish(db, a)
+    assert outbox.requeue_triage(db, LATER) == 2
+    after = payload.entities(db, pid, _refs(items))
+    moved = {it.key for it in items
+             if _triage_pair(before[("item", it.key)]) != _triage_pair(after[("item", it.key)])}
+    pending = set(_pending(db))
+    assert pending == moved | {a.key}
+    assert d.key not in pending
+    assert moved >= {b.key, c.key}
+
+
 def test_finishing_a_queues_c_through_b(db):
     pid, a, b, c, d = _chain(db)
     keys = {x.key for x in (a, b, c, d)}
     _confirm_all(db, pid, [a, b, c, d])
+    before_c = payload.entities(db, pid, _refs([c]))[("item", c.key)]
     _finish(db, a)
     assert outbox.requeue_triage(db, LATER) == 2
     pending = _pending(db)
     assert set(pending) == {a.key, b.key, c.key}
     assert d.key in keys and d.key not in pending
+    after_c = payload.entities(db, pid, _refs([c]))[("item", c.key)]
+    assert _triage_pair(before_c) != _triage_pair(after_c)
+    assert after_c["body"]["triage"]["next_step"] != before_c["body"]["triage"].get("next_step")
     assert pending[c.key].hash.startswith(outbox.TRIAGE_MARK)
     assert pending[c.key].version == 1
 
@@ -131,3 +194,20 @@ def test_a_loop_ends_and_queues_each_ticket_once(db):
     outbox.requeue_triage(db, LATER)
     rows = _pending(db)
     assert all(r.version == 1 for k, r in rows.items() if k != a.key)
+
+
+def test_reads_grow_by_at_most_one_per_chain_level(db):
+    """The number of database reads does not grow with the length of the chain by more than one per level."""
+    counts = {}
+    for levels, tag in ((2, "LV2"), (8, "LV8")):
+        pid, tickets = _level_chain(db, levels, tag)
+        _confirm_all(db, pid, tickets)
+        _finish(db, tickets[0])
+        counts[levels] = _selects_during(lambda: outbox.requeue_triage(db, LATER))
+        pending = _pending(db)
+        assert tickets[-1].key in pending
+    extra_levels = 8 - 2
+    assert counts[8] - counts[2] <= extra_levels, (
+        f"reads grew by {counts[8] - counts[2]} from {counts[2]} at 2 levels "
+        f"to {counts[8]} at 8 levels; allowed {extra_levels}"
+    )

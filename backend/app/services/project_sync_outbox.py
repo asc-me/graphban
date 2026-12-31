@@ -418,15 +418,24 @@ def requeue_triage(db: Session, now: datetime) -> int:
         if not wanted:
             continue
         records = payload.entities(db, project_id, [("item", k) for k in wanted])
+        mapping = db.get(SyncProject, project_id)
+        if mapping is None or mapping.sync_level != SYNC_LEVEL_SYNC:
+            continue
+        moment = _now(now)
         for key in wanted:
             record = records.get(("item", key))
             if record is None or manifests[key].hash == record["hash"]:
                 continue
-            row = capture(db, project_id=project_id, entity_type="item", entity_id=key,
-                          change_class=CHANGE_EDIT, action="triage", now=now)
-            if row is not None:
-                row.hash = TRIAGE_MARK + record["hash"]
-                queued += 1
+            # These keys were absent from the outbox a moment ago (`wanted` dropped
+            # every pending row). Inserting here avoids `capture`'s per-ticket
+            # SyncProject and SyncOutbox reads, which would grow with the chain.
+            db.add(SyncOutbox(
+                project_id=project_id, entity_type="item", entity_id=key,
+                version=1, hash=TRIAGE_MARK + record["hash"],
+                dirty_at=moment, first_dirty_at=moment,
+                attempts=0, change_class=CHANGE_EDIT,
+            ))
+            queued += 1
     if queued:
         db.commit()
     return queued
