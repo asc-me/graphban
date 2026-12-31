@@ -10,8 +10,8 @@ Sabotage:
 (b) drop the self-target check for `fork` -> the self-target test fails.
 (c) make `read` return the stored row's method regardless of absence (or raise on no row)
     -> the no-row-is-own test fails.
-(d) normalize again inside `row_for` -> the once-normalized key test fails: read returns
-    `own` and an update can hit `github.com/acme/app`.
+(d) normalize a stored key in read, set_contribution, clear or row_for -> the
+    once-normalized key test catches a read, update or deletion of the other row.
 (e) strip `.git` case-sensitively in `normalize_repo_url` -> the `.GIT` self-target cases fail.
 """
 from __future__ import annotations
@@ -25,7 +25,9 @@ from alembic.operations import Operations
 from sqlalchemy import create_engine, inspect, text
 
 from app.errors import Validation
+from app.models import Project
 from app.services import contributions as contrib
+from app.services import projects
 
 _BACKEND = pathlib.Path(__file__).parents[1]
 _MIGRATION = _BACKEND / "alembic" / "versions" / "0365_repo_contributions.py"
@@ -117,29 +119,38 @@ def test_fork_refuses_a_target_that_is_the_repository_itself(db, repo_raw, targe
 
 
 def test_normalized_key_is_used_once(db):
-    """`app.git.git` stores as `host/owner/app.git`. A second normalize reads `own` and
-    can update `host/owner/app`, which is a different repository."""
+    """The project names two distinct repositories, app.git and app."""
     raw = "https://github.com/acme/app.git.git"
-    stored = "github.com/acme/app.git"
     other = "https://github.com/acme/app.git"
+    project = db.get(Project, "core")
+    projects.set_repos(project, [raw, other])
+    db.commit()
+    stored = project.repo_url
+    assert stored == "github.com/acme/app.git"
+    assert project.repos == [stored, REPO]
+
     saved = contrib.set_contribution(
         db, "core", raw, method="fork", target_repo=TARGET, target_branch="trunk",
+    )
+    other_saved = contrib.set_contribution(
+        db, "core", other, method="follow", target_repo=TARGET, target_branch="trunk",
     )
     db.commit()
     db.expire_all()
     assert saved["repo"] == stored
     assert saved["method"] == "fork"
-    assert contrib.read(db, "core", raw) == saved
-    assert contrib.row_for(db, "core", stored) is not None
-    other_saved = contrib.set_contribution(
-        db, "core", other, method="follow", target_repo=TARGET, target_branch="trunk",
-    )
     assert other_saved["repo"] == REPO
     assert other_saved["method"] == "follow"
-    assert contrib.read(db, "core", raw)["method"] == "fork"
-    # Updating the `.git.git` spelling stays on its own row.
+    assert contrib.read(db, "core", raw) == saved
+    assert contrib.read(db, "core", project.repo_url) == saved
+    assert contrib.read(db, "core", project.repos[1]) == other_saved
+    with pytest.raises(Validation, match="itself"):
+        contrib.set_contribution(db, "core", project.repo_url, method="fork", target_repo=raw)
+    with pytest.raises(Validation, match="itself"):
+        contrib.set_contribution(db, "core", raw, method="fork", target_repo=project.repo_url)
+
     updated = contrib.set_contribution(
-        db, "core", raw, method="shared", target_branch="integration",
+        db, "core", project.repo_url, method="shared", target_branch="integration",
     )
     db.commit()
     db.expire_all()
@@ -147,9 +158,15 @@ def test_normalized_key_is_used_once(db):
     assert updated["method"] == "shared"
     assert updated["target_repo"] == stored
     assert contrib.read(db, "core", raw) == updated
-    assert contrib.read(db, "core", other)["method"] == "follow"
-    assert contrib.read(db, "core", other)["repo"] == REPO
-    assert [row["repo"] for row in contrib.list_for_project(db, "core")] == [REPO, stored]
+    assert contrib.list_for_project(db, "core") == [other_saved, updated]
+
+    cleared = contrib.clear(db, "core", project.repo_url)
+    db.commit()
+    db.expire_all()
+    assert cleared["repo"] == stored
+    assert cleared["method"] == "own"
+    assert contrib.read(db, "core", project.repo_url) == cleared
+    assert contrib.list_for_project(db, "core") == [other_saved]
 
 
 def test_fork_normalizes_target_and_repo(db):

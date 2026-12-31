@@ -3,7 +3,7 @@
 Each project repository has one method:
 
 - `own` (default): branches are pushed to this repository, finished work goes nowhere else.
-- `fork`: branches go here and to a fork; finished work is sent to the target by PR.
+- `fork`: branches go to this repository, a fork; finished work is sent to the target by PR.
 - `follow`: like `fork` with sending turned off.
 - `shared`: this repository is run by someone else; its target repository is itself and
   an integration branch follows the target branch.
@@ -24,13 +24,13 @@ from app.services.projects import normalize_repo_url
 
 METHODS = ("own", "fork", "follow", "shared")
 DEFAULT_METHOD = "own"
-#: Methods that send work to a different target repository and therefore need one.
+#: Methods that track a different target repository.
 TARGETED_METHODS = ("fork", "follow")
 
 
 def _normalize(raw, *, field: str) -> str | None:
     try:
-        return normalize_repo_url(raw)
+        return normalize_repo_url(raw, accept_key=True)
     except ValueError as exc:
         raise Validation(f"{field}: {exc}") from exc
 

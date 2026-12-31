@@ -78,6 +78,25 @@ def test_normalize_repo_url_table(raw, want):
     assert normalize_repo_url(raw) == want
 
 
+def test_repo_url_preserves_a_literal_git_suffix_when_moving_and_clearing():
+    from app.models import Project
+    from app.services import projects
+
+    project = Project()
+    raw = "https://github.com/acme/app.git.git"
+    stored = "github.com/acme/app.git"
+    other = "github.com/acme/app"
+    projects.set_repos(project, [other, raw])
+    assert projects.set_repo_url(project, raw) == stored
+    assert project.repos == [stored, other]
+    assert projects.set_repo_url(project, other) == other
+    assert project.repos == [other, stored]
+    assert projects.set_repo_url(project, None) == stored
+    assert project.repos == [stored]
+    assert projects.set_repos(project, [stored, other]) == [stored, other]
+    assert projects.set_repo_url(project, stored) == stored
+
+
 def test_repo_url_round_trips_normalized_and_clears(client, auth):
     pid = client.get("/api/projects", headers=auth).json()[0]["id"]
     r = client.patch(f"/api/projects/{pid}", json={"repo_url": "git@github.com:Acme/App.git"}, headers=auth)

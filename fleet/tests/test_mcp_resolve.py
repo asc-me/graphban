@@ -95,6 +95,22 @@ def test_no_repo_no_project_resolves_both_from_cwd_by_remote(git_repo, fake, mon
     assert "project beta" in err and "from this directory" in err
 
 
+@pytest.mark.parametrize("remote, expected", [
+    ("https://github.com/acme/app.git.git", "literal"),
+    ("https://github.com/acme/app.git", "plain"),
+])
+def test_checkout_matches_the_stored_key_without_stripping_a_second_suffix(
+    git_repo, fake, remote, expected,
+):
+    _remote(git_repo, remote)
+    fake.projects = [
+        {"id": "plain", "name": "Plain", "repo_url": "github.com/acme/app"},
+        {"id": "literal", "name": "Literal", "repo_url": "github.com/acme/app.git"},
+    ]
+    client = fake("", "", allowed={"list_projects", "get_context"})
+    assert mcp.resolve_project(client, git_repo)[0] == expected
+
+
 def test_the_directory_name_resolves_when_no_remote_matches(git_repo, fake, monkeypatch):
     fake.projects = [{"id": "repo", "name": "Repo", "repo_url": None},
                      {"id": "other", "name": "Other", "repo_url": None}]

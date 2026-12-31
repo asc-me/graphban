@@ -1122,19 +1122,21 @@ def slug(text: str) -> str:
     return "-".join(part for part in "".join(out).split("-") if part)
 
 
-def normalize_remote(raw: str) -> str:
-    """`host/owner/name`, lowercased, no scheme, credentials, port or `.git`; "" when it does
-    not look like a remote. The same rule as backend `normalize_repo_url` and `gban`'s copy."""
+def normalize_remote(raw: str, *, accept_key: bool = False) -> str:
+    """Normalize a remote like the backend and gban. A stored key can itself end in .git."""
     value = (raw or "").strip()
     m = re.match(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d*)?|(?:[^@/]*@)?([^/:]+):?)/?(.+)$",
                  value, re.IGNORECASE)
     if not m or any(ch.isspace() for ch in value):
         return ""
+    host = m.group(1) or m.group(2)
     path = m.group(3).strip("/")
     # One trailing ".git", any case — the same rule as normalize_repo_url. A case-sensitive
     # check runs before lowercasing, so ".GIT" would stay.
-    path = path[:-4] if path.lower().endswith(".git") else path
-    return f"{m.group(1) or m.group(2)}/{path}".lower() if "/" in path else ""
+    is_key = accept_key and value == f"{host}/{path}".lower()
+    if not is_key and path.lower().endswith(".git"):
+        path = path[:-4]
+    return f"{host}/{path}".lower() if "/" in path else ""
 
 
 def git_remotes(here: Path) -> list[str]:
@@ -1189,7 +1191,7 @@ def resolve_project(client, root: Path) -> tuple[str, str]:
                 # verdict on the whole resolution and the caller refuses on it.
                 silent.append((pid, str(exc)))
             else:
-                url = normalize_remote(str((ctx or {}).get("repo_url") or ""))
+                url = normalize_remote(str((ctx or {}).get("repo_url") or ""), accept_key=True)
                 if url and url in remotes:
                     by_remote.append((pid, url))
         if silent and len(by_remote) < 2:

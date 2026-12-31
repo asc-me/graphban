@@ -1950,7 +1950,7 @@ def match(projects: list[dict], here: Path) -> tuple[dict, list[dict]]:
 
 
 def normalize_remote(raw: str) -> str:
-    """`host/owner/name`, lowercased, no scheme, credentials, port or `.git`. The same rule as
+    """`host/owner/name`, lowercased, stripping one trailing `.git` from the remote. The same rule as
     backend/app/services/projects.py:normalize_repo_url (a separate distribution cannot import
     it); tests on both sides pin the same table. "" when it does not look like a remote."""
     value = (raw or "").strip()

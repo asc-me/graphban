@@ -709,14 +709,16 @@ def set_archived(db: Session, project: Project, *, archived: bool, actor_user_id
 RELEASE_REF_LITERAL = "release_ref stores one literal ref, not a pattern"
 
 
-def normalize_repo_url(raw: str | None) -> str | None:
+def normalize_repo_url(raw: str | None, *, accept_key: bool = False) -> str | None:
     """`host/owner/name` — one spelling for every way a remote is written. None/blank clears.
 
     `https://github.com/Acme/App.git`, `git@github.com:acme/app` and `ssh://git@github.com:22/acme/app/`
     are the same repository. Credentials, scheme, port, one trailing `.git` (any case) and case
     are dropped. The suffix is removed once: `app.git.git` is a repository named `app.git`, and
     feeding the result back through this function would name `app` instead. Callers store the
-    result and look it up as-is.
+    result and look it up as-is. Where a caller accepts both remotes and stored keys,
+    `accept_key` gives an exact lowercase host/owner/name key precedence over a remote
+    suffix. Use a full URL to name the remote when the two spellings are ambiguous.
     cli/src/gban/setup.py:normalize_remote is the same rule (a separate distribution cannot import
     this); a test on each side pins the same table.
     """
@@ -725,14 +727,16 @@ def normalize_repo_url(raw: str | None) -> str | None:
         return None
     m = re.match(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d*)?|(?:[^@/]*@)?([^/:]+):?)/?(.+)$",
                  value, re.IGNORECASE)
-    path = m.group(3).strip("/") if m else ""
-    # Case-sensitive endswith runs before the result is lowercased, so `.GIT` would survive
-    # and `Acme/App.GIT` would not be `Acme/App.git`. One suffix only.
-    if path.lower().endswith(".git"):
-        path = path[:-4]
-    if not m or any(ch.isspace() for ch in value) or "/" not in path:
+    if not m or any(ch.isspace() for ch in value):
         raise ValueError(f"repo_url {value!r} must look like host/owner/name")
-    return f"{m.group(1) or m.group(2)}/{path}".lower()
+    host = m.group(1) or m.group(2)
+    path = m.group(3).strip("/")
+    is_key = accept_key and value == f"{host}/{path}".lower()
+    if not is_key and path.lower().endswith(".git"):
+        path = path[:-4]
+    if "/" not in path:
+        raise ValueError(f"repo_url {value!r} must look like host/owner/name")
+    return f"{host}/{path}".lower()
 
 
 #: GRPH-2872 (P136 Origin). The host a `repo_url` names is the source of truth the person
@@ -757,6 +761,11 @@ def is_origin_repo(repo_url: str | None) -> bool:
     return repo_host(repo_url) == ORIGIN_HOST
 
 
+def _store_repos(project: Project, keys: list[str]) -> None:
+    project.repos = keys
+    project.repo_url = keys[0] if keys else None
+
+
 def set_repos(project: Project, raw: list[str] | None) -> list[str]:
     """Replace the project's repositories (GRPH-2689). Each normalized; duplicates dropped,
     first spelling's position kept; `repo_url` becomes the first entry (None when empty), so
@@ -764,11 +773,10 @@ def set_repos(project: Project, raw: list[str] | None) -> list[str]:
     `ValueError` names the first entry that is not a remote — nothing is written then."""
     out: list[str] = []
     for value in raw or []:
-        norm = normalize_repo_url(str(value) if value is not None else None)
+        norm = normalize_repo_url(str(value) if value is not None else None, accept_key=True)
         if norm and norm not in out:
             out.append(norm)
-    project.repos = out
-    project.repo_url = out[0] if out else None
+    _store_repos(project, out)
     return out
 
 
@@ -776,12 +784,12 @@ def set_repo_url(project: Project, raw: str | None) -> str | None:
     """The older one-string write (GRPH-1365), kept in step with `repos` (GRPH-2689): a value
     becomes the FIRST repository (moved there if already listed); null clears only that first
     entry, so the project's other repositories are not lost to a client that never knew them."""
-    norm = normalize_repo_url(raw)
+    norm = normalize_repo_url(raw, accept_key=True)
     rest = list(project.repos or [])
     if norm is None:
-        set_repos(project, rest[1:])
+        _store_repos(project, rest[1:])
     else:
-        set_repos(project, [norm] + [r for r in rest if r != norm])
+        _store_repos(project, [norm] + [r for r in rest if r != norm])
     return project.repo_url
 
 
