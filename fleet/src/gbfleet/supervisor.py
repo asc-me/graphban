@@ -3492,7 +3492,8 @@ def ci_wait(row: dict | None) -> dict | None:
     return found
 
 
-def _wait_for_ci(client: Graphban, child: Child, item_id: str, head: str) -> bool:
+def _wait_for_ci(client: Graphban, child: Child, item_id: str, head: str, *,
+                 review_refused: bool = False) -> bool:
     """Keep `item_id` for CI instead of releasing it. False when nothing says CI will answer.
 
     Only a migration item, or a row CI has already reported on: a repository with no CI
@@ -3502,8 +3503,12 @@ def _wait_for_ci(client: Graphban, child: Child, item_id: str, head: str) -> boo
         row = client.call("get_item_details", id=item_id)
     except (ToolFailed, NotPermitted, ServerUnreachable):
         return False
-    if not isinstance(row, dict) or row.get("status") != "in_progress" or _suite_at(
-            row.get("evidence"), head):
+    if (not isinstance(row, dict) or row.get("status") != "in_progress"
+            or row.get("claimed_by") != child.agent_id):
+        return False
+    # A verdict can land between the refusal and this read. Keep the wait so the
+    # drain settles that verdict, even if the child's lease has already lapsed.
+    if not review_refused and _suite_at(row.get("evidence"), head):
         return False
     migration = any(_MIGRATION_TOUCHPOINT in (t or "") for t in row.get("touchpoints") or [])
     seen_ci = any(
@@ -3551,9 +3556,8 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
     A child that ran out of wall clock rerunning the full suites exited with a complete build
     and the item `in_progress`; releasing it sent the item back to `next` to be rebuilt. The
     green CI run on the pushed head (it carries the Postgres shards) is the receipt instead.
-    Returns the items moved, or the items kept in progress while CI has not reported on a
-    push past a head it already judged (GRPH-2637). Red at the new head, no evidence, no
-    commits, or no `update_item` leaves the item to the release as before. Never fatal.
+    Returns the items moved or kept in progress while the ledger awaits CI. GitHub checks
+    can be green before the ledger receives suite_green (GRPH-3581). Never fatal.
     """
     moved: set[str] = set()
     if not client or not child.held_items or not child.agent_id:
@@ -3597,6 +3601,11 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
                                    f"pushed and CI green at {head[:12]}; moved to review"}])
             moved.add(item_id)
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            if (not salvaged and isinstance(exc, ToolFailed)
+                    and "build.engine_evidence" in str(exc) and "waiting for CI" in str(exc)
+                    and _wait_for_ci(client, child, item_id, head, review_refused=True)):
+                moved.add(item_id)
+                continue
             wave.failures.append(f"{child.branch}: move {item_id} to review failed ({exc})")
     return moved
 

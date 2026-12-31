@@ -17,10 +17,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 
 import gbfleet.supervisor as sup
 from gbfleet import until_merge
-from gbfleet.client import ALLOWED_TOOLS, Graphban
+from gbfleet.client import ALLOWED_TOOLS, Graphban, ToolFailed
 from gbfleet.cli import make_launch_factory
 from gbfleet.until import PLANNER_TOOLS, run
 
@@ -45,15 +46,25 @@ def _ci(commit: str, passed: bool, detail: str = "") -> dict:
             "predicates": [{"name": "suite_green", "passed": passed, "detail": detail}]}
 
 
-def _reap(monkeypatch, row: dict, *, salvaged: bool = False):
+def _reap(monkeypatch, row: dict, *, salvaged: bool = False, green: bool = False,
+          review_error: ToolFailed | None = None, verdict_arrived: bool = False):
     monkeypatch.setattr(sup.wt_mod, "commits_beyond_base", lambda *a: True)
     monkeypatch.setattr(sup, "_branch_head", lambda *a: HEAD)
-    monkeypatch.setattr(sup.propose_mod, "ci_green", lambda *a: False)
+    monkeypatch.setattr(sup.propose_mod, "ci_green", lambda *a: green)
     monkeypatch.setattr(sup, "block_unfinished", lambda *a: "")
     client = MagicMock(spec=Graphban)
     client.allowed = frozenset({"update_item", "get_item_details", "release_item"})
-    client.call = MagicMock(side_effect=lambda tool, **kw: (
-        row if tool == "get_item_details" else {}))
+
+    def call(tool, **kw):
+        if tool == "get_item_details":
+            return row
+        if tool == "update_item" and kw.get("status") == "review" and review_error:
+            if verdict_arrived:
+                row["evidence"].append(_ci(HEAD, True))
+            raise review_error
+        return {}
+
+    client.call = MagicMock(side_effect=call)
     child = SimpleNamespace(held_items=["GRPH-1"], agent_id="GRPH-A1", branch="gb/x",
                             base="abc", worktree=Path("/tmp/x"))
     wave = sup.Wave()
@@ -82,6 +93,36 @@ def test_a_builder_that_exits_before_ci_keeps_its_item_and_says_so_once(monkeypa
     assert wait["until"] > time.time() + sup.CI_WAIT_LIMIT_S - 60
     waits = [kw for event, kw in seen if event == "ci_wait"]
     assert [(w["item"], w["commit"]) for w in waits] == [("GRPH-1", HEAD)]
+
+
+@pytest.mark.parametrize("verdict_arrived", [False, True])
+def test_green_checks_before_suite_green_keep_the_claim_after_review_is_refused(
+    monkeypatch, verdict_arrived,
+):
+    refusal = ToolFailed(
+        "update_item", "conflict",
+        f"GRPH-1 cannot move to review while build.engine_evidence is on: it touches {MIGRATION}. "
+        f"The project's test scope is agent_targeted, so this item is waiting for CI's postgres "
+        f"run: suite_green must be attested at its current head {HEAD[:12]}. Keep the claim",
+        hint="keep the claim and wait for suite_green at the named head")
+
+    calls = _reap(monkeypatch, _row(), green=True, review_error=refusal,
+                  verdict_arrived=verdict_arrived)
+
+    assert calls["release_item"] == []
+    review, note = calls["update_item"]
+    assert review["status"] == "review"
+    assert "status" not in note
+    wait = sup.ci_wait(note)
+    assert wait["head"] == HEAD and wait["holder"] == "GRPH-A1"
+    assert wait["until"] > time.time()
+
+
+def test_an_unrelated_review_refusal_does_not_start_a_ci_wait(monkeypatch):
+    refusal = ToolFailed("update_item", "conflict", "missing review evidence")
+    calls = _reap(monkeypatch, _row(), green=True, review_error=refusal)
+    assert calls["release_item"]
+    assert len(calls["update_item"]) == 1
 
 
 def test_no_ci_to_wait_for_or_unfinished_work_is_released_as_before(monkeypatch):
