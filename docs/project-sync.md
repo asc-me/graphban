@@ -270,6 +270,18 @@ build (`backfill`, `entity_hashes`) finds its links by a subquery on the project
 lists of 500 ids, and names their far ends (another project's item, a request) in two reads.
 A link is found by its end, so one filed under another project is still sent. Never on digests.
 
+**A ticket sent again when another ticket moves its `triage` (GRPH-3444).** Finishing A changes
+the next step of every ticket waiting on it, down the chain (C waits on B waits on A: C's
+`_chain_end` changes though C has no link to A), and `holds_up` of what A waited on. Adding or
+removing a ticket link captures both its ends (`links.create_link` / `delete_link` ->
+`project_sync_outbox.note_link_change`), a status change already captures its ticket. The
+flush then runs `project_sync_outbox.requeue_triage` once, outside the request: for each project
+at `full` with the `triage_facts` gate, it finds the connected tickets
+(`triage.linked_component`, one read per level, a loop ends at the revisit), builds their records
+once, and queues those whose body hash differs from the console's confirmed one, with a newer
+version. Rows it queues carry `hash` starting `triage:`, so they do not start another pass; a real
+change overwrites the hash. A ticket never confirmed is `backfill`'s, not this pass's.
+
 **`question` on an item record (GRPH-3443).** A ticket that asks one carries
 `question: {text, options, version}`, plus `answer` (the answer's text) once answered; an open
 question has no `answer` key. It rides the asking item's own record behind `triage_facts_on`, on a
