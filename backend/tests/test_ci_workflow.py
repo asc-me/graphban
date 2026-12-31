@@ -62,7 +62,7 @@ def _eval(expr: str, event: dict) -> str:
         # `cond && A || B` — the only ternary GitHub expressions have.
         m = re.fullmatch(r"(.+?)\s*&&\s*(.+?)\s*\|\|\s*(.+)", body.strip())
         if m:
-            return value(m.group(2)) if value(m.group(1)) else value(m.group(3))
+            return value(m.group(2)) if value(m.group(1)) else run(m.group(3))
         return value(body)
 
     out = []
@@ -106,8 +106,7 @@ def test_newer_push_to_a_pr_branch_cancels_the_older_run(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", FILES)
-@pytest.mark.parametrize("branch", ["main", "stable"])
-def test_trunk_pushes_are_never_cancelled_or_replaced(name: str, branch: str) -> None:
+def test_stable_pushes_are_never_cancelled_or_replaced(name: str, branch: str = "stable") -> None:
     conc = _concurrency(name)
     assert _eval(str(conc["cancel-in-progress"]), _push(branch, "bbb")) == "false"
     first = _eval(conc["group"], _push(branch, "aaa"))
@@ -122,3 +121,24 @@ def test_the_two_workflows_do_not_share_groups() -> None:
     a = _eval(_concurrency("ci.yml")["group"], _pr("b", "s"))
     b = _eval(_concurrency("stale-base.yml")["group"], _pr("b", "s"))
     assert a != b, "CI and Base freshness would cancel each other"
+
+
+def test_main_pushes_replace_a_waiting_run_but_never_cancel_a_running_one() -> None:
+    """GRPH-3551: one group for main, and no cancel, so GitHub drops only the PENDING run."""
+    conc = _concurrency("ci.yml")
+    assert _eval(str(conc["cancel-in-progress"]), _push("main", "bbb")) == "false"
+    assert _eval(conc["group"], _push("main", "aaa")) == _eval(conc["group"], _push("main", "bbb"))
+    assert _eval(conc["group"], _push("main", "aaa")) != _eval(conc["group"], _push("stable", "aaa"))
+    assert _eval(conc["group"], _push("main", "aaa")) != _eval(conc["group"], _pr("main", "aaa"))
+
+
+def test_base_freshness_still_runs_every_main_push() -> None:
+    conc = _concurrency("stale-base.yml")
+    assert _eval(conc["group"], _push("main", "aaa")) != _eval(conc["group"], _push("main", "bbb"))
+
+
+def test_the_changes_job_compares_a_push_with_the_last_passing_commit() -> None:
+    text = (WORKFLOWS / "ci.yml").read_text()
+    assert "scripts/ci_push_base.py" in text
+    assert "github.event.before" not in text.replace("BEFORE_SHA: ${{ github.event.before }}", "")
+    assert "--covers" in text
