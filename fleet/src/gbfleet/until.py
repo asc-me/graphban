@@ -187,9 +187,9 @@ _LEASE_S = 600
 
 def _notice_reach_refusal(wave, item: str, why: str) -> None:
     """GRPH-2727. One notice per item per run for a reach refusal, naming the two ways
-    forward. The item is skipped for the rest of the run (`delegated` marks it, and
-    `_release_delegated` keeps it marked): a retry re-reads the same prose and gets the
-    same refusal, which is how one heuristic match logged `bound_seat_refused` every
+    forward. The item is not retried on unchanged text (`delegated` marks it, and
+    `_release_delegated` keeps it marked); an edit or a recorded `ack_reach` (GRPH-3484)
+    offers it again on the next pass. A retry on the same prose gets the same refusal, which is how one heuristic match logged `bound_seat_refused` every
     cycle for hours. The PRD-level notice is the run's exit outcome (`reach_refused`),
     which the watcher reads as finished for the PRD.
     """
@@ -199,7 +199,8 @@ def _notice_reach_refusal(wave, item: str, why: str) -> None:
         return
     wave.reach_noticed.add(item)
     observe.emit("reach_refused", item=item, detail=(
-        f"{item}: delegation refused for reach; skipped for the rest of this run. "
+        f"{item}: delegation refused for reach; it is offered again on the next pass once "
+        "its text is edited or an acknowledgement is recorded. "
         "Two ways forward: a planner records an acknowledgement on the item "
         "(update_item ack_reach with a reason), or a person sets the item's reach to "
         "deploy in the UI and does the work themselves."))
