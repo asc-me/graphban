@@ -152,16 +152,22 @@ def _all_touchpoints(proposal):
     return [t for row in rows for t in row["touchpoints"]]
 
 
-def test_no_p151_proposal_is_without_touchpoints_or_on_a_backend_file(dry):
-    """Sabotage: drop the `program_home` fallback from `propose_touchpoints`."""
+#: Names no file, command or program: only the PRD's title says "gban" (GRPH-3479).
+_TITLE_ONLY = "Terminal behaviour"
+
+
+def test_no_p151_proposal_is_on_a_backend_file_and_only_the_title_match_is_unplaced(dry):
+    """Sabotage: let `program_home` read the PRD's title again."""
     for section, proposal in _by_section(dry).items():
         tps = _all_touchpoints(proposal)
+        if section == _TITLE_ONLY:
+            assert tps == [] and section in dry["no_touchpoints"], tps
+            continue
         assert tps, (section, proposal.get("blocker"))
         assert not [t for t in tps if t.startswith("backend/")], (section, tps)
 
 
-@pytest.mark.parametrize("section", ["Output layout", "Terminal behaviour",
-                                     "When things go wrong"])
+@pytest.mark.parametrize("section", ["Output layout", "When things go wrong"])
 def test_a_section_about_every_gban_command_gets_gban_files(dry, section):
     tps = _all_touchpoints(_by_section(dry)[section])
     assert tps and all(t.startswith(f"{_GBAN}/") for t in tps), tps
@@ -522,7 +528,9 @@ def test_a_search_hit_outside_the_program_is_dropped_for_a_section_that_names_no
     from types import SimpleNamespace as NS
 
     _quiet_search(monkeypatch)
-    prd = client.post("/api/prds", json={"title": _TITLE, "body": _P151}, headers=auth).json()
+    body = _P151.replace("Colour and symbols are used", "gban uses colour and symbols")
+    assert body != _P151
+    prd = client.post("/api/prds", json={"title": _TITLE, "body": body}, headers=auth).json()
     _describe(prd["id"], _NODES, _EDGES)
     hits = [(NS(path=_KEYS, kind="file"), 0.95), (NS(path=f"{_GBAN}/config.py", kind="file"), 0.9)]
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: hits)

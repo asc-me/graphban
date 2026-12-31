@@ -2,9 +2,10 @@
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import func, select
 
 from app.db import SessionLocal
-from app.models import ApiKey
+from app.models import ApiKey, Project
 from app.security.apikey import verify_api_key
 from app.services.bench import open_run  # noqa: F401  (the surface under test)
 from tests.test_bench_runs import IDENT, TASKS, env  # noqa: F401
@@ -18,8 +19,13 @@ def _open(client, proj, headers):
 def _row(plaintext):
     from app.security.apikey import _hash_key
     with SessionLocal() as db:
-        from sqlalchemy import select
         return db.scalar(select(ApiKey).where(ApiKey.hashed_key == _hash_key(plaintext)))
+
+
+def _projects_and_keys():
+    with SessionLocal() as db:
+        return (db.scalar(select(func.count()).select_from(Project)),
+                db.scalar(select(func.count()).select_from(ApiKey)))
 
 
 def test_run_key_has_the_asking_keys_owner_scopes_and_end(client, auth, env):
@@ -38,10 +44,14 @@ def test_run_key_has_the_asking_keys_owner_scopes_and_end(client, auth, env):
 
 
 def test_a_key_without_write_cannot_open_a_run(client, auth, env):
+    """404, the reach refusal every key write route gives (GRPH-3415), not a 403."""
     ro = client.post("/api/api-keys", json={"name": "ro", "scopes": ["read"]},
                      headers=auth).json()["plaintext"]
+    before = _projects_and_keys()
     r = _open(client, env["proj"], {"X-API-Key": ro})
-    assert r.status_code in (401, 403), r.text
+    assert r.status_code == 404, r.text
+    assert r.json()["detail"] == "project not found"
+    assert _projects_and_keys() == before
 
 
 def test_run_key_is_refused_once_the_asking_key_is_revoked(client, auth, env):
