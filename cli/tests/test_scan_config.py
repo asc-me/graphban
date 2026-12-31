@@ -45,11 +45,13 @@ class FakeCheckov:
     def __init__(self, version="3.2.255"):
         self.version = version
         self.calls: list[list[str]] = []
+        self.envs: list[dict[str, str]] = []  # the environment each call ran under
         self.report_text: str | None = None
         self.exit = 0
 
     def __call__(self, argv, cwd, timeout):
         self.calls.append(list(argv))
+        self.envs.append(dict(os.environ))
         assert argv[0] == "checkov"
         if argv[1] == "--version":
             return 0, f"{self.version}\n", ""
@@ -66,6 +68,9 @@ class FakeCheckov:
             rel = f.relative_to(cwd)
             skips = [argv[i + 1] for i, a in enumerate(argv) if a == "--skip-path"]
             if ".git" in rel.parts or any(re.search(p, rel.as_posix()) for p in skips):
+                continue
+            # checkov drops the directories this variable names and reports nothing about it.
+            if set(rel.parts) & set(os.environ.get("CKV_IGNORED_DIRECTORIES", "").split(",")):
                 continue
             text = f.read_text()
             if "{{{" in text:
@@ -346,6 +351,45 @@ def test_a_config_outside_the_scanned_commit_changes_nothing(repo, tmp_path_fact
     argv = fake.calls[-1]
     assert argv[argv.index("--skip-path") + 1] == "node_modules" and argv.count("--skip-path") == 1
     assert os.environ["HOME"] == str(outside) and os.environ["CKV_SKIP_CHECK"] == "CKV_T_1"
+
+
+#: Settings a runner might carry. Each one changes what checkov reads or reports.
+RUNNER_SETTINGS = {
+    "CKV_IGNORED_DIRECTORIES": "backend", "CKV_IGNORE_HIDDEN_DIRECTORIES": "false",
+    "CKV_VAR_FILE": "/elsewhere/prod.tfvars", "CKV_EVAL_VARS": "false",
+    "CKV_SKIP_RESOURCES_WITHOUT_VIOLATIONS": "true", "CKV_POLICY_METADATA_FILTER": "x=y",
+    "CKV_POLICY_METADATA_FILTER_EXCEPTION": "x=z", "CKV_FRAMEWORK": "secrets",
+    "CKV_CHECK": "CKV_T_9", "CKV_SKIP_CHECK": "CKV_T_1", "CHECKOV_MAX_IAC_FILE_SIZE": "1",
+    "CHECKOV_ENABLE_FOREACH_HANDLING": "False", "BC_API_KEY": "a-vendor-key",
+    "BC_SKIP_MAPPING": "TRUE", "PRISMA_API_URL": "https://vendor.invalid",
+    **{name: "1" for name in sorted(scan_config._ENV_NAMES)},
+}
+
+
+def test_no_checkov_setting_of_the_runner_reaches_checkov(repo, monkeypatch):
+    _commit(repo, "backend/open.tf", "public = true\n", "public")
+    for name, value in RUNNER_SETTINGS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PATH", os.environ["PATH"])  # an unrelated variable is left alone
+    fake = FakeCheckov()
+    rec = _run(repo, fake)
+    # CKV_IGNORED_DIRECTORIES=backend would drop the only file and the record would not say so.
+    assert [f["path"] for f in rec["findings"]] == ["backend/open.tf"]
+    assert rec["result"] == "complete" and rec["sub_results"]["files_read"] == 1
+    assert "skipped_paths" not in rec["sub_results"]
+    assert [c[1] for c in fake.calls] == ["--version", "-d"]
+    for env in fake.envs:
+        assert not [v for v in env if v.startswith(("CKV_", "CHECKOV_", "BC_", "PRISMA_"))]
+        assert not set(env) & set(RUNNER_SETTINGS)
+        assert env["PATH"] == os.environ["PATH"]
+    assert {name: os.environ[name] for name in RUNNER_SETTINGS} == RUNNER_SETTINGS  # put back
+
+
+def test_a_setting_name_is_matched_whatever_its_case():
+    assert scan_config._is_checkov_setting("ckv_ignored_directories")
+    assert scan_config._is_checkov_setting("Helm_Namespace")
+    assert not scan_config._is_checkov_setting("PATH")
+    assert not scan_config._is_checkov_setting("MY_CKV_NOTE")
 
 
 @pytest.mark.parametrize("finding", [True, False])
