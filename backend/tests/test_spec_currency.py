@@ -111,3 +111,40 @@ def test_reading_currency_writes_nothing(db, pid, monkeypatch):
     db.expire_all()
     assert before == [(r.id, r.stack_shape) for r in _history(db, pid, "auth-flow")]
     assert ev.live_specs(db, pid)[0]["currency"]["status"] == ev.CURRENT
+
+
+def _review(db, pid, **kw):
+    args = dict(project_id=pid, slug="auth-flow", reviewed_by="user:u1", at_commit="c0ffee",
+                actor="user:u1")
+    args.update(kw)
+    return ev.review_spec(db, **args)
+
+
+def test_still_correct_clears_changed_and_overdue_and_makes_no_version(db, pid, monkeypatch):
+    _map(monkeypatch)
+    doc = _go_live(db, pid)
+    text, versions = doc.spec_text_hash, len(_history(db, pid, "auth-flow"))
+    _map(monkeypatch, extra=("cache",))
+    assert _status(db, pid)["status"] == ev.CHANGED
+    out = _review(db, pid)
+    assert out["status"] == ev.CURRENT and out["added"] == [] and out["removed"] == []
+    live = _live(db, pid)
+    assert live.reviewed_by.startswith("user:") and live.reviewed_commit == "c0ffee"
+    assert live.reviewed_at is not None
+    assert live.spec_text_hash == text and len(_history(db, pid, "auth-flow")) == versions
+    late = datetime.now(timezone.utc) + timedelta(days=300)
+    assert ev.currency(db, live, now=late)["status"] == ev.CURRENT
+    later = datetime.now(timezone.utc) + timedelta(days=366)
+    assert ev.currency(db, live, now=later)["status"] == ev.OVERDUE
+
+
+def test_an_agent_cannot_record_still_correct(db, pid, monkeypatch):
+    import pytest
+    from app import errors
+    _map(monkeypatch)
+    _go_live(db, pid)
+    with pytest.raises(errors.Validation):
+        _review(db, pid, reviewed_by="", actor="agent:a1")
+    with pytest.raises(errors.Validation):
+        _review(db, pid, at_commit=" ")
+    assert _live(db, pid).reviewed_by == ""

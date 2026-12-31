@@ -237,7 +237,7 @@ def currency(db: Session, doc: Document, now: datetime | None = None) -> dict:
     months since it), `not_comparable` (no shape then, or no readable current map now), or
     `current`. Reads only; writes nothing."""
     now = now or datetime.now(timezone.utc)
-    reviewed = doc.created_at
+    reviewed = doc.reviewed_at or doc.created_at
     if reviewed is not None and reviewed.tzinfo is None:
         reviewed = reviewed.replace(tzinfo=timezone.utc)
     out = {"status": CURRENT, "reviewed_at": reviewed.isoformat() if reviewed else None,
@@ -259,3 +259,38 @@ def currency(db: Session, doc: Document, now: datetime | None = None) -> dict:
     elif reviewed is not None and now - reviewed > REVIEW_DUE:
         out["status"] = OVERDUE
     return out
+
+
+def review_spec(db: Session, *, project_id: str, slug: str, reviewed_by: str, at_commit: str,
+                actor: str = "") -> dict:
+    """A person records "still correct at this commit" on the live version (GRPH-3459).
+
+    Makes no version and leaves the text alone: it stores the person, the time, the commit
+    and the Stack map's current shape, which clears `changed` and `overdue`. An agent is
+    refused on the accepting rule: a person must be named, and must be a member with write.
+    """
+    from app.services import design_sets, handles
+
+    slug = documents_svc._spec_slug(slug)
+    person, _relayed = design_sets._person(db, actor, reviewed_by)
+    member = handles.resolve_project_person(db, project_id, person)
+    if member is None:
+        raise errors.Validation(
+            f"reviewed_by {reviewed_by!r} is not a person with write on this project",
+            hint="name a real member by id, handle or email; an agent cannot invent one")
+    if not (at_commit or "").strip():
+        raise errors.Validation("reviewing names the commit the spec was checked against",
+                                hint="pass commit with the revision the spec describes")
+    rows = documents_svc._spec_rows(db, project_id, slug)
+    if not rows:
+        raise errors.NotFound(f"system spec not found: {slug}")
+    live = next((r for r in reversed(rows) if r.status == documents_svc.LOCKED and r.governing), None)
+    if live is None:
+        raise errors.Validation(f"{slug} has no live version to review",
+                                hint="accept the spec first")
+    live.reviewed_by = f"user:{member.id}"
+    live.reviewed_at = datetime.now(timezone.utc)
+    live.reviewed_commit = at_commit.strip()
+    live.stack_shape = documents_svc._live_shape(db, project_id)
+    db.commit()
+    return currency(db, live)

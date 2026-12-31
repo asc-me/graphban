@@ -5794,6 +5794,12 @@ class Document(Base):
     # infrastructure and external ids and connections with protocol, never liveness, labels
     # or provenance. Null: no shape was stored (locked before this, or the map was unreadable).
     stack_shape: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # "Still correct at this commit" (GRPH-3459): a person's review of the live version with no
+    # new version. Who (`user:<id>`), when, and the commit; the shape above is replaced by the
+    # current one. Empty / null: never reviewed since it went live.
+    reviewed_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewed_commit: Mapped[str] = mapped_column(String, default="", server_default="")
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
