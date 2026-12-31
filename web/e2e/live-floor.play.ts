@@ -740,6 +740,59 @@ test("the dashed walkway runs from In through all seven stations to Done at 380p
   await expect.poll(problems, { timeout: 5_000 }).toEqual([]);
 });
 
+test("PRD lanes: neighbouring stage tickets do not overlap at a 380px room (GRPH-3521)", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const core = page.locator('[data-testid="live-room"][data-project="core"]');
+  await core.waitFor({ timeout: 120_000 });
+  const widths = await page.getByTestId("live-room").evaluateAll((els) =>
+    els.map((el) => el.getBoundingClientRect().width),
+  );
+  expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
+  await core.getByRole("button", { name: "PRDs and maintenance" }).click();
+  await expect(core.getByTestId("room-prd").first()).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  const result = await page.evaluate(() => {
+    const hits = (a: DOMRect, b: DOMRect) =>
+      a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const problems: string[] = [];
+    let pills = 0;
+    let neighbouring = 0;
+    for (const room of document.querySelectorAll<HTMLElement>('[data-testid="live-room"]')) {
+      for (const lane of room.querySelectorAll<HTMLElement>('[data-testid="room-prd"]')) {
+        const laneKey = lane.getAttribute("data-prd") ?? "?";
+        for (const cellEl of lane.querySelectorAll<HTMLElement>('[data-testid="lane-stage"]')) {
+          const cellRect = cellEl.getBoundingClientRect();
+          for (const el of cellEl.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+            const b = el.getBoundingClientRect();
+            if (b.left < cellRect.left - 0.5 || b.right > cellRect.right + 0.5) {
+              problems.push(`${laneKey} ${el.getAttribute("data-ticket") ?? "?"} leaves its ${cellEl.getAttribute("data-stage") ?? "?"} column`);
+            }
+          }
+        }
+        const list = [...lane.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')].map((el) => ({
+          id: el.getAttribute("data-ticket") ?? "?",
+          stage: el.closest<HTMLElement>('[data-testid="lane-stage"]')?.getAttribute("data-stage") ?? "?",
+          box: el.getBoundingClientRect(),
+        }));
+        pills += list.length;
+        for (let i = 0; i < list.length; i += 1) {
+          for (let j = i + 1; j < list.length; j += 1) {
+            if (list[i]!.stage !== list[j]!.stage) neighbouring += 1;
+            if (hits(list[i]!.box, list[j]!.box)) {
+              problems.push(`${laneKey} ${list[i]!.id} overlaps ${list[j]!.id}`);
+            }
+          }
+        }
+      }
+    }
+    return { problems, pills, neighbouring };
+  });
+  expect(result.problems).toEqual([]);
+  expect(result.pills).toBeGreaterThan(0);
+  expect(result.neighbouring).toBeGreaterThan(0);
+});
+
 test("refuses a folder inside the repo, directly or through a symlink, and writes nothing", async ({ page }) => {
   const running = { page, origin: LAYOUT_ORIGIN };
   const before = readdirSync(E2E).sort();

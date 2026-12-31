@@ -89,6 +89,49 @@
   animation: none;
 }
 
+/* PRD lanes (GRPH-3521): stages are the columns and each lane is a row of station pills.
+   The cells never let a pill spill into the neighbouring stage at a 380px room. */
+.live-lane {
+  border-top: 1px solid var(--color-line-2);
+}
+
+.live-lane-stage {
+  container-type: inline-size;
+}
+
+.live-lane-stage .live-pill {
+  padding-left: 0.5px;
+  padding-right: 0.5px;
+  font-size: var(--text-micro);
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.live-lane-stage .live-pill-main {
+  column-gap: 1px;
+  row-gap: 0;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.live-lane-stage [data-testid="ticket-chip-id"] {
+  max-width: 100%;
+}
+
+.live-lane-stage [data-testid="agent-face"] {
+  width: 8px;
+  height: 8px;
+  flex: none;
+}
+
+.live-lane-stage [data-testid="ticket-pill-waiting"] {
+  width: 8px;
+  height: 8px;
+}
+
 .live-pill-state {
   position: absolute;
   width: 1px;
