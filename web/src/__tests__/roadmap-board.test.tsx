@@ -232,11 +232,29 @@ describe("GRPH-2347 public roadmap reads the lanes", { timeout: 20_000 }, () => 
 
   it("says nothing about releases when the project recorded none", async () => {
     const delivery = { tasks: 2, done: 1, released: null, latest_release: null, has_releases: false,
-      pull_requests: [] };
+      pull_requests: [
+        { task: "T3", title: "Landed work", type: "fix", state: "merged" as const, release: null },
+      ] };
     m.roadmap.mockResolvedValue([]);
     m.roadmapLanes.mockResolvedValue(lanes([card({ id: "P8", lane: "now", delivery })]));
     renderRoadmap();
     expect(await screen.findByText("2 tasks, 1 done", undefined, LANDED)).toBeInTheDocument();
-    expect(screen.queryByText(/released/)).toBeNull();
+    screen.getByText("2 tasks, 1 done").click();
+    expect(screen.getByText("Landed work")).toBeInTheDocument();
+    expect(screen.getByText("fix")).toBeInTheDocument();
+    expect(screen.queryByText(/release/i)).toBeNull();
+  });
+
+  it("does not present an empty pull request list as something to open", async () => {
+    const delivery = {
+      tasks: 8, done: 6, released: 4, latest_release: "2026.12.91", has_releases: true,
+      pull_requests: [],
+    };
+    m.roadmap.mockResolvedValue([]);
+    m.roadmapLanes.mockResolvedValue(lanes([card({ id: "P7", lane: "now", delivery })]));
+    renderRoadmap();
+    expect(await screen.findByText("8 tasks, 6 done, 4 released, latest in 2026.12.91", undefined, LANDED))
+      .toBeInTheDocument();
+    expect(document.querySelector("details[data-delivery]")).toBeNull();
   });
 });

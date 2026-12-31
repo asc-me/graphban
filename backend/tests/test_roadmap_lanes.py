@@ -328,7 +328,7 @@ SHA_A, SHA_B = "a" * 40, "b" * 40
 PR_URL = "https://github.com/acme/app/pull/77"
 
 
-def _merged(db, pid, num, sha, kind="feature", url=PR_URL):
+def _merged(db, pid, num, sha, kind="feature", url=PR_URL, severity=""):
     """A done item whose pull request GitHub says merged, with the merge commit it named."""
     from datetime import datetime, timezone
 
@@ -337,7 +337,7 @@ def _merged(db, pid, num, sha, kind="feature", url=PR_URL):
     note = flow_stages.forge_note("77", flow_stages.FORGE_MERGED,
                                   datetime(2026, 12, 1, tzinfo=timezone.utc), sha)
     db.add(Item(id=f"CORE-{num}", project_id=PROJ, number=num, title=f"merged {num}",
-                status="done", prd_id=pid, kind=kind, github_url=url,
+                status="done", prd_id=pid, kind=kind, github_url=url, severity=severity,
                 evidence=[{"kind": "note", "detail": note, "url": url}]))
     db.commit()
 
@@ -359,7 +359,7 @@ def test_no_recorded_release_shows_prs_and_no_release_count(client, auth, db):
     _merged(db, pid, _n[0] * 10 + 5, SHA_A)
     d = _card(_lanes(client, auth), pid)["delivery"]
     assert d["has_releases"] is False and d["released"] is None and d["latest_release"] is None
-    assert [p["state"] for p in d["pull_requests"]] == ["unreleased"]
+    assert [p["state"] for p in d["pull_requests"]] == ["merged"]
 
 
 def test_released_counts_follow_recorded_releases(client, auth, db):
@@ -381,13 +381,16 @@ def test_released_counts_follow_recorded_releases(client, auth, db):
 
 def test_public_reply_has_no_pr_link_or_number_when_visibility_unknown(client, auth, db):
     pid = _prd(db, items=["backlog"])
-    _merged(db, pid, _n[0] * 10 + 5, SHA_A)
+    num = _n[0] * 10 + 5
+    _merged(db, pid, num, SHA_A)
     owner = _card(_lanes(client, auth), pid)["delivery"]["pull_requests"][0]
     assert owner["url"] == PR_URL
     r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
     assert PR_URL not in r.text and "/pull/" not in r.text
-    pub = _card(r.json(), pid)["delivery"]["pull_requests"][0]
-    assert "url" not in pub and "number" not in pub and pub["state"] == "unreleased"
+    assert owner["title"] not in r.text and owner["task"] not in r.text
+    pub = _card(r.json(), pid)["delivery"]
+    assert pub["pull_requests"] == []
+    assert pub["tasks"] >= 1 and pub["done"] >= 1
 
 
 def test_public_reply_shows_pr_links_only_when_repo_known_public(client, auth, db, monkeypatch):
@@ -396,6 +399,29 @@ def test_public_reply_shows_pr_links_only_when_repo_known_public(client, auth, d
     _merged(db, pid, _n[0] * 10 + 5, SHA_A)
     r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
     assert _card(r.json(), pid)["delivery"]["pull_requests"][0]["url"] == PR_URL
+
+
+def test_public_known_public_omits_unreleased_security_until_released(client, auth, db, monkeypatch):
+    monkeypatch.setattr("app.services.roadmap.repo_known_public", lambda db, pid: True)
+    pid = _prd(db, items=["backlog"])
+    base = _n[0] * 10
+    _merged(db, pid, base + 5, SHA_A, kind="fix", severity="security")
+    _merged(db, pid, base + 6, SHA_B, kind="fix", severity="security")
+    signed = _card(_lanes(client, auth), pid)["delivery"]["pull_requests"]
+    by_title = {p["title"]: p for p in signed}
+    held, waiting = by_title[f"merged {base + 5}"], by_title[f"merged {base + 6}"]
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert held["title"] not in r.text and held["task"] not in r.text
+    assert waiting["title"] not in r.text and waiting["task"] not in r.text
+    assert _card(r.json(), pid)["delivery"]["pull_requests"] == []
+    _release(db, "2026.12.3", [SHA_A])
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    pub = _card(r.json(), pid)["delivery"]["pull_requests"]
+    assert [p["task"] for p in pub] == [held["task"]]
+    assert pub[0]["state"] == "released"
+    assert waiting["title"] not in r.text and waiting["task"] not in r.text
+    signed = _card(_lanes(client, auth), pid)["delivery"]["pull_requests"]
+    assert {p["task"] for p in signed} == {held["task"], waiting["task"]}
 
 
 def test_shipped_depends_only_on_closing(client, auth, db):

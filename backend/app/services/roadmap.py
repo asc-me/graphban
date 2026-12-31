@@ -195,28 +195,40 @@ def repo_known_public(db: Session, project_id: str | None) -> bool:
     return False
 
 
-def _delivery(items: list, index, has_releases: bool, show_prs: bool) -> dict:
+def _delivery(items: list, index, has_releases: bool, *, public: bool, show_prs: bool) -> dict:
     """Delivery of one PRD: tasks, done, released, latest release, and merged pull requests.
 
     `released` is None when the project has recorded no release: such a project shows merged
-    pull requests and says nothing about releases, never zero released."""
+    pull requests and says nothing about releases, never zero released. In that case every
+    row's `state` is `merged`.
+
+    A public reply lists no pull requests unless the repository is known public: titles must
+    not leave the server. When it is known public, a task with `severity: security` stays
+    off the list until a recorded release contains it."""
     from app.services import audit_export, flow_stages
 
     prs, released, latest = [], 0, None
+    list_prs = (not public) or show_prs
     for it in items:
         if it.status != "done" or not audit_export.is_merged(it):
             continue
         sha = audit_export.merge_commit(it)
-        if not sha:
+        if not has_releases:
+            state, rel = "merged", None
+        elif not sha:
             state, rel = "unknown", None
         else:
-            rel = index.first(sha) if has_releases else None
+            rel = index.first(sha)
             state = "released" if rel else "unreleased"
         if rel is not None:
             released += 1
             if latest is None or (rel.published_at, rel.version) > (latest.published_at,
                                                                      latest.version):
                 latest = rel
+        if not list_prs:
+            continue
+        if public and (getattr(it, "severity", "") or "") == "security" and state != "released":
+            continue
         pr = {"task": it.key, "title": it.title, "type": it.kind, "state": state,
               "release": rel.version if rel else None}
         if show_prs:
@@ -307,7 +319,7 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None,
             "drain_live": prd.id in live,
             "note": READY_TO_CLOSE if all_done else None,
             "flags": _flags(prd, items, deps, prds_by_id),
-            "delivery": _delivery(items, index, bool(rel_rows), show_prs),
+            "delivery": _delivery(items, index, bool(rel_rows), public=public, show_prs=show_prs),
         })
     # Next: a decomposed PRD with nothing started heads the lane; not-decomposed follows.
     lanes["next"].sort(key=lambda c: 0 if c["rule"] == RULE_DECOMPOSED else 1)

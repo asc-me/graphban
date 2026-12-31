@@ -42,8 +42,13 @@ band shows the milestone phases when any exist, each with a title, a tag, and a 
 A PRD card shows `N tasks, D done, R released, latest in <release>`, from the releases
 recorded with the release call. Open the card to list its merged pull requests with their type
 and the release each went out in, or "merged, not released"; a task whose merge commit is not
-known says so. A project with no recorded release shows no release count at all. The counts and
-lists come in the board's one reply. Shipped still depends only on closing the PRD.
+known says so. A project with no recorded release shows merged pull requests with their type
+and says nothing about releases — no release count, and no "merged, not released". The counts
+and lists come in the board's one reply. Shipped still depends only on closing the PRD.
 
-The public and embedded replies leave out pull request links and numbers unless the server
-knows the repository is public. It records no visibility today, so they are left out.
+The public and embedded replies show the counts and the release names. They send
+`pull_requests: []` unless the server knows the repository is public, so task titles do not
+leave the server. An empty list is counts only: the card is not presented as something to
+open. When the repository is known public, a task with `severity: security` stays off that
+list until a recorded release contains it. The server records no visibility today, so public
+replies currently send an empty list.

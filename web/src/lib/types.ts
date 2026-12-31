@@ -2634,8 +2634,9 @@ export interface RoadmapPullRequest {
   title: string;
   /** The item kind: feature, fix or chore. */
   type: string;
-  /** released, unreleased ("merged, not released") or unknown (no merge commit on record). */
-  state: "released" | "unreleased" | "unknown";
+  /** released, unreleased ("merged, not released"), unknown (no merge commit on record),
+   * or merged when the project has recorded no release. */
+  state: "released" | "unreleased" | "unknown" | "merged";
   release: string | null;
   /** Absent on a public reply unless the repository is known to be public. */
   number?: string;

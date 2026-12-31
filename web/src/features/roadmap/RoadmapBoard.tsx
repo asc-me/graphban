@@ -122,33 +122,44 @@ function deliverySummary(d: RoadmapDelivery): string {
 }
 
 /** Counts, and the merged pull requests behind them. Already in the board's reply: opening
- * the card makes no further server call. */
+ * the card makes no further server call. An empty list is counts only — nothing to open. */
 function Delivery({ d }: { d: RoadmapDelivery }) {
+  const summary = deliverySummary(d);
+  if (d.pull_requests.length === 0) {
+    return (
+      <div className="mt-2 text-[12px] text-muted break-words" data-delivery>
+        {summary}
+      </div>
+    );
+  }
   return (
     <details className="mt-2 text-[12px] text-muted" data-delivery>
-      <summary className="cursor-pointer break-words">{deliverySummary(d)}</summary>
-      {d.pull_requests.length > 0 && (
-        <ul className="mt-1 space-y-1" aria-label="Merged pull requests">
-          {d.pull_requests.map((p) => (
-            <li key={p.task} className="break-words">
-              {p.url ? (
-                <a href={p.url} className="text-accent underline" rel="noreferrer">
-                  #{p.number}
-                </a>
-              ) : null}{" "}
-              <span className="text-fg">{p.title}</span>{" "}
-              <span className="font-mono text-[10px] uppercase text-faint">{p.type}</span>{" "}
-              <span>
-                {p.state === "released"
-                  ? `released in ${p.release}`
-                  : p.state === "unreleased"
-                    ? "merged, not released"
-                    : "merged, release unknown"}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
+      <summary className="cursor-pointer break-words">{summary}</summary>
+      <ul className="mt-1 space-y-1" aria-label="Merged pull requests">
+        {d.pull_requests.map((p) => (
+          <li key={p.task} className="break-words">
+            {p.url ? (
+              <a href={p.url} className="text-accent underline" rel="noreferrer">
+                #{p.number}
+              </a>
+            ) : null}{" "}
+            <span className="text-fg">{p.title}</span>{" "}
+            <span className="font-mono text-[10px] uppercase text-faint">{p.type}</span>
+            {d.has_releases ? (
+              <>
+                {" "}
+                <span>
+                  {p.state === "released"
+                    ? `released in ${p.release}`
+                    : p.state === "unreleased"
+                      ? "merged, not released"
+                      : "merged, release unknown"}
+                </span>
+              </>
+            ) : null}
+          </li>
+        ))}
+      </ul>
     </details>
   );
 }
