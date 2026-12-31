@@ -165,7 +165,7 @@ def repo_path_default(rule_id: str, state: dict) -> bool:
 PATH_CLASSES_RULE = "plan.path_classes"
 PATH_CLASSES_DEFAULT: dict[str, list[str]] = {
     "frontend": ["web", "web/**"],
-    "migration": ["*alembic/versions*", "*models/__init__*"],
+    "migration": ["*alembic/versions*", "*models/__init__*", "*app/models/*"],
     "mcp_tool": ["*mcp_server.py"],
     "docs": ["*.md", "docs/**"],
 }
