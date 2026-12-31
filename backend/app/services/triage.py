@@ -21,7 +21,7 @@ from functools import partial
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, defer
 
-from app.models import Item, Request, User, utcnow
+from app.models import FlowStage, Item, Request, User, utcnow
 from app.services import alerts as alerts_svc
 from app.services import collision as collision_svc
 from app.services import duplicates as dup_svc
@@ -751,18 +751,51 @@ def _row_order(r: dict) -> tuple:
     return (3, 0, 0, r["age_seconds"])
 
 
-def _waiting_since(item: Item, events: list):
-    """When the ticket began waiting: the time of the status change that put it in `blocked`,
-    else the time its open question was asked. None when neither is recorded. Never
-    `updated_at`: an edit of the description must not move it (GRPH-3442)."""
-    if item.status == "blocked":
-        stamps = [e.ts for e in events if (e.meta or {}).get("status") == "blocked" and e.ts]
-        if stamps:
-            return _aware(max(stamps))
+def _blocked_by_log(events: list):
+    """When the audit log says the ticket last moved INTO `blocked`, or None.
+
+    `mcp_server._audit_tool` stamps `meta.status` on every item write whose result carries
+    evidence, so an edit of a blocked ticket logs another `blocked` row. Only the first
+    `blocked` row after the latest row with another status is the change. A `meta.status`
+    that is no item status (a refusal's HTTP code) says nothing about the ticket."""
+    entered = None
+    for e in sorted((e for e in events if e.ts), key=lambda e: (_aware(e.ts), e.id or 0)):
+        status = (e.meta or {}).get("status")
+        if status not in items_svc.STATUSES:
+            continue
+        if status != "blocked":
+            entered = None
+        elif entered is None:
+            entered = _aware(e.ts)
+    return entered
+
+
+def _waiting_since(item: Item, events: list, entered=None):
+    """When the ticket began waiting: the time its open question was asked, else the time of
+    the status change that put it in `blocked`. None when neither is recorded. Never
+    `updated_at`, and never the newest audit row that names `blocked`: an edit of the
+    description must not move it (GRPH-3442).
+
+    `entered` is the start of the ticket's open `blocked` stage (`flow_stages`), the one
+    record every status write goes through. The audit log is read only when the ticket has
+    no such row."""
     d = item.decision or {}
     if d.get("question") and not d.get("answer") and item.created_at is not None:
         return _aware(item.created_at)
+    if item.status == "blocked":
+        return _aware(entered) if entered is not None else _blocked_by_log(events)
     return None
+
+
+def _blocked_stage_starts(db: Session, project_id: str) -> dict[str, object]:
+    """Item id -> when its open `blocked` stage began, for the whole project in one read."""
+    from app.services import flow_stages
+
+    return dict(db.execute(
+        select(FlowStage.item_id, func.max(FlowStage.started_at))
+        .where(FlowStage.project_id == project_id, FlowStage.stage == flow_stages.BLOCKED,
+               FlowStage.ended_at.is_(None))
+        .group_by(FlowStage.item_id)).all())
 
 
 def sync_facts(db: Session, project_id: str, items: list[Item],
@@ -779,6 +812,7 @@ def sync_facts(db: Session, project_id: str, items: list[Item],
     open_items = [it for it in items if it.status != "done"]
     rest = [it for it in open_items if it.key not in listed]
     held = _blocks_many(db, rest)[0] if rest else {}
+    entered = _blocked_stage_starts(db, project_id)
     out: dict[str, dict] = {}
     for it in open_items:
         row = listed.get(it.key)
@@ -791,7 +825,7 @@ def sync_facts(db: Session, project_id: str, items: list[Item],
             facts = {"work": _work_of(it),
                      "holds_up": list((held.get(it.id) or {}).get("holds_up") or [])}
         evs = [e for ident in {it.id, it.key} for e in (events or {}).get(ident, [])]
-        since = _waiting_since(it, evs)
+        since = _waiting_since(it, evs, entered.get(it.id))
         if since is not None:
             facts["since"] = since
         out[it.id] = facts

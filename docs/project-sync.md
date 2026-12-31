@@ -252,9 +252,13 @@ stored `on` stays until a report of `off` is answered. A 422 naming `triage`, `q
 **`triage` on item records (GRPH-3442).** Behind the `triage_facts` gate at the `full` level only
 (`project_sync_payload.triage_facts_sent`), every open item carries `triage`: `work`, `holds_up`
 (`[]` only when looked for and none found), and, for a ticket the Triage page lists, `view` and
-`next_step` (left out where Triage says "Not recorded"). `since` is the time of the status change
-that put the ticket in `blocked`, else the time its question was asked, and is left out when
-neither is recorded; an edit never moves it. The facts come from `triage.sync_facts`, read once
+`next_step` (left out where Triage says "Not recorded"). `since` is the time the ticket's open
+question was asked, else the time of the status change that put the ticket in `blocked`, and is
+left out when neither is recorded. The status change is read from the ticket's open `blocked`
+stage (`flow_stages`), which every status write goes through. A ticket with no such row falls
+back to the audit log: the first row naming `blocked` after the latest row naming another
+status, never the newest one, because an agent's edit of a blocked ticket logs `blocked` again.
+An edit never moves `since`. The facts come from `triage.sync_facts`, read once
 per `_Bulk`, so a backfill of 2,000 items reads what one of 20 does. Never on digests.
 
 **`question` on an item record (GRPH-3443).** A ticket that asks one carries
