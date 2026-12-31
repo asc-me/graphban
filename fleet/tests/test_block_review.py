@@ -236,7 +236,7 @@ def ledger(monkeypatch):
 def _bodies(monkeypatch) -> list[str]:
     bodies: list[str] = []
 
-    def fake(repo, branch, base, *, title, body, head="", items=()):
+    def fake(repo, branch, base, *, title, body, head="", items=(), tasks=()):
         bodies.append(body)
         return propose_mod.Proposed(branch=branch, url=PR_URL, ok=True)
 

@@ -2629,6 +2629,30 @@ export type RoadmapFlag =
   | { kind: "follow_up_of"; parent: RoadmapRef }
   | { kind: "waiting_on"; prds: (RoadmapRef & { items: string[] })[] };
 
+export interface RoadmapPullRequest {
+  task: string;
+  title: string;
+  /** The item kind: feature, fix or chore. */
+  type: string;
+  /** released, unreleased ("merged, not released"), unknown (no merge commit on record),
+   * or merged when the project has recorded no release. */
+  state: "released" | "unreleased" | "unknown" | "merged";
+  release: string | null;
+  /** Absent on a public reply unless the repository is known to be public. */
+  number?: string;
+  url?: string;
+}
+
+export interface RoadmapDelivery {
+  tasks: number;
+  done: number;
+  /** null when the project has recorded no release: say nothing about releases. */
+  released: number | null;
+  latest_release: string | null;
+  has_releases: boolean;
+  pull_requests: RoadmapPullRequest[];
+}
+
 export interface RoadmapCard {
   id: string;
   title: string;
@@ -2645,6 +2669,7 @@ export interface RoadmapCard {
   /** "all tasks done, ready to close" when every item of an unclosed PRD is done. */
   note: string | null;
   flags: RoadmapFlag[];
+  delivery?: RoadmapDelivery;
 }
 
 export interface RoadmapLane {
