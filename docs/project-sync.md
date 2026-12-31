@@ -320,8 +320,10 @@ of the three keys goes out.
 
 ## Answers given on the console (GRPH-3447)
 
-A console `answer` decision (`choice`, `text`, `accept`, `question_version`, `answered_by`) on an
-item target is applied through `waits.answer_wait`. The question version
+A console `answer` decision on an item target is applied through `waits.answer_wait`. Its payload
+is `answer: {question_version, and one of choice, text, accept}` with `answered_by` beside it
+(graphban-control `docs/contract.md`, "The `answer` decision"); an `accept` names `asker` or
+`arbiter` and comes with the recommended `text`. The question version
 (`rulings.sync_question_version_for`) is checked under the row lock that writes the answer, before
 the choice is held against the options: an answer to an earlier version is `question_changed` also
 when the edit removed the option it chose. The applied event is written in the same commit. The person is recorded as the console named them,
@@ -330,7 +332,12 @@ console". `accept` records the `text` the console sent and settles the arbiter's
 only when it is for that version and says the same: the text is the recommendation's text or its
 option, or the choice matches. The report is `applied`; `refused` with
 `already_answered` (carrying that answer's text), `question_changed`, or `other` (the reason in
-words). Every refused answer carries one of those three as `code`: an item in another project, an
+words). The text `already_answered` carries is built by the function the pushed record
+uses for `question.answer` and the wait record's `answer` (`project_sync_payload._answer_text`), so
+the console is never told an answer that differs from the one in its record: a choice given with a
+text is "choice: text", and an answer stored as a plain string is that string. A question closed
+with no answer on it is `question_changed`, as it asks nothing now. Every refused answer carries
+one of those three as `code`: an item in another project, an
 item this server does not have and a choice that is not an option are each `other`. The other
 decisions report the `reason` they always did and no `code`. The ledger rows of a console answer
 have the console as actor and the name it gave as a label. The box names `answer_decision` in

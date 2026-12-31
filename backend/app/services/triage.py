@@ -1123,9 +1123,14 @@ def _apply_one(db: Session, target, decision: dict) -> dict:
 
 
 def _answer_text(item: Item) -> str:
-    a = (item.decision or {}).get("answer") if isinstance(item.decision, dict) else None
-    a = a if isinstance(a, dict) else {}
-    return str(a.get("text") or a.get("choice") or "")
+    """The recorded answer as the pushed record says it (`question.answer`, the wait record's
+    `answer`): the one function both use, so `already_answered` never tells the console a text
+    that differs from the record it holds. A choice with a text is "choice: text"; an answer
+    stored as a plain string is that string."""
+    from app.services import project_sync_payload
+
+    return project_sync_payload._answer_text(
+        item.decision if isinstance(item.decision, dict) else {})
 
 
 def _apply_answer(db: Session, target, decision: dict) -> dict:
@@ -1153,7 +1158,8 @@ def _apply_answer(db: Session, target, decision: dict) -> dict:
         raise DecisionRefused("other", "an answer carries the question_version it was given for")
     if isinstance(target.decision, dict) and target.decision.get("answer"):
         raise DecisionRefused("already_answered", "already answered", _answer_text(target))
-    if not waits_svc.is_decision_wait(target):
+    if not waits_svc.is_decision_wait(target) or target.status == "done":
+        # Closed with no answer on it: there is no text to report, and nothing to answer.
         raise DecisionRefused("question_changed", f"{target.key} asks nothing now")
     by = decision.get("answered_by")
     if isinstance(by, dict):
@@ -1186,7 +1192,7 @@ def _apply_answer(db: Session, target, decision: dict) -> dict:
         fresh = db.get(Item, target.id)
         if fresh is not None and isinstance(fresh.decision, dict) and fresh.decision.get("answer"):
             raise DecisionRefused("already_answered", str(e), _answer_text(fresh))
-        if fresh is None or not waits_svc.is_decision_wait(fresh):
+        if fresh is None or not waits_svc.is_decision_wait(fresh) or fresh.status == "done":
             raise DecisionRefused("question_changed", f"{key} asks nothing now")
         raise DecisionRefused("other", str(e))
     except ValueError as e:

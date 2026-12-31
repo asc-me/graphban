@@ -130,6 +130,57 @@ def test_already_answered_reports_the_recorded_text(db):
     assert r["answer"] == "postgres"
 
 
+def _record_answers(db, wait):
+    """The answer text the pushed records carry for this wait: the item record's
+    `question.answer` (None for a shape it leaves out) and the wait record's `answer`."""
+    from app.services import project_sync_payload as payload
+
+    db.refresh(wait)
+    question = payload.question_of(wait, db=db) or {}
+    return question.get("answer"), payload._wait_body(db, wait)["answer"]
+
+
+@pytest.mark.parametrize("given, told", [
+    ({"choice": "postgres", "text": "we already run it"}, "postgres: we already run it"),
+    ({"choice": "postgres"}, "postgres"),
+    ({"text": "we already run it"}, "we already run it"),
+])
+def test_already_answered_tells_the_console_the_answer_its_record_holds(db, given, told):
+    """A choice given with a text keeps both, as the pushed record says them."""
+    _, wait = _pair(db)
+    waits.answer_wait(db, wait.id, **given)
+    r = triage.apply_decision(db, _ans(db, wait, 2, choice="redis"), "core")
+    assert r == {"id": "d2", "result": "refused", "code": "already_answered",
+                 "reason": "already_answered", "answer": told}
+    assert _record_answers(db, wait) == (told, told)
+
+
+def test_already_answered_with_an_answer_stored_as_a_plain_string(db):
+    """An older answer is the bare string; the report still carries it."""
+    _, wait = _pair(db)
+    wait.decision = {**wait.decision, "answer": "postgres, as before"}
+    db.commit()
+    r = triage.apply_decision(db, _ans(db, wait, 2, choice="redis"), "core")
+    assert r == {"id": "d2", "result": "refused", "code": "already_answered",
+                 "reason": "already_answered", "answer": "postgres, as before"}
+    assert _record_answers(db, wait)[1] == "postgres, as before"
+    db.refresh(wait)
+    assert wait.decision["answer"] == "postgres, as before" and wait.status == "blocked"
+
+
+def test_a_question_closed_with_no_answer_is_question_changed(db):
+    """Nothing was recorded, so there is no text to report: the item asks nothing now."""
+    _, wait = _pair(db)
+    d = _ans(db, wait, choice="redis")
+    wait.status = "done"
+    db.commit()
+    r = triage.apply_decision(db, d, "core")
+    assert r == {"id": "d1", "result": "refused", "code": "question_changed",
+                 "reason": "question_changed"}
+    db.refresh(wait)
+    assert not wait.decision.get("answer")
+
+
 def test_an_answer_here_at_the_same_moment_wins_and_the_console_is_told_its_text(db, monkeypatch):
     """Answered here after the console's answer was read but before it took the row lock."""
     original, wait = _pair(db)
