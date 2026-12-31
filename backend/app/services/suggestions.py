@@ -119,6 +119,8 @@ def file_suggestion(db: Session, caller: Caller, link_id: str, message_id: int) 
     try:
         kwargs = {k: data[k] for k in ("kind", "description", "touchpoints", "tags", "status")
                   if k in data}
+        kwargs["status"] = items_svc.backlog_if_untyped(
+            kwargs.get("status", "backlog"), kwargs.get("kind"))
         item = items_svc.create_item(
             db, title=data["title"], project_id=project, prd_id=prd_id, commit=False,
             reporter={"suggested_by": msg.author_label, "owner": msg.author_owner,

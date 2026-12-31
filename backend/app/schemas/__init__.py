@@ -735,7 +735,7 @@ class ItemCreate(BaseModel):
     #: GRPH-3108: what kind of decision the question asks for, and a short name for what it is about.
     question_kind: str | None = None
     subject: str | None = None
-    #: `feature` / `fix` / `chore` (GRPH-1358). Unset takes the service default — `fix` for a
+    #: `feature` / `fix` / `performance` / `chore` (GRPH-1358). Unset takes the service default — `fix` for a
     #: `bug`-tagged item, otherwise "" (not recorded).
     kind: str | None = None
     #: GRPH-1683. A fix's scope, severity and the PRD item it blocks.
@@ -863,7 +863,7 @@ class ItemOut(ORMModel):
     #: needs a value to bind to whether or not it has been touched.
     reach: str = "repo"
     fidelity: str = "low"
-    #: `feature` / `fix` / `chore`, or "" = not recorded (GRPH-1358). Read per item by the
+    #: `feature` / `fix` / `performance` / `chore`, or "" = not recorded (GRPH-1358). Read per item by the
     #: release script; an empty value means nobody said, not "not a feature".
     kind: str = ""
     created_at: datetime
