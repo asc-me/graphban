@@ -2586,9 +2586,12 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     marked ready, rebased, merged and closed with the installation holder's token through
     `gitlab_remote`, and `gh` is never asked; nothing else differs.
 
-    `hold` is asked once a PR is found OPEN, before anything touches it (GRPH-3529). It
-    returns None to go on, or `(check, reason)` to leave the PR as it is. A PR somebody else
-    merged is read and recorded without asking.
+    `hold` is asked once a PR is found OPEN, before anything touches it, and again
+    immediately before each forge merge: the `--auto` write and the plain retry when
+    auto-merge is disallowed (GRPH-3529). It returns None to go on, or `(check, reason)`
+    to leave the PR as it is. A PR somebody else merged is read and recorded without
+    asking. The callback stays a callback: a sibling lookup's reason is a separate value,
+    and writing it over `hold` drops the policy on a hit.
 
     Never raises and never fails a wave. Every path returns a `Merged` that says what it did,
     and names the release ref it used.
@@ -2610,6 +2613,22 @@ def held_merge(item_id: str, selector: str, url: str, held: tuple[str, str],
     check, reason = held
     return Merged(item=item_id, selector=selector, url=url, pending=True, reason=reason,
                   checked=tuple(checked) + (check,))
+
+
+def _ask_hold(hold, item_id: str, selector: str, url: str,
+              checked: list[str]) -> Merged | None:
+    """What `hold` says now, or None to go on (GRPH-3529).
+
+    Only a callable is a policy. The sibling lookup returns a reason string from the same
+    slot; treating that string as the callback dropped the policy whenever a sibling hit
+    (the reason is "" on a hit, which then read as "nothing is holding the merge").
+    """
+    if not callable(hold):
+        return None
+    held = hold()
+    if not held:
+        return None
+    return held_merge(item_id, selector, url, held, checked)
 
 
 def close_after_merge(repo: Path, got: "Merged") -> "Merged":
@@ -2712,12 +2731,14 @@ def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed:
     so it cannot loop (GRPH-1219)."""
     url = str(pr.get("url") or "")
     head = str(pr.get("headRefOid") or "")
-    sibling, hold, rereview = _sibling_at(repo, item_id, selector, url, head, reviewed, siblings)
+    # `why` is the lookup's reason. It must stay off `hold`: that parameter is the policy
+    # callback, and "" on a hit used to replace it, so the sibling merged with the box off.
+    sibling, why, rereview = _sibling_at(repo, item_id, selector, url, head, reviewed, siblings)
     if not sibling:
         if miss is not None:
             return miss
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
-                      rereview=rereview, reason=hold)
+                      rereview=rereview, reason=why)
     got = _merge(repo, item_id, sibling, reviewed=reviewed, green=green, paths=paths,
                  covering=covering, local_full=local_full, red=red,
                  release=release, scans=scans, method=method, hold=hold)
@@ -2943,10 +2964,11 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     checked.append("same-repo")
 
     # GRPH-3529. Asked here, before a push, a rebase, a bounce or the merge itself, and on
-    # every attempt.
-    held = hold() if hold else None
-    if held:
-        return held_merge(item_id, selector, url, held, checked)
+    # every attempt. Asked again at the forge write below: this read is before the checks,
+    # and a box unticked while those run must still stop the write.
+    stopped = _ask_hold(hold, item_id, selector, url, checked)
+    if stopped is not None:
+        return stopped
 
     # THE CHECK THIS EXISTS FOR. Commit against commit, never branch against branch: a push
     # after review keeps the branch name and changes the head, and a comparison on names
@@ -3207,6 +3229,11 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # GRPH-2008: pinned to the head checked above. Without it a push between that check and
     # this call merges a head the sign-off does not cover; with it `gh` refuses instead.
     pin = ["--match-head-commit", head] if head else []
+    # GRPH-3529. The read above is before the checks. This one is the forge write: a box
+    # unticked while alembic, a renumber or CI was being read still stops the merge.
+    stopped = _ask_hold(hold, item_id, selector, url, checked)
+    if stopped is not None:
+        return stopped
     try:
         if lab:
             # The same pin as `--match-head-commit`: GitLab's `sha`. The request is CLEAN
@@ -3236,7 +3263,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             # GitHub does not see the PR as mergeable this instant. That is a setting, not a
             # defect in the item: ask once more as a plain merge, still pinned to the
             # reviewed head, and if the forge is not ready either, hold for a later tick.
-            return _merge_without_auto(repo, item_id, selector, url, method, pin, checked)
+            return _merge_without_auto(
+                repo, item_id, selector, url, method, pin, checked, hold=hold)
         said = tail[-1][:200] if tail else done.returncode
         return Merged(item=item_id, selector=selector, url=url, skipped=True,
                       checked=tuple(checked),
@@ -3273,23 +3301,29 @@ def auto_merge_not_allowed(text: str) -> bool:
 
 
 def _merge_without_auto(repo: Path, item_id: str, selector: str, url: str, method: str,
-                        pin: list[str], checked: list[str]) -> Merged:
+                        pin: list[str], checked: list[str], *, hold=None) -> Merged:
     """Merge with no `--auto`, pinned like the first try; a refusal is a hold (GRPH-3032).
 
     Neither `skipped` nor a leave-done marker: the item keeps its sign-off and no builder is
     handed a repository setting. The next tick asks again, and merges once the PR is ready.
     The forge's own words are not quoted into the reason, so none of them can read as a
     leave-done marker.
+
+    `hold` is asked again here, at this write. The read before `--auto` is not this write:
+    a box unticked while that call ran must still stop the plain retry (GRPH-3529).
     """
-    hold = ("the repository does not allow auto-merge, and the PR is not mergeable at once; "
-            "the merge is tried again on a later tick")
+    stopped = _ask_hold(hold, item_id, selector, url, checked)
+    if stopped is not None:
+        return stopped
+    again = ("the repository does not allow auto-merge, and the PR is not mergeable at once; "
+             "the merge is tried again on a later tick")
     try:
         _gh(repo, "pr", "merge", selector,
             f"--{method if method in MERGE_METHODS else 'squash'}", *pin, timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url,
                       checked=tuple(checked) + ("auto-merge=disallowed",),
-                      reason=f"{hold} (gh could not run: {exc})")
+                      reason=f"{again} (gh could not run: {exc})")
     after, _ = view(repo, selector)
     if after is not None and str(after.get("state") or "").upper() == "MERGED":
         commit = _merge_commit(after)
@@ -3297,7 +3331,7 @@ def _merge_without_auto(repo: Path, item_id: str, selector: str, url: str, metho
                       checked=tuple(checked) + ("auto-merge=disallowed", "merged"),
                       reason="" if commit else "merged, but gh reported no merge commit")
     return Merged(item=item_id, selector=selector, url=url,
-                  checked=tuple(checked) + ("auto-merge=disallowed",), reason=hold)
+                  checked=tuple(checked) + ("auto-merge=disallowed",), reason=again)
 
 
 # --- backport onto stable (GRPH-2622) -----------------------------------------------------------

@@ -1255,3 +1255,88 @@ def test_a_merge_a_person_made_is_recorded_with_the_box_off(tmp_path, monkeypatc
     assert "pr merge" not in forge.verbs()
     assert len(_receipts(ledger)) == 1
     assert watcher.recorded_merges(tmp_path) == []
+
+
+def test_a_closed_selection_does_not_merge_its_sibling_while_the_box_is_off(
+        tmp_path, monkeypatch):
+    """The selected PR is closed; the open sibling is at the signed-off commit. The box is
+    off. The sibling lookup's reason must not replace the hold callback — "" on a hit used
+    to, and the watcher then merged the sibling.
+
+    Sabotage: unpack `_sibling_at` back onto `hold` and pass that to `_merge` — PR_B merges.
+    """
+    import subprocess
+
+    from gbfleet import propose as propose_mod
+    from tests.test_merge_after_sign_off import _only_gh
+    from tests.test_propose import MOVED, PR_A, PR_B, REVIEWED, _Forges, _opened
+
+    _forge, ledger, run, logs = _box_rig(monkeypatch, box=[False])
+    forges = _Forges({PR_A: MOVED, PR_B: REVIEWED})
+    forges.prs[PR_A].pr["state"] = "CLOSED"
+    ledger.items["GRPH-1"]["pr"] = PR_A
+    ledger.items["GRPH-1"]["evidence"].append(_opened(9, "gb/new"))
+
+    def gh(argv, **kw):
+        if argv and argv[0] == "gh" and "api" in argv[1:4]:
+            return subprocess.CompletedProcess(argv, 1, "", "unavailable")
+        return forges(argv, **kw)
+
+    monkeypatch.setattr(propose_mod.subprocess, "run", _only_gh(gh))
+    run(tmp_path)
+    assert not any(c[1:3] == ["pr", "merge"] and c[3] == PR_B for c in forges.calls)
+    assert "pr merge" not in [" ".join(c[1:3]) for c in forges.calls]
+    assert not _receipts(ledger)
+    assert len(_left(logs)) == 1 and "GRPH-1" in _left(logs)[0]
+
+
+def test_the_box_unticked_during_the_alembic_check_is_read_again_before_the_merge(
+        tmp_path, monkeypatch):
+    """The box is on when the PR is found open, and off by the time the forge is written.
+    The only read used to sit before the checks, so the merge still went out.
+
+    Sabotage: drop the `_ask_hold` immediately before `pr merge` — the merge is issued.
+    """
+    from gbfleet import propose as propose_mod
+
+    box = [True]
+    forge, _ledger, run, logs = _box_rig(monkeypatch, box=box)
+
+    def heads(*_a, **_k):
+        box[0] = False
+        return []
+
+    monkeypatch.setattr(propose_mod, "merged_alembic_heads", heads)
+    run(tmp_path)
+    assert "pr merge" not in forge.verbs()
+    assert len(_left(logs)) == 1 and "GRPH-1" in _left(logs)[0]
+    assert watcher.recorded_merges(tmp_path) == ["GRPH-1"]
+
+
+def test_the_box_unticked_while_auto_merge_is_refused_stops_the_plain_retry(
+        tmp_path, monkeypatch):
+    """`--auto` is refused, and the box goes off during that call. The plain `pr merge`
+    is another forge write and reads the box again.
+
+    Sabotage: call `_merge_without_auto` without `hold` — the retry is issued.
+    """
+    from gbfleet import propose as propose_mod
+    from tests.test_merge_after_sign_off import _only_gh
+
+    box = [True]
+    forge, _ledger, run, logs = _box_rig(monkeypatch, box=box)
+    forge.auto_allowed = False
+    forge.ready_now = False
+    routed = _only_gh(forge)
+
+    def run_gh(argv, **kw):
+        out = routed(argv, **kw)
+        if argv and argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv:
+            box[0] = False
+        return out
+
+    monkeypatch.setattr(propose_mod.subprocess, "run", run_gh)
+    run(tmp_path)
+    plain = [c for c in forge.calls if c[1:3] == ["pr", "merge"] and "--auto" not in c]
+    assert plain == []
+    assert len(_left(logs)) == 1 and "GRPH-1" in _left(logs)[0]
