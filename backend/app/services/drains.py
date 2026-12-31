@@ -2152,17 +2152,26 @@ def record_cycle(db: Session, *, project_id: str, drain_ref: str, host: str,
     return _cycle_payload(row, drain)
 
 
-def list_cycles(db: Session, project_id: str) -> dict:
+def list_cycles(db: Session, project_id: str, prd_id: str | None = None) -> dict:
     """Every finished cycle on this project's drains. `governed` is true because this looked.
 
     An empty `cycles` list is "nothing has been recorded", not a clean pass. The caller
     (`promote`) says which check that fails.
+
+    `prd_id` (the caller is a key limited to that PRD) reads only the drain holding it, and
+    `scoped_to_prd` then says so: the list is that drain's, not the whole project's.
     """
-    drains = db.scalars(select(Drain).where(Drain.project_id == project_id)
-                        .options(selectinload(Drain.cycles))).all()
+    query = select(Drain).where(Drain.project_id == project_id)
+    if prd_id:
+        query = query.where(Drain.id.in_(
+            select(DrainScope.drain_id).where(DrainScope.prd_id == prd_id)))
+    drains = db.scalars(query.options(selectinload(Drain.cycles))).all()
     rows = [_cycle_payload(cycle, drain) for drain in drains for cycle in drain.cycles]
     rows.sort(key=lambda row: row["finished_at"] or "")
-    return {"governed": True, "cycles": rows, "project_id": project_id}
+    out = {"governed": True, "cycles": rows, "project_id": project_id}
+    if prd_id:
+        out["scoped_to_prd"] = prd_id
+    return out
 
 
 # ---- GitHub installation tokens (GRPH-2632, P134 "Tokens for drain hosts") -------------------
