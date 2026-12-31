@@ -225,6 +225,11 @@ class Project(Base):
     # what it holds hashes differently. Empty = never reported, which the console reads as
     # unavailable, so the first protocol 2 sync always reports.
     spec_held_digest: Mapped[str] = mapped_column(String, default="", server_default="")
+    # GRPH-P168 "The rule": does a review need a different API key than the build? `advise`
+    # (default, and every existing project) refuses nothing that was accepted before; `enforce`
+    # refuses a reviewer on the same key (or its renewed form) as any author of the item.
+    review_key_rule: Mapped[str] = mapped_column(
+        String, default="advise", server_default="advise", nullable=False)
     # The arbiter (GRPH-P153 "Starting the arbiter", GRPH-3110): may a `ruling-wanted` watcher
     # start an agent that recommends an answer to a question already handed to a person? Off
     # until a signed-in project owner or admin turns it on; an API key cannot

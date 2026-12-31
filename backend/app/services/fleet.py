@@ -2654,9 +2654,74 @@ def is_author(item: Item, agent_id: str | None) -> bool:
     return bool(agent_id) and agent_id in item_authors(item)
 
 
+REVIEW_KEY_ADVISE = "advise"
+REVIEW_KEY_ENFORCE = "enforce"
+REVIEW_KEY_RULE_LEVELS = (REVIEW_KEY_ADVISE, REVIEW_KEY_ENFORCE)
+
+#: What a refusal under the rule says (GRPH-P168 "A refusal names the rule").
+REVIEW_KEY_REFUSAL = (
+    "a review must run on a different API key than the build (this project's review-key "
+    "rule is at enforce). Get a review key: a drain mints one per reviewer, or ask the "
+    "project owner for a key that did not do the build")
+
+
+def review_key_rule(db: Session, project_id: str | None) -> str:
+    """The project's review-key level. No stored value, or an unknown one, is `advise`:
+    nothing is refused that was accepted before."""
+    from app.models import Project
+
+    project = db.get(Project, project_id) if project_id else None
+    level = getattr(project, "review_key_rule", None)
+    return level if level in REVIEW_KEY_RULE_LEVELS else REVIEW_KEY_ADVISE
+
+
+def key_lineage(db: Session, key_id: str | None) -> set[str]:
+    """`key_id` and every key it was renewed into or from (`successor_id`, both directions)."""
+    from app.models import ApiKey
+
+    if not key_id:
+        return set()
+    seen: set[str] = set()
+    todo = [key_id]
+    while todo:
+        kid = todo.pop()
+        if kid in seen:
+            continue
+        seen.add(kid)
+        key = db.get(ApiKey, kid)
+        if key is not None and key.successor_id:
+            todo.append(key.successor_id)
+        todo.extend(db.scalars(select(ApiKey.id).where(ApiKey.successor_id == kid)).all())
+    return seen
+
+
+def _author_key_ids(db: Session, author: str) -> set[str]:
+    if is_credential(author):
+        return credential_key_ids(db, author)
+    agent = db.get(Agent, author)
+    return {agent.api_key_id} if agent is not None and agent.api_key_id else set()
+
+
+def shares_author_key(db: Session, key_id: str | None, item: Item) -> str | None:
+    """The first author of `item` whose key is `key_id` or its renewed form, else None."""
+    if not key_id:
+        return None
+    mine = key_lineage(db, key_id)
+    for author in item_authors(item):
+        if any(key_lineage(db, k) & mine for k in _author_key_ids(db, author)):
+            return author
+    return None
+
+
 def dependent_author(db: Session, reviewer: Agent, item: Item) -> str | None:
     """The first author of `item` this reviewer is NOT independent of; None when it is
-    independent of all of them. `independent_of_built_by`, asked once per author."""
+    independent of all of them. `independent_of_built_by`, asked once per author.
+
+    At `enforce` (GRPH-P168) a reviewer on the same key as an author is not independent,
+    whatever seats either holds, and a renewed key counts as the same key."""
+    if review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE:
+        if (same := shares_author_key(db, reviewer.api_key_id, item)) is not None:
+            return same
     for author in item_authors(item):
         if author == reviewer.id or not independent_of_built_by(db, reviewer, author):
             return author
@@ -2714,6 +2779,9 @@ def _dependent_author(db: Session, item: Item, agent_id: str, *, api_key=None) -
     key_id = getattr(api_key, "id", None)
     if not key_id:
         return None
+    if review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE:
+        if (same := shares_author_key(db, key_id, item)) is not None:
+            return same
     for name in item_authors(item):
         # A `key:` author (GRPH-848): the bare caller usually IS that string and was caught
         # above, but a renamed key stamps a different name for the same credential, so the
@@ -3215,7 +3283,9 @@ def review_withholding(db: Session, it: Item, *, agent_id: str, me: Agent | None
         whose = "its builder" if dep == it.built_by else "a requester of its review,"
         return WITHHELD_NOT_INDEPENDENT, (
             f"you are not independent of {whose} {dep}: "
-            "same credential and session, or one call tree")
+            "same credential and session, or one call tree"
+            + (f". {REVIEW_KEY_REFUSAL}"
+               if review_key_rule(db, it.project_id) == REVIEW_KEY_ENFORCE else ""))
     # GRPH-754: and its branch is actually READABLE. An item goes to `review` when the child
     # says so, but the branch is published when its supervisor reaps it a few seconds later —
     # and a reviewer handed the item inside that window fetches a 404 and bounces work that is
@@ -5393,6 +5463,8 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             f"credential and one session — so signing off {item.key} would be self-review "
             "with extra steps. Redeem your own enrolment seat at register_agent, or declare "
             "a distinct capabilities.instance, or use a per-role credential"
+            + (f". {REVIEW_KEY_REFUSAL}"
+               if review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE else "")
         )
     # GRPH-3051. An outside review whose pull request moved on during the review: the verdict
     # is saved on the item, nothing is posted, and the item waits for a review of the new head.
