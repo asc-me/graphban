@@ -1037,7 +1037,7 @@ def test_gbagent_instruction_changes_run_the_budget_test(path):
     step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "filter")
     assert path in yaml.safe_load(step["with"]["filters"])["instructions"]
     assert jobs["changes"]["outputs"]["instructions"] == (
-        "${{ steps.filter.outputs.instructions == 'true' || steps.push_base.outputs.all == 'true' }}")
+        "${{ inputs.trial == true || steps.filter.outputs.instructions == 'true' || steps.push_base.outputs.all == 'true' }}")
     job = jobs["fleet-instructions"]
     assert "needs.changes.outputs.instructions == 'true'" in job["if"]
     test_file = "tests/test_gbagent_project_instructions.py"
@@ -1711,6 +1711,32 @@ def test_a_runner_unit_that_cannot_be_read_is_said_so(cgroup, unit, says, tmp_pa
 @pytest.mark.parametrize("out", [_QUIET_KERNEL, "-- No entries --\n"])
 def test_a_red_job_on_a_host_with_no_oom_prints_nothing_extra(out, tmp_path):
     assert _run_oom_step("backend-postgres", tmp_path, out=out) == ""
+
+
+def test_group_trial_calls_ci_and_does_not_copy_the_suites():
+    """GRPH-3612. The drain dispatches group-trial.yml; the suites stay in ci.yml."""
+    trial = yaml.safe_load((REPO / ".github" / "workflows" / "group-trial.yml").read_text())
+    on = trial[True]
+    assert "workflow_dispatch" in on
+    inputs = on["workflow_dispatch"]["inputs"]
+    assert "base_sha" in inputs and "heads" in inputs
+    jobs = trial["jobs"]
+    assert jobs["suites"]["uses"] == "./.github/workflows/ci.yml"
+    assert jobs["suites"]["with"]["trial"] is True
+    text = (REPO / ".github" / "workflows" / "group-trial.yml").read_text()
+    for copied in ("pytest", "pnpm test", "backend-sqlite", "attest_ci"):
+        assert copied not in text, copied
+    ci = _workflow()
+    call = _trigger(WORKFLOW)["workflow_call"]["inputs"]
+    assert "trial" in call and "checkout_sha" in call
+    gate = yaml.safe_dump(ci["jobs"]["ci"])
+    assert "inputs.trial" in gate
+    assert "attest_ci.py" in gate
+
+
+def test_a_trial_run_does_not_share_main_concurrency():
+    group = _workflow()["concurrency"]["group"]
+    assert "inputs.trial" in group and "trial-" in group
 
 
 @pytest.mark.parametrize("err, code", [(_NO_ACCESS, 0), ("No journal files were opened.\n", 1)])

@@ -3897,9 +3897,14 @@ def advance_stable_backport(repo, item, *, green, main_commit: str = "", hold=No
 # or record suite_green. A failure or a hang here must not delay the drain.
 # ---------------------------------------------------------------------------------------------
 
-#: Off switch. `0`, `false`, `off` or `no` skip the trial. Any other value, including unset,
-#: leaves it on.
+#: Off until a person turns it on for one drain. `1`, `true`, `on` or `yes` enable it.
 GROUP_TRIAL_ENV = "GB_GROUP_TRIAL"
+
+#: Workflow the drain dispatches. It merges on the runner and calls ci.yml.
+GROUP_TRIAL_WORKFLOW = "group-trial.yml"
+
+#: How many in-progress runs one spare-runner read may open for queued jobs.
+_TRIAL_JOB_READ_CAP = 8
 
 #: In-flight trial threads, keyed by repository. The cycle never joins them.
 _TRIAL_RUNNING: dict[str, threading.Thread] = {}
@@ -3907,8 +3912,8 @@ _TRIAL_LOCK = threading.Lock()
 
 
 def group_trial_enabled() -> bool:
-    raw = str(os.environ.get(GROUP_TRIAL_ENV, "1")).strip().lower()
-    return raw not in {"0", "false", "off", "no"}
+    raw = str(os.environ.get(GROUP_TRIAL_ENV, "")).strip().lower()
+    return raw in {"1", "true", "on", "yes"}
 
 
 def group_trial_path(repo: Path | str, state: Path | str | None = None) -> Path:
@@ -3923,15 +3928,16 @@ def load_group_trial(path: Path) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"cycles": 0, "main_moved": 0, "results": [], "ungrouped": {},
-                "truncated": False, "report": None}
+                "truncated": False, "report": None, "tested": []}
     if not isinstance(data, dict):
         return {"cycles": 0, "main_moved": 0, "results": [], "ungrouped": {},
-                "truncated": False, "report": None}
+                "truncated": False, "report": None, "tested": []}
     data.setdefault("cycles", 0)
     data.setdefault("main_moved", 0)
     data.setdefault("results", [])
     data.setdefault("ungrouped", {})
     data.setdefault("truncated", False)
+    data.setdefault("tested", [])
     return data
 
 
@@ -3942,23 +3948,110 @@ def save_group_trial(path: Path, data: dict) -> None:
     tmp.replace(path)
 
 
-def required_check_waiting(repo: Path | str) -> bool | None:
-    """True when a GitHub Actions run is queued, False when none is, None when unread.
-
-    A required check waiting for a runner shows as queued. An unread answer is not
-    "nothing waiting"."""
+def _gh_json(repo: Path | str, *args: str, timeout: float = 8.0):
+    """A `gh` call parsed as JSON, or None when the answer cannot be read."""
     try:
         from . import propose
-        done = propose._gh(repo, "run", "list", "--status", "queued", "--limit", "20",
-                           "--json", "databaseId,status,name", timeout=8.0)
+        done = propose._gh(Path(repo), *args, timeout=timeout)
         if done.returncode != 0:
             return None
-        runs = json.loads(done.stdout or "[]")
+        return json.loads(done.stdout or "null")
     except (OSError, ValueError, subprocess.SubprocessError, TypeError):
         return None
-    if not isinstance(runs, list):
+
+
+def _origin_slug(repo: Path | str) -> str:
+    url = _git_out(repo, "remote", "get-url", "origin")
+    if not url:
+        return ""
+    text = url.strip()
+    if text.endswith(".git"):
+        text = text[:-4]
+    if text.startswith("git@") and ":" in text:
+        return text.split(":", 1)[1]
+    marker = "github.com/"
+    if marker in text:
+        return text.split(marker, 1)[1].strip("/")
+    return ""
+
+
+def queued_job_count(repo: Path | str) -> int | None:
+    """Queued Actions jobs, including jobs still queued inside an in-progress run.
+
+    `gh run list --status queued` misses that second case. None when the count cannot
+    be read, or when more in-progress runs exist than one cycle may open."""
+    slug = _origin_slug(repo)
+    if not slug:
         return None
-    return bool(runs)
+    queued = _gh_json(repo, "api", f"repos/{slug}/actions/runs?status=queued&per_page=20")
+    running = _gh_json(repo, "api", f"repos/{slug}/actions/runs?status=in_progress&per_page=20")
+    if not isinstance(queued, dict) or not isinstance(running, dict):
+        return None
+    q_runs = queued.get("workflow_runs")
+    r_runs = running.get("workflow_runs")
+    if not isinstance(q_runs, list) or not isinstance(r_runs, list):
+        return None
+    if len(r_runs) > _TRIAL_JOB_READ_CAP or len(q_runs) > _TRIAL_JOB_READ_CAP:
+        return None
+    count = 0
+    for run in q_runs:
+        if not isinstance(run, dict) or not run.get("id"):
+            return None
+        jobs = _gh_json(repo, "api", f"repos/{slug}/actions/runs/{run['id']}/jobs?per_page=100")
+        if not isinstance(jobs, dict) or not isinstance(jobs.get("jobs"), list):
+            # A queued run whose jobs are not listed yet is still waiting work.
+            count += 1
+            continue
+        waiting = [j for j in jobs["jobs"] if isinstance(j, dict)
+                   and str(j.get("status") or "") in {"queued", "waiting", "pending"}]
+        count += len(waiting) if waiting else 1
+    for run in r_runs:
+        if not isinstance(run, dict) or not run.get("id"):
+            return None
+        jobs = _gh_json(repo, "api", f"repos/{slug}/actions/runs/{run['id']}/jobs?per_page=100")
+        if not isinstance(jobs, dict) or not isinstance(jobs.get("jobs"), list):
+            return None
+        count += sum(1 for j in jobs["jobs"] if isinstance(j, dict)
+                     and str(j.get("status") or "") in {"queued", "waiting", "pending"})
+    return count
+
+
+def _runner_payload(repo: Path | str, slug: str) -> dict | None:
+    payload = _gh_json(repo, "api", f"repos/{slug}/actions/runners?per_page=100")
+    if isinstance(payload, dict) and isinstance(payload.get("runners"), list) and payload["runners"]:
+        return payload
+    owner = slug.split("/", 1)[0]
+    org = _gh_json(repo, "api", f"orgs/{owner}/actions/runners?per_page=100")
+    if isinstance(org, dict) and isinstance(org.get("runners"), list):
+        return org
+    if isinstance(payload, dict) and isinstance(payload.get("runners"), list):
+        return payload
+    return None
+
+
+def idle_online_runners(repo: Path | str) -> int | None:
+    """Online runners that are not busy. None when the pool cannot be read."""
+    slug = _origin_slug(repo)
+    if not slug:
+        return None
+    payload = _runner_payload(repo, slug)
+    if payload is None:
+        return None
+    idle = 0
+    for runner in payload["runners"]:
+        if not isinstance(runner, dict):
+            return None
+        if str(runner.get("status") or "") == "online" and runner.get("busy") is False:
+            idle += 1
+    return idle
+
+
+def required_check_waiting(repo: Path | str) -> bool | None:
+    """True when a required job is queued, False when none is, None when unread."""
+    queued = queued_job_count(repo)
+    if queued is None:
+        return None
+    return queued > 0
 
 
 def _git_out(repo: Path | str, *args: str) -> str:
@@ -3981,15 +4074,43 @@ def _row_head(repo: Path | str, row: dict) -> str:
 
 
 def _row_paths(repo: Path | str, base: str, head: str, row: dict) -> tuple[str, ...] | None:
-    named = tuple(str(p) for p in (row.get("touchpoints") or []) if str(p).strip())
-    if named:
-        return named
+    """Changed files from the real diff. Declared touchpoints are not the diff."""
+    del row
     if not head or not base:
         return None
-    diff = _git_out(repo, "diff", "--name-only", f"{base}...{head}")
-    if not diff and _git_out(repo, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}"):
-        return ()
-    return tuple(p for p in diff.splitlines() if p.strip()) if diff else None
+    try:
+        done = subprocess.run(
+            ["git", "diff", "--name-only", f"{base}...{head}"],
+            cwd=str(repo), capture_output=True, text=True)
+    except OSError:
+        return None
+    if done.returncode != 0:
+        return None
+    return tuple(p for p in done.stdout.splitlines() if p.strip())
+
+
+def _row_depends(row: dict) -> tuple[str, ...] | None:
+    """The item's dependency links. None means unknown, and unknown is excluded."""
+    if "depends_on" in row:
+        raw = row.get("depends_on")
+        if raw is None:
+            return None
+        if isinstance(raw, (list, tuple)):
+            return tuple(str(x) for x in raw if str(x).strip())
+        return None
+    links = row.get("links")
+    if not isinstance(links, list):
+        return None
+    item = str(row.get("id") or "")
+    deps = []
+    for link in links:
+        if not isinstance(link, dict) or str(link.get("type") or "") != "dependency":
+            continue
+        if str(link.get("a") or "") == item:
+            far = str(link.get("b") or "").strip()
+            if far:
+                deps.append(far)
+    return tuple(deps)
 
 
 def _already_on_base(repo: Path | str, base: str, head: str) -> bool:
@@ -4004,34 +4125,109 @@ def _already_on_base(repo: Path | str, base: str, head: str) -> bool:
     return done.returncode == 0
 
 
-def _suite_verify(repo: Path | str, timeout: float = 1800.0):
-    """Run this repository's full suite on a dangling group commit.
+def _replay_members(repo: Path | str, commit: str) -> tuple[str, tuple[str, ...]] | None:
+    """Base sha and member heads encoded in a local `replay_group` commit."""
+    heads: list[str] = []
+    current = commit
+    for _ in range(8):
+        subject = _git_out(repo, "log", "-1", "--format=%s", current)
+        if subject != "gbfleet shadow replay (no ref)":
+            break
+        parents = _git_out(repo, "rev-parse", f"{current}^@").split()
+        if len(parents) != 2:
+            return None
+        heads.append(parents[1])
+        current = parents[0]
+    if not heads or not current:
+        return None
+    return current, tuple(reversed(heads))
 
-    Uses the drain host's `backend/.venv` when present, because a fresh shadow checkout
-    has none. A missing interpreter or command is "could not verify", not a failure."""
+
+def _dispatch_ref(repo: Path | str) -> str:
+    ref = _git_out(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    prefix = "refs/remotes/origin/"
+    if ref.startswith(prefix):
+        return ref[len(prefix):]
+    return "main"
+
+
+def _map_trial_conclusion(conclusion: str) -> bool | None:
+    if conclusion == "success":
+        return True
+    if conclusion == "failure":
+        return False
+    return None
+
+
+def _suite_verify(repo: Path | str, timeout: float = 1800.0, *,
+                  poll: float = 15.0, sleep=time.sleep):
+    """Dispatch `group-trial.yml` for the replayed group. Never runs a suite here.
+
+    The workflow merges `base_sha` and `heads` on the runner and calls `ci.yml`.
+    Passed is True, failed is False, and cancelled, timed out, or unread is None.
+    If a required job starts waiting while the run is in flight, the run is cancelled."""
     root = Path(repo)
-    py = root / "backend" / ".venv" / "bin" / "python"
-    fleet_py = root / "fleet" / ".venv" / "bin" / "python"
+    state = {"conclusion": "", "run_id": "", "cancelled_for_required": False,
+             "base_sha": "", "heads": ()}
 
     def verify(commit: str):
-        argv: list[str]
-        cwd_rel = ""
-        if py.is_file():
-            argv = [str(py), "-m", "pytest", "-q"]
-            cwd_rel = "backend"
-        elif fleet_py.is_file():
-            argv = [str(fleet_py), "-m", "pytest", "-q"]
-            cwd_rel = "fleet"
-        else:
+        members = _replay_members(root, commit)
+        if members is None:
+            state["conclusion"] = "unread"
             return None
-        from . import worktree as wt
-        # verify_in_checkout runs at the checkout root; point it at the suite cwd.
-        if cwd_rel:
-            quoted = " ".join(argv)
-            wrapped = ["sh", "-c", f"cd {cwd_rel} && exec {quoted}"]
-            return wt.verify_in_checkout(root, commit, wrapped, timeout=timeout)
-        return wt.verify_in_checkout(root, commit, argv, timeout=timeout)
+        base_sha, heads = members
+        state["base_sha"] = base_sha
+        state["heads"] = heads
+        nonce = f"{base_sha[:12]}-{heads[0][:12]}-{int(time.time())}"
+        from . import propose
+        dispatched = propose._gh(
+            root, "workflow", "run", GROUP_TRIAL_WORKFLOW,
+            "--ref", _dispatch_ref(root),
+            "-f", f"base_sha={base_sha}",
+            "-f", f"heads={','.join(heads)}",
+            "-f", f"nonce={nonce}",
+            timeout=30.0)
+        if dispatched.returncode != 0:
+            state["conclusion"] = "unread"
+            return None
+        deadline = time.monotonic() + timeout
+        run_id = ""
+        last_wait_check = 0.0
+        while time.monotonic() < deadline:
+            if not run_id:
+                listed = _gh_json(
+                    root, "run", "list", "--workflow", GROUP_TRIAL_WORKFLOW,
+                    "--limit", "10", "--json", "databaseId,displayTitle,status,conclusion")
+                if isinstance(listed, list):
+                    for row in listed:
+                        if isinstance(row, dict) and nonce in str(row.get("displayTitle") or ""):
+                            run_id = str(row.get("databaseId") or "")
+                            state["run_id"] = run_id
+                            break
+            if run_id:
+                now_mono = time.monotonic()
+                # Queued-job reads are several GitHub calls; do not spend them every poll.
+                if now_mono - last_wait_check >= max(poll, 30.0) or last_wait_check == 0.0:
+                    last_wait_check = now_mono
+                    waiting = required_check_waiting(root)
+                    if waiting is True:
+                        propose._gh(root, "run", "cancel", run_id, timeout=15.0)
+                        state["cancelled_for_required"] = True
+                        state["conclusion"] = "cancelled"
+                        return None
+                viewed = _gh_json(root, "run", "view", run_id, "--json",
+                                  "status,conclusion")
+                if isinstance(viewed, dict) and str(viewed.get("status") or "") == "completed":
+                    conclusion = str(viewed.get("conclusion") or "")
+                    state["conclusion"] = conclusion or "unread"
+                    return _map_trial_conclusion(conclusion)
+            sleep(poll)
+        if run_id:
+            propose._gh(root, "run", "cancel", run_id, timeout=15.0)
+        state["conclusion"] = "timed_out"
+        return None
 
+    verify.state = state  # type: ignore[attr-defined]
     return verify
 
 
@@ -4044,8 +4240,16 @@ def _trial_inputs(repo: Path | str, base: str, rows: list[dict]) -> list:
         if not item or not head or _already_on_base(repo, base, head):
             continue
         paths = _row_paths(repo, base, head, row)
-        out.append(ShadowInput(item, head, paths, ()))
+        out.append(ShadowInput(item, head, paths, _row_depends(row)))
     return out
+
+
+def _tested_key(base: str, heads: list[str] | tuple[str, ...]) -> str:
+    return base + " " + " ".join(sorted(heads))
+
+
+def _resolve_base(repo: Path | str, base: str) -> str:
+    return _git_out(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
 
 
 def _drain_scopes(drain) -> list[dict] | None:
@@ -4081,6 +4285,11 @@ def trial_cycle(
     if not base:
         report["skipped"] = "no base"
         return report
+    resolved = _resolve_base(repo, base)
+    if not resolved:
+        report["skipped"] = "no base"
+        return report
+    base = resolved
 
     path = group_trial_path(repo, state)
     stored = load_group_trial(path)
@@ -4109,11 +4318,16 @@ def trial_cycle(
         inputs, merges_cleanly=lambda heads: group_merges_cleanly(repo, base, heads))
     stored["ungrouped"] = dict(plan.get("ungrouped") or {})
     report["ungrouped"] = stored["ungrouped"]
-    groups = list(plan.get("groups") or []) + list(plan.get("shared_groups") or [])
-    report["groups"] = [[m.item for m in g] for g in groups]
+    planned = list(plan.get("groups") or []) + list(plan.get("shared_groups") or [])
+    report["groups"] = [[m.item for m in g] for g in planned]
+    tested = set(stored.get("tested") or [])
+    groups = [g for g in planned if _tested_key(base, [m.head for m in g]) not in tested]
 
     waiting = required_check_waiting(repo) if required_waiting is None else required_waiting
-    runners = 1 if free_runners is None and waiting is False else free_runners
+    if free_runners is None:
+        runners = idle_online_runners(repo)
+    else:
+        runners = free_runners
     may = scheduler.trial_may_start(
         required_waiting=waiting, free_runners=runners if runners is not None else 0,
         required_demand=0, max_runs=1)
@@ -4127,9 +4341,11 @@ def trial_cycle(
         return report
     if not groups or may < 1:
         if not groups:
-            report["skipped"] = "no group"
+            report["skipped"] = "already tested" if planned else "no group"
         elif waiting is not False:
             report["skipped"] = "required check waiting"
+        elif runners is None:
+            report["skipped"] = "runners unread"
         else:
             report["skipped"] = "no spare runner"
         stored["report"] = scheduler.trial_report(
@@ -4160,6 +4376,12 @@ def trial_cycle(
                 now=now)
             if out.get("outcome") == "stale" and "main" in (out.get("moved") or []):
                 stored["main_moved"] = int(stored.get("main_moved") or 0) + 1
+            checker_state = getattr(checker, "state", None)
+            if isinstance(checker_state, dict) and checker_state.get("cancelled_for_required"):
+                out["cancelled_for_required"] = True
+                stored["cancelled_for_required"] = int(stored.get("cancelled_for_required") or 0) + 1
+            if out.get("outcome") in {"passed", "failed"}:
+                stored.setdefault("tested", []).append(_tested_key(base, [m.head for m in group]))
             stored.setdefault("results", []).append(out)
             stored["report"] = scheduler.trial_report(
                 stored.get("results") or [], plan, shared=shared,

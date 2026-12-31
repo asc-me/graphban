@@ -309,18 +309,31 @@ The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`,
 
 ### Grouped full-run trial (GRPH-3612)
 
-Each `--prd`, `--line` and `--drain` cycle may try one group of signed-off open pull
-requests: combine them on current main, run the full suite once on that tree, and split a
-failing group. The trial never merges, approves, or records `suite_green`. A required check
-waiting for a runner, an unread runner answer, or `GB_GROUP_TRIAL=0` (also `false`, `off`,
-`no`) skips it. A fault or a hang in the trial is logged and the drain continues.
+The trial is off until a person turns it on for one drain with `GB_GROUP_TRIAL=1` (also
+`true`, `on`, `yes`). Each `--prd`, `--line` and `--drain` cycle may then try one group of
+signed-off open pull requests: dispatch `.github/workflows/group-trial.yml` with the base
+sha and the member heads. That workflow merges them on the runner and calls `ci.yml`, so
+the same suites run as on a pull request, with no attestation step. Nothing in the trial
+runs a test suite on the drain host. The trial never merges, approves, or records
+`suite_green`. A required job waiting for a runner, an unread queued-job or idle-runner
+count, a group already tested at this base and these heads, or the trial left off, skips
+it. If required work starts waiting while a trial run is in flight, the drain cancels that
+run and records it. A fault or a hang in the trial is logged and the drain continues.
+
+One trial run costs the same runner time as one full CI run of this repository: the
+backend SQLite and Postgres shards, the frontend, fleet, CLI, and Windows jobs. A failing
+group pays that again for each split member it isolates, up to the trial's run budget.
+Spare runners only: the drain counts queued jobs (including jobs still queued inside an
+in-progress run) and idle online runners, and starts nothing when either count cannot be
+read.
 
 Results persist in the drain state directory as `group-trial.json` (or
 `<repo-key>.group-trial.json` under the default state root). The file holds `results`,
-`ungrouped` (ready PRs that could not be grouped, with the reason), `truncated` (the
-signed-off read had more rows than one page), `main_moved`, `cycles`, and `report`
-(`group_sizes`, machine time, split time, failure rate, shared-file groups apart from the
-rest). Read that file after a run; a restart does not clear it.
+`tested` (each base and head set already run), `ungrouped` (ready PRs that could not be
+grouped, with the reason), `truncated` (the signed-off read had more rows than one page),
+`main_moved`, `cycles`, and `report` (`group_sizes`, machine time, split time, failure
+rate, shared-file groups apart from the rest). Read that file after a run; a restart does
+not clear it.
 
 **A server restart is waited out (GRPH-3024).** A refused or dropped connection, a name that
 does not resolve, or an HTTP 502, 503 or 504 is read as a server that is restarting. A standing

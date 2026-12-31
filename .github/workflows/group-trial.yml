@@ -1,0 +1,78 @@
+# GRPH-3612. The drain dispatches this with a base sha and the member heads.
+# The merge happens on the runner; the suites are ci.yml, called rather than copied.
+# Nothing here attests suite_green, and nothing here merges a pull request.
+name: Group trial
+
+run-name: group-trial ${{ inputs.nonce }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Base commit the group is merged onto
+        required: true
+        type: string
+      heads:
+        description: Member head SHAs, comma-separated, in merge order
+        required: true
+        type: string
+      nonce:
+        description: Drain-chosen id so the dispatch can be found again
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  merge:
+    name: Merge the group
+    runs-on: [self-hosted, graphban-ci]
+    outputs:
+      commit: ${{ steps.merge.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge base and heads
+        id: merge
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+          HEADS: ${{ inputs.heads }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_SHA"
+          IFS=',' read -r -a heads <<< "$HEADS"
+          for h in "${heads[@]}"; do
+            git fetch --no-tags origin "$h"
+          done
+          git checkout --detach "$BASE_SHA"
+          git config user.email "group-trial@graphban"
+          git config user.name "group-trial"
+          for h in "${heads[@]}"; do
+            git merge --no-ff --no-edit "$h"
+          done
+          commit=$(git rev-parse HEAD)
+          # Other jobs fetch this SHA; ci.yml itself never pushes (GRPH-1185).
+          git push origin "HEAD:refs/heads/trial/${GITHUB_RUN_ID}"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  suites:
+    name: CI suites
+    needs: merge
+    uses: ./.github/workflows/ci.yml
+    with:
+      trial: true
+      checkout_sha: ${{ needs.merge.outputs.commit }}
+
+  cleanup:
+    name: Drop the trial ref
+    needs: [merge, suites]
+    if: always() && needs.merge.result == 'success'
+    runs-on: [self-hosted, graphban-ci]
+    steps:
+      - name: Delete the trial branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/trial/${GITHUB_RUN_ID}" || true
