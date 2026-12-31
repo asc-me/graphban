@@ -23,7 +23,7 @@ import { ProjectChips } from "./ProjectChips";
 import { RoleCounts } from "./RoleCounts";
 import type { RoomsView } from "./Room";
 import { Rooms, type RoomReveal } from "./Rooms";
-import { SidePanel } from "./SidePanel";
+import { SidePanel, useSideTab } from "./SidePanel";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
 import { formatCount } from "@/lib/format";
@@ -274,6 +274,12 @@ export function LiveView() {
   const streamProject = allMode ? activeId : filterId;
   const { data: roomsFeed } = useLiveProjectFeed(streamProject || undefined, intervalMs, !paused && view !== "agents");
   const [ticket, setTicket] = React.useState<string | null>(null);
+  const { tab, selectTab } = useSideTab();
+  function showTicketStream(ticketId: string) {
+    setTicket(ticketId);
+    selectTab("stream");
+  }
+
   const [reveal, setReveal] = React.useState<RoomReveal | null>(null);
   const revealSeq = React.useRef(0);
   function showRoom(projectId: string, ticketId: string) {
@@ -470,7 +476,7 @@ export function LiveView() {
                     onSoloChange={setSoloId}
                     onHide={hideRoom}
                     onShow={unhideRoom}
-                    onTicket={setTicket}
+                    onTicket={showTicketStream}
                     reveal={reveal}
                   />
                 </div>
@@ -482,6 +488,8 @@ export function LiveView() {
                   trackerTo={trackerTo}
                   filterLabel={filterLabel}
                   projectId={allMode ? undefined : filterId}
+                  tab={tab}
+                  selectTab={selectTab}
                   ticket={ticket}
                   onClearTicket={() => setTicket(null)}
                   onShowRoom={showRoom}
