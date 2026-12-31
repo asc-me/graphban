@@ -1211,12 +1211,39 @@ def cmd_notes(repo: pathlib.Path, version: str | None, *,
     return 0
 
 
+def release_tag_family(version: str) -> str | None:
+    """`box`, `fleet`, or `cli` for a Graphban release tag. None: not one of those."""
+    raw = (version or "").strip()
+    if parse_box_version(raw) is not None:
+        return "box"
+    parsed = parse_package_tag(raw)
+    return parsed[0] if parsed else None
+
+
+def previous_release_tag(repo: pathlib.Path, version: str, *, git_run=None) -> str | None:
+    """Highest tag of the same family strictly before `version`. None: first of that family.
+
+    A fleet or CLI tag is not a box version, so `previous_tag` would see no predecessor
+    and the range would become the whole history (GRPH-3489). Unknown families raise
+    rather than sending every commit.
+    """
+    family = release_tag_family(version)
+    if family is None:
+        raise RuntimeError(
+            f"{version} is not a box, fleet or CLI release tag — not recording")
+    if family == "box":
+        run = git_run or git
+        return previous_tag(version, existing_tags(
+            repo, git_run=run, include_patches=named_patch(version)))
+    return previous_package_tag(repo, version, git_run=git_run)
+
+
 def release_commits(repo: pathlib.Path, version: str, sha: str, *, git_run=None) -> list[str]:
     """The commit ids in this release: everything reachable from `sha` that the previous
-    tag does not reach (all of it for the first). Raises RuntimeError when git cannot say."""
+    tag of the same family does not reach (all of it for the first). Raises RuntimeError
+    when git cannot say, or when `version` is not a box, fleet or CLI tag."""
     run = git_run or git
-    prev = previous_tag(version, existing_tags(repo, git_run=run,
-                                               include_patches=named_patch(version)))
+    prev = previous_release_tag(repo, version, git_run=run)
     spec = sha if prev is None else f"refs/tags/{prev}..{sha}"
     got = run(repo, "rev-list", spec, check=False)
     if got.returncode != 0:
@@ -1273,9 +1300,17 @@ def record_published(repo: pathlib.Path, version: str, sha: str, *, git_run=None
           file=sys.stderr)
 
 
+def record_step(tag: str) -> str:
+    """The manual Graphban record after a fleet or CLI tag is published."""
+    return (f"Record it with Graphban (manual — the PyPI workflow has no Graphban key): "
+            f"python3 scripts/graphban_release.py record {tag}")
+
+
 def cmd_record(repo: pathlib.Path, version: str, *, git_run=None, record=None) -> int:
     """Record an already published release (the rerun of a failed record)."""
     run = git_run or git
+    if release_tag_family(version) is None:
+        return _fail(f"{version} is not a box, fleet or CLI release tag — not recording")
     got = run(repo, "rev-parse", "--verify", f"refs/tags/{version}^{{commit}}", check=False)
     if got.returncode != 0:
         return _fail(f"no tag {version} here — git fetch --tags, then rerun")
@@ -2234,7 +2269,8 @@ def tag_step(version: str) -> str:
             f"head commit), not the merge commit: git tag fleet-v{version} <bump-head-sha> "
             f"&& git push origin fleet-v{version}. The merge commit also carries whatever "
             f"backend change merged after the CalVer stamp, which check-fleet-tag refuses; "
-            f"the bump head is what passed review.{promo}")
+            f"the bump head is what passed review.{promo} "
+            f"{record_step(f'fleet-v{version}')}")
 
 
 def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) -> int:
@@ -2293,6 +2329,7 @@ def cmd_cli_bump(repo: pathlib.Path, version: str) -> int:
     print()
     print(f"Commit, open a PR, merge to main, then: git tag cli-v{version} && "
           f"git push origin cli-v{version}")
+    print(record_step(f"cli-v{version}"))
     return 0
 
 
@@ -3911,7 +3948,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("next", help="print the next YYYY.MM.N")
 
     p_record = sub.add_parser(
-        "record", help="record an already published release with Graphban (rerun of a failed record)")
+        "record", help="record a published box, fleet or CLI release with Graphban")
     p_record.add_argument("version")
 
     p_patch = sub.add_parser(

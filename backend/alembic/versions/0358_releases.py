@@ -1,15 +1,15 @@
 """releases: one row per published release of a project (GRPH-3489).
 
-Revision ID: 0355
-Revises: 0354
+Revision ID: 0358
+Revises: 0357
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0355"
-down_revision: Union[str, None] = "0354"
+revision: str = "0358"
+down_revision: Union[str, None] = "0357"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
