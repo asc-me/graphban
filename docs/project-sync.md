@@ -272,3 +272,16 @@ row says nothing is sent whatever the switch says. `GET /api/sync/projects` retu
 `share_details_unconfirmed` on each project: sharing is off here but `reported_detail_sharing`
 is still `on`, so the console has not confirmed deleting. The row then shows that the server
 tries again on each sync; a project that never shared reads `false`.
+
+## Model, harness and who asked (GRPH-3441)
+
+Behind the `triage_facts` gate (`project_sync_lifecycle.triage_facts_on`) and `holders_on`,
+`held_by` also carries `model` and `harness` from the holder's declared capabilities, and an
+item with an open decision question carries `asked_by`: `{kind: "agent", label, model?,
+harness?}`. `asked_by` is read from what was stored when the question was asked
+(`decision.asked_by`, `asker_model`, `asker_harness`); the asker's current model is never
+looked up, so an asker that changed model or was removed keeps the stored one. The vendor never
+stands in for either; an unknown value is left out, never sent empty. The label is the agent's
+shortened label, or `agent` when the row is gone; no agent id, seat id, key name or email is
+sent. An answered question carries no `asked_by`. At summaries, or without the capability, none
+of the three keys goes out.
