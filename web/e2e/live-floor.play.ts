@@ -793,6 +793,82 @@ test("PRD lanes: neighbouring stage tickets do not overlap at a 380px room (GRPH
   expect(result.neighbouring).toBeGreaterThan(0);
 });
 
+test("PRD lanes draw the grid, a dashed belt per lane and seven dashed column lines at 380px and full width (GRPH-3521)", async ({ page }) => {
+  const measure = () =>
+    page.evaluate(() => {
+      const hits = (a: DOMRect, b: DOMRect) =>
+        a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const problems: string[] = [];
+      let lanes = 0;
+      for (const root of document.querySelectorAll<HTMLElement>('[data-testid="prd-lanes"]')) {
+        if (!root.className.includes("live-floor-grid")) problems.push("lanes are off the floor grid");
+        if (getComputedStyle(root).backgroundImage === "none") problems.push("grid background is not drawn");
+        const lines = [...root.querySelectorAll<HTMLElement>('[data-testid="lane-column-line"]')];
+        if (lines.length !== 7) problems.push(`${lines.length} column lines, expected 7`);
+        for (const line of lines) {
+          const r = line.getBoundingClientRect();
+          if (getComputedStyle(line).borderLeftStyle !== "dashed") problems.push("column line is not dashed");
+          if (r.height < 20) problems.push(`column line is ${r.height.toFixed(1)}px tall`);
+        }
+        for (const lane of root.querySelectorAll<HTMLElement>('[data-testid="room-prd"]')) {
+          lanes += 1;
+          const key = lane.getAttribute("data-prd") ?? "?";
+          const beltEl = lane.querySelector<HTMLElement>('[data-testid="lane-belt"]');
+          if (!beltEl) {
+            problems.push(`${key}: no lane belt`);
+            continue;
+          }
+          const belt = beltEl.getBoundingClientRect();
+          if (getComputedStyle(beltEl).borderTopStyle !== "dashed") problems.push(`${key}: lane belt is not dashed`);
+          if (belt.width < 20 || belt.height < 1) problems.push(`${key}: lane belt is not drawn`);
+          for (const pill of lane.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+            const walker = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT);
+            let node: Node | null;
+            while ((node = walker.nextNode())) {
+              const parent = node.parentElement;
+              if (!node.nodeValue?.trim() || !parent) continue;
+              if (parent.closest('[data-testid="ticket-status"], .sr-only')) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              for (const tr of range.getClientRects()) {
+                if (tr.width <= 0 || tr.height <= 0) continue;
+                if (hits(tr, belt)) problems.push(`${key}: lane belt crosses pill text`);
+                for (const line of lines) {
+                  if (hits(tr, line.getBoundingClientRect())) problems.push(`${key}: column line crosses pill text`);
+                }
+              }
+            }
+          }
+        }
+      }
+      return { problems, lanes };
+    });
+
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const core = page.locator('[data-testid="live-room"][data-project="core"]');
+  await core.waitFor({ timeout: 120_000 });
+  await core.getByRole("button", { name: "PRDs and maintenance" }).click();
+  await core.getByTestId("room-prd").first().waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const small = await measure();
+  expect(small.problems).toEqual([]);
+  expect(small.lanes).toBeGreaterThan(0);
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  const full = page.getByTestId("live-room").nth(0);
+  await full.getByRole("button", { name: "PRDs and maintenance" }).click();
+  await full.getByTestId("room-prd").first().waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const wide = await measure();
+  expect(wide.problems).toEqual([]);
+  expect(wide.lanes).toBeGreaterThan(0);
+});
+
 test("refuses a folder inside the repo, directly or through a symlink, and writes nothing", async ({ page }) => {
   const running = { page, origin: LAYOUT_ORIGIN };
   const before = readdirSync(E2E).sort();

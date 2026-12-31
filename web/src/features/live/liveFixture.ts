@@ -137,8 +137,8 @@ const CORE: LiveRoom = {
           pr: { state: "recorded", url: "https://github.com/example/core/pull/105" },
         }),
         holding("CORE-106", "Fix the stale presence dot", "learn", {
-          status: "done", kind: "fix", prd: "CORE-P3",
-          phase: "unknown", phase_basis: "no signal matched (status done)",
+          status: "in_progress", kind: "fix", prd: "CORE-P3",
+          phase: "building", phase_basis: "claim",
         }),
       ]),
     ],

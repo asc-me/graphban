@@ -90,9 +90,24 @@
 }
 
 /* PRD lanes (GRPH-3521): stages are the columns and each lane is a row of station pills.
-   The cells never let a pill spill into the neighbouring stage at a 380px room. */
+   The cells never let a pill spill into the neighbouring stage at a 380px room. The lanes sit
+   on the station grid; each lane has a dashed belt under its title and each stage column has
+   a faint dashed line in the gutter, so no line crosses a pill's text. */
 .live-lane {
   border-top: 1px solid var(--color-line-2);
+}
+
+.live-lane-belt {
+  height: 2px;
+  border-top: 2px dashed var(--color-line-3);
+}
+
+.live-lane-col-line {
+  display: block;
+  width: 0;
+  height: 100%;
+  min-height: 100%;
+  border-left: 1px dashed color-mix(in srgb, var(--color-line-2) 75%, transparent);
 }
 
 .live-lane-stage {

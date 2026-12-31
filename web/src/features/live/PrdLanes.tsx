@@ -72,6 +72,7 @@ export function PrdLanes({
             {progressWord(lane.done, lane.total)}
           </span>
         </div>
+        <div data-testid="lane-belt" aria-hidden="true" className="live-lane-belt mx-1.5 my-1" />
         <div className="grid grid-cols-7 gap-px">
           {LIVE_STAGES.map((s) => (
             <div
@@ -96,8 +97,8 @@ export function PrdLanes({
     );
   };
   return (
-    <div data-testid="prd-lanes" className="mt-1">
-      <div aria-hidden="true" className="live-lane-cols grid grid-cols-7 gap-px px-1">
+    <div data-testid="prd-lanes" className="live-floor-grid relative mt-2 rounded-lg p-1">
+      <div aria-hidden="true" className="live-lane-cols grid grid-cols-7 gap-px">
         {LIVE_STAGES.map((s) => (
           <span
             key={s}
@@ -109,19 +110,35 @@ export function PrdLanes({
           </span>
         ))}
       </div>
-      <div className="mt-1 space-y-1.5">
-        {prdOnly.map(renderLane)}
-        {morePrds > 0 && (
-          <button
-            type="button"
-            data-testid="room-prd-more"
-            onClick={onOpenRoom}
-            className="rounded-lg border border-control px-2 py-1 text-small text-muted hover:border-control-hover hover:text-fg-2"
-          >
-            +{morePrds} more PRDs
-          </button>
-        )}
-        {maintenanceOnly.map(renderLane)}
+      <div className="relative mt-1">
+        <div
+          aria-hidden="true"
+          data-testid="lane-column-lines"
+          className="live-lane-lines pointer-events-none absolute inset-0 grid grid-cols-7 gap-px"
+        >
+          {LIVE_STAGES.map((s) => (
+            <span
+              key={s}
+              data-testid="lane-column-line"
+              data-stage={s}
+              className="live-lane-col-line"
+            />
+          ))}
+        </div>
+        <div className="relative z-10 space-y-1.5">
+          {prdOnly.map(renderLane)}
+          {morePrds > 0 && (
+            <button
+              type="button"
+              data-testid="room-prd-more"
+              onClick={onOpenRoom}
+              className="rounded-lg border border-control px-2 py-1 text-small text-muted hover:border-control-hover hover:text-fg-2"
+            >
+              +{morePrds} more PRDs
+            </button>
+          )}
+          {maintenanceOnly.map(renderLane)}
+        </div>
       </div>
     </div>
   );
