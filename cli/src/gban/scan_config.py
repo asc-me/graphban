@@ -11,8 +11,13 @@ checkout's install, not the scanned commit) and, beyond that, only what the scan
 `.checkov.yaml` / `.checkov.yml` lists under `skip-path` (GRPH-3510). Nothing else is skipped by
 default. Which files those are is checkov's own detection.
 
-Only the scanned commit configures checkov: it is run with an empty home directory and without
-`CKV_CHECK` / `CKV_SKIP_CHECK`, so a `.checkov.yaml` of whoever runs the scan changes nothing.
+Only the scanned commit configures checkov: it is run with an empty home directory, so a
+`.checkov.yaml` of whoever runs the scan changes nothing, and with none of checkov's settings
+taken from the runner's environment. Every variable named `CKV_*`, `CHECKOV_*`, `BC_*` or
+`PRISMA_*` is removed for the run (`CKV_IGNORED_DIRECTORIES` would otherwise drop a folder with
+nothing on the record saying so), and so are the settings checkov reads under a name without
+a prefix (`_ENV_NAMES`, read from checkov 3.4.20). A later checkov may add an unprefixed name
+that list does not hold.
 The record names every path the repository skips and every check it turns off (`skip-check`,
 `check`, `skip-framework` and inline `checkov:skip` comments), and only when every name fits
 on the record. A list of more than 500 names, or a name longer than 500 characters, is not
@@ -79,6 +84,19 @@ _CONFIG_KEYS = ("skip-path", "skip-check", "check", "skip-framework")
 #: and refuses a name longer than `_MAX_DISCLOSED_LEN`. A list past either bound is not cut
 #: down to fit — that would record a shorter set as every exclusion. The run is incomplete
 #: and that list is left unnamed.
+#: The prefixes checkov and its vendor platform name their settings under. No variable under
+#: one of them reaches checkov: the runner's environment is not the scanned commit.
+_ENV_PREFIXES = ("CKV_", "CHECKOV_", "BC_", "PRISMA_")
+#: The settings checkov 3.4.20 reads under a name without a prefix, for the frameworks run
+#: here. Each changes what is read or what a check reports (`HELM_NAMESPACE` set passes the
+#: default-namespace check; `CREATE_EDGES` off changes every check that follows a reference).
+_ENV_NAMES = frozenset({
+    "CREATE_COMPLEX_VERTICES", "CREATE_EDGES", "DOWNLOAD_EXTERNAL_MODULES",
+    "ENABLE_CONFIG_FILE_VALIDATION", "ENABLE_DEFINITION_KEY", "EVAL_TF_PLAN_AFTER_UNKNOWN",
+    "EXTERNAL_MODULES_DIR", "HCL_PARSE_TIMEOUT_SEC", "HELM_NAMESPACE", "MAX_WILDCARD_ARR_SIZE",
+    "RAW_TF_IN_GRAPH", "RENDER_ASYNC_MAX_WORKERS", "RENDER_EDGES_DUPLICATE_ITER_COUNT",
+    "RENDER_EDGES_DUPLICATE_PERCENT", "RENDER_VARIABLES_ASYNC", "TF_SPLIT_GRAPH",
+})
 MAX_DISCLOSED = 500
 _MAX_DISCLOSED_LEN = 500
 REPORT_NAME = "results_json.json"
@@ -251,10 +269,17 @@ def _representable(values: list[str]) -> bool:
         bool(v.strip()) and len(v) <= _MAX_DISCLOSED_LEN for v in values)
 
 
+def _is_checkov_setting(var: str) -> bool:
+    """True for an environment variable checkov takes a setting from. Names are compared in
+    upper case: Windows does not tell `ckv_check` from `CKV_CHECK`."""
+    name = var.upper()
+    return name.startswith(_ENV_PREFIXES) or name in _ENV_NAMES
+
+
 @contextmanager
 def _isolated() -> Iterator[None]:
     """An empty home for checkov, which reads `.checkov.yaml` from it, and none of the variables
-    that turn checks off. Where a launcher finds checkov under the real home, that is kept."""
+    it takes settings from. Where a launcher finds checkov under the real home, that is kept."""
     saved = dict(os.environ)
     real_home = Path.home()
     with tempfile.TemporaryDirectory(prefix="gban-checkov-home-") as home:
@@ -264,8 +289,8 @@ def _isolated() -> Iterator[None]:
                     os.environ[var] = str(real_home / rel)
             os.environ.setdefault("PYTHONUSERBASE", site.getuserbase())
             os.environ["HOME"] = os.environ["USERPROFILE"] = home
-            for var in ("CKV_CHECK", "CKV_SKIP_CHECK"):
-                os.environ.pop(var, None)
+            for var in [v for v in os.environ if _is_checkov_setting(v)]:
+                del os.environ[var]
             yield
         finally:
             os.environ.clear()
