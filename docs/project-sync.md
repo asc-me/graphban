@@ -325,6 +325,9 @@ server's setting; the project's own column is never read), `looking` / `writing`
   minute: for each item with a stored start past its limit, it builds the record and queues the
   item only when its hash differs from the confirmed one and no row is already waiting. Nothing on
   the item is edited.
+- A child that reported "writing" and then goes stale (presence TTL) reads as `looking` on this
+  server, but nothing queues that change until the attempt's limit passes, so the console keeps
+  `writing` until then.
 
 ## Agent labels without their host (GRPH-3439)
 

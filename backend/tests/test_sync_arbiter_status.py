@@ -3,16 +3,24 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 
 from app.db import SessionLocal
-from app.models import Project, Ruling, SyncManifest, SyncOutbox, SyncProject
+from app.models import Agent, ApiKey, Project, Ruling, SyncLink, SyncManifest, SyncOutbox, SyncProject, User
+from app.security import secrets
 from app.services import arbiter_config
+from app.services import fleet as fleet_svc
 from app.services import items as items_svc
+from app.services import project_sync_client
 from app.services import project_sync_flush as flush
 from app.services import project_sync_lifecycle as lifecycle
 from app.services import project_sync_payload as payload
 from app.services import rulings as rulings_svc
+from tests.project_sync_fake import FakeConsole
+
+CONSOLE = "https://console.example"
+TOKEN = "gb_dep_SYNC_ARBITER_STATUS_TOKEN_MUST_NOT_LEAK_9c2e"
 
 
 @pytest.fixture()
@@ -221,12 +229,131 @@ def test_two_passes_with_no_change_queue_nothing(db, gates, synced):
     assert _rows(db, item) == []
 
 
-def test_a_failed_push_of_looking_to_writing_stays_queued(db, gates, synced):
+def _due(after: datetime | None = None) -> datetime:
+    """Past the outbox debounce, so a row dirtied at `after` is ready to flush."""
+    return (after or datetime.now(timezone.utc)) + timedelta(seconds=6)
+
+
+class _FailPush(httpx.BaseTransport):
+    """Contract reads still reach the console; the entity push answers 503."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/sync/project-entities":
+            return httpx.Response(503, json={"detail": "down"})
+        return self.inner.handle_request(request)
+
+    def close(self) -> None:
+        return None
+
+
+def _linked(db):
+    fake = FakeConsole()
+    fake.add_deployment(TOKEN, engineer="eng-ada", label="Ada")
+    db.add(SyncLink(id="instance", console_url=CONSOLE, cloud_url=CONSOLE,
+                    token_enc=secrets.encrypt(TOKEN)))
+    db.commit()
+    created = project_sync_client.register_project(
+        db, tag="CP", name="Core Platform", transport=fake.transport())
+    assert created.status == "ok" and created.cloud_project_id
+    db.add(SyncProject(local_project_id="core", cloud_project_id=created.cloud_project_id,
+                       sync_level="sync"))
+    db.commit()
+    return fake, created.cloud_project_id, fake.transport(), flush.FlushState()
+
+
+def _console_status(fake, cloud_id, item):
+    rec = fake._by_id[cloud_id].entities.get(("item", item.key))
+    if rec is None:
+        return None
+    arbiter = rec.get("body", {}).get("arbiter")
+    return None if not isinstance(arbiter, dict) else arbiter.get("status")
+
+
+def _arbiter_agent(db, item, seat="seat1"):
+    uid = db.query(User).filter(User.email == "alex@ascme-labs.com").one().id
+    db.add(ApiKey(id="k_arb", user_id=uid, project_id="core", name="arbiter", prefix="gb_sk_x",
+                  hashed_key="x", scopes=["read", "write"], arbiter_question_id=item.id,
+                  arbiter_seat_id=seat))
+    db.flush()
+    now = datetime.now(timezone.utc)
+    agent = Agent(id="CORE-ARB", project_id="core", number=900, api_key_id="k_arb",
+                  capabilities={"model": "opus"}, status_text="reading the PRD",
+                  status_at=now, last_seen_at=now)
+    db.add(agent)
+    db.commit()
+    return agent
+
+
+def test_a_failed_push_of_looking_to_writing_is_sent_on_the_next_flush(db, gates):
+    """Acceptance: a looking→writing change whose push fails goes out on the next flush.
+
+    The change is an arbiter child reporting a status that starts with "writing" through
+    `fleet.report_status`. Replacing `_queue_arbiter_writing` in that call with `pass`
+    leaves the console on looking.
+    """
     _on(db, True)
+    fake, cloud_id, wire, state = _linked(db)
     item = _question(db)
+    item.decision = {**item.decision, "arbiter_working": _working(
+        item, datetime.now(timezone.utc), "seat1")}
+    db.commit()
+    agent = _arbiter_agent(db, item)
     rulings_svc.queue_for_sync(db, item)
     db.commit()
-    before = _rows(db, item)[0].version
+    assert flush.flush_once(db, now=_due(), transport=wire, state=state, rng=lambda: 0) >= 1
+    assert _console_status(fake, cloud_id, item) == "looking"
+
+    fleet_svc.report_status(db, agent, "writing recommendation", None)
+    assert _arbiter(db, item)["status"] == "writing"
+    assert len(_rows(db, item)) == 1
+
+    failed_at = _due()
+    assert flush.flush_once(db, now=failed_at, transport=_FailPush(wire),
+                            state=state, rng=lambda: 0) == 0
+    assert len(_rows(db, item)) == 1
+    assert _console_status(fake, cloud_id, item) == "looking"
+
+    assert flush.flush_once(db, now=failed_at + timedelta(seconds=2), transport=wire,
+                            state=state, rng=lambda: 0) >= 1
+    assert _console_status(fake, cloud_id, item) == "writing"
+    assert _rows(db, item) == []
+
+
+def test_flush_once_sends_a_dead_attempt_as_not_answered_once(db, gates):
+    """A dead attempt is noticed by the flush pass, not only by a direct sweep call.
+
+    Replacing `_requeue_dead_attempts` in `_flush` with `pass` leaves the console on looking.
+    """
+    _on(db, True)
+    fake, cloud_id, wire, state = _linked(db)
+    item = _question(db)
+    now = datetime.now(timezone.utc)
+    item.decision = {**item.decision, "arbiter_working": _working(item, now)}
+    db.commit()
     rulings_svc.queue_for_sync(db, item)
     db.commit()
-    assert _rows(db, item)[0].version == before + 1  # still waiting for the next flush
+    looking_at = _due(now)
+    assert flush.flush_once(db, now=looking_at, transport=wire, state=state, rng=lambda: 0) >= 1
+    assert _console_status(fake, cloud_id, item) == "looking"
+
+    item.decision = {**item.decision, "arbiter_working": _working(
+        item, now - timedelta(seconds=rulings_svc.WORKING_SECONDS + 5))}
+    db.commit()
+    assert _arbiter(db, item)["status"] == "not_answered"
+    assert _rows(db, item) == []
+
+    # The sweep runs at most once a minute, and a newly queued row waits out the debounce.
+    sweep_at = looking_at + timedelta(seconds=61)
+    flush.flush_once(db, now=sweep_at, transport=wire, state=state, rng=lambda: 0)
+    assert len(_rows(db, item)) == 1
+    send_at = sweep_at + timedelta(seconds=6)
+    assert flush.flush_once(db, now=send_at, transport=wire, state=state, rng=lambda: 0) >= 1
+    assert _console_status(fake, cloud_id, item) == "not_answered"
+    assert _rows(db, item) == []
+
+    assert flush.flush_once(db, now=send_at + timedelta(minutes=2), transport=wire,
+                            state=state, rng=lambda: 0) == 0
+    assert _console_status(fake, cloud_id, item) == "not_answered"
