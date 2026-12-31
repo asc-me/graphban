@@ -227,13 +227,20 @@ def test_a_whole_build_reads_its_links_once_whatever_the_chunk(db, monkeypatch):
 def test_a_whole_build_still_names_the_far_end_of_every_link(db):
     """The subquery finds a link by its end, so a link row filed under another project is
     read, and its far end is named as the single read names it: another project's item by
-    its key, a request by its key, an id no row has by itself."""
+    its key, a request by its key, an id no row has by itself.
+
+    A stored id is the key the row was filed under, so both projects are re-tagged here:
+    without that an end left as its stored id reads the same as one that was named."""
     project, prd, line = _project(db)
     other, _other_prd, _other_line = _project(db, tag="ELSE")
     made = _far_ends(db, project, other, 4)
+    project.tag, other.tag = "NEAR", "AWAY"
+    db.commit()
     whole = {(r["type"], r["id"]): r for r in payload.backfill(db, project.id)}
     for item, far, ask in made:
-        assert far.key.startswith("ELSE-") and ask.key != item.key
+        assert item.key.startswith("NEAR-") and item.key != item.id
+        assert far.key.startswith("AWAY-") and far.key != far.id
+        assert ask.key.startswith("NEAR-R") and ask.key != ask.id
         record = whole[("item", item.key)]
         assert record["body"]["links"] == [
             {"type": "dependency", "a": far.key, "b": item.key, "reason": "r"},
