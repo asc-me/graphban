@@ -234,8 +234,10 @@ describe("Live side panel (GRPH-2941)", () => {
     ];
     renderLive();
     const core = within(await screen.findByRole("region", { name: "Room Core" }));
-    fireEvent.click(core.getByRole("button", { name: "Filter the stream to CORE-1" }));
-    expect(screen.getByRole("tab", { name: "Stream" })).toHaveAttribute("aria-selected", "true");
+    const ticket = core.getByRole("button", { name: "Filter the stream to CORE-1" });
+    const streamTab = screen.getByRole("tab", { name: "Stream" });
+    fireEvent.click(ticket);
+    expect(streamTab).toHaveAttribute("aria-selected", "true");
     const stream = within(await screen.findByRole("region", { name: "Stream" }));
     await waitFor(() => expect(stream.getAllByRole("listitem")).toHaveLength(2));
     expect(stream.getByTestId("stream-ticket-filter")).toHaveTextContent("Stream filtered to CORE-1");
@@ -244,6 +246,12 @@ describe("Live side panel (GRPH-2941)", () => {
     expect(targets[1]).toContain("x CORE-1 status");
     // CORE-12 is not CORE-1.
     expect(targets.some((t) => t.includes("CORE-12") || t.includes("CORE-2"))).toBe(false);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Ask Graphban" }));
+    expect(streamTab).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(ticket);
+    expect(streamTab).toHaveAttribute("aria-selected", "true");
+    expect(stream.getByTestId("stream-ticket-filter")).toHaveTextContent("Stream filtered to CORE-1");
     fireEvent.click(stream.getByRole("button", { name: "Show everything" }));
     await waitFor(() => expect(stream.getAllByRole("listitem")).toHaveLength(4));
     expect(stream.queryByTestId("stream-ticket-filter")).not.toBeInTheDocument();

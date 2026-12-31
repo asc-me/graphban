@@ -166,11 +166,19 @@ test("ticket click selects Stream, Show everything clears it, the tab reloads, a
   await page.getByRole("tab", { name: "Ask Graphban" }).click();
   await expect(input).toHaveValue("what is held?");
 
-  await page.getByRole("button", { name: /^Filter the stream to / }).first().click();
-  await expect(page.getByRole("tab", { name: "Stream" })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByTestId("stream-ticket-filter")).toBeVisible();
+  const ticket = page.getByRole("button", { name: "Filter the stream to CORE-101" });
+  const stream = page.getByRole("tab", { name: "Stream" });
+  const filter = page.getByTestId("stream-ticket-filter");
+  await ticket.click();
+  await expect(stream).toHaveAttribute("aria-selected", "true");
+  await expect(filter).toContainText("Stream filtered to CORE-101");
+  await page.getByRole("tab", { name: "Ask Graphban" }).click();
+  await expect(stream).toHaveAttribute("aria-selected", "false");
+  await ticket.click();
+  await expect(stream).toHaveAttribute("aria-selected", "true");
+  await expect(filter).toContainText("Stream filtered to CORE-101");
   await page.getByRole("button", { name: "Show everything" }).click();
-  await expect(page.getByTestId("stream-ticket-filter")).toHaveCount(0);
+  await expect(filter).toHaveCount(0);
 
   await page.reload({ timeout: 120_000 });
   await expect(page.getByRole("tab", { name: "Stream" })).toHaveAttribute("aria-selected", "true");

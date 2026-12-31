@@ -19,6 +19,8 @@ interface SidePanelProps {
   filterLabel: string | null;
   /** The project the chat and stream read: the filter's project. */
   projectId?: string;
+  tab: SideTab;
+  selectTab: (next: SideTab) => void;
   ticket: string | null;
   onClearTicket: () => void;
   /** Bring a ticket's room into view and mark that ticket for a moment. */
@@ -43,6 +45,22 @@ function storedTab(): SideTab {
   }
 }
 
+/** Room clicks and tab controls share the same selection and storage. */
+export function useSideTab() {
+  const [tab, setTab] = React.useState<SideTab>(storedTab);
+
+  function selectTab(next: SideTab) {
+    setTab(next);
+    try {
+      window.localStorage.setItem(TAB_KEY, next);
+    } catch {
+      // A browser that refuses storage still switches the tab for this visit.
+    }
+  }
+
+  return { tab, selectTab };
+}
+
 /**
  * The Live side panel (GRPH-2941, GRPH-3524, PRD GRPH-P164 "Ask and Stream tabs"): the filter's
  * alerts in their own scrolling area, then Ask Graphban and Stream as two tabs sharing one
@@ -61,6 +79,8 @@ export function SidePanel({
   trackerTo,
   filterLabel,
   projectId,
+  tab,
+  selectTab,
   ticket,
   onClearTicket,
   onShowRoom,
@@ -68,32 +88,10 @@ export function SidePanel({
   const { projects } = useProjectCtx();
   const { data: config } = useConfig();
   const hosted = config?.hosted_mode ?? false;
-  const [tab, setTab] = React.useState<SideTab>(storedTab);
   const tabRefs = React.useRef<Record<SideTab, HTMLButtonElement | null>>({
     ask: null,
     stream: null,
   });
-
-  function selectTab(next: SideTab) {
-    setTab(next);
-    try {
-      window.localStorage.setItem(TAB_KEY, next);
-    } catch {
-      // A browser that refuses storage still switches the tab for this visit.
-    }
-  }
-
-  // A ticket chosen in a room is shown in the stream, so bring that tab forward. The effect
-  // runs on a change of ticket, so the person can still switch back to Ask Graphban after.
-  React.useEffect(() => {
-    if (!ticket) return;
-    setTab("stream");
-    try {
-      window.localStorage.setItem(TAB_KEY, "stream");
-    } catch {
-      // Ignore a refused write; the selected tab still changes.
-    }
-  }, [ticket]);
 
   function onTabKeyDown(e: React.KeyboardEvent<HTMLButtonElement>, id: SideTab) {
     const order = TABS.map((t) => t.id);
