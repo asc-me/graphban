@@ -50,6 +50,7 @@ comparison. It runs no scans or tests and writes no attestation. Required CI sta
 from __future__ import annotations
 
 import argparse
+import ast
 import fnmatch
 import json
 import os
@@ -321,6 +322,180 @@ def fleet_diff_plan(repo: pathlib.Path, *, base: str, head: str) -> dict:
         return fleet_plan(repo, changed_files(repo, base, head))
     except DiffError as e:
         return _full_plan(f"diff not computed: {e}")
+
+
+# ---- backend selection (GRPH-3610, spec GRPH-P172) --------------------------------------
+# Selection only. It does not change which tests a PR runs; the full run on the group still
+# catches a miss before anything merges.
+
+BACKEND_ENGINES = ["sqlite", "postgres"]
+MAP_MAX_AGE_DAYS = 7
+# A test that walks a list of everything. `PROJECT_GUARD_FILES` in conftest must name it.
+GUARD_SHAPE = re.compile(
+    r"for \w+ in [^:]*\.routes\b|\.routes\)|sorted_tables|for \w+ in [^:]*metadata\.tables"
+    r"|\.metadata\.tables\b.*(?:for|sorted|set\()|versions.*(?:glob|iterdir)")
+_FULL_RULES = (  # (rule, predicate on a repo path)
+    ("migration", lambda p: p.startswith("backend/alembic/") or p == "backend/alembic.ini"),
+    ("dependencies", lambda p: pathlib.PurePosixPath(p).name in (
+        "pyproject.toml", "uv.lock", "package.json", "package-lock.json")),
+    ("shared test setup", lambda p: p.startswith("backend/tests/")
+        and not pathlib.PurePosixPath(p).name.startswith("test_")),
+    ("selection", lambda p: p in ("scripts/scan_ci.py", "backend/tests/test_scan_ci.py")),
+    ("ci workflow", lambda p: p.startswith(".github/workflows/")),
+)
+
+
+def _backend_full(rule: str, detail: str) -> dict:
+    return {"mode": "full", "rule": rule, "tests": [], "reasons": [f"{rule}: {detail}"]}
+
+
+def guard_files(repo: pathlib.Path) -> set[str]:
+    """`PROJECT_GUARD_FILES` read from conftest.py as a literal, no import."""
+    tree = ast.parse((repo / "backend/tests/conftest.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "PROJECT_GUARD_FILES" for t in node.targets):
+            return set(ast.literal_eval(node.value.args[0])) if node.value.args else set()
+    raise DiffError("PROJECT_GUARD_FILES not found in backend/tests/conftest.py")
+
+
+def unmarked_guards(repo: pathlib.Path) -> list[str]:
+    """Project-wide-shaped test files the guard marker does not cover."""
+    marked = guard_files(repo)
+    return sorted(
+        t.name for t in (repo / "backend/tests").glob("test_*.py")
+        if t.name not in marked and t.name != "test_scan_ci.py" and GUARD_SHAPE.search(t.read_text(encoding="utf-8")))
+
+
+def _module_name(rel: str) -> str:
+    parts = pathlib.PurePosixPath(rel).with_suffix("").parts[1:]  # drop 'backend'
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+
+def import_graph(repo: pathlib.Path) -> dict[str, set[str]]:
+    """file -> repo files it imports (any import, lazy ones included), for app and tests."""
+    files = {}
+    for sub in ("app", "tests"):
+        for f in (repo / "backend" / sub).rglob("*.py"):
+            rel = f.relative_to(repo).as_posix()
+            files[_module_name(rel)] = rel
+    graph: dict[str, set[str]] = {}
+    for mod, rel in files.items():
+        try:
+            tree = ast.parse((repo / rel).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, SyntaxError):
+            graph[rel] = set()
+            continue
+        pkg = mod if rel.endswith("__init__.py") else mod.rpartition(".")[0]
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    up = pkg.split(".")
+                    up = up[:len(up) - (node.level - 1)]
+                    base = ".".join([*up, *([base] if base else [])])
+                names.add(base)
+                names.update(f"{base}.{a.name}" for a in node.names)
+        graph[rel] = {files[n] for n in names if n in files and files[n] != rel}
+    return graph
+
+
+def importers(graph: dict[str, set[str]], target: str) -> set[str]:
+    """Every file that reaches `target` through imports, however many modules apart."""
+    reverse: dict[str, set[str]] = {}
+    for src, dsts in graph.items():
+        for d in dsts:
+            reverse.setdefault(d, set()).add(src)
+    seen: set[str] = set()
+    todo = [target]
+    while todo:
+        for src in reverse.get(todo.pop(), ()):
+            if src not in seen:
+                seen.add(src)
+                todo.append(src)
+    return seen
+
+
+def map_from_coverage(data_file: str, *, commit: str, recorded_at: float | None = None) -> dict:
+    """Build the file->tests map from a full run's coverage data (dynamic_context=test_function)."""
+    import coverage  # only the full run on main has it
+    data = coverage.CoverageData(basename=data_file)
+    data.read()
+    files: dict[str, set[str]] = {}
+    for f in data.measured_files():
+        rel = pathlib.PurePath(f).as_posix()
+        if "backend/" not in rel:
+            continue
+        rel = "backend/" + rel.split("backend/", 1)[1]
+        for cs in data.contexts_by_lineno(f).values():
+            for ctx in cs:
+                if ctx:
+                    test = ctx.split("::")[0].replace("\\", "/")
+                    files.setdefault(rel, set()).add(
+                        test if test.startswith("backend/") else f"backend/{test}")
+    return {"commit": commit, "recorded_at": recorded_at or time.time(),
+            "files": {k: sorted(v) for k, v in sorted(files.items())}}
+
+
+def _map_problem(repo: pathlib.Path, test_map: dict | None, head: str, now: float) -> str:
+    if not test_map or not isinstance(test_map.get("files"), dict) or not test_map.get("commit"):
+        return "no test map from a full run on main"
+    age = now - float(test_map.get("recorded_at") or 0)
+    if age > MAP_MAX_AGE_DAYS * 86400:
+        return f"map from {test_map['commit'][:9]} is {age / 86400:.0f} days old (limit {MAP_MAX_AGE_DAYS})"
+    try:
+        _git(repo, "merge-base", "--is-ancestor", test_map["commit"], head)
+    except DiffError:
+        return f"map commit {test_map['commit'][:9]} is not an ancestor of {head[:9]}"
+    return ""
+
+
+def backend_plan(repo: pathlib.Path, files: list[str], *, test_map: dict | None,
+                 head: str = "HEAD", now: float | None = None) -> dict:
+    """The backend tests to run for a diff, each with the reasons it is there and the engines.
+
+    `mode` is `select` or `full`; a full plan names the `rule` that applied. By file, not by
+    line: a test that ran any code in a changed file is selected.
+    """
+    now = time.time() if now is None else now
+    for rule, hit in _FULL_RULES:
+        for path in files:
+            if hit(path):
+                return _backend_full(rule, path)
+    problem = _map_problem(repo, test_map, head, now)
+    if problem:
+        return _backend_full("stale or missing map", problem)
+
+    picked: dict[str, list[str]] = {}
+
+    def add(test: str, reason: str) -> None:
+        if (repo / test).is_file():
+            reasons = picked.setdefault(test, [])
+            if reason not in reasons:
+                reasons.append(reason)
+
+    graph = import_graph(repo)
+    for path in files:
+        if path.startswith("backend/tests/") and pathlib.PurePosixPath(path).name.startswith("test_"):
+            add(path, "changed in this diff")
+            continue
+        known = test_map["files"].get(path)
+        if known is None:
+            return _backend_full("unknown file", f"{path} is not in the map")
+        for test in known:
+            add(test, f"ran code in {path} in the full run on {test_map['commit'][:9]}")
+        for src in sorted(importers(graph, path)):
+            if src.startswith("backend/tests/") and pathlib.PurePosixPath(src).name.startswith("test_"):
+                add(src, f"imports {path}, directly or through other modules")
+    for name in sorted(guard_files(repo)):
+        add(f"backend/tests/{name}", "project-wide guard, always selected")
+    return {"mode": "select", "rule": "", "engines": BACKEND_ENGINES,
+            "tests": [{"path": t, "engines": BACKEND_ENGINES, "reasons": r}
+                      for t, r in sorted(picked.items())],
+            "reasons": [f"{t}: {'; '.join(r)}" for t, r in sorted(picked.items())]}
 
 
 # ---- the tools --------------------------------------------------------------------------
@@ -708,8 +883,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo", default=".")
     ap.add_argument("--fleet-plan", action="store_true",
                     help="print shadow selection JSON only, without scanning or attesting")
+    ap.add_argument("--backend-plan", action="store_true",
+                    help="print the backend selection JSON only, using --test-map")
+    ap.add_argument("--test-map", default="", help="JSON map recorded by a full run on main")
     ap.add_argument("--timeout", type=float, default=TOOL_TIMEOUT)
     args = ap.parse_args(argv)
+
+    if args.backend_plan:
+        repo = pathlib.Path(args.repo).resolve()
+        try:
+            tmap = json.loads(pathlib.Path(args.test_map).read_text()) if args.test_map else None
+            plan = backend_plan(repo, changed_files(repo, args.base, args.head),
+                                test_map=tmap, head=args.head)
+        except (DiffError, OSError, ValueError) as e:
+            plan = _backend_full("stale or missing map", f"cannot plan: {e}")
+        print(json.dumps(plan))
+        return 0
 
     if args.fleet_plan:
         print(json.dumps(fleet_diff_plan(pathlib.Path(args.repo).resolve(),

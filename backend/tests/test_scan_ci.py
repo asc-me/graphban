@@ -820,3 +820,118 @@ def test_a_bare_body_mention_gets_no_scans_clean(repo, fakes, foreign_ledger, mo
     assert rc == 0
     assert [a["id"] for a in _receipts(calls)] == ["GRPH-1110"]
     assert "GRPH-1536: only mentioned in the PR body" in capsys.readouterr().out
+
+
+# ---- backend selection (GRPH-3610) ------------------------------------------------------
+
+def _git_repo(tmp_path):
+    def g(*a):
+        return subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True,
+                              text=True).stdout.strip()
+    files = {
+        "backend/app/__init__.py": "",
+        "backend/app/services/__init__.py": "",
+        "backend/app/services/items.py": "from app.services import util\n",
+        "backend/app/services/util.py": "X = 1\n",
+        "backend/app/services/orphan.py": "def _private(): return 1\n",
+        "backend/tests/conftest.py":
+            'PROJECT_GUARD_FILES = frozenset({"test_guard.py"})\n',
+        "backend/tests/test_guard.py": "def test_g(): pass\n",
+        "backend/tests/test_items.py": "from app.services import items\n",
+        "backend/tests/test_other.py": "def test_o(): pass\n",
+    }
+    for rel, text in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    g("init", "-q")
+    g("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+    g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    return g("rev-parse", "HEAD")
+
+
+def _map(commit, **files):
+    return {"commit": commit, "recorded_at": 1000.0,
+            "files": {"backend/app/services/" + k: v for k, v in files.items()}}
+
+
+def test_backend_plan_selects_own_tests_and_every_guard_with_reasons(tmp_path):
+    head = _git_repo(tmp_path)
+    m = _map(head, **{"items.py": ["backend/tests/test_items.py"], "util.py": [],
+                      "orphan.py": ["backend/tests/test_other.py"]})
+    plan = scan_ci.backend_plan(tmp_path, ["backend/app/services/util.py"], test_map=m,
+                                head=head, now=2000.0)
+    assert plan["mode"] == "select"
+    by = {t["path"]: t for t in plan["tests"]}
+    # test_items imports items, which imports util: found through the chain.
+    assert "imports backend/app/services/util.py" in by["backend/tests/test_items.py"]["reasons"][0]
+    assert "guard" in by["backend/tests/test_guard.py"]["reasons"][0]
+    assert "backend/tests/test_other.py" not in by
+    assert all(t["engines"] == ["sqlite", "postgres"] for t in plan["tests"])
+
+
+def test_backend_plan_private_helper_selects_every_test_that_ran_the_file(tmp_path):
+    head = _git_repo(tmp_path)
+    m = _map(head, **{"orphan.py": ["backend/tests/test_other.py", "backend/tests/test_items.py"]})
+    plan = scan_ci.backend_plan(tmp_path, ["backend/app/services/orphan.py"], test_map=m,
+                                head=head, now=2000.0)
+    paths = {t["path"] for t in plan["tests"]}
+    assert {"backend/tests/test_other.py", "backend/tests/test_items.py"} <= paths
+
+
+def test_backend_plan_changed_test_file_is_selected(tmp_path):
+    head = _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, ["backend/tests/test_other.py"],
+                                test_map=_map(head), head=head, now=2000.0)
+    other = next(t for t in plan["tests"] if t["path"].endswith("test_other.py"))
+    assert other["reasons"] == ["changed in this diff"]
+
+
+@pytest.mark.parametrize("path,rule", [
+    ("backend/alembic/versions/0001_x.py", "migration"),
+    ("backend/pyproject.toml", "dependencies"),
+    ("backend/uv.lock", "dependencies"),
+    ("backend/tests/conftest.py", "shared test setup"),
+    ("scripts/scan_ci.py", "selection"),
+    (".github/workflows/ci.yml", "ci workflow"),
+    ("backend/app/services/brand_new.py", "unknown file"),
+])
+def test_backend_plan_runs_everything_and_names_the_rule(tmp_path, path, rule):
+    head = _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, [path], test_map=_map(head, **{"items.py": []}),
+                                head=head, now=2000.0)
+    assert plan["mode"] == "full" and plan["rule"] == rule and rule in plan["reasons"][0]
+
+
+def test_backend_plan_missing_or_stale_map_runs_everything(tmp_path):
+    head = _git_repo(tmp_path)
+    f = ["backend/app/services/util.py"]
+    assert scan_ci.backend_plan(tmp_path, f, test_map=None, head=head)["rule"] == "stale or missing map"
+    old = _map(head, **{"util.py": []})
+    plan = scan_ci.backend_plan(tmp_path, f, test_map=old, head=head, now=1000.0 + 30 * 86400)
+    assert plan["mode"] == "full" and "days old" in plan["reasons"][0]
+    foreign = _map("0" * 40, **{"util.py": []})
+    plan = scan_ci.backend_plan(tmp_path, f, test_map=foreign, head=head, now=2000.0)
+    assert plan["mode"] == "full" and "ancestor" in plan["reasons"][0]
+
+
+def test_every_project_wide_test_carries_the_guard_marker():
+    assert scan_ci.unmarked_guards(REPO) == []
+
+
+def test_a_new_route_listing_test_without_the_marker_fails_the_check(tmp_path):
+    _git_repo(tmp_path)
+    (tmp_path / "backend/tests/test_new_routes.py").write_text(
+        "def test_all():\n    for r in app.routes:\n        pass\n")
+    assert scan_ci.unmarked_guards(tmp_path) == ["test_new_routes.py"]
+
+
+def test_removing_the_guard_rule_drops_guards_from_the_selection(tmp_path, monkeypatch):
+    head = _git_repo(tmp_path)
+    f = ["backend/tests/test_other.py"]
+    kw = dict(test_map=_map(head), head=head, now=2000.0)
+    assert any(t["path"].endswith("test_guard.py")
+               for t in scan_ci.backend_plan(tmp_path, f, **kw)["tests"])
+    (tmp_path / "backend/tests/conftest.py").write_text("PROJECT_GUARD_FILES = frozenset()\n")
+    assert not any(t["path"].endswith("test_guard.py")
+                   for t in scan_ci.backend_plan(tmp_path, f, **kw)["tests"])

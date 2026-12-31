@@ -208,6 +208,9 @@ def pytest_configure(config):
         "markers", "sign_off_gate: run `review.sign_off_before_done` as production does (on)")
     _kind_gate_marker(config)
     config.addinivalue_line(
+        "markers", "project_guard: checks a list of all routes, columns, tools, locks, docs, "
+                   "migrations or generated files; the backend selection always runs it")
+    config.addinivalue_line(
         "markers", "outside_review_switch: run `review.outside_review` as production does (off)")
     config.addinivalue_line(
         "markers", "link_consent: ask for a project link as production does (a request waits "
@@ -223,6 +226,20 @@ def _kind_gate_marker(config):
 #: Every test in them runs with the check ON, so a path that starts failing on it fails
 #: here. A fixture in one of these files that puts a task in `next` gives it a type. A new
 #: internal path's test file belongs on this list.
+# Project-wide guards: tests that walk ALL routes, columns, tools, locks, docs, migrations or
+# generated files. A diff can break one without touching anything the test imports, so the
+# backend selection (scripts/scan_ci.py `backend_plan`) always runs them (GRPH-P172). A new
+# test matching `scan_ci.GUARD_SHAPE` and missing here fails
+# `test_every_project_wide_test_carries_the_guard_marker`. Keep this a plain literal:
+# scan_ci reads it without importing.
+PROJECT_GUARD_FILES = frozenset({
+    "test_bootstrap.py", "test_box_settings_admin.py", "test_item_kind.py",
+    "test_key_route_reach.py", "test_linear_adapter.py", "test_llm_meter.py",
+    "test_origin_app.py", "test_prd_key_routes.py", "test_project_delete.py",
+    "test_project_link_consent.py", "test_project_sync_outbox.py", "test_refusals.py",
+    "test_signup_email_domains.py", "test_stack_app_record.py", "test_user_preferences.py",
+})
+
 KIND_GATE_FILES = frozenset({
     "test_assistant_approval.py",       # the in-app assistant's update_item / create_item
     "test_assistant_tools.py",
@@ -265,6 +282,8 @@ def pytest_collection_modifyitems(config, items):
     for it in items:
         if it.path.name in KIND_GATE_FILES:
             it.add_marker(pytest.mark.kind_gate)
+        if it.path.name in PROJECT_GUARD_FILES:
+            it.add_marker(pytest.mark.project_guard)
     kept, dropped = sharding.select(items, sharding.env_value())
     if dropped:
         config.hook.pytest_deselected(items=dropped)
