@@ -430,6 +430,12 @@ class Settings(BaseSettings):
     # single-process behaviour. SQLite is forced to 1 by `serve.effective_workers`.
     web_concurrency: int = 0
 
+    # Seconds a worker has to answer the supervisor's ping before it is killed and replaced
+    # (GRPH-3495). uvicorn's own default is 5. Under a 3,500-ticket load the longest answer
+    # from a healthy worker was 0.6 s, and one stalled past 5 s on a box short of memory, so
+    # 15 rides out a stall of that size and still replaces a stuck worker within seconds.
+    worker_healthcheck_timeout_seconds: int = Field(default=15, ge=1)
+
     # How often the OTLP log-export drain wakes (PRD-47 S15 / GRPH-966). `0` disables the loop
     # entirely — the value the TEST suite runs at, for the same reason as the retry loop above,
     # and `services/logexport.status` then reports the exporter as NOT RUNNING, which makes

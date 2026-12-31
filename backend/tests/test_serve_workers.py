@@ -152,3 +152,121 @@ def test_a_failed_presence_read_is_named_not_read_as_draining(db, monkeypatch):
     assert out["queue_depth"] is None
     assert out["coverage"] == "unavailable"
     assert "exporter presence" in out["note"]
+
+
+# --- why a worker was replaced (GRPH-3495) -----------------------------------------------
+
+import json  # noqa: E402
+import logging  # noqa: E402
+import os  # noqa: E402
+import signal  # noqa: E402
+import time  # noqa: E402
+
+import uvicorn  # noqa: E402
+from uvicorn.supervisors import multiprocess  # noqa: E402
+
+from app.observability import _JsonFormatter  # noqa: E402
+
+
+async def tiny_app(scope, receive, send):
+    """What the supervised workers below serve: nothing."""
+    if scope["type"] == "lifespan":
+        while True:
+            message = await receive()
+            await send({"type": message["type"] + ".complete"})
+            if message["type"] == "lifespan.shutdown":
+                return
+
+
+def test_the_ping_timeout_is_passed_to_uvicorn(monkeypatch):
+    kw = _run_main(monkeypatch, worker_healthcheck_timeout_seconds=42)
+    assert kw["timeout_worker_healthcheck"] == 42
+
+
+def test_main_caps_arenas_and_explains_replacements(monkeypatch):
+    monkeypatch.delenv("MALLOC_ARENA_MAX", raising=False)
+    with mock.patch.object(serve, "explain_replacements") as explain:
+        _run_main(monkeypatch)
+    assert os.environ["MALLOC_ARENA_MAX"] == "2"
+    explain.assert_called_once()
+
+
+def test_an_operators_arena_setting_is_left_alone(monkeypatch):
+    monkeypatch.setenv("MALLOC_ARENA_MAX", "7")
+    with mock.patch.object(serve.ctypes, "CDLL") as libc:
+        serve.limit_malloc_arenas()
+    assert os.environ["MALLOC_ARENA_MAX"] == "7"
+    libc.assert_not_called()
+
+
+@pytest.fixture
+def supervisor():
+    """A real uvicorn supervisor with one real worker, checked by hand."""
+    serve.explain_replacements()
+    handlers = {s: signal.getsignal(s) for s in multiprocess.SIGNALS}
+    config = uvicorn.Config("tests.test_serve_workers:tiny_app", host="127.0.0.1", port=0,
+                            workers=1, timeout_worker_healthcheck=2, log_config=None)
+    sock = config.bind_socket()
+    sup = multiprocess.Multiprocess(config, sockets=[sock])
+    try:
+        sup.init_processes()
+        assert sup.processes[0].wait_until_ready(60)
+        yield sup
+    finally:
+        for p in sup.processes:
+            p.kill()
+            p.process.join(10)
+        sock.close()
+        for s, handler in handlers.items():
+            signal.signal(s, handler)
+
+
+def _replacement_line(caplog) -> logging.LogRecord:
+    (record,) = [r for r in caplog.records if hasattr(r, "worker")]
+    return record
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="needs POSIX signals")
+def test_a_worker_that_stops_answering_is_replaced_and_logged(supervisor, caplog):
+    old = supervisor.processes[0].pid
+    supervisor.keep_subprocess_alive()  # healthy: nothing replaced, nothing said
+    assert supervisor.processes[0].pid == old
+    os.kill(old, signal.SIGSTOP)
+    with caplog.at_level("WARNING", logger="graphban.serve"):
+        supervisor.keep_subprocess_alive()
+    assert supervisor.processes[0].pid != old
+    record = _replacement_line(caplog)
+    assert record.worker["pid"] == old
+    assert record.worker["reason"] == "unresponsive"
+    assert record.worker["exit_code"] == -signal.SIGKILL
+    assert record.worker["age_s"] > 0
+    if os.path.exists("/proc/self/status"):
+        assert record.worker["rss_mb"] > 0
+    assert "did not answer the ping within 2s" in record.getMessage()
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="needs POSIX signals")
+def test_a_worker_that_had_exited_is_logged_as_exited(supervisor, caplog):
+    worker = supervisor.processes[0]
+    old = worker.pid
+    supervisor.keep_subprocess_alive()  # the reading an exited worker is reported with
+    os.kill(old, signal.SIGKILL)
+    deadline = time.monotonic() + 10
+    while worker.process.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    with caplog.at_level("WARNING", logger="graphban.serve"):
+        supervisor.keep_subprocess_alive()
+    assert supervisor.processes[0].pid != old
+    record = _replacement_line(caplog)
+    assert record.worker["reason"] == "exited"
+    assert record.worker["exit_code"] == -signal.SIGKILL
+    assert record.worker["age_s"] > 0
+    if os.path.exists("/proc/self/status"):
+        assert record.worker["rss_mb"] > 0
+    assert "had already exited" in record.getMessage()
+
+
+def test_the_worker_fields_reach_a_json_log_line():
+    record = logging.LogRecord("graphban.serve", logging.WARNING, __file__, 1, "m", None, None)
+    record.worker = {"reason": "exited", "exit_code": -9}
+    assert json.loads(_JsonFormatter().format(record))["worker"] == record.worker

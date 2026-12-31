@@ -64,6 +64,33 @@ With export enabled, a third process holding no lock read the panel status as `e
 numeric queue depth while the two workers ran, and `not_running` / `None` after they stopped.
 `tests/test_serve_workers.py` exercises both locks against Postgres across two sessions.
 
+### A replaced worker (GRPH-3495)
+
+With more than one worker, a supervisor pings each one and replaces any that does not answer
+within `WORKER_HEALTHCHECK_TIMEOUT_SECONDS` (default 15). Requests the old worker was serving
+are lost. Before uvicorn's own `Child process [N] died`, the log says why:
+
+```
+Worker [10] did not answer the ping within 15s and was killed: reason=unresponsive exit_code=-9 age_s=212.4 rss_mb=712
+Worker [13] had already exited: reason=exited exit_code=-9 age_s=340.0 rss_mb=744
+```
+
+- `reason=unresponsive`: the process was alive and silent, and the supervisor killed it (so
+  `exit_code` is `-9`). Look for a machine short of CPU or memory, or a request stuck holding
+  Python's global lock.
+- `reason=exited`: it ended by itself. A negative `exit_code` is the signal that ended it:
+  `-9` without the supervisor is usually the kernel's out-of-memory killer, `-11` a segfault.
+- `age_s` is how long it had run; `rss_mb` its memory at the last answered ping (for an
+  unresponsive one, at the kill). `unknown` means `/proc` could not be read.
+
+With `LOG_JSON=true` the same values are in the line's `worker` object.
+
+To measure memory and ping delay under fleet load, run `backend/scripts/worker_load.py` inside
+the backend image against a disposable Postgres. Measured 2026-12-31 (3,500 tickets, 4 workers,
+24 concurrent callers, 240 s): with glibc's default arenas workers grew from about 200 MB to
+600-760 MB and two were replaced (17 requests lost); with `app.serve` capping arenas at 2 they
+levelled off at 380-450 MB and none was.
+
 ### Rate limits and `TRUSTED_HOPS` (GRPH-439, GRPH-553)
 
 The compose stack puts **Caddy in front of uvicorn** — the same topology as the hosted
