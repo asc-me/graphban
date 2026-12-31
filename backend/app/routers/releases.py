@@ -25,7 +25,7 @@ def _check(principal, project_id: str, db: Session, *, write: bool) -> str:
     ids = authz.key_writable_ids(db, principal) if write else authz.key_readable_ids(db, principal)
     if project_id not in ids:
         if write and project_id in authz.key_readable_ids(db, principal):
-            raise HTTPException(403, "this key cannot write to this project")
+            raise HTTPException(403, "write access on the project is required to record a release")
         raise HTTPException(404, "project not found")
     return principal.id
 
