@@ -1082,13 +1082,34 @@ def test_a_clean_exit_that_changed_nothing_backs_the_item_off_until_it_changes(t
     assert minted == ["GRPH-1"]
     (tmp_path / "review-GRPH-1.pid").unlink()
     watcher.note_exit(tmp_path, "GRPH-1", 0, 400.0, logs.append)
-    assert any("left the item unchanged" in ln for ln in logs)
+    assert not any("unchanged" in ln for ln in logs)  # nothing has compared the row yet
     _run(view, tmp_path, minted, started, logs)
     assert minted == ["GRPH-1", "GRPH-2"]
     assert any("GRPH-1 skipped" in ln and "backing off" in ln for ln in logs)
+    # Said by the cycle that compared the row, and once per back-off.
+    _run(view, tmp_path, minted, started, logs)
+    assert len([ln for ln in logs if "left the item unchanged" in ln]) == 1
+    assert len([ln for ln in logs if "GRPH-1 skipped" in ln and "backing off" in ln]) == 2
+    # A later back-off on the same row says it again.
+    watcher.note_exit(tmp_path, "GRPH-1", 0, 400.0, logs.append, now=__import__("time").time() + 1)
+    _run(view, tmp_path, minted, started, logs)
+    assert len([ln for ln in logs if "left the item unchanged" in ln]) == 2
     # The item changed: the back-off ends.
     assert watcher.idle_backoff_left(tmp_path, "GRPH-1", _row("GRPH-1", version="b")) == 0
     # Its time ran out.
     assert watcher.idle_backoff_left(
         tmp_path, "GRPH-1", first,
         now=__import__("time").time() + watcher.IDLE_BACKOFF_SEC + 1) == 0
+
+
+def test_a_reviewer_that_signed_off_is_not_logged_as_having_done_nothing(tmp_path):
+    view = FakeView([_row("GRPH-1", version="a")])
+    minted, started, logs = [], [], []
+    _run(view, tmp_path, minted, started, logs)
+    (tmp_path / "review-GRPH-1.pid").unlink()
+    view.rows = []  # signed off: the item has left review
+    watcher.note_exit(tmp_path, "GRPH-1", 0, 400.0, logs.append)
+    _run(view, tmp_path, minted, started, logs)
+    assert any("GRPH-1's reviewer finished" in ln and "only if the item changes" in ln
+               for ln in logs)
+    assert not any("unchanged" in ln for ln in logs)
