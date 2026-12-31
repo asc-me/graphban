@@ -1,8 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import "@fontsource/ibm-plex-sans/400.css";
+import { AppFrame } from "@/components/shell/AppFrame";
+import { AuthProvider } from "@/features/auth/AuthContext";
 import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
@@ -50,7 +52,18 @@ const PROVIDERS = [
   },
 ];
 
+const SHELL_USER = {
+  id: "u1", name: "Pat Example", handle: "pat", email: "pat@example.test",
+  avatar: "#6aa", initials: "PE", license_current: true,
+};
+
 function answer(path: string): unknown {
+  // `?view=shell` (GRPH-3609): the signed-in app frame, self-host.
+  if (path === "/api/auth/me") return SHELL_USER;
+  if (path === "/api/me/alerts") return { alerts: [], unread: 0 };
+  if (path === "/api/sync/status") return { cloud_url: "" };
+  if (path === "/api/config") return { hosted_mode: false };
+  if (path === "/api/auth/me/onboarding") return { onboarding: { quickstart_finished_at: "2026-01-01T00:00:00Z", tour_completed_at: "2026-01-01T00:00:00Z", tour_offered_at: "2026-01-01T00:00:00Z" } };
   if (path.startsWith("/api/projects")) return [PROJECT];
   if (path.startsWith("/api/assistant/providers")) return { providers: PROVIDERS };
   // The panel's own Activity list (GRPH-1199) reads an EventPage, not a bare array.
@@ -60,6 +73,13 @@ function answer(path: string): unknown {
 
 window.fetch = async (input: RequestInfo | URL) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
+  // The shell's quick start reads the project's setup; no answer here leaves it at "unreadable".
+  if (/^\/api\/projects\/[^/]+\/setup/.test(url.pathname)) {
+    return new Response(JSON.stringify({ detail: "no setup in the harness" }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
   return new Response(JSON.stringify(answer(url.pathname)), {
     status: 200,
     headers: { "Content-Type": "application/json" },
@@ -185,8 +205,32 @@ const CANVAS_LABELS_SOURCE = [
   "  e -->|sign in, refresh, sign out| f[F]",
 ].join("\n");
 
+if (view === "shell") localStorage.setItem("al_refresh", "stub");
+
+function ShellPage({ title }: { title: string }) {
+  return (
+    <div className="p-5">
+      <h1 className="text-[17px] font-semibold">{title}</h1>
+      <p className="text-muted">Each spec sits in Now, Next or Later, and the page header must stay readable.</p>
+    </div>
+  );
+}
+
 createRoot(document.getElementById("root")!).render(
-  view === "markdown-table" ? (
+  view === "shell" ? (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={[new URLSearchParams(location.search).get("page") === "tracker" ? "/tracker" : "/roadmap"]}>
+        <AuthProvider>
+          <Routes>
+            <Route element={<AppFrame />}>
+              <Route path="/roadmap" element={<ShellPage title="Roadmap" />} />
+              <Route path="/tracker" element={<ShellPage title="Tracker" />} />
+            </Route>
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  ) : view === "markdown-table" ? (
     <main className="p-4">
       <Markdown source={WIDE_TABLE} citationVerdicts={{ "@item:GRPH-1": { resolved: true } }} />
     </main>

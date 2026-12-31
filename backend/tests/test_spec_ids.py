@@ -35,7 +35,7 @@ from app.models import (
     Verdict,
 )
 from app.security import secrets
-from app.services import code_sync, spec_ids
+from app.services import code_sync, spec_id_claims, spec_ids
 from app.services import prds as prd_svc
 from app.services import project_sync_client as psc
 from app.services import project_sync_outbox as outbox
@@ -235,7 +235,7 @@ def test_a_renumber_rewrites_every_reference_and_keeps_the_map(client, auth, db,
     db.commit()
     _hang_references(db, home["id"], other["id"], original.id, neighbour.id)
 
-    citations = spec_ids.rewrite_prd_id(db, home["id"], "PRD-1", "PRD-9")
+    citations = spec_id_claims.rewrite_prd_id(db, home["id"], "PRD-1", "PRD-9")
     db.commit()
     spec_ids.note_renumber(db, home["id"], "PRD-1", "PRD-9", citations)
     db.expire_all()
@@ -277,7 +277,7 @@ def test_a_renumber_rewrites_every_reference_and_keeps_the_map(client, auth, db,
     assert event.meta["old_id"] == "PRD-1" and event.meta["new_id"] == "PRD-9"
 
     # A second renumber inserts another row. The first row stays the first map.
-    again = spec_ids.rewrite_prd_id(db, home["id"], "PRD-9", "PRD-10")
+    again = spec_id_claims.rewrite_prd_id(db, home["id"], "PRD-9", "PRD-10")
     db.commit()
     spec_ids.note_renumber(db, home["id"], "PRD-9", "PRD-10", again)
     db.expire_all()
@@ -326,7 +326,7 @@ def test_a_renumber_moves_only_its_own_projects_sync_state(client, auth, db, mon
         db.add(SyncState(project_id=project["id"], prd_id="PRD-1", file_name="PRD-1.md",
                          last_hash="h", object_hash="o"))
     db.commit()
-    spec_ids.rewrite_prd_id(db, home["id"], "PRD-1", "PRD-9")
+    spec_id_claims.rewrite_prd_id(db, home["id"], "PRD-1", "PRD-9")
     db.commit()
     rows = {(s.project_id, s.prd_id): (s.file_name, s.last_hash, s.object_hash)
             for s in db.scalars(select(SyncState))}
@@ -340,7 +340,7 @@ def test_an_unlinked_box_never_rewrites_a_prd_id(client, auth, db):
     made = _create(client, auth, db, project["id"], "Local")
     stored = made.id
     with pytest.raises(spec_ids.SpecIdError, match="unlinked"):
-        spec_ids.rewrite_prd_id(db, project["id"], stored, "PRD-4")
+        spec_id_claims.rewrite_prd_id(db, project["id"], stored, "PRD-4")
     db.expire_all()
     assert db.get(Prd, (project["id"], stored)) is not None
     assert db.get(Prd, (project["id"], "PRD-4")) is None
@@ -414,7 +414,7 @@ def test_pull_settles_whether_the_console_still_holds_the_old_id(
     made = _create(client, auth, db, project["id"], "Held then gone")
     assert made.id == "PRD-1"
     assert spec_publish.publish_specs(db, cloud_url=URL, api_key=TOKEN)["published"] == ["PRD-1"]
-    spec_ids.rewrite_prd_id(db, project["id"], "PRD-1", "PRD-9")
+    spec_id_claims.rewrite_prd_id(db, project["id"], "PRD-1", "PRD-9")
     db.commit()
     spec_ids.note_renumber(db, project["id"], "PRD-1", "PRD-9", [])
 
@@ -454,7 +454,7 @@ def test_a_pull_without_the_old_id_says_the_console_holds_nothing(
     # The rewrite updates the primary key in SQL. The instance this session holds is
     # stale after that; read the id before, and do not touch the instance after.
     old_id = made.id
-    spec_ids.rewrite_prd_id(db, project["id"], old_id, "PRD-9")
+    spec_id_claims.rewrite_prd_id(db, project["id"], old_id, "PRD-9")
     db.commit()
     spec_ids.note_renumber(db, project["id"], old_id, "PRD-9", [])
     pulled = spec_pull.pull_specs(db, cloud_url=URL, api_key=TOKEN)
@@ -678,7 +678,7 @@ def test_claim_provisional_refuses_a_low_console_answer(client, auth, db, monkey
     monkeypatch.setattr(
         psc, "allocate_spec_id",
         lambda *a, **k: psc.SpecResult(status="ok", served=True, doc_id="PRD-3"))
-    assert spec_ids.claim_provisional(db, made) is None
+    assert spec_id_claims.claim_provisional(db, made) is None
     db.expire_all()
     row = db.get(Prd, (project["id"], provisional))
     assert row is not None and row.spec_id_provisional is True
@@ -688,7 +688,7 @@ def test_claim_provisional_refuses_a_low_console_answer(client, auth, db, monkey
     monkeypatch.setattr(
         psc, "allocate_spec_id",
         lambda *a, **k: psc.SpecResult(status="ok", served=True, doc_id="PRD-200"))
-    renamed = spec_ids.claim_provisional(db, row)
+    renamed = spec_id_claims.claim_provisional(db, row)
     db.expire_all()
     assert renamed is not None and renamed.id == "PRD-200"
     assert renamed.spec_id_provisional is False
@@ -736,7 +736,7 @@ def test_a_provisional_prd_is_renamed_on_the_next_allocation(client, auth, db, m
     provisional = made.id
 
     monkeypatch.setattr(psc, "allocate_spec_id", real)
-    renamed = spec_ids.claim_provisional(db, made)
+    renamed = spec_id_claims.claim_provisional(db, made)
     db.expire_all()
     assert renamed is not None and renamed.id == "PRD-137"
     assert renamed.number == 137 and renamed.spec_id_provisional is False
