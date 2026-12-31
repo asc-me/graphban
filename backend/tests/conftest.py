@@ -193,6 +193,8 @@ from tests import schema_probe
 def pytest_configure(config):
     from tests import noresolver
 
+    from app import event_setup
+    event_setup.setup()  # GRPH-3596: tests are an entry point
     noresolver.install()
     # The controller mints the directory; xdist workers inherit it through the environment
     # when execnet spawns them. `setdefault` is what makes the worker keep the inherited
@@ -394,9 +396,9 @@ def _kind_gate_off(request, monkeypatch):
 @pytest.fixture(autouse=True)
 def _reset_rate_limit():
     # The spam limiter keeps in-process state; clear it so tests don't leak counts.
-    from app.services import spam
+    from app.services import ratelimit
 
-    spam._hits.clear()
+    ratelimit._hits.clear()
     yield
 
 
