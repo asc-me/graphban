@@ -60,6 +60,77 @@ test("writes one screenshot of the fixture at 1568px and one at 800px", async ({
   expect(paths.map((p) => readFileSync(p).readUInt32BE(16))).toEqual([1568, 800]);
 });
 
+test("no pill covers its station's name, agent count or another pill, at 380px and full room width", async ({ page }) => {
+  const measure = async () => {
+    const result = await page.evaluate(() => {
+      const hits = (a: DOMRect, b: DOMRect) =>
+        a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const problems: string[] = [];
+      let stations = 0;
+      let pills = 0;
+      for (const room of document.querySelectorAll<HTMLElement>('[data-testid="live-room"]')) {
+        for (const station of room.querySelectorAll<HTMLElement>('[data-testid="station"]')) {
+          stations += 1;
+          const name = station.querySelector<HTMLElement>('[data-testid="station-name"]')!.getBoundingClientRect();
+          const agents = station.querySelector<HTMLElement>('[data-testid="station-agents"]')!.getBoundingClientRect();
+          const list = [...station.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')].map((el) => ({
+            id: el.getAttribute("data-ticket") ?? "?",
+            box: el.getBoundingClientRect(),
+          }));
+          pills += list.length;
+          for (const p of list) {
+            if (hits(p.box, name)) problems.push(`${p.id} covers the name of ${station.getAttribute("data-stage")}`);
+            if (hits(p.box, agents)) problems.push(`${p.id} covers the agent count of ${station.getAttribute("data-stage")}`);
+          }
+          for (let i = 0; i < list.length; i += 1) {
+            for (let j = i + 1; j < list.length; j += 1) {
+              if (hits(list[i]!.box, list[j]!.box)) problems.push(`${list[i]!.id} overlaps ${list[j]!.id}`);
+            }
+          }
+        }
+      }
+      return { problems, stations, pills };
+    });
+    expect(result.problems).toEqual([]);
+    expect(result.stations).toBeGreaterThan(0);
+    expect(result.pills).toBeGreaterThan(0);
+  };
+
+  for (const width of [420, 1568]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+    const widths = await page.getByTestId("live-room").evaluateAll((els) =>
+      els.map((el) => el.getBoundingClientRect().width),
+    );
+    const card = widths.reduce((a, b) => Math.min(a, b));
+    expect(card).toBeGreaterThanOrEqual(380);
+    await measure();
+  }
+
+  // Full room width: open the first room alone.
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await measure();
+});
+
+test("a pill's state word is visible on keyboard focus", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const pill = page.getByTestId("live-room").nth(2).getByTestId("room-ticket").first();
+  await pill.waitFor({ timeout: 120_000 });
+  await pill.focus();
+  const word = pill.getByTestId("ticket-status");
+  await expect(word).toBeVisible();
+  const box = await word.boundingBox();
+  expect(box?.width ?? 0).toBeGreaterThan(4);
+  expect(box?.height ?? 0).toBeGreaterThan(4);
+});
+
 test("refuses a folder inside the repo, directly or through a symlink, and writes nothing", async ({ page }) => {
   const running = { page, origin: LAYOUT_ORIGIN };
   const before = readdirSync(E2E).sort();

@@ -1,0 +1,153 @@
+import { useId } from "react";
+
+import { HandOff } from "@/components/kit/HandOff";
+import { ticketStatusWord, type TicketStatusState } from "@/components/kit/TicketStatus";
+import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
+import { cn } from "@/lib/cn";
+
+import {
+  PLAIN_BLOCKED,
+  type RoomTicket,
+  ticketFaceFill,
+  ticketStatusState,
+} from "./liveUtils";
+
+/** The outline and state word colour for each ticket state. */
+const PILL_TONE: Record<TicketStatusState | typeof PLAIN_BLOCKED, string> = {
+  working: "border-st-in_progress text-st-in_progress",
+  in_review: "border-st-review text-st-review",
+  next: "border-st-next text-st-next",
+  queued: "border-st-backlog text-st-backlog",
+  blocked_unstick: "border-st-unstick text-st-unstick",
+  blocked_needs_you: "border-st-needs_you text-st-needs_you",
+  escalated: "border-st-escalated text-st-escalated",
+  loaded: "border-st-done text-st-done",
+  done: "border-st-done text-st-done",
+  [PLAIN_BLOCKED]: "border-st-blocked text-st-blocked",
+};
+
+/** A waiting ticket has a dashed ring where its face would be: it has no holder, or it is
+ *  waiting for a stage to pick it up. */
+function isWaiting(t: RoomTicket, state: TicketStatusState | typeof PLAIN_BLOCKED): boolean {
+  return !t.held || state === "next" || state === "queued" || state === "loaded";
+}
+
+export interface TicketPillProps {
+  t: RoomTicket;
+  /** The ticket changed stage on the last poll; travel unless reduced motion is on. */
+  travel?: boolean;
+  /** Clicking a ticket id filters the side panel's stream to that ticket (GRPH-2941). */
+  onTicket?: (id: string) => void;
+}
+
+/**
+ * One ticket on a station (GRPH-3519, PRD GRPH-P164 "Stations and conveyor"): the holder's
+ * face with eyes, the ticket id, and a bounce count when there is one. The outline takes the
+ * ticket state's colour. A waiting ticket draws a dashed ring instead of a face. At Review
+ * the pair shows builder to reviewer. The state word is always in the DOM for screen readers
+ * and appears visibly on hover or keyboard focus.
+ */
+export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
+  const state = ticketStatusState(t);
+  const word = state === PLAIN_BLOCKED ? "blocked" : ticketStatusWord(state);
+  const tone = PILL_TONE[state];
+  const face = ticketFaceFill(t.kind);
+  const waiting = isWaiting(t, state);
+  const title = t.held ? `${t.id} · ${t.title} · ${t.holderLabel}` : `${t.id} · ${t.title} · no holder`;
+  const stateId = useId();
+
+  const content = (
+    <>
+      <span className="flex max-w-full flex-wrap items-center justify-center gap-x-1 gap-y-0.5">
+        {waiting ? (
+          <span
+            data-testid="ticket-pill-waiting"
+            aria-hidden="true"
+            className="inline-block h-3 w-3 shrink-0 rounded-full border border-dashed border-current"
+          />
+        ) : (
+          <ThemedAgentFace
+            vendor={t.vendor}
+            model={t.model}
+            issueType={face.issueType}
+            color={face.color}
+            eyes
+            name={t.holderLabel}
+            size={12}
+          />
+        )}
+        <span data-testid="ticket-chip-id" className="whitespace-nowrap font-mono text-fg">
+          {t.id}
+        </span>
+        {t.bounces > 0 && (
+          <span
+            data-testid="ticket-chip-bounces"
+            title={`Bounced ${t.bounces} ${t.bounces === 1 ? "time" : "times"}`}
+            className="whitespace-nowrap text-st-review"
+          >
+            <span aria-hidden="true">↺</span>
+            {t.bounces}
+            <span className="sr-only"> {t.bounces === 1 ? "bounce" : "bounces"}</span>
+          </span>
+        )}
+      </span>
+      {t.stage === "review" && (
+        <HandOff
+          className="mt-0.5 max-w-full flex-wrap justify-center text-[10px]"
+          builder={
+            t.builder
+              ? { vendor: t.builder.vendor, model: t.builder.model, name: t.builder.label }
+              : { vendor: "undeclared", model: "undeclared", name: "no builder recorded" }
+          }
+          reviewer={
+            t.reviewer
+              ? { vendor: t.reviewer.vendor, model: t.reviewer.model, name: t.reviewer.label }
+              : null
+          }
+        />
+      )}
+      <span id={stateId} data-testid="ticket-status" data-state={state} className="live-pill-state">
+        {word}
+      </span>
+    </>
+  );
+
+  const classes = cn(
+    "live-pill group relative inline-flex max-w-full flex-col items-center gap-0.5 rounded-full border bg-surface-1 px-1 py-0.5",
+    "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+    tone,
+    travel && "live-travel",
+  );
+
+  if (onTicket) {
+    return (
+      <button
+        type="button"
+        data-testid="room-ticket"
+        data-ticket={t.id}
+        data-travel={travel ? "moving" : undefined}
+        aria-label={`Filter the stream to ${t.id}`}
+        aria-describedby={stateId}
+        title={title}
+        onClick={() => onTicket(t.id)}
+        className={cn(classes, "text-left hover:bg-surface-2")}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <span
+      data-testid="room-ticket"
+      data-ticket={t.id}
+      data-travel={travel ? "moving" : undefined}
+      tabIndex={0}
+      aria-describedby={stateId}
+      title={title}
+      className={cn(classes, "hover:bg-surface-2")}
+    >
+      {content}
+    </span>
+  );
+}
