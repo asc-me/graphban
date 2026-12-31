@@ -247,9 +247,13 @@ def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):
 
 
 def _review_waits_on_live(wave: Wave, unheld: list, live: list, *,
-                          review_spawned: list | tuple = (), gate: str | None = None) -> list[str]:
+                          review_spawned: list | tuple = (), gate: str | None = None,
+                          can_take=None) -> list[str]:
     """Name what an unheld review row is waiting on (GRPH-1349, GRPH-1387). Logged once per
     row and reason, so a ten-minute wait is one line.
+
+    `can_take(child, row)` (GRPH-3540) says whether that reviewer's seat can take the row; a
+    row is never said to wait on a reviewer whose seat is scoped to another PRD or line.
 
     Since GRPH-1374 a live builder does not hold a review spawn, so only two things do, and
     only those are named: a review spawn of ours that has not claimed yet ("reviewer pid N
@@ -271,6 +275,8 @@ def _review_waits_on_live(wave: Wave, unheld: list, live: list, *,
         named = False
         for child in live:
             if child not in review_spawned or _child_touches(child, rid):
+                continue
+            if can_take is not None and not can_take(child, row):
                 continue
             if _has_claimed(child):
                 continue
@@ -2312,3 +2318,23 @@ from .until_merge import (  # noqa: E402
     _empty_branch_reason, _no_change_needed, _noted_heads, _recorded_pr_url,
 )
 from .propose import SIGN_OFF_ADAPTER  # noqa: E402
+
+
+def _count_reviewer_exit(fails: dict[str, int], scope: str, *, reviewed: bool,
+                         scope_unheld: bool, held: bool) -> None:
+    """Update the per-scope failed-reviewer count for one exited child (GRPH-3540).
+
+    A reviewer that signed off, bounced or passed an item (`reviewed`) is not a failure,
+    whatever it holds when it exits. A real failure, exiting with nothing reviewed while a
+    row in ITS scope is still unheld, counts against that scope alone.
+    """
+    if reviewed or held:
+        fails[scope] = 0
+    elif scope_unheld:
+        fails[scope] = fails.get(scope, 0) + 1
+
+
+def _rows_still_reviewable(rows: list, fails: dict[str, int], row_scope, limit: int) -> list:
+    """The unheld rows whose scope has not used up `limit` failed reviewers (GRPH-3540).
+    A scope past the limit stops getting reviewers; other scopes' rows are unaffected."""
+    return [r for r in rows if fails.get(row_scope(r), 0) < limit]
