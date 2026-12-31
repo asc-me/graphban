@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import type { AlertRow, LiveRoom } from "@/lib/types";
 
+import { AlertCard } from "./AlertCard";
 import { type RoomTicket, roomTickets } from "./liveUtils";
 
 /** Each notice kind's own word. A notice is neither group: the alerts read does not say
@@ -31,6 +32,9 @@ export function outsideNeedsPerson(
 
 /** Notices shown before the rest are folded behind a control (GRPH-3401). */
 export const NOTICE_LIMIT = 5;
+
+/** Cards that need a person shown before "Show all N" (GRPH-3523). */
+export const PERSON_LIMIT = 5;
 
 interface NoticeGroup {
   newest: AlertRow;
@@ -111,7 +115,7 @@ function ticketsIn(
   const out: HeldQuestion[] = [];
   for (const room of rooms) {
     const seen = new Set<string>();
-    for (const ticket of roomTickets(room.board)) {
+    for (const ticket of roomTickets(room.board, room.unheld)) {
       if (ticket.questionState !== state || seen.has(ticket.id)) continue;
       seen.add(ticket.id);
       out.push({ room, ticket });
@@ -120,42 +124,12 @@ function ticketsIn(
   return out;
 }
 
-function TicketRow({
-  q,
-  group,
-  onTicket,
-}: {
-  q: HeldQuestion;
-  group: "person" | "handled";
-  onTicket: (id: string) => void;
-}) {
-  return (
-    <li
-      data-testid="alert-ticket"
-      data-ticket={q.ticket.id}
-      data-group={group}
-      data-project={q.room.project_id}
-      className="text-[11.5px]"
-    >
-      <button
-        type="button"
-        onClick={() => onTicket(q.ticket.id)}
-        aria-label={`Filter the stream to ${q.ticket.id}`}
-        className="font-mono text-fg-2 underline decoration-dotted hover:text-fg"
-      >
-        {q.ticket.id}
-      </button>{" "}
-      <span className="text-faint">{q.room.name}</span>{" "}
-      <span className="text-fg-2">{q.ticket.title}</span>
-    </li>
-  );
-}
-
 /**
- * The side panel's alerts (GRPH-2941, PRD GRPH-P144 "Live side panel"), in two groups:
+ * The side panel's alerts (GRPH-2941, GRPH-3523, PRD GRPH-P164 "Alert cards"), in two groups:
  * needs a person — an alert that is `response_needed`, or a held ticket whose `question_state`
  * is `response_needed` — and being handled — a held ticket whose `question_state` is
- * `checking`. Every other alert is a notice under its own word.
+ * `checking`. Each is a card. Every other alert is a notice under its own word, left as
+ * GRPH-3401 made them, below the cards.
  *
  * Only the filter's rooms count, hidden rooms included: hiding a room hides its stages, never
  * what needs a person. A project outside the filter has no row; its alerts that need a
@@ -164,14 +138,30 @@ function TicketRow({
 export function AlertsList({
   rooms,
   alerts,
-  onTicket,
+  triageHref,
+  onTriageClick,
+  onShowRoom,
 }: {
   rooms: LiveRoom[];
   alerts: AlertRow[];
-  onTicket: (id: string) => void;
+  /** Builds the Triage link in the alert's own project. */
+  triageHref?: (projectId: string, itemId: string) => string;
+  onTriageClick?: (projectId: string) => void;
+  onShowRoom?: (projectId: string, ticketId: string) => void;
 }) {
   const [showRest, setShowRest] = useState(false);
+  const [showAllPerson, setShowAllPerson] = useState(false);
   const names = new Map(rooms.map((r) => [r.project_id, r.name]));
+  const tickets = new Map<string, { room: LiveRoom; ticket: RoomTicket }>();
+  for (const room of rooms) {
+    for (const ticket of roomTickets(room.board, room.unheld)) {
+      tickets.set(`${room.project_id}:${ticket.id}`, { room, ticket });
+    }
+  }
+  const hrefFor =
+    triageHref ??
+    ((_projectId: string, itemId: string) => `/triage?item=${encodeURIComponent(itemId)}`);
+
   const mine = alerts.filter((a) => names.has(a.project));
   const outside = outsideNeedsPerson(rooms, alerts);
   const personAlerts = mine.filter((a) => a.kind === "response_needed");
@@ -186,16 +176,81 @@ export function AlertsList({
     (q) => !named.has(q.ticket.id),
   );
   const handled = ticketsIn(rooms, "checking");
-  const nothing =
-    mine.length === 0 && personTickets.length === 0 && handled.length === 0;
+  const personCount = personAlerts.length + personTickets.length;
+  const handledCount = handled.length;
+  const nothing = mine.length === 0 && personCount === 0 && handledCount === 0;
+
+  const personCards = [
+    ...personAlerts.map((a) => {
+      const ticket = a.ticket ?? null;
+      const known = ticket ? tickets.get(`${a.project}:${ticket}`) : undefined;
+      const stage = a.stage ?? known?.ticket.stage ?? null;
+      const question = a.question || a.title || "";
+      const itemId = ticket ?? a.wait ?? a.id;
+      return (
+        <li
+          key={`alert:${a.id}`}
+          data-testid="live-alert"
+          data-project={a.project}
+          data-kind={a.kind}
+          className="text-[11.5px]"
+        >
+          <AlertCard
+            variant="person"
+            projectLabel={names.get(a.project) ?? a.project_tag ?? a.project}
+            projectTag={a.project_tag}
+            stage={stage}
+            askedBy={a.asked_by}
+            question={question}
+            reason={a.body?.trim() || "Waiting on a person."}
+            recommendation={a.recommendation?.text ?? null}
+            triageHref={hrefFor(a.project, itemId)}
+            onTriageClick={() => onTriageClick?.(a.project)}
+            onShowRoom={
+              ticket && onShowRoom ? () => onShowRoom(a.project, ticket) : null
+            }
+          />
+        </li>
+      );
+    }),
+    ...personTickets.map((q) => (
+      <li
+        key={`ticket:${q.room.project_id}:${q.ticket.id}`}
+        data-testid="alert-ticket"
+        data-ticket={q.ticket.id}
+        data-group="person"
+        data-project={q.room.project_id}
+        className="text-[11.5px]"
+      >
+        <AlertCard
+          variant="person"
+          projectLabel={q.room.name}
+          stage={q.ticket.stage}
+          askedBy={q.ticket.holderLabel || q.ticket.builder?.label || null}
+          question={q.ticket.title}
+          reason="Waiting on a person."
+          triageHref={hrefFor(q.room.project_id, q.ticket.id)}
+          onTriageClick={() => onTriageClick?.(q.room.project_id)}
+          onShowRoom={
+            onShowRoom ? () => onShowRoom(q.room.project_id, q.ticket.id) : null
+          }
+        />
+      </li>
+    )),
+  ];
+  const shownPerson = showAllPerson ? personCards : personCards.slice(0, PERSON_LIMIT);
 
   return (
     <section
       aria-label="Alerts"
       className="rounded-[11px] border border-line-2 bg-surface-2 p-3.5"
     >
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <h2 className="text-[13px] font-semibold">Alerts</h2>
+        <span data-testid="alerts-counts" className="font-mono text-small text-muted">
+          {personCount} {personCount === 1 ? "needs" : "need"} you · {handledCount} being
+          handled
+        </span>
         {outside > 0 && (
           <span
             data-testid="alerts-outside-filter"
@@ -211,53 +266,56 @@ export function AlertsList({
       ) : (
         <>
           <section aria-label="Needs a person" className="mt-2">
-            <h3 className="text-small font-medium text-st-blocked">
-              Needs a person
-            </h3>
-            {personAlerts.length === 0 && personTickets.length === 0 ? (
+            <h3 className="sr-only">Needs a person</h3>
+            {personCount === 0 ? (
               <p className="mt-0.5 text-[11.5px] text-faint">
                 No one is waiting on a person.
               </p>
             ) : (
-              <ul className="mt-1 space-y-1">
-                {personAlerts.map((a) => (
-                  <li
-                    key={a.id}
-                    data-testid="live-alert"
-                    data-project={a.project}
-                    data-kind={a.kind}
-                    className="text-[11.5px]"
+              <>
+                <ul className="mt-1 space-y-2">{shownPerson}</ul>
+                {personCount > PERSON_LIMIT && (
+                  <button
+                    type="button"
+                    aria-expanded={showAllPerson}
+                    onClick={() => setShowAllPerson((v) => !v)}
+                    className="mt-1.5 text-small text-fg-2 underline decoration-dotted hover:text-fg"
                   >
-                    <span className="text-faint">{names.get(a.project)}</span>{" "}
-                    <span className="text-fg-2">{a.title || a.question}</span>
-                  </li>
-                ))}
-                {personTickets.map((q) => (
-                  <TicketRow
-                    key={`${q.room.project_id}:${q.ticket.id}`}
-                    q={q}
-                    group="person"
-                    onTicket={onTicket}
-                  />
-                ))}
-              </ul>
+                    {showAllPerson ? "Show fewer" : `Show all ${personCount}`}
+                  </button>
+                )}
+              </>
             )}
           </section>
           <section aria-label="Being handled" className="mt-2">
-            <h3 className="text-small font-medium text-fg-2">Being handled</h3>
+            <h3 className="sr-only">Being handled</h3>
             {handled.length === 0 ? (
               <p className="mt-0.5 text-[11.5px] text-faint">
                 No agent is checking context.
               </p>
             ) : (
-              <ul className="mt-1 space-y-1">
+              <ul className="mt-1 space-y-2">
                 {handled.map((q) => (
-                  <TicketRow
+                  <li
                     key={`${q.room.project_id}:${q.ticket.id}`}
-                    q={q}
-                    group="handled"
-                    onTicket={onTicket}
-                  />
+                    data-testid="alert-ticket"
+                    data-ticket={q.ticket.id}
+                    data-group="handled"
+                    data-project={q.room.project_id}
+                    className="text-[11.5px]"
+                  >
+                    <AlertCard
+                      variant="handled"
+                      projectLabel={q.room.name}
+                      stage={q.ticket.stage}
+                      askedBy={q.ticket.builder?.label ?? q.ticket.holderLabel ?? null}
+                      question={q.ticket.title}
+                      onShowRoom={
+                        onShowRoom ? () => onShowRoom(q.room.project_id, q.ticket.id) : null
+                      }
+                      handledBy={q.ticket.held ? q.ticket.holderLabel : null}
+                    />
+                  </li>
                 ))}
               </ul>
             )}
