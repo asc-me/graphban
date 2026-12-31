@@ -353,7 +353,12 @@ describe("styles", () => {
     const css = readFileSync("src/components/kit/kit.css", "utf8");
     const animated = [...css.matchAll(/^\.(triage-[a-z-]+) \{[^}]*animation:/gm)].map((x) => x[1]);
     expect(animated.length).toBeGreaterThan(5);
-    const stopped = css.slice(css.lastIndexOf("@media (prefers-reduced-motion: reduce)"));
+    // Every reduced-motion block counts: other kit animations add their own after Triage's.
+    const blocks = css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(
+      /@media \(prefers-reduced-motion: reduce\) \{((?:[^{}]*\{[^{}]*\})*)\s*\}/g);
+    const stopped = [...blocks].flatMap((block) => [...block[1].matchAll(/([^{}]+)\{([^}]*)\}/g)])
+      .filter((rule) => /animation:\s*none/.test(rule[2]))
+      .flatMap((rule) => rule[1].split(",").map((s) => s.trim()));
     for (const name of animated) expect(stopped).toContain(`.${name}`);
   });
 });
