@@ -203,6 +203,8 @@ export function Stations({
         >
           <path
             d={route}
+            data-testid="walkway-dashes"
+            className={cn("live-walkway", reduced && "live-stopped")}
             fill="none"
             stroke="var(--color-line-3)"
             strokeWidth={2}

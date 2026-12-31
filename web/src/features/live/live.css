@@ -1,6 +1,7 @@
-/* Live rooms (GRPH-2937). A ticket that changed stage between two polls travels into its new
-   stage over --duration-travel. Under reduced motion the token is 0ms and the class is not
-   applied at all: travel becomes a cut. */
+/* Live rooms (GRPH-2937, GRPH-3520). A ticket that changed stage between two polls travels
+   into its new stage over --duration-travel, once, and rings when it lands. The ring is
+   visual only (aria-hidden): no sound and no screen-reader announcement. Under reduced
+   motion the token is 0ms, the classes are dropped and the media query stops every one. */
 @keyframes liveTravel {
   from { opacity: 0; transform: translateX(-1.5rem); }
   to { opacity: 1; transform: none; }
@@ -8,6 +9,17 @@
 
 .live-travel {
   animation: liveTravel var(--duration-travel) var(--ease-out) both;
+}
+
+@keyframes liveLandRing {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-st-in_progress) 65%, transparent); }
+  100% { box-shadow: 0 0 0 11px transparent; }
+}
+
+.live-ring {
+  display: block;
+  border-radius: inherit;
+  animation: liveLandRing 800ms var(--ease-out) var(--duration-travel) both;
 }
 
 /* Room cards (GRPH-3518): at least 380px wide, as many per row as fit, one per row on a
@@ -36,6 +48,15 @@
 
 .live-station-bar {
   animation: liveStationBar 1.6s ease-in-out infinite;
+}
+
+/* The walkway is a conveyor: its dashes run along the path from In toward Done. */
+@keyframes liveWalkway {
+  to { stroke-dashoffset: -8; }
+}
+
+.live-walkway {
+  animation: liveWalkway 0.9s linear infinite;
 }
 
 /* Stations are narrow at a 380px room card: tighten padding and pill type until the station
@@ -85,7 +106,8 @@
   }
 }
 
-.live-stopped {
+.live-stopped,
+.live-stopped * {
   animation: none;
 }
 
@@ -134,6 +156,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .live-travel { animation: none; }
+  .live-ring { animation: none; }
+  .live-walkway { animation: none; }
   .live-station-bar { animation: none; }
   .live-ticket-marked { animation: none; }
 }

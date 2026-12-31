@@ -11,6 +11,8 @@ import { Stations } from "./Stations";
 import { TicketPill } from "./TicketPill";
 import {
   type RoomTicket,
+  type TicketMove,
+  changeLine,
   roomCounts,
   roomTickets,
   ticketUrgency,
@@ -40,6 +42,8 @@ interface RoomProps {
   revealNonce?: number;
   /** Tickets that changed stage on the last poll; they travel unless motion is reduced. */
   moved: Set<string>;
+  /** The latest hand-off, bounce or escalation in this room, named in words at the bottom. */
+  latest?: TicketMove | null;
   reduced: boolean;
   onOpenAlone: () => void;
   onHide: () => void;
@@ -99,6 +103,7 @@ export function Room({
   open,
   revealNonce,
   moved,
+  latest,
   reduced,
   onOpenAlone,
   onHide,
@@ -123,6 +128,7 @@ export function Room({
       className={cn(
         "rounded-[11px] border bg-surface-2 p-3.5",
         needsYou > 0 ? "border-st-needs_you" : "border-line-2",
+        reduced && "live-stopped",
       )}
     >
       <header
@@ -260,6 +266,19 @@ export function Room({
             {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets.</p>}
           </div>
         ))}
+      {!collapsed && (
+        <p
+          data-testid="room-latest-change"
+          data-kind={latest ? (latest.bounced ? "bounced" : latest.escalated ? "escalated" : "hand-off") : undefined}
+          className={cn(
+            "mt-1 truncate px-1 text-small",
+            latest && (latest.bounced || latest.escalated) ? "text-st-review" : "text-muted",
+          )}
+          title={latest ? changeLine(latest) : undefined}
+        >
+          {latest ? changeLine(latest) : ""}
+        </p>
+      )}
       {!collapsed && open && <RoomQueues tickets={tickets} name={room.name} unheld={room.unheld} />}
     </section>
   );

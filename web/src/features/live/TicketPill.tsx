@@ -109,6 +109,13 @@ export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
       <span id={stateId} data-testid="ticket-status" data-state={state} className="live-pill-state">
         {word}
       </span>
+      {travel && (
+        <span
+          data-testid="ticket-ring"
+          aria-hidden="true"
+          className="live-ring pointer-events-none absolute inset-0"
+        />
+      )}
     </>
   );
 

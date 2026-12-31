@@ -1,32 +1,60 @@
 import * as React from "react";
 
 import { useReducedMotion } from "@/components/kit/shapes";
-import type { LiveRoom } from "@/lib/types";
+import type { LiveRoom, LiveStage } from "@/lib/types";
 
 import { Room, type RoomLinks, type RoomsView } from "./Room";
-import { roomTickets } from "./liveUtils";
+import { isBackwardMove, roomTickets, type TicketMove } from "./liveUtils";
 import "./live.css";
 
-/** Which tickets changed stage since the previous poll of the rooms. The first read moves
- *  nothing: there is no earlier stage to travel from. */
-function useMovedTickets(rooms: LiveRoom[]): Set<string> {
-  const prev = React.useRef<Map<string, string | null> | null>(null);
-  const [moved, setMoved] = React.useState<Set<string>>(() => new Set());
+interface SeenTicket {
+  stage: LiveStage | null;
+  bounces: number;
+  escalated: boolean;
+}
+
+interface RoomMotion {
+  /** `project:ticket` keys whose stage changed since the previous poll. */
+  moved: Set<string>;
+  /** The latest hand-off, bounce or escalation per project. */
+  latest: Map<string, TicketMove>;
+}
+
+/** Which tickets changed stage since the previous poll of the rooms, and the latest change
+ *  in each room. The first read moves nothing: there is no earlier stage to travel from.
+ *  Held and unheld tickets are both watched; only the latest polled stage counts. */
+function useMovedTickets(rooms: LiveRoom[]): RoomMotion {
+  const prev = React.useRef<Map<string, SeenTicket> | null>(null);
+  const kept = React.useRef<Map<string, TicketMove>>(new Map());
+  const [motion, setMotion] = React.useState<RoomMotion>(() => ({
+    moved: new Set(),
+    latest: new Map(),
+  }));
   React.useEffect(() => {
-    const now = new Map<string, string | null>();
-    for (const r of rooms) {
-      for (const t of roomTickets(r.board)) now.set(`${r.project_id}:${t.id}`, t.stage);
-    }
+    const now = new Map<string, SeenTicket>();
     const next = new Set<string>();
-    if (prev.current) {
-      for (const [k, stage] of now) {
-        if (prev.current.has(k) && prev.current.get(k) !== stage) next.add(k);
+    const latest = new Map(kept.current);
+    for (const r of rooms) {
+      let roomLatest: TicketMove | null = null;
+      for (const t of roomTickets(r.board, r.unheld)) {
+        const k = `${r.project_id}:${t.id}`;
+        now.set(k, { stage: t.stage, bounces: t.bounces, escalated: t.escalated });
+        const before = prev.current?.get(k);
+        if (!before) continue;
+        const stageChanged = before.stage !== t.stage;
+        const bounced = t.bounces > before.bounces || isBackwardMove(before.stage, t.stage);
+        const escalated = t.escalated && !before.escalated;
+        if (!stageChanged && !bounced && !escalated) continue;
+        if (stageChanged) next.add(k);
+        roomLatest = { id: t.id, from: before.stage, to: t.stage, bounced, escalated };
       }
+      if (roomLatest) latest.set(r.project_id, roomLatest);
     }
     prev.current = now;
-    setMoved(next);
+    kept.current = latest;
+    setMotion({ moved: next, latest });
   }, [rooms]);
-  return moved;
+  return motion;
 }
 
 /** Which projects a room links to or is linked from, as tags when the project read has them.
@@ -92,7 +120,7 @@ export function Rooms({
   reveal,
 }: RoomsProps) {
   const reduced = useReducedMotion();
-  const moved = useMovedTickets(rooms);
+  const { moved, latest } = useMovedTickets(rooms);
   const [soloId, setSoloId] = React.useState<string | null>(null);
   const rootRef = React.useRef<HTMLDivElement>(null);
   const lastReveal = React.useRef(0);
@@ -195,6 +223,7 @@ export function Rooms({
               open={solo === r.project_id}
               revealNonce={reveal?.projectId === r.project_id ? reveal.nonce : undefined}
               moved={roomMoved}
+              latest={latest.get(r.project_id) ?? null}
               reduced={reduced || !!stale?.has(r.project_id)}
               onOpenAlone={() => setSoloId(r.project_id)}
               onHide={() => {
