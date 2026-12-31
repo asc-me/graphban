@@ -221,10 +221,16 @@ def renumber_only(repo: Path | str, old: str, new: str, paths, base: str) -> boo
     Migration bodies are compared with the revision assignment, the down_revision
     assignment, and a ``Revises:`` line removed, paired by filename slug. A real
     ``upgrade()`` / ``downgrade()`` edit fails. Non-migration touchpoints must be
-    byte-identical. A file on ``new`` whose slug was not on ``old`` must be the same
-    path and bytes on ``base`` — a later rebase inherits the base's migrations, and
-    that is not a new review. The stored down_revision is not required to equal the
-    current base head: a base that moved again is the next rewrite, not a human edit.
+    byte-identical, or be exactly the range restatement. The files that restatement
+    writes are checked even when ``new`` left them identical to ``old``: a stale
+    generated copy is not in the diff, and it is not what the scripts produce.
+    That check runs when the touchpoints name only the migration, so an extra line
+    of AGENTS.md is still not a renumber. A repository with no range line, or
+    without both scripts, has nothing to restate. A file on ``new`` whose slug was
+    not on ``old`` must be the same path and bytes on ``base`` — a later rebase
+    inherits the base's migrations, and that is not a new review. The stored
+    down_revision is not required to equal the current base head: a base that
+    moved again is the next rewrite, not a human edit.
     """
     clean = [p.strip() for p in (paths or []) if isinstance(p, str) and p.strip()]
     if not clean or not (old or "").strip() or not (new or "").strip():
@@ -261,11 +267,15 @@ def renumber_only(repo: Path | str, old: str, new: str, paths, base: str) -> boo
                 return False
         if base_files is None or base_files.get(path) != src:
             return False
+    listed: list[str] = []
     if other:
         from .worktree import paths_unchanged
         if not paths_unchanged(repo, old, new, other):
-            return _only_restated(repo, old, new, other, new_files)
-    return True
+            changed = _diff_names(repo, old, new, other)
+            if changed is None or not changed or any(not _doc_path(p) for p in changed):
+                return False
+            listed = changed
+    return _only_restated(repo, old, new, listed, new_files)
 
 
 def _is_repo(repo: Path | str) -> bool:
@@ -640,31 +650,57 @@ def _blob(repo: Path | str, rev: str, path: str) -> bytes | None:
     return done.stdout if done.returncode == 0 else None
 
 
-def _only_restated(repo: Path | str, old: str, new: str, paths: list[str],
-                   new_files: dict[str, str]) -> bool:
-    """True when every change to ``paths`` is what restating the range produces.
+def _doc_path(path: str) -> bool:
+    return path == _AGENTS or path.startswith(_GENERATED)
 
-    Expected files are built from ``old``: its AGENTS.md with the head of ``new``'s chain,
-    and its own scripts run over that. So the scripts that run are the reviewed ones, and
-    any other edit to AGENTS.md or a generated file differs.
-    """
+
+def _nul_names(blob: str) -> list[str]:
+    return [name for name in blob.split("\0") if name]
+
+
+def _diff_names(repo: Path | str, old: str, new: str, paths: list[str]) -> list[str] | None:
     diff = _run(repo, "diff", "--name-only", "--no-renames", "-z", old, new, "--", *paths)
     if diff is None or diff.returncode != 0:
-        return False
-    changed = [p for p in diff.stdout.split("\0") if p]
-    if not changed or any(p != _AGENTS and not p.startswith(_GENERATED) for p in changed):
-        return False
+        return None
+    return _nul_names(diff.stdout)
+
+
+def _only_restated(repo: Path | str, old: str, new: str, listed: list[str],
+                   new_files: dict[str, str]) -> bool:
+    """True when ``new`` is exactly the restatement of ``old``, or there is nothing to restate.
+
+    Expected files are built from ``old``: its AGENTS.md with the head of ``new``'s chain,
+    and its own scripts run over that. Every file those scripts write is compared, including
+    one ``new`` left identical to ``old``. A stale copy is not in the old-to-new diff, so
+    comparing the diff alone accepts it (GRPH-3511). ``listed`` is the doc paths the caller
+    already saw change; a path there that the restatement did not write is another edit.
+    A repository with no range line, or without both scripts, has nothing to restate.
+    """
+    head = _head_number(new_files)
+    if not head:
+        return not listed
     parent = Path(tempfile.mkdtemp(prefix="gb-renumber-"))
     wt = parent / "wt"
     try:
         added = _run(repo, "worktree", "add", "--detach", "-q", str(wt), old)
         if added is None or added.returncode != 0:
             return False
-        restated, err = _restate_docs(wt, _head_number(new_files))
-        if not restated or err:
+        restated, err = _restate_docs(wt, head)
+        if err or not restated:
+            return not err and not listed
+        diff = _run(wt, "diff", "--name-only", "-z", "HEAD")
+        others = _run(wt, "ls-files", "--others", "--exclude-standard", "-z")
+        if diff is None or diff.returncode != 0 or others is None or others.returncode != 0:
             return False
-        return all((wt / p).is_file() and (wt / p).read_bytes() == _blob(repo, new, p)
-                   for p in changed)
+        written = _nul_names(diff.stdout + "\0" + others.stdout)
+        if not written or any(path not in written for path in listed):
+            return False
+        for path in written:
+            file = wt / path
+            got = _blob(repo, new, path)
+            if not file.is_file() or got is None or file.read_bytes() != got:
+                return False
+        return True
     except OSError:
         return False
     finally:

@@ -3,7 +3,10 @@
 Sabotage: drop the ``_restate_docs`` call in ``_commit`` and
 ``test_the_renumbered_head_states_the_new_range`` fails — the pushed head still says 0002.
 Sabotage: make ``_only_restated`` return True and
-``test_any_other_edit_is_not_a_renumber`` fails.
+``test_any_other_edit_is_not_a_renumber`` and
+``test_a_stale_generated_copy_is_not_a_renumber`` fail.
+Sabotage: return True before the ``_only_restated`` call when no doc path changed and
+``test_an_extra_line_with_only_the_migration_listed_is_not_a_renumber`` fails.
 """
 from __future__ import annotations
 
@@ -101,6 +104,8 @@ def test_the_renumbered_head_states_the_new_range(tmp_path):
     # main states 0002 and the branch 0003: the pushed head must still merge.
     _git(repo, "merge-tree", "--write-tree", "origin/main", got.sha)
     assert renumber.renumber_only(repo, reviewed, got.sha, _PATHS, "origin/main")
+    # The item's touchpoints may name only the migration. The same head is still a renumber.
+    assert renumber.renumber_only(repo, reviewed, got.sha, _PATHS[:1], "origin/main")
 
 
 @pytest.mark.parametrize("path", ["AGENTS.md", _COPY, _PACK])
@@ -133,3 +138,41 @@ def test_a_failing_script_holds_and_pushes_nothing(tmp_path):
     assert got.action == "held"
     assert "gen_playbooks.py failed: pack source moved" in got.reason
     assert _remote(repo) == reviewed
+
+
+def test_a_stale_generated_copy_is_not_a_renumber(tmp_path):
+    """Restating AGENTS.md and leaving the generated copies at the reviewed bytes is not a renumber.
+
+    Those copies are identical to reviewed, so they are absent from the old-to-new diff even
+    when the touchpoints name them. Regenerating still rewrites both.
+
+    Sabotage: in ``_only_restated``, compare only ``listed`` instead of every file the
+    restatement writes. This returns True.
+    """
+    repo, reviewed = _build(tmp_path)
+    got = _run(repo, reviewed)
+    assert got.action == "pushed", got.reason
+    _git(repo, "checkout", "-q", "--detach", got.sha)
+    _git(repo, "checkout", reviewed, "--", _COPY, _PACK)
+    stale = _commit(repo, "stale copies")
+
+    assert not renumber.renumber_only(repo, reviewed, stale, _PATHS, "origin/main")
+    _git(repo, "checkout", "-q", "--detach", stale)
+    _generate(repo)
+    dirty = _git(repo, "status", "--porcelain")
+    assert _COPY in dirty and _PACK in dirty
+
+
+def test_an_extra_line_with_only_the_migration_listed_is_not_a_renumber(tmp_path):
+    """An extra AGENTS.md line is not a renumber when the touchpoints name only the migration.
+
+    Sabotage: skip ``_only_restated`` when ``listed`` is empty. This returns True.
+    """
+    repo, reviewed = _build(tmp_path)
+    got = _run(repo, reviewed)
+    assert got.action == "pushed", got.reason
+    _git(repo, "checkout", "-q", "--detach", got.sha)
+    _write(repo, "AGENTS.md", (repo / "AGENTS.md").read_text(encoding="utf-8") + "slipped in\n")
+    edited = _commit(repo, "edit")
+
+    assert not renumber.renumber_only(repo, reviewed, edited, _PATHS[:1], "origin/main")
