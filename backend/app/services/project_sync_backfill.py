@@ -140,6 +140,7 @@ def _store_cloud(db: Session, project: Project, *, cloud_project_id: str, tag: s
         if not (row.cloud_project_id or "").strip():
             row.cloud_project_id = cloud_project_id
             row.cloud_project_tag = tag
+            row.share_details = False  # a new console project needs its own yes (GRPH-3481)
         row.sync_level = SYNC_LEVEL_SYNC
         if row.enabled_at is None:
             row.enabled_at = now

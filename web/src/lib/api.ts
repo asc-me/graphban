@@ -2135,6 +2135,7 @@ export const api = {
       purge?: boolean;
       cloud_project_id?: string;
       cloud_project_tag?: string;
+      share_details?: boolean;
     },
   ) => request<ProjectSyncResult>(`/sync/projects/${encodeURIComponent(id)}`, {
     method: "PUT", body: JSON.stringify(body),
