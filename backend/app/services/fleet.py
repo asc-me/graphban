@@ -9791,6 +9791,8 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         # An empty reason is refused in the receipt, before this write.
         item.touchpoints = items_svc.union_touchpoints(
             item.touchpoints, _changed_symbol_paths(reason))
+        from app.services import areas as areas_svc
+        areas_svc.refresh_item(db, item)  # GRPH-3486: new touchpoints can change a suggestion
     if kind == "moved":
         # GRPH-2479. The old name is another item's ref on the remote. Everything that
         # reads `item.branch` — the PR, a reviewer's fetch, `items_on_branch` in the CI

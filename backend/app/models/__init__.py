@@ -841,6 +841,13 @@ class Item(Base):
     status: Mapped[str] = mapped_column(String, default="backlog")
     tags: Mapped[list] = mapped_column(JSON, default=list)
     touchpoints: Mapped[list] = mapped_column(JSON, default=list)  # files/globs/modules the item affects
+    #: The one area of the project this item belongs to (GRPH-3486), by name. Suggested from the
+    #: touchpoints until a person or planner chooses (`area_chosen`); a removed area stays here.
+    area: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: True once a person or planner set or cleared `area`; a later touchpoint change never
+    #: overwrites a chosen area.
+    area_chosen: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
     #: Where this item's work LANDS: `repo` (files in a worktree) or `deploy` (a running
     #: system — a hosted platform, a live database, a secret store). GRPH-832.
     #:
@@ -6313,6 +6320,26 @@ class ArbiterSetting(Base):
     #: Why the last start was refused for its model (GRPH-3428); empty when none.
     last_failure: Mapped[str] = mapped_column(String, default="", server_default="",
                                               nullable=False)
+
+
+class ProjectArea(Base):
+    """One entry in a project's area list (GRPH-3486).
+
+    `kind` is `code` (a part of the code) or `subject` (a named subject crossing folders); a
+    subject wins over a part of the code when a task matches both. `paths` are directory
+    prefixes or globs."""
+
+    __tablename__ = "project_areas"
+    __table_args__ = (UniqueConstraint("project_id", "name", name="uq_project_areas_name"),)
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False, default="code")
+    paths: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
 class ArbiterWatcherReport(Base):

@@ -1046,6 +1046,8 @@ export interface Item {
   status: Status;
   tags: string[];
   touchpoints: string[];
+  /** Suggested from the touchpoints, or chosen (GRPH-3486); null = none. */
+  area?: string | null;
   effort: number;
   sort_order: number;
   blocker: string;
@@ -5672,4 +5674,11 @@ export interface FlowItemTimeline {
     reason: string | null;
     runs: { measured: boolean; elapsed_seconds: number | null; jobs: { name: string; runner_wait_seconds: number | null; running_seconds: number | null }[] }[];
   };
+}
+
+/** One entry in a project's area list (GRPH-3486). A subject wins over a part of the code. */
+export interface ProjectArea {
+  name: string;
+  kind: "code" | "subject";
+  paths: string[];
 }

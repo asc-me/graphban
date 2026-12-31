@@ -15,12 +15,13 @@ from app.db import get_db
 from app.errors import NotFound, Refused, Validation
 from app.models import ApiKey, Membership, Project, ProjectLink, User
 from app.schemas import (
-    GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
+    AreasWrite, GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
     ProjectSummaryOut, ProjectUpdate, UserOut,
 )
 from app.security import authz
 from app.security.apikey import is_api_key
 from app.security.deps import get_agent_key, get_current_user
+from app.services import areas as areas_svc
 from app.services import audit_export as audit_export_svc
 from app.services import code_sync
 from app.services import events as events_svc
@@ -754,6 +755,31 @@ def patch_gitops(project_id: str, body: GitopsPatch, db: Session = Depends(get_d
     )
     view = gitops.resolve(db, project_id)
     return gitops.fill_writable(view, db, user.id)
+
+
+@router.get("/{project_id}/areas")
+def get_areas(project_id: str, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """The project's area list (GRPH-3486); empty when it has none."""
+    authz.require_readable(db, user.id, project_id)
+    return {"areas": [areas_svc.view(a) for a in areas_svc.list_areas(db, project_id)]}
+
+
+@router.put("/{project_id}/areas")
+def put_areas(project_id: str, body: AreasWrite, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """Replace the area list. Tasks keep an area that is no longer listed."""
+    authz.require_writable(db, user.id, project_id)
+    try:
+        rows = areas_svc.replace_areas(db, project_id, [a.model_dump() for a in body.areas])
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    events_svc.record_user(
+        db, user, action="update_areas", target_type="project", target_id=project_id,
+        project_id=project_id, meta={"count": len(rows)},
+    )
+    return {"areas": [areas_svc.view(a) for a in rows]}
 
 
 @router.get("/{project_id}/members", response_model=list[MemberOut])
