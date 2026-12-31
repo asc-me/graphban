@@ -80,6 +80,12 @@
     font-size: 12px;
   }
 
+  /* The bounce count ends the row: a font with a taller content box than the design font
+     (a CI runner's fallback mono) would otherwise put its corner outside the round end. */
+  .live-pill-bounced {
+    padding-right: 0.375rem;
+  }
+
   .live-pill-main {
     column-gap: 0.25rem;
   }
