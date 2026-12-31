@@ -93,6 +93,41 @@ def test_timeout_kills_detached_grandchild_after_worker_exits(tmp_path):
             os.kill(g, signal.SIGKILL)
 
 
+def test_timeout_leaves_no_child_spawned_by_sigterm_handler(tmp_path):
+    late = tmp_path / "late"
+    stand_in = r"""
+import pathlib, signal, subprocess, sys, time
+
+def spawn_on_term(*args):
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    pathlib.Path(sys.argv[1]).write_text(str(child.pid))
+
+signal.signal(signal.SIGTERM, spawn_on_term)
+pathlib.Path(sys.argv[2]).touch()
+time.sleep(60)
+"""
+    ready = tmp_path / "ready"
+    r = subprocess.run(
+        [sys.executable, str(GUARD), "run", "--timeout", "1", "--",
+         sys.executable, "-c", stand_in, str(late), str(ready)],
+        capture_output=True, text=True, timeout=20,
+    )
+    # A hard kill can prevent the handler from running at all.
+    pid = int(late.read_text()) if late.exists() else None
+    try:
+        assert ready.exists()
+        assert r.returncode == 124
+        assert "timed out" in r.stdout
+        assert pid is None or not _alive(pid)
+    finally:
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
 def test_passing_command_keeps_exit_code():
     for code in (0, 7):
         r = subprocess.run([sys.executable, str(GUARD), "run", "--timeout", "30", "--",

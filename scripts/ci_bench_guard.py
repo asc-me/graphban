@@ -9,9 +9,9 @@ Two subcommands:
   only, never by name.
 - ``run --timeout SECONDS -- CMD...``: run CMD in its own session. If it outlives the
   timeout, kill every process the bench started, print a message saying the bench timed
-  out, and exit 124. The guard is a child subreaper and records descendants while CMD
-  runs, so a browser that moved to its own session is still killed after its worker
-  exits and it is reparented. Otherwise exit with CMD's own exit code.
+  out, and exit 124. The guard is a child subreaper, so a browser that moved to its own
+  session is still killed after its worker exits and it is reparented. Otherwise exit
+  with CMD's own exit code.
 """
 from __future__ import annotations
 
@@ -47,15 +47,6 @@ def _cmdline(pid: int) -> str:
         return ""
 
 
-def _starttime(pid: int) -> str | None:
-    try:
-        with open(f"/proc/{pid}/stat") as fh:
-            data = fh.read()
-        return data.rsplit(")", 1)[1].split()[19]
-    except (OSError, ValueError, IndexError):
-        return None
-
-
 def _become_subreaper() -> None:
     # Orphans of a dead worker reparent here instead of PID 1, so they stay in our tree.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -79,17 +70,15 @@ def descendants(root: int) -> list[int]:
     return out
 
 
-def _kill(pids: list[int]) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        alive = []
-        for pid in pids:
-            try:
-                os.kill(pid, sig)
-                alive.append(pid)
-            except (ProcessLookupError, PermissionError):
-                pass
-        if sig == signal.SIGTERM and alive:
-            time.sleep(1)
+def _signal(pids: list[int], sig: int) -> bool:
+    sent = False
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+            sent = True
+        except (ProcessLookupError, PermissionError):
+            pass
+    return sent
 
 
 def sweep(root: str) -> int:
@@ -110,72 +99,43 @@ def sweep(root: str) -> int:
         if cwd == root or cwd.startswith(root + os.sep):
             victims.append(pid)
             print(f"leftover process {pid} (cwd {cwd}): {_cmdline(pid)[:200]}", flush=True)
-    _kill(victims)
+    if _signal(victims, signal.SIGTERM):
+        time.sleep(1)
+        _signal(victims, signal.SIGKILL)
     print(f"swept {len(victims)} leftover process(es) under {root}", flush=True)
     return 0
 
 
-def _remember(owned: dict[int, str]) -> None:
-    for pid in descendants(os.getpid()):
-        st = _starttime(pid)
-        if st is not None:
-            owned[pid] = st
-
-
-def _still_owned(owned: dict[int, str]) -> list[int]:
-    live = []
-    for pid, st in owned.items():
-        if _starttime(pid) == st:
-            live.append(pid)
-    return live
-
-
-def _reap_children() -> None:
+def _kill_tree(tree: list[int]) -> None:
+    # SIGTERM handlers can fork a new session after the scan. Kill directly, then
+    # rescan until waitpid confirms that even children adopted during shutdown are gone.
+    deadline = time.monotonic() + 5
+    _signal(tree, signal.SIGKILL)
     while True:
         try:
             waited, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
             return
-        if waited == 0:
+        if waited:
+            continue
+        if time.monotonic() >= deadline:
+            print("::error::Could not confirm all bench processes exited", flush=True)
             return
+        time.sleep(0.01)
+        _signal(descendants(os.getpid()), signal.SIGKILL)
 
 
 def run(timeout: float, cmd: list[str]) -> int:
     _become_subreaper()
     proc = subprocess.Popen(cmd, start_new_session=True)
-    owned: dict[int, str] = {}
-    deadline = time.monotonic() + timeout
-    while True:
-        _remember(owned)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            return proc.wait(timeout=min(0.25, remaining))
-        except subprocess.TimeoutExpired:
-            continue
-    _remember(owned)
-    tree = sorted(set(_still_owned(owned)) | set(descendants(os.getpid())))
-    print(f"::error::Canvas perf bench timed out after {timeout:g}s; "
-          f"killing {len(tree)} process(es)", flush=True)
-    for pid in tree:
-        try:
-            os.kill(pid, signal.SIGSTOP)  # freeze so nothing respawns while we kill
-        except OSError:
-            pass
-    _remember(owned)
-    tree = sorted(set(tree) | set(_still_owned(owned)) | set(descendants(os.getpid())))
-    for pid in tree:
-        try:
-            os.kill(pid, signal.SIGCONT)
-        except OSError:
-            pass
-    _kill(tree)
     try:
-        proc.wait(timeout=5)
+        return proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         pass
-    _reap_children()
+    tree = descendants(os.getpid())
+    print(f"::error::Canvas perf bench timed out after {timeout:g}s; "
+          f"killing {len(tree)} process(es)", flush=True)
+    _kill_tree(tree)
     return TIMED_OUT
 
 
