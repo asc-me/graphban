@@ -43,7 +43,7 @@ export function ProjectChips({ rooms, hidden, onToggle, onShowAll }: ProjectChip
                 "inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[12px]",
                 hiddenRoom
                   ? "border-control text-muted"
-                  : "border-line-2 text-fg-2 hover:border-control-hover",
+                  : "border-control text-fg-2 hover:border-control-hover",
               )}
             >
               {needsPerson(r) && (
