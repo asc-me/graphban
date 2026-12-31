@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { fetchHeaders } from "./harness-test";
+import { CONNECTIONS_PER_PAGE, fetchHeaders, limiter } from "./harness-test";
 
 function freeCount(agent: Agent): number {
   return Object.values(agent.freeSockets).flat().length;
@@ -32,6 +32,33 @@ describe("harness route.fetch", () => {
   it("route.fetch sends those headers", () => {
     const source = readFileSync(resolve(process.cwd(), "e2e/harness-test.ts"), "utf8");
     expect(source).toContain("headers: fetchHeaders(route.request().headers())");
+  });
+
+  it("holds calls past the limit and runs each one once", async () => {
+    const inTurn = limiter(CONNECTIONS_PER_PAGE);
+    let active = 0;
+    let peak = 0;
+    const runs: number[] = [];
+    const call = (i: number) =>
+      inTurn(async () => {
+        peak = Math.max(peak, ++active);
+        runs.push(i);
+        await new Promise((r) => setTimeout(r, i % 3));
+        active--;
+        // A failed call must give its slot back.
+        if (i % 7 === 0) throw new Error(`boom ${i}`);
+        return i;
+      });
+    const settled = await Promise.allSettled(Array.from({ length: 40 }, (_, i) => call(i)));
+    expect(peak).toBe(6);
+    expect([...runs].sort((a, b) => a - b)).toEqual(Array.from({ length: 40 }, (_, i) => i));
+    expect(settled.filter((s) => s.status === "rejected")).toHaveLength(6);
+  });
+
+  it("route.fetch goes through the limiter", () => {
+    const source = readFileSync(resolve(process.cwd(), "e2e/harness-test.ts"), "utf8");
+    expect(source).toContain("const inTurn = limiter(CONNECTIONS_PER_PAGE);");
+    expect(source).toMatch(/await inTurn\(\(\) =>\s+route\.fetch\(/);
   });
 
   it("keep-alive leaves a socket to reuse; connection close does not", async () => {
