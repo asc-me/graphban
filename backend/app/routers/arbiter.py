@@ -67,7 +67,8 @@ def list_wanted(key: ApiKey = Depends(_watcher), db: Session = Depends(get_db)):
     first, then the projects take turns. The server chooses; the watcher reads top down."""
     from app.services import arbiter_config, arbiter_queue
 
-    return {"max_running": arbiter_config.read(db)["max_running"],
+    cfg = arbiter_config.read(db)
+    return {"max_running": cfg["max_running"], "model": cfg["model"],
             "wanted": arbiter_queue.wanted_in_order(db)}
 
 
