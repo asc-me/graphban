@@ -1762,10 +1762,15 @@ def _record_refusal(view: ArbiterView, directory: Path, wait: str, version: str,
 def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float] = time.time,
                   limit: int = ARBITER_LIMIT,
                   kill: Callable[[int, str | None], None] = stop_arbiter,
-                  log: Callable[[str], None] = print) -> list[str]:
+                  log: Callable[[str], None] = print,
+                  read_exit: bool = False) -> list[str]:
     """Stop every arbiter child past `limit`, and record each one that has ended on its
     question: `timed_out` when this watcher stopped it, else `exited` (the server reads whether
-    it recommended). A record that did not land is kept and posted next cycle; one the server
+    it recommended). With `read_exit` (the whole-server watcher, GRPH-3432) a child that ended by
+    itself on its harness's own error saying the model is out of quota or signed out is recorded
+    `out_of_quota` or `signed_out` instead, with the reset time if the harness gave one. The
+    server still reads whether the child recommended: a ruling on that version is stored as
+    `recommended` even if this ending was a pause. A record that did not land is kept and posted next cycle; one the server
     refused (4xx) is dropped with a log line. Returns the questions recorded.
 
     A live pid whose start token is missing or not the recorded one is not our child: it is
@@ -1797,12 +1802,24 @@ def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float
         stopped = bool(rec.get("stopped"))
         detail = (f"stopped at its {limit // 60} min time limit" if stopped
                   else "the child exited")
+        ended, extra = "timed_out" if stopped else "exited", {}
+        if read_exit and not stopped:
+            from .arbiter_exit import classify
+
+            kind, reset_at = classify(directory / f"arbiter-{wait}.out",
+                                      str(rec.get("harness") or ""))
+            if kind:
+                ended = kind
+                detail = "the model is " + ("out of quota" if kind == "out_of_quota"
+                                            else "signed out")
+                if reset_at:
+                    extra["reset_at"] = reset_at
         try:
             got = view.record(wait=wait, model=str(rec.get("model") or ""),
                               harness=str(rec.get("harness") or ""),
-                              ended="timed_out" if stopped else "exited", detail=detail,
+                              ended=ended, detail=detail,
                               question_version=str(rec.get("question_version") or ""),
-                              seat=str(rec.get("seat") or ""))
+                              seat=str(rec.get("seat") or ""), **extra)
         except ObservationRefused as exc:
             if exc.status is not None and 400 <= exc.status < 500:
                 log(f"watcher: {wait}'s arbiter try was refused by the server and dropped: {exc}")
@@ -1813,7 +1830,7 @@ def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float
         else:
             tried = got.get("try") or {}
             log(f"watcher: {wait}'s arbiter try {tried.get('n', rec.get('n', '?'))} ended: "
-                f"{tried.get('ended', 'timed_out' if stopped else 'exited')}")
+                f"{tried.get('ended', ended)}")
             left = got.get("left_to_person") or {}
             if left.get("reason"):
                 log(f"watcher: {wait}: {left['reason']}")
