@@ -1,0 +1,257 @@
+# Record which backend tests ran which app files (GRPH-3610, spec GRPH-P172).
+#
+# `scripts/scan_ci.py --backend-plan` chooses the tests for a diff from this map. Recording
+# it means running the whole backend suite again with coverage, on both engines, so it is
+# NOT part of `ci.yml`: there it ran on every backend push to main, more than doubled that
+# run's backend machine time, and kept the run open (pushes to main share one concurrency
+# group, and `ci_push_base` and the drains read the conclusion of the whole run).
+#
+# So it runs here, once a day, in its own concurrency group, and nothing reads its
+# conclusion. A map is valid for 7 days (`MAP_MAX_AGE_DAYS`), so one a day is enough. The
+# `due` job skips the day when nothing under `backend/` changed since the last map and that
+# map is not yet near the age a plan refuses (`scan_ci.map_due`).
+#
+# A MAP IS WRITTEN ONLY WHEN EVERY SHARD PASSED. A shard that failed, timed out or lost a
+# worker has partial coverage, and a map built from it names too few tests without saying
+# so. Each shard uploads its part only after its pytest step exits 0, the `map` job runs
+# only when all seven succeeded, and `--record-map` refuses a set with a part missing. The
+# map says how many shards of which engines it holds, and a plan refuses a map that does
+# not. No step here has `continue-on-error`.
+#
+# No map, or a refused map, is safe: the plan then runs everything.
+#
+# What one recording costs is in docs/ci-runners.md ("The backend test map").
+name: Backend test map
+
+on:
+  schedule:
+    # 04:23 UTC. Off the hour, when GitHub's scheduler is busiest.
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Record even when nothing under backend/ changed since the last map
+        type: boolean
+        default: false
+
+# One group, never the group of a CI run. A second recording waits for the first; it does
+# not cancel it, because a cancelled recording has spent its runner minutes for nothing.
+concurrency:
+  group: backend-test-map
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # `due` lists this repository's artifacts to find the last map.
+  actions: read
+
+jobs:
+  due:
+    name: Is a new map due?
+    # The map is of main. A manual run on another branch would record a commit no plan's
+    # head descends from.
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, graphban-ci]
+    timeout-minutes: 20
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The diff from the last map's commit to this one needs both.
+          fetch-depth: 0
+      - name: Compare with the last map
+        id: due
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          # The newest unexpired `backend-test-map` artifact recorded on main: its commit and
+          # when it was made. A failed lookup leaves both empty, which answers "due".
+          last=$(gh api "repos/$REPO/actions/artifacts?name=backend-test-map&per_page=100" \
+            --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "main")] | sort_by(.created_at) | last | if . then "\(.workflow_run.head_sha) \(.created_at)" else "" end' || true)
+          read -r last_commit last_recorded <<< "$last" || true
+          set -- --last-commit "${last_commit:-}" --last-recorded "${last_recorded:-}"
+          if [ "$FORCE" = "true" ]; then set -- "$@" --force; fi
+          # Not piped: a failure to decide must fail this job, not read as "not due".
+          python3 scripts/scan_ci.py --map-due --head "$GITHUB_SHA" "$@" > "$RUNNER_TEMP/due.txt"
+          cat "$RUNNER_TEMP/due.txt" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/due.txt"
+
+  # The same install and the same pytest command as `backend-sqlite` in ci.yml, plus
+  # coverage. `--cov-context=test` switches context at the start of each test item, so
+  # fixture setup and teardown are credited to the test that used them.
+  sqlite:
+    name: Record (SQLite) (${{ matrix.shard }}/3)
+    needs: due
+    if: needs.due.outputs.due == 'true'
+    runs-on: [self-hosted, graphban-ci]
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/3
+      PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
+    steps:
+      - uses: actions/checkout@v4
+      - id: oom_window
+        run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+          cache-dependency-glob: backend/pyproject.toml
+      - run: uv venv --python 3.12 .venv
+      - run: python3 scripts/lock_constraints.py write uv.lock "$RUNNER_TEMP/lock-constraints.txt"
+      - run: uv pip install -e ".[dev]" -c "$RUNNER_TEMP/lock-constraints.txt"
+      - name: The suite's venv equals uv.lock
+        run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
+      # Coverage with a context per test is slower than the plain run (see
+      # docs/ci-runners.md), so the bound is 20 minutes where ci.yml has 15, and the
+      # stack-dump watchdog fires at 15 and 18 min.
+      - name: pytest with coverage (this shard)
+        timeout-minutes: 20
+        env:
+          GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
+          COVERAGE_FILE: ${{ runner.temp }}/coverage/coverage.dat
+        run: |
+          mkdir -p "$RUNNER_TEMP/coverage"
+          scripts/stackdump_watchdog.sh 900,1080 -- .venv/bin/python -m pytest -q -n auto --cov=app --cov-context=test --cov-report=
+      # Reached only when pytest exited 0. The part is a few hundred kB of JSON; the
+      # coverage data it is read from stays on the runner.
+      - name: This shard's part of the map
+        timeout-minutes: 10
+        run: >-
+          .venv/bin/python ../scripts/scan_ci.py --shard-map
+          --coverage-data "$RUNNER_TEMP/coverage/coverage.dat"
+          --engine sqlite --shard "$GRAPHBAN_TEST_SHARD" --head "$GITHUB_SHA"
+          --map-out "$RUNNER_TEMP/test-map/shard.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-map-shard-sqlite-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-map/shard.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Host OOM kills during this job
+        if: failure() && steps.oom_window.outcome == 'success'
+        run: scripts/host_oom.sh "${{ steps.oom_window.outputs.since }}"
+
+  # As `backend-postgres` in ci.yml, plus coverage.
+  postgres:
+    name: Record (Postgres + pgvector) (${{ matrix.shard }}/4)
+    needs: due
+    if: needs.due.outputs.due == 'true'
+    runs-on: [self-hosted, graphban-ci]
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      db:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: graphban_test
+        # A random host port, as in ci.yml: several jobs share one machine.
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+          --tmpfs /var/lib/postgresql/data:rw,size=2048m
+          --shm-size 1g
+    env:
+      GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/4
+      PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
+    steps:
+      - uses: actions/checkout@v4
+      - id: oom_window
+        run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+          cache-dependency-glob: backend/pyproject.toml
+      - run: uv venv --python 3.12 .venv
+      - run: python3 scripts/lock_constraints.py write uv.lock "$RUNNER_TEMP/lock-constraints.txt"
+      - run: uv pip install -e ".[dev]" -c "$RUNNER_TEMP/lock-constraints.txt"
+      - name: The suite's venv equals uv.lock
+        run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
+      - name: pytest with coverage (this shard)
+        timeout-minutes: 20
+        env:
+          GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
+          COVERAGE_FILE: ${{ runner.temp }}/coverage/coverage.dat
+          DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:${{ job.services.db.ports['5432'] }}/graphban_test
+        run: |
+          mkdir -p "$RUNNER_TEMP/coverage"
+          scripts/stackdump_watchdog.sh 900,1080 -- .venv/bin/python -m pytest -q -n auto --dist worksteal --cov=app --cov-context=test --cov-report=
+      - name: This shard's part of the map
+        timeout-minutes: 10
+        run: >-
+          .venv/bin/python ../scripts/scan_ci.py --shard-map
+          --coverage-data "$RUNNER_TEMP/coverage/coverage.dat"
+          --engine postgres --shard "$GRAPHBAN_TEST_SHARD" --head "$GITHUB_SHA"
+          --map-out "$RUNNER_TEMP/test-map/shard.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-map-shard-postgres-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-map/shard.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Host OOM kills during this job
+        if: failure() && steps.oom_window.outcome == 'success'
+        run: scripts/host_oom.sh "${{ steps.oom_window.outputs.since }}"
+
+  # Plain python3: the parts are JSON, so this job installs nothing.
+  map:
+    name: Write the map
+    needs: [due, sqlite, postgres]
+    # Written out, though a failed need already skips a job: this line is the rule.
+    if: needs.due.outputs.due == 'true' && needs.sqlite.result == 'success' && needs.postgres.result == 'success'
+    runs-on: [self-hosted, graphban-ci]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: backend-test-map-shard-*
+          path: ${{ runner.temp }}/test-map-shards
+      # Exits 1 and writes nothing when a part is missing, is from another commit, or
+      # names no test.
+      - name: Every shard's part, or no map
+        run: >-
+          python3 scripts/scan_ci.py --record-map
+          --shard-dir "$RUNNER_TEMP/test-map-shards" --head "$GITHUB_SHA"
+          --map-out "$RUNNER_TEMP/backend-test-map.json"
+      # 30 days, though a plan refuses a map older than 7: `due` reads the newest one's
+      # commit, and a person can read an older one.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-map
+          path: ${{ runner.temp }}/backend-test-map.json
+          if-no-files-found: error
+          retention-days: 30

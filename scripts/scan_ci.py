@@ -46,6 +46,11 @@ credential wrote is not evidence this run checked anything.
 
 The separate --fleet-plan mode prints a proposed set of backend test files for a shadow
 comparison. It runs no scans or tests and writes no attestation. Required CI stays in force.
+
+The backend selection (GRPH-3610) has its own modes, none of which scans or attests:
+--backend-plan prints the tests a diff selects, --backend-history replays that on recent
+commits, and --map-due, --shard-map and --record-map are the three steps of
+`.github/workflows/backend-test-map.yml`, which records the file->tests map the plan reads.
 """
 from __future__ import annotations
 
@@ -89,6 +94,8 @@ MAPPED: tuple[tuple[str, str], ...] = (
     (".github/workflows/ci.yml", "backend/"),
     # Runs shell on our self-hosted runners; scanned like ci.yml (docs/ci-runners.md).
     (".github/workflows/stale-base.yml", "backend/"),
+    # Records the backend test map on our runners; test_ci_shape.py reads it (GRPH-3610).
+    (".github/workflows/backend-test-map.yml", "backend/"),
     # The release workflows run scripts/graphban_release.py (GRPH-2518) — scanned with it.
     (".github/workflows/release-*.yml", "backend/"),
     ("scripts/**", "backend/"),
@@ -455,18 +462,22 @@ def test_path_from_context(ctx: str) -> str:
     raise DiffError(f"coverage context {ctx!r} does not resolve to a test file")
 
 
-def map_from_coverage(data_file: str, *, commit: str, recorded_at: float | None = None) -> dict:
-    """Build the file->tests map from a full run's pytest-cov data (`--cov-context=test`).
+def _coverage_tests(data_file: str) -> dict[str, set[str]]:
+    """App file -> test files, read from one pytest-cov data file (`--cov-context=test`).
 
     Empty contexts are import-time execution, not a test, and are skipped. Any other
     context that does not resolve to a test file is an error: dropping it would be a
     silent miss.
     """
-    import coverage  # only the recording run on main has it
+    import coverage  # only the recording run has it
+    # coverage reads a missing file as empty data, with no error.
+    if not pathlib.Path(data_file).is_file():
+        raise DiffError(f"coverage data file {data_file} does not exist")
     data = coverage.CoverageData(basename=data_file)
     data.read()
     files: dict[str, set[str]] = {}
-    unresolved: list[str] = []
+    unresolved: set[str] = set()
+    resolved: dict[str, str] = {}
     for f in data.measured_files():
         rel = _app_rel(f)
         if rel is None:
@@ -478,38 +489,182 @@ def map_from_coverage(data_file: str, *, commit: str, recorded_at: float | None 
         for ctx in seen:
             if not ctx:
                 continue
-            try:
-                tests.add(test_path_from_context(ctx))
-            except DiffError:
-                unresolved.append(ctx)
+            if ctx not in resolved:
+                try:
+                    resolved[ctx] = test_path_from_context(ctx)
+                except DiffError:
+                    unresolved.add(ctx)
+                    continue
+            tests.add(resolved[ctx])
         files[rel] = tests
     if unresolved:
-        sample = ", ".join(sorted(set(unresolved))[:5])
+        sample = ", ".join(sorted(unresolved)[:5])
         raise DiffError(f"coverage context does not resolve to a test file: {sample}")
-    return {"commit": commit, "recorded_at": recorded_at or time.time(),
+    return files
+
+
+def _shard_of(shard: str) -> tuple[int, int]:
+    """`2/3` -> (2, 3), the form `GRAPHBAN_TEST_SHARD` takes."""
+    m = re.fullmatch(r"(\d+)/(\d+)", shard.strip())
+    if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
+        raise DiffError(f"shard {shard!r} is not N/M with 1 <= N <= M")
+    return int(m.group(1)), int(m.group(2))
+
+
+def map_from_coverage(data_file: str, *, commit: str, engine: str, shard: str) -> dict:
+    """One shard's part of the map, from the coverage data of a pytest run that PASSED.
+
+    The caller runs this only after pytest exits 0: a shard that failed, timed out or lost
+    a worker has partial coverage, and its part must not exist. A shard that names no test
+    is refused here, because coverage that recorded nothing reads as "no test ran this
+    file" for every file.
+    """
+    if engine not in BACKEND_ENGINES:
+        raise DiffError(f"engine {engine!r} is not one of {BACKEND_ENGINES}")
+    n, of = _shard_of(shard)
+    files = _coverage_tests(data_file)
+    tests = set().union(*files.values()) if files else set()
+    if not tests:
+        raise DiffError(f"{engine} shard {n}/{of} recorded no test in {data_file}")
+    return {"commit": commit, "engine": engine, "shard": n, "of": of, "tests": len(tests),
             "files": {k: sorted(v) for k, v in sorted(files.items())}}
 
 
-def record_map(data_file: str, out: str, *, commit: str,
+def write_shard_map(data_file: str, out: str, *, commit: str, engine: str,
+                    shard: str) -> dict:
+    part = map_from_coverage(data_file, commit=commit, engine=engine, shard=shard)
+    path = pathlib.Path(out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(part) + "\n", encoding="utf-8")
+    return part
+
+
+def combine_shards(shard_dir: str, *, commit: str, recorded_at: float | None = None) -> dict:
+    """The whole map from the shard parts under `shard_dir`, or a `DiffError` naming what
+    is missing.
+
+    Complete means: for each engine in `BACKEND_ENGINES`, parts 1..M of the M that engine's
+    parts declare, all recorded at `commit`. A shard whose pytest step failed uploaded no
+    part, so it is missing here and no map is written; the plan then runs everything.
+    """
+    parts: dict[str, dict[int, dict]] = {}
+    for path in sorted(pathlib.Path(shard_dir).rglob("*.json")):
+        try:
+            part = json.loads(path.read_text(encoding="utf-8"))
+            engine, n, of = part["engine"], int(part["shard"]), int(part["of"])
+            files = part["files"]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise DiffError(f"shard part {path.name} cannot be read: {e}") from e
+        if part.get("commit") != commit:
+            raise DiffError(f"{engine} shard {n}/{of} was recorded at "
+                            f"{str(part.get('commit'))[:9]}, not {commit[:9]}")
+        if not isinstance(files, dict) or not part.get("tests") or not 1 <= n <= of:
+            raise DiffError(f"{engine} shard {n}/{of} names no test or is not a shard")
+        if n in parts.setdefault(engine, {}):
+            raise DiffError(f"{engine} shard {n}/{of} is there twice")
+        parts[engine][n] = part
+    missing = []
+    counts: dict[str, int] = {}
+    for engine in BACKEND_ENGINES:
+        got = parts.get(engine) or {}
+        totals = {p["of"] for p in got.values()}
+        if not got:
+            missing.append(f"every {engine} shard")
+            continue
+        if len(totals) != 1:
+            raise DiffError(f"{engine} shards disagree on how many there are: {sorted(totals)}")
+        of = totals.pop()
+        missing += [f"{engine} {n}/{of}" for n in range(1, of + 1) if n not in got]
+        counts[engine] = of
+    unexpected = sorted(set(parts) - set(BACKEND_ENGINES))
+    if unexpected:
+        raise DiffError(f"shard parts for an engine the selection does not run: {unexpected}")
+    if missing:
+        raise DiffError("the map needs every shard to have passed; missing: "
+                        + ", ".join(missing))
+    files: dict[str, set[str]] = {}
+    for got in parts.values():
+        for part in got.values():
+            for rel, tests in part["files"].items():
+                files.setdefault(rel, set()).update(tests)
+    return {"commit": commit, "recorded_at": recorded_at or time.time(),
+            "engines": counts, "shards": sum(counts.values()),
+            "files": {k: sorted(v) for k, v in sorted(files.items())}}
+
+
+def record_map(shard_dir: str, out: str, *, commit: str,
                recorded_at: float | None = None) -> dict:
-    """Write the map a later plan can fetch. Raises on a context that is not a test file."""
-    recorded = map_from_coverage(data_file, commit=commit, recorded_at=recorded_at)
+    """Write the map a later plan can fetch. Writes nothing unless every shard is there."""
+    recorded = combine_shards(shard_dir, commit=commit, recorded_at=recorded_at)
     path = pathlib.Path(out)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
     return recorded
 
 
+# The daily recording refreshes a map this long before a plan would refuse it for age, so a
+# quiet week does not end with every plan running everything.
+MAP_REFRESH_DAYS = MAP_MAX_AGE_DAYS - 2
+
+
+def map_due(repo: pathlib.Path, *, last_commit: str, last_recorded_at: float,
+            head: str = "HEAD", now: float | None = None, force: bool = False) -> dict:
+    """Whether the scheduled run should record a new map, and why.
+
+    A recording is the whole backend suite again with coverage, so it is skipped when the
+    last map is still right: nothing under `backend/` changed since its commit and it is
+    not near the age a plan refuses. Anything that cannot be read answers "due".
+    """
+    now = time.time() if now is None else now
+    if force:
+        return {"due": True, "reason": "forced by whoever started the run"}
+    if not last_commit:
+        return {"due": True, "reason": "no earlier map was found"}
+    age = (now - last_recorded_at) / 86400
+    if age > MAP_REFRESH_DAYS:
+        return {"due": True, "reason": f"the map of {last_commit[:9]} is {age:.1f} days old; "
+                                       f"a plan refuses it after {MAP_MAX_AGE_DAYS}"}
+    try:
+        _git(repo, "merge-base", "--is-ancestor", last_commit, head)
+        changed = [p for p in _git(repo, "diff", "--name-only", last_commit, head, "--",
+                                   "backend/").splitlines() if p]
+    except DiffError as e:
+        return {"due": True, "reason": f"the map of {last_commit[:9]} cannot be compared "
+                                       f"with {head[:9]}: {e}"}
+    if changed:
+        return {"due": True, "reason": f"{len(changed)} file(s) under backend/ changed since "
+                                       f"the map of {last_commit[:9]}"}
+    return {"due": False, "reason": f"nothing under backend/ changed since the map of "
+                                    f"{last_commit[:9]}, recorded {age:.1f} days ago"}
+
+
+def _epoch(text: str) -> float:
+    """Seconds since the epoch from a number or an ISO 8601 time (`2026-12-31T04:23:00Z`)."""
+    text = text.strip()
+    if not text:
+        return 0.0
+    try:
+        return float(text)
+    except ValueError:
+        import datetime
+        when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        return when.timestamp()
+
+
 def map_of_app_files(repo: pathlib.Path, commit: str, *,
                      recorded_at: float | None = None) -> dict:
-    """A map that knows every app file and names no tests. For history replay before a
-    real recording exists: unknown-file then fires only for paths outside `backend/app/`."""
+    """A map that knows every app file and names no tests. For history replay when no
+    recorded map is given: unknown-file then fires only for paths outside `backend/app/`."""
     files = {}
     root = repo / "backend" / "app"
     if root.is_dir():
         for f in root.rglob("*.py"):
             files[f.relative_to(repo).as_posix()] = []
-    return {"commit": commit, "recorded_at": recorded_at or time.time(), "files": files}
+    return {"commit": commit, "recorded_at": recorded_at or time.time(),
+            "engines": {e: 1 for e in BACKEND_ENGINES}, "shards": len(BACKEND_ENGINES),
+            "files": files}
 
 
 def backend_history(repo: pathlib.Path, *, limit: int = 150, test_map: dict | None = None,
@@ -593,6 +748,14 @@ def backend_history(repo: pathlib.Path, *, limit: int = 150, test_map: dict | No
 def _map_problem(repo: pathlib.Path, test_map: dict | None, head: str, now: float) -> str:
     if not test_map or not isinstance(test_map.get("files"), dict) or not test_map.get("commit"):
         return "no test map from a full run on main"
+    # A map is written only when every shard of both engines passed (`combine_shards`). One
+    # that does not say so may hold partial coverage, which names too few tests.
+    engines = test_map.get("engines")
+    if (not isinstance(engines, dict)
+            or any(type(engines.get(e)) is not int or engines[e] < 1 for e in BACKEND_ENGINES)
+            or test_map.get("shards") != sum(engines[e] for e in BACKEND_ENGINES)):
+        return (f"map from {test_map['commit'][:9]} does not say every shard of "
+                f"{' and '.join(BACKEND_ENGINES)} passed")
     age = now - float(test_map.get("recorded_at") or 0)
     if age > MAP_MAX_AGE_DAYS * 86400:
         return f"map from {test_map['commit'][:9]} is {age / 86400:.0f} days old (limit {MAP_MAX_AGE_DAYS})"
@@ -1041,11 +1204,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backend-plan", action="store_true",
                     help="print the backend selection JSON only, using --test-map")
     ap.add_argument("--test-map", default="", help="JSON map recorded by a full run on main")
-    ap.add_argument("--record-map", action="store_true",
-                    help="write the file->tests map from a coverage data file")
+    ap.add_argument("--shard-map", action="store_true",
+                    help="write one passed shard's part of the map from its coverage data")
     ap.add_argument("--coverage-data", default=".coverage",
                     help="coverage data file written by pytest-cov --cov-context=test")
-    ap.add_argument("--map-out", default="", help="where --record-map writes the JSON map")
+    ap.add_argument("--engine", default="", help="sqlite or postgres, with --shard-map")
+    ap.add_argument("--shard", default="", help="N/M as in GRAPHBAN_TEST_SHARD, with --shard-map")
+    ap.add_argument("--record-map", action="store_true",
+                    help="write the file->tests map from every shard's part, or nothing")
+    ap.add_argument("--shard-dir", default="", help="directory holding the shard parts")
+    ap.add_argument("--map-out", default="",
+                    help="where --shard-map or --record-map writes its JSON")
+    ap.add_argument("--map-due", action="store_true",
+                    help="say whether the scheduled run should record a new map")
+    ap.add_argument("--last-commit", default="", help="commit of the last recorded map")
+    ap.add_argument("--last-recorded", default="",
+                    help="when the last map was recorded: epoch seconds or ISO 8601")
+    ap.add_argument("--force", action="store_true", help="with --map-due: record anyway")
     ap.add_argument("--backend-history", action="store_true",
                     help="replay backend_plan on recent commits and print the summary")
     ap.add_argument("--history-limit", type=int, default=150)
@@ -1053,17 +1228,41 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=TOOL_TIMEOUT)
     args = ap.parse_args(argv)
 
-    if args.record_map:
-        if not args.map_out:
-            print("--record-map needs --map-out", file=sys.stderr)
+    if args.shard_map or args.record_map:
+        if not args.map_out or not args.head:
+            print("--shard-map and --record-map need --map-out and --head", file=sys.stderr)
             return 2
         try:
-            recorded = record_map(args.coverage_data, args.map_out, commit=args.head)
+            if args.shard_map:
+                part = write_shard_map(args.coverage_data, args.map_out, commit=args.head,
+                                       engine=args.engine, shard=args.shard)
+                print(json.dumps({k: part[k] for k in ("commit", "engine", "shard", "of", "tests")}
+                                 | {"files": len(part["files"])}))
+                return 0
+            recorded = record_map(args.shard_dir, args.map_out, commit=args.head)
         except (DiffError, OSError, ValueError) as e:
+            # Exit 1 and no file: a later plan finds no map and runs everything.
             print(f"map not recorded: {e}", file=sys.stderr)
             return 1
-        print(json.dumps({"commit": recorded["commit"], "recorded_at": recorded["recorded_at"],
-                          "files": len(recorded["files"])}))
+        print(json.dumps({k: recorded[k] for k in ("commit", "recorded_at", "engines", "shards")}
+                         | {"files": len(recorded["files"])}))
+        return 0
+
+    if args.map_due:
+        try:
+            answer = map_due(pathlib.Path(args.repo).resolve(), last_commit=args.last_commit,
+                             last_recorded_at=_epoch(args.last_recorded),
+                             head=args.head or "HEAD", force=args.force)
+        except ValueError as e:
+            answer = {"due": True, "reason": f"the last map's time cannot be read: {e}"}
+        # One line each: `$GITHUB_OUTPUT` reads a newline as the end of the value.
+        lines = [f"due={'true' if answer['due'] else 'false'}",
+                 f"reason={' '.join(str(answer['reason']).split())}"]
+        print("\n".join(lines))
+        gh = os.environ.get("GITHUB_OUTPUT")
+        if gh:
+            with open(gh, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
         return 0
 
     if args.backend_history:

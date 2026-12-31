@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 import yaml
@@ -452,6 +453,7 @@ def test_tests_only_touches_backend(repo, fakes):
 
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml",
                                   ".github/workflows/stale-base.yml",
+                                  ".github/workflows/backend-test-map.yml",
                                   ".github/workflows/release-fleet.yml",
                                   ".github/workflows/release-cli.yml", "scripts/foo.py",
                                   "docs/guide.md", "AGENTS.md",
@@ -852,6 +854,7 @@ def _git_repo(tmp_path):
 
 def _map(commit, **files):
     return {"commit": commit, "recorded_at": 1000.0,
+            "engines": {"sqlite": 3, "postgres": 4}, "shards": 7,
             "files": {"backend/app/services/" + k: v for k, v in files.items()}}
 
 
@@ -915,6 +918,30 @@ def test_backend_plan_missing_or_stale_map_runs_everything(tmp_path):
     assert plan["mode"] == "full" and "ancestor" in plan["reasons"][0]
 
 
+@pytest.mark.parametrize("change", [
+    {"engines": None}, {"shards": None},
+    {"engines": {"sqlite": 3}, "shards": 3},              # one engine only
+    {"engines": {"sqlite": 3, "postgres": 0}, "shards": 3},
+    {"engines": {"sqlite": 3, "postgres": 4}, "shards": 6},  # a shard short of its own count
+    {"engines": ["sqlite", "postgres"], "shards": 7},
+])
+def test_a_map_that_does_not_say_every_shard_passed_runs_everything(tmp_path, change):
+    """A map made from part of a run names too few tests and looks like any other map.
+    `combine_shards` writes the shard count and the engines only for a complete run, so a
+    map without them, or with them short, is refused and the plan runs everything.
+
+    Sabotage: drop the `engines` check from `_map_problem`.
+    """
+    head = _git_repo(tmp_path)
+    good = _map(head, **{"util.py": []})
+    f = ["backend/app/services/util.py"]
+    assert scan_ci.backend_plan(tmp_path, f, test_map=good, head=head, now=2000.0)["mode"] == "select"
+    bad = {k: v for k, v in {**good, **change}.items() if v is not None}
+    plan = scan_ci.backend_plan(tmp_path, f, test_map=bad, head=head, now=2000.0)
+    assert plan["mode"] == "full" and plan["rule"] == "stale or missing map"
+    assert "does not say every shard of sqlite and postgres passed" in plan["reasons"][0]
+
+
 def test_every_project_wide_test_carries_the_guard_marker():
     assert scan_ci.unmarked_guards(REPO) == []
 
@@ -974,8 +1001,8 @@ def test_coverage_context_that_is_not_a_test_file_is_an_error():
         scan_ci.test_path_from_context("test_uses_fixture")
 
 
-def test_map_from_coverage_credits_fixture_setup_and_teardown(tmp_path):
-    """A real pytest-cov run: the fixture calls app code, and the map names the test file."""
+def _recorded_run(tmp_path):
+    """A real pytest-cov run in which a fixture calls app code. Returns the data file."""
     (tmp_path / "app").mkdir()
     (tmp_path / "tests").mkdir()
     (tmp_path / "app" / "__init__.py").write_text("")
@@ -992,19 +1019,284 @@ def test_map_from_coverage_credits_fixture_setup_and_teardown(tmp_path):
          "--cov=app", "--cov-context=test", "--cov-report="],
         cwd=tmp_path, env=env, capture_output=True, text=True)
     assert ran.returncode == 0, ran.stdout + ran.stderr
-    recorded = scan_ci.map_from_coverage(str(tmp_path / ".coverage"), commit="abc123")
-    tests = recorded["files"]["backend/app/mod.py"]
-    assert "backend/tests/test_uses_fixture.py" in tests
-    assert recorded["commit"] == "abc123" and recorded["recorded_at"]
+    return str(tmp_path / ".coverage")
 
 
-def test_record_map_writes_commit_and_time(tmp_path):
-    test_map_from_coverage_credits_fixture_setup_and_teardown(tmp_path)
+def test_map_from_coverage_credits_fixture_setup_and_teardown(tmp_path):
+    """A real pytest-cov run: the fixture calls app code, and the map names the test file."""
+    part = scan_ci.map_from_coverage(_recorded_run(tmp_path), commit="abc123",
+                                     engine="sqlite", shard="2/3")
+    assert part["files"]["backend/app/mod.py"] == ["backend/tests/test_uses_fixture.py"]
+    assert (part["commit"], part["engine"], part["shard"], part["of"]) == ("abc123", "sqlite", 2, 3)
+    assert part["tests"] == 1
+
+
+def test_a_shard_that_recorded_no_test_has_no_part(tmp_path):
+    """Coverage that recorded nothing would read as "no test ran this file", for every file."""
+    import coverage
+    empty = coverage.CoverageData(basename=str(tmp_path / "empty.dat"))
+    empty.add_lines({str(tmp_path / "backend/app/mod.py"): [1]})  # import time, no test
+    empty.write()
+    with pytest.raises(scan_ci.DiffError, match="recorded no test"):
+        scan_ci.map_from_coverage(str(tmp_path / "empty.dat"), commit="c", engine="sqlite",
+                                  shard="1/3")
+    for engine, shard in (("mysql", "1/3"), ("sqlite", "4/3"), ("sqlite", "one")):
+        with pytest.raises(scan_ci.DiffError):
+            scan_ci.map_from_coverage(str(tmp_path / "empty.dat"), commit="c", engine=engine,
+                                      shard=shard)
+
+
+ALL_SHARDS = [("sqlite", n, 3) for n in (1, 2, 3)] + [("postgres", n, 4) for n in (1, 2, 3, 4)]
+
+
+def _shard_parts(root, commit="deadbeef", shards=ALL_SHARDS):
+    """The parts the seven shard jobs upload, laid out as download-artifact leaves them."""
+    for engine, n, of in shards:
+        d = root / f"backend-test-map-shard-{engine}-{n}"
+        d.mkdir(parents=True)
+        (d / "shard.json").write_text(json.dumps({
+            "commit": commit, "engine": engine, "shard": n, "of": of, "tests": 1,
+            "files": {"backend/app/mod.py": [f"backend/tests/test_{engine}_{n}.py"],
+                      f"backend/app/{engine}_{n}.py": ["backend/tests/test_shared.py"]}}))
+    return root
+
+
+def test_record_map_joins_every_shard_and_says_what_it_holds(tmp_path):
     out = tmp_path / "map.json"
-    recorded = scan_ci.record_map(str(tmp_path / ".coverage"), str(out), commit="deadbeef")
+    recorded = scan_ci.record_map(str(_shard_parts(tmp_path / "parts")), str(out),
+                                  commit="deadbeef", recorded_at=1234.0)
     loaded = json.loads(out.read_text())
-    assert loaded["commit"] == "deadbeef" == recorded["commit"]
-    assert loaded["files"]["backend/app/mod.py"] == ["backend/tests/test_uses_fixture.py"]
+    assert loaded == recorded
+    assert (loaded["commit"], loaded["recorded_at"]) == ("deadbeef", 1234.0)
+    assert loaded["engines"] == {"sqlite": 3, "postgres": 4} and loaded["shards"] == 7
+    # A file's tests are the union over the shards that ran it.
+    assert loaded["files"]["backend/app/mod.py"] == sorted(
+        f"backend/tests/test_{e}_{n}.py" for e, n, _ in ALL_SHARDS)
+    assert loaded["files"]["backend/app/postgres_4.py"] == ["backend/tests/test_shared.py"]
+
+
+@pytest.mark.parametrize("failed", ALL_SHARDS, ids=lambda s: f"{s[0]}-{s[1]}")
+def test_one_failed_shard_and_no_map_is_written(tmp_path, failed, capsys):
+    """GRPH-3610 bounce. A shard whose pytest step failed uploads no part. With any one of
+    the seven missing, nothing is written and the command exits 1, so the upload step after
+    it does not run and a later plan finds no map.
+
+    Sabotage: make `combine_shards` join whatever parts are there.
+    """
+    parts = _shard_parts(tmp_path / "parts", shards=[s for s in ALL_SHARDS if s != failed])
+    out = tmp_path / "map.json"
+    with pytest.raises(scan_ci.DiffError, match=f"missing: {failed[0]} {failed[1]}/{failed[2]}"):
+        scan_ci.record_map(str(parts), str(out), commit="deadbeef")
+    assert not out.exists()
+    rc = scan_ci.main(["--record-map", "--shard-dir", str(parts), "--head", "deadbeef",
+                       "--map-out", str(out)])
+    assert rc == 1 and not out.exists()
+    assert "map not recorded" in capsys.readouterr().err
+
+
+def test_a_whole_engine_missing_or_a_part_from_another_commit_is_no_map(tmp_path):
+    sqlite_only = _shard_parts(tmp_path / "a", shards=[s for s in ALL_SHARDS if s[0] == "sqlite"])
+    with pytest.raises(scan_ci.DiffError, match="every postgres shard"):
+        scan_ci.combine_shards(str(sqlite_only), commit="deadbeef")
+    mixed = _shard_parts(tmp_path / "b")
+    stale = mixed / "backend-test-map-shard-postgres-2" / "shard.json"
+    stale.write_text(stale.read_text().replace("deadbeef", "0ldc0mm1t"))
+    with pytest.raises(scan_ci.DiffError, match="postgres shard 2/4 was recorded at 0ldc0mm1t"):
+        scan_ci.combine_shards(str(mixed), commit="deadbeef")
+    empty = _shard_parts(tmp_path / "c")
+    part = empty / "backend-test-map-shard-sqlite-1" / "shard.json"
+    part.write_text(part.read_text().replace('"tests": 1', '"tests": 0'))
+    with pytest.raises(scan_ci.DiffError, match="sqlite shard 1/3 names no test"):
+        scan_ci.combine_shards(str(empty), commit="deadbeef")
+    with pytest.raises(scan_ci.DiffError, match="every sqlite shard"):
+        scan_ci.combine_shards(str(tmp_path / "nothing-downloaded"), commit="deadbeef")
+
+
+def test_the_shard_and_record_steps_run_as_the_workflow_runs_them(tmp_path, capsys):
+    """`--shard-map` on a real coverage file, then `--record-map` over the parts, and the
+    map that comes out is one `backend_plan` accepts."""
+    (tmp_path / "run").mkdir()
+    data = _recorded_run(tmp_path / "run")
+    parts = tmp_path / "parts"
+    for engine, n, of in ALL_SHARDS:
+        rc = scan_ci.main(["--shard-map", "--coverage-data", data, "--engine", engine,
+                           "--shard", f"{n}/{of}", "--head", "cafe",
+                           "--map-out", str(parts / f"{engine}-{n}" / "shard.json")])
+        assert rc == 0
+    out = tmp_path / "backend-test-map.json"
+    assert scan_ci.main(["--record-map", "--shard-dir", str(parts), "--head", "cafe",
+                         "--map-out", str(out)]) == 0
+    said = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert said["shards"] == 7 and said["engines"] == {"sqlite": 3, "postgres": 4}
+    recorded = json.loads(out.read_text())
+    assert recorded["files"]["backend/app/mod.py"] == ["backend/tests/test_uses_fixture.py"]
+    (tmp_path / "repo").mkdir()
+    head = _git_repo(tmp_path / "repo")
+    recorded["commit"] = head
+    assert scan_ci._map_problem(tmp_path / "repo", recorded, head, recorded["recorded_at"]) == ""
+    # A data file that is not there is an error and writes no part. It used to give a map
+    # with no files and exit 0.
+    bad = tmp_path / "bad" / "shard.json"
+    assert scan_ci.main(["--shard-map", "--coverage-data", str(tmp_path / "absent.dat"),
+                         "--engine", "sqlite", "--shard", "1/3", "--head", "cafe",
+                         "--map-out", str(bad)]) == 1
+    assert not bad.exists()
+    assert "absent.dat does not exist" in capsys.readouterr().err
+
+
+DAY = 86400.0
+
+
+def _edit(repo, path, text):
+    """Commit one file to a `_git_repo` tree and return the new head."""
+    p = repo / path
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    for args in (("add", "-A"), ("commit", "-qm", f"edit {path}")):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo,
+                       check=True, capture_output=True)
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def test_the_daily_recording_is_skipped_when_nothing_under_backend_changed(tmp_path):
+    """A recording is the whole backend suite again, so the day is skipped while the last
+    map is still right. It is not skipped when the map is near the age a plan refuses,
+    when it cannot be found or compared, or when someone forces it.
+
+    Sabotage: make `map_due` return due whenever a last map exists, or never check its age.
+    """
+    last = _git_repo(tmp_path)
+    docs = _edit(tmp_path, "docs/guide.md", "words\n")
+    quiet = scan_ci.map_due(tmp_path, last_commit=last, last_recorded_at=0.0, head=docs,
+                            now=1 * DAY)
+    assert quiet["due"] is False and "nothing under backend/ changed" in quiet["reason"]
+    # Still nothing changed, but a plan refuses a map after 7 days: refresh before that.
+    old = scan_ci.map_due(tmp_path, last_commit=last, last_recorded_at=0.0, head=docs,
+                          now=5.5 * DAY)
+    assert old["due"] is True and "days old" in old["reason"]
+    assert scan_ci.MAP_REFRESH_DAYS < scan_ci.MAP_MAX_AGE_DAYS - 1
+    forced = scan_ci.map_due(tmp_path, last_commit=last, last_recorded_at=0.0, head=docs,
+                             now=1 * DAY, force=True)
+    assert forced["due"] is True
+    changed = _edit(tmp_path, "backend/app/services/util.py", "X = 2\n")
+    due = scan_ci.map_due(tmp_path, last_commit=last, last_recorded_at=0.0, head=changed,
+                          now=1 * DAY)
+    assert due["due"] is True and "1 file(s) under backend/ changed" in due["reason"]
+    test_only = scan_ci.map_due(tmp_path, last_commit=changed, last_recorded_at=0.0,
+                                head=_edit(tmp_path, "backend/tests/test_new.py", "\n"),
+                                now=1 * DAY)
+    assert test_only["due"] is True
+    for missing in ("", "0" * 40):
+        answer = scan_ci.map_due(tmp_path, last_commit=missing, last_recorded_at=0.0,
+                                 head=changed, now=1 * DAY)
+        assert answer["due"] is True, missing
+
+
+def test_map_due_prints_the_step_output_the_workflow_reads(tmp_path, capsys, monkeypatch):
+    last = _git_repo(tmp_path)
+    out = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    recorded = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+    rc = scan_ci.main(["--map-due", "--repo", str(tmp_path), "--head", last,
+                       "--last-commit", last, "--last-recorded", recorded])
+    assert rc == 0
+    lines = out.read_text().splitlines()
+    assert lines[0] == "due=false" and lines[1].startswith("reason=nothing under backend/")
+    assert capsys.readouterr().out.splitlines() == lines
+    # No last map (the lookup failed or there is none yet): both values arrive empty.
+    out.write_text("")
+    assert scan_ci.main(["--map-due", "--repo", str(tmp_path), "--head", last,
+                         "--last-commit", "", "--last-recorded", ""]) == 0
+    assert out.read_text().splitlines()[0] == "due=true"
+    out.write_text("")
+    assert scan_ci.main(["--map-due", "--repo", str(tmp_path), "--head", last,
+                         "--last-commit", last, "--last-recorded", recorded, "--force"]) == 0
+    assert out.read_text().splitlines()[0] == "due=true"
+    out.write_text("")
+    assert scan_ci.main(["--map-due", "--repo", str(tmp_path), "--head", last,
+                         "--last-commit", last, "--last-recorded", "yesterday"]) == 0
+    assert out.read_text().splitlines()[0] == "due=true"
+    assert len(out.read_text().splitlines()) == 2, "a reason must stay on one line"
+
+
+def test_a_pure_test_passes_in_a_recording_run(tmp_path):
+    """THE CALL: a real pytest process, this repository's conftest, a pure test, and
+    `--cov-context=test`. Before the fix every pure test errored at its teardown switch
+    ("Database access in a pure test (sqlite3.connect)") and the worker ended with an
+    INTERNALERROR, so a recording could not pass. The second inner test shows the guard
+    still refuses a database call made by anything else.
+
+    Sabotage: remove the `coverage.sqlitedb` exemption from conftest's `_database_refused`.
+    """
+    import coverage
+    (tmp_path / "conftest.py").write_text(
+        "raise RuntimeError('the inner pytest looked above its --confcutdir')\n")
+    root = tmp_path / "inner"
+    root.mkdir()
+    case = root / "test_pure_case.py"
+    case.write_text(textwrap.dedent('''
+        import sqlite3
+
+        import pytest
+
+        from app import hashing
+
+
+        @pytest.mark.pure
+        def test_pure_and_recorded():
+            assert hashing.content_hash("x") != hashing.content_hash("y")
+
+
+        @pytest.mark.pure
+        def test_the_guard_still_refuses_a_database_call(database_refusals):
+            with pytest.raises(pytest.fail.Exception):
+                sqlite3.connect(":memory:")
+            assert database_refusals.take() == ["sqlite3.connect"]
+    '''))
+    env = dict(os.environ)
+    # Its own database and coverage file, and no xdist worker identity: a second, serial run.
+    env["DATABASE_URL"] = f"sqlite:///{tmp_path / 'inner.db'}"
+    env["COVERAGE_FILE"] = str(tmp_path / "coverage.dat")
+    for name in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "GRAPHBAN_TEST_SHARD",
+                 "GB_SCHEMA_PROBE_DIR", "GB_STACKDUMP_DIR", "PYTEST_CURRENT_TEST",
+                 "COVERAGE_PROCESS_START", "COVERAGE_PROCESS_CONFIG"):
+        env.pop(name, None)
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "-p", "no:cacheprovider",
+         "-p", "no:xdist", "--rootdir", str(root), "--confcutdir", str(root), "-c", os.devnull,
+         "--cov=app", "--cov-context=test", "--cov-report=", str(case)],
+        cwd=REPO / "backend", env=env, capture_output=True, text=True, timeout=240)
+    out = run.stdout + run.stderr
+    assert run.returncode == 0, out
+    assert "2 passed" in out and "INTERNALERROR" not in out, out
+    data = coverage.CoverageData(basename=str(tmp_path / "coverage.dat"))
+    data.read()
+    assert any(c.endswith("::test_pure_and_recorded|run") for c in data.measured_contexts())
+
+
+@pytest.mark.pure
+def test_a_recording_run_writes_coverage_data_inside_a_pure_test(tmp_path, database_refusals):
+    """GRPH-3610: `--cov-context=test` has coverage open its data file at every test's setup,
+    call and teardown. The pure guard refused that as a database call, so each of the
+    suite's pure tests errored in a recording run and its shard could never pass.
+
+    Coverage's own file goes through; any other caller is refused as before.
+
+    Sabotage: remove the `coverage.sqlitedb` exemption from conftest's `_database_refused`.
+    """
+    import sqlite3
+
+    import coverage
+    data = coverage.CoverageData(basename=str(tmp_path / "coverage.dat"))
+    data.set_context("tests/test_x.py::test_y|run")
+    data.add_lines({str(tmp_path / "app" / "mod.py"): [1, 2]})
+    data.write()
+    assert database_refusals.take() == []
+    assert (tmp_path / "coverage.dat").exists()
+    with pytest.raises(pytest.fail.Exception, match="Database access in a pure test"):
+        sqlite3.connect(":memory:")
+    assert database_refusals.take() == ["sqlite3.connect"]
 
 
 def test_backend_history_replays_recent_commits(tmp_path):
