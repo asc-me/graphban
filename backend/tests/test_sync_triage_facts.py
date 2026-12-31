@@ -5,7 +5,9 @@ Sabotage: make `triage.sync_facts` return a view of its own (say "waiting" for e
 `test_view_and_next_step_equal_the_triage_feed` fails; read `updated_at` in `_waiting_since`
 and `test_since_does_not_move_when_the_description_is_edited` fails; take the newest audit row
 that names `blocked` in `_blocked_by_log` and
-`test_since_does_not_move_when_update_item_edits_the_description[audit_log]` fails.
+`test_since_does_not_move_when_update_item_edits_the_description[audit_log]` fails; read a
+whole build's links by lists of ids again (drop `whole and` in `_Bulk`) and
+`test_2000_items_read_what_20_do` fails with 41 reads against 44.
 """
 from __future__ import annotations
 
@@ -115,7 +117,8 @@ def test_2000_items_read_what_20_do(db, gate_open):
     _more(db, project_id, 1980)
     _fresh(db)
     many = _reads(_statements(lambda: payload.backfill(db, project_id)))
-    assert len(many) <= len(few) + 4, (len(few), len(many))
+    # The same number, with no allowance: a read per 500 ids is a read that grows.
+    assert len(many) == len(few), (len(few), len(many))
 
 
 # ---- `since` when the ticket is written the way agents write it: over `/api/mcp` -------------

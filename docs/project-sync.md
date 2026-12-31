@@ -265,7 +265,10 @@ stage (`flow_stages`), which every status write goes through. A ticket with no s
 back to the audit log: the first row naming `blocked` after the latest row naming another
 status, never the newest one, because an agent's edit of a blocked ticket logs `blocked` again.
 An edit never moves `since`. The facts come from `triage.sync_facts`, read once
-per `_Bulk`, so a backfill of 2,000 items reads what one of 20 does. Never on digests.
+per `_Bulk`. A backfill of 2,000 items makes exactly the reads one of 20 does: a whole-project
+build (`backfill`, `entity_hashes`) finds its links by a subquery on the project's items, not by
+lists of 500 ids, and names their far ends (another project's item, a request) in two reads.
+A link is found by its end, so one filed under another project is still sent. Never on digests.
 
 **`question` on an item record (GRPH-3443).** A ticket that asks one carries
 `question: {text, options, version}`, plus `answer` (the answer's text) once answered; an open

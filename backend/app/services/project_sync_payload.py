@@ -238,8 +238,10 @@ class _Bulk:
     ``rendering`` is open and this object holds the rows (the map keeps them weakly).
 
     ``whole`` says ``items`` is the entire project: status history is then one read of the
-    project's item events. A part of the project (one entity, one flush batch) reads only
-    the events of its own items, so a batch does not load the project's whole ledger.
+    project's item events, and links and their far ends are read by project, not by lists
+    of ids, so the number of reads does not grow with the items (GRPH-3442). A part of the
+    project (one entity, one flush batch) reads only the events of its own items, so a
+    batch does not load the project's whole ledger.
     ``versions`` names the ``(type, id)`` records that need a version: their confirmed and
     pending rows are read here too. None reads neither (``entity_hashes`` has no version).
     """
@@ -253,11 +255,24 @@ class _Bulk:
         self.links: dict[str, list] = {}
         endpoints: set[str] = set()
         ids = [item.id for item in items]
+        held = set(ids)
         seen: set[int] = set()
-        for chunk in _chunks(ids):
-            for link in db.scalars(select(Link).where(
-                    Link.a.in_(chunk) | Link.b.in_(chunk)).order_by(Link.id)).all():
-                if link.id in seen:
+        # GRPH-3442: a whole-project build names the project's items by a subquery, not by
+        # a list of ids cut every 500, so 2,000 items cost the reads of 20. A link is found
+        # by its END, whatever project the link row is filed under, so a link to another
+        # project's item is still read.
+        touching = None
+        if whole and project_id:
+            own = select(Item.id).where(Item.project_id == project_id)
+            touching = Link.a.in_(own) | Link.b.in_(own)
+            link_reads = [select(Link).where(touching)]
+        else:
+            link_reads = [select(Link).where(Link.a.in_(chunk) | Link.b.in_(chunk))
+                          for chunk in _chunks(ids)]
+        for read in link_reads:
+            for link in db.scalars(read.order_by(Link.id)).all():
+                # The subquery is read after ``items`` was: keep only links of these items.
+                if link.id in seen or not (link.a in held or link.b in held):
                     continue
                 seen.add(link.id)
                 endpoints.update((link.a, link.b))
@@ -267,13 +282,24 @@ class _Bulk:
             rows.sort(key=lambda row: row.id)
         self._refs: dict[str, str] = {item.id: item.key for item in items}
         missing = endpoints - set(self._refs)
-        for chunk in _chunks(missing):
-            for row in db.scalars(select(Item).where(Item.id.in_(chunk))).all():
-                self._refs[row.id] = row.key
-        missing = endpoints - set(self._refs)
-        for chunk in _chunks(missing):
-            for row in db.scalars(select(Request).where(Request.id.in_(chunk))).all():
-                self._refs[row.id] = row.key
+        if touching is None:
+            for chunk in _chunks(missing):
+                for row in db.scalars(select(Item).where(Item.id.in_(chunk))).all():
+                    self._refs[row.id] = row.key
+            missing = endpoints - set(self._refs)
+            for chunk in _chunks(missing):
+                for row in db.scalars(select(Request).where(Request.id.in_(chunk))).all():
+                    self._refs[row.id] = row.key
+        elif missing:
+            # The far ends these items do not cover (another project's item, a request), in
+            # two reads however many there are: each id and what its key is rendered from.
+            ends = select(Link.a).where(touching).union(select(Link.b).where(touching))
+            for model, kind in ((Item, "item"), (Request, "request")):
+                for stored, number, tag in db.execute(
+                        select(model.id, model.number, Project.tag)
+                        .join(Project, Project.id == model.project_id)
+                        .where(model.id.in_(ends))).all():
+                    self._refs.setdefault(stored, tagging.render(tag, kind, number))
         # Item before request, as ``render_ref`` tries them; an unknown id stands for itself.
 
         self.events: dict[str, list] = {}
