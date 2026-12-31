@@ -1096,7 +1096,7 @@ def run(
     except CapError as exc:
         wave.reason = exc.reason
         if exc.reason == "capacity":
-            _report_capacity_utilization(planner, wave)
+            _report_capacity_utilization(planner, wave, wave_name)
         detail = str(exc)
         if exc.reason == "spend_cap" and view is not None:
             # GRPH-2400. Running seats finished after the cap was reached and their spend
