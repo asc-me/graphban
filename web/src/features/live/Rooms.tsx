@@ -16,23 +16,44 @@ interface SeenTicket {
 interface RoomMotion {
   /** `project:ticket` keys whose stage changed since the previous poll. */
   moved: Set<string>;
+  /** Every changed ticket's move, keyed `project:ticket`. */
+  changes: Map<string, TicketMove>;
   /** The latest hand-off, bounce or escalation per project. */
   latest: Map<string, TicketMove>;
 }
 
 /** Which tickets changed stage since the previous poll of the rooms, and the latest change
  *  in each room. The first read moves nothing: there is no earlier stage to travel from.
- *  Held and unheld tickets are both watched; only the latest polled stage counts. */
-function useMovedTickets(rooms: LiveRoom[]): RoomMotion {
+ *  Held and unheld tickets are both watched; only the latest polled stage counts. Each moved
+ *  ticket carries its previous pill centre so it travels from the old station, not its
+ *  destination. */
+function useMovedTickets(
+  rooms: LiveRoom[],
+  rootRef: React.RefObject<HTMLDivElement | null>,
+): RoomMotion {
   const prev = React.useRef<Map<string, SeenTicket> | null>(null);
+  const positions = React.useRef<Map<string, { x: number; y: number }>>(new Map());
   const kept = React.useRef<Map<string, TicketMove>>(new Map());
+  const settle = React.useRef<number | null>(null);
   const [motion, setMotion] = React.useState<RoomMotion>(() => ({
     moved: new Set(),
+    changes: new Map(),
     latest: new Map(),
   }));
+  React.useEffect(
+    () => () => {
+      if (settle.current !== null) window.clearTimeout(settle.current);
+    },
+    [],
+  );
   React.useEffect(() => {
+    if (settle.current !== null) {
+      window.clearTimeout(settle.current);
+      settle.current = null;
+    }
     const now = new Map<string, SeenTicket>();
     const next = new Set<string>();
+    const changes = new Map<string, TicketMove>();
     const latest = new Map(kept.current);
     for (const r of rooms) {
       let roomLatest: TicketMove | null = null;
@@ -45,15 +66,65 @@ function useMovedTickets(rooms: LiveRoom[]): RoomMotion {
         const bounced = t.bounces > before.bounces || isBackwardMove(before.stage, t.stage);
         const escalated = t.escalated && !before.escalated;
         if (!stageChanged && !bounced && !escalated) continue;
-        if (stageChanged) next.add(k);
-        roomLatest = { id: t.id, from: before.stage, to: t.stage, bounced, escalated };
+        const move: TicketMove = {
+          id: t.id,
+          from: before.stage,
+          to: t.stage,
+          bounced,
+          escalated,
+          fromPoint: positions.current.get(k) ?? null,
+        };
+        if (stageChanged) {
+          next.add(k);
+          changes.set(k, move);
+        }
+        roomLatest = move;
       }
       if (roomLatest) latest.set(r.project_id, roomLatest);
     }
     prev.current = now;
     kept.current = latest;
-    setMotion({ moved: next, latest });
-  }, [rooms]);
+    // Remember where every pill sits now, for the next poll's travel start.
+    const seated = new Map<string, { x: number; y: number }>();
+    const root = rootRef.current;
+    if (root) {
+      for (const roomEl of root.querySelectorAll<HTMLElement>('[data-testid="live-room"]')) {
+        const project = roomEl.dataset.project;
+        if (!project) continue;
+        for (const pill of roomEl.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+          const id = pill.dataset.ticket;
+          if (!id) continue;
+          const rect = pill.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          seated.set(`${project}:${id}`, {
+            x: rect.left + rect.width / 2,
+            y: rect.top + rect.height / 2,
+          });
+        }
+      }
+    }
+    positions.current = seated;
+    setMotion({ moved: next, changes, latest });
+    // A poll that repeats the same read does not re-render through React Query's structural
+    // sharing, so clear the travel style and landing ring once they have both finished.
+    if (next.size > 0) {
+      const raw =
+        typeof window !== "undefined"
+          ? window.getComputedStyle(document.documentElement).getPropertyValue("--duration-travel").trim()
+          : "";
+      let travel = Number.parseFloat(raw);
+      if (Number.isFinite(travel) && raw.endsWith("s") && !raw.endsWith("ms")) travel *= 1000;
+      if (!Number.isFinite(travel) || travel <= 0) travel = 1100;
+      settle.current = window.setTimeout(() => {
+        settle.current = null;
+        setMotion((prev) =>
+          prev.moved.size > 0 || prev.changes.size > 0
+            ? { moved: new Set(), changes: new Map(), latest: prev.latest }
+            : prev,
+        );
+      }, travel + 800 + 50);
+    }
+  }, [rooms, rootRef]);
   return motion;
 }
 
@@ -120,9 +191,9 @@ export function Rooms({
   reveal,
 }: RoomsProps) {
   const reduced = useReducedMotion();
-  const { moved, latest } = useMovedTickets(rooms);
-  const [soloId, setSoloId] = React.useState<string | null>(null);
   const rootRef = React.useRef<HTMLDivElement>(null);
+  const { moved, changes, latest } = useMovedTickets(rooms, rootRef);
+  const [soloId, setSoloId] = React.useState<string | null>(null);
   const lastReveal = React.useRef(0);
   const marked = React.useRef<{ el: HTMLElement; timer: number } | null>(null);
   const shown = rooms.filter((r) => !hidden.has(r.project_id));
@@ -210,8 +281,14 @@ export function Rooms({
       )}
       <div className="live-rooms-grid">
         {visible.map((r) => {
+          const prefix = `${r.project_id}:`;
           const roomMoved = new Set(
-            [...moved].filter((k) => k.startsWith(`${r.project_id}:`)).map((k) => k.slice(r.project_id.length + 1)),
+            [...moved].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length)),
+          );
+          const roomTravel = new Map(
+            [...changes]
+              .filter(([k]) => k.startsWith(prefix))
+              .map(([k, move]) => [k.slice(prefix.length), move] as const),
           );
           return (
             <Room
@@ -223,6 +300,7 @@ export function Rooms({
               open={solo === r.project_id}
               revealNonce={reveal?.projectId === r.project_id ? reveal.nonce : undefined}
               moved={roomMoved}
+              travel={roomTravel}
               latest={latest.get(r.project_id) ?? null}
               reduced={reduced || !!stale?.has(r.project_id)}
               onOpenAlone={() => setSoloId(r.project_id)}

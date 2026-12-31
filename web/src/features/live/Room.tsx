@@ -42,6 +42,8 @@ interface RoomProps {
   revealNonce?: number;
   /** Tickets that changed stage on the last poll; they travel unless motion is reduced. */
   moved: Set<string>;
+  /** Each moved ticket's previous stage and pill position, for the walkway travel. */
+  travel?: Map<string, TicketMove>;
   /** The latest hand-off, bounce or escalation in this room, named in words at the bottom. */
   latest?: TicketMove | null;
   reduced: boolean;
@@ -103,6 +105,7 @@ export function Room({
   open,
   revealNonce,
   moved,
+  travel,
   latest,
   reduced,
   onOpenAlone,
@@ -251,6 +254,7 @@ export function Room({
             stages={room.board.stages}
             doneToday={room.board.done_today?.count ?? null}
             moved={moved}
+            travel={travel}
             reduced={reduced}
             onOpenRoom={onOpenAlone}
             onTicket={onTicket}
