@@ -16,8 +16,12 @@
   expired (a spawn that died before registering), or superseded. A tier mismatch is stated.
 - **Rooms and waiting tickets**: a room draws held tickets and also the ones nobody holds
   (waiting for a builder, a reviewer or a person), with their status and no agent face. Each
-  stage lists up to a cap and says "+N more" past it; backlog is counted, not listed. The number
-  above each stage is agents working there, not tickets, so it can be 0 while tickets wait.
+  stage lists up to a cap and says "+N more" past it; backlog is counted, not listed.
+- **Stage cells**: above each stage, its total tickets (not agents), up to five marks (round ones
+  move or wait, square ones are stopped) and the most urgent state: needs you, unstick, escalated,
+  blocked, in review, working, queued. An empty stage shows a dash. A cell that needs a person is
+  tinted. "Blocked" means stopped without needing a person; a state the page does not know also
+  reads blocked.
 - **PRD lanes**: the rooms read names each PRD with a ticket in the room, with its title, `done` of
   `total` and last activity, and the same for fixes on the maintenance line. The counts are the
   Roadmap card's, over every ticket of the PRD, including ones not on the board. A PRD in a project

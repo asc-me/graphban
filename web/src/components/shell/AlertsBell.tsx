@@ -104,10 +104,15 @@ const WATCHER_LABEL: Record<string, string> = {
   watcher_notice: "Watcher",
 };
 
+function isPrdDrainNotice(a: AlertRow): boolean {
+  return a.kind === "drain_drained" || a.kind === "drain_stalled" || a.kind === "drain_waiting";
+}
+
 export function impactLabel(a: AlertRow): string {
   if (a.impact === "watcher") return WATCHER_LABEL[a.kind] ?? "Watcher";
   if (a.kind === "drain_drained") return "Drained";
   if (a.kind === "drain_stalled") return "Stalled";
+  if (a.kind === "drain_waiting") return "Model limit";
   if (a.impact === "drain_waiting") return "Drain waiting";
   if (a.impact === "blocks" && a.ticket) return `Blocks ${a.ticket}`;
   return "Question";
@@ -117,7 +122,7 @@ export function impactLabel(a: AlertRow): string {
 export function impactTone(a: AlertRow): string {
   if (a.kind === "drain_drained") return "border-st-done/40 bg-st-done/[0.08] text-st-done";
   // A watcher's start/idle/stuck notice is information; its cap and refusal keep the red.
-  if (a.kind === "watcher_notice") return "border-line-2 bg-surface-2 text-muted";
+  if (a.kind === "watcher_notice" || a.kind === "drain_waiting") return "border-line-2 bg-surface-2 text-muted";
   return "border-st-blocked/40 bg-st-blocked/[0.08] text-st-blocked";
 }
 
@@ -147,15 +152,15 @@ export function AlertsBell() {
   const hrefOf = (a: AlertRow) => {
     const tag = tagOf(a);
     // A drain notice opens its PRD page, not a Triage row (P99).
-    if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.run_id) {
+    if (isPrdDrainNotice(a) && a.run_id) {
       return hosted && tag ? projectPath(tag, `runs/${encodeURIComponent(a.run_id)}`) : `/runs/${encodeURIComponent(a.run_id)}`;
     }
     // No run to open (an alert written before runs existed): the Runs list for its PRD.
-    if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.prd_id) {
+    if (isPrdDrainNotice(a) && a.prd_id) {
       const q = `?scope=${encodeURIComponent(`prd:${a.prd_id}`)}`;
       return hosted && tag ? projectPath(tag, `runs${q}`) : `/runs${q}`;
     }
-    if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.prd) {
+    if (isPrdDrainNotice(a) && a.prd) {
       return hosted && tag ? projectPath(tag, `prds/${a.prd}`) : `/prds/${a.prd}`;
     }
     // A watcher's notice has no wait and no PRD: it opens the Fleet page, where it is paused (GRPH-2307).
@@ -271,7 +276,7 @@ export function AlertsBell() {
               {a.title && a.title !== a.question && (
                 <div className="mt-0.5 line-clamp-2 text-[12px] text-muted">{a.question}</div>
               )}
-              {a.body && (a.kind === "drain_drained" || a.kind === "drain_stalled") && (
+              {a.body && isPrdDrainNotice(a) && (
                 <div data-testid="alert-body" className="mt-0.5 line-clamp-3 whitespace-pre-line text-[12px] text-muted">{a.body}</div>
               )}
               <div className="mt-0.5 font-mono text-[10.5px] text-faint">

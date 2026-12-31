@@ -540,6 +540,8 @@ export interface ProjectLink {
   /** `live`, `requested` (waiting for the linked project's owner) or `declined` (GRPH-3496). */
   consent?: "live" | "requested" | "declined";
   agreed_by_user_id?: string | null;
+  /** Live with no recorded agreement: made before owners were asked (GRPH-3497). */
+  made_before_owners_asked?: boolean;
 }
 
 /** GET /projects/{id}/links adds which end this project is. */

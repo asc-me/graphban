@@ -193,13 +193,12 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(core.getByTestId("queue-backlog")).toHaveTextContent("1 in backlog");
   });
 
-  it("labels the stage number as agents working, separately from the ticket total (GRPH-3404)", async () => {
+  it("shows the ticket total above a stage with no agent working there (GRPH-3517)", async () => {
     const u = (id: string, stage: LiveStage, status: string) => ({
       id, title: `t ${id}`, status, stage, blocked: false, question_state: null,
       sort_order: 0, number: Number(id.split("-")[1]), kind: "feature", prd: null, line: null,
     });
-    // Plan has two waiting tickets and no agent working there, so the stage number and
-    // the ticket total cannot be the same figure.
+    // Plan has two waiting tickets and no agent working there: the cell counts tickets.
     rooms = {
       served_at: "2026-12-25T12:00:10Z", project_id: "core",
       rooms: [{
@@ -215,9 +214,8 @@ describe("Live rooms (GRPH-2937)", () => {
     };
     renderLive();
     const core = await roomEl("Core");
-    expect(core.getByText("Number above each stage: agents working there")).toBeInTheDocument();
     const planStrip = core.getAllByTestId("stage-cell").find((c) => c.getAttribute("data-stage") === "plan")!;
-    expect(within(planStrip).getByTestId("stage-count")).toHaveTextContent("0");
+    expect(within(planStrip).getByTestId("stage-count")).toHaveTextContent("2");
     const plan = within(stageCell(core, "plan"));
     expect(plan.getByText("CORE-2")).toBeInTheDocument();
     expect(plan.getByText("CORE-3")).toBeInTheDocument();
@@ -333,10 +331,10 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(review.getByTestId("hand-off-builder")).toHaveAttribute("title", expect.stringContaining("agent-b1"));
   });
 
-  it("renders a stage's agent count from the read, and the Release stage empty", async () => {
+  it("counts a stage's tickets, not its agents, and draws the Release stage empty", async () => {
     rooms.rooms[0] = room("core", "Core", board(
       [agent("a1", [holding("CORE-1", "build")]), agent("a2", [holding("CORE-2", "build")])],
-      { stages: LIVE_STAGES.map((stage) => ({ stage, agents: stage === "build" ? 2 : 0 })) },
+      { stages: LIVE_STAGES.map((stage) => ({ stage, agents: stage === "build" ? 9 : 0 })) },
     ));
     renderLive();
     const core = await roomEl("Core");
