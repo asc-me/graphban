@@ -1158,8 +1158,7 @@ def _apply_answer(db: Session, target, decision: dict) -> dict:
         raise DecisionRefused("other", "an answer carries the question_version it was given for")
     if isinstance(target.decision, dict) and target.decision.get("answer"):
         raise DecisionRefused("already_answered", "already answered", _answer_text(target))
-    if not waits_svc.is_decision_wait(target) or target.status == "done":
-        # Closed with no answer on it: there is no text to report, and nothing to answer.
+    if not waits_svc.is_decision_wait(target):
         raise DecisionRefused("question_changed", f"{target.key} asks nothing now")
     by = decision.get("answered_by")
     if isinstance(by, dict):
@@ -1192,6 +1191,8 @@ def _apply_answer(db: Session, target, decision: dict) -> dict:
         fresh = db.get(Item, target.id)
         if fresh is not None and isinstance(fresh.decision, dict) and fresh.decision.get("answer"):
             raise DecisionRefused("already_answered", str(e), _answer_text(fresh))
+        # Closed with no answer on it (`answer_wait` calls that answered): there is no text to
+        # report, and the item asks nothing now.
         if fresh is None or not waits_svc.is_decision_wait(fresh) or fresh.status == "done":
             raise DecisionRefused("question_changed", f"{key} asks nothing now")
         raise DecisionRefused("other", str(e))
