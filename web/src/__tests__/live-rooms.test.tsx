@@ -361,6 +361,7 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(await counts("Side")).toHaveTextContent("· 0 done today ·");
     expect(await counts("Side")).not.toHaveTextContent("done today not reported");
     expect(await counts("Old")).toHaveTextContent("· done today not reported ·");
+    expect(await counts("Old")).toHaveTextContent("held back not reported");
   });
 
   it("moves a ticket whose stage changed between two polls, travelling only with motion on", async () => {
@@ -547,7 +548,10 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(strip.getByText(/shares api.ts with CORE-2/)).toBeInTheDocument();
     expect(strip.getByText("CORE-4")).toBeInTheDocument();
     expect(strip.getByText(/not reported/)).toBeInTheDocument();
-    expect((await roomEl("Core")).getByTestId("room-counts")).toHaveTextContent("1 held");
+    const counts = (await roomEl("Core")).getByTestId("room-counts");
+    const line = counts.textContent?.replace(/\s+/g, " ") ?? "";
+    expect(line).toContain("1 held back");
+    expect(line).not.toMatch(/1 held(?! back)/);
   });
   it("the planner strip says held once, and repeats no kind of held (GRPH-3406)", async () => {
     rooms.rooms[0] = room("core", "Core", board([], {
@@ -814,6 +818,10 @@ describe("Live rooms (GRPH-2937)", () => {
       const sideCard = screen.getByRole("region", { name: "Room Side" });
       expect(core.getByTestId("room-tag")).toHaveTextContent("CORE");
       expect(core.getByTestId("room-links")).toHaveTextContent("Linked to SIDE");
+      expect(core.getByTestId("room-linked-to").className).toContain("text-st-next");
+      expect(core.getByTestId("room-counts").className).not.toContain("font-mono");
+      expect(coreCard.querySelector("header")?.className).toContain("border-b");
+      expect(core.getByTestId("stage-row").className).toContain("border-b");
       // A ticket that is stopped waiting on another ticket needs no person.
       expect(coreCard.className).not.toContain("border-st-needs_you");
       expect(core.queryByTestId("room-needs-you")).toBeNull();

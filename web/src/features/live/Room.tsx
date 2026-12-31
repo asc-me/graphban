@@ -169,7 +169,12 @@ export function Room({
         needsYou > 0 ? "border-st-needs_you" : "border-line-2",
       )}
     >
-      <header className={cn(open ? "flex flex-wrap items-center gap-x-3 gap-y-2" : "space-y-2")}>
+      <header
+        className={cn(
+          "-mx-3.5 border-b border-line-2 px-3.5 pb-2.5",
+          open ? "flex flex-wrap items-center gap-x-3 gap-y-2" : "space-y-2",
+        )}
+      >
         <div className="flex min-w-0 flex-wrap items-baseline gap-2">
           <h3 className="min-w-0 text-[15px] font-semibold">
             <button
@@ -189,14 +194,18 @@ export function Room({
               data-testid="room-links"
               className="rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-muted"
             >
-              {links.to.length > 0 && <>Linked to {links.to.join(", ")}</>}
+              {links.to.length > 0 && (
+                <span data-testid="room-linked-to" className="text-st-next">
+                  Linked to {links.to.join(", ")}
+                </span>
+              )}
               {links.to.length > 0 && links.from.length > 0 && " · "}
               {links.from.length > 0 && <>Linked from {links.from.join(", ")}</>}
             </span>
           )}
         </div>
         <div className={cn("flex flex-wrap items-center gap-2", open && "ml-auto")}>
-          <p data-testid="room-counts" className="font-mono text-small text-muted">
+          <p data-testid="room-counts" className="text-small text-muted">
             {formatCount(counts.inFlight)} in flight ·{" "}
             <span
               title={
@@ -210,7 +219,7 @@ export function Room({
                 : `${formatCount(counts.doneToday)} done today`}
             </span>{" "}
             · {formatCount(counts.bounces)} {counts.bounces === 1 ? "bounce" : "bounces"} ·{" "}
-            {counts.held === null ? "held not reported" : `${formatCount(counts.held)} held`}
+            {counts.held === null ? "held back not reported" : `${formatCount(counts.held)} held back`}
           </p>
           {needsYou > 0 && (
             <span
@@ -269,7 +278,9 @@ export function Room({
           </button>
         </div>
       </header>
-      <StageCells tickets={tickets} unheld={room.unheld} />
+      <div data-testid="stage-row" className="-mx-3.5 border-b border-line-2 px-3.5 pb-2">
+        <StageCells tickets={tickets} unheld={room.unheld} />
+      </div>
       {!collapsed &&
         (view === "stage" ? (
           <StageRow tickets={tickets} moved={moved} reduced={reduced} onTicket={onTicket} unheld={room.unheld} />

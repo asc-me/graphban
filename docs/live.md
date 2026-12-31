@@ -21,7 +21,10 @@
   maintenance. Collapse keeps the header and stage row and hides what is below them. Clicking
   the project name opens that room alone at full width with its queues by stage, and "All rooms"
   goes back. A room with a ticket that needs a person has the needs-you border and a badge
-  reading "N needs you"; the planner's count keeps the word "held back".
+  reading "N needs you"; the planner's count keeps the words "N held back", or
+  "held back not reported" when no drain reported a count. That count line uses the
+  regular text face. The header and the stage row each end in a full-width divider, and
+  the "Linked to" words are blue.
 - **Rooms and waiting tickets**: a room draws held tickets and also the ones nobody holds
   (waiting for a builder, a reviewer or a person), with their status and no agent face. Each
   stage lists up to a cap and says "+N more" past it; backlog is counted, not listed.
