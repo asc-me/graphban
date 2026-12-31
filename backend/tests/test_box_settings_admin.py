@@ -6,6 +6,8 @@ EXEMPT = {
     ("GET", "/https/ca.crt"): "public CA download",
     ("GET", "/https/ask"): "Caddy's internal on-demand TLS check",
     ("GET", "/https/redirect-check"): "internal reach probe",
+    ("GET", "/settings/arbiter"): "any signed-in person reads the server arbiter setting",
+    ("PUT", "/settings/arbiter"): "gated inline: person-only and box admin (refuse_unless_box_admin rules)",
     ("GET", "/settings/key-idle"): "any person reads how long their own keys live",
     ("GET", "/settings/github-app/callback"): "top-level redirect from GitHub, carries a state",
     ("GET", "/https"): "gated inline: box admin on a self-host, any signed-in person when hosted",
