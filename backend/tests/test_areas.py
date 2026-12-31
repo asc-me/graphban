@@ -100,8 +100,8 @@ def test_removing_an_area_keeps_it_on_tasks_and_stops_suggesting(client, auth, p
 
 def _migration():
     import importlib.util, pathlib
-    path = pathlib.Path(__file__).parent.parent / "alembic" / "versions" / "0358_project_areas.py"
-    spec = importlib.util.spec_from_file_location("m0358", path)
+    path = pathlib.Path(__file__).parent.parent / "alembic" / "versions" / "0360_project_areas.py"
+    spec = importlib.util.spec_from_file_location("m0360", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

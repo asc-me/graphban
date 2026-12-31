@@ -1677,3 +1677,56 @@ def test_env_example_variants_are_read_and_cite_their_file(tmp_path):
     assert {"api/.env.example", "api/.env.staging.example",
             "web/.env.example.local"} <= cited
     assert {"openai", "anthropic", "sendgrid"} <= {n["id"] for n in record["external"]}
+
+
+# ---- GRPH-3457: a spec's accepted commit is checked in the repository ----
+
+def test_check_commit_reports_verified_not_found_and_not_on_default(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    (repo / "a.txt").write_text("a")
+    on_main = _commit(repo)
+    _git(repo, "checkout", "-b", "side")
+    (repo / "b.txt").write_text("b")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "side")
+    off_main = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert stackmap.check_commit(repo, on_main, "main") == ("verified", "")
+    assert stackmap.check_commit(repo, off_main, "main")[0] == "not_on_default"
+    assert stackmap.check_commit(repo, "0" * 40, "main")[0] == "not_found"
+    assert stackmap.check_commit(repo, "--output=x", "main")[0] == "not_found"
+    assert stackmap.check_commit(repo, "", "main")[0] == "not_found"
+
+
+def test_verify_spec_commits_posts_each_result_and_needs_a_default_branch(tmp_path, monkeypatch):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    (repo / "a.txt").write_text("a")
+    good = _commit(repo)
+    calls = []
+
+    class FakeClient:
+        def __init__(self, url, api_key=None):
+            pass
+
+        def call(self, method, path, body=None, **kw):
+            calls.append((method, path, body))
+            if method == "GET":
+                return {"specs": [
+                    {"slug": "auth-flow", "spec_version": "1.0", "commit": good},
+                    {"slug": "made-up", "spec_version": "2.0", "commit": "f" * 40},
+                    {"slug": "no-commit", "spec_version": "1.0", "commit": ""}]}
+            return {}
+
+    monkeypatch.setattr("gban.client.Client", FakeClient)
+    # No origin and no origin/main: not a verdict on any commit.
+    with pytest.raises(stackmap.MapError):
+        stackmap.verify_spec_commits("http://x", "k", "p", repo)
+    _git(repo, "update-ref", "refs/remotes/origin/main", good)
+    calls.clear()
+    got = stackmap.verify_spec_commits("http://x", "k", "p", repo)
+    assert [(g["slug"], g["result"]) for g in got] == [
+        ("auth-flow", "verified"), ("made-up", "not_found")]
+    posts = [c for c in calls if c[0] == "POST"]
+    assert [p[2]["result"] for p in posts] == ["verified", "not_found"]
+    assert all(p[1] == "/api/specs/commit-check" for p in posts)

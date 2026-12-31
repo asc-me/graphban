@@ -119,6 +119,7 @@ from .until_review import (
     MISSING_PR_MARK, missing_pr_line,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
+    propose_unlinked_reviews,
     _return_unfinished_blocks,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
     record_rechecks, RecheckState, MergeRebases, merge_rebases_path,
@@ -2601,6 +2602,15 @@ def _loop(
                        + [str(r["id"]) for r in stopped_rows])
             outside = [str(r["id"]) for r in rows_outside]
             waits = _wait_ids(planner)
+            # GRPH-3527. A review row with no PR and no child building it gets one now,
+            # whatever else this pass staffs. `no_pr` may not be opened or reviewed.
+            no_pr = propose_unlinked_reviews(
+                planner, wave, rows + ci_stuck + missing_pr, repo, base, live, ci_logged,
+                waits, agent_id=agent_id)
+            for rid in sorted(no_pr):
+                wait_line = f"{rid}: review waits on its PR being opened"
+                if wait_line not in wave.review_waits:
+                    wave.review_waits.append(wait_line)
             for wait_line in (gone_waits + [needs_person_line(r) for r in needs_person]
                               + [withheld_line(rid, why)
                                  for rid, why in sorted(withheld.items())]
@@ -3154,6 +3164,9 @@ def _loop(
         # hold can read as lapsed while that child is still on it, and a second reviewer then
         # takes the claim out from under the first, whose sign_off is refused.
         unheld_review = _unreviewed_rows(rows, live, reviewing_seen)
+        # GRPH-3527. Held back above; `_pr_opened` below has none of those checks.
+        pr_held = [r for r in unheld_review if str(r.get("id")) in no_pr]
+        unheld_review = [r for r in unheld_review if r not in pr_held]
         if drain is not None:
             # GRPH-2400. A scope at its own spend ceiling gets no new seat, and a reviewer's
             # seat is one: its review rows wait for the window, named, and the other scopes'
@@ -3166,7 +3179,7 @@ def _loop(
             unheld_review = [r for r in unheld_review
                              if _scope_of(drain.bind(r)) not in ceilinged]
         ci_waiting: list[dict] = []
-        pr_waiting: list[dict] = []
+        pr_waiting: list[dict] = list(pr_held)
         # GRPH-1730: a pushed review row with no linked PR is opened here, before a
         # reviewer is spawned. `gh pr create` dying on a rate limit used to be the last
         # try, and every later reviewer was refused `pr_missing` for the same head.
@@ -3182,9 +3195,10 @@ def _loop(
             unheld_review = _return_unfinished_blocks(
                 planner, unheld_review, repo, waits, agent_id)
         if unheld_review and need <= 0:
-            unheld_review, pr_waiting = _pr_opened(
+            unheld_review, unopened = _pr_opened(
                 unheld_review, repo, base, ci_logged, planner=planner,
                 agent_id=agent_id)
+            pr_waiting += unopened
         for row in pr_waiting:
             wait_line = f"{row.get('id')}: review waits on its PR being opened"
             if wait_line not in waits:

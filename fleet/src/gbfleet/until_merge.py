@@ -1098,7 +1098,8 @@ def _record_moved(planner, item: str, branch: str, moved, repo: Path, logged: se
 
 
 def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
-               planner=None, agent_id: str = "") -> tuple[list[dict], list[dict]]:
+               planner=None, agent_id: str = "",
+               eligibility_shortcut: bool = True) -> tuple[list[dict], list[dict]]:
     """Split unheld review rows into (has a linked PR, waiting for one) (GRPH-1730).
 
     A reviewer's `sign_off` is refused `pr_missing` for a branch with no linked PR, so a
@@ -1109,8 +1110,12 @@ def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
     and of any other transient `gh` error, on the next poll.
 
     A row whose open failed is held back. A `skipped` answer (no gh, no base) does not
-    hold a row: a repo that cannot propose must not wedge its review queue. A row that
-    already carries some other `done` refusal keeps its reviewer.
+    hold a row: a repo that cannot propose must not wedge its review queue.
+
+    `eligibility_shortcut` (the default) is reviewer eligibility, not proposal: a row
+    that already carries some other `done` refusal keeps its reviewer and is not opened
+    here. The proposal pass turns it off (GRPH-3527). That refusal is not a pull request.
+    Leaving the row ready opens nothing and logs nothing.
     """
     from . import propose
     from .supervisor import _branch_head
@@ -1122,8 +1127,11 @@ def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
         item = str(row.get("id") or "")
         superseded = bool(branch and _linked_pr(row)
                           and _linked_pr_is_superseded(repo, row, branch))
+        # The third clause is the reviewer shortcut. The proposal pass does not use it:
+        # an earlier refusal that is not `pr_missing` still leaves the row with no PR.
         if not branch or (_linked_pr(row) and not superseded) or (
-                not superseded and not _pr_missing_is_the_only_refusal(row)):
+                eligibility_shortcut and not superseded
+                and not _pr_missing_is_the_only_refusal(row)):
             ready.append(row)
             continue
         moved: dict = {}
@@ -3491,10 +3499,10 @@ def _apply_builder_ci_blockers(
     return waits, pending, reopened
 
 
-def advance_stable_backport(repo, item, *, green, main_commit: str = ""):
+def advance_stable_backport(repo, item, *, green, main_commit: str = "", hold=None):
     """Cherry-pick a merged fix onto `stable` (GRPH-2622). See `propose.advance_backport`."""
     from .propose import advance_backport
-    return advance_backport(repo, item, green=green, main_commit=main_commit)
+    return advance_backport(repo, item, green=green, main_commit=main_commit, hold=hold)
 
 
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name
