@@ -195,7 +195,8 @@ def test_open_run_seats_review_tasks_as_review_work(client, env):
     from app.models import Enrolment
     with SessionLocal() as db:
         build, rev = db.get(Item, by["t1"]["item_id"]), db.get(Item, by["r1"]["item_id"])
-        assert build.status == "next"
+        # GRPH-3485: a bench task is typed where it is filed, so `next` does not refuse it.
+        assert (build.status, build.kind) == ("next", "chore")
         assert rev.status == "review" and rev.branch == "gb/x" and rev.github_url == PR
         assert rev.built_by and rev.built_by != by["r1"].get("agent")
         seats = db.scalars(select(Enrolment).where(

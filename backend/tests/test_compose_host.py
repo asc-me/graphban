@@ -296,3 +296,138 @@ def test_compose_forwards_every_vapid_setting_to_the_api():
     for f in fields:
         assert f.upper() in env, f"{f.upper()} is not forwarded in api.environment"
         assert f"${{{f.upper()}:-" in env[f.upper()]
+
+
+def test_unit_keeps_a_running_deploy_alive_when_the_helper_exits():
+    unit = (pathlib.Path(__file__).resolve().parents[2] / "scripts"
+            / "graphban-compose-host.service").read_text()
+    assert "KillMode=process" in unit
+
+
+def _wait_listen(sock: pathlib.Path) -> dict:
+    """Retry connect until listen() accepts. Path.exists() races bind (GRPH-892)."""
+    deadline = time.time() + 2.0
+    last_err: BaseException | None = None
+    while time.time() < deadline:
+        try:
+            return _talk(sock, {"op": "status"})
+        except (ConnectionRefusedError, FileNotFoundError, TimeoutError, OSError) as e:
+            last_err = e
+            time.sleep(0.02)
+    raise AssertionError(f"compose-host never accepted: {last_err!r}")
+
+
+def test_slow_fetch_does_not_time_out_apply_and_a_hung_up_client_does_not_stop_listen(
+        tagged_repo, tmp_path, monkeypatch):
+    """CALL: apply → talk → listen → start_apply. A stubbed start_apply, a wait
+    under 3s, or a timeout the test supplies itself would stay green after
+    apply() went back to talk(msg) with the 3s helper budget (GRPH-3569).
+    """
+    from app.services import instance_update as iu
+
+    # AF_UNIX paths are short; pytest's tmp_path is often too long on macOS.
+    sock = pathlib.Path(f"/tmp/gb-slow-{os.getpid()}.sock")
+    launches: list[list[str]] = []
+
+    def fake_popen(cmd, **kw):
+        launches.append(list(cmd))
+        return None
+
+    real_git = ch._git
+
+    def slow_fetch(repo, *args):
+        if args[:1] == ("fetch",):
+            time.sleep(3.25)  # longer than talk()'s default 3s helper timeout
+        return real_git(repo, *args)
+
+    monkeypatch.setattr(ch, "_git", slow_fetch)
+
+    # handle() binds start_apply at definition; inject popen on the real function
+    # so listen still runs checkout_tag and the fetch above.
+    real_handle = ch.handle
+
+    def handle_counting_popen(msg, **kw):
+        def apply_with_popen(repo, dest, tag, **akw):
+            return ch.start_apply(repo, dest, tag, popen=fake_popen, **akw)
+
+        return real_handle(msg, apply=apply_with_popen, **kw)
+
+    monkeypatch.setattr(ch, "handle", handle_counting_popen)
+
+    dest = tmp_path / "box"
+    t = threading.Thread(
+        target=ch.listen, args=(sock, tagged_repo, dest), daemon=True)
+    t.start()
+    try:
+        st = _wait_listen(sock)
+        assert st["ok"] is True
+
+        monkeypatch.setattr(iu, "SOCKET_PATH", str(sock))
+        payload = {
+            "hosted": False,
+            "apply": True,
+            "state": "available",
+            "latest": {"tag": "2026.11.2"},
+            "via": "compose",
+        }
+        got = iu.apply("2026.11.2", check_fn=lambda **k: payload)
+        assert got["ok"] is True, got
+        assert got["status"] == 202
+        assert len(launches) == 1, launches
+        assert launches[0][0].endswith("deploy.sh")
+
+        # a client that hangs up before the reply must not stop listen
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(str(sock))
+            s.sendall(b'{"op": "apply", "tag": "2026.11.2"}\n')
+        deadline = time.time() + 8.0
+        while len(launches) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        assert len(launches) == 2, launches
+        again = _talk(sock, {"op": "status"})
+        assert again["ok"] is True
+    finally:
+        sock.unlink(missing_ok=True)
+
+
+def test_failed_fetch_reason_reaches_apply(tagged_repo, tmp_path, monkeypatch):
+    """A fetch that cannot run still answers apply() with the helper's reason."""
+    from app.services import instance_update as iu
+
+    sock = pathlib.Path(f"/tmp/gb-fail-{os.getpid()}.sock")
+    launches: list[list[str]] = []
+    real_handle = ch.handle
+
+    def handle_counting_popen(msg, **kw):
+        def apply_with_popen(repo, dest, tag, **akw):
+            return ch.start_apply(
+                repo, dest, tag, popen=lambda cmd, **pkw: launches.append(list(cmd)), **akw)
+
+        return real_handle(msg, apply=apply_with_popen, **kw)
+
+    monkeypatch.setattr(ch, "handle", handle_counting_popen)
+    subprocess.run(
+        ["git", "-C", str(tagged_repo), "remote", "set-url", "origin",
+         str(tmp_path / "missing-origin")],
+        check=True, capture_output=True)
+
+    t = threading.Thread(
+        target=ch.listen, args=(sock, tagged_repo, tmp_path / "box"), daemon=True)
+    t.start()
+    try:
+        assert _wait_listen(sock)["ok"] is True
+        monkeypatch.setattr(iu, "SOCKET_PATH", str(sock))
+        payload = {
+            "hosted": False,
+            "apply": True,
+            "state": "available",
+            "latest": {"tag": "2026.11.2"},
+            "via": "compose",
+        }
+        got = iu.apply("2026.11.2", check_fn=lambda **k: payload)
+        assert got["ok"] is False, got
+        assert got["status"] == 502
+        assert "git fetch failed" in (got.get("error") or "")
+        assert launches == []
+    finally:
+        sock.unlink(missing_ok=True)

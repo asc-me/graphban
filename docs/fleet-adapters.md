@@ -1323,6 +1323,14 @@ spawned, with or without a live reviewer, and the `contention` line names the it
 the reviewer. Only a path on the project's `plan.review_holds` list (migrations and generated
 files by default) keeps the sibling waiting until the item leaves review.
 
+Before proposing a branch that shares files with trunk commits it lacks, gbfleet merges the
+trunk in. It does not when the head already has a passing `suite_green` and merges with no
+conflict (GRPH-3582): a merge commit would drop that pass and start every check again. The item
+records `kept at its green head`, the PR body says how far behind it is and which files are
+shared, and `--merge` treats that PR as `BEHIND` (below) for as long as the trunk holds commits
+that change its files, whether or not the forge requires branches to be up to date. A merge done
+by hand on the forge is not covered by this check.
+
 With `--merge`, a PR that is `BEHIND` its base is rebased (`gh pr update-branch --rebase`)
 and left for CI to attest the new head before merging. When that PR's new migration has a
 stale `down_revision`, or its revision id or numbered filename collides with the base, the

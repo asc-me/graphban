@@ -2373,6 +2373,10 @@ def _release_to_open(db: Session, item: Item, status: str = "next") -> str:
     blocker waits on an open item or a typed wait the row goes `blocked` instead; otherwise
     the blocker clears and its text is kept as a note. Mutates without committing.
     """
+    if status == "next":
+        # GRPH-3485. A held row that never started (`backlog` or `blocked` with a holder) and
+        # has no type is not put in `next` by a release. A row leaving in_progress is.
+        status = items_svc.next_or_held(item)
     current = (item.blocker or "").strip()
     if not current:
         item.status = status
@@ -3408,13 +3412,18 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
         return None
 
     my_vendor = ((me.capabilities or {}).get("vendor") if me else None)
-    if isinstance(my_vendor, str) and my_vendor.strip():
+    # One candidate or none has nothing to prefer between, so no author is read.
+    if len(candidates) > 1 and isinstance(my_vendor, str) and my_vendor.strip():
         # Same folding as the receipt (GRPH-1120). Preferring a `grok` reviewer
         # for an `xai` author would hand same-model review out as the cross-vendor
         # case this sort exists to find.
         mine = canonical_vendor(my_vendor)
         authors = {}
-        for author in db.scalars(select(Agent)).all():
+        # GRPH-3574: only these candidates' authors. The table grows with every child a
+        # drain starts, and reading all of it cost seconds on every claim.
+        built_by = {it.built_by for it in candidates if it.built_by}
+        for author in (a for ids in _batches(sorted(built_by))
+                       for a in db.scalars(select(Agent).where(Agent.id.in_(ids)))):
             declared = (author.capabilities or {}).get("vendor")
             authors[author.id] = (canonical_vendor(declared)
                                   if isinstance(declared, str) and declared.strip()
@@ -5874,6 +5883,10 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     item.claimed_at = None
     db.commit()
     db.refresh(item)
+    # GRPH-3575. A bug reaching `done` confirms its misses, and a later evidence-only save
+    # no longer re-reads them.
+    harness_svc.on_bug_updated(db, item)
+    db.commit()
     # GRPH-1772. This path writes `done` itself, so `update_item`'s release does not run.
     from app.services.waits import release_when_blocking_fix_done
     release_when_blocking_fix_done(db, item)
@@ -6194,6 +6207,10 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     from app.services import observations as observations_svc
     observations_svc.on_bounce(db, item)
     if unmerged:
+        # GRPH-3575. A bug leaving `done` puts its misses back to unconfirmed.
+        from app.services import harness as harness_svc
+        harness_svc.on_bug_updated(db, item)
+        db.commit()
         # GRPH-3268. A done item leaving `done` flags the live versions its PRD produced.
         from app.services import documents as documents_svc
         documents_svc.on_item_status(db, item, "done")

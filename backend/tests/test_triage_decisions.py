@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Event, Item, Request
+from app.services import items as items_svc
 from app.services import triage
 
 
@@ -23,8 +24,10 @@ def db(client):
         s.close()
 
 
-def _item(client, auth, title, status="backlog"):
-    r = client.post("/api/items", headers=auth, json={"title": title, "project_id": "core", "status": status})
+def _item(client, auth, title, status="backlog", kind="feature"):
+    # Typed, as a task must be to reach `next` (GRPH-3485); `kind=""` files one with no type.
+    r = client.post("/api/items", headers=auth,
+                    json={"title": title, "project_id": "core", "status": status, "kind": kind})
     assert r.status_code in (200, 201), r.text
     return r.json()["id"]  # `ItemOut.id` is the item's key — the value the digest publishes
 
@@ -46,6 +49,67 @@ def test_accept_item_moves_to_next_and_logs_console_author(client, auth, db):
     assert db.query(Item).filter(Item.title == "Thing").one().status == "next"
     ev = db.scalars(select(Event).where(Event.action == triage.APPLIED_ACTION)).all()
     assert len(ev) == 1 and ev[0].actor_label == "Mo Manager"
+
+
+def test_accepting_a_task_with_no_type_reports_the_missing_type_and_the_choices(client, auth, db):
+    """GRPH-3485. The console shows the person the reason it is sent and nothing else, so the
+    reason is the sentence, not `refused`. No type is guessed to let the accept through."""
+    key = _item(client, auth, "Untyped", "backlog", kind="")
+    out = triage.apply_decision(db, _d(target=_at(key), decision="accept", status="backlog"))
+    assert out["result"] == "refused"
+    assert "needs a type" in out["reason"]
+    assert "feature, fix, performance, chore" in out["reason"]
+    db.expire_all()
+    row = db.query(Item).filter(Item.title == "Untyped").one()
+    assert (row.status, row.kind) == ("backlog", "")
+    assert not db.scalars(select(Event).where(Event.action == triage.APPLIED_ACTION)).all()
+    # The person sets the type, and the same accept then applies.
+    assert client.patch(f"/api/items/{key}", headers=auth,
+                        json={"kind": "performance"}).status_code == 200
+    db.expire_all()  # the PATCH ran on the request's own session
+    again = triage.apply_decision(db, _d(id="d2", target=_at(key), decision="accept"))
+    assert again == {"id": "d2", "result": "applied"}
+    db.expire_all()
+    row = db.query(Item).filter(Item.title == "Untyped").one()
+    assert (row.status, row.kind) == ("next", "performance")
+
+
+def test_a_deferred_task_with_no_type_is_told_the_same_on_accept(client, auth, db):
+    """A defer always applies; the accept after it is the move into `next` that needs a type."""
+    key = _item(client, auth, "Deferred", "backlog", kind="")
+    assert triage.apply_decision(
+        db, _d(id="d1", target=_at(key), decision="defer"))["result"] == "applied"
+    out = triage.apply_decision(db, _d(id="d2", target=_at(key), decision="accept"))
+    assert out["result"] == "refused" and "feature, fix, performance, chore" in out["reason"]
+    db.expire_all()
+    assert db.query(Item).filter(Item.title == "Deferred").one().status == "backlog"
+
+
+def test_accepting_an_untyped_task_that_is_past_backlog_is_not_refused(client, auth, db):
+    """A task that was already blocked (or later) when the check shipped returns to `next`."""
+    key = _item(client, auth, "Older", "backlog", kind="")
+    row = db.query(Item).filter(Item.title == "Older").one()
+    # As the `kind_exempt` migration leaves a task that was past backlog when this shipped.
+    row.status, row.kind_exempt = "blocked", True
+    db.commit()
+    out = triage.apply_decision(db, _d(target=_at(key), decision="accept"))
+    assert out == {"id": "d1", "result": "applied"}
+    db.expire_all()
+    row = db.query(Item).filter(Item.title == "Older").one()
+    assert (row.status, row.kind) == ("next", "")
+
+
+def test_accepting_a_new_blocked_task_with_no_type_is_refused_like_a_backlog_one(
+        client, auth, db):
+    """Blocked after the check shipped is not past backlog: the accept still needs a type."""
+    key = _item(client, auth, "Newly blocked", "backlog", kind="")
+    row = db.query(Item).filter(Item.title == "Newly blocked").one()
+    items_svc.update_item(db, row.id, status="blocked", blocker="waiting for a person")
+    out = triage.apply_decision(db, _d(target=_at(key), decision="accept"))
+    assert out["result"] == "refused" and "feature, fix, performance, chore" in out["reason"]
+    db.expire_all()
+    row = db.query(Item).filter(Item.title == "Newly blocked").one()
+    assert (row.status, row.kind) == ("blocked", "")
 
 
 def test_park_item_to_backlog(client, auth, db):

@@ -70,9 +70,10 @@ def _agent(client, key, label, **kw) -> str:
 
 
 def _item(client, key, title="delegate me", touchpoints=None, status="next", **kw) -> str:
+    # Typed: a task with no type is refused in `next` (GRPH-3485).
     return _ok(_mcp(client, key, "create_item", {
         "title": title, "status": status, "touchpoints": touchpoints or ["backend/app/x.py"],
-        **kw}))["id"]
+        "kind": "feature", **kw}))["id"]
 
 
 def _details(client, key, item_id) -> dict:

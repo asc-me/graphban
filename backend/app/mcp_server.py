@@ -319,7 +319,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "update_item",
-        "description": "Patch an item's fields or status; returns the item.",
+        "description": "Patch item fields or status; returns it.",
         "inputSchema": {
             "type": "object",
             "properties": {

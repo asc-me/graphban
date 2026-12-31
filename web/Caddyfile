@@ -14,8 +14,9 @@
 # restart — there is no cached address to go stale. The Railway outage of 2026-08-26 was nginx
 # pinning one at load. `web/verify-upstream-reresolution.sh` proves it against this image.
 # `dial_timeout` bounds how long a dead address can hang a request. Resolution may return an AAAA
-# record, but uvicorn binds 0.0.0.0 (IPv4 only): Caddy's dialer falls back to the A record, and
-# whoever changes that bind should still change this file in the same commit.
+# record, but uvicorn binds 0.0.0.0 (IPv4 only) unless `HOST` is set, which no container does:
+# Caddy's dialer falls back to the A record, and whoever changes that default should change this
+# file in the same commit.
 #
 # THE UPSTREAM PATH IS FORWARDED UNCHANGED. No `rewrite`, no `uri` directive and no path on the
 # upstream address: /api/items?x=1 reaches the API as /api/items?x=1.
