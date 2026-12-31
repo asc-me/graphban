@@ -36,6 +36,11 @@ describe("Live fixture (GRPH-3512)", () => {
       expect(drawn.sort()).toEqual(roomTickets(room.board, room.unheld).map((t) => t.id).sort());
     }
     expect(screen.getAllByTestId("live-room")).toHaveLength(3);
+    const coreLine = within(screen.getByRole("region", { name: "Room Core Platform" }))
+      .getByTestId("room-counts").textContent?.replace(/\s+/g, " ").trim();
+    expect(coreLine).toBe("6 in flight · 4 done today · 0 bounces · 1 held back");
+    expect(within(screen.getByRole("region", { name: "Room Web Console" }))
+      .getByTestId("room-counts")).toHaveTextContent("held back not reported");
     // The alert the needs-a-person ticket raised.
     await waitFor(() => expect(screen.getByTestId("live-alert")).toHaveAttribute("data-project", "web"));
   });
