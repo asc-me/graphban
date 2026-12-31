@@ -543,7 +543,8 @@ question wanted. It pauses that machine: no starts (409 `arbiter.paused`) until 
 the child reported, or 30 minutes; then one start is allowed, and the machine pauses again if
 it fails the same way. The arbiter as a whole is paused only when every machine that checked in
 recently is paused; then one alert goes to the server's admins, cleared when a start succeeds.
-Read it at `GET /api/arbiter/pause`.
+Read it at `GET /api/arbiter/pause`. A child that already recommended is recorded as
+`recommended` even if the watcher later reports `out_of_quota` or `signed_out` (GRPH-3432).
 
 `gbfleet until --on ruling-wanted --project <id>` starts one arbiter child for each question in
 the project that has already been handed to a person and carries no recommendation for its
@@ -577,7 +578,12 @@ once: it only recommends, and the person decides on the Triage page
   whole-server watcher: no `--repo`, and refused with a reason beside `--project`, `--model`,
   `--adapter VENDOR:MODEL`, `--request`, `--tier` or any `--on` but `ruling-wanted`. Each cycle
   (`arbiter_server.cycle`) it records the children that ended (`reap_arbiters`, so a restarted
-  watcher still records the ones it had running), reports itself with
+  watcher still records the ones it had running; a child that ended by itself on its harness's
+  own final error record saying the model is out of quota or signed out is recorded
+  `out_of_quota` or `signed_out`, with the reset time when the harness gave one, so the server
+  pauses and no try is used — GRPH-3432; a child that already recommended is recorded as
+  `recommended` even if a quota or signed-out message follows; a normal result that merely
+  quotes such words is `exited`, and only the kind and the reset time are sent), reports itself with
   `PUT /api/arbiter/watcher` (machine, model, interval), reads `GET /api/arbiter/wanted`, and
   asks `POST /api/arbiter/starts` for each question in the order given, stopping when the server
   says the limit is reached. The model is the server's; the start returns the seat and the
