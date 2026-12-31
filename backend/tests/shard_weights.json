@@ -225,6 +225,7 @@
 "tests/test_engine_evidence_ci.py": 2.67,
 "tests/test_entitlements.py": 12.22,
 "tests/test_evals.py": 15.09,
+"tests/test_event_setup.py": 6.0,
 "tests/test_events.py": 6.6,
 "tests/test_evidence.py": 2.31,
 "tests/test_evidence_appends.py": 3.39,

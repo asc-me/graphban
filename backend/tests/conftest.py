@@ -193,6 +193,8 @@ from tests import schema_probe
 def pytest_configure(config):
     from tests import noresolver
 
+    from app import event_setup
+    event_setup.setup()  # GRPH-3596: tests are an entry point
     noresolver.install()
     # The controller mints the directory; xdist workers inherit it through the environment
     # when execnet spawns them. `setdefault` is what makes the worker keep the inherited
