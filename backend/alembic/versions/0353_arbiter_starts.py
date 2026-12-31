@@ -1,15 +1,15 @@
 """arbiter starts: one open start per question version (GRPH-3425, P163).
 
-Revision ID: 0352
-Revises: 0351
+Revision ID: 0353
+Revises: 0352
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0352"
-down_revision: Union[str, None] = "0351"
+revision: str = "0353"
+down_revision: Union[str, None] = "0352"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
