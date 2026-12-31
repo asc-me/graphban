@@ -631,7 +631,13 @@ def wanted_rows(db: Session, project_ids: list[str]) -> list[tuple[Item, dict]]:
 
     Every read is made once for all the projects named, so the statement count does not grow
     with the questions: the open decisions, the starts with no ending, the recommendations
-    and the work each question is about (`_outside_work`) are each one query."""
+    and the work each question is about (`_outside_work`) are each one query.
+
+    Named more than one project, it settles the stale starts of every project on the server,
+    not only the ones named, so a reader of some projects (a member's
+    `GET /api/settings/arbiter/status`) also gives up stale starts in projects they cannot
+    read. That is the same giving up each project's own read would have done; nothing of those
+    projects is returned."""
     from app.models import Link
     from app.services import outside_review
 
