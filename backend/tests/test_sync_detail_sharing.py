@@ -165,7 +165,12 @@ def test_a_project_owner_who_is_no_server_admin_reads_it_and_cannot_change_it(
     assert [(m["user"]["email"], m["role"]) for m in seats] == [("ops@ascme-labs.com", "owner")]
     _row(db, pid, sync_level="sync", share_details=True)
 
-    assert _status_row(client, ops, pid)["share_details"] is True  # the owner reads it
+    seen = _status_row(client, ops, pid)
+    assert seen["share_details"] is True  # the owner reads it
+    assert seen["effective_sync"] in ("full", "summaries")
+    assert seen["share_details_unconfirmed"] is False
+    listed = client.get("/api/sync/projects", headers=ops)
+    assert listed.status_code == 403, listed.text
     for want in (False, True):
         refused = client.put(f"/api/sync/projects/{pid}", headers=ops,
                              json={"share_details": want})
