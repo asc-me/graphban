@@ -827,5 +827,6 @@
 "tests/test_sync_recommendations.py": 2.94,
 "tests/test_sync_triage_facts.py": 19.56,
 "tests/test_sync_triage_requeue.py": 3.36,
-"tests/test_triage_console_answer.py": 5.74
+"tests/test_triage_console_answer.py": 5.74,
+"tests/test_area_links.py": 1.5
 }

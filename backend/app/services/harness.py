@@ -325,7 +325,7 @@ def capabilities(item, diff_shape: dict | None = None, outcome=None) -> list[str
     tests_touched = any(_is_test_path(p) for p in (added + modified + deleted))
     if files_renamed >= 1 and not tests_touched:
         add("A3")
-    if any("alembic/versions" in p or p.endswith("models/__init__.py") or "models/__init__" in p
+    if any("alembic/versions" in p or "/models/" in f"/{p}/" or "models/__init__" in p
            for p in paths):
         add("A4")
     if net_lines is not None and net_lines < 0 and files_deleted >= 1:
