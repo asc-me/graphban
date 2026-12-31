@@ -73,7 +73,7 @@ export function LiveStreamPanel({
           </span>
           {onClearTicket && (
             <button type="button" onClick={onClearTicket} className="text-muted underline hover:text-fg-2">
-              Clear
+              Show everything
             </button>
           )}
         </div>

@@ -53,6 +53,76 @@ test("room cards sit at least two per row at 1568 with the side panel open, and 
   }
 });
 
+test("with 20 alerts in a 700px tall window, both Ask Graphban and Stream tabs stay on screen", async ({ page }) => {
+  await page.addInitScript(() => {
+    const extra = Array.from({ length: 17 }, (_, i) => ({
+      id: `extra-${i}`, kind: "response_needed", project: "web", project_tag: "WEB",
+      title: `Extra question ${i}?`, impact: "question", question: `Extra question ${i}?`,
+      body: "build.choice · builder-3 raised it: the choice is yours",
+      wait: `WEB-X${i}`, ticket: null, prd: null, asked_by: "builder-3", stage: "build",
+      recommendation: null, created_at: "2026-12-31T12:00:00Z", read: false,
+    }));
+    let impl = window.fetch;
+    Object.defineProperty(window, "fetch", {
+      configurable: true,
+      get: () => impl,
+      set: (fn: typeof fetch) => {
+        impl = async (input, init) => {
+          const res = await fn(input, init);
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (!url.includes("/api/me/alerts")) return res;
+          const body = (await res.json()) as { alerts: unknown[] };
+          return new Response(JSON.stringify({ unread: 20, alerts: [...body.alerts, ...extra].slice(0, 20) }), {
+            status: 200, headers: { "Content-Type": "application/json" },
+          });
+        };
+      },
+    });
+  });
+  await page.setViewportSize({ width: 1568, height: 700 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const ask = page.getByRole("tab", { name: "Ask Graphban" });
+  const stream = page.getByRole("tab", { name: "Stream" });
+  await ask.waitFor({ timeout: 120_000 });
+  const showAll = page.getByRole("button", { name: /^Show all \d+$/ });
+  await showAll.click();
+  for (const tab of [ask, stream]) {
+    await expect(tab).toBeVisible();
+    const box = await tab.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.y).toBeGreaterThanOrEqual(0);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(700);
+  }
+  const alerts = page.getByTestId("side-panel-alerts");
+  const overflows = await alerts.evaluate((el) => el.scrollHeight > el.clientHeight);
+  expect(overflows).toBe(true);
+});
+
+test("ticket click selects Stream, Show everything clears it, the tab reloads, and chat text survives a switch", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByRole("region", { name: "Room Core" }).waitFor({ timeout: 120_000 });
+  await page.getByRole("tab", { name: "Ask Graphban" }).click();
+  const input = page.getByPlaceholder("Ask the agent…");
+  await input.fill("what is held?");
+  await page.getByRole("tab", { name: "Stream" }).click();
+  await page.getByRole("tab", { name: "Ask Graphban" }).click();
+  await expect(input).toHaveValue("what is held?");
+
+  await page.getByRole("button", { name: /^Filter the stream to / }).first().click();
+  await expect(page.getByRole("tab", { name: "Stream" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("stream-ticket-filter")).toBeVisible();
+  await page.getByRole("button", { name: "Show everything" }).click();
+  await expect(page.getByTestId("stream-ticket-filter")).toHaveCount(0);
+
+  await page.reload({ timeout: 120_000 });
+  await expect(page.getByRole("tab", { name: "Stream" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "Ask Graphban" }).click();
+  await page.getByRole("tab", { name: "Ask Graphban" }).press("ArrowRight");
+  await expect(page.getByRole("tab", { name: "Stream" })).toBeFocused();
+  await expect(page.getByRole("tab", { name: "Stream" })).toHaveAttribute("aria-selected", "true");
+});
+
 test("writes one screenshot of the fixture at 1568px and one at 800px", async ({ page }) => {
   const out = join(tmp, "shots");
   const paths = await shoot(out, { page, origin: LAYOUT_ORIGIN });
