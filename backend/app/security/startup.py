@@ -91,6 +91,16 @@ def check_security() -> None:
     if not settings.jwt_secret_is_weak:
         return
 
+    if settings.jwt_secret_is_published and settings.reachable_from_other_machines:
+        raise RuntimeError(
+            "refusing to start: JWT_SECRET is a value published in this repository, so anyone "
+            "can forge sign-ins for it, and this server may be reachable from other machines. "
+            "Either set your own secret: put JWT_SECRET=$(openssl rand -hex 32) in .env "
+            "(or run: openssl rand -hex 32, and paste the result), "
+            "or, for a local trial that only this machine can reach, add BIND_ADDRESS=127.0.0.1 "
+            "to .env (an address, not the name localhost: compose cannot publish on a name)."
+        )
+
     message = (
         "JWT_SECRET is weak or the built-in default. Anyone who knows it can forge "
         "auth tokens for any user. Set JWT_SECRET to a long random string (>=32 bytes) "
