@@ -959,8 +959,22 @@ def feed(db: Session, project_id: str, user: User | None = None) -> dict:
         counts["all"] += 1
     # Only Response Needed is waiting on a person; Checking context is an agent still looking.
     on_person = sum(r.get("question_state") == waits_svc.RESPONSE_NEEDED for r in rows)
+    # GRPH-3433: why no recommendation is coming while the arbiter is on for the project.
+    # A failed read is named in `failed_sources`: `None` is also the value when the arbiter
+    # is off or a machine is running, so a silent null would look as if a recommendation
+    # were coming.
+    try:
+        from app.models import Project
+        from app.services import arbiter_status
+
+        no_arbiter = arbiter_status.not_coming(db, db.get(Project, project_id), now)
+    except Exception:  # noqa: BLE001 — named in failed_sources; the rows still return
+        logger.warning("triage arbiter state failed", exc_info=True)
+        db.rollback()
+        failed.append("arbiter")
+        no_arbiter = None
     return {"rows": rows, "counts": counts, "failed_sources": failed,
-            "waiting_on_person": on_person}
+            "waiting_on_person": on_person, "arbiter_not_coming": no_arbiter}
 
 
 def _needs_you_count(db: Session, project_id: str, now) -> int:
@@ -1227,6 +1241,12 @@ def _apply_one(db: Session, target, decision: dict) -> dict:
         # `item_moved` is a different code (the status changed); a move's own refusals pass through.
         code = e.reason if e.reason in ("already_done", "typed_wait", "claimed") else "refused"
         raise DecisionRefused(code, str(e))
+    except items_svc.MissingKind as e:
+        db.rollback()
+        # GRPH-3485. The console shows the person only the reason it is sent, and `refused`
+        # would not say what to do: an accept of an untyped task reports the sentence, which
+        # names the missing type and the choices. No type is guessed to let it through.
+        raise DecisionRefused(str(e), str(e))
     except ValueError as e:
         db.rollback()
         raise DecisionRefused("refused", str(e))
@@ -1531,8 +1551,12 @@ def _route_request(db: Session, target: dict, decision: dict, project_id: str | 
         user = _assignable_user(db, decision, project_id,
                                 need="a routed accept's assignee is {id}")
     try:
+        # GRPH-3485. A request typed `feature` is a feature; any other is filed with no type
+        # and waits in backlog for a person to set one, never in `next` on a guess.
+        kind = "feature" if target.get("type") == "feature" else None
         item = items_svc.create_item(db, title=title, description=str(target.get("body") or ""),
-                                     project_id=project_id, status="next", commit=False)
+                                     project_id=project_id, commit=False, kind=kind,
+                                     status=items_svc.backlog_if_untyped("next", kind))
         if user is not None:
             from app.services import handles
             item.assignee = handles.project_handle(db, user, project_id)

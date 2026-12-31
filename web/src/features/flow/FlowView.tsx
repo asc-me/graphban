@@ -313,7 +313,7 @@ export function FlowView() {
         </Select>
         <Select label="Kind" value={kind} onChange={setKind}>
           <option value="">All kinds</option>
-          {(avail?.kinds ?? ["feature", "fix", "chore"]).map((k) => <option key={k} value={k}>{k}</option>)}
+          {(avail?.kinds ?? ["feature", "fix", "performance", "chore"]).map((k) => <option key={k} value={k}>{k}</option>)}
         </Select>
         <Select label="Compare with" value={compare} onChange={(x) => setCompare(x as "" | FlowCompareMode)}>
           <option value="">Nothing</option>

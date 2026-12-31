@@ -152,6 +152,7 @@ export function NewItemDialog({
             <option value="">Kind: not recorded</option>
             <option value="feature">Feature</option>
             <option value="fix">Fix</option>
+            <option value="performance">Performance</option>
             <option value="chore">Chore</option>
           </select>
           <Textarea

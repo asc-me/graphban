@@ -875,6 +875,11 @@ class Item(Base):
     #: "not a feature": rows that predate the column stay empty, because guessing would put a
     #: confident wrong answer in the release notes. Values: `services/items.py:KINDS`.
     kind: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: True on a task that was past `backlog` when the "type before `next`" rule shipped
+    #: (GRPH-3485, migration `0365`): it may be in `next` with no type. Never set on a task
+    #: filed after that, so a new task with no type is held to the rule from `blocked` too.
+    kind_exempt: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
     effort: Mapped[int] = mapped_column(Integer, default=0)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     blocker: Mapped[str] = mapped_column(String, default="")
@@ -6402,6 +6407,31 @@ class ArbiterStart(Base):
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ending: Mapped[str | None] = mapped_column(String, nullable=True)
     open_slot: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+
+
+class Release(Base):
+    """One published release of a project (GRPH-3489, P166).
+
+    "Released" means published, not that an install runs it. `commits` is the list of commit
+    ids in the release, as the caller sent them; a task is in the release when its merge
+    commit is one of them (or is the release's own tagged `commit`). (project, version) is
+    unique, so recording the same version again never makes a second release."""
+
+    __tablename__ = "releases"
+    __table_args__ = (UniqueConstraint("project_id", "version", name="uq_release_version"),)
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    version: Mapped[str] = mapped_column(String, nullable=False)
+    tag: Mapped[str] = mapped_column(String, nullable=False)
+    commit: Mapped[str] = mapped_column(String, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    commits: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    recorded_by: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                  nullable=False)
 
 
 class InstallationCatalog(Base):

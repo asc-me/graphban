@@ -43,6 +43,8 @@ interface RoomProps {
   initialView: RoomsView;
   /** True when the room is opened alone at full width with its queues. */
   open: boolean;
+  /** A new Show room request for this project. */
+  revealNonce?: number;
   /** Tickets that changed stage on the last poll; they travel unless motion is reduced. */
   moved: Set<string>;
   reduced: boolean;
@@ -155,6 +157,7 @@ export function Room({
   links,
   initialView,
   open,
+  revealNonce,
   moved,
   reduced,
   onOpenAlone,
@@ -166,7 +169,12 @@ export function Room({
   const counts = roomCounts(room.board, tickets);
   const needsYou = tickets.filter((t) => ticketUrgency(t) === "needs_you").length;
   const [view, setView] = useState<RoomsView>(initialView);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapse, setCollapse] = useState({ collapsed: false, nonce: revealNonce });
+  // Expand in this render so Rooms can find the mounted ticket in its reveal effect.
+  if (revealNonce !== undefined && revealNonce !== collapse.nonce) {
+    setCollapse({ collapsed: false, nonce: revealNonce });
+  }
+  const { collapsed } = collapse;
   return (
     <section
       data-testid="live-room"
@@ -299,7 +307,7 @@ export function Room({
           </div>
           <button
             type="button"
-            onClick={() => setCollapsed((c) => !c)}
+            onClick={() => setCollapse((c) => ({ ...c, collapsed: !c.collapsed }))}
             aria-expanded={!collapsed}
             className="rounded-lg border border-control px-2 py-1 text-[11.5px] text-muted hover:border-control-hover hover:text-fg-2"
           >

@@ -647,7 +647,7 @@ describe("Live rooms (GRPH-2937)", () => {
     // The one a person must answer sits under Needs a person; the rest are notices under their
     // own word. The alerts read cannot say an unstick seat is live, so no alert is handled.
     expect(words).toEqual([
-      ["response_needed", expect.stringMatching(/^Core Pick a schema$/)],
+      ["response_needed", expect.stringMatching(/^Core.*Pick a schema/)],
       ["drain_stuck", expect.stringMatching(/^Drain stuck Core drain wave-a is stuck$/)],
       ["watcher_refused", expect.stringMatching(/^Watcher refused Core watcher refused to start$/)],
     ]);

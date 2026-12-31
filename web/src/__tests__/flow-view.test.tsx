@@ -33,7 +33,7 @@ function page(over: Partial<FlowPage> = {}): FlowPage {
       { item: "GRPH-2", hours: 5, stages: { building: 3, reviewing: 2 } },
     ],
     merged: [],
-    available_filters: { prds: ["GRPH-P1"], lines: [], kinds: ["feature", "fix", "chore"] },
+    available_filters: { prds: ["GRPH-P1"], lines: [], kinds: ["feature", "fix", "performance", "chore"] },
     comparison: null,
     ...over,
   };
@@ -155,6 +155,14 @@ describe("FlowView", () => {
     await user.type(screen.getByLabelText("Release"), "v1.4.0");
     await user.type(screen.getByLabelText("Release date"), "2026-12-01");
     await waitFor(() => expect(flowPage).toHaveBeenLastCalledWith("core", expect.objectContaining({ compare: "release", at: "2026-12-01", label: "v1.4.0" })));
+  });
+
+  it("filters by the performance kind (GRPH-3485)", async () => {
+    const user = userEvent.setup();
+    show();
+    await screen.findByTestId("flow-merged");
+    await user.selectOptions(screen.getByLabelText("Kind"), "performance");
+    await waitFor(() => expect(flowPage).toHaveBeenLastCalledWith("core", expect.objectContaining({ kind: "performance" })));
   });
 
   it("filters by kind and PRD", async () => {
