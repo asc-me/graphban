@@ -12,6 +12,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 from . import block as block_mod
 from . import drain_outcome as outcome_mod
@@ -794,6 +795,128 @@ def _review_rows(planner: Graphban) -> list[dict]:
     if not isinstance(rows, list):
         raise ToolFailed("search_items", "error", "review listing carried no results list")
     return [r for r in rows if isinstance(r, dict) and r.get("id")]
+
+
+def _review_ref(repo: Path, branch: str) -> str:
+    """The ref that holds `branch` here, fetched from origin when only origin has it."""
+    for ref in (branch, f"origin/{branch}"):
+        if _sha(repo, ref):
+            return ref
+    _g(repo, "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    return f"origin/{branch}" if _sha(repo, f"origin/{branch}") else ""
+
+
+def propose_unlinked_reviews(planner: Graphban, wave: Wave, rows: list[dict], repo: Path,
+                             base: str, live: list, logged: set, waits: list[str], *,
+                             agent_id: str = "") -> set[str]:
+    """Open the PR for every review row that has none and no child building it (GRPH-3527).
+
+    A PR was proposed when its builder was reaped, or just before a reviewer was spawned.
+    A branch held for undeclared files and declared after its builder exited passed neither:
+    a run with ready work, or at its child limit, never reached the second. This reads only
+    the row and the repository, so a new run sees it too.
+
+    Returns the ids for which nothing may be opened now, each named in the log with why.
+    """
+    from . import propose
+    from . import touchpoints as tp_mod
+    from .supervisor import (
+        _declared_now, _hold_undeclared, _undeclared_mode, _undeclared_on, _warn_undeclared)
+    from .until_merge import _forge_remote, _note_pr_wait, _pr_opened, _recorded_pr_url
+
+    blocked: set[str] = set()
+    ready: list[dict] = []
+    for row in rows:
+        item = str(row.get("id") or "")
+        branch = str(row.get("branch") or "")
+        if not item or _recorded_pr_url(row) or _live_on(live, item, branch):
+            continue
+
+        def _say(why: str, *, block: bool = True) -> None:
+            _note_pr_wait(logged, item, why)
+            if block:
+                blocked.add(item)
+
+        if not branch:
+            _say("in review with no PR and no branch recorded", block=False)
+            continue
+        if not base or not _forge_remote(repo):
+            _say(f"no PR can be opened for {branch}: no base branch or no origin remote",
+                 block=False)
+            continue
+        if not propose.on_gitlab(repo) and not propose.find():
+            _say(f"no PR can be opened for {branch}: gh is not installed", block=False)
+            continue
+        ref = _review_ref(repo, branch)
+        if not ref:
+            _say(f"no PR opened: branch {branch} is not in this clone or on origin")
+            continue
+        head = _sha(repo, ref)
+        prior, unread = propose.lookup_pr(repo, branch, head, base)
+        if unread:
+            _say(f"no PR opened for {branch}: the forge could not be asked whether one "
+                 f"exists ({unread})")
+            continue
+        state = str(prior.get("state") or "")
+        if state == "CLOSED" or (
+                state == "MERGED" and not _same_head(str(prior.get("head") or head), head)):
+            _say(f"no PR opened: {branch} already has a {state.lower()} PR "
+                 f"#{prior.get('number')} ({prior.get('url')})")
+            continue
+        if wt_mod.is_salvage_subject(propose.subject(repo, ref, base)):
+            _say(f"no PR opened: the tip of {branch} is a salvage commit")
+            continue
+
+        # The declaration of every item sharing the branch, read as it stands now.
+        items = [str(r.get("id")) for r in rows if str(r.get("branch") or "") == branch]
+        declared: list[str] = []
+        unreadable = ""
+        for other in rows:
+            if str(other.get("id")) not in items:
+                continue
+            now, why = _declared_now(planner, str(other.get("id")))
+            if now is None and "touchpoints" in other:
+                now = list(other.get("touchpoints") or [])
+            if now is None:
+                unreadable = why
+                break
+            declared += now
+        if unreadable:
+            _say(f"no PR opened for {branch}: its declared files could not be read "
+                 f"({unreadable})")
+            continue
+        refused_key = ("undeclared_refused", branch, head, tuple(sorted(declared)))
+        if refused_key in logged:
+            blocked.add(item)
+            continue
+        if declared:
+            try:
+                measured = tp_mod.measure(
+                    wt_mod.Worktree(path=repo, branch=ref, repo=repo, base=base))
+            except (ValueError, OSError) as exc:
+                _say(f"no PR opened for {branch}: changed files not measured ({exc})")
+                continue
+            wave.undeclared.pop(branch, None)
+            missing = _undeclared_on(
+                wave, planner, SimpleNamespace(branch=branch, worktree=None), branch,
+                measured, declared, items)
+            if missing and _undeclared_mode(planner) != "warn":
+                _hold_undeclared(wave, planner, items, branch, missing, in_review=set(items))
+                if branch in wave.undeclared_hold_refused:
+                    logged.add(refused_key)
+                _say(f"no PR opened: {branch} changed undeclared file(s): "
+                     f"{', '.join(missing[:8])}")
+                continue
+            if missing:
+                _warn_undeclared(wave, planner, items, branch)
+        ready.append(row)
+
+    if ready:
+        kept = _return_unfinished_blocks(planner, ready, repo, waits, agent_id)
+        blocked |= {str(r.get("id")) for r in ready} - {str(r.get("id")) for r in kept}
+        _, waiting = _pr_opened(kept, repo, base, logged, planner=planner, agent_id=agent_id)
+        blocked |= {str(r.get("id")) for r in waiting}
+    return blocked
 
 
 def _return_unfinished_blocks(planner: Graphban, rows: list[dict], repo: Path,
