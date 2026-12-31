@@ -6,6 +6,7 @@ import pytest
 from app.mcp_server import TOOLS
 from app.models import Agent, ApiKey, Item, Line, Prd, Project, User
 from app.services import fleet
+from app.services import items as items_svc
 from app.services import live as live_svc
 
 
@@ -694,6 +695,35 @@ def test_unheld_tickets_are_listed_capped_and_counted(db, proj):
     assert out["totals"]["build"]["total"] >= 1
     assert all("sort_order" in t and "question_state" in t for t in out["tickets"])
     assert not any(t["title"] == "held" for t in out["tickets"])
+
+
+def test_a_done_ticket_reaches_merge_and_learn_only_as_a_held_ticket(client, db, proj, owner_key):
+    """GRPH-3539: the Live fixture draws Merge and Learn tickets as held because this is the
+    only way the rooms read sends them. `update_item` leaves the claim on a `done` item, so
+    the holder's row keeps it; `unheld_tickets` never lists `done`."""
+    agent = fleet.register_agent(db, project_id=proj, api_key=owner_key, label="builder")
+    db.add(Prd(id="prd_closed", project_id=proj, number=1, title="P", status="approved",
+               close_record={"verdict": "shipped"}))
+    db.add_all([
+        Item(id="it_merge", project_id=proj, number=1, title="merge", status="in_progress",
+             claimed_by=agent.id, pr={"url": "https://github.com/o/r/pull/1"}),
+        Item(id="it_learn", project_id=proj, number=2, title="learn", status="in_progress",
+             claimed_by=agent.id, prd_id="prd_closed"),
+        Item(id="it_free", project_id=proj, number=3, title="free", status="done",
+             pr={"url": "https://github.com/o/r/pull/2"}),
+    ])
+    db.commit()
+    for item_id in ("it_merge", "it_learn"):
+        # As CI closes one: a gate receipt, then the status. Neither releases the claim.
+        items_svc.update_item(db, item_id, status="done", evidence=[{
+            "kind": "attestation", "adapter": "ci", "commit": "a" * 40,
+            "predicates": [{"name": "suite_green", "passed": True, "detail": "ok"}]}])
+
+    room = live_svc.rooms(db, proj, readable=frozenset())["rooms"][0]
+    held = {h["id"]: (h["status"], h["stage"]) for u in room["board"]["users"]
+            for a in u["agents"] for h in a["holdings"]}
+    assert held == {"LV-1": ("done", "merge"), "LV-2": ("done", "learn")}
+    assert room["unheld"]["tickets"] == []
 
 
 # ---- GRPH-3514: the lanes' PRD titles and counts ------------------------------------

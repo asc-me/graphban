@@ -881,6 +881,8 @@ class PrdKeyRoute:
     needs: tuple[str, ...] = ()
     #: Field -> the only values a PRD-limited key may send in it.
     only: dict[str, frozenset[str]] = field(default_factory=dict)
+    #: Id field -> exact values that are fixed words, not ids, and are let through there.
+    words: dict[str, frozenset[str]] = field(default_factory=dict)
     #: Non-empty: the whole route is refused. Says whose record the route is.
     refused: str = ""
     #: Non-empty: a seat or delegation outside the PRD answers 404 with this detail, the
@@ -963,7 +965,10 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
                               "condition text"),
         needs=("body:prd", "body:drain"),
         only={"body:outcome": frozenset({"drained", "stalled", "reach_refused", "working",
-                                         "capability", "rate_limit"})}),
+                                         "capability", "rate_limit"})},
+        # A stall about the machine, not a ticket (GRPH-3534): the fleet client sends
+        # these where a ticket id goes. `test_prd_key_machine_notices.py` reads its source.
+        words={"body:open_items[].item": frozenset({"adapter", "push"})}),
     ("GET", "/fleet/watchers/paused"): PrdKeyRoute(ids={"query:project_id": "project"}),
     ("POST", "/fleet/watchers/report"): PrdKeyRoute(refused=_WATCHER_RECORD),
     ("GET", "/fleet/drain-notices/latest"): PrdKeyRoute(refused=_WATCHER_RECORD),
@@ -1128,7 +1133,20 @@ def require_prd_key_route(db: Session, key: ApiKey, method: str, path: str, *,
                 refuse(f"{name.partition(':')[2]} {str(value)[:40]!r} is not a notice its "
                        "drain posts")
     home = _prd_key_home(db, key)
-    named = {name: _prd_key_named(prd_key_route_values(name, query, body))
+    # Matched before `_prd_key_named` strips, so only the exact word passes.
+    # A blank on a words field is not that word. `_prd_key_named` drops it
+    # (empty is not named), so this route would accept a value that is not a
+    # ticket. Refuse it here (GRPH-3534).
+    for name, allowed in route.words.items():
+        kind = route.ids.get(name)
+        if not kind:
+            continue
+        for value in prd_key_route_values(name, query, body):
+            if isinstance(value, str) and value not in allowed and not value.strip():
+                refuse(_PRD_KEY_KIND_WORDS[kind].format(ref=value[:80]))
+    named = {name: _prd_key_named([
+                 v for v in prd_key_route_values(name, query, body)
+                 if not (isinstance(v, str) and v in route.words.get(name, ()))])
              for name in route.ids}
     for name, kind in route.ids.items():
         for ref in named[name]:
