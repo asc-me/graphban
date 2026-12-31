@@ -327,6 +327,48 @@ def holders_on(mapping: SyncProject | None) -> bool:
             and mapping.reported_sync == EFFECTIVE_FULL)
 
 
+#: The audit ledger action a change of the sharing setting is recorded under.
+SHARE_DETAILS_ACTION = "set_sync_share_details"
+
+
+def details_may_go_out(mapping: SyncProject | None) -> bool:
+    """May host names, recommendations and arbiter status go to the console (GRPH-3438)?
+
+    True only when the project's sharing setting is on AND ``holders_on`` is true, so
+    sharing never widens what full sync allows.
+    """
+    return mapping is not None and bool(mapping.share_details) and holders_on(mapping)
+
+
+def set_share_details(db: Session, project_id: str, share: bool, *,
+                      user: User, now: datetime | None = None) -> dict:
+    """Turn detail sharing on or off. Box admin. The sync level is not touched.
+
+    A change writes one audit event (``set_sync_share_details``, who and when) and the
+    same audit columns as a level change. Saving the stored value again is not a change:
+    it writes neither.
+    """
+    _require_admin(db, user, "change detail sharing for")
+    mapping = db.get(SyncProject, project_id)
+    if mapping is None:
+        raise ValueError("a local-only project has no detail sharing to set")
+    was, share = bool(mapping.share_details), bool(share)
+    if share != was:
+        mapping.share_details = share
+        _audit(mapping, user, _now(now))
+    enabled_by, enabled_at = mapping.enabled_by, mapping.enabled_at
+    db.commit()
+    if share != was:
+        from app.services import events  # lazy: events reaches the outbox, which is below this
+
+        events.record_user(
+            db, user, action=SHARE_DETAILS_ACTION, target_type="project",
+            target_id=project_id, project_id=project_id,
+            meta={"share_details": share, "was": was})
+    return {"project_id": project_id, "share_details": share, "changed": share != was,
+            "enabled_by": enabled_by, "enabled_at": enabled_at}
+
+
 def held_parent_hash(db: Session, prd_id: str, project_id: str | None = None) -> str | None:
     """The console's protocol-2 version of ``prd_id``: the ``parent_hash`` a push sends.
 

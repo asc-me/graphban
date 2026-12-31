@@ -3222,6 +3222,11 @@ class SyncProject(Base):
     #: Is this box the project's home on the console? Null is "the console did not say",
     #: which pushes as before; only an explicit false stops ``prd``/``comment``/``wait``.
     console_home: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    #: May this box share host names, recommendations and arbiter status with the console
+    #: (GRPH-3438)? Off for every row. Only a box admin changes it; it adds to full sync and
+    #: never changes the level. Read it through `project_sync_lifecycle.details_may_go_out`.
+    share_details: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
     #: The ``effective_sync`` the console last answered 200 to, for this mapping. Null until
     #: the first report. Holders go out only while this is ``full``.
     reported_sync: Mapped[str | None] = mapped_column(String, nullable=True)
