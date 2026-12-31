@@ -4,7 +4,9 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
-import { depsCacheDir, LAYOUT_PORT } from "./ports";
+import { depsCacheDir, LAYOUT_PORT, pruneDepsCaches } from "./ports";
+
+pruneDepsCaches(fileURLToPath(new URL("../node_modules/.vite-e2e", import.meta.url)));
 
 /**
  * Layout harness only: real components and CSS, no app shell, no API. The page is
