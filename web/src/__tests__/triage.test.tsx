@@ -8,7 +8,7 @@ import { ProjectProvider } from "@/features/ProjectContext";
 import { actionsFor } from "@/features/triage/actions";
 import { TriageDetail } from "@/features/triage/TriageDetail";
 import { TriageView } from "@/features/triage/TriageView";
-import type { Project, TriageAnsweredRow, TriageFeed, TriageFeedRow, TriagePrdLinkRow } from "@/lib/types";
+import type { Project, TriageAnsweredRow, TriageFeed, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow } from "@/lib/types";
 
 /**
  * GRPH-1148. The assertions that matter are the ways this screen can lie: "Triage clear"
@@ -104,6 +104,7 @@ const m = vi.hoisted(() => ({
   undoCollisionDecision: vi.fn(async () => ({})),
   acceptPrdLink: vi.fn(async () => ({ status: "accepted" })),
   declinePrdLink: vi.fn(async () => ({ status: "declined" })),
+  answerProjectLink: vi.fn(async () => ({ consent: "live" })),
   requestComments: vi.fn(),
   createRequestComment: vi.fn(async () => ({ id: "rcom_new", body: "", visibility: "public", created_at: "" })),
   me: vi.fn(async () => ({ id: "u1", name: "Alex Smith", handle: "alex", email: "", avatar: "", initials: "AS" })),
@@ -1204,6 +1205,62 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     expect(await screen.findByRole("link", { name: "Decide in Link oversight" }))
       .toHaveAttribute("href", "/oversight");
   });
+});
+
+describe("Triage project-link request row (GRPH-3496)", () => {
+  const GRANT =
+    "An outgoing link lets this project's agents read the other project, file items there, and add a dependency from their own item.";
+  const projectLink: TriageProjectLinkRow = {
+    id: "pjl_abc123", kind: "project_link", title: "Project link request from Ledger",
+    age_seconds: 600, paths: [], by: "GRPH-A1", reason: GRANT,
+    from: { id: "ledger", name: "Ledger" }, to: { id: "prj_core", name: "Core" },
+    can_decide: true,
+    view: "needs_you", group: "other", rank_reason: "a link to decide",
+    next_step: "You accept or decline the link", issue: GRANT, work: "not_filed",
+    prd: null, holds_up: [],
+    outpost: "No agent has worked on this", agent: null,
+  };
+  const linkFeed: TriageFeed = {
+    rows: [projectLink],
+    counts: { needs_you: 1, waiting: 0, no_reason: 0, all: 1 },
+    failed_sources: [],
+  };
+  const empty: TriageFeed = {
+    rows: [], counts: { needs_you: 0, waiting: 0, no_reason: 0, all: 0 }, failed_sources: [],
+  };
+
+  it("shows what the link allows, with Accept and Decline for the owner", async () => {
+    m.projectTriage.mockResolvedValue(linkFeed);
+    renderTriage();
+    expect(await screen.findByRole("heading", { name: "Project link request from Ledger" }))
+      .toBeInTheDocument();
+    expect(screen.getByText("PROJECT LINK REQUEST")).toBeInTheDocument();
+    expect(screen.getAllByText(GRANT).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: /Accept/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Decline/ })).toBeInTheDocument();
+  });
+
+  it("the owner accepts here, and the row leaves Triage", async () => {
+    m.projectTriage.mockResolvedValueOnce(linkFeed).mockResolvedValue(empty);
+    const user = userEvent.setup();
+    renderTriage();
+    await user.click(await screen.findByRole("button", { name: /Accept/ }));
+    expect(m.answerProjectLink).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "Confirm Accept" });
+    await user.click(within(dialog).getByRole("button", { name: /Accept/ }));
+    expect(m.answerProjectLink).toHaveBeenCalledWith("pjl_abc123", true);
+    expect(await screen.findByText("Triage clear")).toBeInTheDocument();
+  });
+
+  it("a person who is not the owner gets no buttons and is told who can", async () => {
+    m.projectTriage.mockResolvedValue({ ...linkFeed, rows: [{ ...projectLink, can_decide: false }] });
+    renderTriage();
+    await screen.findByRole("heading", { name: "Project link request from Ledger" });
+    expect(screen.queryByRole("toolbar", { name: "Actions" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("project-link-cannot-decide"))
+      .toHaveTextContent("Only the owner of this project can accept or decline this request.");
+  });
+});
 
   // ---- the person's answer (GRPH-3111) ----------------------------------------------------------
 
@@ -1434,7 +1491,6 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     expect(card).toHaveTextContent(sentence);
     expect(card.textContent).not.toMatch(/\bYou (answered|passed|accepted)/);
   });
-});
 
 describe("Triage: the approved design's list (GRPH-3344)", () => {
   const question: TriageFeedRow = {

@@ -24,9 +24,14 @@ function scopeWord(link: { rule_spec_ids?: string[]; contract_spec_ids?: string[
   return `scope: ${rules} rule ${rules === 1 ? "spec" : "specs"}, ${contracts} contract ${contracts === 1 ? "spec" : "specs"}`;
 }
 
+function isWaiting(link: { consent?: string; removed_at: string | null }): boolean {
+  return !link.removed_at && link.consent === "requested";
+}
+
 /**
- * Live project links on the dashboard (GRPH-2669). Removal and removed rows stay in
- * Settings — this card only lists what is live and opens the shared create dialog.
+ * Live and waiting project links on the dashboard (GRPH-2669, GRPH-3496). Removal
+ * and removed rows stay in Settings. A waiting request on the asking project
+ * reads "waiting for the owner", not "no live links".
  */
 export function LinkedProjectsCard() {
   const { active } = useProjectCtx();
@@ -40,6 +45,8 @@ export function LinkedProjectsCard() {
   const results = links.data?.results;
   const listed = Array.isArray(results) ? results : null;
   const live = listed?.filter((link) => isLive(link)) ?? [];
+  const waiting = listed?.filter((link) => isWaiting(link)) ?? [];
+  const shown = [...live, ...waiting];
 
   return (
     <section
@@ -65,22 +72,31 @@ export function LinkedProjectsCard() {
       {listed !== null && listed.length === 0 && (
         <p className="mt-2 text-[12px] text-faint">This project has no links.</p>
       )}
-      {listed !== null && listed.length > 0 && live.length === 0 && (
+      {listed !== null && listed.length > 0 && shown.length === 0 && (
         <p className="mt-2 text-[12px] text-faint">This project has no live links.</p>
       )}
-      {live.length > 0 && (
+      {shown.length > 0 && (
         <ul className="mt-2 space-y-1.5">
-          {live.map((link) => {
+          {shown.map((link) => {
             const otherId = otherProjectId(link, active.id);
             const other = projectLabel(otherId, projects.data);
             const direction = directionWord(link.direction);
+            const waitingHere = isWaiting(link);
             return (
               <li key={link.id} aria-label={`${direction} ${other}`} className="text-body text-fg-2">
                 <span className="font-medium">{direction}</span>
                 <span className="ml-2">{other}</span>
-                <span data-testid="link-scope" className="ml-2 text-[12px] text-faint">
-                  {scopeWord(link)}
-                </span>
+                {waitingHere ? (
+                  <span data-testid="link-waiting" className="ml-2 text-[12px] text-faint">
+                    {link.direction === "out"
+                      ? "waiting for the owner"
+                      : "waiting for the owner of this project to answer"}
+                  </span>
+                ) : (
+                  <span data-testid="link-scope" className="ml-2 text-[12px] text-faint">
+                    {scopeWord(link)}
+                  </span>
+                )}
               </li>
             );
           })}

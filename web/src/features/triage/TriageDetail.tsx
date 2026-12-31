@@ -7,7 +7,7 @@ import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
-import type { TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageRuling } from "@/lib/types";
+import type { TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageRuling } from "@/lib/types";
 
 import { DrainNote } from "./DrainNote";
 import { TriageBot, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
@@ -228,7 +228,7 @@ function AskedBy({ row, leaving }: { row: TriageFeedRow; leaving?: LeaveMode }) 
   }
   if (agent) return <>{agent.id} · {modelInHarness(agent.model, agent.harness, agent.vendor)}</>;
   if (row.kind === "blocker") return <>{row.owner || "Not recorded"}</>;
-  if (row.kind === "prd_link") return <>{row.by || "Not recorded"}</>;
+  if (row.kind === "prd_link" || row.kind === "project_link") return <>{row.by || "Not recorded"}</>;
   if (row.kind === "bug" || row.kind === "feature" || row.kind === "enhancement" || row.kind === "feedback") {
     return <>{row.by || "Not recorded"}</>;
   }
@@ -365,7 +365,7 @@ export function TriageDetail({
   const word = stateWord(row);
   const provenance =
     row.kind === "blocker" ? `claimed by ${row.owner ?? "nobody"}`
-      : row.kind === "prd_link" ? `asked by ${row.by || "anonymous"}`
+      : row.kind === "prd_link" || row.kind === "project_link" ? `asked by ${row.by || "anonymous"}`
         : row.kind === "bug" || row.kind === "feature" || row.kind === "enhancement" || row.kind === "feedback"
           ? `${row.by || "anonymous"} · ${row.source} · ↑ ${row.votes}`
           : null;
@@ -503,6 +503,8 @@ export function TriageDetail({
       {row.kind === "answered" && <AnsweredCard row={row} />}
 
       {row.kind === "prd_link" && <PrdLinkCard row={row} />}
+
+      {row.kind === "project_link" && <ProjectLinkCard row={row} />}
 
       {isRequest && (
         <>
@@ -860,6 +862,29 @@ function PrdLinkCard({ row }: { row: TriagePrdLinkRow }) {
       >
         Decide in Link oversight
       </Link>
+    </div>
+  );
+}
+
+/** A pending project-link request (GRPH-3496): what the link allows, and who may answer. */
+function ProjectLinkCard({ row }: { row: TriageProjectLinkRow }) {
+  return (
+    <div className="mt-5 rounded-lg border border-st-next/30 bg-st-next/[0.07] px-3 py-2.5">
+      <div className="font-mono text-micro uppercase tracking-[0.07em] text-st-next">
+        PROJECT LINK REQUEST
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-small text-fg-2">
+        <span className="font-mono text-meta">{row.from.name || row.from.id}</span>
+        <span className="text-muted">→</span>
+        <span className="font-mono text-meta">{row.to.name || row.to.id}</span>
+      </div>
+      <p className="mt-2 text-body leading-relaxed text-fg-2">{row.reason}</p>
+      <p className="mt-1 text-small text-muted">Asked by {row.by || "anonymous"}.</p>
+      {!row.can_decide && (
+        <p data-testid="project-link-cannot-decide" className="mt-2 text-small text-muted">
+          Only the owner of this project can accept or decline this request.
+        </p>
+      )}
     </div>
   );
 }
