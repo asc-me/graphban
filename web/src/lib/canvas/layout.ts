@@ -52,10 +52,37 @@ const MARGIN = 24;
 /** Room in a gap between two columns before any line turns in it: across, and down. */
 const TURN_ROOM_X = 32;
 const TURN_ROOM_Y = 24;
-/** Rough width of one character: 12px in a box, 11px in a group title, 10px on a connection. */
+/** Rough width of one character: 12px in a box, 11px in a group title. */
 const BOX_CHAR_W = 7;
 const TITLE_CHAR_W = 6.5;
-const LABEL_CHAR_W = 6;
+/**
+ * Advance widths of IBM Plex Sans Regular, in thousandths of the font size, as the
+ * browser measures them. A table, not a measurement: the layout runs before the web
+ * font has loaded, and the same text must give the same picture everywhere.
+ */
+const LABEL_FONT_SIZE = 10;
+const ADVANCE: Record<string, number> = {};
+for (const [width, chars] of [
+  [236, " "], [242, "'"], [250, "ij"], [273, ",.l’‘"], [284, "!"], [292, ":;"], [314, "|"], [317, "[]"],
+  [326, "f·"], [335, "()"], [343, "{}"], [351, "t"], [367, "r"], [383, "/\\"], [399, "-"], [400, "I"],
+  [419, '"'], [450, "*"], [464, "z"], [475, "“”"], [477, "?"], [487, "s"], [492, "v"], [499, "y"], [501, "L"],
+  [503, "c"], [507, "x"], [510, "J"], [527, "k"], [528, "g"], [534, "a"], [549, "eé"], [559, "F"], [560, "o"],
+  [565, "_"], [568, "hnu"], [572, "T"], [580, "Zbdpq"], [581, "S"], [583, "E"], [588, "–"], [593, "Y"], [598, "$"],
+  [600, "+0123456789<=>^`~×"], [606, "P"], [609, "V"], [613, "X"], [621, "C"], [634, "K"], [640, "R"], [641, "A"],
+  [653, "B"], [671, "D"], [678, "U"], [694, "&"], [695, "G"], [707, "HN"], [708, "OQ"], [713, "#"], [768, "w"],
+  [780, "—"], [803, "…"], [812, "M"], [873, "m"], [891, "@W"], [927, "%"],
+] as [number, string][]) {
+  for (const ch of chars) ADVANCE[ch] = width;
+}
+/** A character outside the table: wide enough that its background still covers it. */
+const UNKNOWN_ADVANCE = 1000;
+
+/** How wide a connection label is drawn. */
+export function labelTextWidth(text: string): number {
+  let units = 0;
+  for (const ch of text) units += ADVANCE[ch] ?? UNKNOWN_ADVANCE;
+  return Math.ceil((units * LABEL_FONT_SIZE) / 100) / 10;
+}
 
 function sizeOf(box: VisibleBox, degree: number): { w: number; h: number } {
   const need = 16 + Math.max(1, degree) * 8;
@@ -201,8 +228,8 @@ function pack(
   }
   // A label is drawn across the gap between two columns: the gap is as wide as the longest.
   let longest = 0;
-  for (const edge of lifted) longest = Math.max(longest, edge.label.length);
-  const labelGap = longest ? longest * LABEL_CHAR_W + 24 : 0;
+  for (const edge of lifted) longest = Math.max(longest, labelTextWidth(edge.label));
+  const labelGap = longest ? longest + 24 : 0;
 
   // Each gap has room for the lines that use it, and no more: a gap sized by every
   // line of the diagram pushes the boxes apart by boxes times lines.
@@ -337,8 +364,8 @@ function lanePack(
   const crossOf = (s: { w: number; h: number }) => (horizontal ? s.h : s.w);
 
   let longest = 0;
-  for (const edge of lifted) longest = Math.max(longest, edge.label.length);
-  const labelGap = longest ? longest * LABEL_CHAR_W + 24 : 0;
+  for (const edge of lifted) longest = Math.max(longest, labelTextWidth(edge.label));
+  const labelGap = longest ? longest + 24 : 0;
   const turns = columns.map(() => 0);
   const bandOf = new Map<string, number>();
   bands.forEach((band, i) => band.cells.forEach((cell) => bandOf.set(cell.id, i)));
@@ -455,19 +482,21 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
   let height = Math.max(180, packed.h + MARGIN * 2);
 
   const lanes = scene.boxes.filter((box) => box.parent === null && box.kind === "group" && box.lane && !box.closed);
+  const titleOf = (group: VisibleBox): LaidBox => ({
+    id: group.id,
+    x: boxes[group.id].x,
+    y: boxes[group.id].y,
+    w: Math.min(boxes[group.id].w, group.label.length * TITLE_CHAR_W + 20),
+    h: TITLE,
+  });
   const routed = routeConnections(
     boxes,
     scene.connections,
-    (index) => scene.connections[index].label.length * LABEL_CHAR_W,
+    (index) => labelTextWidth(scene.connections[index].label),
     {
       open: new Set(lanes.map((lane) => lane.id)),
-      titles: lanes.map((lane) => ({
-        id: lane.id,
-        x: boxes[lane.id].x,
-        y: boxes[lane.id].y,
-        w: Math.min(boxes[lane.id].w, lane.label.length * TITLE_CHAR_W + 20),
-        h: TITLE,
-      })),
+      titles: lanes.map(titleOf),
+      groupTitles: scene.boxes.filter((box) => box.kind === "group" && !box.closed && boxes[box.id]).map(titleOf),
     },
   );
   width = Math.max(width, routed.width + MARGIN);
@@ -477,7 +506,7 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
   scene.connections.forEach((edge, i) => {
     const route = routed.routes[i];
     if (!route) return;
-    const labelW = edge.label.length * LABEL_CHAR_W;
+    const labelW = labelTextWidth(edge.label);
     if (edge.label) {
       const rect = labelRect(route, labelW);
       width = Math.max(width, rect.x + rect.w + MARGIN);
