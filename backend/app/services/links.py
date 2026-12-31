@@ -26,6 +26,13 @@ FIXES = "fixes"
 FIXES_WINDOW = timedelta(days=30)
 
 
+def _note_sync(db: Session, ends: list[str], project_id: str | None) -> None:
+    """Queue both ends of a changed link for the team sync (GRPH-3444)."""
+    from app.services import project_sync_outbox as outbox
+
+    outbox.note_link_change(db, project_id=project_id, ends=ends)
+
+
 def create_link(
     db: Session, *, a: str, b: str, type_: str = "dependency", reason: str = "",
     confidence: float = 1.0, project_id: str = "core",
@@ -47,6 +54,7 @@ def create_link(
             )
     link = Link(project_id=project_id, a=a, b=b, type=type_, reason=reason, confidence=confidence)
     db.add(link)
+    _note_sync(db, [a, b], project_id)
     db.commit()
     db.refresh(link)
     return link
@@ -163,6 +171,8 @@ def delete_link(
     if project_id is not None:
         stmt = stmt.where(Link.project_id == project_id)
     removed = db.execute(stmt).rowcount or 0
+    if removed:
+        _note_sync(db, [a, b], project_id)
     db.commit()
     return removed
 
