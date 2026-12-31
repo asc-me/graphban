@@ -21,6 +21,8 @@ from tests.test_arbiter_key import _ok, _question, db  # noqa: F401 - fixtures
 
 @pytest.fixture()
 def wk(client, auth):
+    assert client.put("/api/settings/arbiter", json={"model": "claude:opus"},
+                      headers=auth).status_code == 200
     return {"X-API-Key": client.post("/api/settings/arbiter/keys", json={},
                                      headers=auth).json()["plaintext"]}
 
@@ -66,7 +68,7 @@ def _wanted(client, wk):
 def _start(client, wk, row):
     return client.post("/api/arbiter/starts", headers=wk, json={
         "question": row["question"], "question_version": row["question_version"],
-        "machine": "m1", "model": "opus"})
+        "machine": "m1", "model": "opus", "harness": "claude"})
 
 
 def test_lists_two_projects_and_skips_off_and_archived(client, auth, wk):

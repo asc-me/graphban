@@ -771,12 +771,16 @@ class ArbiterSettingIn(BaseModel):
 
 
 def _arbiter_setting_out(db: Session, user: User) -> dict:
-    return {**arbiter_config.read(db), "can_change": code_sync.is_box_admin(db, user)}
+    return {**arbiter_config.read(db), "choices": arbiter_config.choices(),
+            "last_failure": arbiter_config.last_failure(db),
+            "can_change": code_sync.is_box_admin(db, user)}
 
 
 @router.get("/arbiter")
 def get_arbiter_setting(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """The server's arbiter setting: `{on, model, max_running, can_change}`. A signed-in person."""
+    """The server's arbiter setting: `{on, model, max_running, choices, last_failure,
+    can_change}`; `choices` are the `harness:model` an admin may pick (frontier or S).
+    A signed-in person."""
     return _arbiter_setting_out(db, user)
 
 
@@ -804,6 +808,11 @@ def put_arbiter_setting(
                       hint="ask the server's operator, or an owner/admin of one of their projects")
     if body.on is None and body.model is None and body.max_running is None:
         raise HTTPException(422, "send `on`, `model`, `max_running` or any of them")
+    if body.model is not None and body.model.strip() and \
+            body.model.strip() not in {c["model"] for c in arbiter_config.choices()}:
+        raise HTTPException(422, f"{body.model.strip()!r} cannot be the arbiter's model: choose "
+                            "one of the frontier or S models in `choices` "
+                            "(GET /api/settings/arbiter)")
     before, after = arbiter_config.write(db, on=body.on, model=body.model,
                                          max_running=body.max_running)
     if before != after:

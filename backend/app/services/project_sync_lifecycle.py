@@ -327,10 +327,11 @@ def holders_on(mapping: SyncProject | None) -> bool:
             and mapping.reported_sync == EFFECTIVE_FULL)
 
 
-#: GRPH-3440: the groups this release can send. `answer_decision` is added by the ticket that
-#: applies answers.
+#: GRPH-3440: the groups this release can send. `answer_decision` (GRPH-3447): it applies an
+#: `answer` decision from the console.
 SENDS_TRIAGE = "triage_facts"
 SENDS_SHARING = "detail_sharing"
+SENDS_ANSWER = "answer_decision"
 
 
 def wanted_report(db: Session, mapping: SyncProject) -> tuple[str, list[str] | None, str | None]:
@@ -342,7 +343,7 @@ def wanted_report(db: Session, mapping: SyncProject) -> tuple[str, list[str] | N
     triage_seen, sharing_seen = box_push.group_capabilities(db)
     sends = None
     if triage_seen:
-        sends = [SENDS_TRIAGE] + ([SENDS_SHARING] if sharing_seen else [])
+        sends = [SENDS_TRIAGE] + ([SENDS_SHARING] if sharing_seen else []) + [SENDS_ANSWER]
     sharing = ("on" if mapping.share_details else "off") if sharing_seen else None
     return effective_sync(mapping), sends, sharing
 
