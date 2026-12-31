@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { expect } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 
 import { test } from "./harness-test";
 import { fetchHeaders } from "./harness-test";
@@ -51,6 +51,133 @@ test("room cards sit at least two per row at 1568 with the side panel open, and 
       expect(new Set(boxes.map((b) => Math.round(b.y))).size).toBe(3);
     }
   }
+});
+
+/** Pad `/api/me/alerts` to 20 rows so the alerts area has more than it can show (GRPH-3524). */
+async function showTwentyAlerts(page: Page) {
+  await page.addInitScript(() => {
+    const extra = Array.from({ length: 17 }, (_, i) => ({
+      id: `extra-${i}`, kind: "response_needed", project: "web", project_tag: "WEB",
+      title: `Extra question ${i}?`, impact: "question", question: `Extra question ${i}?`,
+      body: "build.choice · builder-3 raised it: the choice is yours",
+      wait: `WEB-X${i}`, ticket: null, prd: null, asked_by: "builder-3", stage: "build",
+      recommendation: null, created_at: "2026-12-31T12:00:00Z", read: false,
+    }));
+    let impl = window.fetch;
+    Object.defineProperty(window, "fetch", {
+      configurable: true,
+      get: () => impl,
+      set: (fn: typeof fetch) => {
+        impl = async (input, init) => {
+          const res = await fn(input, init);
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (!url.includes("/api/me/alerts")) return res;
+          const body = (await res.json()) as { alerts: unknown[] };
+          return new Response(JSON.stringify({ unread: 20, alerts: [...body.alerts, ...extra].slice(0, 20) }), {
+            status: 200, headers: { "Content-Type": "application/json" },
+          });
+        };
+      },
+    });
+  });
+}
+
+for (const width of [1568, 800]) {
+  for (const height of [700, 900]) {
+    test(`20 alerts scroll independently and tabs stay in place at ${width}×${height}`, async ({ page }) => {
+      await showTwentyAlerts(page);
+      await page.setViewportSize({ width, height });
+      await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+      const panel = page.getByRole("complementary", { name: "Side panel" });
+      const ask = panel.getByRole("tab", { name: "Ask Graphban" });
+      const stream = panel.getByRole("tab", { name: "Stream" });
+      const alerts = panel.getByTestId("side-panel-alerts");
+      await ask.waitFor({ timeout: 120_000 });
+      await panel.getByRole("button", { name: /^Show all \d+$/ }).click();
+      // Below lg the panel follows the rooms. Bring it into view once, before checking either tab.
+      if (width === 800) {
+        await panel.evaluate((el) => el.scrollIntoView({ block: "start" }));
+      }
+      const pageY = await page.evaluate(() => window.scrollY);
+      if (width === 1568) expect(pageY).toBe(0);
+
+      const panelBox = (await panel.boundingBox())!;
+      expect(panelBox.height).toBeLessThanOrEqual(height);
+      // The browser rounds scroll offsets to whole pixels even when the rooms end on a half pixel.
+      if (width === 800) expect(Math.abs(panelBox.y)).toBeLessThanOrEqual(1);
+      else expect(panelBox.y).toBeGreaterThanOrEqual(0);
+      expect(panelBox.y + panelBox.height).toBeLessThanOrEqual(height);
+      for (const tab of [ask, stream]) {
+        await expect(tab).toBeInViewport({ ratio: 1 });
+      }
+
+      await alerts.evaluate((el) => {
+        el.scrollTop = 0;
+      });
+      const card = alerts.getByTestId("alert-card").first();
+      await expect(card).toBeInViewport({ ratio: 1 });
+      const cardBox = (await card.boundingBox())!;
+      const alertsBox = (await alerts.boundingBox())!;
+      expect(cardBox.height).toBeGreaterThan(80);
+      expect(cardBox.y).toBeGreaterThanOrEqual(alertsBox.y - 1);
+      expect(cardBox.y + cardBox.height).toBeLessThanOrEqual(alertsBox.y + alertsBox.height + 1);
+      expect(alertsBox.height).toBeGreaterThanOrEqual(panelBox.height / 2 - 1);
+
+      const row = panel.getByRole("tablist", { name: "Side panel views" });
+      const askY = (await row.boundingBox())!.y;
+      await alerts.hover();
+      await page.mouse.wheel(0, 120);
+      await expect.poll(() => alerts.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      expect(await page.evaluate(() => window.scrollY)).toBe(pageY);
+      expect((await row.boundingBox())!.y).toBe(askY);
+
+      await stream.click();
+      await expect(stream).toHaveAttribute("aria-selected", "true");
+      expect(await page.evaluate(() => window.scrollY)).toBe(pageY);
+      const streamY = (await row.boundingBox())!.y;
+      expect(Math.abs(streamY - askY), `tab row moved from ${askY} to ${streamY}`).toBeLessThanOrEqual(1);
+      const streamAlerts = (await alerts.boundingBox())!;
+      expect(Math.abs(streamAlerts.height - alertsBox.height)).toBeLessThanOrEqual(1);
+      const panelOnStream = (await panel.boundingBox())!;
+      expect(panelOnStream.y + panelOnStream.height).toBeLessThanOrEqual(height);
+      await ask.click();
+      expect(await page.evaluate(() => window.scrollY)).toBe(pageY);
+      expect((await row.boundingBox())!.y).toBe(askY);
+    });
+  }
+}
+
+test("ticket click selects Stream, Show everything clears it, the tab reloads, and chat text survives a switch", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByRole("region", { name: "Room Core" }).waitFor({ timeout: 120_000 });
+  await page.getByRole("tab", { name: "Ask Graphban" }).click();
+  const input = page.getByPlaceholder("Ask the agent…");
+  await input.fill("what is held?");
+  await page.getByRole("tab", { name: "Stream" }).click();
+  await page.getByRole("tab", { name: "Ask Graphban" }).click();
+  await expect(input).toHaveValue("what is held?");
+
+  const ticket = page.getByRole("button", { name: "Filter the stream to CORE-101" });
+  const stream = page.getByRole("tab", { name: "Stream" });
+  const filter = page.getByTestId("stream-ticket-filter");
+  await ticket.click();
+  await expect(stream).toHaveAttribute("aria-selected", "true");
+  await expect(filter).toContainText("Stream filtered to CORE-101");
+  await page.getByRole("tab", { name: "Ask Graphban" }).click();
+  await expect(stream).toHaveAttribute("aria-selected", "false");
+  await ticket.click();
+  await expect(stream).toHaveAttribute("aria-selected", "true");
+  await expect(filter).toContainText("Stream filtered to CORE-101");
+  await page.getByRole("button", { name: "Show everything" }).click();
+  await expect(filter).toHaveCount(0);
+
+  await page.reload({ timeout: 120_000 });
+  await expect(page.getByRole("tab", { name: "Stream" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "Ask Graphban" }).click();
+  await page.getByRole("tab", { name: "Ask Graphban" }).press("ArrowRight");
+  await expect(page.getByRole("tab", { name: "Stream" })).toBeFocused();
+  await expect(page.getByRole("tab", { name: "Stream" })).toHaveAttribute("aria-selected", "true");
 });
 
 test("writes one screenshot of the fixture at 1568px and one at 800px", async ({ page }) => {

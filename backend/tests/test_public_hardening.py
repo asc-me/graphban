@@ -122,9 +122,9 @@ def test_forwarded_for_used_when_trusted(monkeypatch):
 # ---- rate-limiter eviction ----
 
 def test_sweep_frees_stale_keys():
-    from app.services import spam
+    from app.services import ratelimit
 
-    spam._hits.clear()
-    assert spam.check_rate("k1", 5) is True  # creates a live entry
-    spam._sweep_stale(now=spam.time.monotonic() + spam._WINDOW + 1)  # everything expired
-    assert "k1" not in spam._hits
+    ratelimit._hits.clear()
+    assert ratelimit.check_rate("k1", 5) is True  # creates a live entry
+    ratelimit._sweep_stale(now=ratelimit.time.monotonic() + ratelimit._WINDOW + 1)  # everything expired
+    assert "k1" not in ratelimit._hits

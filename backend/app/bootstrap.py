@@ -30,6 +30,9 @@ from app.security.passwords import hash_password
 from app.services import projects as projects_svc
 from app.services import tool_tiers
 
+from app import event_setup  # noqa: E402  (GRPH-3596)
+event_setup.setup()
+
 
 # Must survive Pydantic's EmailStr on the LOGIN endpoint, which is a stricter check than
 # the `users.email` column (a plain String). `operator@localhost` provisioned happily and
