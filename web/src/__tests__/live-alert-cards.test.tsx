@@ -193,6 +193,20 @@ describe("Alert cards (GRPH-3523)", () => {
     expect(ticket.className).not.toContain("live-ticket-marked");
   });
 
+  it("Show room expands a collapsed room and marks its ticket on each request", async () => {
+    renderLive();
+    const core = within(await screen.findByRole("region", { name: "Room Core" }));
+    const show = within(await screen.findByTestId("alert-card")).getByRole("button", { name: "Show room" });
+    for (let request = 1; request <= 2; request++) {
+      fireEvent.click(core.getByRole("button", { name: "Collapse" }));
+      expect(core.queryByTestId("room-ticket")).toBeNull();
+      fireEvent.click(show);
+      expect(core.getByRole("button", { name: "Collapse" })).toHaveAttribute("aria-expanded", "true");
+      expect(core.getByTestId("room-ticket")).toHaveAttribute("data-marked", "true");
+      expect(Element.prototype.scrollIntoView).toHaveBeenCalledTimes(request);
+    }
+  });
+
   it("an alert with no ticket renders no Show room", async () => {
     alerts = [alert({ ticket: null, wait: "CORE-W1" })];
     renderLive();

@@ -193,6 +193,7 @@ export function Rooms({
               links={roomLinks(r, rooms, label)}
               initialView={initialView}
               open={solo === r.project_id}
+              revealNonce={reveal?.projectId === r.project_id ? reveal.nonce : undefined}
               moved={roomMoved}
               reduced={reduced || !!stale?.has(r.project_id)}
               onOpenAlone={() => setSoloId(r.project_id)}
