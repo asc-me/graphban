@@ -16693,7 +16693,7 @@ def _live_link(db: Session, home: str, other: str) -> bool:
     from app.services import project_links
 
     row = project_links.find(db, home, other)
-    return row is not None and row.removed_at is None
+    return row is not None and row.is_live
 
 
 def _resolve_item(db: Session, project_id: str, item_id: str) -> tuple[str, str]:

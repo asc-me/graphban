@@ -260,7 +260,7 @@ def _through_reverse(db: Session, back, home: str, target: str, tool: str,
     """
     from app.services import project_links as project_links_svc
 
-    if back.removed_at is not None:
+    if not back.is_live:
         if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
                 403, project_links_svc.filing_block(db, target, home) or "",
@@ -358,16 +358,16 @@ def through_link(db: Session, key: ApiKey, tool: str,
 
     row = project_links_svc.find(db, home, target)
     back = None
-    if row is None or row.removed_at is not None:
+    if row is None or not row.is_live:
         back = project_links_svc.find(db, target, home)
     if (row is not None or back is not None) and tool in _LINK_HOME_TOOLS:
         _require_home_access(db, key, home, target, tool)
-    if row is None or row.removed_at is not None:
-        if back is not None and (row is None or back.removed_at is None):
+    if row is None or not row.is_live:
+        if back is not None and (row is None or back.is_live):
             return _through_reverse(db, back, home, target, tool, kind)
     if row is None:
         return None
-    if row.removed_at is not None:
+    if not row.is_live:
         if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
                 403, project_links_svc.filing_block(db, home, target) or "",
@@ -428,7 +428,7 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
     # reaches instead.
     if project_links_svc.find(db, home, target) is None:
         back = project_links_svc.find(db, target, home)
-        if back is not None and back.removed_at is None:
+        if back is not None and back.is_live:
             return (
                 f"{LINK_REACH_RULE}: the project link from {target} to {home} lets "
                 f"{home} file a fix or a draft PRD on {target} and read back or edit only "
@@ -537,7 +537,7 @@ def linked_item_write(db: Session, key: ApiKey, item: Item, args: dict) -> str:
     from app.services import project_links as project_links_svc
 
     row = project_links_svc.find(db, home, target)
-    if row is not None and row.removed_at is None:
+    if row is not None and row.is_live:
         refuse_if_narrowed(db, row, act)
     if act == "withdraw":
         return "withdraw"
@@ -623,7 +623,7 @@ def linked_prd_write(db: Session, key: ApiKey, prd: Prd, args: dict) -> str:
         )
     act = "withdraw" if "withdraw" in sent else "edit"
     row = project_links_svc.find(db, home, target)
-    if row is not None and row.removed_at is None:
+    if row is not None and row.is_live:
         refuse_if_narrowed(db, row, act)
     return "withdraw" if act == "withdraw" else "text"
 
@@ -881,6 +881,8 @@ class PrdKeyRoute:
     needs: tuple[str, ...] = ()
     #: Field -> the only values a PRD-limited key may send in it.
     only: dict[str, frozenset[str]] = field(default_factory=dict)
+    #: Id field -> exact values that are fixed words, not ids, and are let through there.
+    words: dict[str, frozenset[str]] = field(default_factory=dict)
     #: Non-empty: the whole route is refused. Says whose record the route is.
     refused: str = ""
     #: Non-empty: a seat or delegation outside the PRD answers 404 with this detail, the
@@ -963,7 +965,10 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
                               "condition text"),
         needs=("body:prd", "body:drain"),
         only={"body:outcome": frozenset({"drained", "stalled", "reach_refused", "working",
-                                         "capability", "rate_limit"})}),
+                                         "capability", "rate_limit"})},
+        # A stall about the machine, not a ticket (GRPH-3534): the fleet client sends
+        # these where a ticket id goes. `test_prd_key_machine_notices.py` reads its source.
+        words={"body:open_items[].item": frozenset({"adapter", "push"})}),
     ("GET", "/fleet/watchers/paused"): PrdKeyRoute(ids={"query:project_id": "project"}),
     ("POST", "/fleet/watchers/report"): PrdKeyRoute(refused=_WATCHER_RECORD),
     ("GET", "/fleet/drain-notices/latest"): PrdKeyRoute(refused=_WATCHER_RECORD),
@@ -1128,7 +1133,20 @@ def require_prd_key_route(db: Session, key: ApiKey, method: str, path: str, *,
                 refuse(f"{name.partition(':')[2]} {str(value)[:40]!r} is not a notice its "
                        "drain posts")
     home = _prd_key_home(db, key)
-    named = {name: _prd_key_named(prd_key_route_values(name, query, body))
+    # Matched before `_prd_key_named` strips, so only the exact word passes.
+    # A blank on a words field is not that word. `_prd_key_named` drops it
+    # (empty is not named), so this route would accept a value that is not a
+    # ticket. Refuse it here (GRPH-3534).
+    for name, allowed in route.words.items():
+        kind = route.ids.get(name)
+        if not kind:
+            continue
+        for value in prd_key_route_values(name, query, body):
+            if isinstance(value, str) and value not in allowed and not value.strip():
+                refuse(_PRD_KEY_KIND_WORDS[kind].format(ref=value[:80]))
+    named = {name: _prd_key_named([
+                 v for v in prd_key_route_values(name, query, body)
+                 if not (isinstance(v, str) and v in route.words.get(name, ()))])
              for name in route.ids}
     for name, kind in route.ids.items():
         for ref in named[name]:

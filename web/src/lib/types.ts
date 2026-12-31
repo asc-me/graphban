@@ -1622,12 +1622,25 @@ export interface TriagePrdLinkRow extends TriageFeedBase {
   can_decide: boolean;
 }
 
+/** A pending project-link request addressed to this project (GRPH-3496). The owner
+ *  sees it where questions for them already appear. `can_decide` is whether the
+ *  viewer is the signed-in owner of this project. */
+export interface TriageProjectLinkRow extends TriageFeedBase {
+  kind: "project_link";
+  by: string;
+  reason: string;
+  from: { id: string; name: string | null };
+  to: { id: string; name: string | null };
+  can_decide: boolean;
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
   | TriageCollisionRow
   | TriageAnsweredRow
-  | TriagePrdLinkRow;
+  | TriagePrdLinkRow
+  | TriageProjectLinkRow;
 
 export interface TriageFeed {
   rows: TriageFeedRow[];
@@ -5059,6 +5072,16 @@ export interface AlertRow {
   asked_by: string | null;
   created_at: string | null;
   read: boolean;
+  /** On `response_needed` rows (GRPH-3515): the ticket's stage as Live reads it; null with no ticket. */
+  stage?: LiveStage | null;
+  /** On `response_needed` rows: the recommendation Triage would offer first, else null. */
+  recommendation?: AlertRecommendation | null;
+}
+
+export interface AlertRecommendation {
+  text: string;
+  reason: string;
+  source: "arbiter" | "asker";
 }
 
 /** Browser push availability (GRPH-1528): `configured` is false without VAPID keys. */

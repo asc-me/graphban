@@ -12,7 +12,7 @@ list returns it with `filing` saying it is gone. No row is a different fact
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
@@ -38,14 +38,46 @@ def _absent(from_project_id: str, to_project_id: str) -> str:
     return f"no link from {from_project_id} to {to_project_id}"
 
 
+REDECIDE_AFTER = timedelta(days=7)
+
+
+def _waiting(from_project_id: str, to_project_id: str) -> str:
+    return (f"the link from {from_project_id} to {to_project_id} is waiting for the "
+            f"owner of {to_project_id}")
+
+
+def _declined(from_project_id: str, to_project_id: str) -> str:
+    return (f"the owner of {to_project_id} declined the link from "
+            f"{from_project_id} to {to_project_id}")
+
+
+def _refuse_if_declined_too_soon(link: ProjectLink) -> None:
+    """A declined request, removed or not, cannot be asked again before 7 days."""
+    if link.consent != "declined":
+        return
+    when = _utc(link.decided_at) if link.decided_at else None
+    if when is not None and datetime.now(timezone.utc) < when + REDECIDE_AFTER:
+        raise Validation(
+            _declined(link.from_project_id, link.to_project_id)
+            + f"; it can be asked again after {(when + REDECIDE_AFTER).isoformat()}")
+
+
+def _utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
 def filing_state(link: ProjectLink) -> str:
-    """`open` while the link can be filed through, or the gone sentence.
+    """`open` while the link can be filed through, or the gone / waiting sentence.
 
     Never empty. A missing row is not this function's answer — there is no link
     to ask, and `filing_block` is what says so.
     """
     if link.removed_at is not None:
         return _gone(link.from_project_id, link.to_project_id)
+    if link.consent == "requested":
+        return _waiting(link.from_project_id, link.to_project_id)
+    if link.consent == "declined":
+        return _declined(link.from_project_id, link.to_project_id)
     return "open"
 
 
@@ -66,6 +98,11 @@ def as_dict(link: ProjectLink) -> dict:
         "rule_spec_ids": list(link.rule_spec_ids or []),
         "contract_spec_ids": list(link.contract_spec_ids or []),
         "filing": filing_state(link),
+        "consent": link.consent or "live",
+        "agreed_by_user_id": link.agreed_by_user_id,
+        "agreed_at": _iso(link.agreed_at),
+        "decided_at": _iso(link.decided_at),
+        "decided_by_user_id": link.decided_by_user_id,
     }
 
 
@@ -102,8 +139,39 @@ def assert_ends(db: Session, from_project_id: str, to_project_id: str) -> str:
     return to_project_id
 
 
+def _owns(db: Session, user_id: str | None, project_id: str) -> bool:
+    """A signed-in person who owns the project. A key or agent never does."""
+    if not user_id:
+        return False
+    from app.security import authz
+
+    return authz.project_role(db, user_id, project_id) == "owner"
+
+
+def _ask(db: Session, link: ProjectLink, *, user_id) -> None:
+    """Set the consent of a link being asked for now: live and agreed when the
+    asker is the signed-in owner of the linked project, else a request."""
+    now = datetime.now(timezone.utc)
+    link.decided_at = None
+    link.decided_by_user_id = None
+    if _owns(db, user_id, link.to_project_id):
+        link.consent = "live"
+        link.agreed_by_user_id = user_id
+        link.agreed_at = now
+    else:
+        link.consent = "requested"
+        link.agreed_by_user_id = None
+        link.agreed_at = None
+
+
 def _revive(db: Session, link: ProjectLink, *, agent_id, key_id, user_id) -> ProjectLink:
-    """A removed direction can be opened again. The new creator is who opened it."""
+    """A removed direction can be opened again. The new creator is who opened it.
+
+    Opening it again needs agreement again (GRPH-P167). A decline still inside
+    the 7-day wait is refused here: remove() does not clear `consent` or
+    `decided_at`, so decline → remove → ask must not skip that wait."""
+    _refuse_if_declined_too_soon(link)
+    _ask(db, link, user_id=user_id)
     link.removed_at = None
     link.removed_by_agent_id = None
     link.removed_by_key_id = None
@@ -138,6 +206,16 @@ def create(
     to_project_id = assert_ends(db, from_project_id, to_project_id)
     found = _existing(db, from_project_id, to_project_id)
     if found is not None and found.removed_at is None:
+        if found.consent == "declined":
+            _refuse_if_declined_too_soon(found)
+            _ask(db, found, user_id=user_id)
+            found.created_by_agent_id = agent_id
+            found.created_by_key_id = key_id
+            found.created_by_user_id = user_id
+            found.created_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(found)
+            return found, True
         return found, False
     if found is not None:
         return _revive(db, found, agent_id=agent_id, key_id=key_id, user_id=user_id), True
@@ -151,6 +229,7 @@ def create(
         rule_spec_ids=[],
         contract_spec_ids=[],
     )
+    _ask(db, link, user_id=user_id)
     db.add(link)
     try:
         db.commit()
@@ -164,6 +243,28 @@ def create(
         return _revive(db, again, agent_id=agent_id, key_id=key_id, user_id=user_id), True
     db.refresh(link)
     return link, True
+
+
+def decide(db: Session, link: ProjectLink, *, user_id: str, accept: bool) -> bool:
+    """The owner of the linked project answers a request. True when this call decided.
+
+    The caller has checked that `user_id` is a signed-in owner of `to_project_id`.
+    Anything but a waiting request changes nothing and returns False.
+    """
+    if link.removed_at is not None or link.consent != "requested":
+        return False
+    now = datetime.now(timezone.utc)
+    link.decided_at = now
+    link.decided_by_user_id = user_id
+    if accept:
+        link.consent = "live"
+        link.agreed_by_user_id = user_id
+        link.agreed_at = now
+    else:
+        link.consent = "declined"
+    db.commit()
+    db.refresh(link)
+    return True
 
 
 def _require_remover(*, agent_id, key_id, user_id) -> None:
@@ -225,6 +326,8 @@ def filing_block(db: Session, from_project_id: str, to_project_id: str) -> str |
         return _absent(from_project_id, to_project_id)
     if row.removed_at is not None:
         return _gone(from_project_id, to_project_id)
+    if not row.is_live:
+        return filing_state(row)
     return None
 
 
@@ -239,6 +342,7 @@ def reaches(db: Session, from_project_id: str) -> list[str]:
         .where(
             ProjectLink.from_project_id == from_project_id,
             ProjectLink.removed_at.is_(None),
+            ProjectLink.consent == "live",
         )
         .order_by(ProjectLink.to_project_id)
     ).all())
@@ -340,7 +444,7 @@ def resolve_live(db: Session, home: str, other: str, link_id: str | None = None)
         raise Validation("a project cannot contract with itself")
     forward = find(db, home, other)
     backward = find(db, other, home)
-    live = [r for r in (forward, backward) if r is not None and r.removed_at is None]
+    live = [r for r in (forward, backward) if r is not None and r.is_live]
     if link_id:
         match = next((r for r in live if r.id == link_id), None)
         if match is None:
@@ -360,6 +464,9 @@ def resolve_live(db: Session, home: str, other: str, link_id: str | None = None)
     for row in (forward, backward):
         if row is not None and row.removed_at is not None:
             raise NotFound(_gone(row.from_project_id, row.to_project_id))
+    for row in (forward, backward):
+        if row is not None:
+            raise NotFound(filing_state(row))
     raise NotFound(_absent(home, other))
 
 
@@ -521,6 +628,7 @@ def _live_outbound(db: Session, project_id: str) -> list[ProjectLink]:
     return list(db.scalars(select(ProjectLink).where(
         ProjectLink.from_project_id == project_id,
         ProjectLink.removed_at.is_(None),
+        ProjectLink.consent == "live",
     )))
 
 

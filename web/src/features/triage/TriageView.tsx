@@ -86,7 +86,9 @@ function overlayDecision(
 }
 
 const kindWord = (r: TriageFeedRow) =>
-  r.kind === "prd_link" ? "PRD link" : r.kind[0].toUpperCase() + r.kind.slice(1);
+  r.kind === "prd_link" ? "PRD link"
+    : r.kind === "project_link" ? "Project link"
+      : r.kind[0].toUpperCase() + r.kind.slice(1);
 
 /** The arbiter switch (GRPH-3110): off until a project owner or admin turns it on, and shown only to them.
  * While on, a question that reaches a person gets an agent's recommended answer beside it; the alert is not
@@ -151,7 +153,7 @@ function metaOf(r: TriageFeedRow): ReactNode {
     const copy = answeredMetaCopy(r.by, r.answered_by);
     return r.by?.agent ? <span data-testid="answered-meta" className="text-purple">{copy}</span> : copy;
   }
-  if (r.kind === "prd_link")
+  if (r.kind === "prd_link" || r.kind === "project_link")
     return `${r.from.id} → ${r.to.id} · asked by ${r.by || "anonymous"}`;
   return `↑ ${r.votes} · ${r.by || "anonymous"}${r.duplicate ? ` · ${duplicateHintCopy(r.duplicate.id, r.duplicate.score)}` : ""}`;
 }
@@ -332,7 +334,7 @@ export function TriageView() {
         // The row stays: a failed action must not look processed.
         setError(`${action.label} failed — ${e instanceof Error ? e.message : "the request failed"}`);
         // Somebody else may have decided the link first: re-read rather than keep offering it.
-        if (sel.kind === "prd_link") void refresh();
+        if (sel.kind === "prd_link" || sel.kind === "project_link") void refresh();
         // A question edited while it was read: show the new version (GRPH-3111).
         if (sel.kind === "blocker" && sel.decision) void refresh();
       } finally {
@@ -340,6 +342,9 @@ export function TriageView() {
         if (sel.kind === "prd_link") {
           void qc.invalidateQueries({ queryKey: ["link-oversight"] });
           void qc.invalidateQueries({ queryKey: ["my-alerts"] });
+        }
+        if (sel.kind === "project_link") {
+          void qc.invalidateQueries({ queryKey: ["project-links", projectId] });
         }
       }
     },
@@ -621,6 +626,7 @@ export function TriageView() {
             <option value="blocker">Blocker</option>
             <option value="collision">Collision</option>
             <option value="prd_link">PRD link</option>
+            <option value="project_link">Project link</option>
             <option value="answered">Answered</option>
           </select>
         </label>
