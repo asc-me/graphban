@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 from app import tagging
 from app.config import settings
@@ -15,12 +15,13 @@ from app.db import get_db
 from app.errors import NotFound, Refused, Validation
 from app.models import ApiKey, Membership, Project, ProjectLink, User
 from app.schemas import (
-    GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
+    AreasWrite, GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
     ProjectSummaryOut, ProjectUpdate, UserOut,
 )
 from app.security import authz
 from app.security.apikey import is_api_key
 from app.security.deps import get_agent_key, get_current_user
+from app.services import areas as areas_svc
 from app.services import audit_export as audit_export_svc
 from app.services import code_sync
 from app.services import events as events_svc
@@ -82,7 +83,8 @@ def list_projects(include_archived: bool = False, db: Session = Depends(get_db),
     """Every project this user can read. An archived one (GRPH-1955) is left out unless
     `include_archived`; it is still readable by id, and its row carries `archived_at`."""
     readable = set(authz.readable_project_ids(db, user.id))
-    rows = db.scalars(select(Project).order_by(Project.name)).all()
+    rows = db.scalars(select(Project).options(undefer(Project.is_benchmark))
+                      .order_by(Project.name)).all()
     return [p for p in rows if p.id in readable
             and (include_archived or p.archived_at is None)]
 
@@ -753,6 +755,31 @@ def patch_gitops(project_id: str, body: GitopsPatch, db: Session = Depends(get_d
     )
     view = gitops.resolve(db, project_id)
     return gitops.fill_writable(view, db, user.id)
+
+
+@router.get("/{project_id}/areas")
+def get_areas(project_id: str, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """The project's area list (GRPH-3486); empty when it has none."""
+    authz.require_readable(db, user.id, project_id)
+    return {"areas": [areas_svc.view(a) for a in areas_svc.list_areas(db, project_id)]}
+
+
+@router.put("/{project_id}/areas")
+def put_areas(project_id: str, body: AreasWrite, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """Replace the area list. Tasks keep an area that is no longer listed."""
+    authz.require_writable(db, user.id, project_id)
+    try:
+        rows = areas_svc.replace_areas(db, project_id, [a.model_dump() for a in body.areas])
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    events_svc.record_user(
+        db, user, action="update_areas", target_type="project", target_id=project_id,
+        project_id=project_id, meta={"count": len(rows)},
+    )
+    return {"areas": [areas_svc.view(a) for a in rows]}
 
 
 @router.get("/{project_id}/members", response_model=list[MemberOut])

@@ -100,6 +100,8 @@ export interface Project {
   auto_extract: boolean;
   mcp_enabled: boolean;
   embed_model: string;
+  /** A benchmark run created this project (GRPH-3513). */
+  is_benchmark?: boolean;
   /** Normalized repository (`github.com/acme/app`); null = never set (GRPH-1365). */
   repo_url?: string | null;
   /** Every repository the project owns, normalized, `repo_url` first (GRPH-2689); [] = never set. */
@@ -153,6 +155,8 @@ export interface ProjectSummary {
   last_activity_at: string | null;
   /** Only present on an `include_archived` read; null is live (GRPH-1955). */
   archived_at?: string | null;
+  /** A benchmark run created this project (GRPH-3513). */
+  is_benchmark?: boolean;
 }
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -1042,6 +1046,8 @@ export interface Item {
   status: Status;
   tags: string[];
   touchpoints: string[];
+  /** Suggested from the touchpoints, or chosen (GRPH-3486); null = none. */
+  area?: string | null;
   effort: number;
   sort_order: number;
   blocker: string;
@@ -5668,4 +5674,11 @@ export interface FlowItemTimeline {
     reason: string | null;
     runs: { measured: boolean; elapsed_seconds: number | null; jobs: { name: string; runner_wait_seconds: number | null; running_seconds: number | null }[] }[];
   };
+}
+
+/** One entry in a project's area list (GRPH-3486). A subject wins over a part of the code. */
+export interface ProjectArea {
+  name: string;
+  kind: "code" | "subject";
+  paths: string[];
 }

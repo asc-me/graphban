@@ -1171,6 +1171,8 @@ def create_item(
     )
     if _tags_carry_backport(item.tags):
         item.backport = marked_backport_column()
+    from app.services import areas as areas_svc
+    areas_svc.refresh_item(db, item)
     if question or options or question_kind or subject:
         from app.services.fleet import is_credential
         from app.services.waits import asker_facts, set_decision
@@ -4454,11 +4456,19 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         incoming_tps = fields["touchpoints"]
         if incoming_tps:
             item.touchpoints = union_touchpoints(item.touchpoints, incoming_tps)
+            from app.services import areas as areas_svc
+            areas_svc.refresh_item(db, item)  # GRPH-3486: never over a chosen area
+    if fields.get("area") is not None:
+        # GRPH-3486. A person's or planner's choice; "" clears. Later touchpoints keep it.
+        from app.services import areas as areas_svc
+        areas_svc.choose(db, item, fields["area"])
     if fields.get("touchpoints_remove"):
         # GRPH-1398. The one explicit way off the list; see `remove_touchpoints`.
         fields["removed_touchpoints"] = remove_touchpoints(
             db, item, fields["touchpoints_remove"], by=submitted_by,
             planner=bool(fields.get("remove_as_planner")))
+        from app.services import areas as areas_svc
+        areas_svc.refresh_item(db, item)
     bounced_on_red_hold = False
     if fields.get("evidence") is not None:
         from app.services import fleet as fleet_svc
@@ -5134,6 +5144,8 @@ def item_dict(item: Item) -> dict:
         # GRPH-1695. A fix's provenance; null is "not recorded". Reply-only.
         **({"found_during": _found_during_for(item)} if item.kind == "fix" else {}),
         "prd_section": item.prd_section,
+        # GRPH-3486. Reply-only; omitted when the item has no area.
+        **({"area": item.area} if item.area else {}),
         "fidelity": item.fidelity,
         # GRPH-1358. Always present: "" is the honest "not recorded", which a release must be
         # able to tell apart from a field that was never sent. Reply-only, like `claimed_at`.
