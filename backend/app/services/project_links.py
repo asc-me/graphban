@@ -99,6 +99,7 @@ def as_dict(link: ProjectLink) -> dict:
         "contract_spec_ids": list(link.contract_spec_ids or []),
         "filing": filing_state(link),
         "consent": link.consent or "live",
+        "made_before_owners_asked": link.made_before_owners_asked,
         "agreed_by_user_id": link.agreed_by_user_id,
         "agreed_at": _iso(link.agreed_at),
         "decided_at": _iso(link.decided_at),
@@ -136,7 +137,19 @@ def assert_ends(db: Session, from_project_id: str, to_project_id: str) -> str:
         raise NotFound(f"project {from_project_id!r} not found")
     if db.get(Project, to_project_id) is None:
         raise NotFound(f"project {to_project_id!r} not found")
+    _refuse_across_organizations(db, from_project_id, to_project_id)
     return to_project_id
+
+
+def _refuse_across_organizations(db: Session, from_project_id: str, to_project_id: str) -> None:
+    """On a hosted server a link between two organizations is refused (GRPH-P167)."""
+    from app.config import settings
+
+    if not settings.hosted_mode:
+        return
+    a, b = db.get(Project, from_project_id), db.get(Project, to_project_id)
+    if a.org_id != b.org_id:
+        raise Validation("a link between projects of different organizations is refused")
 
 
 def _owns(db: Session, user_id: str | None, project_id: str) -> bool:
@@ -251,7 +264,9 @@ def decide(db: Session, link: ProjectLink, *, user_id: str, accept: bool) -> boo
     The caller has checked that `user_id` is a signed-in owner of `to_project_id`.
     Anything but a waiting request changes nothing and returns False.
     """
-    if link.removed_at is not None or link.consent != "requested":
+    if link.removed_at is not None:
+        return False
+    if link.consent != "requested" and not (link.made_before_owners_asked and accept):
         return False
     now = datetime.now(timezone.utc)
     link.decided_at = now
