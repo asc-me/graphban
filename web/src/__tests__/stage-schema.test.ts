@@ -9,6 +9,7 @@ import { createElement } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { StageStrip, type StageStripProps } from "@/components/kit/StageStrip";
+import { PLAIN_BLOCKED, QUESTION_STATE, type RoomTicket, STATUS_STATE, ticketStatusState } from "@/features/live/liveUtils";
 import {
   LIVE_STAGES,
   type LiveBoard,
@@ -33,7 +34,54 @@ function serverStages(): string[] {
   return stages;
 }
 
+/** The ticket statuses, `items.STATUSES`. Throws when the list cannot be read. */
+function serverStatuses(): string[] {
+  const src = readFileSync(resolve(backend, "app/services/items.py"), "utf8");
+  const m = src.match(/^STATUSES = \[([^\]]*)\]/m);
+  if (!m) throw new Error("backend items.py no longer declares STATUSES = [...]");
+  const statuses = [...m[1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]!);
+  if (statuses.length === 0) throw new Error("backend items.STATUSES reads as empty");
+  return statuses;
+}
+
+/** The question states: every constant `waits._open_decision_state` can return, resolved to its
+ *  string, so a new one is read without anyone listing it. Throws when any cannot be read. */
+function serverQuestionStates(): string[] {
+  const src = readFileSync(resolve(backend, "app/services/waits.py"), "utf8");
+  const body = src.match(/^def _open_decision_state\(.*\n((?:(?:[ \t].*)?\n)+)/m)?.[1];
+  if (!body) throw new Error("backend waits.py no longer defines _open_decision_state");
+  const returned = [...body.matchAll(/^\s*return (.+)$/gm)].flatMap((r) =>
+    // In `A if cond else B` only A and B are returned; the condition names no state.
+    [...r[1]!.replace(/ if .+? else /, " ").matchAll(/"([^"]+)"|\b([A-Z][A-Z_]+)\b/g)].map((x) => {
+      if (x[1]) return x[1];
+      const value = src.match(new RegExp(`^${x[2]} = "([^"]+)"`, "m"))?.[1];
+      if (!value) throw new Error(`backend waits.py returns ${x[2]} with no string value`);
+      return value;
+    }),
+  );
+  if (returned.length === 0) throw new Error("backend question states read as empty");
+  return [...new Set(returned)];
+}
+
+const ticket = (over: Partial<RoomTicket>) =>
+  ({ status: "blocked", blocked: true, escalated: false, questionState: null, ...over }) as RoomTicket;
+
 afterEach(() => cleanup());
+
+describe("Live ticket states", () => {
+  it("handles every ticket status the server has", () => {
+    const statuses = serverStatuses();
+    expect(statuses.filter((s) => !Object.hasOwn(STATUS_STATE, s)), "statuses the page does not handle").toEqual([]);
+  });
+
+  it("handles every question state the server can give a ticket", () => {
+    const states = serverQuestionStates();
+    expect(states.filter((q) => !Object.hasOwn(QUESTION_STATE, q)), "question states the page does not handle").toEqual([]);
+    for (const q of states) {
+      expect(ticketStatusState(ticket({ questionState: q as RoomTicket["questionState"] }))).not.toBe(PLAIN_BLOCKED);
+    }
+  });
+});
 
 describe("Live stage schema", () => {
   it("matches backend live_stage.STAGES in order", () => {
