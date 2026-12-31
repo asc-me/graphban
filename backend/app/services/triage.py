@@ -137,6 +137,20 @@ def _outpost_of(agent, agent_id: str | None) -> tuple[str, dict | None]:
                                "model": str(caps.get("model") or "")}
 
 
+def outpost_agent_id(item: Item, asker: Item | None) -> str | None:
+    """The agent whose host a row names, the one rule Triage and the sync record share: for a
+    question, the holder or else the builder of the first ticket that waits on it (`asker`, the
+    lowest-numbered unfinished dependant); the question ticket's own only when nothing waits
+    on it. A plain ticket is its own."""
+    who = asker if asker is not None else item
+    return who.claimed_by or who.built_by
+
+
+def first_dependant(dependants: list[Item]) -> Item | None:
+    """The first unfinished ticket waiting on a question, by number then key (`_blocks_many`)."""
+    return min(dependants, key=lambda t: (t.number or 0, t.key)) if dependants else None
+
+
 def _agents_many(db: Session, ids) -> dict:
     from app.models import Agent
 
@@ -385,8 +399,7 @@ def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
         agent_ids = []
         for b, item in found:
             asker = first_dep.get(item.id) if b.get("decision") else None
-            agent_ids.append((asker.claimed_by or asker.built_by) if asker is not None
-                             else (item.claimed_by or item.built_by))
+            agent_ids.append(outpost_agent_id(item, asker))
         agents = _agents_many(db, agent_ids)
         prd_ids = {h.prd_id for h in holders.values()} | {
             o.prd_id for ends in affects.values() for o in ends}
