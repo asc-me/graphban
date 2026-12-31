@@ -3,7 +3,7 @@
 Adds `consent` (existing rows become `live`, so no link that exists today is switched off),
 `agreed_by_user_id`, `agreed_at`, `decided_at`, `decided_by_user_id`. Reversible.
 
-Revision ID: 0358
+Revision ID: 0360
 Revises: 0359
 """
 from typing import Sequence, Union
