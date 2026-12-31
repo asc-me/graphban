@@ -170,6 +170,16 @@ once the fixed release is out.
 
 ## The box
 
+### A published secret stops an install
+
+Install from Settings and the native upgrade command check `JWT_SECRET` first. When the new
+version would refuse to start (a secret published in this repository on a server other
+machines can reach, unless `BIND_ADDRESS` is `127.0.0.1`), nothing is replaced: the page says
+why and the running version stays up. Set your own `JWT_SECRET` in the environment file
+(`openssl rand -hex 32`) and install again. Changing it signs every person out; API keys keep
+working and stored provider keys stay readable, because neither uses this secret. Updating by
+hand with compose shows the same refusal in the server log.
+
 ### Upgrade
 
 1. **Take a backup** ([below](#back-up-before-install)). Nothing takes one for you.
