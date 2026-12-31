@@ -2470,6 +2470,11 @@ def _candidate_in_merge_set(merger: Merger, details: dict) -> bool:
     return bool(prd) and prd in prds
 
 
+#: GRPH-3549. Prefix of a `refused_text` entry held on an S attempt cap; the wait's key
+#: follows. `_refusal_print` is a JSON list, so no refusal of the other kind starts with it.
+_S_CAP_HELD = "s_attempt_cap wait="
+
+
 def _note_moved(bound_out: dict | None, item_id: str, exc: Moved) -> None:
     """An item changed under this pass, so nothing was written; the next pass decides."""
     observe.emit("delegate_moved", item=item_id, detail=str(exc))
@@ -2550,6 +2555,8 @@ def _delegate_next(
     spin on it, but it is re-read on every pass: once its text no longer matches what was
     refused (the planner edited out the reach signal), it is offered again with the text
     just read. Refused again, the row names the current refusal, not the cached one.
+    GRPH-3549: an item refused at the S attempt cap is offered again once the wait the
+    refusal named is `done`.
     """
     # GRPH-2816. The calls of this pass the server never answered. Handed back even when
     # empty, so a pass that read everything clears what the last one could not.
@@ -2639,13 +2646,31 @@ def _delegate_next(
             if recheck:
                 # GRPH-2430. Same text as the refusal: the server will say the same thing,
                 # so it is not asked again. Changed text: offered again, as read now.
-                if _refusal_print(got) == refused_text.get(item_id):
+                refusal = str(refused_text.get(item_id))
+                if refusal.startswith(_S_CAP_HELD):
+                    # GRPH-3549. An S cap hold ends when its question is answered, not when
+                    # the text changes: `delegate` is not called while the wait is open.
+                    wait_key = refusal[len(_S_CAP_HELD):]
+                    if str(got.get("status") or "") not in ("next", "backlog"):
+                        continue
+                    try:
+                        answered = _member_details(planner, wait_key) or {}
+                    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+                        observe.emit("delegate_skipped", item=item_id,
+                                     detail=f"{item_id}: wait {wait_key} unread: {exc}")
+                        _missed(f"get_item_details({wait_key})", [item_id], exc)
+                        continue
+                    if str(answered.get("status") or "") != "done":
+                        continue
+                    why = f"its S attempt cap wait {wait_key} is answered"
+                elif _refusal_print(got) == refusal:
                     continue
+                else:
+                    why = "text changed since its delegation was refused"
                 delegated.discard(item_id)
                 refused_text.pop(item_id, None)
                 observe.emit("delegate_reread", item=item_id,
-                             detail=f"{item_id}: text changed since its delegation was "
-                                    "refused; offered again")
+                             detail=f"{item_id}: {why}; offered again")
             details_for[item_id] = got
             status = str(got.get("status") or "")
             if status == "review":
@@ -2962,6 +2987,12 @@ def _delegate_next(
                         lines = bound_out.setdefault("pin_waits", [])
                         if cap_line not in lines:
                             lines.append(cap_line)
+                    if refused_text is not None:
+                        # GRPH-3549. The wait to watch; with none named, an edit re-offers.
+                        named = re.search(r"\bwait=([A-Za-z0-9]+-\d+)", str(exc))
+                        refused_text[candidate] = (
+                            _S_CAP_HELD + named.group(1) if named
+                            else _refusal_print(details))
                     delegated.add(candidate)
                     continue
                 observe.emit("bound_seat_refused", item=candidate, detail=str(exc))
