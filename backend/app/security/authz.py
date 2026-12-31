@@ -127,6 +127,8 @@ def writable_project_ids(db: Session, user_id: str) -> list[str]:
 def key_readable_ids(db: Session, key: ApiKey) -> list[str]:
     """Projects this key may read: its scope project (if the owner can read it),
     else all projects the owner can read."""
+    if key.arbiter_watcher:
+        return []  # no project is not every project (GRPH-3426)
     readable = readable_project_ids(db, key.user_id)
     if key.project_id:
         return [key.project_id] if key.project_id in readable else []
@@ -136,8 +138,8 @@ def key_readable_ids(db: Session, key: ApiKey) -> list[str]:
 def key_writable_ids(db: Session, key: ApiKey) -> list[str]:
     """Projects this key may write: requires the 'write' scope on the key AND
     write access for the key's owner (a key never out-ranks its minter)."""
-    if "write" not in (key.scopes or []):
-        return []
+    if key.arbiter_watcher or "write" not in (key.scopes or []):
+        return []  # a watcher key writes to no project (GRPH-3426)
     writable = writable_project_ids(db, key.user_id)
     if key.project_id:
         return [key.project_id] if key.project_id in writable else []
@@ -1478,3 +1480,15 @@ def arbiter_key_args(db: Session, key: ApiKey, tool: str, args: dict) -> dict:
     if not key.arbiter_seat_id or tool not in ARBITER_KEY_PINNED:
         return args
     return {**args, "project_id": arbiter_project(db, key)}
+
+
+# ── The arbiter watcher key (GRPH-3426, P163 "Keys") ───────────────────────────────────
+# One key for the whole-server watcher. It belongs to no project and reaches only the four
+# calls of `/api/arbiter`; everything else, `/api/mcp` included, is refused by this rule.
+ARBITER_WATCHER_KEY_RULE = "keys.arbiter_watcher_limited"
+
+
+def refuse_arbiter_watcher(path: str, allowed) -> NoReturn:
+    raise Refused(403, f"the arbiter watcher key reaches only its own calls; it cannot call "
+                  f"{path or 'this route'}", rule_id=ARBITER_WATCHER_KEY_RULE,
+                  hint="this key reaches only " + ", ".join(sorted(allowed)))
