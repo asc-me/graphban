@@ -268,6 +268,63 @@ test("a pill with a face and a nine-character id is one line tall at 380px and f
   await measure();
 });
 
+test("each pill row is centred in its station at 380px and full room width", async ({ page }) => {
+  const measure = async () => {
+    const result = await page.evaluate(() => {
+      const problems: string[] = [];
+      let rows = 0;
+      for (const station of document.querySelectorAll<HTMLElement>('[data-testid="station"]')) {
+        const stage = station.getAttribute("data-stage") ?? "?";
+        const items = [
+          ...station.querySelectorAll<HTMLElement>(
+            '[data-testid="room-ticket"], [data-testid="station-more"]',
+          ),
+        ];
+        if (items.length === 0) continue;
+        const groups = new Map<number, HTMLElement[]>();
+        for (const el of items) {
+          const top = Math.round(el.getBoundingClientRect().top);
+          const key = [...groups.keys()].find((k) => Math.abs(k - top) <= 2) ?? top;
+          groups.set(key, [...(groups.get(key) ?? []), el]);
+        }
+        const sr = station.getBoundingClientRect();
+        for (const group of groups.values()) {
+          rows += 1;
+          const left = Math.min(...group.map((el) => el.getBoundingClientRect().left));
+          const right = Math.max(...group.map((el) => el.getBoundingClientRect().right));
+          const leftGap = left - sr.left;
+          const rightGap = sr.right - right;
+          const ids = group
+            .map((el) => el.getAttribute("data-ticket") ?? el.textContent?.trim() ?? "?")
+            .join(",");
+          // A left-aligned row leaves the free space on the right. Centred, the two gaps match.
+          if (rightGap - leftGap > 4) {
+            problems.push(
+              `${stage} ${ids}: left gap ${leftGap.toFixed(1)}px, right gap ${rightGap.toFixed(1)}px`,
+            );
+          }
+        }
+      }
+      return { problems, rows };
+    });
+    expect(result.problems).toEqual([]);
+    expect(result.rows).toBeGreaterThan(0);
+  };
+
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+  await measure();
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await measure();
+});
+
 test("a pill's state word is visible on keyboard focus", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 900 });
   await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });

@@ -111,8 +111,35 @@ describe("Room stations (GRPH-3519)", () => {
     const build = station("build");
     expect(within(build).getAllByTestId("room-ticket")).toHaveLength(4);
     const more = within(build).getByRole("button", { name: "+2 more" });
+    expect(more.className).toContain("border-control");
+    expect(more.className).not.toMatch(/\bborder-line/);
     fireEvent.click(more);
     expect(onOpenRoom).toHaveBeenCalledTimes(1);
+  });
+
+  it("centres a station's pills and draws an occupied station on a lighter outline", () => {
+    renderStations([
+      ticket({ id: "CORE-20", stage: "plan" }),
+      ticket({ id: "CORE-21", stage: "review", status: "review" }),
+      ticket({
+        id: "CORE-22", stage: "build", status: "blocked", blocked: true, questionState: "response_needed",
+      }),
+    ]);
+    const plan = station("plan");
+    const review = station("review");
+    const spec = station("spec");
+    const build = station("build");
+    const release = station("release");
+    expect(within(plan).getByTestId("station-pills").className).toContain("justify-center");
+    expect(plan.className).toContain("border-line-3");
+    expect(plan.className).not.toContain("border-line-2");
+    expect(review.className).toContain("border-line-3");
+    expect(spec.className).toContain("border-line-2");
+    expect(spec.className).not.toContain("border-line-3");
+    expect(build.className).toContain("border-st-needs_you");
+    expect(build.className).not.toContain("border-line-3");
+    expect(release.className).toContain("border-dashed");
+    expect(release.className).toContain("border-line-3");
   });
 
   it("pressing +2 more in a room opens that room alone", () => {

@@ -123,6 +123,10 @@ export function Stations({
     const agents = agentCount(s, stages, tickets);
     const needsYou = list.some((t) => ticketUrgency(t) === "needs_you");
     const release = s === "release";
+    // An occupied station (one with a ticket) takes the lighter hairline. An empty one stays
+    // on the faint token. A blocked station that needs a person stays red, and Release stays
+    // dashed — those two outlines are the picture's, and the lighter token must not replace them.
+    const occupied = list.length > 0 || more > 0;
     return (
       <div key={s} data-testid="room-stage" data-stage={s} className="min-w-0 flex-1">
         <section
@@ -135,7 +139,9 @@ export function Stations({
               ? "border-dashed border-line-3"
               : needsYou
                 ? "border-st-needs_you"
-                : "border-line-2",
+                : occupied
+                  ? "border-line-3"
+                  : "border-line-2",
           )}
         >
           <div className="live-station-body flex flex-1 flex-col">
@@ -161,7 +167,10 @@ export function Stations({
             )}
           </div>
           {!release && (
-            <div data-testid="station-pills" className="mt-2.5 flex flex-wrap content-start gap-1.5">
+            <div
+              data-testid="station-pills"
+              className="mt-2.5 flex w-full flex-wrap content-start justify-center gap-1.5"
+            >
               {shown.map((t) => (
                 <TicketPill key={t.id} t={t} travel={moved.has(t.id) && !reduced} onTicket={onTicket} />
               ))}
@@ -170,7 +179,7 @@ export function Stations({
                   type="button"
                   data-testid="station-more"
                   onClick={onOpenRoom}
-                  className="rounded-full border border-dashed border-line-2 px-2 py-0.5 text-xs text-muted hover:border-control-hover hover:text-fg-2"
+                  className="rounded-full border border-dashed border-control px-2 py-0.5 text-xs text-muted hover:border-control-hover hover:text-fg-2"
                 >
                   +{more} more
                 </button>
