@@ -465,8 +465,8 @@ def test_a_key_limited_to_one_prd_adds_and_removes_only_that_prd(
                                                 "tool_tiers": ["fleet"]}, headers=auth)
     assert minted.status_code == 201, minted.text
     limited = minted.json()["plaintext"]
-    code = client.post("/api/fleet/seats", json={"project_id": proj, "roles": ["planner"],
-                                                 "wave": "w"}, headers=auth).json()["seats"][0]["code"]
+    _, code = fleet_svc.issue_enrolment(
+        db, project_id=proj, role="planner", wave="w", prd_id=keys_svc.resolve_prd(db, mine))
     bound = _ok(_mcp(client, limited, "register_agent",
                      {"label": "bound planner", "enrolment_code": code}))
     assert bound["active_role"] == "planner", bound
