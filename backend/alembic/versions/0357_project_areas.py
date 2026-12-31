@@ -18,15 +18,17 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 _STARTER = [
-    ("fleet", "code", ["fleet/", "backend/app/services/fleet*.py", "backend/app/services/drains.py"]),
+    # The fleet files under backend/ get "server": listing them here too would tie with it.
+    ("fleet", "code", ["fleet/"]),
     ("server", "code", ["backend/"]),
     ("web", "code", ["web/"]),
     ("CLI", "code", ["cli/"]),
     ("release and CI", "code", [".github/", "scripts/", "start.sh"]),
     ("docs", "code", ["docs/", "README.md", "AGENTS.md"]),
-    ("auth", "subject", ["backend/app/security/", "**/*auth*"]),
-    ("memory", "subject", ["**/*memory*"]),
-    ("review", "subject", ["**/*review*"]),
+    ("auth", "subject", ["backend/app/security/", "backend/app/*auth*.py",
+                         "backend/tests/*auth*.py"]),
+    ("memory", "subject", ["backend/app/*memory*.py", "backend/tests/*memory*.py"]),
+    ("review", "subject", ["backend/app/*review*.py", "backend/tests/*review*.py"]),
 ]
 
 

@@ -13,26 +13,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.errors import Validation
-from app.models import Item, Project, ProjectArea
+from app.models import Item, ProjectArea
 
 KINDS = ("code", "subject")
-
-#: Graphban's own starting list. Seeded by migration 0357 onto the Graphban project.
-GRAPHBAN_STARTER: list[dict] = [
-    # The fleet's backend files sit under `backend/`, so they get "server": listing them here
-    # would tie with it, and a tie suggests nothing.
-    {"name": "fleet", "kind": "code", "paths": ["fleet/"]},
-    {"name": "server", "kind": "code", "paths": ["backend/"]},
-    {"name": "web", "kind": "code", "paths": ["web/"]},
-    {"name": "CLI", "kind": "code", "paths": ["cli/"]},
-    {"name": "release and CI", "kind": "code", "paths": [".github/", "scripts/", "start.sh"]},
-    {"name": "docs", "kind": "code", "paths": ["docs/", "README.md", "AGENTS.md"]},
-    {"name": "auth", "kind": "subject", "paths": ["backend/app/security/", "backend/app/*auth*.py",
-                                                    "backend/tests/*auth*.py"]},
-    {"name": "memory", "kind": "subject", "paths": ["backend/app/*memory*.py", "backend/tests/*memory*.py"]},
-    {"name": "review", "kind": "subject", "paths": ["backend/app/*review*.py", "backend/tests/*review*.py"]},
-]
-
 
 def list_areas(db: Session, project_id: str) -> list[ProjectArea]:
     return list(db.scalars(select(ProjectArea).where(ProjectArea.project_id == project_id)
@@ -126,8 +109,3 @@ def choose(db: Session, item: Item, name: str | None) -> None:
                              f"{', '.join(sorted(listed)) or 'none'}")
     item.area = name or None
     item.area_chosen = True
-
-
-def seed_graphban(db: Session, project: Project) -> None:
-    if not list_areas(db, project.id):
-        replace_areas(db, project.id, GRAPHBAN_STARTER)

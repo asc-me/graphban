@@ -146,13 +146,36 @@ def test_removed_area_stays_after_a_later_touchpoint_change(client, auth, pid):
     assert client.get(f"/api/items/{item['id']}", headers=auth).json()["area"] == "web"
 
 
-def test_suggest_reads_the_path_before_the_symbol_and_counts_a_file_once():
+def test_starting_list_as_the_migration_wrote_it_suggests_the_right_areas():
     from types import SimpleNamespace as NS
-    from app.services.areas import GRAPHBAN_STARTER, suggest
-    areas = [NS(name=a["name"], kind=a["kind"], paths=a["paths"]) for a in GRAPHBAN_STARTER]
+    from sqlalchemy import create_engine, text
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from app.services.areas import suggest
+
+    eng = create_engine("sqlite://")
+    with eng.begin() as c:
+        c.execute(text("CREATE TABLE projects (id VARCHAR PRIMARY KEY, name VARCHAR)"))
+        c.execute(text("CREATE TABLE items (id VARCHAR PRIMARY KEY)"))
+        c.execute(text("INSERT INTO projects VALUES ('agentledger', 'Graphban')"))
+    with eng.begin() as conn:
+        with Operations.context(MigrationContext.configure(conn)):
+            _migration().upgrade()
+    with eng.connect() as c:
+        rows = c.execute(text(
+            "SELECT name, kind, paths FROM project_areas ORDER BY position")).all()
+    import json
+    areas = [NS(name=n, kind=k, paths=json.loads(p) if isinstance(p, str) else p)
+             for n, k, p in rows]
     assert suggest(areas, ["README.md::x"]) == "docs"
     assert suggest(areas, ["fleet/src/gbfleet/until.py::review_wait"]) == "fleet"
     assert suggest(areas, ["backend/app/services/fleet.py::claim"]) == "server"
     assert suggest(areas, ["docs/authoring.md"]) == "docs"
+    assert suggest(areas, ["backend/app/security/deps.py"]) == "auth"
+
+
+def test_suggest_counts_a_file_once():
+    from types import SimpleNamespace as NS
+    from app.services.areas import suggest
     web = [NS(name="web", kind="code", paths=["web/"]), NS(name="docs", kind="code", paths=["docs/"])]
     assert suggest(web, ["web/a.ts::f", "web/a.ts::g", "docs/x.md", "docs/y.md"]) == "docs"
