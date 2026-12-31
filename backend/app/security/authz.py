@@ -964,7 +964,7 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
         plain=_fields("body", "outcome open_items[].reason held[].kind held[].detail "
                               "condition text"),
         needs=("body:prd", "body:drain"),
-        only={"body:outcome": frozenset({"drained", "stalled", "reach_refused", "working",
+        only={"body:outcome": frozenset({"drained", "stalled", "waiting", "reach_refused", "working",
                                          "capability", "rate_limit"})},
         # A stall about the machine, not a ticket (GRPH-3534): the fleet client sends
         # these where a ticket id goes. `test_prd_key_machine_notices.py` reads its source.

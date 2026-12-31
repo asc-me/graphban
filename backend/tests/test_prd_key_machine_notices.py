@@ -6,11 +6,15 @@ through on that field only; any other value there is still held to the key's own
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from app.models import Alert
 from app.security import authz
+from app.services import keys, push, runs
 from tests.test_api_key_prd_scope import (  # noqa: F401  (fixtures)
     _item, db, other_proj, proj,
 )
@@ -115,43 +119,54 @@ def test_the_scan_sees_a_new_word():
     assert _open_item_words(src) == {"disk"}
 
 
-def test_the_no_ticket_notices_raise_the_alert(client, two_drains, db):
-    """GRPH-3536: what the client sends with no ticket named is what the server takes."""
-    import sys
-    sys.path.insert(0, str(FLEET_SRC.parent))
-    from types import SimpleNamespace
-    from app.models import Alert
-    from gbfleet import until_delegate, until_notices
+@pytest.fixture
+def planner(client, two_drains, monkeypatch):
+    """Send the client's actual payload through the PRD-limited REST route."""
+    monkeypatch.syspath_prepend(str(FLEET_SRC.parent))
 
-    class Planner:
-        def __init__(self):
-            self.sent = []
+    def post_drain_notice(**payload):
+        r = _post(client, two_drains, **payload)
+        assert r.status_code == 200, r.text
+        result = r.json()
+        assert result["changed"] is True and result["alerts"] > 0, r.text
+        return result
 
-        def post_drain_notice(self, *, prd, outcome, open_items):
-            self.sent.append((outcome, open_items))
-            return {"changed": True}
+    return SimpleNamespace(post_drain_notice=post_drain_notice)
 
-    planner = Planner()
+
+def test_no_ticket_worktree_failure_raises_a_stall(planner, two_drains, db):
+    from gbfleet import until_notices
+
+    notice = until_notices.notify_worktree_unavailable(
+        planner, item="", path="/x", prd=two_drains["own"])
+    assert notice["outcome"] == "stalled"
+    alert = db.query(Alert).filter(Alert.cleared_at.is_(None)).one()
+    assert alert.kind == "drain_stalled"
+    assert "no worktree: /x" in alert.body
+
+
+def test_no_ticket_model_hold_alerts_without_closing_the_run(planner, two_drains, db):
+    from gbfleet import until_delegate
+
+    prd = two_drains["own"]
+    run = runs.open_for_seat(
+        db, project_id=two_drains["proj"], wave="own", minted_by=two_drains["planner"],
+        issued_by=None, prd_id=keys.resolve_prd(db, prd), line_id=None)
+    db.commit()
     hooks = []
-    until_notices.notify_worktree_unavailable(planner, item="", path="/x", prd="p")
     hold = SimpleNamespace(display="some-model", adapter="claude", reset_at=None, reset_text="")
     until_delegate.notify_model_limited(
-        planner, None, "p", hold, item="", on_notice=hooks.append)
-    assert len(planner.sent) == 2
-    allowed = authz.PRD_KEY_FLEET_ROUTES[ROUTE].only["body:outcome"]
-    for outcome, rows in planner.sent:
-        r = _post(client, two_drains, outcome=outcome, open_items=rows)
-        assert r.status_code == 200, r.text
-        assert r.json()["changed"] is True, r.text
-        assert r.json()["alerts"] > 0, r.text
-        assert r.json()["outcome"] == outcome, r.text
-    model_outcome, model_rows = planner.sent[1]
-    assert model_outcome in allowed and model_outcome != "waiting"
-    assert all(row["item"] == "adapter" for row in model_rows)
-    assert any("some-model" in row.get("reason", "") for row in model_rows)
-    assert hooks and hooks[0]["outcome"] == "waiting"
-    assert "some-model" in hooks[0]["reason"]
-    db.expire_all()
-    live = db.query(Alert).filter(Alert.cleared_at.is_(None)).all()
-    assert live, "the model-limit post raised no live alert"
-    assert any("some-model" in (row.body or "") for row in live)
+        planner, None, prd, hold, item="", on_notice=hooks.append)
+
+    db.refresh(run)
+    assert run.closed_at is None and run.outcome is None
+    [notice] = hooks
+    assert notice["outcome"] == "waiting"
+    alert = db.query(Alert).filter(Alert.cleared_at.is_(None)).one()
+    assert alert.kind == "drain_waiting"
+    assert alert.title == f"{prd} waiting on a model limit"
+    assert "some-model" in notice["reason"]
+    assert notice["reason"] in alert.body
+    payload = json.loads(push._payload(db, alert))
+    assert payload["title"] == alert.title
+    assert "stalled" not in payload["title"]

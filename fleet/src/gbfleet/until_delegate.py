@@ -259,15 +259,11 @@ def notify_adapter_dead(planner: Graphban, wave: Wave, prd: str | None, *,
 def notify_model_limited(planner: Graphban, wave: Wave, prd: str | None, hold, *,
                          item: str = "",
                          on_notice: Callable[[dict], None] | None = None) -> dict | None:
-    """A notice that one model is usage-limited, not that the adapter died (GRPH-2665).
+    """Report a model's usage limit once when the caller stores the hold (GRPH-2665).
 
-    The hook notice is `waiting`: the item is held until the vendor's reset and the other
-    tiers on the same adapter keep spawning. A `stalled` hook outcome would read as the
-    adapter death this hold exists to avoid. The server post is `stalled` with the hold
-    sentence as the reason: `waiting` is not a notice a drain posts, so a PRD-limited
-    key is refused it and no alert is raised (GRPH-3536). The open row names the ticket,
-    or `adapter` when the spawn had none. Sent once, by the caller, when the hold is
-    first stored.
+    The server and hook both receive `waiting` so the run stays open while other tiers
+    keep spawning. The open row names the ticket, or `adapter` when the spawn had none
+    (GRPH-3536).
     """
     from .drain_outcome import hold_sentence
 
@@ -286,7 +282,7 @@ def notify_model_limited(planner: Graphban, wave: Wave, prd: str | None, hold, *
     if prd:
         try:
             planner.post_drain_notice(
-                prd=prd, outcome=outcome_mod.STALLED, open_items=open_items)
+                prd=prd, outcome=notice["outcome"], open_items=open_items)
         except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
             observe.emit("drain_notice_failed", detail=str(exc))
     if on_notice is not None:
