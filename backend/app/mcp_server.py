@@ -4317,6 +4317,8 @@ def tool_create_project_link(call: ToolCall) -> Any:
         # source leaves the target's ledger empty.
         events_svc.record_project_link(
             db, link, surface="mcp", key=key,
+            action=("request_project_link" if link.consent == "requested"
+                    else "create_project_link"),
             project_ids=(link.from_project_id, link.to_project_id),
         )
     return payload
@@ -5262,7 +5264,7 @@ def tool_link_items(call: ToolCall) -> Any:
     if (key.project_id and ib.project_id != key.project_id and type_ == "dependency"
             and ia.project_id == key.project_id):
         _dep_link = project_links_svc.find(db, key.project_id, ib.project_id)
-        if _dep_link is not None and _dep_link.removed_at is None:
+        if _dep_link is not None and _dep_link.is_live:
             authz.refuse_if_narrowed(db, _dep_link, "dependency")
     # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
     # like a cycle. What could not be checked is said, not left to read as clean.
