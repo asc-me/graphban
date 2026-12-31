@@ -68,6 +68,20 @@ test("five diagrams at 1616×757 leave 60% of the height below the top bar for t
   expect(measured.ratio).toBeGreaterThanOrEqual(0.6);
 });
 
+test("activating the already selected diagram brings it into view", async ({ page }) => {
+  await open(page);
+  const first = page.getByRole("tab", { name: "Diagram 1 · User flow" });
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  expect((await placement(page)).drawingBelowFold).toBe(true);
+  await first.click();
+  expect((await placement(page)).drawingInView).toBe(true);
+
+  await page.getByTestId("spec-reader-body").evaluate((body) => { body.scrollTop = 0; });
+  expect((await placement(page)).drawingBelowFold).toBe(true);
+  await first.press("Enter");
+  expect((await placement(page)).drawingInView).toBe(true);
+});
+
 test("opening does not scroll, and click or keyboard brings the drawing above the lead-in", async ({ page }) => {
   await open(page);
   const opened = await placement(page);

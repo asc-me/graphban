@@ -861,29 +861,26 @@ export function ReferenceReaderView() {
   const [moves, setMoves] = React.useState<Record<number, SketchScene>>({});
   const [saving, setSaving] = React.useState(false);
   const [saveErr, setSaveErr] = React.useState("");
-  const [diagramTab, setDiagramTab] = React.useState(0);
+  const [diagramSelection, setDiagramSelection] = React.useState<{ index: number } | null>(null);
   const [draftBody, setDraftBody] = React.useState("");
   const [draftPane, setDraftPane] = React.useState<"preview" | "chat">("preview");
   const lib = useSpecLibrary(activeId);
   const canWrite = useCanWriteProject(activeId);
   useOpenAtHeading(!!doc && tab === "preview");
-  React.useEffect(() => { setMoves({}); setSaveErr(""); setDiagramTab(0); setDraftPane("preview"); }, [docId]);
+  React.useEffect(() => { setMoves({}); setSaveErr(""); setDiagramSelection(null); setDraftPane("preview"); }, [docId]);
   React.useEffect(() => { if (doc?.body) setDraftBody(doc.body); }, [doc?.id, doc?.body]);
-  // Choosing a tab (not opening the page) brings that drawing into view.
+  // Each activation creates a selection, even when the tab is already active.
+  // Opening a document defaults to the first tab without requesting a scroll.
   // The tab panel also holds the prose `bodyShowingDiagram` keeps in front of the fence.
   // Scrolling the panel puts that lead-in at the top and leaves the drawing below the fold.
-  const scrollToDrawing = React.useRef(false);
-  function pickDiagram(i: number) { scrollToDrawing.current = i !== diagramTab; setDiagramTab(i); }
   React.useEffect(() => {
-    if (!scrollToDrawing.current) return;
+    if (!diagramSelection) return;
     const panel = document.getElementById("diagram-tabpanel");
     const drawing = panel?.querySelector<HTMLElement>(
       "[data-testid='diagram-canvas'], [data-testid='sequence-reader'], [data-testid='mindmap-reader'], [data-testid='mermaid-diagram'], [data-testid='board-reader'], [data-testid='diagram-block'], [data-testid='diagram-editor'], [data-testid='mermaid-pending']",
     );
-    if (!drawing) return;
-    scrollToDrawing.current = false;
-    drawing.scrollIntoView?.({ block: "start" });
-  }, [diagramTab]);
+    drawing?.scrollIntoView?.({ block: "start" });
+  }, [diagramSelection]);
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
   const spec = doc?.kind === "system_spec";
@@ -920,7 +917,7 @@ export function ReferenceReaderView() {
     && !!doc.body && !!doc.slug && !!doc.prd_id
     && (newestOfThisPrd ? newestOfThisPrd.id === doc.id : newest?.id === doc.id);
   const blocks = doc.body ? diagramBlocks(doc.body) : [];
-  const shownTab = Math.min(diagramTab, Math.max(0, blocks.length - 1));
+  const shownTab = Math.min(diagramSelection?.index ?? 0, Math.max(0, blocks.length - 1));
   const boardMoves: BoardMoves = canSavePositions
     ? (index, scene) => setMoves((prev) => ({ ...prev, [blocks.length > 1 ? shownTab : index]: scene }))
     : "off";
@@ -1036,7 +1033,7 @@ export function ReferenceReaderView() {
       </div>
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
       {spec && doc.body_state === "stored" && doc.body && !canEditDraft && (
-        <DiagramTabs body={doc.body} current={shownTab} onSelect={pickDiagram} />
+        <DiagramTabs body={doc.body} current={shownTab} onSelect={(index) => setDiagramSelection({ index })} />
       )}
       {spec && state === "idea" && doc.body_state === "stored" && (
         <IdeaActions doc={doc} projectId={activeId} canAct={canWrite === true && canSavePositions} />
