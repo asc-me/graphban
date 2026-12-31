@@ -13,6 +13,8 @@ scanned commit, not by the fake.
 from __future__ import annotations
 
 import json
+import os
+import re
 from pathlib import Path
 
 import pytest
@@ -59,10 +61,11 @@ class FakeCheckov:
         if self.report_text is not None:
             out.write_text(self.report_text)
             return 0, "", ""
-        passed, failed, errors = [], [], []
+        passed, failed, skipped, errors = [], [], [], []
         for f in sorted(Path(cwd).rglob("*.tf")):
             rel = f.relative_to(cwd)
-            if ".git" in rel.parts or "node_modules" in rel.parts:
+            skips = [argv[i + 1] for i, a in enumerate(argv) if a == "--skip-path"]
+            if ".git" in rel.parts or any(re.search(p, rel.as_posix()) for p in skips):
                 continue
             text = f.read_text()
             if "{{{" in text:
@@ -71,7 +74,17 @@ class FakeCheckov:
             lines = text.splitlines()
             attrs = _attrs(lines)
             block = [[i + 1, line + "\n"] for i, line in enumerate(lines)]
+            # checkov loads config files itself: scanned dir, working dir, then home.
+            off = " ".join(
+                (Path(d) / n).read_text()
+                for d in (cwd, Path.home()) for n in (".checkov.yaml", ".checkov.yml")
+                if (Path(d) / n).is_file()) + os.environ.get("CKV_SKIP_CHECK", "")
             for cid, (name, kind, key, good, sev) in CHECKS.items():
+                if cid in off:
+                    continue
+                if f"checkov:skip={cid}" in text:
+                    skipped.append({"check_id": cid, "file_path": f"/{rel.as_posix()}"})
+                    continue
                 if kind and attrs.get("kind") != kind:
                     continue
                 leaf = key.split("/")[-1]
@@ -83,13 +96,13 @@ class FakeCheckov:
                                         "evaluated_keys": [key]},
                        "code_block": block}
                 (passed if ok else failed).append(row)
-        if not passed and not failed and not errors:
+        if not passed and not failed and not skipped and not errors:
             data = {"passed": 0, "failed": 0, "skipped": 0, "parsing_errors": 0,
                     "resource_count": 0, "checkov_version": self.version}
         else:
             data = [{"check_type": "terraform",
                      "results": {"passed_checks": passed, "failed_checks": failed,
-                                 "skipped_checks": [], "parsing_errors": errors},
+                                 "skipped_checks": skipped, "parsing_errors": errors},
                      "summary": {"passed": len(passed), "failed": len(failed), "skipped": 0,
                                  "parsing_errors": len(errors),
                                  "resource_count": len(passed) + len(failed)}}]
@@ -295,3 +308,118 @@ def test_gban_scan_does_not_run_checkov_when_config_is_not_due(repo):
     srv, fake = Srv("tests"), FakeCheckov()
     scan.run_scan(repo, codemap.head(repo), srv, run=fake)
     assert srv.records == [] and fake.calls == []
+
+
+CONFIG = "skip-path:\n  - samples/fixtures  # sample files\n"
+
+
+def test_the_committed_skip_path_leaves_that_folder_out_and_nothing_else(repo):
+    _commit(repo, "samples/fixtures/open.tf", "public = true\n", "sample")
+    _commit(repo, "infra/open.tf", "public = true\n", "real")
+    _commit(repo, "web/node_modules/x/open.tf", "public = true\n", "nm")
+    _commit(repo, "tests/open.tf", "public = true\n", "not skipped by default")
+    assert len(_run(repo)["findings"]) == 3  # no config yet: only node_modules is skipped
+    _commit(repo, ".checkov.yaml", CONFIG, "config")
+    fake = FakeCheckov()
+    rec = _run(repo, fake)
+    assert sorted(f["path"] for f in rec["findings"]) == ["infra/open.tf", "tests/open.tf"]
+    assert rec["sub_results"]["skipped_paths"] == ["samples/fixtures"]
+    argv = fake.calls[-1]
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--skip-path"] \
+        == ["node_modules", "samples/fixtures"]
+
+
+def test_a_config_outside_the_scanned_commit_changes_nothing(repo, tmp_path_factory,
+                                                             monkeypatch):
+    _commit(repo, "open.tf", "public = true\n", "public")
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / ".checkov.yaml").write_text("skip-check: CKV_T_1\nskip-path: [open]\n")
+    monkeypatch.setenv("HOME", str(outside))
+    monkeypatch.setenv("USERPROFILE", str(outside))
+    monkeypatch.setenv("CKV_SKIP_CHECK", "CKV_T_1")
+    monkeypatch.chdir(outside)
+    fake = FakeCheckov()
+    rec = _run(repo, fake)
+    assert [f["path"] for f in rec["findings"]] == ["open.tf"]
+    assert "skipped_paths" not in rec["sub_results"]
+    assert "skipped_checks" not in rec["sub_results"]
+    argv = fake.calls[-1]
+    assert argv[argv.index("--skip-path") + 1] == "node_modules" and argv.count("--skip-path") == 1
+    assert os.environ["HOME"] == str(outside) and os.environ["CKV_SKIP_CHECK"] == "CKV_T_1"
+
+
+@pytest.mark.parametrize("finding", [True, False])
+def test_the_record_names_skipped_paths_and_turned_off_checks(repo, finding):
+    _commit(repo, "infra/a.tf", f"public = {str(finding).lower()}\n", "a")
+    _commit(repo, "infra/b.tf", 'kind = "service"\n# checkov:skip=CKV_T_3\n', "b")
+    _commit(repo, ".checkov.yml", CONFIG + "skip-check: [CKV_T_2, 'CKV_T_9']\n"
+            "skip-framework:\n- helm\n", "config")
+    rec = _run(repo)
+    assert bool(rec["findings"]) is finding
+    assert rec["sub_results"]["skipped_paths"] == ["samples/fixtures"]
+    assert rec["sub_results"]["skipped_checks"] == [
+        "CKV_T_2", "CKV_T_9", "framework helm", "CKV_T_3 (inline in infra/b.tf)"]
+
+
+def test_every_recognised_file_skipped_is_not_applicable_and_names_the_paths(repo):
+    _commit(repo, "samples/fixtures/open.tf", "public = true\n", "sample")
+    _commit(repo, ".checkov.yaml", CONFIG, "config")
+    rec = _run(repo)
+    assert rec["result"] == "not_applicable" and rec["findings"] == []
+    assert rec["sub_results"]["skipped_paths"] == ["samples/fixtures"]
+    assert "samples/fixtures" in rec["note"]
+
+
+@pytest.mark.parametrize("text", [
+    "skip-path: [unclosed\n", "skip-check: |\n  CKV_T_1\n", "skip-path: *alias\n",
+    "- a list\n", "{skip-check: CKV_T_1}\n", "<<: *base\n", "skip-path:\n  nested: x\n",
+    "skip-check: a\nskip-check: b\n", "skip-path: '--check'\n",
+])
+def test_an_unreadable_config_is_incomplete_in_all_three(repo, text):
+    _commit(repo, "open.tf", "public = true\n", "public")
+    _commit(repo, ".checkov.yaml", text, "config")
+    fake = FakeCheckov()
+    rec = _run(repo, fake)
+    assert rec["result"] == "incomplete" and ".checkov.yaml cannot be read" in rec["note"]
+    assert rec["sub_results"] == {s: "incomplete" for s in scan_config.SUB_RESULTS}
+    assert fake.calls == []
+
+
+def test_a_config_linked_from_outside_the_commit_is_not_used(repo, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("linked") / "c.yaml"
+    outside.write_text("skip-check: CKV_T_1\n")
+    (repo / ".checkov.yaml").symlink_to(outside)
+    assert _run(repo)["result"] == "incomplete"
+
+
+def test_the_config_reader_takes_the_shapes_checkov_does():
+    text = ('---\ncompact: true\nframework:\n  - terraform\n"skip-path":\n- "a b"\n'
+            "--skip-check: CKV_1,CKV_2 # why\n")
+    assert scan_config.parse_config(text) == {"skip-path": ["a b"], "skip-check": ["CKV_1,CKV_2"]}
+    assert scan_config.parse_config("skip-che: CKV_1\n") == {"skip-check": ["CKV_1"]}
+    assert scan_config.parse_config("check: CKV_1\n") == {"check": ["CKV_1"]}
+
+
+class OldServer(Box):
+    def __call__(self, tool, args, timeout=None):
+        if "skipped_paths" in args.get("sub_results", {}):
+            raise codemap.MapError("record_scan: sub_results names ['skipped_checks', "
+                                   "'skipped_paths']; a config record has only [...]")
+        return super().__call__(tool, args, timeout)
+
+
+def test_a_server_without_the_new_fields_still_records_with_them_in_the_note(repo):
+    _commit(repo, "infra/a.tf", "public = true\n", "a")
+    _commit(repo, ".checkov.yaml", CONFIG + "skip-check: CKV_T_9\n", "config")
+    box = OldServer()
+    scan_config.record(box, codemap.head(repo), scan_config.scan(repo, FakeCheckov(), 60), 10)
+    [rec] = box.records
+    assert "skipped_paths" not in rec["sub_results"] and len(rec["findings"]) == 1
+    assert "skipped paths: samples/fixtures" in rec["note"]
+    assert "skipped checks: CKV_T_9" in rec["note"]
+
+
+def test_this_repository_skips_its_scanner_samples():
+    root = Path(__file__).resolve().parents[2]
+    cfg = scan_config.repo_config(root)
+    assert cfg.skip_paths == ["cli/tests/fixtures"] and cfg.skipped_checks == []

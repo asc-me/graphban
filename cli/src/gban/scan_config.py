@@ -7,7 +7,15 @@ scanner id `checkov`, category `config`, with three sub-results: `settings`, `en
 
 What a run reads: `checkov -d <checkout>` limited to the infrastructure and container
 frameworks in `FRAMEWORKS`, once, with `node_modules` skipped (it describes the main
-checkout's install, not the scanned commit). Which files those are is checkov's own detection.
+checkout's install, not the scanned commit) and, beyond that, only what the scanned commit's own
+`.checkov.yaml` / `.checkov.yml` lists under `skip-path` (GRPH-3510). Nothing else is skipped by
+default. Which files those are is checkov's own detection.
+
+Only the scanned commit configures checkov: it is run with an empty home directory and without
+`CKV_CHECK` / `CKV_SKIP_CHECK`, so a `.checkov.yaml` of whoever runs the scan changes nothing.
+The record names every path the repository skips and every check it turns off (`skip-check`,
+`check`, `skip-framework` and inline `checkov:skip` comments). A config file that cannot be read
+is `incomplete`.
 checkov's `secrets` and package (SCA) frameworks are never run: secrets are the `secrets`
 category's, and SCA needs a vendor account.
 
@@ -39,13 +47,18 @@ never quoted.
 from __future__ import annotations
 
 import json
+import os
 import re
+import site
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
+
+from gban import codemap
 
 SCANNER_ID = "checkov"
 CATEGORY = "config"
@@ -57,6 +70,12 @@ FRAMEWORKS = (
     "serverless", "arm", "bicep", "ansible",
 )
 SKIP_PATHS = ("node_modules",)
+CONFIG_FILES = (".checkov.yaml", ".checkov.yml")
+#: The keys of a checkov config that skip files or turn checks off.
+_CONFIG_KEYS = ("skip-path", "skip-check", "check", "skip-framework")
+#: The most skipped paths or turned-off checks one record names; the server refuses more.
+MAX_DISCLOSED = 500
+_MAX_DISCLOSED_LEN = 500
 REPORT_NAME = "results_json.json"
 NOT_DECLARED = "not declared"
 DEFAULT_SEVERITY = "medium"
@@ -88,6 +107,161 @@ class Result:
     files_read: int | None = None
     note: str = ""
     version: str = ""
+    skipped_paths: list[str] = field(default_factory=list)  # the repository's own choice
+    skipped_checks: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RepoConfig:
+    skip_paths: list[str] = field(default_factory=list)
+    skipped_checks: list[str] = field(default_factory=list)
+
+
+def _scalar(text: str) -> str:
+    """One YAML scalar with its trailing comment removed. Raises Unreadable for anything this
+    reader does not understand: a value it might misread is worse than an incomplete run."""
+    text = text.strip()
+    if text[:1] in ("'", '"'):
+        quote = text[0]
+        m = re.fullmatch(rf"{quote}([^{quote}\\]*){quote}(\s+#.*)?", text)
+        if not m:
+            raise Unreadable("unsupported quoted value")
+        return m.group(1)
+    text = re.split(r"(?:^|\s)#", text, maxsplit=1)[0].strip()
+    if text[:1] in tuple("&*|>{}[]!%@`,") or ": " in text or text.endswith(":"):
+        raise Unreadable("unsupported value")
+    return "" if text in ("~", "null", "Null", "NULL") else text
+
+
+def _values(text: str) -> list[str]:
+    """The inline value of a key: a scalar, or a one-line `[a, b]` list."""
+    text = text.strip()
+    if not text.startswith("["):
+        one = _scalar(text)
+        return [one] if one else []
+    m = re.fullmatch(r"\[(.*)\](\s+#.*)?", text)
+    if not m:
+        raise Unreadable("unsupported list")
+    body = m.group(1).strip()
+    out, pos = [], 0
+    item = re.compile(r"""\s*("[^"\\]*"|'[^']*'|[^,\[\]{}"']+?)\s*(,|$)""")
+    while pos < len(body):
+        hit = item.match(body, pos)
+        if not hit:
+            raise Unreadable("unsupported list")
+        out.append(_scalar(hit.group(1)))
+        pos = hit.end()
+    return [v for v in out if v]
+
+
+def parse_config(text: str) -> dict[str, list[str]]:
+    """The `_CONFIG_KEYS` of one checkov config file (the CLI has no YAML library). Other keys
+    are passed over. Raises Unreadable for a file that is not a plain top-level mapping, or
+    whose value for one of those keys is not a scalar or a list of scalars."""
+    out: dict[str, list[str]] = {}
+    key: str | None = None  # the tracked key whose block list may follow
+    seen_key = inline = False
+    for line in text.lstrip("\ufeff").splitlines():
+        body = line.strip()
+        if not body or body.startswith("#"):
+            continue
+        if body == "---" and not seen_key:
+            continue
+        indented = line[0] in " \t"
+        if body == "-" or body.startswith("- "):
+            if not seen_key:
+                raise Unreadable("the file is not a mapping")
+            if key is not None:
+                if inline:
+                    raise Unreadable(f"{key} has both a value and a list")
+                value = _scalar(body[1:])
+                if value:
+                    out[key].append(value)
+            continue
+        if indented:
+            if key is not None:
+                raise Unreadable(f"unsupported value for {key}")
+            if not seen_key:
+                raise Unreadable("the file is not a mapping")
+            continue
+        m = re.fullmatch(r"""("[^"]*"|'[^']*'|[^\s:#\[\]{}"'?&*!|>%@`-][^:]*?|--[^:]*?)\s*:(\s.*)?""",
+                         body)
+        if not m:
+            raise Unreadable("the file is not a mapping")
+        name = m.group(1).strip("\"'").removeprefix("--")
+        if name == "<<":
+            raise Unreadable("merge keys are not supported")
+        # checkov accepts an unambiguous abbreviation of a long option as its key.
+        name = next((k for k in _CONFIG_KEYS if name == k or
+                     (len(name) >= 6 and k.startswith(name))), name)
+        seen_key, key = True, name if name in _CONFIG_KEYS else None
+        rest = (m.group(2) or "").strip()
+        inline = bool(rest) and not rest.startswith("#")
+        if key is not None:
+            if key in out:
+                raise Unreadable(f"{key} is given twice")
+            out[key] = _values(rest) if inline else []
+    return out
+
+
+def repo_config(root: Path) -> RepoConfig:
+    """What the scanned commit's own checkov config skips and turns off. checkov loads both
+    names when both are there, so both are read."""
+    cfg = RepoConfig()
+    for name in CONFIG_FILES:
+        path = root / name
+        if not os.path.lexists(path):
+            continue
+        try:
+            if not path.resolve().is_relative_to(root.resolve()):
+                raise Unreadable(f"{name} points outside the scanned commit")
+            values = parse_config(path.read_text(encoding="utf-8"))
+        except Unreadable as exc:
+            raise Unreadable(f"{name} cannot be read: {exc}") from exc
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise Unreadable(f"{name} cannot be read ({type(exc).__name__})") from exc
+        for p in values.get("skip-path", []):
+            if p.startswith("-"):
+                raise Unreadable(f"{name} cannot be read: a skip-path starts with '-'")
+            cfg.skip_paths.append(p)
+        checks = [c.strip() for v in values.get("skip-check", []) for c in v.split(",")]
+        cfg.skipped_checks += [c for c in checks if c]
+        only = [c.strip() for v in values.get("check", []) for c in v.split(",") if c.strip()]
+        if only:
+            cfg.skipped_checks.append(f"every check except {', '.join(only)}")
+        cfg.skipped_checks += [f"framework {f.strip()}" for v in values.get("skip-framework", [])
+                               for f in v.split(",") if f.strip()]
+    cfg.skip_paths = list(dict.fromkeys(cfg.skip_paths))
+    cfg.skipped_checks = list(dict.fromkeys(cfg.skipped_checks))
+    return cfg
+
+
+def _bounded(values: list[str]) -> list[str]:
+    values = [v[:_MAX_DISCLOSED_LEN] for v in values]
+    if len(values) <= MAX_DISCLOSED:
+        return values
+    return values[:MAX_DISCLOSED - 1] + [f"and {len(values) - MAX_DISCLOSED + 1} more"]
+
+
+@contextmanager
+def _isolated() -> Iterator[None]:
+    """An empty home for checkov, which reads `.checkov.yaml` from it, and none of the variables
+    that turn checks off. Where a launcher finds checkov under the real home, that is kept."""
+    saved = dict(os.environ)
+    real_home = Path.home()
+    with tempfile.TemporaryDirectory(prefix="gban-checkov-home-") as home:
+        try:
+            for var, rel in (("PYENV_ROOT", ".pyenv"), ("ASDF_DATA_DIR", ".asdf")):
+                if var not in os.environ and (real_home / rel).is_dir():
+                    os.environ[var] = str(real_home / rel)
+            os.environ.setdefault("PYTHONUSERBASE", site.getuserbase())
+            os.environ["HOME"] = os.environ["USERPROFILE"] = home
+            for var in ("CKV_CHECK", "CKV_SKIP_CHECK"):
+                os.environ.pop(var, None)
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
 
 
 def installed() -> bool:
@@ -190,6 +364,7 @@ def _checks(results: dict, key: str, i: int) -> list[dict]:
 class Parsed:
     failed: list[dict] = field(default_factory=list)
     ran: list[dict] = field(default_factory=list)  # passed, failed and skipped
+    skipped: list[dict] = field(default_factory=list)  # turned off by a comment in a file
     unparsed: list[str] = field(default_factory=list)
     resources: int = 0
 
@@ -214,8 +389,9 @@ def parse(data: object, root: Path | None = None) -> Parsed:
             raise Unreadable(f"checkov report {i} results is not an object")
         failed = _checks(results, "failed_checks", i)
         out.failed += failed
-        out.ran += _checks(results, "passed_checks", i) + failed + \
-            _checks(results, "skipped_checks", i)
+        skipped = _checks(results, "skipped_checks", i)
+        out.skipped += skipped
+        out.ran += _checks(results, "passed_checks", i) + failed + skipped
         errors = results.get("parsing_errors") or []
         if not isinstance(errors, list):
             raise Unreadable(f"checkov report {i} parsing_errors is not a list")
@@ -226,11 +402,11 @@ def parse(data: object, root: Path | None = None) -> Parsed:
     return out
 
 
-def _report(run: Runner, root: Path, timeout: int) -> object:
+def _report(run: Runner, root: Path, timeout: int, skip_paths: list[str]) -> object:
     with tempfile.TemporaryDirectory(prefix="gban-checkov-") as tmp:
         argv = [SCANNER_ID, "-d", str(root), "-o", "json", "--output-file-path", tmp,
                 "--soft-fail", "--skip-download", "--framework", *FRAMEWORKS]
-        for p in SKIP_PATHS:
+        for p in (*SKIP_PATHS, *skip_paths):
             argv += ["--skip-path", p]
         rc, _stdout, _stderr = run(argv, root, timeout)
         if rc != 0:
@@ -271,17 +447,29 @@ def scan(root: Path, run: Runner, timeout: int) -> Result:
     if not installed():
         return Result("tool_missing", note="checkov is not installed")
     try:
-        ver = version(run, root, timeout)
-        res = evaluate(parse(_report(run, root, timeout), root))
+        cfg = repo_config(root)
+    except Unreadable as exc:
+        return _incomplete(str(exc))
+    inline: list[str] = []
+    try:
+        with _isolated():
+            ver = version(run, root, timeout)
+            parsed = parse(_report(run, root, timeout, cfg.skip_paths), root)
+        inline = [f"{c['check_id']} (inline in {_rel(c['file_path'])})" for c in parsed.skipped]
+        res = evaluate(parsed)
+        res.version = ver
     except subprocess.TimeoutExpired:
-        return _incomplete(f"checkov timed out after {timeout}s")
+        res = _incomplete(f"checkov timed out after {timeout}s")
     except FileNotFoundError:
         return Result("tool_missing", note="checkov is not installed")
     except (Unreadable, _Failed) as exc:
-        return _incomplete(str(exc))
+        res = _incomplete(str(exc))
     except OSError as exc:
-        return _incomplete(f"checkov could not run ({type(exc).__name__})")
-    res.version = ver
+        res = _incomplete(f"checkov could not run ({type(exc).__name__})")
+    res.skipped_paths = _bounded(cfg.skip_paths)
+    res.skipped_checks = _bounded(list(dict.fromkeys(cfg.skipped_checks + inline)))
+    if res.status == "not_applicable" and res.skipped_paths:
+        res.note += f"; skipped by the repository: {', '.join(res.skipped_paths)}"
     return res
 
 
@@ -294,10 +482,21 @@ def record(call, sha: str, result: Result, timeout: float) -> dict:
             "result": result.status, "note": result.note}
     if result.version:
         args["scanner_version"] = result.version
+    disclosed = {k: v for k, v in (("skipped_paths", result.skipped_paths),
+                                   ("skipped_checks", result.skipped_checks)) if v}
     if result.status != "tool_missing":
         subs: dict = dict(result.sub_results)
         if result.files_read is not None:
             subs["files_read"] = result.files_read
-        args["sub_results"] = subs
+        args["sub_results"] = {**subs, **disclosed}
         args["findings"] = result.findings
+    try:
+        return call("record_scan", args, timeout=timeout)
+    except codemap.MapError as exc:
+        if not disclosed or "sub_results names" not in str(exc):
+            raise
+    # A server from before these fields: the record still says what was left out, in its note.
+    args["sub_results"] = subs
+    args["note"] = "; ".join([result.note] + [
+        f"{k.replace('_', ' ')}: {', '.join(v)}" for k, v in disclosed.items()])
     return call("record_scan", args, timeout=timeout)
