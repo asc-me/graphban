@@ -452,6 +452,7 @@ def test_tests_only_touches_backend(repo, fakes):
 
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml",
                                   ".github/workflows/stale-base.yml",
+                                  ".github/workflows/group-trial.yml",
                                   ".github/workflows/release-fleet.yml",
                                   ".github/workflows/release-cli.yml", "scripts/foo.py",
                                   "docs/guide.md", "AGENTS.md",

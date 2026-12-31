@@ -189,10 +189,18 @@ def depends_on_keys(db: Session, items: list[Item]) -> dict[str, list[str]]:
     ids = list(out)
     rows = list(db.scalars(select(Link).where(Link.type == "dependency", Link.a.in_(ids))))
     far_ids = {link.b for link in rows}
-    far = {item.id: item for item in db.scalars(select(Item).where(Item.id.in_(far_ids)))} if far_ids else {}
+    # Only the columns the rendered key needs. Loading the far Item would pull evidence
+    # onto a one-row search page (test_one_row_costs_one_row).
+    far: dict[str, str] = {}
+    if far_ids:
+        from app.tagging import render
+        for item_id, number, tag in db.execute(
+                select(Item.id, Item.number, Project.tag)
+                .join(Project, Project.id == Item.project_id)
+                .where(Item.id.in_(far_ids))):
+            far[item_id] = render(tag, "item", number)
     for link in rows:
-        other = far.get(link.b)
-        out[link.a].append(other.key if other is not None else link.b)
+        out[link.a].append(far.get(link.b, link.b))
     for key in out:
         out[key] = sorted(set(out[key]))
     return out

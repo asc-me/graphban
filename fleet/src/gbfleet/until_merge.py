@@ -3906,6 +3906,24 @@ GROUP_TRIAL_WORKFLOW = "group-trial.yml"
 #: How many in-progress runs one spare-runner read may open for queued jobs.
 _TRIAL_JOB_READ_CAP = 8
 
+#: Suites run on runners labelled graphban-ci (docs/ci-runners.md). A full trial fans
+#: out to about 15 jobs; 12 idle graphban-ci runners is the minimum that can take that
+#: wave without treating one leftover ledger runner as spare capacity.
+TRIAL_RUNNER_LABEL = "graphban-ci"
+TRIAL_MIN_IDLE_RUNNERS = 12
+
+#: A normal full CI run has taken 51–57 minutes; 90 minutes covers that plus queueing.
+TRIAL_TIMEOUT_SECONDS = 5400.0
+
+#: How often the verifier asks GitHub whether the trial run has finished.
+TRIAL_POLL_SECONDS = 60.0
+
+#: How often the verifier re-reads queued jobs while a trial is in flight.
+TRIAL_WAIT_CHECK_SECONDS = 120.0
+
+#: Attempts per base-and-heads set before the group is given up.
+TRIAL_MAX_ATTEMPTS = 2
+
 #: In-flight trial threads, keyed by repository. The cycle never joins them.
 _TRIAL_RUNNING: dict[str, threading.Thread] = {}
 _TRIAL_LOCK = threading.Lock()
@@ -3928,16 +3946,20 @@ def load_group_trial(path: Path) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"cycles": 0, "main_moved": 0, "results": [], "ungrouped": {},
-                "truncated": False, "report": None, "tested": []}
+                "truncated": False, "report": None, "tested": [], "attempts": {},
+                "given_up": []}
     if not isinstance(data, dict):
         return {"cycles": 0, "main_moved": 0, "results": [], "ungrouped": {},
-                "truncated": False, "report": None, "tested": []}
+                "truncated": False, "report": None, "tested": [], "attempts": {},
+                "given_up": []}
     data.setdefault("cycles", 0)
     data.setdefault("main_moved", 0)
     data.setdefault("results", [])
     data.setdefault("ungrouped", {})
     data.setdefault("truncated", False)
     data.setdefault("tested", [])
+    data.setdefault("attempts", {})
+    data.setdefault("given_up", [])
     return data
 
 
@@ -3975,11 +3997,12 @@ def _origin_slug(repo: Path | str) -> str:
     return ""
 
 
-def queued_job_count(repo: Path | str) -> int | None:
+def queued_job_count(repo: Path | str, *, exclude_run_id: str = "") -> int | None:
     """Queued Actions jobs, including jobs still queued inside an in-progress run.
 
     `gh run list --status queued` misses that second case. None when the count cannot
-    be read, or when more in-progress runs exist than one cycle may open."""
+    be read, or when more in-progress runs exist than one cycle may open.
+    `exclude_run_id` leaves the trial's own run out while it is in flight."""
     slug = _origin_slug(repo)
     if not slug:
         return None
@@ -3991,6 +4014,9 @@ def queued_job_count(repo: Path | str) -> int | None:
     r_runs = running.get("workflow_runs")
     if not isinstance(q_runs, list) or not isinstance(r_runs, list):
         return None
+    skip = str(exclude_run_id or "")
+    q_runs = [run for run in q_runs if not (isinstance(run, dict) and str(run.get("id") or "") == skip)]
+    r_runs = [run for run in r_runs if not (isinstance(run, dict) and str(run.get("id") or "") == skip)]
     if len(r_runs) > _TRIAL_JOB_READ_CAP or len(q_runs) > _TRIAL_JOB_READ_CAP:
         return None
     count = 0
@@ -4029,8 +4055,19 @@ def _runner_payload(repo: Path | str, slug: str) -> dict | None:
     return None
 
 
+def _runner_has_label(runner: dict, label: str) -> bool:
+    labels = runner.get("labels")
+    if not isinstance(labels, list):
+        return False
+    for entry in labels:
+        name = entry.get("name") if isinstance(entry, dict) else entry
+        if str(name or "") == label:
+            return True
+    return False
+
+
 def idle_online_runners(repo: Path | str) -> int | None:
-    """Online runners that are not busy. None when the pool cannot be read."""
+    """Idle online runners that carry the suite label. None when the pool cannot be read."""
     slug = _origin_slug(repo)
     if not slug:
         return None
@@ -4041,14 +4078,15 @@ def idle_online_runners(repo: Path | str) -> int | None:
     for runner in payload["runners"]:
         if not isinstance(runner, dict):
             return None
-        if str(runner.get("status") or "") == "online" and runner.get("busy") is False:
+        if (str(runner.get("status") or "") == "online" and runner.get("busy") is False
+                and _runner_has_label(runner, TRIAL_RUNNER_LABEL)):
             idle += 1
     return idle
 
 
-def required_check_waiting(repo: Path | str) -> bool | None:
+def required_check_waiting(repo: Path | str, *, exclude_run_id: str = "") -> bool | None:
     """True when a required job is queued, False when none is, None when unread."""
-    queued = queued_job_count(repo)
+    queued = queued_job_count(repo, exclude_run_id=exclude_run_id)
     if queued is None:
         return None
     return queued > 0
@@ -4062,14 +4100,25 @@ def _git_out(repo: Path | str, *args: str) -> str:
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
+def _signed_off_head(row: dict) -> str:
+    for key in ("head_commit", "head", "commit"):
+        value = str(row.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
 def _row_head(repo: Path | str, row: dict) -> str:
+    """The pushed origin head, and only when it is the head that was signed off."""
     branch = str(row.get("branch") or "").strip()
-    if not branch:
+    signed = _signed_off_head(row)
+    if not branch or not signed:
         return ""
-    for ref in (branch, f"origin/{branch}", f"refs/heads/{branch}"):
-        sha = _git_out(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
-        if sha:
-            return sha
+    sha = _git_out(repo, "rev-parse", "--verify", "--quiet", f"origin/{branch}^{{commit}}")
+    if not sha:
+        return ""
+    if sha == signed or sha.startswith(signed) or signed.startswith(sha):
+        return sha
     return ""
 
 
@@ -4159,16 +4208,30 @@ def _map_trial_conclusion(conclusion: str) -> bool | None:
     return None
 
 
-def _suite_verify(repo: Path | str, timeout: float = 1800.0, *,
-                  poll: float = 15.0, sleep=time.sleep):
+def _parse_gh_time(value) -> float | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        from datetime import datetime
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def _suite_verify(repo: Path | str, timeout: float = TRIAL_TIMEOUT_SECONDS, *,
+                  poll: float = TRIAL_POLL_SECONDS, sleep=time.sleep):
     """Dispatch `group-trial.yml` for the replayed group. Never runs a suite here.
 
     The workflow merges `base_sha` and `heads` on the runner and calls `ci.yml`.
     Passed is True, failed is False, and cancelled, timed out, or unread is None.
-    If a required job starts waiting while the run is in flight, the run is cancelled."""
+    If a required job starts waiting while the run is in flight, the run is cancelled.
+    The trial's own queued jobs are not treated as required work."""
     root = Path(repo)
     state = {"conclusion": "", "run_id": "", "cancelled_for_required": False,
-             "base_sha": "", "heads": ()}
+             "base_sha": "", "heads": (), "queue_seconds": None, "run_seconds": None}
 
     def verify(commit: str):
         members = _replay_members(root, commit)
@@ -4193,6 +4256,7 @@ def _suite_verify(repo: Path | str, timeout: float = 1800.0, *,
         deadline = time.monotonic() + timeout
         run_id = ""
         last_wait_check = 0.0
+        wait_every = TRIAL_WAIT_CHECK_SECONDS if poll >= 1.0 else max(poll, 0.0)
         while time.monotonic() < deadline:
             if not run_id:
                 listed = _gh_json(
@@ -4206,21 +4270,28 @@ def _suite_verify(repo: Path | str, timeout: float = 1800.0, *,
                             break
             if run_id:
                 now_mono = time.monotonic()
-                # Queued-job reads are several GitHub calls; do not spend them every poll.
-                if now_mono - last_wait_check >= max(poll, 30.0) or last_wait_check == 0.0:
+                if last_wait_check == 0.0 or now_mono - last_wait_check >= wait_every:
                     last_wait_check = now_mono
-                    waiting = required_check_waiting(root)
+                    waiting = required_check_waiting(root, exclude_run_id=run_id)
                     if waiting is True:
                         propose._gh(root, "run", "cancel", run_id, timeout=15.0)
                         state["cancelled_for_required"] = True
                         state["conclusion"] = "cancelled"
                         return None
                 viewed = _gh_json(root, "run", "view", run_id, "--json",
-                                  "status,conclusion")
-                if isinstance(viewed, dict) and str(viewed.get("status") or "") == "completed":
-                    conclusion = str(viewed.get("conclusion") or "")
-                    state["conclusion"] = conclusion or "unread"
-                    return _map_trial_conclusion(conclusion)
+                                  "status,conclusion,createdAt,startedAt,updatedAt")
+                if isinstance(viewed, dict):
+                    created = _parse_gh_time(viewed.get("createdAt"))
+                    started = _parse_gh_time(viewed.get("startedAt"))
+                    updated = _parse_gh_time(viewed.get("updatedAt"))
+                    if created is not None and started is not None:
+                        state["queue_seconds"] = max(0.0, started - created)
+                    if started is not None and updated is not None:
+                        state["run_seconds"] = max(0.0, updated - started)
+                    if str(viewed.get("status") or "") == "completed":
+                        conclusion = str(viewed.get("conclusion") or "")
+                        state["conclusion"] = conclusion or "unread"
+                        return _map_trial_conclusion(conclusion)
             sleep(poll)
         if run_id:
             propose._gh(root, "run", "cancel", run_id, timeout=15.0)
@@ -4321,16 +4392,19 @@ def trial_cycle(
     planned = list(plan.get("groups") or []) + list(plan.get("shared_groups") or [])
     report["groups"] = [[m.item for m in g] for g in planned]
     tested = set(stored.get("tested") or [])
-    groups = [g for g in planned if _tested_key(base, [m.head for m in g]) not in tested]
+    attempts = dict(stored.get("attempts") or {})
+    given_up = set(stored.get("given_up") or [])
+    groups = []
+    for planned_group in planned:
+        group_key = _tested_key(base, [m.head for m in planned_group])
+        if group_key in tested or group_key in given_up:
+            continue
+        if int(attempts.get(group_key) or 0) >= TRIAL_MAX_ATTEMPTS:
+            given_up.add(group_key)
+            continue
+        groups.append(planned_group)
+    stored["given_up"] = sorted(given_up)
 
-    waiting = required_check_waiting(repo) if required_waiting is None else required_waiting
-    if free_runners is None:
-        runners = idle_online_runners(repo)
-    else:
-        runners = free_runners
-    may = scheduler.trial_may_start(
-        required_waiting=waiting, free_runners=runners if runners is not None else 0,
-        required_demand=0, max_runs=1)
     key = str(Path(repo).resolve())
     with _TRIAL_LOCK:
         live = _TRIAL_RUNNING.get(key)
@@ -4339,10 +4413,36 @@ def trial_cycle(
         report["skipped"] = "already running"
         save_group_trial(path, stored)
         return report
-    if not groups or may < 1:
-        if not groups:
-            report["skipped"] = "already tested" if planned else "no group"
-        elif waiting is not False:
+    if not groups:
+        if planned and all(_tested_key(base, [m.head for m in g]) in tested for g in planned):
+            report["skipped"] = "already tested"
+        elif planned and any(
+                _tested_key(base, [m.head for m in g]) in given_up
+                or int(attempts.get(_tested_key(base, [m.head for m in g])) or 0) >= TRIAL_MAX_ATTEMPTS
+                for g in planned):
+            report["skipped"] = "given up"
+        else:
+            report["skipped"] = "no group"
+        stored["report"] = scheduler.trial_report(
+            stored.get("results") or [], plan,
+            shared=[[m.item for m in g] for g in (plan.get("shared_groups") or [])],
+            main_moved=int(stored.get("main_moved") or 0),
+            cycles=int(stored.get("cycles") or 0))
+        save_group_trial(path, stored)
+        return report
+
+    # Spare-runner reads cost several GitHub calls; spend them only when a group exists.
+    waiting = required_check_waiting(repo) if required_waiting is None else required_waiting
+    if free_runners is None:
+        runners = idle_online_runners(repo)
+    else:
+        runners = free_runners
+    spare = runners if isinstance(runners, int) and runners >= TRIAL_MIN_IDLE_RUNNERS else 0
+    may = scheduler.trial_may_start(
+        required_waiting=waiting, free_runners=spare if runners is not None else 0,
+        required_demand=0, max_runs=1)
+    if may < 1:
+        if waiting is not False:
             report["skipped"] = "required check waiting"
         elif runners is None:
             report["skipped"] = "runners unread"
@@ -4364,8 +4464,8 @@ def trial_cycle(
     def read_head(item: str) -> str:
         for row in read["rows"]:
             if str(row.get("id") or "") == item:
-                return _row_head(repo, row) or heads.get(item, "")
-        return heads.get(item, "")
+                return _row_head(repo, row)
+        return ""
 
     def run() -> None:
         try:
@@ -4377,11 +4477,24 @@ def trial_cycle(
             if out.get("outcome") == "stale" and "main" in (out.get("moved") or []):
                 stored["main_moved"] = int(stored.get("main_moved") or 0) + 1
             checker_state = getattr(checker, "state", None)
-            if isinstance(checker_state, dict) and checker_state.get("cancelled_for_required"):
-                out["cancelled_for_required"] = True
-                stored["cancelled_for_required"] = int(stored.get("cancelled_for_required") or 0) + 1
+            group_key = _tested_key(base, [m.head for m in group])
+            if isinstance(checker_state, dict):
+                if checker_state.get("cancelled_for_required"):
+                    out["cancelled_for_required"] = True
+                    stored["cancelled_for_required"] = int(stored.get("cancelled_for_required") or 0) + 1
+                if checker_state.get("queue_seconds") is not None:
+                    out["queue_seconds"] = checker_state["queue_seconds"]
+                if checker_state.get("run_seconds") is not None:
+                    out["run_seconds"] = checker_state["run_seconds"]
+            stored.setdefault("attempts", {})
+            stored["attempts"][group_key] = int(stored["attempts"].get(group_key) or 0) + 1
             if out.get("outcome") in {"passed", "failed"}:
-                stored.setdefault("tested", []).append(_tested_key(base, [m.head for m in group]))
+                stored.setdefault("tested", []).append(group_key)
+            elif stored["attempts"][group_key] >= TRIAL_MAX_ATTEMPTS:
+                stored.setdefault("given_up", [])
+                if group_key not in stored["given_up"]:
+                    stored["given_up"].append(group_key)
+                out["given_up"] = True
             stored.setdefault("results", []).append(out)
             stored["report"] = scheduler.trial_report(
                 stored.get("results") or [], plan, shared=shared,

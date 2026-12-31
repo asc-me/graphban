@@ -1053,6 +1053,7 @@ def _pr(repo, name, files, base="HEAD"):
     _g(repo, "add", "-A")
     _g(repo, "commit", "-q", "-m", name)
     sha = _g(repo, "rev-parse", "HEAD")
+    _g(repo, "update-ref", f"refs/remotes/origin/{name}", sha)
     _g(repo, "checkout", "-q", here)
     return sha
 
@@ -1378,8 +1379,15 @@ def test_scope_read_leaves_out_a_merged_or_closed_pr():
     assert [r["id"] for r in um.signed_off_scope_rows(p, "P1", None)] == ["A"]
 
 
-def _trial_row(item, branch, paths):
-    return _row(item, branch=branch, touchpoints=list(paths), prd_id="P1", depends_on=[])
+def _trial_row(item, branch, paths, head=""):
+    row = _row(item, branch=branch, touchpoints=list(paths), prd_id="P1", depends_on=[])
+    if head:
+        row["head_commit"] = head
+    return row
+
+
+def _spare():
+    return 12
 
 
 @pytest.fixture
@@ -1391,15 +1399,15 @@ def test_a_cycle_with_two_signed_off_prs_starts_one_group(git_repo, tmp_path, tr
     from gbfleet import until_merge as um
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
-    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
-    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
-    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
-            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
     p = _Planner(rows)
     ran = []
     got = um.trial_cycle(
         p, repo, base, prd="P1", state=tmp_path, rows=None,
-        required_waiting=False, free_runners=1, background=False,
+        required_waiting=False, free_runners=_spare(), background=False,
         verify=lambda c: ran.append(c) or True)
     assert got["started"] == 1 and got["groups"] == [["GRPH-1", "GRPH-2"]]
     assert ran and got["calls"] == 1
@@ -1415,10 +1423,10 @@ def test_a_cycle_with_a_required_check_waiting_starts_none(git_repo, tmp_path, t
     from gbfleet import until_merge as um
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
-    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
-    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
-    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
-            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
     ran = []
     got = um.trial_cycle(
         _Planner(rows), repo, base, prd="P1", state=tmp_path,
@@ -1464,10 +1472,10 @@ def test_a_hanging_trial_does_not_block_the_cycle(git_repo, tmp_path, trial_on):
     from gbfleet import until_merge as um
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
-    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
-    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
-    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
-            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
 
     def hang(_commit):
         time.sleep(30)
@@ -1476,7 +1484,7 @@ def test_a_hanging_trial_does_not_block_the_cycle(git_repo, tmp_path, trial_on):
     began = time.monotonic()
     got = um.trial_cycle(
         _Planner(rows), repo, base, prd="P1", state=tmp_path,
-        required_waiting=False, free_runners=1, background=True, verify=hang)
+        required_waiting=False, free_runners=_spare(), background=True, verify=hang)
     elapsed = time.monotonic() - began
     assert got["started"] == 1 and elapsed < 2
 
@@ -1485,17 +1493,17 @@ def test_a_trial_fault_does_not_raise_into_the_drain(git_repo, tmp_path, trial_o
     from gbfleet import until_merge as um
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
-    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
-    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
-    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
-            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
 
     def boom(_commit):
         raise RuntimeError("suite hung")
 
     got = um.trial_cycle_safe(
         _Planner(rows), repo, base, prd="P1", state=tmp_path,
-        required_waiting=False, free_runners=1, background=False, verify=boom)
+        required_waiting=False, free_runners=_spare(), background=False, verify=boom)
     # evaluate_group lets verify raise; trial_cycle_safe must swallow it.
     assert got["skipped"] in ("error", "") or got["started"] in (0, 1)
     stored = um.load_group_trial(um.group_trial_path(repo, tmp_path))
@@ -1508,7 +1516,7 @@ def test_the_trial_is_off_until_a_person_turns_it_on(git_repo, tmp_path, monkeyp
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
     got = um.trial_cycle(_Planner([]), repo, base, prd="P1", state=tmp_path,
-                         required_waiting=False, free_runners=1, background=False,
+                         required_waiting=False, free_runners=_spare(), background=False,
                          verify=lambda c: True)
     assert got["skipped"] == "off" and got["started"] == 0
     assert um.group_trial_enabled() is False
@@ -1519,14 +1527,14 @@ def test_origin_main_as_base_is_resolved_before_the_suite(git_repo, tmp_path, tr
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
     _g(repo, "update-ref", "refs/remotes/origin/main", base)
-    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
-    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
-    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
-            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
     ran = []
     got = um.trial_cycle(
         _Planner(rows), repo, "origin/main", prd="P1", state=tmp_path,
-        required_waiting=False, free_runners=1, background=False,
+        required_waiting=False, free_runners=_spare(), background=False,
         verify=lambda c: ran.append(c) or True)
     assert got["started"] == 1 and ran
     stored = um.load_group_trial(um.group_trial_path(repo, tmp_path))
@@ -1538,18 +1546,18 @@ def test_the_same_base_and_heads_are_tested_once(git_repo, tmp_path, trial_on):
     from gbfleet import until_merge as um
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
-    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
-    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
-    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
-            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
     ran = []
     first = um.trial_cycle(
         _Planner(rows), repo, base, prd="P1", state=tmp_path,
-        required_waiting=False, free_runners=1, background=False,
+        required_waiting=False, free_runners=_spare(), background=False,
         verify=lambda c: ran.append(c) or True)
     second = um.trial_cycle(
         _Planner(rows), repo, base, prd="P1", state=tmp_path,
-        required_waiting=False, free_runners=1, background=False,
+        required_waiting=False, free_runners=_spare(), background=False,
         verify=lambda c: ran.append(c) or True)
     assert first["started"] == 1 and second["started"] == 0
     assert second["skipped"] == "already tested"
@@ -1560,14 +1568,14 @@ def test_unknown_dependencies_are_excluded(git_repo, tmp_path, trial_on):
     from gbfleet import until_merge as um
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
-    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
-    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
-    rows = [_row("GRPH-1", branch="pr/one", prd_id="P1"),
-            _row("GRPH-2", branch="pr/two", prd_id="P1")]
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_row("GRPH-1", branch="pr/one", prd_id="P1", head_commit=h1),
+            _row("GRPH-2", branch="pr/two", prd_id="P1", head_commit=h2)]
     ran = []
     got = um.trial_cycle(
         _Planner(rows), repo, base, prd="P1", state=tmp_path,
-        required_waiting=False, free_runners=1, background=False,
+        required_waiting=False, free_runners=_spare(), background=False,
         verify=lambda c: ran.append(c) or True)
     assert got["started"] == 0 and ran == []
     assert set(got["ungrouped"].values()) == {"dependencies unknown"}
@@ -1577,13 +1585,13 @@ def test_paths_come_from_the_diff_not_declared_touchpoints(git_repo, tmp_path, t
     from gbfleet import until_merge as um
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
-    _pr(repo, "pr/one", {"shared.txt": "1\n"}, base=base)
-    _pr(repo, "pr/two", {"shared.txt": "2\n"}, base=base)
-    rows = [_trial_row("GRPH-1", "pr/one", ["declared-a.txt"]),
-            _trial_row("GRPH-2", "pr/two", ["declared-b.txt"])]
+    h1 = _pr(repo, "pr/one", {"shared.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"shared.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["declared-a.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["declared-b.txt"], h2)]
     got = um.trial_cycle(
         _Planner(rows), repo, base, prd="P1", state=tmp_path,
-        required_waiting=True, free_runners=1, background=False,
+        required_waiting=True, free_runners=_spare(), background=False,
         verify=lambda c: True)
     # Shared file from the diff: grouped apart, and a conflict leaves them ungrouped.
     assert got["started"] == 0
@@ -1595,10 +1603,10 @@ def test_unread_runners_start_nothing(git_repo, tmp_path, trial_on, monkeypatch)
     from gbfleet import until_merge as um
     repo = git_repo
     base = _g(repo, "rev-parse", "HEAD")
-    _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
-    _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
-    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"]),
-            _trial_row("GRPH-2", "pr/two", ["two.txt"])]
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
     monkeypatch.setattr(um, "idle_online_runners", lambda repo: None)
     ran = []
     got = um.trial_cycle(
@@ -1628,7 +1636,7 @@ def test_queued_jobs_inside_an_in_progress_run_are_counted(git_repo, monkeypatch
         elif "/runs/9/jobs" in cmd:
             done.stdout = '{"jobs":[{"status":"queued"},{"status":"in_progress"}]}'
         elif "actions/runners" in cmd:
-            done.stdout = '{"runners":[{"status":"online","busy":false}]}'
+            done.stdout = '{"runners":[{"status":"online","busy":false,"labels":[{"name":"graphban-ledger"}]},{"status":"online","busy":false,"labels":[{"name":"graphban-ci"}]}]}'
         return done
 
     monkeypatch.setattr(propose, "_gh", fake_gh)
@@ -1774,3 +1782,189 @@ def test_the_real_verifier_cancels_when_required_work_starts_waiting(git_repo, m
     assert cancelled == ["7"]
     assert verify.state["cancelled_for_required"] is True
     assert verify.state["conclusion"] == "cancelled"
+
+
+def test_a_trial_does_not_cancel_itself_for_its_own_queued_jobs(
+        git_repo, tmp_path, trial_on, monkeypatch):
+    """The trial's own queued suites are not required work waiting for a runner."""
+    from gbfleet import until_merge as um
+    from gbfleet import propose
+    repo = git_repo
+    _g(repo, "remote", "add", "origin", "https://github.com/asc-me/graphban.git")
+    _g(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    base = _g(repo, "rev-parse", "HEAD")
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
+    dispatched = {"nonce": "", "on": False}
+    cancelled = []
+
+    def fake_gh(repo, *args, timeout=8.0):
+        class Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        done = Done()
+        if args[:2] == ("workflow", "run"):
+            dispatched["on"] = True
+            for part in args:
+                if str(part).startswith("nonce="):
+                    dispatched["nonce"] = str(part).split("=", 1)[1]
+            return done
+        if args[:2] == ("run", "list"):
+            done.stdout = (
+                '[{"databaseId": 44, "displayTitle": "group-trial %s",'
+                ' "status": "in_progress"}]' % dispatched["nonce"])
+            return done
+        if args[:2] == ("run", "view"):
+            done.stdout = (
+                '{"status":"completed","conclusion":"success",'
+                '"createdAt":"2026-12-31T00:00:00Z",'
+                '"startedAt":"2026-12-31T00:02:00Z",'
+                '"updatedAt":"2026-12-31T00:50:00Z"}')
+            return done
+        if args[:2] == ("run", "cancel"):
+            cancelled.append(args[2] if len(args) > 2 else "")
+            return done
+        cmd = " ".join(str(a) for a in args)
+        if "status=queued" in cmd:
+            done.stdout = '{"workflow_runs":[]}'
+        elif "status=in_progress" in cmd:
+            if dispatched["on"]:
+                done.stdout = '{"workflow_runs":[{"id": 44}]}'
+            else:
+                done.stdout = '{"workflow_runs":[]}'
+        elif "/runs/44/jobs" in cmd:
+            done.stdout = '{"jobs":[{"status":"queued"},{"status":"queued"}]}'
+        elif "actions/runners" in cmd:
+            done.stdout = '{"runners":[]}'
+        else:
+            done.stdout = "{}"
+        return done
+
+    monkeypatch.setattr(propose, "_gh", fake_gh)
+    verify = um._suite_verify(repo, timeout=2.0, poll=0.0, sleep=lambda s: None)
+    got = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=None, free_runners=_spare(), background=False,
+        verify=verify)
+    stored = um.load_group_trial(um.group_trial_path(repo, tmp_path))
+    assert cancelled == []
+    assert got["started"] == 1
+    assert stored["results"] and stored["results"][0]["outcome"] == "passed"
+    assert stored.get("cancelled_for_required", 0) == 0
+    assert stored["results"][0].get("queue_seconds") == 120.0
+    assert stored["results"][0].get("run_seconds") == 2880.0
+
+
+def test_an_unfinished_group_is_given_up_after_two_attempts(git_repo, tmp_path, trial_on):
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
+    ran = []
+
+    def unread(_commit):
+        ran.append(_commit)
+        return None
+
+    first = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=False, free_runners=_spare(), background=False, verify=unread)
+    second = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=False, free_runners=_spare(), background=False, verify=unread)
+    third = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=False, free_runners=_spare(), background=False, verify=unread)
+    stored = um.load_group_trial(um.group_trial_path(repo, tmp_path))
+    assert first["started"] == 1 and second["started"] == 1
+    assert third["started"] == 0 and third["skipped"] == "given up"
+    assert len(ran) == 2
+    assert stored["given_up"]
+    assert stored["results"][-1].get("given_up") is True
+
+
+def test_row_head_uses_the_pushed_signed_off_origin_head(git_repo):
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    signed = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    here = _g(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _g(repo, "checkout", "-q", "pr/one")
+    (repo / "one.txt").write_text("local\n")
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "-q", "-m", "local only")
+    local = _g(repo, "rev-parse", "HEAD")
+    _g(repo, "checkout", "-q", here)
+    row = _trial_row("GRPH-1", "pr/one", ["one.txt"], signed)
+    assert local != signed
+    assert um._row_head(repo, row) == signed
+    _g(repo, "update-ref", "refs/remotes/origin/pr/one", local)
+    assert um._row_head(repo, row) == ""
+
+
+def test_fewer_than_twelve_idle_ci_runners_start_nothing(git_repo, tmp_path, trial_on):
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
+    ran = []
+    got = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=False, free_runners=11, background=False,
+        verify=lambda c: ran.append(c) or True)
+    assert got["started"] == 0 and ran == []
+    assert got["skipped"] == "no spare runner"
+
+
+def test_queue_and_runners_are_not_read_when_there_is_no_group(
+        git_repo, tmp_path, trial_on, monkeypatch):
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    seen = []
+    monkeypatch.setattr(um, "required_check_waiting",
+                        lambda *a, **k: seen.append("wait") or False)
+    monkeypatch.setattr(um, "idle_online_runners",
+                        lambda *a, **k: seen.append("idle") or 12)
+    got = um.trial_cycle(
+        _Planner([]), repo, base, prd="P1", state=tmp_path,
+        background=False, verify=lambda c: True)
+    assert got["started"] == 0 and got["skipped"] == "no group"
+    assert seen == []
+
+
+def test_queued_job_count_leaves_out_the_trial_run(git_repo, monkeypatch):
+    from gbfleet import until_merge as um
+    from gbfleet import propose
+    repo = git_repo
+    _g(repo, "remote", "add", "origin", "https://github.com/asc-me/graphban.git")
+
+    def fake_gh(repo, *args, timeout=8.0):
+        cmd = " ".join(args)
+        class Done:
+            returncode = 0
+            stdout = "[]"
+        done = Done()
+        if "status=queued" in cmd:
+            done.stdout = '{"workflow_runs":[]}'
+        elif "status=in_progress" in cmd:
+            done.stdout = '{"workflow_runs":[{"id": 44}]}'
+        elif "/runs/44/jobs" in cmd:
+            done.stdout = '{"jobs":[{"status":"queued"},{"status":"queued"}]}'
+        else:
+            done.stdout = "{}"
+        return done
+
+    monkeypatch.setattr(propose, "_gh", fake_gh)
+    assert um.queued_job_count(repo) == 2
+    assert um.queued_job_count(repo, exclude_run_id="44") == 0
+    assert um.required_check_waiting(repo, exclude_run_id="44") is False

@@ -1732,11 +1732,49 @@ def test_group_trial_calls_ci_and_does_not_copy_the_suites():
     gate = yaml.safe_dump(ci["jobs"]["ci"])
     assert "inputs.trial" in gate
     assert "attest_ci.py" in gate
+    assert "result" in jobs
+    assert "attest_ci" not in yaml.safe_dump(jobs["result"])
 
 
 def test_a_trial_run_does_not_share_main_concurrency():
     group = _workflow()["concurrency"]["group"]
     assert "inputs.trial" in group and "trial-" in group
+    trial = yaml.safe_load((REPO / ".github" / "workflows" / "group-trial.yml").read_text())
+    assert "inputs.nonce" in trial["concurrency"]["group"]
+    assert trial["concurrency"]["cancel-in-progress"] is False
+
+
+def test_required_ci_checkout_is_unchanged_outside_a_trial():
+    """Empty checkout_sha leaves actions/checkout on its default ref, as today."""
+    text = (REPO / ".github" / "workflows" / "ci.yml").read_text()
+    assert "inputs.checkout_sha || github.sha" not in text
+    ci = _workflow()
+    skip = {"fleet-shadow", "security-scans"}
+    for name, job in ci["jobs"].items():
+        if name in skip:
+            continue
+        for step in job.get("steps") or []:
+            uses = str(step.get("uses") or "")
+            if not uses.startswith("actions/checkout"):
+                continue
+            ref = (step.get("with") or {}).get("ref")
+            assert ref == "${{ inputs.checkout_sha }}", (name, ref)
+    shadow = next(s for s in ci["jobs"]["fleet-shadow"]["steps"]
+                  if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert "ref" not in (shadow.get("with") or {})
+    scans = next(s for s in ci["jobs"]["security-scans"]["steps"]
+                 if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert scans["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+
+
+def test_group_trial_gives_write_only_to_merge_and_cleanup():
+    trial = yaml.safe_load((REPO / ".github" / "workflows" / "group-trial.yml").read_text())
+    assert trial["permissions"]["contents"] == "read"
+    jobs = trial["jobs"]
+    assert jobs["merge"]["permissions"]["contents"] == "write"
+    assert jobs["cleanup"]["permissions"]["contents"] == "write"
+    assert jobs["suites"]["permissions"]["contents"] == "read"
+    assert jobs["result"]["permissions"]["contents"] == "read"
 
 
 @pytest.mark.parametrize("err, code", [(_NO_ACCESS, 0), ("No journal files were opened.\n", 1)])

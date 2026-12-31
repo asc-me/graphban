@@ -38,8 +38,8 @@ on:
 #
 # `security-scans` keeps its own job-level group; this one sits above it.
 concurrency:
-  group: ci-${{ inputs.trial && format('trial-{0}', inputs.checkout_sha) || (github.event_name == 'pull_request' && format('pr-{0}', github.head_ref) || github.ref == 'refs/heads/main' && 'ci-main' || format('{0}-{1}', github.ref, github.sha)) }}
-  cancel-in-progress: ${{ inputs.trial != true && github.event_name == 'pull_request' }}
+  group: ci-${{ inputs.trial == true && format('trial-{0}', inputs.checkout_sha) || github.event_name == 'pull_request' && format('pr-{0}', github.head_ref) || github.ref == 'refs/heads/main' && 'ci-main' || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # What actually changed. Every other job gates on this, so a web-only PR does not pay
@@ -77,7 +77,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
           # The stamp check diffs base..head itself; paths-filter fetches its own.
           fetch-depth: 0
       # GRPH-1416: announce the run, so a sign_off refused past the PR cooldown can say "CI run
@@ -236,7 +236,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       - run: python3 scripts/refusal_ratchet.py check
 
   # Every suite job below bounds itself with `timeout-minutes` (GRPH-1928). Before this the
@@ -298,7 +298,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       # GRPH-2921: where the last step's look at the host's kernel log starts from.
       - id: oom_window
         run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
@@ -398,7 +398,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       - uses: actions/download-artifact@v4
         with:
           pattern: schema-probe-sqlite-*
@@ -473,7 +473,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       # The host OOM window, as in backend-sqlite (GRPH-2921).
       - id: oom_window
         run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
@@ -564,7 +564,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       - uses: astral-sh/setup-uv@v5
         with:
           # Actions cache on GitHub-hosted runners only; uv's own directory on the
@@ -661,7 +661,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       # GRPH-3313: one store per runner, in this runner's tool cache, which persists between
       # runs and is outside the folder pnpm/action-setup deletes. The default store lives
       # under PNPM_HOME (= dest), so every setup wiped it: the failing run downloaded all
@@ -766,7 +766,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -801,7 +801,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -838,7 +838,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -899,7 +899,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -1009,7 +1009,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -1038,7 +1038,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -1282,7 +1282,7 @@ jobs:
     # filter looks like a green PR). Fork PRs are excluded: this job talks to the
     # LAN ledger on ubuntu-srv, and a public repo must not run untrusted checkout
     # there. Same-repo PRs and pushes to main are the only callers.
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: always() && inputs.trial != true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # The ledger CI attests is ubuntu-srv (http://127.0.0.1:8080 from this runner).
     # GitHub-hosted runners cannot reach it. cloud.graphban.dev is a different
     # database — pointing there 404s every GRPH-* item.
@@ -1313,14 +1313,14 @@ jobs:
         if: always()
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_sha || github.sha }}
+          ref: ${{ inputs.checkout_sha }}
           fetch-depth: 0  # `git rev-list base..head` for the receipt's range (GRPH-1411)
       # GRPH-2771. A step, not a job: a new job would have to join `ci.needs` to satisfy
       # `test_ci_gate_covers_every_job`. Main's unweighted count must not fail the suite,
       # so the script exits 0 and this step continues on error. Values cross through env,
       # never through `${{ }}` inside `run` — same reason as the attest step below.
       - name: Warn when shard weights are stale
-        if: always() && inputs.trial != true
+        if: always()
         continue-on-error: true
         env:
           GRAPHBAN_URL: ${{ vars.GRAPHBAN_URL }}
@@ -1336,7 +1336,7 @@ jobs:
       # the case the staleness check exists for, and it is only reachable if this step runs
       # when the one above it failed.
       - name: Record the commit this run observed
-        if: always() && inputs.trial != true
+        if: always()
         env:
           GRAPHBAN_URL: ${{ vars.GRAPHBAN_URL }}
           GRAPHBAN_GATE_KEY: ${{ secrets.GRAPHBAN_GATE_KEY }}
@@ -1357,7 +1357,7 @@ jobs:
       - name: Record that this run failed
         # Keyed on the result check, not bare failure(): a ledger hiccup in an attest step
         # must not be posted as a red suite (GRPH-1590).
-        if: always() && inputs.trial != true && steps.gate_result.outcome == 'failure'
+        if: always() && steps.gate_result.outcome == 'failure'
         env:
           GRAPHBAN_URL: ${{ vars.GRAPHBAN_URL }}
           GRAPHBAN_GATE_KEY: ${{ secrets.GRAPHBAN_GATE_KEY }}
@@ -1393,7 +1393,6 @@ jobs:
             --title "$PR_TITLE" \
             --body "$PR_BODY"
       - name: Attest the items this green run vouches for
-        if: ${{ inputs.trial != true }}
         # EVERY value crosses into this step through `env`, never through `${{ }}` inside
         # `run`. Actions substitutes an expression into the script TEXT before any shell
         # sees it, so a pull request title, body or branch name — all writable by whoever

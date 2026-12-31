@@ -21,14 +21,24 @@ on:
         required: true
         type: string
 
+# Default is read. Only the merge and cleanup jobs may push or delete the trial ref.
 permissions:
-  contents: write
+  contents: read
   actions: read
+
+# One group per nonce so two trials cannot cancel each other. github.* in the called
+# ci.yml is this dispatch, so ci.yml isolates trials with inputs.trial rather than
+# sharing ci-main.
+concurrency:
+  group: group-trial-${{ inputs.nonce }}
+  cancel-in-progress: false
 
 jobs:
   merge:
     name: Merge the group
     runs-on: [self-hosted, graphban-ci]
+    permissions:
+      contents: write
     outputs:
       commit: ${{ steps.merge.outputs.commit }}
     steps:
@@ -61,16 +71,40 @@ jobs:
   suites:
     name: CI suites
     needs: merge
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/ci.yml
     with:
       trial: true
       checkout_sha: ${{ needs.merge.outputs.commit }}
+
+  result:
+    name: Trial result
+    needs: [merge, suites]
+    if: always()
+    runs-on: [self-hosted, graphban-ci]
+    permissions:
+      contents: read
+    steps:
+      - name: Report the suite conclusion without attesting
+        env:
+          MERGE: ${{ needs.merge.result }}
+          SUITES: ${{ needs.suites.result }}
+        run: |
+          echo "merge=$MERGE suites=$SUITES"
+          if [ "$MERGE" != "success" ] || [ "$SUITES" != "success" ]; then
+            echo "trial did not pass"
+            exit 1
+          fi
 
   cleanup:
     name: Drop the trial ref
     needs: [merge, suites]
     if: always() && needs.merge.result == 'success'
     runs-on: [self-hosted, graphban-ci]
+    permissions:
+      contents: write
     steps:
       - name: Delete the trial branch
         env:

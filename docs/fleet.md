@@ -337,13 +337,22 @@ run and records it. A fault or a hang in the trial is logged and the drain conti
 One trial run costs the same runner time as one full CI run of this repository: the
 backend SQLite and Postgres shards, the frontend, fleet, CLI, and Windows jobs. A failing
 group pays that again for each split member it isolates, up to the trial's run budget.
+The drain waits up to 90 minutes for that run, which covers a normal full CI of 51 to 57
+minutes plus queueing, and records queue time separately from run time.
 Spare runners only: the drain counts queued jobs (including jobs still queued inside an
-in-progress run) and idle online runners, and starts nothing when either count cannot be
-read.
+in-progress run, and excluding the trial's own run while it is in flight) and idle online
+runners labelled `graphban-ci`. It starts a trial only when at least 12 such runners are
+idle, and starts nothing when either count cannot be read. A group that is cancelled,
+timed out, or unread is tried at most twice for the same base and heads, then reported as
+given up.
+GitHub calls: the queue and runner reads happen only after a group is ready to start. One
+spare-runner read is up to 2 run lists, 16 job lists, and 2 runner lists. While a trial
+runs, the drain views that run once a minute and re-reads the queue every two minutes.
 
 Results persist in the drain state directory as `group-trial.json` (or
 `<repo-key>.group-trial.json` under the default state root). The file holds `results`,
-`tested` (each base and head set already run), `ungrouped` (ready PRs that could not be
+`tested` (each base and head set already run), `attempts` and `given_up` (sets that did
+not finish), `ungrouped` (ready PRs that could not be
 grouped, with the reason), `truncated` (the signed-off read had more rows than one page),
 `main_moved`, `cycles`, and `report` (`group_sizes`, machine time, split time, failure
 rate, shared-file groups apart from the rest). Read that file after a run; a restart does
