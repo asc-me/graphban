@@ -6243,6 +6243,11 @@ class ProjectLink(Base):
         """Gives reach: not removed and agreed to (or from before agreement was recorded)."""
         return self.removed_at is None and (self.consent or "live") == "live"
 
+    @property
+    def made_before_owners_asked(self) -> bool:
+        """Live with no recorded agreement: made before owners were asked (GRPH-3497)."""
+        return (self.consent or "live") == "live" and self.agreed_at is None
+
     __table_args__ = (
         UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),
         CheckConstraint("from_project_id != to_project_id", name="ck_project_link_not_self"),

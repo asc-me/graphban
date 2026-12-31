@@ -222,3 +222,94 @@ def test_a_link_from_before_consent_stays_live_with_no_agreement(client, auth):
         assert links_svc.as_dict(s.get(ProjectLink, "pjl_old"))["agreed_by_user_id"] is None
     finally:
         s.close()
+
+
+def test_a_link_from_before_owners_were_asked_is_marked_and_its_owner_can_accept(client, auth):
+    source = _project(client, auth, "mark src")
+    target = _project(client, auth, "mark dst")
+    s = SessionLocal()
+    try:
+        s.add(ProjectLink(id="pjl_mark", from_project_id=source, to_project_id=target,
+                          created_by_user_id="u", rule_spec_ids=[], contract_spec_ids=[]))
+        s.commit()
+        assert links_svc.as_dict(s.get(ProjectLink, "pjl_mark"))["made_before_owners_asked"] is True
+        assert links_svc.reaches(s, source) == [target]
+    finally:
+        s.close()
+    owner, owner_id = _person(target, "owner")
+    # a legacy link cannot be declined, only accepted or removed
+    assert client.post("/api/project-links/pjl_mark/decline", headers=owner).status_code == 409
+    ok = client.post("/api/project-links/pjl_mark/accept", headers=owner)
+    assert ok.status_code == 200, ok.text
+    body = ok.json()
+    assert body["consent"] == "live" and body["made_before_owners_asked"] is False
+    assert body["agreed_by_user_id"] == owner_id
+
+
+def test_a_link_across_two_organizations_is_refused_in_hosted_mode(client, auth, monkeypatch):
+    from app.config import settings
+    from app.models import Organization, Project
+
+    s = SessionLocal()
+    try:
+        for oid in ("org_a", "org_b"):
+            s.add(Organization(id=oid, name=oid))
+        s.flush()
+        a = Project(id="pjx_a", name="A", tag="PJXA", org_id="org_a")
+        b = Project(id="pjx_b", name="B", tag="PJXB", org_id="org_b")
+        c = Project(id="pjx_c", name="C", tag="PJXC", org_id="org_a")
+        s.add_all([a, b, c])
+        s.commit()
+        monkeypatch.setattr(settings, "hosted_mode", True)
+        with pytest.raises(Exception, match="different organizations"):
+            links_svc.create(s, from_project_id="pjx_a", to_project_id="pjx_b", user_id="u")
+        link, made = links_svc.create(s, from_project_id="pjx_a", to_project_id="pjx_c",
+                                      user_id="u")
+        assert made
+        monkeypatch.setattr(settings, "hosted_mode", False)
+        _, made = links_svc.create(s, from_project_id="pjx_a", to_project_id="pjx_b", user_id="u")
+        assert made
+    finally:
+        s.close()
+
+
+def test_the_consent_migration_keeps_an_old_link_live_and_marks_it(client, auth):
+    """Take the columns away with 0362's own downgrade, write a link the old way (no consent
+    columns), run 0362's upgrade, and read it back: live, no agreement, marked."""
+    import importlib.util
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import text
+
+    from app.db import engine
+    from app.migrate import _BACKEND_ROOT
+
+    source = _project(client, auth, "mig src")
+    target = _project(client, auth, "mig dst")
+    path = next((_BACKEND_ROOT / "alembic" / "versions").glob("0362_*.py"))
+    spec = importlib.util.spec_from_file_location("rev0362", path)
+    rev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rev)
+    with engine.begin() as conn:
+        with Operations.context(MigrationContext.configure(conn)):
+            rev.downgrade()
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO project_links (id, from_project_id, to_project_id, "
+                "created_by_user_id, created_at, rule_spec_ids, contract_spec_ids) VALUES "
+                "('pjl_mig', :a, :b, 'u', CURRENT_TIMESTAMP, '[]', '[]')"),
+                {"a": source, "b": target})
+    finally:
+        with engine.begin() as conn:
+            with Operations.context(MigrationContext.configure(conn)):
+                rev.upgrade()
+    s = SessionLocal()
+    try:
+        link = s.get(ProjectLink, "pjl_mig")
+        assert link.consent == "live" and link.agreed_at is None
+        assert links_svc.as_dict(link)["made_before_owners_asked"] is True
+        assert links_svc.reaches(s, source) == [target]
+    finally:
+        s.close()

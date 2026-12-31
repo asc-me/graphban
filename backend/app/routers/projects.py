@@ -215,8 +215,8 @@ def list_project_links(
     owner = authz.project_role(db, user.id, project_id) == "owner"
     for row in rows:
         row["can_answer"] = bool(
-            owner and row["direction"] == "in" and row["consent"] == "requested"
-            and row["removed_at"] is None)
+            owner and row["direction"] == "in" and row["removed_at"] is None
+            and (row["consent"] == "requested" or row["made_before_owners_asked"]))
     return {"results": rows}
 
 
@@ -859,7 +859,9 @@ def _decide_link(db: Session, user: User, link_id: str, accept: bool):
     link = _link_for_person(db, user, link_id)
     if authz.project_role(db, user.id, link.to_project_id) != "owner":
         raise HTTPException(403, "only the owner of the linked project can answer a link request")
-    if link.removed_at is not None or link.consent != "requested":
+    if link.removed_at is not None or not (
+        link.consent == "requested" or (accept and link.made_before_owners_asked)
+    ):
         raise HTTPException(409, project_links_svc.filing_state(link))
     if project_links_svc.decide(db, link, user_id=user.id, accept=accept):
         events_svc.record_project_link(
