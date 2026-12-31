@@ -601,9 +601,10 @@ def project_divvy(db: Session, project_id: str | None, status: str | None = None
         # A blank status lists all items, including done ones absent from open_items.
         pool = in_scope(items_svc.list_items(db, project_id=project_id, status=status, light=True))
     pool = [it for it in pool if it.id not in framing]
-    # Claimability reads live claims and line items. _areas_for batches the bodies
-    # needed for prediction after the pool has been narrowed.
-    items_svc.load_whole(db, [it for it in pool if items_svc.claimable_bodies(it)])
+    # Batch both readers together. Separate fills cost an extra SELECT whenever an
+    # item needing a prediction wasn't already loaded for a claim or a line.
+    items_svc.load_whole(db, [it for it in pool
+                              if not it.touchpoints or items_svc.claimable_bodies(it)])
     if status is None:
         # GRPH-886: include items in `review`. Reservations are released on the way to review,
         # so what an item there still holds is `_occupy_review_globs`' answer: the paths git
