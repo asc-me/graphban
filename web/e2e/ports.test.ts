@@ -52,6 +52,17 @@ describe("playwright web servers", () => {
     expect([worker.BENCH_PORT, worker.LAYOUT_PORT]).toEqual([first.BENCH_PORT, first.LAYOUT_PORT]);
   });
 
+  it("layout runs a fixed worker count that does not follow CPU or file count", async () => {
+    vi.resetModules();
+    const { default: config } = await import("../playwright.config");
+    const layout = config.projects?.find((p) => p.name === "layout");
+    const bench = config.projects?.find((p) => p.name === "canvas-bench");
+    // GRPH-3590: removing `workers` lets Playwright pick from CPU count (12 on
+    // the 32-core CI hosts) and the runner stalls at its 3.5 GiB memory limit.
+    expect(layout?.workers).toBe(4);
+    expect(bench?.workers).toBe(1);
+  }, 30_000);
+
   it("never adopt a server the run did not start, locally or in CI", async () => {
     for (const ci of ["", "true"]) {
       vi.stubEnv("CI", ci);
