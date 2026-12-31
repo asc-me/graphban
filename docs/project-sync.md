@@ -270,9 +270,12 @@ A question with none of those has the bare digest, so earlier rulings still matc
 Behind `lifecycle.detail_fields_on` (sharing on, console stored `on`), an item record may carry
 `host` and `recommendations` (keys in graphban-control `docs/contract.md`, GBC-P37).
 
-- `host` is `projects.outpost_host` of the asking agent (`decision.asked_by`) for a question,
-  otherwise of the holder or last builder. Triage's "Host not recorded" and "No agent has worked
-  on this" are never sent; with no host the key is absent.
+- `host` is `projects.outpost_host` of the agent Triage names for the row (`triage.outpost_agent_id`,
+  one function for both): for a question, the holder or else builder of the first unfinished
+  ticket that waits on it (lowest number, then key); the question ticket's own holder or builder
+  only when nothing waits on it; for any other ticket, its own. `decision.asked_by` is not read
+  for it. Triage's "Host not recorded" and "No agent has worked on this" are never sent; with no
+  host the key is absent.
 - `recommendations` needs the question (the `triage_facts` gate) and has at most one entry per
   `from`: `asker` (`decision.asker_recommendation`; no `based_on`, it stores no basis) and
   `arbiter` (the `recommend` ruling whose `question_version` is the question's current digest;
@@ -283,8 +286,10 @@ Behind `lifecycle.detail_fields_on` (sharing on, console stored `on`), an item r
   all until the question is answered (same rule as `rulings.to_dict`). While it is held back,
   `recommendations` carries the asker's entry only, and is absent (never `[]`) when there is
   none. It is also absent when every stored recommendation is for an earlier version.
-- Rulings and the agents a host is read from are fetched once per build in `_Bulk`, only when the
-  gate is open.
+- `_Bulk` reads a whole build's rulings in one statement by project (a part of the project reads
+  its own items'), the waiting tickets from the dependency links it already read, and the host
+  agents from one project read; only when the gate is open. `test_project_sync_payload_bulk` pins
+  the count with the gate open.
 
 ## Agent labels without their host (GRPH-3439)
 

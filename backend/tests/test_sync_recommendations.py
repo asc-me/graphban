@@ -84,6 +84,8 @@ def test_asker_and_arbiter_recommendations(db, gates, bulk):
     agent = _agent(db, 2)
     item = _question(db, asked_by=agent.id, asker_model="sonnet",
                      asker_recommendation={"option": "Red plan", "reason": "cheap"})
+    item.claimed_by = agent.id  # nothing waits on it: its own holder, as Triage reads it
+    db.commit()
     _ruling(db, item, purpose_conflict="it ships nothing")
     body = _body(db, item, bulk)
     version = body["question"]["version"]
@@ -147,3 +149,43 @@ def test_earlier_version_is_not_sent(db, gates):
 
 def test_no_recommendations_is_an_empty_list(db, gates):
     assert _body(db, _question(db))["recommendations"] == []
+
+
+def _waiting_pair(db, n, *, asker=None, holder=None):
+    """A question and the ticket that waits on it, as Triage reads them."""
+    from app.services import links as links_svc
+
+    ticket = items_svc.create_item(db, project_id="core", title=f"t{n}", status="in_progress")
+    wait = items_svc.create_item(db, project_id="core", title=f"w{n}", status="blocked",
+                                 question="Which store?", options=["a", "b"])
+    links_svc.create_link(db, a=ticket.id, b=wait.id, type_="dependency", project_id="core")
+    items_svc.update_item(db, ticket.id, status="blocked")
+    ticket.claimed_by = holder
+    if asker:
+        wait.decision = {**wait.decision, "asked_by": asker}
+    db.commit()
+    return ticket, wait
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_host_is_the_agent_triage_names(db, gates, bulk):
+    """The record's host is the Triage feed row's outpost for a question: the holder of the
+    ticket waiting on it, not the asker's (a, b), and nothing when Triage says no agent (c)."""
+    from app.models import Agent
+    from app.services import triage
+    from app.models import utcnow
+
+    asker = _agent(db, 10, {"host": "host-asker"})
+    holder = _agent(db, 11, {"host": "host-holder"})
+    cases = [_waiting_pair(db, 1, holder=holder.id),
+             _waiting_pair(db, 2, asker=asker.id, holder=holder.id),
+             _waiting_pair(db, 3, asker=asker.id)]
+    rows = {r["id"]: r for r in triage._blocker_rows(db, "core", utcnow())}
+    assert isinstance(holder, Agent)
+    expected = ["host-holder", "host-holder", None]
+    for (_, wait), want in zip(cases, expected):
+        outpost = rows[wait.key]["outpost"]
+        assert outpost == (want or triage.NO_AGENT)
+        body = _body(db, wait, bulk)
+        assert body.get("host") == want
+        assert outpost not in (triage.NO_AGENT, triage.NO_HOST) or "host" not in body

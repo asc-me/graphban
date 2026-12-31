@@ -266,10 +266,13 @@ class _Bulk:
         for rows in self.links.values():
             rows.sort(key=lambda row: row.id)
         self._refs: dict[str, str] = {item.id: item.key for item in items}
+        # Every item an endpoint names, kept for the host rule (GRPH-3445): who waits on a question.
+        self._item_rows: dict[str, Item] = {item.id: item for item in items}
         missing = endpoints - set(self._refs)
         for chunk in _chunks(missing):
             for row in db.scalars(select(Item).where(Item.id.in_(chunk))).all():
                 self._refs[row.id] = row.key
+                self._item_rows[row.id] = row
         missing = endpoints - set(self._refs)
         for chunk in _chunks(missing):
             for row in db.scalars(select(Request).where(Request.id.in_(chunk))).all():
@@ -325,14 +328,29 @@ class _Bulk:
         # agents a host is read from are fetched here, once per build.
         self.details_on = detail_fields_allowed(db, project_id)
         self.rulings: dict[str, list] = {}
+        self.askers: dict[str, Item | None] = {}
         self.host_agents: dict[str, object] = {}
         if self.details_on:
-            from app.services import rulings as rulings_svc
+            from app.models import Agent, Ruling
 
-            by_id = {i.id: i for i in items}
-            for chunk in _chunks(list(by_id)):
-                self.rulings.update(rulings_svc.rows_for(db, [by_id[i] for i in chunk]))
-            for chunk in _chunks({_host_agent_id(i) for i in items} - {""}):
+            # One statement for the whole build's rulings, as for its other whole-build reads;
+            # a part of the project reads its own items'.
+            wanted = {i.id for i in items}
+            scopes = ([select(Ruling).where(Ruling.project_id == project_id)] if whole else
+                      [select(Ruling).where(Ruling.item_id.in_(chunk))
+                       for chunk in _chunks(wanted)])
+            for scope in scopes:
+                for row in db.scalars(scope.order_by(Ruling.id)).all():
+                    if row.item_id in wanted:
+                        self.rulings.setdefault(row.item_id, []).append(row)
+            self.askers = {
+                i.id: self.first_dependant_of(i) for i in items if _is_question(i)}
+            host_ids = {a for i in items
+                        if (a := _host_agent_id(i, self.askers.get(i.id)))}
+            if whole and project_id:
+                for agent in db.scalars(select(Agent).where(Agent.project_id == project_id)):
+                    self.host_agents[agent.id] = agent
+            for chunk in _chunks(host_ids - set(self.host_agents)):
                 for agent in db.scalars(select(Agent).where(Agent.id.in_(chunk))).all():
                     self.host_agents[agent.id] = agent
         self.agent_hosts: tuple[str, ...] = (
@@ -359,6 +377,19 @@ class _Bulk:
         for chunk in _chunks(user_ids):
             for user in db.scalars(select(User).where(User.id.in_(chunk))).all():
                 self.users[user.id] = user
+
+    def first_dependant_of(self, question: Item) -> Item | None:
+        """The first unfinished ticket that waits on ``question``: ``triage.first_dependant`` of
+        the dependency links already read for this build (``a`` depends on ``b``)."""
+        from app.services import triage as triage_svc
+
+        found = []
+        for link in self.links.get(question.id, []):
+            if link.type == "dependency" and link.b == question.id:
+                ticket = self._item_rows.get(link.a)
+                if ticket is not None and ticket.status != "done":
+                    found.append(ticket)
+        return triage_svc.first_dependant(found)
 
     def render_ref(self, stored_id: str) -> str:
         return self._refs.get(stored_id, stored_id)
@@ -477,21 +508,33 @@ def detail_fields_allowed(db: Session, project_id: str | None) -> bool:
     return project_sync_lifecycle.detail_fields_on(db, db.get(SyncProject, project_id))
 
 
-def _host_agent_id(item: Item) -> str:
-    """The agent whose host the record names: the asker for a question, otherwise the last
-    builder (the holder, else who built it), as Triage picks it."""
+def _is_question(item: Item) -> bool:
     decision = item.decision if isinstance(item.decision, dict) else {}
-    asker = str(decision.get("asked_by") or "").strip() if decision.get("question") else ""
-    return asker or (item.claimed_by or "").strip() or (item.built_by or "").strip()
+    return bool(decision.get("question"))
+
+
+def _host_agent_id(item: Item, asker: Item | None) -> str:
+    """The agent whose host the record names, by Triage's own rule (``triage.outpost_agent_id``)."""
+    from app.services import triage as triage_svc
+
+    return (triage_svc.outpost_agent_id(item, asker) or "").strip()
 
 
 def _host_of(db: Session, item: Item, bulk: "_Bulk | None") -> str:
     """The host by ``projects.outpost_host``, Triage's rule. "" when no agent or no host is
     recorded: Triage's words for those ("Host not recorded") are never sent."""
     from app.models import Agent
+    from app.services import alerts as alerts_svc
     from app.services import projects as projects_svc
+    from app.services import triage as triage_svc
 
-    agent_id = _host_agent_id(item)
+    if bulk is not None:
+        asker = bulk.askers.get(item.id)
+    else:
+        asker = (triage_svc.first_dependant(
+            alerts_svc.unfinished_dependants(db, [item.id]).get(item.id, []))
+            if _is_question(item) else None)
+    agent_id = _host_agent_id(item, asker)
     if not agent_id:
         return ""
     agent = bulk.host_agents.get(agent_id) if bulk is not None else db.get(Agent, agent_id)
