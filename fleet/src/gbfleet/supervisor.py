@@ -5762,9 +5762,14 @@ def _open_pr(wave: Wave, repo: Path, branch: str, items: list[str], base: str, s
         pieces = _note_block_pieces(wave, client, repo, branch, item_id)
         if pieces:
             body = body.rstrip() + f"\n\nBlock pieces and their commits: {pieces}\n"
+    from . import pr_labels
     got = propose_mod.propose(repo, branch, base, title=title, body=body,
-                              head=_branch_head(repo, branch) or "", items=items)
+                              head=_branch_head(repo, branch) or "", items=items,
+                              tasks=pr_labels.tasks_for(client, items))
     wave.proposed[branch] = got
+    if got.labels_note:
+        # GRPH-3487: reported, never fatal. The PR is open; a person can add the labels.
+        print(f"gbfleet: {branch}: {got.url} {got.labels_note}", flush=True)
     if got.reason and not got.url:
         # Reported, never fatal: the work is committed and pushed by now, and a PR nobody
         # could open is a thing for a person to finish rather than a broken wave.
