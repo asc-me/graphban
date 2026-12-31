@@ -5059,6 +5059,16 @@ export interface AlertRow {
   asked_by: string | null;
   created_at: string | null;
   read: boolean;
+  /** On `response_needed` rows (GRPH-3515): the ticket's stage as Live reads it; null with no ticket. */
+  stage?: LiveStage | null;
+  /** On `response_needed` rows: the recommendation Triage would offer first, else null. */
+  recommendation?: AlertRecommendation | null;
+}
+
+export interface AlertRecommendation {
+  text: string;
+  reason: string;
+  source: "arbiter" | "asker";
 }
 
 /** Browser push availability (GRPH-1528): `configured` is false without VAPID keys. */
