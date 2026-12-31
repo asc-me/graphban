@@ -6,7 +6,9 @@ import pytest
 from app.models import Item
 from app.services import collision as collision_svc
 from app.services import items as items_svc
-from tests.test_framing_close import BODY, _depends, _item, _refused, db, prd  # noqa: F401
+from tests.test_framing_close import (
+    BODY, _depends, _item, _mcp, _refused, db, key, prd,
+)  # noqa: F401
 
 
 @pytest.fixture()
@@ -28,6 +30,14 @@ def test_collision_clusters_do_not_offer_it(db, ready):
     members = [i for c in collision_svc.clusters_for_project(db, "core") for i in c["items"]]
     assert ready.id not in members
     assert collision_svc.framing_ready_keys(db, "core") == [ready.key]
+
+
+def test_mcp_divvy_names_the_framing_ticket_outside_the_clusters(client, key, ready):
+    result = _mcp(client, key, "collision_clusters", {})
+    assert not result.get("isError"), result
+    divvy = result["structuredContent"]
+    assert divvy["framing_ready"] == [ready.key]
+    assert all(ready.key not in cluster["items"] for cluster in divvy["clusters"])
 
 
 def test_claim_cluster_does_not_offer_it(db, ready):

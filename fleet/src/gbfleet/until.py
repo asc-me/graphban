@@ -2834,6 +2834,7 @@ def _loop(
             flags: dict = {}
             seed, code, want = _delegate_next(planner, agent_id, wave_name, delegated,
                                               request, prd, repo, base, line=line, held=held,
+                                              wave=wave,
                                               merger=merger, bound_out=flags,
                                               live=live, owners=owners,
                                               skip=cooled | set(stopped),
