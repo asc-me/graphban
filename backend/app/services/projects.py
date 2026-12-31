@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app import tagging
 from app.models import (
+    BenchRun,
     Agent,
     Event,
     Installation,
@@ -609,6 +610,10 @@ def project_summaries(db: Session, readable_ids: list[str],
         select(Event.project_id, func.max(Event.ts))
         .where(Event.project_id.in_(ids)).group_by(Event.project_id)).all())
 
+    benchmarks = set(db.scalars(
+        select(BenchRun.project_id).where(BenchRun.project_id.in_(ids))
+        .group_by(BenchRun.project_id)))
+
     branches = gitops.base_branches(db, projects)
 
     out = []
@@ -627,6 +632,7 @@ def project_summaries(db: Session, readable_ids: list[str],
             "default_branch": branches.get(p.id),
             "last_activity_at": max(stamps) if stamps else None,
             "archived_at": p.archived_at,
+            "is_benchmark": p.id in benchmarks,
         })
     return out
 
