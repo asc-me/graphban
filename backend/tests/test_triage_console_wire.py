@@ -268,7 +268,7 @@ def test_an_accepted_console_request_lands_as_a_new_item(client, auth, db, monke
     db.expire_all()
     made = db.query(Item).filter(Item.title == "Please add a CSV export").one()
     assert made.description == "Every month, by hand."
-    assert made.project_id == "core" and made.status == "next"
+    assert made.project_id == "core" and made.status == "backlog"  # GRPH-3485: no type known, so it is not offered as next
     assert console.posts == [("https://c/api/sync/triage-decisions/applied",
                               {"decision_id": _did(7), "outcome": "applied", "reason": "",
                                "created_item_id": made.key})]

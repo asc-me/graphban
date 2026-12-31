@@ -66,7 +66,7 @@ def test_rest_refuses_bad_kind_and_accepts_good(client, auth):
     bad = client.post("/api/items", json={"title": "x", "project_id": "core", "kind": "feat"},
                       headers=auth)
     assert bad.status_code == 422
-    assert "feature, fix, chore" in bad.json()["detail"]
+    assert "feature, fix, performance, chore" in bad.json()["detail"]
     ok = client.post("/api/items", json={"title": "x", "project_id": "core", "kind": "feature"},
                      headers=auth)
     assert ok.status_code == 201 and ok.json()["kind"] == "feature"

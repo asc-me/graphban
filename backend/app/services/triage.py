@@ -1256,7 +1256,10 @@ def _route_request(db: Session, target: dict, decision: dict, project_id: str | 
                                 need="a routed accept's assignee is {id}")
     try:
         item = items_svc.create_item(db, title=title, description=str(target.get("body") or ""),
-                                     project_id=project_id, status="next", commit=False)
+                                     project_id=project_id, commit=False,
+                                     kind="feature" if target.get("type") == "feature" else None,
+                                     status=items_svc.backlog_if_untyped(
+                                         "next", "feature" if target.get("type") == "feature" else None))
         if user is not None:
             from app.services import handles
             item.assignee = handles.project_handle(db, user, project_id)

@@ -11,7 +11,7 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { Markdown } from "@/lib/markdown";
 import { CHECK_COLOR, PR_STATE_COLOR } from "@/lib/meta";
 import { useItem, useItems, useLinks, useShards, useUpdateItem } from "@/lib/queries";
-import type { Fidelity, FiledFrom, Item, Reach, Status } from "@/lib/types";
+import type { Fidelity, FiledFrom, Item, ItemKind, Reach, Status } from "@/lib/types";
 
 import { BlockPieces, isBlock } from "./BlockPieces";
 import { lineNeeds, SecurityChip } from "./LineBadges";
@@ -56,6 +56,7 @@ export function ItemDetailPanel({
   useHideDocsTrigger(open);
   const linked = shards.filter((s) => s.item_id === item.id);
   const setFidelity = (f: Fidelity) => updateItem.mutate({ id: item.id, body: { fidelity: f } });
+  const setKind = (k: ItemKind) => updateItem.mutate({ id: item.id, body: { kind: k } });
   const setReach = (r: Reach) => updateItem.mutate({ id: item.id, body: { reach: r } });
 
   // A blocker may live in another project (GRPH-1063): its status rides on the link, since
@@ -124,6 +125,23 @@ export function ItemDetailPanel({
               </span>
             )}
           </div>
+
+          {/* The type. "Not recorded" is a real value and is never guessed (GRPH-3485). */}
+          <label className="flex items-center gap-2 text-body text-fg-2">
+            Type
+            <select
+              data-testid="item-kind"
+              className="rounded border border-line bg-transparent px-1 py-0.5"
+              value={item.kind ?? ""}
+              onChange={(e) => setKind(e.target.value as ItemKind)}
+            >
+              <option value="">Not recorded</option>
+              <option value="feature">Feature</option>
+              <option value="fix">Fix</option>
+              <option value="performance">Performance</option>
+              <option value="chore">Chore</option>
+            </select>
+          </label>
 
           {/* A fix's provenance; "not recorded" is a real value and always shows. */}
           {item.kind === "fix" && detail && (

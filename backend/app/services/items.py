@@ -106,7 +106,28 @@ STATUSES = ["backlog", "next", "in_progress", "review", "done", "blocked"]
 FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype (AL-68)
 #: What kind of change an item is (GRPH-1358). Empty string = not recorded, which is a third
 #: answer and not a synonym for any of these: an old row must not read as "not a feature".
-KINDS = ["feature", "fix", "chore"]
+KINDS = ["feature", "fix", "performance", "chore"]
+
+
+#: Tests switch this off for the files that predate the check (tests/conftest.py).
+_KIND_GATE = True
+
+
+def missing_kind_message() -> str:
+    return ("a task needs a type before it moves to next: set kind to one of "
+            f"{', '.join(KINDS)}")
+
+
+def check_kind_for_next(status: str, kind: str | None) -> None:
+    """A new task needs a type to be in `next` (GRPH-3485). Empty is never guessed."""
+    if status == "next" and not kind:
+        raise ValueError(missing_kind_message())
+
+
+def backlog_if_untyped(status: str, kind: str | None) -> str:
+    """For an internal path that files a task and may not know its type: leave an
+    untyped task in `backlog` rather than fail the `next` check (GRPH-3485)."""
+    return "backlog" if status == "next" and not kind else status
 
 #: Who may not add or remove `backport: stable` (GRPH-2622). A person, a planner,
 #: and an all-in-one caller may. The progress column is a different write: the
@@ -200,6 +221,8 @@ def normalize_backport(value) -> dict:
     }
 
 
+# GRPH-3485. `performance` is treated like `feature` here: only a `fix` carries a line, and
+# a performance task filed through a link names a PRD. It is not a chore.
 def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
                allow_chore: bool = False) -> None:
     """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix.
@@ -1068,6 +1091,7 @@ def create_item(
     explicit_kind = kind is not None
     kind = _default_kind(tags) if kind is None else kind
     _check_kind(kind)
+    check_kind_for_next(status, kind)
     severity = severity or ""
     _check_severity(severity, kind)
     if db.get(Project, project_id) is None:
@@ -3975,6 +3999,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         raise ValueError(f"invalid fidelity: {fields['fidelity']}")
     if fields.get("kind") is not None:
         _check_kind(fields["kind"])
+    if (_KIND_GATE and fields.get("status") == "next" and item.status == "backlog"
+            and not (fields["kind"] if fields.get("kind") is not None else item.kind)):
+        # GRPH-3485. Only a task still in backlog is held to this: one already in next or
+        # later (a bounce, an edit, a release) is never refused.
+        raise ValueError(missing_kind_message())
     if fields.get("effort") is not None:
         effort_update = int(fields["effort"])
         if effort_update < 0:

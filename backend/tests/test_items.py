@@ -267,3 +267,87 @@ def test_a_touchpoint_add_that_collides_with_a_held_area_is_refused_and_the_clai
     _ok(_mcp(client, lease_key, "update_item", {
         "id": mine, "agent_id": worker, "touchpoints": ["backend/app/g.py"]}))
     assert _row(db, mine).claimed_by == worker
+
+
+# ---- GRPH-3485: the performance type, and a type before `next` -------------------------
+
+
+@pytest.mark.kind_gate
+def test_performance_is_a_kind(db):
+    item = items_svc.create_item(db, title="faster", project_id="core", kind="performance")
+    assert item.kind == "performance"
+    assert items_svc.KINDS == ["feature", "fix", "performance", "chore"]
+
+
+@pytest.mark.kind_gate
+def test_create_directly_in_next_without_kind_is_refused(db):
+    with pytest.raises(ValueError, match="feature, fix, performance, chore"):
+        items_svc.create_item(db, title="untyped", project_id="core", status="next")
+
+
+@pytest.mark.kind_gate
+def test_create_in_next_with_kind_is_accepted(db):
+    item = items_svc.create_item(db, title="typed", project_id="core", status="next",
+                                 kind="performance")
+    assert item.status == "next"
+
+
+@pytest.mark.kind_gate
+def test_backlog_to_next_without_kind_is_refused_then_accepted_with_kind(db):
+    item = items_svc.create_item(db, title="later", project_id="core")
+    assert item.kind == ""
+    with pytest.raises(ValueError, match="needs a type"):
+        items_svc.update_item(db, item.id, status="next")
+    moved = items_svc.update_item(db, item.id, status="next", kind="chore")
+    assert moved.status == "next" and moved.kind == "chore"
+
+
+@pytest.mark.kind_gate
+def test_task_already_in_progress_returns_to_next_untyped(db):
+    item = items_svc.create_item(db, title="old", project_id="core")
+    item.status = "in_progress"  # as it stood before this shipped
+    db.commit()
+    moved = items_svc.update_item(db, item.id, status="next")
+    assert moved.status == "next" and moved.kind == ""
+
+
+@pytest.mark.kind_gate
+def test_older_untyped_task_stays_not_recorded(db):
+    item = items_svc.create_item(db, title="old", project_id="core")
+    items_svc.update_item(db, item.id, title="renamed")
+    assert db.get(type(item), item.id).kind == ""
+
+
+@pytest.mark.kind_gate
+def test_untyped_internal_filers_do_not_fail(db):
+    assert items_svc.backlog_if_untyped("next", "") == "backlog"
+    assert items_svc.backlog_if_untyped("next", "fix") == "next"
+    assert items_svc.backlog_if_untyped("blocked", "") == "blocked"
+    from app.services import bench, gitops, requests, suggestions, triage  # noqa: F401
+
+
+@pytest.mark.kind_gate
+def test_gitops_plan_files_without_failing_the_next_check(db):
+    from app.models import Project
+    from app.services import gitops
+    project = db.get(Project, "core")
+    project.gitops_model = "prs_to_base"
+    parent = gitops.file_migration_plan(db, project)
+    assert parent is not None and parent.status == "next" and parent.kind == "chore"
+
+
+@pytest.mark.kind_gate
+def test_accepting_an_untyped_request_into_next_lands_in_backlog(db):
+    from app.services import requests as req_svc
+    req = req_svc.create_request(db, project_id="core", type_="feature", title="t", detail="d")
+    _, item = req_svc.accept_request(db, req.id, status="next")
+    assert item.status == "backlog" and item.kind == ""
+
+
+@pytest.mark.kind_gate
+def test_a_suggested_item_with_no_kind_is_held_in_backlog(db):
+    assert items_svc.backlog_if_untyped("next", None) == "backlog"
+    item = items_svc.create_item(
+        db, title="s", project_id="core",
+        status=items_svc.backlog_if_untyped("next", None))
+    assert item.status == "backlog"

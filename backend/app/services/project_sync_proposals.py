@@ -437,7 +437,7 @@ def _apply_create(db: Session, project: SyncProject, proposal_id: str, proposal:
     actor_label = _actor_label(proposal)
     with _HoldCommit(db):
         item = items_svc.create_item(
-            db, title=title.strip(), description=description, tags=tags, status=status,
+            db, title=title.strip(), description=description, tags=tags, status=items_svc.backlog_if_untyped(status, None),
             project_id=project.local_project_id, commit=False,
         )
         _history(db, item=item, action="create_item", proposal_id=proposal_id,

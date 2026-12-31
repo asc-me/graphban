@@ -672,7 +672,7 @@ def file_migration_plan(db: Session, project: Project) -> Item | None:
             "is not auto-cancelled."
         ),
         project_id=project.id,
-        status="next",
+        status="next", kind="chore",
         tags=[PLAN_TAG, plan_tag(model)],
         reporter={"name": "Gitops", "handle": "gitops", "avatar": "#c6f24e"},
         commit=False,
@@ -687,7 +687,7 @@ def file_migration_plan(db: Session, project: Project) -> Item | None:
             title=spec["title"],
             description=spec["description"],
             project_id=project.id,
-            status="next" if is_observe else "blocked",
+            status="next" if is_observe else "blocked", kind="chore",
             tags=tags,
             reporter={"name": "Gitops", "handle": "gitops", "avatar": "#c6f24e"},
             commit=False,

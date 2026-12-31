@@ -465,7 +465,7 @@ def _parser() -> argparse.ArgumentParser:
     flow_cmd.add_argument("--label", default=None, help="a release's name, carried back")
     flow_cmd.add_argument("--prd", default=None)
     flow_cmd.add_argument("--line", default=None)
-    flow_cmd.add_argument("--kind", choices=("feature", "fix", "chore"), default=None)
+    flow_cmd.add_argument("--kind", choices=("feature", "fix", "performance", "chore"), default=None)
 
     agents = sub.add_parser(
         "agents", help="the roster, and re-tasking one",

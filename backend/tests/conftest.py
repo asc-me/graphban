@@ -203,8 +203,14 @@ def pytest_configure(config):
         "markers", "pure: skip the per-test snapshot and refuse database connections")
     config.addinivalue_line(
         "markers", "sign_off_gate: run `review.sign_off_before_done` as production does (on)")
+    _kind_gate_marker(config)
     config.addinivalue_line(
         "markers", "outside_review_switch: run `review.outside_review` as production does (off)")
+
+
+def _kind_gate_marker(config):
+    config.addinivalue_line(
+        "markers", "kind_gate: run the GRPH-3485 check (a type before `next`) as production does")
 
 
 def pytest_collection_modifyitems(config, items):
@@ -294,6 +300,19 @@ def _no_name_resolution():
     hosts = noresolver.take()
     if hosts:
         pytest.fail(noresolver.describe(hosts), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _kind_gate_off(request, monkeypatch):
+    # GRPH-3485: production refuses an untyped new task in `next`. The existing suite files
+    # many `next` tasks as bare fixtures that no type would change; only a test marked
+    # `kind_gate` (test_items.py's GRPH-3485 tests) runs the check.
+    if request.node.get_closest_marker("kind_gate") is None:
+        from app.services import items as items_svc
+        monkeypatch.setattr(items_svc, "check_kind_for_next", lambda status, kind: None)
+        monkeypatch.setattr(items_svc, "missing_kind_message", lambda: "")
+        monkeypatch.setattr(items_svc, "_KIND_GATE", False)
+    yield
 
 
 @pytest.fixture(autouse=True)
