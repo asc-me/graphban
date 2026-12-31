@@ -1047,26 +1047,24 @@ def grouped_lines(changes: list[tuple], facts: TaskFacts, *, list_security: bool
             bucket.append(line)
 
     for change in changes:
-        placed = False
-        for item in item_ids(change[1]):
+        ids = item_ids(change[1])
+        if not ids:
+            put(other, _line(change))
+            continue
+        for item in ids:
             f = facts.tasks.get(item) or {}
-            if not f:
-                continue
             kind, area = f.get("kind") or "", f.get("area") or ""
             if f.get("security") and list_security:
                 put(sec, _line(change, area))
-                placed = True
             elif f.get("prd_id"):
                 put(prds.setdefault(f["prd_id"], []), _line(change, kind, area))
-                placed = True
             elif kind == "fix":
                 put(fixes, _line(change, area))
-                placed = True
             elif kind == "performance":
                 put(perf, _line(change, area))
-                placed = True
-        if not placed:
-            put(other, _line(change))
+            else:
+                # feature, chore, untyped, or an id the server does not know
+                put(other, _line(change))
     out: list[str] = []
     for prd in _prd_order(changes, facts):
         if prd in prds:
@@ -1114,7 +1112,8 @@ def ask_security(items: list[tuple[str, str]]) -> bool | None:
     """Ask the person publishing whether to list `items` as security fixes.
 
     None when nobody can be asked (no terminal on both stdin and stderr). The names go to
-    that terminal only, never to a log.
+    that terminal only, never to a log. The prompt is written to stderr: `input(prompt)`
+    writes the prompt to stdout, and `notes` is captured with stdout redirected.
     """
     if not (sys.stdin.isatty() and sys.stderr.isatty()):
         return None
@@ -1122,7 +1121,9 @@ def ask_security(items: list[tuple[str, str]]) -> bool | None:
     for item, title in items:
         print(f"  {item} {title}", file=sys.stderr)
     try:
-        answer = input("List them under Security in the public notes? [y/N] ")
+        print("List them under Security in the public notes? [y/N] ", end="",
+              file=sys.stderr, flush=True)
+        answer = input()
     except EOFError:
         return None
     return answer.strip().lower() in ("y", "yes")

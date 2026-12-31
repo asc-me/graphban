@@ -15,13 +15,16 @@ import datetime as dt
 import json
 import os
 import pathlib
+import pty
 import re
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 
 import pytest
 
@@ -473,6 +476,20 @@ def test_a_pull_request_with_two_tasks_is_listed_under_each(tmp_path):
     assert lines.index("**Fixes**") == lines.index("- #1400 Both (GRPH-1344, GRPH-1345)") - 1
 
 
+def test_a_fix_and_a_chore_in_one_pull_request_each_reach_their_heading(tmp_path):
+    src = make_repo(tmp_path)
+    _git(src, "tag", "-a", VER, "-m", VER)
+    _land(src, "Both kinds (GRPH-1, GRPH-2) (#1403)", {"b.txt": "b\n"})
+    table = {"GRPH-1": {"kind": "fix"}, "GRPH-2": {"kind": "chore"}}
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234",
+                                   tasks=_tasks(table), prds=lambda ids: {})
+    lines = _since(body)
+    fixes_at, other_at = lines.index("**Fixes**"), lines.index("**Other changes**")
+    line = "- #1403 Both kinds (GRPH-1, GRPH-2)"
+    assert line in lines[fixes_at:other_at]
+    assert line in lines[other_at:]
+
+
 def test_a_change_with_no_task_or_an_unknown_task_is_kept_untagged(tmp_path):
     src = make_repo(tmp_path)
     _git(src, "tag", "-a", VER, "-m", VER)
@@ -534,6 +551,64 @@ def test_no_one_to_ask_leaves_security_out_and_names_no_fix(tmp_path, capsys):
 def test_ask_security_has_no_answer_without_a_terminal(monkeypatch):
     monkeypatch.setattr(rel.sys.stdin, "isatty", lambda: False, raising=False)
     assert rel.ask_security([("GRPH-1", "t")]) is None
+
+
+def _ask_security_redirected_stdout(answer: str) -> tuple[bytes, bytes, int]:
+    """stdin and stderr on a pty, stdout captured — the `notes "$(…)"` case."""
+    master, slave = pty.openpty()
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(REPO / 'scripts')!r})\n"
+        "import graphban_release as rel\n"
+        "ok = rel.ask_security([('GRPH-1', 'secret title')])\n"
+        "raise SystemExit(0 if ok is True else 1 if ok is False else 2)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=slave, stdout=subprocess.PIPE, stderr=slave,
+    )
+    os.close(slave)
+    seen = b""
+    deadline = time.time() + 5
+    try:
+        while b"[y/N]" not in seen and time.time() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seen += chunk
+        os.write(master, answer.encode())
+        stdout, _ = proc.communicate(timeout=5)
+        while True:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if not ready:
+                break
+            try:
+                chunk = os.read(master, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seen += chunk
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        os.close(master)
+    return stdout, seen, proc.returncode
+
+
+@pytest.mark.parametrize("answer,code", [("n\n", 1), ("y\n", 0)])
+def test_ask_security_prompt_stays_off_stdout_when_stdout_is_redirected(answer, code):
+    stdout, tty, got = _ask_security_redirected_stdout(answer)
+    assert stdout == b""
+    assert b"[y/N]" in tty
+    assert got == code
 
 
 def test_the_notes_command_names_a_missing_server_config(tmp_path, capsys, monkeypatch):
