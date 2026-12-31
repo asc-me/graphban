@@ -423,3 +423,80 @@ def test_this_repository_skips_its_scanner_samples():
     root = Path(__file__).resolve().parents[2]
     cfg = scan_config.repo_config(root)
     assert cfg.skip_paths == ["cli/tests/fixtures"] and cfg.skipped_checks == []
+
+
+def _block(key: str, names: list[str]) -> str:
+    return key + ":\n" + "".join(f"- {n}\n" for n in names)
+
+
+def _skipped(rec: dict, key: str):
+    return rec["sub_results"].get(key)
+
+
+def test_five_hundred_skipped_paths_are_named_in_full(repo):
+    """The record holds 500 names. One more is a different case; this one is not shortened."""
+    names = ["samples", *[f"unused{i}" for i in range(499)]]
+    assert len(names) == scan_config.MAX_DISCLOSED and len(names[-1]) <= 500
+    _commit(repo, "samples/open.tf", "public = true\n", "sample")
+    _commit(repo, ".checkov.yaml", _block("skip-path", names), "config")
+    rec = _run(repo)
+    assert rec["result"] == "not_applicable" and rec["sub_results"]["files_read"] == 0
+    assert _skipped(rec, "skipped_paths") == names
+    assert names[-1] in rec["note"] and "and " not in rec["note"]
+
+
+def test_a_skip_list_past_what_the_record_can_store_is_not_shortened(repo):
+    """The reviewer's case: samples, unused0..unused498, then infra. 501 names.
+
+    Checkov is given every path. The record either names all of them or is incomplete
+    and leaves the list unnamed — never 499 names and 'and 2 more', which drops infra.
+    """
+    names = ["samples", *[f"unused{i}" for i in range(499)], "infra"]
+    assert len(names) == scan_config.MAX_DISCLOSED + 1
+    for folder in ("samples", "node_modules", "infra"):
+        _commit(repo, f"{folder}/Dockerfile", "FROM scratch\n", folder)
+        _commit(repo, f"{folder}/open.tf", "public = true\n", folder + " tf")
+    _commit(repo, ".checkov.yaml", _block("skip-path", names), "config")
+    fake = FakeCheckov()
+    rec = _run(repo, fake)
+    argv = fake.calls[-1]
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--skip-path"] \
+        == ["node_modules", *names]
+    assert rec["result"] == "incomplete"
+    assert rec["sub_results"]["files_read"] == 0
+    assert all(rec["sub_results"][s] == "incomplete" for s in scan_config.SUB_RESULTS)
+    assert "skipped_paths" not in rec["sub_results"]
+    assert "and 2 more" not in rec["note"] and "unused497" not in rec["note"]
+    assert "501 skipped path(s)" in rec["note"]
+    assert "cannot be named in full" in rec["note"]
+
+
+def test_a_check_list_past_what_the_record_can_store_is_not_shortened(repo):
+    names = [f"CKV_U_{i}" for i in range(scan_config.MAX_DISCLOSED + 1)]
+    _commit(repo, "open.tf", "public = true\n", "public")
+    _commit(repo, ".checkov.yaml",
+            _block("skip-path", ["samples"]) + _block("skip-check", names), "config")
+    rec = _run(repo)
+    assert rec["result"] == "incomplete"
+    assert _skipped(rec, "skipped_paths") == ["samples"]
+    assert "skipped_checks" not in rec["sub_results"]
+    assert "and " not in rec["note"]
+    assert f"{len(names)} turned-off check(s)" in rec["note"]
+    assert "cannot be named in full" in rec["note"]
+    assert [f["path"] for f in rec["findings"]] == ["open.tf"]
+
+
+@pytest.mark.parametrize("key,field,kind", [
+    ("skip-path", "skipped_paths", "skipped path(s)"),
+    ("skip-check", "skipped_checks", "turned-off check(s)"),
+])
+def test_a_name_longer_than_the_record_can_store_is_not_cut(repo, key, field, kind):
+    long = "p" * (scan_config._MAX_DISCLOSED_LEN + 1)
+    _commit(repo, "open.tf", "public = true\n", "public")
+    _commit(repo, ".checkov.yaml", _block(key, [long]), "config")
+    rec = _run(repo)
+    assert rec["result"] == "incomplete"
+    assert field not in rec["sub_results"]
+    assert long[:scan_config._MAX_DISCLOSED_LEN] not in json.dumps(rec["sub_results"])
+    assert long[:scan_config._MAX_DISCLOSED_LEN] not in rec["note"]
+    assert f"1 {kind}" in rec["note"] and "cannot be named in full" in rec["note"]

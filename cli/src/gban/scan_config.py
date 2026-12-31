@@ -14,8 +14,10 @@ default. Which files those are is checkov's own detection.
 Only the scanned commit configures checkov: it is run with an empty home directory and without
 `CKV_CHECK` / `CKV_SKIP_CHECK`, so a `.checkov.yaml` of whoever runs the scan changes nothing.
 The record names every path the repository skips and every check it turns off (`skip-check`,
-`check`, `skip-framework` and inline `checkov:skip` comments). A config file that cannot be read
-is `incomplete`.
+`check`, `skip-framework` and inline `checkov:skip` comments), and only when every name fits
+on the record. A list of more than 500 names, or a name longer than 500 characters, is not
+shortened: the run is `incomplete` and that list is left unnamed. A config file that cannot
+be read is `incomplete`.
 checkov's `secrets` and package (SCA) frameworks are never run: secrets are the `secrets`
 category's, and SCA needs a vendor account.
 
@@ -73,7 +75,10 @@ SKIP_PATHS = ("node_modules",)
 CONFIG_FILES = (".checkov.yaml", ".checkov.yml")
 #: The keys of a checkov config that skip files or turn checks off.
 _CONFIG_KEYS = ("skip-path", "skip-check", "check", "skip-framework")
-#: The most skipped paths or turned-off checks one record names; the server refuses more.
+#: The most skipped paths or turned-off checks one record names; the server refuses more,
+#: and refuses a name longer than `_MAX_DISCLOSED_LEN`. A list past either bound is not cut
+#: down to fit — that would record a shorter set as every exclusion. The run is incomplete
+#: and that list is left unnamed.
 MAX_DISCLOSED = 500
 _MAX_DISCLOSED_LEN = 500
 REPORT_NAME = "results_json.json"
@@ -236,11 +241,14 @@ def repo_config(root: Path) -> RepoConfig:
     return cfg
 
 
-def _bounded(values: list[str]) -> list[str]:
-    values = [v[:_MAX_DISCLOSED_LEN] for v in values]
-    if len(values) <= MAX_DISCLOSED:
-        return values
-    return values[:MAX_DISCLOSED - 1] + [f"and {len(values) - MAX_DISCLOSED + 1} more"]
+def _representable(values: list[str]) -> bool:
+    """True when the server can store every name unchanged.
+
+    It refuses more than MAX_DISCLOSED entries, an entry longer than
+    _MAX_DISCLOSED_LEN, or a blank one. A shorter stand-in is not the list.
+    """
+    return len(values) <= MAX_DISCLOSED and all(
+        bool(v.strip()) and len(v) <= _MAX_DISCLOSED_LEN for v in values)
 
 
 @contextmanager
@@ -466,8 +474,26 @@ def scan(root: Path, run: Runner, timeout: int) -> Result:
         res = _incomplete(str(exc))
     except OSError as exc:
         res = _incomplete(f"checkov could not run ({type(exc).__name__})")
-    res.skipped_paths = _bounded(cfg.skip_paths)
-    res.skipped_checks = _bounded(list(dict.fromkeys(cfg.skipped_checks + inline)))
+    paths = list(cfg.skip_paths)
+    checks = list(dict.fromkeys(cfg.skipped_checks + inline))
+    withheld: list[str] = []
+    if _representable(paths):
+        res.skipped_paths = paths
+    else:
+        withheld.append(f"{len(paths)} skipped path(s)")
+    if _representable(checks):
+        res.skipped_checks = checks
+    else:
+        withheld.append(f"{len(checks)} turned-off check(s)")
+    if withheld:
+        # Fail closed. A complete or not_applicable result whose exclusions were
+        # shortened reads as every path the repository named.
+        res.status = "incomplete"
+        res.sub_results = {s: "incomplete" for s in SUB_RESULTS}
+        clause = ("the repository's exclusions cannot be named in full ("
+                  + ", ".join(withheld) + "); that list was not recorded")
+        res.note = f"{res.note}; {clause}" if res.note else clause
+        return res
     if res.status == "not_applicable" and res.skipped_paths:
         res.note += f"; skipped by the repository: {', '.join(res.skipped_paths)}"
     return res
