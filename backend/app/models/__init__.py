@@ -6276,6 +6276,9 @@ class ArbiterSetting(Base):
     model: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
     max_running: Mapped[int] = mapped_column(Integer, default=2, server_default="2",
                                              nullable=False)
+    #: Why the last start was refused for its model (GRPH-3428); empty when none.
+    last_failure: Mapped[str] = mapped_column(String, default="", server_default="",
+                                              nullable=False)
 
 
 class ArbiterWatcherReport(Base):
