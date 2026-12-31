@@ -157,6 +157,21 @@ describe("Planner line (GRPH-3522)", () => {
     expect(held).toHaveTextContent("CORE-4 held: shares api.ts with CORE-2 (contention)");
   });
 
+  it("marks an unassigned allocation as unassigned instead of naming its delegator", () => {
+    const p = agent("planner-1", {
+      role: "planner",
+      delegations: { open: 1, claimed: 0, finished: 0, expired: 0, closed: 0, oldest_open_seconds: 120, rows: [delegationRow()] },
+    });
+    const r = room("Core Platform", [p]);
+    const strip = planner([r]);
+    fireEvent.click(strip.getByRole("button", { name: "Planner detail" }));
+    const allocatedRegion = within(strip.getByRole("region", { name: "Allocated" }));
+    expect(allocatedRegion.getByTestId("planner-allocated")).toHaveTextContent("unassigned");
+    expect(allocatedRegion.getByTestId("planner-allocated")).toHaveTextContent("CORE-102");
+    expect(allocatedRegion.getByTestId("planner-allocated")).toHaveTextContent("Core Platform");
+    expect(allocatedRegion.queryByText("planner-1")).toBeNull();
+  });
+
   it("with no planner online says so and does not show a queue of 0 as a planner's", () => {
     const strip = planner([room("Core", [agent("builder-1")])]);
     expect(strip.getByTestId("planner-none")).toHaveTextContent("No planner online");

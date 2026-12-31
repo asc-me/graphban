@@ -112,23 +112,22 @@ const CORE: LiveRoom = {
     [
       agent("CORE-A1", "builder-1", [
         holding("CORE-103", "Cache the board read", "build", { prd: "CORE-P1" }),
-      ], {
-        delegations: {
-          open: 1, claimed: 0, finished: 0, expired: 0, closed: 0, oldest_open_seconds: 120,
-          rows: [{
-            id: "d1", item: "CORE-102", state: "open", lane: "backend", requested_tier: "cheap",
-            declared_tier: null, declared_model: null, mismatch: false, delegated_by: "CORE-A1",
-            agent_id: null, linked_by: null, outcome: null, closed_reason: null, closed_by: null,
-            note: "", created_at: SERVED_AT, claimed_at: null, age_seconds: 120,
-          }],
-        },
-      }),
+      ]),
       agent("CORE-A2", "builder-2", [
         holding("CORE-104", "Export the audit log", "review", { status: "review", prd: "CORE-P1" }),
       ], { model: "sonnet" }),
       agent("CORE-PLN", "planner-1", [], {
         role: "planner",
         last_call: { tool: "delegate", target: "CORE-102", at: SERVED_AT, ok: true },
+        delegations: {
+          open: 1, claimed: 0, finished: 0, expired: 0, closed: 0, oldest_open_seconds: 120,
+          rows: [{
+            id: "d1", item: "CORE-102", state: "open", lane: "backend", requested_tier: "cheap",
+            declared_tier: null, declared_model: null, mismatch: false, delegated_by: "CORE-PLN",
+            agent_id: null, linked_by: null, outcome: null, closed_reason: null, closed_by: null,
+            note: "", created_at: SERVED_AT, claimed_at: null, age_seconds: 120,
+          }],
+        },
       }),
       // The rooms read sends a `done` ticket only while an agent still holds it: `unheld`
       // never lists one (GRPH-3539).
