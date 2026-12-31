@@ -109,6 +109,10 @@ class FleetKeyIn(BaseModel):
     # role must be `worker`. Not with `review_seat`.
     arbiter_seat: str = ""
     question: str = ""
+    # GRPH-3425. What the start record carries about the child it is for. All optional.
+    machine: str = ""
+    model: str = ""
+    harness: str = ""
 
 
 @router.get("/presence")
@@ -182,7 +186,8 @@ def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get
             wave=body.wave, label=body.label, also=body.also,
             session_id=session_id, asking_key=asking_key,
             review_seat=body.review_seat, review_item=body.item,
-            arbiter_seat=body.arbiter_seat, question=body.question)
+            arbiter_seat=body.arbiter_seat, question=body.question,
+            machine=body.machine, model=body.model, harness=body.harness)
     except ValueError as e:
         raise HTTPException(422, str(e))
     except fleet_svc.FleetMintRefused as e:

@@ -74,8 +74,12 @@ def db(_clean_database):
 
 @pytest.fixture()
 def proj(client, auth):
-    return client.post("/api/projects", json={"name": "Arbitrated"},
-                       headers=auth).json()["id"]
+    pid = client.post("/api/projects", json={"name": "Arbitrated"},
+                      headers=auth).json()["id"]
+    # GRPH-3425: a start is refused while the arbiter is off for the project.
+    assert client.put(f"/api/projects/{pid}/arbiter", json={"on": True},
+                      headers=auth).status_code == 200
+    return pid
 
 
 @pytest.fixture()
@@ -462,6 +466,11 @@ def test_an_arbiter_key_never_carries_gate_and_a_read_write_key_mints_it(
     # Asking key with gate: the minted arbiter key still has no gate.
     row = db.scalars(select(ApiKey).where(ApiKey.arbiter_seat_id.is_not(None))).first()
     assert row is not None and sorted(row.scopes) == ["read", "write"]
+    # GRPH-3425: one start at a time per question; end the first before the next asks.
+    from app.models import ArbiterStart
+
+    db.query(ArbiterStart).update({"open_slot": None, "ending": "exited"})
+    db.commit()
     # Asking key with read and write only: mints it too.
     rw = client.post("/api/api-keys", json={"name": "rw", "project_id": proj,
                      "scopes": ["read", "write"]}, headers=auth).json()["plaintext"]
