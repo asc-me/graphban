@@ -45,6 +45,12 @@ describe("Live fixture (GRPH-3512)", () => {
     expect([...stages].sort()).toEqual(["build", "learn", "merge", "plan", "review", "spec"]);
   });
 
+  it("lists no unheld ticket the rooms read would not send (GRPH-3539)", () => {
+    const statuses = LIVE_FIXTURE_ROOMS.rooms.flatMap((r) => (r.unheld?.tickets ?? []).map((t) => t.status));
+    expect(statuses.length).toBeGreaterThan(0);
+    for (const status of statuses) expect(["next", "in_progress", "review", "blocked"]).toContain(status);
+  });
+
   it("holds each special state the PRD section lists", () => {
     const states = tickets.map(ticketStatusState);
     expect(states).toContain("blocked_needs_you");

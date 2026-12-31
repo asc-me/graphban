@@ -126,6 +126,18 @@ const CORE: LiveRoom = {
       agent("CORE-A2", "builder-2", [
         holding("CORE-104", "Export the audit log", "review", { status: "review", prd: "CORE-P1" }),
       ], { model: "sonnet" }),
+      // The rooms read sends a `done` ticket only while an agent still holds it: `unheld`
+      // never lists one (GRPH-3539).
+      agent("CORE-A3", "builder-6", [
+        holding("CORE-105", "Index the delegation table", "merge", {
+          status: "done", kind: "chore", phase: "integrating", phase_basis: "pr recorded",
+          pr: { state: "recorded", url: "https://github.com/example/core/pull/105" },
+        }),
+        holding("CORE-106", "Fix the stale presence dot", "learn", {
+          status: "done", kind: "fix", prd: "CORE-P3",
+          phase: "unknown", phase_basis: "no signal matched (status done)",
+        }),
+      ]),
     ],
     4,
     {
@@ -138,8 +150,6 @@ const CORE: LiveRoom = {
   unheld: unheld([
     unheldTicket("CORE-101", "Spec the retention window", "spec", "next", { prd: "CORE-P2" }),
     unheldTicket("CORE-102", "Page the item list", "plan", "next", { prd: "CORE-P1" }),
-    unheldTicket("CORE-105", "Index the delegation table", "merge", "done", { kind: "chore" }),
-    unheldTicket("CORE-106", "Fix the stale presence dot", "learn", "done", { kind: "fix" }),
   ]),
 };
 
