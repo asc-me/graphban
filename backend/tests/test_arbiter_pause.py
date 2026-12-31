@@ -16,7 +16,7 @@ from app.models import Alert, ArbiterPause, ArbiterStart, ArbiterWatcherReport, 
 from app.services import arbiter_pause
 
 from tests.test_arbiter_key import (  # noqa: F401 - fixtures
-    _question, db, fleet, other_proj, proj, watcher_key,
+    _ok, _question, _recommend, _register, db, fleet, other_proj, proj, watcher_key,
 )
 from tests.test_arbiter_queue import _ask, _project, _start as _queue_start, _wanted, wk  # noqa: F401
 from tests.test_arbiter_starts import _end, _item, _start, _tries  # noqa: F401
@@ -69,6 +69,30 @@ def test_the_ending_uses_no_try_and_the_question_stays_wanted(
     assert _tries(db, wait) == []
     assert "arbiter_left_to_person" not in (_item(db, wait).decision or {})
     assert db.query(ArbiterPause).filter_by(machine="m1").one().reason == ending
+
+
+@pytest.mark.parametrize("ending", ["out_of_quota", "signed_out"])
+def test_a_recommendation_then_a_pause_ending_is_recorded_as_recommended(
+        client, proj, watcher_key, fleet, db, ending):
+    """GRPH-3432: a child that recommended is stored as it is today, even if the watcher
+    later reports out_of_quota or signed_out. The ruling is the ending; no pause."""
+    _item_row, wait = _question(client, watcher_key, fleet["worker"])
+    seat, code, r = _start(client, proj, watcher_key, fleet, wait)
+    assert r.status_code == 201
+    _on(db, seat)
+    bound = {"key": r.json()["plaintext"], "code": code}
+    me = _register(client, bound)
+    _ok(client, bound["key"], "recommend_ruling",
+        _recommend(client, bound["key"], me, wait))
+    out = _end(client, watcher_key, proj, wait, seat, ended=ending)
+    assert out["try"]["ended"] == "recommended" and out["try"]["recommended"] is True
+    assert out.get("paused") is not True
+    db.expire_all()
+    [tried] = _tries(db, wait)
+    assert (tried["ended"], tried["recommended"]) == ("recommended", True)
+    assert db.query(ArbiterPause).filter_by(machine="m1").first() is None
+    start = db.query(ArbiterStart).filter_by(seat_id=seat).one()
+    assert start.ending == "recommended" and start.open_slot is None
 
 
 def test_no_reset_time_refuses_for_30_minutes_then_allows_one(db):
