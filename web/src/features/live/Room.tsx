@@ -1,16 +1,16 @@
 import { HandOff } from "@/components/kit/HandOff";
-import { STAGE_LABEL, StageStrip } from "@/components/kit/StageStrip";
+import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import { TicketChip } from "@/components/kit/TicketChip";
 import { formatCount } from "@/lib/format";
 import { LIVE_STAGES, type LiveRoom } from "@/lib/types";
 import { cn } from "@/lib/cn";
 
 import { QueueStatus, RoomQueues } from "./RoomQueues";
+import { StageCells } from "./StageCells";
 import {
   type RoomTicket,
   roomCounts,
   roomTickets,
-  stageAgentCounts,
   unheldMore,
   ticketsByPrd,
   ticketFaceFill,
@@ -131,8 +131,8 @@ function StageRow({
   );
 }
 
-/** One room (GRPH-2937): a project's seven stages, its tickets as Ticket Chips, the agents
- *  working at each stage, and a count line. */
+/** One room (GRPH-2937): a project's seven stages, its tickets as Ticket Chips, the ticket
+ *  total and state above each stage, and a count line. */
 export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide, onTicket }: RoomProps) {
   const tickets = roomTickets(room.board, room.unheld);
   const counts = roomCounts(room.board, tickets);
@@ -174,8 +174,7 @@ export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide, o
           Hide {room.name}
         </button>
       </header>
-      <p className="mt-2 text-small text-faint">Number above each stage: agents working there</p>
-      <StageStrip counts={stageAgentCounts(room.board)} />
+      <StageCells tickets={tickets} unheld={room.unheld} />
       {view === "stage" ? (
         <StageRow tickets={tickets} moved={moved} reduced={reduced} onTicket={onTicket} unheld={room.unheld} />
       ) : (

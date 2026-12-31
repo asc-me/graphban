@@ -56,6 +56,22 @@ describe("AlertsBell (GRPH-2151)", () => {
     expect(drained.className).not.toBe(stalled.className);
   });
 
+  it("shows the model hold and links to the open run (GRPH-3536)", async () => {
+    state.feed = {
+      unread: 1,
+      alerts: [{
+        ...drain("al_a", "drain_waiting", "OTH-P7 waiting on a model limit"),
+        run_id: "run_1",
+        body: "adapter: some-model on claude is at its usage limit until noon",
+      }],
+    };
+    mount();
+    await userEvent.click(await screen.findByRole("button", { name: /alerts/i }));
+    expect((await screen.findByTestId("alert-impact")).textContent).toBe("Model limit");
+    expect(screen.getByTestId("alert-body").textContent).toContain("some-model");
+    expect(screen.getByRole("link").getAttribute("href")).toBe("/p/OTH/runs/run_1");
+  });
+
   it("a drain notice links to its run, else the Runs list for its PRD (GRPH-2217)", async () => {
     state.feed = {
       unread: 2,
