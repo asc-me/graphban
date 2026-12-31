@@ -51,6 +51,16 @@ export const LAYOUT_PORT = portFrom(process.env.LAYOUT_PORT!, "LAYOUT_PORT");
 export const BENCH_ORIGIN = `http://127.0.0.1:${BENCH_PORT}`;
 export const LAYOUT_ORIGIN = `http://127.0.0.1:${LAYOUT_PORT}`;
 
+/**
+ * Vite dependency cache for one e2e server, relative to `web/`. The port is part of the name
+ * because two checkouts can link the same `node_modules`, and concurrent runs take different
+ * ports: with one shared path, a run re-optimizes `deps` under the other, whose pages then get
+ * 504 (GRPH-3543).
+ */
+export function depsCacheDir(server: "bench" | "layout", port: number): string {
+  return `node_modules/.vite-e2e/${server}-${port}`;
+}
+
 /** `node <vite bin>` for one e2e vite config; relative to `web/`, playwright's cwd. */
 export function viteCommand(config: string, port: number): string {
   return `node node_modules/vite/bin/vite.js --config ${config} --host 127.0.0.1 --port ${port} --strictPort`;
