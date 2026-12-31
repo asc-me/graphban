@@ -994,13 +994,15 @@ def _prd_key_home(db: Session, key: ApiKey) -> tuple[str, str]:
 
 
 def _prd_key_seat_inside(db: Session, home: tuple[str, str], seat, item_id=None) -> bool:
-    """A seat is inside the PRD when it was minted for it or is bound to one of its items;
-    a delegation (`seat` None) when its item is one."""
+    """A seat needs a matching PRD or bound item. When it names both, both must match.
+    A delegation (`seat` None) is checked by its item."""
     if seat is not None:
-        if seat.project_id != home[0]:
+        if seat.project_id != home[0] or seat.line_id:
             return False
-        if seat.prd_id == home[1]:
-            return True
+        if seat.prd_id and seat.prd_id != home[1]:
+            return False
+        if not seat.item_id:
+            return seat.prd_id == home[1]
         item_id = seat.item_id
     item = db.get(Item, item_id) if item_id else None
     return item is not None and (item.project_id, item.prd_id) == home
@@ -1137,7 +1139,15 @@ def require_prd_key_caller(db: Session, key: ApiKey, tool: str, agent_id,
     """
     if not key.prd_id:
         return
-    require_prd_key_tool(db, key, tool, tool not in _read_only_tools(), args or {})
+    args = args or {}
+    require_prd_key_tool(db, key, tool, tool not in _read_only_tools(), args)
+    # Registration commits the seat and agent before attempting a bound claim.
+    # Check the code here, even for a seat with no item to claim.
+    if tool == "register_agent" and (code := args.get("enrolment_code")):
+        if not _prd_key_id_inside(db, key, _prd_key_home(db, key), "seat_code", code):
+            raise Refused(
+                403, f"api key {key.name!r} is limited to PRD {key.prd_id}; register_agent "
+                "requires a seat for that PRD or one of its items", rule_id=PRD_KEY_RULE)
     if isinstance(agent_id, str) and agent_id:
         agent = db.get(Agent, agent_id)
         if agent is None or agent.api_key_id != key.id:
@@ -1150,7 +1160,7 @@ def require_prd_key_caller(db: Session, key: ApiKey, tool: str, agent_id,
             403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {tool} needs the "
             "agent_id this key registered", rule_id=PRD_KEY_RULE,
             hint="register_agent with this key and pass the agent_id it returns")
-    require_prd_key_item_write(db, key, tool, args or {})
+    require_prd_key_item_write(db, key, tool, args)
 
 
 # Item-targeting writes and the args naming the item(s) they write. Bounding claims alone is

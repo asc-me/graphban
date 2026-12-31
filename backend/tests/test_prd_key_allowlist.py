@@ -479,6 +479,51 @@ def _person_seat(client, auth, db, proj, **fields):
     return seat["id"], seat["code"]
 
 
+def test_registration_only_redeems_seats_inside_the_keys_prd(client, auth, db, two_drains):
+    from app.models import Agent, Enrolment
+    from app.services import keys as keys_svc
+
+    d = two_drains
+    own = _stored_prd(db, d["own"])
+    other = _stored_prd(db, d["other"])
+    inside = _item(client, d["planner_key"], "inside", ["y.py"], prd_id=d["own"])
+    outside = _item(client, d["planner_key"], "outside", ["x.py"], prd_id=d["other"])
+    own_item = keys_svc.resolve_item(db, inside)
+    other_item = keys_svc.resolve_item(db, outside)
+    agents = set(db.scalars(select(Agent.id)))
+
+    foreign = _person_seat(client, auth, db, d["proj"], prd_id=other)
+    refused = [
+        foreign,
+        _person_seat(client, auth, db, d["proj"], item_id=other_item),
+        _person_seat(client, auth, db, d["proj"]),
+        _person_seat(client, auth, db, d["proj"], prd_id=own, item_id=other_item),
+        _person_seat(client, auth, db, d["proj"], prd_id=other, item_id=own_item),
+    ]
+    for seat_id, code in refused:
+        result = _mcp(client, d["limited"], "register_agent", {"enrolment_code": code})
+        db.expire_all()
+        seat = db.get(Enrolment, seat_id)
+        assert seat.consumed_at is None and seat.consumed_by is None
+        assert set(db.scalars(select(Agent.id))) == agents
+        for item_id in (own_item, other_item):
+            assert db.get(Item, item_id).status == "next"
+        err = _err(result)
+        assert err["rule_id"] == "keys.prd_limited"
+        assert "register_agent" in err["message"] and code not in err["message"]
+
+    # The same code still works for an unlimited key.
+    _ok(_mcp(client, d["planner_key"], "register_agent", {"enrolment_code": foreign[1]}))
+    for fields in ({"prd_id": own}, {"item_id": own_item}):
+        seat_id, code = _person_seat(client, auth, db, d["proj"], **fields)
+        result = _ok(_mcp(client, d["limited"], "register_agent", {"enrolment_code": code}))
+        db.expire_all()
+        seat = db.get(Enrolment, seat_id)
+        assert seat.consumed_at is not None and seat.consumed_by == result["agent_id"]
+    assert result["assigned"]["state"] == "claimed"
+    assert db.get(Item, own_item).claimed_by == result["agent_id"]
+
+
 def _launched(db, seat_id):
     from app.models import Enrolment
 
