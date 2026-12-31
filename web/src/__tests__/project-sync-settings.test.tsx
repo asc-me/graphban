@@ -229,3 +229,78 @@ describe("Settings → Sync project sync", () => {
     });
   });
 });
+
+describe("Settings → Sync: sharing switch (GRPH-3448)", () => {
+  const withLocal = (extra: Record<string, unknown>) =>
+    api.syncCloudProjects.mockResolvedValue({
+      status: "ok", projects: [], mapping: [], local: [{ ...local, ...extra }],
+    });
+  const SWITCH = /Share host names and recommendations with the console/;
+
+  it("an admin turns it on and a refused save leaves the stored value", async () => {
+    const user = userEvent.setup();
+    api.syncStatus.mockResolvedValue(status(true));
+    withLocal({ effective_sync: "full", share_details: false });
+    renderPanel();
+    const card = await screen.findByTestId("project-sync");
+    const sw = await within(card).findByRole("switch", { name: SWITCH });
+    expect(sw).not.toBeChecked();
+    const err = new Error(JSON.stringify({ detail: "admins only" }));
+    (err as Error & { status: number }).status = 403;
+    api.putProjectSync.mockRejectedValueOnce(err);
+    await user.click(sw);
+    await waitFor(() => expect(api.putProjectSync).toHaveBeenCalledWith("core", { share_details: true }));
+    expect(await within(card).findByRole("alert")).toBeInTheDocument();
+    expect(within(card).getByRole("switch", { name: SWITCH })).not.toBeChecked();
+    expect(within(card).queryByTestId("share-details-not-full")).not.toBeInTheDocument();
+  });
+
+  it("says nothing is sent while the project is not on full sync", async () => {
+    api.syncStatus.mockResolvedValue(status(true));
+    withLocal({ effective_sync: "summaries", share_details: true });
+    renderPanel();
+    const card = await screen.findByTestId("project-sync");
+    expect(await within(card).findByTestId("share-details-not-full")).toHaveTextContent("nothing is sent");
+  });
+
+  it("shows the unconfirmed-off message only when the report is owed", async () => {
+    api.syncStatus.mockResolvedValue(status(true));
+    withLocal({ effective_sync: "full", share_details: false, share_details_unconfirmed: true });
+    const first = renderPanel();
+    const card = await screen.findByTestId("project-sync");
+    expect(await within(card).findByTestId("share-details-unconfirmed")).toHaveTextContent(
+      "The console hasn't confirmed it deleted what it had. This server tries again on each sync.",
+    );
+    first.unmount();
+    withLocal({ effective_sync: "full", share_details: false, share_details_unconfirmed: false });
+    renderPanel();
+    const again = await screen.findByTestId("project-sync");
+    await within(again).findByRole("switch", { name: SWITCH });
+    expect(within(again).queryByTestId("share-details-unconfirmed")).not.toBeInTheDocument();
+  });
+
+  it("a non-admin sees the value and no working control", async () => {
+    // Live Settings: GET /api/sync/projects is 403 for a non-admin. The row
+    // has to come from status, which already carries the sharing value.
+    api.syncStatus.mockResolvedValue({
+      ...status(true),
+      can_link: false,
+      projects: [{
+        ...status(true).projects[0],
+        share_details: true, effective_sync: "full", share_details_unconfirmed: false,
+      }],
+    });
+    const refused = new Error("only an admin of this box can map projects of it to a cloud org");
+    (refused as Error & { status: number }).status = 403;
+    api.syncCloudProjects.mockRejectedValue(refused);
+    renderPanel();
+    const card = await screen.findByTestId("project-sync");
+    const sw = await within(card).findByRole("switch", { name: SWITCH });
+    expect(sw).toBeChecked();
+    expect(sw).toBeDisabled();
+    expect(within(card).getByTestId("share-details-readonly")).toHaveTextContent(
+      "Only a server admin can change this.",
+    );
+    expect(screen.queryByText("Project sync was not read.")).not.toBeInTheDocument();
+  });
+});

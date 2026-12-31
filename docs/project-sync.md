@@ -209,9 +209,15 @@ records `enabled_by` / `enabled_at`. Saving the stored value again is not a
 change and writes neither. It adds to full sync and never changes the sync
 level. `project_sync_lifecycle.details_may_go_out(mapping)` is the one test
 senders call: true only when `share_details` is on AND `holders_on` is true.
+Pointing a project at a different console project (`set_project_map`, the project
+sync admin save, a legacy link fill) turns it back off, so an admin has to say yes
+again (GRPH-3481); saving the same console project keeps it.
 The project list returns `share_details` on every `local` and `mapping` row.
 `GET /api/sync/status` returns it on each project the viewer can read, so the
-owner who cannot change it still sees it.
+owner who cannot change it still sees it. Status also returns `effective_sync`
+and `share_details_unconfirmed` on that row: Settings draws the sharing switch
+from status when the viewer is not a box admin, because `GET /api/sync/projects`
+is admin-only.
 
 `cloud_project_id` (with `sync_level` `sync` or `digests`, never with
 `create_in_org`) maps this one project to an existing cloud project. No other
@@ -283,6 +289,18 @@ registered. After an upgrade `_resume` queues the items whose body hash changed,
 
 The Live snapshot has no sender today and none is built here. When it is built, its labels
 must use `short_agent_label`.
+
+## The sharing switch in Settings (GRPH-3448)
+
+Each project's row in Settings, cloud sync, has "Share host names and recommendations with the
+console". It saves through `PUT /api/sync/projects/{id}` with `share_details` (box admin); a
+refused save shows why and the switch stays on the stored value. A person who is not an admin
+sees the value and a disabled control with the reason. That read is `GET /api/sync/status`,
+not the admin-only project list. While `effective_sync` is not `full` the
+row says nothing is sent whatever the switch says. `GET /api/sync/projects` and
+`GET /api/sync/status` return `share_details_unconfirmed` on each project: sharing is off here
+but `reported_detail_sharing` is still `on`, so the console has not confirmed deleting. The row
+then shows that the server tries again on each sync; a project that never shared reads `false`.
 
 ## Model, harness and who asked (GRPH-3441)
 
