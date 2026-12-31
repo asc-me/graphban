@@ -98,6 +98,9 @@ class RegisterIn(BaseModel):
 
 class RefreshIn(BaseModel):
     refresh_token: str
+    # The web app says so; a browser refresh token that names no session is refused
+    # (GRPH-P167: a sign-in from before sessions existed has no start date).
+    client: str | None = None
 
 
 class TokenOut(BaseModel):

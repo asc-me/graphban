@@ -44,6 +44,18 @@ async function renderLogin() {
 }
 
 describe("login page (GRPH-912)", () => {
+  it("says the sign-in reached its maximum age and returns to the page they were on (GRPH-P167)", async () => {
+    sessionStorage.setItem("al_signin_ended", JSON.stringify({ reason: "max_age", path: "/p/core/items?x=1" }));
+    auth.login.mockResolvedValue(undefined);
+    await renderLogin();
+    expect(screen.getByTestId("signin-max-age")).toHaveTextContent("maximum age");
+    await userEvent.type(screen.getByLabelText("Email"), "a@b.co");
+    await userEvent.type(screen.getByLabelText("Password"), "secret-pass");
+    await userEvent.click(screen.getByRole("button", { name: /sign in/i }));
+    await waitFor(() => expect(window.location.pathname + window.location.search).toBe("/p/core/items?x=1"));
+    expect(sessionStorage.getItem("al_signin_ended")).toBeNull();
+  });
+
   it("associates the Email label so getByLabel works", async () => {
     await renderLogin();
     expect(screen.getByLabelText("Email")).toBeInTheDocument();

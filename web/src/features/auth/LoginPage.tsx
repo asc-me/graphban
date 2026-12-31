@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/cn";
 
-import { api } from "@/lib/api";
+import { api, clearSignInEnded, takeSignInEnded } from "@/lib/api";
 import { useConfig } from "@/lib/queries";
 
 import { LicenseCheckbox } from "./AcceptLicensePage";
@@ -73,6 +73,9 @@ export function LoginPage() {
   const [sent, setSent] = React.useState(false);
   const [noEmail, setNoEmail] = React.useState(false);
   const [error, setError] = React.useState("");
+  // GRPH-P167: the sign-in ended at its maximum age. Read once; the page they were on is
+  // restored after the next sign-in.
+  const [ended] = React.useState(() => takeSignInEnded());
   const [busy, setBusy] = React.useState(false);
 
   const isSignup = mode === "signup";
@@ -98,6 +101,12 @@ export function LoginPage() {
         await register(name.trim(), email.trim(), handle.trim(), password, acceptLicense, undefined, productUpdates);
       } else {
         await login(email.trim(), password);
+        if (ended) {
+          clearSignInEnded();
+          if (ended.path && ended.path !== window.location.pathname + window.location.search) {
+            window.history.replaceState(null, "", ended.path);
+          }
+        }
       }
     } catch (err) {
       setError(
@@ -230,6 +239,12 @@ export function LoginPage() {
               <ProductUpdatesCheckbox checked={productUpdates} onChange={setProductUpdates} />
               <RegistrationNotice />
             </>
+          )}
+
+          {ended && !isSignup && (
+            <p className="mb-4 text-[12px] text-muted" role="status" data-testid="signin-max-age">
+              Your sign-in reached its maximum age. Sign in again to carry on where you were.
+            </p>
           )}
 
           {error && (
