@@ -531,6 +531,19 @@ describe("Updates nav source", () => {
     expect(src).toContain('settingsPath("deployment/updates")');
   });
 
+  it("stacks Settings below md so Updates notes can be read at phone width", () => {
+    const sources = import.meta.glob("../features/settings/SettingsView.tsx", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>;
+    const src = Object.values(sources)[0] ?? "";
+    expect(src.match(/grid-cols-1 grid-rows-\[auto_minmax\(0,1fr\)\] md:grid-cols-\[200px_1fr\]/g)?.length).toBe(2);
+    const css = readFileSync("src/index.css", "utf8");
+    expect(css).toMatch(/@media \(max-width: 767px\) \{[\s\S]*\.u-call \{ flex-wrap: wrap;/);
+    expect(css).toMatch(/@media \(max-width: 767px\) \{[\s\S]*\.u-call-title \{ white-space: normal;/);
+  });
+
   it("puts Check and Install in the Status header, before the release notes", async () => {
     updateCheckSpy.mockResolvedValue(available());
     renderPage();
