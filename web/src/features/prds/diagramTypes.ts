@@ -82,7 +82,7 @@ export function typeRefusal(type: string, family: string): string {
   const ok = FITS[type] ?? [];
   if (family === "sketch") return `${label} needs a typed drawing; a sketch is always Freeform.`;
   if (ok.includes(family)) return "";
-  return `${label} cannot be drawn as a ${family || "this"} diagram; it needs ${ok.join(", ")}.`;
+  return `${label} cannot be drawn as ${/^[aeiou]/.test(family) ? "an" : "a"} ${family || "this"} diagram; it needs ${ok.join(", ")}.`;
 }
 
 /** The type tag a block's text carries; no tag reads as freeform. */

@@ -262,11 +262,11 @@ def test_the_entrypoint_stops_uvicorn_reconfiguring_logging_underneath_it():
 
 
 def test_the_bind_stays_ipv4_because_the_front_end_assumes_ipv4():
-    """A cross-file invariant that only prose held. `web/Caddyfile` notes
-    that uvicorn binds 0.0.0.0, and says whoever changes the
-    bind must change that too. Nothing enforced it: an entrypoint reading HOST from the
-    environment would let the two drift with no diff to review, and nginx would resolve an
-    AAAA record pointing at an address nothing is listening on.
+    """A cross-file invariant that only prose held. `web/Caddyfile` notes that uvicorn
+    binds 0.0.0.0, and says whoever changes that default must change the note too.
+
+    `HOST` overrides it for the native units (GRPH-3577), so what is pinned here is the
+    default a container gets; `test_serve.py` asserts the value uvicorn is handed.
     """
     import inspect
     import pathlib
@@ -274,7 +274,7 @@ def test_the_bind_stays_ipv4_because_the_front_end_assumes_ipv4():
     from app import serve
 
     src = inspect.getsource(serve.main)
-    assert 'host="0.0.0.0"' in src, "the bind is no longer a hardcoded IPv4 address"
+    assert 'or "0.0.0.0"' in src, "the default bind is no longer the IPv4 wildcard"
 
     caddyfile = pathlib.Path(__file__).resolve().parents[2] / "web" / "Caddyfile"
     assert "uvicorn binds 0.0.0.0 (IPv4 only)" in caddyfile.read_text(), (
