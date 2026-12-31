@@ -74,52 +74,34 @@ function serverStatuses(): string[] {
   return readStatuses(readFileSync(resolve(backend, "app/services/items.py"), "utf8"));
 }
 
-/**
- * Names assigned a string, so `state = "deferred"; return state` is read. A name assigned a
- * call (`own = _open_decision_state(item)`) is a pass-through: `return own` names no new state.
- */
-function assignedIn(body: string, src: string): { values: Map<string, string>; passed: Set<string> } {
-  const values = new Map<string, string>();
-  const passed = new Set<string>();
-  const re =
-    /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"\\]*)"|'([^'\\]*)'|([A-Z][A-Z0-9_]+))\s*(?:#.*)?$/gm;
-  for (const a of body.matchAll(re)) {
-    const name = a[1]!;
-    if (a[2] !== undefined) values.set(name, a[2]);
-    else if (a[3] !== undefined) values.set(name, a[3]);
-    else if (a[4] !== undefined) {
-      const value = moduleString(src, a[4]);
-      if (value !== undefined) values.set(name, value);
-    }
+/** Keep every branch. Only resolve assignments to names that a return actually uses. */
+function assignedIn(body: string): Map<string, string[]> {
+  const assignments = new Map<string, string[]>();
+  for (const match of body.matchAll(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?!=)(.*)$/gm)) {
+    const name = match[1]!;
+    const expressions = assignments.get(name) ?? [];
+    expressions.push(match[2]!);
+    assignments.set(name, expressions);
   }
-  for (const a of body.matchAll(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*\s*\(/gm)) {
-    passed.add(a[1]!);
-  }
-  return { values, passed };
+  return assignments;
 }
 
-/** One side of a return: a string, `None`, a constant, a name assigned above, or a pass-through. */
-function readOneState(
-  raw: string,
-  src: string,
-  values: Map<string, string>,
-  passed: Set<string>,
-): string[] {
+function readOneState(raw: string, src: string, assignments?: Map<string, string[]>): string[] {
   const expr = raw.trim();
   if (expr === "None") return [];
   const quoted = pythonString(expr);
   if (quoted !== null) return [quoted];
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr)) {
-    if (values.has(expr)) return [values.get(expr)!];
-    if (/^[A-Z][A-Z0-9_]+$/.test(expr)) {
-      const value = moduleString(src, expr);
-      if (value !== undefined) return [value];
-    }
-    if (passed.has(expr)) return [];
-    throw new Error(`cannot read a return in backend waits.py: ${expr}`);
+  const expressions = assignments?.get(expr);
+  if (expressions) {
+    return expressions.flatMap((value) => readReturned(value, src));
   }
-  // A call or a lookup names no new state. A quote buried in one is still unreadable.
-  if ((/^[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(expr) || /[.\[]/.test(expr)) && !/["']/.test(expr)) return [];
+  if (/^[A-Z][A-Z0-9_]+$/.test(expr)) {
+    const value = moduleString(src, expr);
+    if (value !== undefined) return [value];
+  }
+  // The single read passes through the shared helpers or a warmed state.
+  if (/^_(?:open_decision_state|state_with_deps)\(.*\)$/.test(expr) && !/["']/.test(expr)) return [];
+  if (expr === "warmed[item.id]") return [];
   throw new Error(`cannot read a return in backend waits.py: ${expr}`);
 }
 
@@ -127,22 +109,17 @@ function readOneState(
  * States one `return` yields. In `A if cond else B` only A and B are states; the condition
  * names none. Anything else left on the line fails the read, even when another return parsed.
  */
-function readReturned(
-  expr: string,
-  src: string,
-  values: Map<string, string>,
-  passed: Set<string>,
-): string[] {
+function readReturned(expr: string, src: string, assignments?: Map<string, string[]>): string[] {
   const clean = expr.replace(/#.*$/, "").trim();
   if (clean === "") throw new Error("cannot read a return in backend waits.py: <empty>");
   const tern = clean.match(/^(.+?) if (.*) else (.+)$/);
   if (tern) {
     return [
-      ...readOneState(tern[1]!, src, values, passed),
-      ...readOneState(tern[3]!, src, values, passed),
+      ...readOneState(tern[1]!, src, assignments),
+      ...readOneState(tern[3]!, src, assignments),
     ];
   }
-  return readOneState(clean, src, values, passed);
+  return readOneState(clean, src, assignments);
 }
 
 function functionBody(src: string, name: string): string {
@@ -163,10 +140,10 @@ function readQuestionStates(src: string): string[] {
   const returned: string[] = [];
   for (const name of ["_open_decision_state", "_state_with_deps", "question_state"]) {
     const body = functionBody(src, name);
-    const { values, passed } = assignedIn(body, src);
+    const assignments = assignedIn(body);
     const returns = [...body.matchAll(/^\s*return\b(.*)$/gm)];
     if (returns.length === 0) throw new Error(`backend waits.py ${name} has no return the read can take`);
-    for (const r of returns) returned.push(...readReturned(r[1] ?? "", src, values, passed));
+    for (const r of returns) returned.push(...readReturned(r[1] ?? "", src, assignments));
   }
   if (returned.length === 0) throw new Error("backend question states read as empty");
   return [...new Set(returned)];
@@ -230,6 +207,34 @@ describe("reading statuses and question states", () => {
       ].join("\n"),
     );
     expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred", "response_needed"]);
+  });
+
+  it("reads both branches when a returned name holds a literal or a constant", () => {
+    const src = decisionSource(
+      [
+        '    if d.get("needs_person_at"):',
+        "        return RESPONSE_NEEDED",
+        '    if d.get("deferred"):',
+        '        state = "deferred"',
+        "    else:",
+        "        state = CHECKING",
+        "    return state",
+      ].join("\n"),
+    );
+    expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred", "response_needed"]);
+  });
+
+  it("rejects an unreadable assignment even when another branch assigns a known state", () => {
+    const src = decisionSource(
+      [
+        "    if pending:",
+        "        state = UNKNOWN",
+        "    else:",
+        "        state = CHECKING",
+        "    return state",
+      ].join("\n"),
+    );
+    expect(() => readQuestionStates(src)).toThrow(/cannot read/);
   });
 
   it("rejects a return it cannot read even when another return parsed", () => {
