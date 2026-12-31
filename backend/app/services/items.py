@@ -3646,13 +3646,19 @@ def framing_refusal(db: Session, item: Item) -> ResolutionRefused | None:
             "clause_mapped", f"an acceptance clause maps to {item.key}'s section "
                              f"{section!r} ({clauses[0]!r}), so it is work and closes by "
                              "sign-off, not as framing")
-    # A branch the drain recorded for a build that left nothing is not code (GRPH-3530); a PR,
-    # a head commit or a recorded head still is.
-    nothing_built = (_last_build_outcome(item.evidence) == "nothing"
-                     and not recorded_heads(item.evidence))
+    # A branch the drain recorded for a build that left nothing is not code (GRPH-3530).
+    # A PR, a head commit, or any commit an attempt recorded still is. `recorded_heads`
+    # only sees `gbfleet: head is`. A salvage (`stranded`) is a commit `branch_heads`
+    # names, and a later `nothing` on the same branch must not erase it.
+    recorded = list(dict.fromkeys([
+        *recorded_heads(item.evidence),
+        *(sha for _i, _branch, sha in branch_heads(item.evidence) if sha),
+    ]))
+    nothing_built = _last_build_outcome(item.evidence) == "nothing" and not recorded
+    named_commit = (item.head_commit or "").strip() or (recorded[0] if recorded else "")
     code = [f"{name} {value}" for name, value in (
         ("PR", item.pr), ("branch", None if nothing_built else item.branch),
-        ("commit", item.head_commit))
+        ("commit", named_commit))
         if (value or "").strip()]
     if code:
         return ResolutionRefused(
@@ -3694,7 +3700,8 @@ def _close_framing(db: Session, item: Item, *, reason: str, actor: str, defer) -
     one that failed:
 
     - its PRD section exists and no acceptance clause maps to it (`clause_mapped`);
-    - it carries no code: no PR, branch or head commit (`has_code`);
+    - it carries no code: no PR, branch, head commit, or commit an attempt recorded
+      (`has_code`);
     - it depends on at least one item, and every one is delivered (`dependency_not_done`).
 
     The resolution names the covering items and the closer, and is never a sign-off or an
