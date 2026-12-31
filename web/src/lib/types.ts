@@ -1622,12 +1622,25 @@ export interface TriagePrdLinkRow extends TriageFeedBase {
   can_decide: boolean;
 }
 
+/** A pending project-link request addressed to this project (GRPH-3496). The owner
+ *  sees it where questions for them already appear. `can_decide` is whether the
+ *  viewer is the signed-in owner of this project. */
+export interface TriageProjectLinkRow extends TriageFeedBase {
+  kind: "project_link";
+  by: string;
+  reason: string;
+  from: { id: string; name: string | null };
+  to: { id: string; name: string | null };
+  can_decide: boolean;
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
   | TriageCollisionRow
   | TriageAnsweredRow
-  | TriagePrdLinkRow;
+  | TriagePrdLinkRow
+  | TriageProjectLinkRow;
 
 export interface TriageFeed {
   rows: TriageFeedRow[];

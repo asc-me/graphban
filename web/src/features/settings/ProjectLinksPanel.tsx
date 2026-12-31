@@ -26,7 +26,7 @@ const selectClass =
   "h-9 max-w-sm rounded-[9px] border border-control bg-surface-2 px-3 text-[13px] text-fg outline-none disabled:cursor-not-allowed";
 
 /** What an outgoing link grants. One sentence, so the person sees the grant before they add one. */
-const GRANT =
+export const GRANT =
   "An outgoing link lets this project's agents read the other project, file items there, and add a dependency from their own item.";
 
 function day(iso: string | null): string {

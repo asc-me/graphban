@@ -51,6 +51,17 @@ def _declined(from_project_id: str, to_project_id: str) -> str:
             f"{from_project_id} to {to_project_id}")
 
 
+def _refuse_if_declined_too_soon(link: ProjectLink) -> None:
+    """A declined request, removed or not, cannot be asked again before 7 days."""
+    if link.consent != "declined":
+        return
+    when = _utc(link.decided_at) if link.decided_at else None
+    if when is not None and datetime.now(timezone.utc) < when + REDECIDE_AFTER:
+        raise Validation(
+            _declined(link.from_project_id, link.to_project_id)
+            + f"; it can be asked again after {(when + REDECIDE_AFTER).isoformat()}")
+
+
 def _utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
@@ -156,7 +167,10 @@ def _ask(db: Session, link: ProjectLink, *, user_id) -> None:
 def _revive(db: Session, link: ProjectLink, *, agent_id, key_id, user_id) -> ProjectLink:
     """A removed direction can be opened again. The new creator is who opened it.
 
-    Opening it again needs agreement again (GRPH-P167)."""
+    Opening it again needs agreement again (GRPH-P167). A decline still inside
+    the 7-day wait is refused here: remove() does not clear `consent` or
+    `decided_at`, so decline → remove → ask must not skip that wait."""
+    _refuse_if_declined_too_soon(link)
     _ask(db, link, user_id=user_id)
     link.removed_at = None
     link.removed_by_agent_id = None
@@ -193,11 +207,7 @@ def create(
     found = _existing(db, from_project_id, to_project_id)
     if found is not None and found.removed_at is None:
         if found.consent == "declined":
-            when = _utc(found.decided_at) if found.decided_at else None
-            if when is not None and datetime.now(timezone.utc) < when + REDECIDE_AFTER:
-                raise Validation(
-                    _declined(from_project_id, to_project_id)
-                    + f"; it can be asked again after {(when + REDECIDE_AFTER).isoformat()}")
+            _refuse_if_declined_too_soon(found)
             _ask(db, found, user_id=user_id)
             found.created_by_agent_id = agent_id
             found.created_by_key_id = key_id

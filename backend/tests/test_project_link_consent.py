@@ -173,6 +173,29 @@ def test_decline_blocks_for_seven_days_then_a_request_can_be_made_again(client, 
     assert again["id"] == link["id"] and again["consent"] == "requested"
 
 
+def test_decline_then_remove_then_ask_is_refused_before_seven_days(client, auth):
+    source, target, key, link = _world(client, auth, "skip")
+    owner, _ = _person(target, "owner")
+    r = client.post(f"/api/project-links/{link['id']}/decline", headers=owner)
+    assert r.status_code == 200 and r.json()["consent"] == "declined"
+    gone = _mcp(client, key, "remove_project_link", {"to_project_id": target})
+    assert gone.get("isError") is not True, gone
+    res = _ask(client, key, source, target)
+    assert res.get("isError") is True and "declined" in res["content"][0]["text"]
+    assert _row(link["id"]).consent == "declined"
+    assert _row(link["id"]).removed_at is not None
+    s = SessionLocal()
+    try:
+        row = s.get(ProjectLink, link["id"])
+        row.decided_at = datetime.now(timezone.utc) - timedelta(days=8)
+        s.commit()
+    finally:
+        s.close()
+    again = json.loads(_ask(client, key, source, target)["content"][0]["text"])
+    assert again["id"] == link["id"] and again["consent"] == "requested"
+    assert again["removed_at"] is None
+
+
 def test_opening_a_removed_link_makes_a_request(client, auth):
     source = _project(client, auth, "rm src")
     target = _project(client, auth, "rm dst")
