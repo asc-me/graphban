@@ -24,7 +24,7 @@ KIND = "response_needed"
 #: is finished for the watcher — a planner's acknowledgement or a person, not a retry, clears
 #: it — so the next queued PRD may start. The refused items stay listed in the notice.
 DRAIN_KINDS = {"drained": "drain_drained", "stalled": "drain_stalled",
-               "reach_refused": "drain_reach_refused"}
+               "waiting": "drain_waiting", "reach_refused": "drain_reach_refused"}
 DRAIN_OUTCOMES = (*DRAIN_KINDS, "working")
 #: The alert kind -> the outcome it records, for reading a PRD's last drain outcome back.
 DRAIN_OUTCOME_BY_KIND = {kind: outcome for outcome, kind in DRAIN_KINDS.items()}
@@ -73,6 +73,8 @@ def _drain_text(prd_key: str, outcome: str, open_items: list[dict],
     lines = [f"{o['item']}: {o['reason']}" if o.get("reason") else str(o["item"]) for o in open_items]
     if drain:
         lines.insert(0, f"In drain '{drain}':")
+    if outcome == "waiting":
+        return f"{prd_key} waiting on a model limit", "\n".join(lines)
     if outcome == "reach_refused":
         # GRPH-2727. Finished for the watcher, not drained: the items below are refused for
         # reach and no retry moves them. The two ways forward are named, so the notice is an
@@ -172,7 +174,7 @@ def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
         ids.append(new.id)
         push.append(new.id)
     runs_svc.close_from_alert(db, project_id=prd.project_id, prd_id=prd.id, outcome=outcome,
-                              text=body)  # GRPH-2214: the alert closes its run
+                              text=body)  # GRPH-2214: only terminal outcomes close the run
     db.commit()
     return {"alerts": ids, "push": push, "changed": changed}
 

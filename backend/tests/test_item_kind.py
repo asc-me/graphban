@@ -172,7 +172,7 @@ def test_rest_and_mcp_refuse_a_new_blocked_task_with_no_type_on_its_way_to_next(
 
 
 def test_a_caller_cannot_set_the_mark_that_exempts_an_older_task(client, auth):
-    """`kind_exempt` is written by migration 0364 only. Sent on a create or an edit it is not
+    """`kind_exempt` is written by the `kind_exempt` migration only. Sent on a create or an edit it is not
     stored, so it is not a way to put a new task in `next` with no type."""
     from app.db import SessionLocal
     from app.models import Item
@@ -219,7 +219,7 @@ def test_the_drain_pass_that_clears_a_stale_blocker_leaves_a_task_with_no_type_i
         dep.status = "done"
         for row in (new, older):
             row.status, row.blocker = "blocked", f"needs {dep.key}"
-        older.kind_exempt = True  # as migration 0364 leaves it
+        older.kind_exempt = True  # as the `kind_exempt` migration leaves it
         db.commit()
         new_id, older_id, new_key, older_key = new.id, older.id, new.key, older.key
 

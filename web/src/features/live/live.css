@@ -10,6 +10,15 @@
   animation: liveTravel var(--duration-travel) var(--ease-out) both;
 }
 
+/* Room cards (GRPH-3518): at least 380px wide, as many per row as fit, one per row on a
+   narrow window. auto-fit lets a room opened alone still span the whole row. */
+.live-rooms-grid {
+  display: grid;
+  gap: 1rem;
+  align-items: start;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-travel { animation: none; }
 }

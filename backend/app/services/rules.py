@@ -512,6 +512,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "(GRPH-3428).",
          "enforced", _src("app/services/arbiter_starts.py", "_check_model"), "code",
          risk="standard"),
+    Rule("arbiter.paused", "build",
+         "A machine whose arbiter model is out of quota or signed out gets no starts",
+         "An arbiter start that ends out_of_quota or signed_out adds no try and pauses its "
+         "machine until the reset time, or 30 minutes; POST /api/arbiter/starts then refuses "
+         "that machine with a 409 and uses no try. After the time one start is allowed "
+         "(GRPH-3429).",
+         "enforced", _src("app/services/arbiter_starts.py", "start_one"), "code",
+         risk="standard"),
     Rule("arbiter.not_wanted", "build",
          "A start needs a question the server still wants an arbiter for",
          "POST /api/arbiter/starts is a 409 when the question's version changed, it already has "

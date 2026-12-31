@@ -6895,12 +6895,41 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
     return fields, ""
 
 
+def release_dependency_only_block(db: Session, item: Item) -> bool:
+    """Release a `blocked` item that only its dependency links were holding (GRPH-3552).
+
+    An empty blocker leaves `clear_satisfied_blocker` nothing to clear, so such a row stayed
+    `blocked` with nothing blocking it. Links of every reason count, including hand-made ones.
+    It needs at least one link and every linked item on the base: a row with no link, a typed
+    wait, or a dependency that is missing, closed without delivering or not yet merged stays.
+    """
+    if item.status != "blocked" or (item.blocker or "").strip():
+        return False
+    from app.services.waits import wait_tags_on
+    if wait_tags_on(item):
+        return False
+    dep_ids = dict.fromkeys(db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.a == item.id)).all())
+    deps = [db.get(Item, dep_id) for dep_id in dep_ids]
+    if not deps or not all(dep is not None and _on_base(dep) for dep in deps):
+        return False
+    item.evidence = append_evidence(item.evidence, [{
+        "kind": "note",
+        "detail": f"unblocked: every dependency done ({', '.join(d.key for d in deps)})",
+    }])
+    item.status = "in_progress" if _hold_live(item) else "next"
+    db.commit()
+    db.refresh(item)
+    return True
+
+
 def release_when_named_blockers_done(db: Session, finished: Item) -> list[str]:
     """After `finished` reaches `done`, clear blockers that named only done items.
 
     Covers a dependency link and a blocker text that mentions the key. A person,
     a decision, a typed wait, and a blocking-fix filing are left to their own
-    rules (GRPH-1530, GRPH-1772).
+    rules (GRPH-1530, GRPH-1772). A `blocked` dependent with no blocker text is
+    released once all its dependencies are on the base (GRPH-3552).
     """
     if finished.status != "done":
         return []
@@ -6918,7 +6947,7 @@ def release_when_named_blockers_done(db: Session, finished: Item) -> list[str]:
         item = db.get(Item, dep_id)
         if item is None:
             continue
-        if clear_satisfied_blocker(db, item):
+        if clear_satisfied_blocker(db, item) or release_dependency_only_block(db, item):
             released.append(item.id)
     return released
 
