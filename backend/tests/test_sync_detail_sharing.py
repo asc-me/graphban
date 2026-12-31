@@ -220,3 +220,35 @@ def test_details_go_out_only_with_the_setting_on_and_holders_on(db):
     row.console_sync, row.sync_level = "full", "digests"  # this box is not on full sync
     assert lifecycle.details_may_go_out(row) is False
     assert lifecycle.details_may_go_out(None) is False
+
+
+def test_remapping_to_another_console_project_turns_it_off(db):
+    from app.services import code_sync
+    _row(db, share_details=True)
+    code_sync.set_project_map(db, [("core", "cloud-other")])
+    assert _stored(db) is False
+
+
+def test_saving_the_same_console_project_keeps_it(db):
+    from app.services import code_sync
+    _row(db, share_details=True)
+    code_sync.set_project_map(db, [("core", "cloud-core")])
+    assert _stored(db) is True
+
+
+def test_the_admin_save_to_another_console_project_turns_it_off_and_same_keeps_it(db):
+    from app.services import project_sync_admin as admin
+    _row(db, share_details=True)
+    admin._point(db, "core", "cloud-core", "")
+    assert _stored(db) is True
+    admin._point(db, "core", "cloud-other", "")
+    assert _stored(db) is False
+
+
+def test_a_legacy_fill_turns_it_off(db):
+    from app.services import link_device
+    db.add(SyncProject(local_project_id="core", cloud_project_id="", share_details=True))
+    db.commit()
+    link_device.fill_legacy_projects(db, "cloud-key")
+    db.commit()
+    assert _stored(db) is False

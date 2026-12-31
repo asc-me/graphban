@@ -269,6 +269,7 @@ def fill_legacy_projects(db: Session, cloud_project_id: str) -> None:
     for m in [m for m in db.scalars(select(SyncProject)) if not m.cloud_project_id]:
         if cloud_project_id:
             m.cloud_project_id = cloud_project_id
+            m.share_details = False  # a new console project needs its own yes (GRPH-3481)
         else:
             db.delete(m)
 

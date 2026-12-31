@@ -191,6 +191,7 @@ def _point(db: Session, project_id: str, cloud_project_id: str, tag: str) -> Non
     row.last_push_at = row.last_push_result = row.last_push_reason = None
     # The console's choice and the level it stored belong to the old cloud project.
     row.console_sync = row.console_home = row.reported_sync = None
+    row.share_details = False  # an admin's yes was for the old console project (GRPH-3481)
     row.rate_limit_count, row.rate_limit_retry_after = 0, None
     db.commit()
 

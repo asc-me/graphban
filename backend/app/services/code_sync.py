@@ -502,6 +502,7 @@ def set_project_map(db: Session, mappings: list[tuple[str, str]],
             row.cloud_project_tag = ""
             # The console's choice and the stored level were the old project's.
             row.console_sync = row.console_home = row.reported_sync = None
+            row.share_details = False  # an admin's yes was for the old console project (GRPH-3481)
             row.last_push_at = row.last_push_result = row.last_push_reason = None
         if cloud in tags:
             row.cloud_project_tag = tags[cloud]
