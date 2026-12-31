@@ -54,13 +54,7 @@ class SpecIdError(ValueError):
     """A rewrite or an allocation the box will not do."""
 
 
-def linked(db: Session) -> bool:
-    from app.services import code_sync
-
-    return code_sync.link_status(db).get("linked") is True
-
-
-def _number_for(db: Session, project_id: str, doc_id: str) -> int:
+def number_for(db: Session, project_id: str, doc_id: str) -> int:
     """The per-project ``number`` for a console id: its trailing digits when free, else max+1."""
     from sqlalchemy import func
 
@@ -74,7 +68,7 @@ def _number_for(db: Session, project_id: str, doc_id: str) -> int:
     return (db.scalar(select(func.max(Prd.number)).where(Prd.project_id == project_id)) or 0) + 1
 
 
-def _floor(db: Session, project_id: str, exclude_id: str | None = None) -> int:
+def floor(db: Session, project_id: str, exclude_id: str | None = None) -> int:
     """The highest PRD ``number`` this project holds. ``exclude_id`` leaves out the row
     being renamed: its own provisional number is not one another PRD cites."""
     from sqlalchemy import func
@@ -85,7 +79,7 @@ def _floor(db: Session, project_id: str, exclude_id: str | None = None) -> int:
     return db.scalar(stmt) or 0
 
 
-def _usable(db: Session, project_id: str, doc_id: str, exclude_id: str | None = None) -> bool:
+def usable(db: Session, project_id: str, doc_id: str, exclude_id: str | None = None) -> bool:
     """Whether a console-allocated id can be stored here (GRPH-2673).
 
     Not when the box already holds it, and not when its number is at or below the
@@ -95,70 +89,7 @@ def _usable(db: Session, project_id: str, doc_id: str, exclude_id: str | None = 
     if db.get(Prd, (project_id, doc_id)) is not None:
         return False
     match = re.search(r"(\d+)$", doc_id)
-    return match is None or int(match.group(1)) > _floor(db, project_id, exclude_id)
-
-
-def allocate_for_create(db: Session, project_id: str) -> tuple[str, int, bool]:
-    """``(stored id, number, provisional)`` for a new PRD.
-
-    Unlinked, or a link the allocator cannot see (``not_linked``), mints locally and is
-    not provisional: callers that only pretend the box is linked keep today's ids.
-    A linked box whose allocator answers an id it can store takes that id. Any other
-    outcome while linked — the console unreachable, or an answer already held or at or
-    below the project's floor (an unseeded console counter, GRPH-2673) — mints a
-    provisional id.
-    """
-    from app.services import keys
-    from app.services import project_sync_client as client
-    from app.services.spec_publish import cloud_project_of
-
-    if not linked(db):
-        stored, number = keys.mint(db, project_id, "prd")
-        return stored, number, False
-    cloud = cloud_project_of(db, project_id) or ""
-    result = client.allocate_spec_id(db, project=cloud, kind="prd",
-                                     floor=_floor(db, project_id))
-    if result.reason == "not_linked":
-        stored, number = keys.mint(db, project_id, "prd")
-        return stored, number, False
-    if result.status == "ok" and result.doc_id and _usable(db, project_id, result.doc_id):
-        return result.doc_id, _number_for(db, project_id, result.doc_id), False
-    stored, number = keys.mint(db, project_id, "prd")
-    return stored, number, True
-
-
-def claim_provisional(db: Session, prd: Prd) -> Prd | None:
-    """Rename a provisional PRD to the console's id. None when the allocator still cannot,
-    or its answer is not usable (already held, or at or below the floor — GRPH-2673).
-
-    Does not push. A provisional id is never left for a clash to renumber.
-    """
-    from app.services import project_sync_client as client
-    from app.services.spec_publish import cloud_project_of
-
-    if not prd.spec_id_provisional:
-        return prd
-    if not linked(db):
-        return None
-    project_id = prd.project_id
-    old = prd.id
-    cloud = cloud_project_of(db, project_id) or ""
-    # The floor leaves out this PRD's own provisional number: the console catching up
-    # to it is a rename to the same number, not a reuse of another PRD's (GRPH-2673).
-    result = client.allocate_spec_id(db, project=cloud, kind="prd",
-                                     floor=_floor(db, project_id, exclude_id=old))
-    if result.status != "ok" or not result.doc_id:
-        return None
-    if result.doc_id == old:
-        prd.spec_id_provisional = False
-        db.commit()
-        return prd
-    if not _usable(db, project_id, result.doc_id, exclude_id=old):
-        return None
-    citations = rewrite_prd_id(db, project_id, old, result.doc_id)
-    db.commit()
-    note_renumber(db, project_id, old, result.doc_id, citations)
-    return db.get(Prd, (project_id, result.doc_id))
+    return match is None or int(match.group(1)) > floor(db, project_id, exclude_id)
 
 
 def _pattern(old: str) -> re.Pattern[str]:
@@ -264,17 +195,16 @@ def _rewrite_columns(db: Session, project_id: str, old: str, new: str, unique: b
     ).values(prd_id=new))
 
 
-def rewrite_prd_id(db: Session, project_id: str, old: str, new: str) -> list[dict]:
+def rewrite_stored_id(db: Session, project_id: str, old: str, new: str) -> list[dict]:
     """Move this project's stored PRD id from ``old`` to ``new``. Does not commit.
 
-    Refuses on an unlinked box, and when ``new`` is already a PRD in the project.
+    Refuses when ``new`` is already a PRD in the project. The unlinked-box refusal is
+    ``spec_id_claims.rewrite_prd_id``'s, which calls this.
     Returns the citations it rewrote. The renumber row is inserted here; the ledger
     event is ``note_renumber``, after the caller commits, because recording commits.
     """
     if old == new:
         return []
-    if not linked(db):
-        raise SpecIdError("an unlinked box does not rewrite a PRD id")
     if db.get(Prd, (project_id, old)) is None:
         raise SpecIdError(f"{old} is not a PRD in this project")
     if db.get(Prd, (project_id, new)) is not None:

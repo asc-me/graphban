@@ -52,15 +52,28 @@ describe("playwright web servers", () => {
     expect([worker.BENCH_PORT, worker.LAYOUT_PORT]).toEqual([first.BENCH_PORT, first.LAYOUT_PORT]);
   });
 
-  it("layout runs a fixed worker count that does not follow CPU or file count", async () => {
+  it("caps layout at 4 workers in CI and leaves a local run on the default", async () => {
+    const layoutOf = (config: { projects?: { name?: string; workers?: number }[] }) =>
+      config.projects?.find((p) => p.name === "layout");
+    const benchOf = (config: { projects?: { name?: string; workers?: number }[] }) =>
+      config.projects?.find((p) => p.name === "canvas-bench");
+
+    vi.stubEnv("CI", "true");
     vi.resetModules();
-    const { default: config } = await import("../playwright.config");
-    const layout = config.projects?.find((p) => p.name === "layout");
-    const bench = config.projects?.find((p) => p.name === "canvas-bench");
-    // GRPH-3590: removing `workers` lets Playwright pick from CPU count (12 on
-    // the 32-core CI hosts) and the runner stalls at its 3.5 GiB memory limit.
-    expect(layout?.workers).toBe(4);
-    expect(bench?.workers).toBe(1);
+    const ci = (await import("../playwright.config")).default;
+    // GRPH-3590: an unset `workers` follows CPU count (12 on the 32-core hosts)
+    // and the runner stalls at its 3.5 GiB memory limit.
+    expect(layoutOf(ci)?.workers).toBe(4);
+    expect(benchOf(ci)?.workers).toBe(1);
+    expect(ci.globalSetup).toBe("./e2e/warm-up.ts");
+
+    vi.stubEnv("CI", "");
+    vi.resetModules();
+    const local = (await import("../playwright.config")).default;
+    // GRPH-3608: a local run keeps Playwright's own worker count.
+    expect(layoutOf(local)?.workers).toBeUndefined();
+    expect(benchOf(local)?.workers).toBe(1);
+    vi.unstubAllEnvs();
   }, 30_000);
 
   it("never adopt a server the run did not start, locally or in CI", async () => {
