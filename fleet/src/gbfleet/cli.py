@@ -848,6 +848,20 @@ def build_parser() -> argparse.ArgumentParser:
     rec.add_argument("--dry-run", action="store_true",
                      help="judge the branch and print what would be replayed; change nothing")
 
+    arb = sub.add_parser(
+        "arbiter",
+        help="set up the whole-server arbiter on this machine (setup)",
+        description=(
+            "`gbfleet arbiter setup --server URL` reads the watcher's key from a hidden prompt\n"
+            "or standard input (never an argument), checks it, the server and the arbiter\n"
+            "model's harness, installs the one `arbiter` service and checks in once."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    arb_do = arb.add_subparsers(dest="act")
+    arb_setup = arb_do.add_parser("setup", help="install the whole-server arbiter watcher here")
+    arb_setup.add_argument("--server", default="", help="the Graphban server URL")
+
     ent = sub.add_parser(
         "entitlement",
         help="register the accounts this machine can launch (add, list, remove)",
@@ -3697,6 +3711,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "bench":
         return _bench(args)
+
+    if args.command == "arbiter":
+        if getattr(args, "act", None) != "setup":
+            print("gbfleet arbiter: try `gbfleet arbiter setup --help`.", file=sys.stderr)
+            return 2
+        from . import arbiter_setup
+        from .client import gban_url
+
+        server = (args.server or "").strip() or gban_url()
+        return arbiter_setup.setup(server, arbiter_setup.read_key())
 
     if args.command == "harnesses":
         from .harnesses import render
