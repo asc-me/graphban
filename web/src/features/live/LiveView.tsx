@@ -136,13 +136,9 @@ export function LiveView() {
   // "Show all" clears `hidden` here and tells Rooms to drop a room opened alone. Without
   // the epoch, that room stays the only one drawn (GRPH-3525).
   const [showAllEpoch, setShowAllEpoch] = React.useState(0);
-  // A /p/:tag/live address names one project. Saved chip visibility must not keep that
-  // room off the page. Hiding it again after arrival still sticks: this runs when the
-  // address's project changes, not when the set does.
-  const routeTag = tagFromPath(pathname);
-  const routedId = routeTag
-    ? projects.find((p) => p.tag?.toLowerCase() === routeTag.toLowerCase())?.id ?? null
-    : null;
+  // Only a direct benchmark link overrides saved visibility. Open it once on arrival
+  // so the chip can still hide the room afterwards.
+  const routedId = tagFromPath(pathname) && active?.is_benchmark ? active.id : null;
   const openedRoute = React.useRef<string | null>(null);
   React.useEffect(() => {
     if (!routedId || openedRoute.current === routedId) return;

@@ -166,22 +166,28 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
     expect(chips().queryByRole("button", { name: "Show all" })).toBeNull();
   });
 
-  it("a hidden room stays hidden after a reload, and Show all brings every room back", async () => {
-    const first = renderLive();
-    await roomEl("Side");
-    fireEvent.click(chips().getByRole("button", { name: "Side" }));
-    await waitFor(() => expect(screen.queryByRole("region", { name: "Room Side" })).not.toBeInTheDocument());
+  it.each([
+    { path: "/live", hidden: "Side", visible: "Core", chip: { name: "Side" } },
+    { path: "/p/CORE/live", hidden: "Core", visible: "Side", chip: { name: /^Core/ } },
+  ])("a hidden room stays hidden after reloading $path, and Show all brings it back", async ({
+    path, hidden, visible, chip,
+  }) => {
+    const room = { name: `Room ${hidden}` };
+    const first = renderLive(path);
+    await roomEl(hidden);
+    fireEvent.click(chips().getByRole("button", chip));
+    await waitFor(() => expect(screen.queryByRole("region", room)).not.toBeInTheDocument());
     first.unmount();
 
-    renderLive();
-    await roomEl("Core");
-    expect(screen.queryByRole("region", { name: "Room Side" })).not.toBeInTheDocument();
-    expect(chips().getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "false");
+    renderLive(path);
+    await roomEl(visible);
+    expect(screen.queryByRole("region", room)).not.toBeInTheDocument();
+    expect(chips().getByRole("button", chip)).toHaveAttribute("aria-pressed", "false");
     expect(chips().getByRole("button", { name: "Show all" })).toBeInTheDocument();
 
     fireEvent.click(chips().getByRole("button", { name: "Show all" }));
-    await roomEl("Side");
-    expect(chips().getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "true");
+    await roomEl(hidden);
+    expect(chips().getByRole("button", chip)).toHaveAttribute("aria-pressed", "true");
   });
 
   it("a chip whose project needs a person says so to a screen reader, also while its room is hidden", async () => {
