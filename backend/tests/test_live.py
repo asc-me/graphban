@@ -724,3 +724,83 @@ def test_a_done_ticket_reaches_merge_and_learn_only_as_a_held_ticket(client, db,
             for a in u["agents"] for h in a["holdings"]}
     assert held == {"LV-1": ("done", "merge"), "LV-2": ("done", "learn")}
     assert room["unheld"]["tickets"] == []
+
+
+# ---- GRPH-3514: the lanes' PRD titles and counts ------------------------------------
+
+def _prd(db, project_id, stored, number, title):
+    db.add(Prd(id=stored, project_id=project_id, number=number, title=title))
+    db.commit()
+
+
+def _ticket(db, project_id, **fields):
+    from app.services import items as items_svc
+
+    status = fields.pop("status", "next")
+    it = items_svc.create_item(db, title="t", project_id=project_id)
+    for k, v in {"status": status, **fields}.items():
+        setattr(it, k, v)
+    db.commit()
+    return it
+
+
+def test_rooms_name_each_prd_once_with_the_trackers_counts(client, auth, db):
+    from app.models import Line
+    from app.services import roadmap as roadmap_svc
+
+    _rooms_fixture(db)
+    _prd(db, "core", "prd_a", 901, "Alpha")
+    _prd(db, "core", "prd_done", 902, "Finished")
+    db.add(Line(id="ln_core", project_id="core", number=1))
+    db.commit()
+    for status in ("next", "review", "done", "done"):
+        _ticket(db, "core", prd_id="prd_a", status=status)
+    _ticket(db, "core", prd_id="prd_done", status="done")  # nothing open: no lane
+    _ticket(db, "core", line_id="ln_core", status="backlog")
+    _ticket(db, "core", line_id="ln_core", status="done")
+
+    room = _room_ids(client, auth)["rooms"][0]
+    [lane] = room["prds"]
+    assert (lane["title"], lane["done"], lane["total"]) == ("Alpha", 2, 4)
+    assert lane["key"].endswith("-P901") and lane["last_activity_at"]
+    [card] = [c for l in roadmap_svc.list_lanes(db, "core")["lanes"]
+              for c in l["prds"] if c["id"] == "prd_a"]
+    assert (lane["done"], lane["total"]) == (card["done"], card["total"])
+    assert (room["maintenance"]["done"], room["maintenance"]["total"]) == (1, 2)
+
+
+def test_rooms_do_not_name_a_prd_the_caller_cannot_read(client, auth, db):
+    _rooms_fixture(db)
+    _prd(db, "lrD", "prd_hidden", 1, "Secret")
+    _ticket(db, "core", prd_id="prd_hidden")
+    body = _room_ids(client, auth)
+    assert body["rooms"][0]["prds"] == []
+    assert "Secret" not in str(body)
+
+
+def test_room_progress_statement_count_does_not_grow(client, db):
+    from sqlalchemy import event
+
+    from app.services import live as live_svc
+
+    _rooms_fixture(db)
+
+    def count():
+        seen = []
+        hook = lambda *a: seen.append(1)  # noqa: E731
+        event.listen(db.get_bind(), "before_cursor_execute", hook)
+        try:
+            out = live_svc.room_progress(db, "core", readable={"core"})
+        finally:
+            event.remove(db.get_bind(), "before_cursor_execute", hook)
+        return len(seen), len(out["prds"])
+
+    _prd(db, "core", "prd_0", 910, "P0")
+    _ticket(db, "core", prd_id="prd_0")
+    small, _ = count()
+    for i in range(1, 6):
+        _prd(db, "core", f"prd_{i}", 910 + i, f"P{i}")
+        _ticket(db, "core", prd_id=f"prd_{i}")
+        _ticket(db, "core", prd_id=f"prd_{i}")
+    big, lanes = count()
+    assert lanes == 6 and big == small

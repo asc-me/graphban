@@ -3392,6 +3392,10 @@ class SyncLink(Base):
     #: The sign-in in flight: encrypted JSON `{console_url, device_code}` written by
     #: `link/start`. Cleared by an approved poll; refused and unknown leave it alone.
     pending_device_enc: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: GRPH-3407: the repository scan categories the latest box-push receipt advertised, as a
+    #: comma list. Kept here so every API worker and a restart read the same value. Cleared by
+    #: linking and unlinking.
+    scan_categories: Mapped[str] = mapped_column(String, default="", server_default="")
     #: Migrated rows only (L6): the old link key, encrypted, as it was in `api_key_enc`.
     #: Non-empty means `status.legacy`. An approved sign-in clears it.
     legacy_key: Mapped[str] = mapped_column(String, default="", server_default="")

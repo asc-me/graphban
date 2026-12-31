@@ -39,6 +39,29 @@
   .kit-grow { animation: none; transform: none; }
 }
 
+/* Agent Face (PRD-164). A working face closes its eyes now and then, the unstick ring turns and
+   the escalation square lifts. The mark itself is the information, so reduced motion only stops
+   the movement. */
+@keyframes kitEyelid {
+  0%, 91%, 100% { transform: scaleY(1); }
+  95% { transform: scaleY(0.1); }
+}
+@keyframes kitOrbit {
+  to { transform: rotate(360deg); }
+}
+@keyframes kitLift {
+  to { transform: translateY(-2px); }
+}
+
+.kit-eyelid, .kit-orbit { transform-box: fill-box; transform-origin: center; }
+.kit-eyelid { animation: kitEyelid 3.4s infinite; }
+.kit-orbit { animation: kitOrbit 2.6s linear infinite; }
+.kit-lift { animation: kitLift 1.2s ease-in-out infinite alternate; }
+
+@media (prefers-reduced-motion: reduce) {
+  .kit-eyelid, .kit-orbit, .kit-lift { animation: none; }
+}
+
 /* Triage motion (GRPH-3353). Only Triage uses these classes. Nothing here is the information:
    the status and the answer are text, so reduced motion stops every one of them. */
 .triage-bot { display: inline-flex; }

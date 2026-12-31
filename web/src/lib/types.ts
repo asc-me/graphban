@@ -3740,6 +3740,22 @@ export interface LiveRoom {
   /** Tickets no agent holds (GRPH-3404). Absent from a server that predates it: the room
    *  then draws only held tickets. */
   unheld?: LiveUnheld;
+  /** One entry per PRD with an open ticket in the room (GRPH-3514). Absent from an older server. */
+  prds?: LiveRoomPrd[];
+  /** The maintenance line's counts; null when the room has no open fix on it. */
+  maintenance?: LiveRoomProgress | null;
+}
+
+/** `done`/`total` are the Roadmap card's: every ticket, on the board or not. */
+export interface LiveRoomProgress {
+  done: number;
+  total: number;
+  last_activity_at: string | null;
+}
+
+export interface LiveRoomPrd extends LiveRoomProgress {
+  key: string;
+  title: string;
 }
 
 /** One ticket nobody holds right now: waiting for a builder, a reviewer or a person. */
