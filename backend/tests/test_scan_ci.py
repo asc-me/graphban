@@ -477,6 +477,18 @@ def test_gbagent_config_touches_fleet_and_ci_runs_the_fleet_suite_for_it(repo, f
     assert "- '.gbagent.toml'" in fleet_filter
 
 
+def test_checkov_config_touches_cli_and_ci_runs_the_cli_suite_for_it(repo, fakes):
+    """GRPH-3510: the cli suite reads `.checkov.yaml`, so scan and filter both name it."""
+    head = _pr(repo, {".checkov.yaml": "skip-path: []\n"})
+    v = _eval(repo, head)
+    assert v.passed, v.detail
+    assert set(v.touched.components) == {"cli/"}
+    assert "cli/ (via .checkov.yaml)" in v.detail
+    ci = (scan_ci.pathlib.Path(scan_ci.__file__).parents[1] / ".github/workflows/ci.yml").read_text()
+    cli_filter = ci.split("\n            cli:\n", 1)[1].split("\n            fleet:\n", 1)[0]
+    assert "- '.checkov.yaml'" in cli_filter
+
+
 def test_not_code_only_passes_with_touched_none(repo, fakes):
     head = _pr(repo, {"README.md": "# changed\n", ".gitignore": "*.log\n"})
     v = _eval(repo, head)
