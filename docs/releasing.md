@@ -111,15 +111,21 @@ and Windows CLI tests, and the `CI` gate. A suite that is missing, failed or ski
 refusal list it by name. This runs under `--dry-run` too, before anything is tagged.
 
 CI skips an area when nothing in it changed. A skipped suite counts only if you name an earlier
-commit whose green run of it covers it:
+commit whose green run of it covers it. That commit must be an ancestor of the commit whose run
+counts, and no file in that suite's area (the `changes` filters in `.github/workflows/ci.yml`)
+may have changed between the two. A named pass is refused for a suite that did not run unless
+GitHub reported the job as skipped. The refusal prints, for each skipped suite, a ready
+`--prior-pass` argument for the newest earlier commit that qualifies, or says that none does:
 
 ```bash
 python3 scripts/graphban_release.py publish --prior-pass 'CLI tests=<commit>' --prior-pass 'Windows CLI tests=<commit>'
 ```
 
-The suite is one of the labels printed in the refusal. To publish without a full pass, an owner
-passes `--override-by <name> --override-reason "<why>"`. Both are required; the release notes end
-with `Full CI pass overridden by <name>: <why>`.
+The suite is one of the labels printed in the refusal. Named passes are printed and written into
+the release notes. To publish without a full pass, an owner passes `--override-by <name>
+--override-reason "<why>"`. Both are required; the release notes end with
+`Full CI pass overridden by <name>: <why>`. Uploading onto an existing release appends that
+line to the notes already on GitHub.
 
 ## Recording a release with Graphban
 

@@ -187,14 +187,20 @@ class FakeGH:
                 return subprocess.CompletedProcess(args, 1, "", "not found")
             return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
         if args[:2] == ["release", "create"]:
+            notes = args[args.index("--notes") + 1] if "--notes" in args else ""
             self.releases[args[2]] = {
                 "tagName": args[2],
                 "isDraft": "--draft" in args or "--draft=true" in args,
                 "isPrerelease": "--prerelease" in args and "--prerelease=false" not in args,
-                "assets": [{"name": pathlib.Path(args[3]).name}]}
+                "assets": [{"name": pathlib.Path(args[3]).name}],
+                "body": notes}
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[:2] == ["release", "upload"] and args[2] in self.releases:
             self.releases[args[2]]["assets"].append({"name": pathlib.Path(args[3]).name})
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ["release", "edit"] and args[2] in self.releases:
+            if "--notes" in args:
+                self.releases[args[2]]["body"] = args[args.index("--notes") + 1]
             return subprocess.CompletedProcess(args, 0, "", "")
         return subprocess.CompletedProcess(args, 1, "", "unexpected")
 
@@ -2368,6 +2374,52 @@ def test_missing_failed_and_skipped_suites_are_each_named():
     assert "backend tests (Postgres): only 3 of 4 shards reported" in got
 
 
+def test_a_missing_last_shard_is_not_a_full_pass_even_when_three_reported():
+    rows = _rows(**{
+        "Windows fleet tests": [
+            {"name": f"Fleet tests (Windows) ({i}/4)", "status": "completed",
+             "conclusion": "success"} for i in (1, 2, 3)],
+    })
+    got = "\n".join(rel._suite_problems(rows, {}))
+    assert "Windows fleet tests: only 3 of 4 shards reported" in got
+
+
+def test_a_skipped_sharded_job_with_the_unexpanded_name_is_skipped():
+    rows = _rows(**{
+        "Windows fleet tests": [{
+            "name": "Fleet tests (Windows) (${{ matrix.shard }}/3)",
+            "status": "completed", "conclusion": "skipped"}],
+    })
+    got = "\n".join(rel._suite_problems(rows, {}))
+    assert "Windows fleet tests: skipped, and no earlier pass is named" in got
+    assert "did not run" not in got
+
+
+def test_required_suites_match_ci_yml_job_names_and_shard_counts():
+    text = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs = rel.ci_job_shards(text)
+    for label, pattern, expected in rel.REQUIRED_SUITES:
+        matched = []
+        for name, shards in jobs.items():
+            sample = name.replace("${{ matrix.shard }}", "1")
+            if re.fullmatch(pattern, sample) or re.fullmatch(pattern, name):
+                matched.append((name, shards))
+        assert matched, f"{label}: no ci.yml job matches {pattern}"
+        assert all(shards == expected for _n, shards in matched), (
+            f"{label}: REQUIRED_SUITES expects {expected} shards, ci.yml has {matched}")
+
+
+def test_change_filters_are_read_from_ci_yml():
+    text = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    filters = rel.ci_change_filters(text)
+    assert "backend/**" in filters["backend"]
+    assert "web/**" in filters["frontend"]
+    assert "cli/**" in filters["cli"]
+    assert "fleet/**" in filters["fleet"]
+    assert rel.path_in_filter("cli/src/gban/cli.py", filters["cli"])
+    assert not rel.path_in_filter("web/src/App.tsx", filters["cli"])
+
+
 def test_a_skipped_suite_counts_only_with_a_named_green_earlier_pass():
     skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
     rows = _rows(**{"CLI tests": skipped})
@@ -2462,6 +2514,107 @@ def test_an_override_publishes_and_the_release_shows_both(tmp_path):
     create = next(c for c in gh.calls if c[:2] == ["release", "create"])
     notes = create[create.index("--notes") + 1]
     assert "overridden by alex: hotfix for the outage" in notes
+
+
+def _commit_file(repo, rel_path, text, message):
+    path = repo / rel_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD").strip()
+
+
+def test_prior_pass_refuses_a_commit_that_is_not_an_ancestor(tmp_path):
+    src = make_repo(tmp_path)
+    counted = _git(src, "rev-parse", "HEAD").strip()
+    _git(src, "checkout", "-q", "--orphan", "other")
+    other = _commit_file(src, "orphan.txt", "x\n", "orphan")
+    _git(src, "checkout", "-q", "main")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {counted: _rows(**{"CLI tests": skipped}), other: _rows()}
+    _counted, missing = rel.check_full_pass(
+        src, counted, prior_passes={"CLI tests": other}, gh_run=_fake_runs(rows))
+    got = "\n".join(missing)
+    assert "not an ancestor" in got
+    assert other[:12] in got
+
+
+def test_prior_pass_refuses_when_a_file_in_the_suite_area_changed(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "cli/src/gban/cli.py", "print(1)\n", "cli change")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    _counted, missing = rel.check_full_pass(
+        src, newer, prior_passes={"CLI tests": older}, gh_run=_fake_runs(rows))
+    got = "\n".join(missing)
+    assert older[:12] in got
+    assert "cli/src/gban/cli.py" in got
+
+
+def test_prior_pass_refuses_a_suite_that_did_not_run(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "notes.txt", "n\n", "unrelated")
+    rows = {newer: _rows(**{"CLI tests": []}), older: _rows()}
+    _counted, missing = rel.check_full_pass(
+        src, newer, prior_passes={"CLI tests": older}, gh_run=_fake_runs(rows))
+    got = "\n".join(missing)
+    assert "did not run as skipped" in got
+    assert "CLI tests: did not run" in got
+
+
+def test_a_valid_prior_pass_covers_a_skipped_suite(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "web/src/App.tsx", "export {}\n", "web only")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    counted, missing = rel.check_full_pass(
+        src, newer, prior_passes={"CLI tests": older}, gh_run=_fake_runs(rows))
+    assert (counted, missing) == (newer, [])
+
+
+def test_a_skipped_suite_refusal_names_the_newest_qualifying_prior_pass(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "web/src/App.tsx", "export {}\n", "web only")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    _counted, missing = rel.check_full_pass(src, newer, gh_run=_fake_runs(rows))
+    got = "\n".join(missing)
+    assert f"--prior-pass 'CLI tests={older}'" in got
+
+
+def test_an_override_on_an_existing_release_appends_to_the_current_notes(tmp_path):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    gh = FakeGH()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": True,
+                        "assets": [], "body": "Hand-edited notes stay.\n"}
+    rc, _p, gh = publish(src, tmp_path, gh=gh, scan=_never,
+                         full_pass=_full_pass(["CLI tests: did not run"]),
+                         override_by="alex", override_reason="hotfix for the outage")
+    assert rc == 0
+    edit = next(c for c in gh.calls if c[:2] == ["release", "edit"])
+    notes = edit[edit.index("--notes") + 1]
+    assert notes.startswith("Hand-edited notes stay.")
+    assert "overridden by alex: hotfix for the outage" in notes
+    assert notes.count("overridden by alex: hotfix for the outage") == 1
+
+
+def test_named_prior_passes_are_printed_and_written_into_the_notes(tmp_path, capsys):
+    src = make_repo(tmp_path)
+    rc, _p, gh = publish(src, tmp_path, scan=_never, full_pass=_full_pass([]),
+                         prior_passes={"CLI tests": "abc123"})
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "prior pass: CLI tests=abc123" in out
+    create = next(c for c in gh.calls if c[:2] == ["release", "create"])
+    notes = create[create.index("--notes") + 1]
+    assert "CLI tests=abc123" in notes
 
 
 def test_main_always_wires_the_full_pass_check(monkeypatch):

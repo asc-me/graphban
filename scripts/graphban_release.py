@@ -1156,16 +1156,38 @@ def _not_beta(version: str, channel: str) -> str:
 #: GRPH-3613. The suites a release commit needs green: (label, check-run name regex, runs
 #: expected). A sharded matrix leg is one check run each, so a shard that never reported is
 #: as missing as a suite that did not run. The names are the `name:` of the jobs in ci.yml.
+#: The expected count is what that file's matrix lists; the live check reads N from the
+#: reported "(i/N)" names so a missing last shard cannot hide behind a stale constant.
 REQUIRED_SUITES: tuple[tuple[str, str, int], ...] = (
-    ("backend tests (SQLite)", r"Backend tests \(SQLite\) \(\d+/\d+\)", 3),
-    ("backend tests (Postgres)", r"Backend tests \(Postgres \+ pgvector\) \(\d+/\d+\)", 4),
+    ("backend tests (SQLite)",
+     r"Backend tests \(SQLite\) \((?:\d+|\$\{\{ matrix\.shard \}\})/\d+\)", 3),
+    ("backend tests (Postgres)",
+     r"Backend tests \(Postgres \+ pgvector\) \((?:\d+|\$\{\{ matrix\.shard \}\})/\d+\)", 4),
     ("web tests and build", r"Frontend tests \+ typecheck \+ build", 1),
     ("CLI tests", r"CLI tests", 1),
     ("fleet tests", r"Fleet supervisor tests", 1),
-    ("Windows fleet tests", r"Fleet tests \(Windows\) \(\d+/\d+\)", 3),
+    ("Windows fleet tests",
+     r"Fleet tests \(Windows\) \((?:\d+|\$\{\{ matrix\.shard \}\})/\d+\)", 3),
     ("Windows CLI tests", r"CLI tests \(Windows\)", 1),
 )
 FULL_PASS_STAMP_DEPTH = 5
+CI_WORKFLOW = pathlib.Path(".github/workflows/ci.yml")
+#: Which `changes` filter gates each required suite. Windows jobs use the same filter as
+#: their Linux twins (`fleet` / `cli`); the globs themselves are read from ci.yml.
+SUITE_CHANGE_FILTER: dict[str, str] = {
+    "backend tests (SQLite)": "backend",
+    "backend tests (Postgres)": "backend",
+    "web tests and build": "frontend",
+    "CLI tests": "cli",
+    "fleet tests": "fleet",
+    "Windows fleet tests": "fleet",
+    "Windows CLI tests": "cli",
+}
+_SHARD_NAME = re.compile(r"\((\d+)/(\d+)\)$")
+_FILTER_KEY = re.compile(r"^            ([A-Za-z0-9_-]+):\s*$")
+_FILTER_ITEM = re.compile(r"^              - ['\"](.+)['\"]\s*$")
+_JOB_NAME = re.compile(r"^    name: (.+)$")
+_JOB_SHARDS = re.compile(r"^\s+shard: \[([0-9, ]+)\]\s*$")
 
 
 def check_runs(sha: str, *, gh_run=None) -> list[dict]:
@@ -1229,31 +1251,238 @@ def full_pass_commit(repo: pathlib.Path, sha: str, *, git_run=None) -> str:
     return sha
 
 
+def _glob_re(pattern: str) -> re.Pattern:
+    """A picomatch-style glob as a regex: `*` stays in one segment, `**` crosses them."""
+    i, out = 0, ["^"]
+    while i < len(pattern):
+        if pattern[i:i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern[i:i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def ci_change_filters(text: str) -> dict[str, list[str]]:
+    """The `changes` job's paths-filter globs, keyed by filter name. Parsed from ci.yml
+    so a prior-pass area check cannot drift from a second list."""
+    filters: dict[str, list[str]] = {}
+    current: str | None = None
+    in_filters = False
+    for line in text.splitlines():
+        if line.strip() == "filters: |":
+            in_filters = True
+            continue
+        if not in_filters:
+            continue
+        if line and not line.startswith(" "):
+            break
+        if line.startswith("  #") or (line.startswith("            #")):
+            continue
+        key = _FILTER_KEY.match(line)
+        if key:
+            current = key.group(1)
+            filters[current] = []
+            continue
+        item = _FILTER_ITEM.match(line)
+        if item and current:
+            filters[current].append(item.group(1))
+            continue
+        if line.startswith("  ") and not line.startswith("            ") and line.strip():
+            if not line.startswith("          "):
+                break
+    return filters
+
+
+def ci_job_shards(text: str) -> dict[str, int]:
+    """Job `name:` -> shard count (1 when the job is not a matrix)."""
+    jobs: dict[str, int] = {}
+    name: str | None = None
+    shards = 1
+    for line in text.splitlines():
+        named = _JOB_NAME.match(line)
+        if named:
+            if name is not None:
+                jobs[name] = shards
+            name, shards = named.group(1), 1
+            continue
+        found = _JOB_SHARDS.match(line)
+        if found and name is not None:
+            shards = len([p for p in found.group(1).split(",") if p.strip()])
+    if name is not None:
+        jobs[name] = shards
+    return jobs
+
+
+def read_ci_workflow(repo: pathlib.Path, sha: str, *, git_run=None) -> str:
+    """ci.yml at `sha`, or the checkout's copy when that commit does not carry it."""
+    run = git_run or git
+    shown = run(repo, "show", f"{sha}:{CI_WORKFLOW.as_posix()}", check=False)
+    if shown.returncode == 0 and (shown.stdout or "").strip():
+        return shown.stdout
+    here = repo / CI_WORKFLOW
+    if here.is_file():
+        return here.read_text(encoding="utf-8")
+    fallback = pathlib.Path(__file__).resolve().parents[1] / CI_WORKFLOW
+    return fallback.read_text(encoding="utf-8")
+
+
+def path_in_filter(path: str, globs: list[str]) -> bool:
+    return any(_glob_re(g).match(path) for g in globs)
+
+
+def area_change(repo: pathlib.Path, older: str, newer: str, globs: list[str], *,
+                git_run=None) -> str | None:
+    """The first file in `globs` that differs between `older` and `newer`, or None."""
+    run = git_run or git
+    diff = run(repo, "diff", "--name-only", older, newer, check=False)
+    if diff.returncode != 0:
+        return "(diff unreadable)"
+    for name in (diff.stdout or "").splitlines():
+        if name and path_in_filter(name, globs):
+            return name
+    return None
+
+
+def _suite_rows(rows: list[dict], pattern: str) -> list[dict]:
+    return [r for r in rows if re.fullmatch(pattern, r.get("name") or "")]
+
+
+def _suite_green(rows: list[dict], pattern: str) -> bool:
+    """True when every shard 1..N reported success, N read from the '(i/N)' names."""
+    mine = _suite_rows(rows, pattern)
+    if not mine:
+        return False
+    expanded = []
+    for row in mine:
+        hit = _SHARD_NAME.search(row.get("name") or "")
+        if hit:
+            expanded.append((int(hit.group(1)), int(hit.group(2)),
+                             row.get("conclusion") or row.get("status") or "unknown"))
+    if not expanded:
+        return all((r.get("conclusion") or "") == "success" for r in mine)
+    totals = {n for _i, n, _c in expanded}
+    if len(totals) != 1:
+        return False
+    n = totals.pop()
+    by_shard: dict[int, list[str]] = {}
+    for i, _n, conclusion in expanded:
+        by_shard.setdefault(i, []).append(conclusion)
+    return set(by_shard) == set(range(1, n + 1)) and all(
+        "success" in conclusions for conclusions in by_shard.values())
+
+
+def _suite_skipped(rows: list[dict], pattern: str) -> bool:
+    mine = _suite_rows(rows, pattern)
+    if not mine:
+        return False
+    results = [(r.get("conclusion") or r.get("status") or "unknown") for r in mine]
+    return all(c == "skipped" for c in results)
+
+
 def _suite_problems(rows: list[dict], prior: dict[str, list[dict]]) -> list[str]:
     """What keeps `rows` from being a full pass. `prior` maps a suite label to the rows of
-    the named earlier pass that covers it (already read by the caller)."""
+    the named earlier pass that covers it (already validated by the caller). A named pass
+    covers a suite only when this run skipped it."""
     problems: list[str] = []
-    for label, pattern, expected in REQUIRED_SUITES:
-        mine = [r for r in rows if re.fullmatch(pattern, r.get("name") or "")]
+    for label, pattern, _expected in REQUIRED_SUITES:
+        mine = _suite_rows(rows, pattern)
         results = [(r.get("conclusion") or r.get("status") or "unknown") for r in mine]
-        if len(mine) >= expected and all(c == "success" for c in results):
+        if _suite_green(rows, pattern):
             continue
         failed = [c for c in results if c not in ("success", "skipped")]
         if failed:
             problems.append(f"{label}: {', '.join(sorted(set(failed)))}")
             continue
-        named = [r for r in prior.get(label, [])
-                 if re.fullmatch(pattern, r.get("name") or "")]
-        if len(named) >= expected and all(r.get("conclusion") == "success" for r in named):
+        skipped = _suite_skipped(rows, pattern)
+        if skipped and label in prior and _suite_green(prior[label], pattern):
             continue
-        if mine and all(c == "success" for c in results):
-            problems.append(f"{label}: only {len(mine)} of {expected} shards reported, "
-                            "and no earlier pass is named for the rest")
-        elif mine:
+        if skipped:
             problems.append(f"{label}: skipped, and no earlier pass is named for it")
+            continue
+        expanded = [_SHARD_NAME.search(r.get("name") or "") for r in mine]
+        shards = [m for m in expanded if m]
+        if shards:
+            n = max(int(m.group(2)) for m in shards)
+            seen = {int(m.group(1)) for m in shards}
+            problems.append(f"{label}: only {len(seen)} of {n} shards reported")
+        elif mine and all(c == "success" for c in results):
+            problems.append(f"{label}: only {len(mine)} of the reported shards succeeded")
         else:
             problems.append(f"{label}: did not run")
     return problems
+
+
+def _resolve_commit(repo: pathlib.Path, named: str, *, git_run=None) -> str | None:
+    run = git_run or git
+    got = run(repo, "rev-parse", "--verify", f"{named}^{{commit}}", check=False)
+    if got.returncode != 0 or not (got.stdout or "").strip():
+        return None
+    return got.stdout.strip()
+
+
+def _is_ancestor(repo: pathlib.Path, older: str, newer: str, *, git_run=None) -> bool:
+    run = git_run or git
+    if older == newer:
+        return False
+    got = run(repo, "merge-base", "--is-ancestor", older, newer, check=False)
+    return got.returncode == 0
+
+
+def prior_pass_refusal(repo: pathlib.Path, counted: str, label: str, named: str, *,
+                       rows: list[dict], filters: dict[str, list[str]],
+                       git_run=None) -> str | None:
+    """Why `named` cannot cover `label` on `counted`, or None when it may."""
+    pattern = next(p for lab, p, _n in REQUIRED_SUITES if lab == label)
+    if not _suite_skipped(rows, pattern):
+        if _suite_green(rows, pattern):
+            return None
+        return (f"{label}: named pass {named[:12]} refused because the suite did not "
+                "run as skipped")
+    resolved = _resolve_commit(repo, named, git_run=git_run)
+    if resolved is None:
+        return f"{label}: named pass {named!r} is not a commit in this repository"
+    if not _is_ancestor(repo, resolved, counted, git_run=git_run):
+        return (f"{label}: named pass {resolved[:12]} is not an ancestor of "
+                f"{counted[:12]}")
+    area = SUITE_CHANGE_FILTER[label]
+    globs = filters.get(area) or []
+    changed = area_change(repo, resolved, counted, globs, git_run=git_run)
+    if changed:
+        return (f"{label}: named pass {resolved[:12]} is not usable: {changed} changed")
+    return None
+
+
+def newest_prior_pass(repo: pathlib.Path, counted: str, label: str, *,
+                      filters: dict[str, list[str]], git_run=None, gh_run=None) -> str | None:
+    """The newest ancestor of `counted` that qualifies as a prior pass for `label`."""
+    run = git_run or git
+    pattern = next(p for lab, p, _n in REQUIRED_SUITES if lab == label)
+    globs = filters.get(SUITE_CHANGE_FILTER[label]) or []
+    listed = run(repo, "rev-list", "--first-parent", counted, check=False)
+    if listed.returncode != 0:
+        return None
+    for sha in (listed.stdout or "").split()[1:]:
+        if area_change(repo, sha, counted, globs, git_run=run):
+            return None
+        try:
+            prior_rows = check_runs(sha, gh_run=gh_run)
+        except RuntimeError:
+            continue
+        if _suite_green(prior_rows, pattern):
+            return sha
+    return None
 
 
 def check_full_pass(repo: pathlib.Path, sha: str, *, prior_passes: dict[str, str] | None = None,
@@ -1261,18 +1490,49 @@ def check_full_pass(repo: pathlib.Path, sha: str, *, prior_passes: dict[str, str
     """(the commit whose run counts, what is missing). Nothing missing is a full pass.
 
     `prior_passes` names an earlier commit per suite label: a suite skipped here (nothing
-    changed) counts only when that commit's run of it was green.
+    changed) counts only when that commit is an ancestor, nothing in the suite's area
+    changed, and that commit's run of it was green.
     """
     counted = full_pass_commit(repo, sha, git_run=git_run)
     rows = check_runs(counted, gh_run=gh_run)
+    workflow = read_ci_workflow(repo, counted, git_run=git_run)
+    filters = ci_change_filters(workflow)
     prior: dict[str, list[dict]] = {}
+    problems: list[str] = []
     for label, prior_sha in (prior_passes or {}).items():
-        prior[label] = check_runs(prior_sha, gh_run=gh_run)
-    problems = _suite_problems(rows, prior)
+        pattern = next(p for lab, p, _n in REQUIRED_SUITES if lab == label)
+        if _suite_green(rows, pattern):
+            continue
+        refused = prior_pass_refusal(repo, counted, label, prior_sha, rows=rows,
+                                     filters=filters, git_run=git_run)
+        if refused:
+            problems.append(refused)
+            continue
+        resolved = _resolve_commit(repo, prior_sha, git_run=git_run) or prior_sha
+        prior[label] = check_runs(resolved, gh_run=gh_run)
+    problems += _suite_problems(rows, prior)
+    for label, pattern, _n in REQUIRED_SUITES:
+        if not _suite_skipped(rows, pattern):
+            continue
+        if label in prior and _suite_green(prior[label], pattern):
+            continue
+        found = newest_prior_pass(repo, counted, label, filters=filters,
+                                  git_run=git_run, gh_run=gh_run)
+        if found:
+            problems.append(f"{label}: try --prior-pass '{label}={found}'")
+        else:
+            problems.append(f"{label}: no earlier commit qualifies as a prior pass")
     gate = [r for r in rows if (r.get("name") or "").lower() == CI_CHECK_NAME.lower()]
     if not gate or gate[0].get("conclusion") != "success":
         problems.append(f"the {CI_CHECK_NAME!r} gate is not green")
     return counted, problems
+
+
+def prior_pass_note(prior_passes: dict[str, str]) -> str:
+    lines = ["Full CI pass relied on earlier runs:"]
+    for label, sha in sorted(prior_passes.items()):
+        lines.append(f"- {label}={sha}")
+    return "\n".join(lines)
 
 
 def parse_prior_passes(raw: list[str]) -> dict[str, str]:
@@ -1633,6 +1893,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
         if not missing:
             via = "" if counted == sha else f" (the version stamp over {counted[:12]})"
             print(f"full CI pass: {short}{via}")
+            for label, named in sorted((prior_passes or {}).items()):
+                print(f"  prior pass: {label}={named}")
         elif override_reason.strip():
             override_line = override_note(override_by, override_reason)
             print(f"full CI pass: missing — {'; '.join(missing)}")
@@ -1646,6 +1908,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
                          "--override-by <name> --override-reason <why>")
 
     notes, _prev, _changes = collect_notes(repo, version, sha, short, git_run=run)
+    if prior_passes and full_pass is not None and not override_line:
+        notes = notes.rstrip() + "\n\n" + prior_pass_note(prior_passes) + "\n"
     if override_line:
         notes = notes.rstrip() + "\n\n" + override_line + "\n"
 
@@ -1676,11 +1940,26 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
             return _fail("gh release upload failed: "
                          + (up.stderr or up.stdout).strip())
         print(f"uploaded {want} onto existing {version}")
+        extra = []
+        if prior_passes and full_pass is not None and not override_line:
+            extra.append(prior_pass_note(prior_passes))
         if override_line:
-            edit = gh_run(["release", "edit", version, "--notes", notes])
-            if edit.returncode != 0:
-                return _fail("gh release edit failed (the override was not recorded): "
-                             + (edit.stderr or edit.stdout).strip())
+            extra.append(override_line)
+        if extra:
+            view = gh_run(["release", "view", version, "--json", "body"])
+            body = _gh_json(view) if view.returncode == 0 else None
+            current = ""
+            if isinstance(body, dict):
+                current = str(body.get("body") or "")
+            appended = current.rstrip()
+            for line in extra:
+                if line not in current:
+                    appended = (appended + "\n\n" + line).strip()
+            if appended != current.rstrip():
+                edit = gh_run(["release", "edit", version, "--notes", appended + "\n"])
+                if edit.returncode != 0:
+                    return _fail("gh release edit failed (the override was not recorded): "
+                                 + (edit.stderr or edit.stdout).strip())
     else:
         created = gh_run([
             "release", "create", version, str(tarball),
