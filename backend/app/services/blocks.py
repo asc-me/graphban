@@ -41,6 +41,11 @@ _ROUTE = re.compile(r"^(?:GET|POST|PUT|PATCH|DELETE)\s+/\S*$")
 _PATHISH = re.compile(
     r"^(?!/)[\w.\-/]+\.(?:py|tsx?|jsx?|mjs|go|rs|sh|sql|md|json|ya?ml|toml|css|html)$")
 _TEST_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]*\.py$|\.test\.[tj]sx?$")
+#: A file a block can be checked by (GRPH-3593). Under a `tests/` directory a helper such as
+#: `decoy.py` or `conftest.py` is not collected by pytest, so running it checks nothing.
+_CHECKABLE_TEST = re.compile(
+    r"(?:^|/)tests?/(?:[^/]+/)*test_[^/]*\.py$|(?:^|/)test_[^/]*\.py$"
+    r"|(?:^|/)tests?/.+\.[tj]sx?$|\.test\.[tj]sx?$|(?:^|/)__tests__/")
 _MIGRATION = re.compile(r"(?:^|/)alembic/versions/")
 _MIGRATION_WORD = re.compile(r"\bmigration\b(?:\s+(\d{4}))?", re.IGNORECASE)
 _GENERATED_WORD = re.compile(r"\bregenerat|\bgenerated\b", re.IGNORECASE)
@@ -410,9 +415,10 @@ def _pieces(units: list[dict], graph: _Graph) -> list[dict]:
         for at in range(0, len(files), PIECE_FILES - 1):
             chunk = files[at:at + PIECE_FILES - 1]
             own = [t for t in symbols if t.split("::", 1)[0] in chunk]
-            named = tests.get(clause, []) + [t for t in own if _TEST_PATH.search(t)]
+            named = [t for t in tests.get(clause, []) + [t for t in own if _TEST_PATH.search(t)]
+                     if _CHECKABLE_TEST.search(t.split("::", 1)[0])]
             existing = sorted(n for f in chunk for n in graph.near.get(f, ())
-                              if _TEST_PATH.search(n))
+                              if _CHECKABLE_TEST.search(n.split("::", 1)[0]))
             test = (named or existing or [None])[0]
             if test:
                 check = {"kind": "test", "path": test}
