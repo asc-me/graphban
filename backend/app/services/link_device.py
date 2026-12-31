@@ -245,6 +245,10 @@ def poll(db: Session) -> dict:
     link.deployment_id = answer["deployment_id"]
     link.org = answer["org"]
     link.linked_email = answer["email"]
+    if link.cloud_url != pending["console_url"]:
+        from app.services.code_sync import forget_capabilities
+
+        forget_capabilities(db, link)
     link.console_url = link.cloud_url = pending["console_url"]
     was_legacy = bool(link.legacy_key)
     link.legacy_key = ""

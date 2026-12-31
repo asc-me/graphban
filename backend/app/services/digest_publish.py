@@ -186,7 +186,7 @@ def build_digest(db: Session, project_id: str) -> list[dict]:
 
 
 #: A 422 naming one of these is the console's stored level refusing holder fields.
-_HOLDER_FIELDS = ("assignee", "held_by")
+_HOLDER_FIELDS = ("assignee", "held_by", "asked_by")
 
 
 def _refusal(resp) -> tuple[str, str | None]:
