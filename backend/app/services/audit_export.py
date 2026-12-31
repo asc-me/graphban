@@ -156,7 +156,10 @@ def merge_commit(item: Item) -> str:
     for a in items_svc.valid_attestations(item.evidence or []):
         if items_svc.is_owner_close_merge(a):
             found = str(a.get("commit") or "").strip() or found
-    return found
+    if found:
+        return found
+    # A pull request merged on GitHub: the commit GitHub named with the `forge:` note.
+    return flow_stages.forge_commit(item)
 
 
 def is_merged(item: Item) -> bool:
