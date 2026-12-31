@@ -523,6 +523,16 @@ function separateLabels(
     blockers.add({ x: box.x - 2, y: box.y - 2, w: box.w + 4, h: box.h + 4 });
   }
   const lines = new Grid<Stroke>();
+  // A group's border is a line a label must not lie along, and its title is text a
+  // label must not cover. Open groups are still not obstacles to a label inside them.
+  for (const group of all.filter((box) => all.some((other) => other.id !== box.id && contains(box, other)))) {
+    blockers.add({ x: group.x + 6, y: group.y + 2, w: Math.min(group.w - 12, 140), h: 18 });
+    const edge = (x: number, y: number, w: number, h: number) => lines.add({ x, y, w, h, index: -1 });
+    edge(group.x, group.y, group.w, 0);
+    edge(group.x, group.y + group.h, group.w, 0);
+    edge(group.x, group.y, 0, group.h);
+    edge(group.x + group.w, group.y, 0, group.h);
+  }
   routes.forEach((route, index) => {
     for (const seg of route ? segmentsOf(route.points) : []) {
       lines.add({
@@ -540,6 +550,18 @@ function separateLabels(
   const offLines = (rect: LabelRect, index: number, gap: number): boolean => {
     const wide = { x: rect.x - gap, y: rect.y - gap, w: rect.w + 2 * gap, h: rect.h + 2 * gap };
     return !lines.some(wide, (line) => line.index !== index && rectsOverlap(wide, line));
+  };
+  // Line length another connection or a group border has under a label's background.
+  const covered = (rect: LabelRect, index: number): number => {
+    let total = 0;
+    lines.some(rect, (line) => {
+      if (line.index !== index) {
+        total += Math.max(0, Math.min(rect.x + rect.w, line.x + line.w) - Math.max(rect.x, line.x)) +
+          Math.max(0, Math.min(rect.y + rect.h, line.y + line.h) - Math.max(rect.y, line.y));
+      }
+      return false;
+    });
+    return total;
   };
   routes.forEach((route, index) => {
     if (!route) return;
@@ -585,17 +607,23 @@ function separateLabels(
     // Nearest place first, so a label stays beside its line; a slide along the
     // line wins a tie with a step across it.
     candidates.sort((p, q) => p.dist - q.dist || Number(q.slide) - Number(p.slide));
-    let chosen =
-      candidates.find(({ rect }) => free(rect, placed) && free(rect, blockers))?.rect ??
-      candidates.find(({ rect }) => free(rect, placed))?.rect;
-    // Crowded diagram: step up the page until a place is free of every label
-    // already placed. A box there is the lesser evil — the background still
-    // hides the line, and two labels over each other cannot be read at all.
-    for (let k = 7; k <= 500 && !chosen; k++) {
-      const rect = shifted(base, 0, -k * TRACK);
-      if (free(rect, placed) && free(rect, blockers)) chosen = rect;
+    // Crowded diagram: step up the page as well, so a label always has a place
+    // clear of every label already placed (two labels over each other cannot be read).
+    for (let k = 7; k <= 60; k++) candidates.push({ rect: shifted(base, 0, -k * TRACK), dist: k * TRACK, slide: false });
+    // Among places clear of other labels, take the one hiding the least line
+    // (nearest first on a tie); a box under the label is the lesser evil.
+    let chosen: LabelRect | undefined;
+    let best = Infinity;
+    for (const { rect } of candidates) {
+      if (!free(rect, placed)) continue;
+      const cost = covered(rect, index) + (free(rect, blockers) ? 0 : 1e6);
+      if (cost < best) {
+        best = cost;
+        chosen = rect;
+      }
+      if (cost === 0) break;
     }
-    for (let k = 7; k <= 500 && !chosen; k++) {
+    for (let k = 61; k <= 500 && !chosen; k++) {
       const rect = shifted(base, 0, -k * TRACK);
       if (free(rect, placed)) chosen = rect;
     }

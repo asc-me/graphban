@@ -55,7 +55,57 @@ const TURN_ROOM_Y = 24;
 /** Rough width of one character: 12px in a box, 11px in a group title, 10px on a connection. */
 const BOX_CHAR_W = 7;
 const TITLE_CHAR_W = 6.5;
-const LABEL_CHAR_W = 6;
+/** Per-character estimate for a connection label (10px sans), used where text cannot be measured. */
+const LABEL_CHAR_W = 4.7;
+const NARROW = /[ijl.,:;'!|]/;
+const WIDE = /[mwMW@%]/;
+const measured = new Map<string, number>();
+let measurer: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null | undefined;
+
+function measureContext(): CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null {
+  if (measurer !== undefined) return measurer;
+  measurer = null;
+  try {
+    if (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent)) return measurer;
+    const canvas =
+      typeof OffscreenCanvas !== "undefined"
+        ? new OffscreenCanvas(1, 1)
+        : typeof document !== "undefined"
+          ? document.createElement("canvas")
+          : null;
+    const ctx = canvas?.getContext("2d") as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null | undefined;
+    if (ctx) {
+      const family =
+        typeof document !== "undefined"
+          ? getComputedStyle(document.documentElement).getPropertyValue("--font-sans").trim()
+          : "";
+      ctx.font = `10px ${family || "system-ui, sans-serif"}`;
+      measurer = ctx;
+    }
+  } catch {
+    measurer = null;
+  }
+  return measurer;
+}
+
+/**
+ * How wide a connection label is drawn at 10px. Measured with a canvas where the
+ * browser has one; otherwise estimated per character class, which tracks "ill"
+ * and "WWW" far better than one width for every character.
+ */
+export function labelTextWidth(text: string): number {
+  const hit = measured.get(text);
+  if (hit !== undefined) return hit;
+  const ctx = measureContext();
+  let width = 0;
+  if (ctx) width = Math.ceil(ctx.measureText(text).width);
+  if (!width) {
+    for (const ch of text) width += NARROW.test(ch) ? 3 : ch === " " ? 3.4 : WIDE.test(ch) ? 8 : /[A-Z0-9]/.test(ch) ? 6.4 : LABEL_CHAR_W;
+    width = Math.ceil(width);
+  }
+  measured.set(text, width);
+  return width;
+}
 
 function sizeOf(box: VisibleBox, degree: number): { w: number; h: number } {
   const need = 16 + Math.max(1, degree) * 8;
@@ -201,8 +251,8 @@ function pack(
   }
   // A label is drawn across the gap between two columns: the gap is as wide as the longest.
   let longest = 0;
-  for (const edge of lifted) longest = Math.max(longest, edge.label.length);
-  const labelGap = longest ? longest * LABEL_CHAR_W + 24 : 0;
+  for (const edge of lifted) longest = Math.max(longest, labelTextWidth(edge.label));
+  const labelGap = longest ? longest + 24 : 0;
 
   // Each gap has room for the lines that use it, and no more: a gap sized by every
   // line of the diagram pushes the boxes apart by boxes times lines.
@@ -337,8 +387,8 @@ function lanePack(
   const crossOf = (s: { w: number; h: number }) => (horizontal ? s.h : s.w);
 
   let longest = 0;
-  for (const edge of lifted) longest = Math.max(longest, edge.label.length);
-  const labelGap = longest ? longest * LABEL_CHAR_W + 24 : 0;
+  for (const edge of lifted) longest = Math.max(longest, labelTextWidth(edge.label));
+  const labelGap = longest ? longest + 24 : 0;
   const turns = columns.map(() => 0);
   const bandOf = new Map<string, number>();
   bands.forEach((band, i) => band.cells.forEach((cell) => bandOf.set(cell.id, i)));
@@ -458,7 +508,7 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
   const routed = routeConnections(
     boxes,
     scene.connections,
-    (index) => scene.connections[index].label.length * LABEL_CHAR_W,
+    (index) => labelTextWidth(scene.connections[index].label),
     {
       open: new Set(lanes.map((lane) => lane.id)),
       titles: lanes.map((lane) => ({
@@ -477,7 +527,7 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
   scene.connections.forEach((edge, i) => {
     const route = routed.routes[i];
     if (!route) return;
-    const labelW = edge.label.length * LABEL_CHAR_W;
+    const labelW = labelTextWidth(edge.label);
     if (edge.label) {
       const rect = labelRect(route, labelW);
       width = Math.max(width, rect.x + rect.w + MARGIN);

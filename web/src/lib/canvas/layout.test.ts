@@ -17,6 +17,7 @@ import {
   type VisibleScene,
 } from "@/lib/canvas";
 import * as canvasRoute from "@/lib/canvas/route";
+import { labelTextWidth } from "@/lib/canvas/layout";
 
 function lay(lines: string[], closed: string[] = []): { scene: VisibleScene; layout: CanvasLayout } {
   const diagram = readCanvasDiagram(lines.join("\n"));
@@ -367,7 +368,7 @@ describe("GRPH-3238 layout keeps what the text says", () => {
     expectPlaced(scene, layout);
     const [edge] = layout.connections;
     expect(edge.labelAnchor).toBe("end");
-    expect(edge.labelX - label.length * 6).toBeGreaterThanOrEqual(0);
+    expect(edge.labelX - labelTextWidth(label)).toBeGreaterThanOrEqual(0);
   });
 
   it("makes the picture wide enough for a label beside a steep line", () => {
@@ -376,7 +377,7 @@ describe("GRPH-3238 layout keeps what the text says", () => {
     expectPlaced(scene, layout);
     const [edge] = layout.connections;
     expect(edge.labelAnchor).toBe("start");
-    expect(layout.width).toBeGreaterThanOrEqual(edge.labelX + label.length * 6);
+    expect(layout.width).toBeGreaterThanOrEqual(edge.labelX + labelTextWidth(label));
   });
 
   it("reads RL and BT from the other side", () => {
@@ -406,7 +407,7 @@ describe("GRPH-3238 layout keeps what the text says", () => {
     expect(layout.boxes.a.w).toBeGreaterThan(layout.boxes.b.w);
     expect(layout.boxes.a.w).toBeGreaterThanOrEqual("Check the password against the stored hash".length * 7);
     const gap = layout.boxes.b.x - (layout.boxes.a.x + layout.boxes.a.w);
-    expect(gap).toBeGreaterThanOrEqual("the password does not match".length * 6);
+    expect(gap).toBeGreaterThanOrEqual(labelTextWidth("the password does not match"));
   });
 
   it("puts a group after a box that connects into it, and before one it connects out to", () => {
@@ -740,7 +741,7 @@ describe("GRPH-3304 connection labels stay readable", () => {
     expect(labeled.length, "the diagram has labels to check").toBeGreaterThan(0);
     for (const edge of labeled) {
       expect(edge.labelW, `${edge.label}: background as wide as the text`).toBeGreaterThanOrEqual(
-        edge.label.length * 6,
+        labelTextWidth(edge.label),
       );
       expect(edge.labelH, `${edge.label}: background has height`).toBe(LABEL_H);
       const rect = labelRect(edge, edge.labelW);
@@ -976,5 +977,12 @@ describe("GRPH-3364 labels stay off other lines, and lanes are crossed, not gone
     }
     expectLabelsOwnTheirPlace(layout);
     expectRules(layout, lanes);
+  });
+});
+
+describe("GRPH-3580 label width", () => {
+  it("is wider for wide letters than narrow ones and tracks the text, not a flat width", () => {
+    expect(labelTextWidth("WWW")).toBeGreaterThan(labelTextWidth("ill") * 2);
+    expect(labelTextWidth("sign in, refresh, sign out")).toBeLessThan("sign in, refresh, sign out".length * 5);
   });
 });

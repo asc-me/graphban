@@ -783,6 +783,21 @@ export function DiagramCanvas({
   // SVG paints in document order. A path drawn after a label paints over it, so a later
   // connection strikes through an earlier label when each connection draws its own line,
   // background and text together. Every line is painted first; labels come after, as one layer.
+  // A tinted open group paints its colour over the panel; a label inside it takes the
+  // innermost group's tint so its background matches what is behind it.
+  const tintAt = (rect: { x: number; y: number; w: number; h: number }): string | null => {
+    const cx = rect.x + rect.w / 2;
+    const cy = rect.y + rect.h / 2;
+    let best: { area: number; word: string | null } | null = null;
+    for (const box of scene.boxes) {
+      if (box.kind !== "group" || box.closed) continue;
+      const laid = layout.boxes[box.id];
+      if (!laid || cx < laid.x || cx > laid.x + laid.w || cy < laid.y || cy > laid.y + laid.h) continue;
+      const area = laid.w * laid.h;
+      if (!best || area < best.area) best = { area, word: showWord(box.id) };
+    }
+    return best?.word ? colorOf(best.word) : null;
+  };
   const drawnConnections = layout.connections.map((edge, i) => {
     const fromBox = diagram.boxes[edge.from];
     const toBox = diagram.boxes[edge.to];
@@ -800,7 +815,8 @@ export function DiagramCanvas({
         representative(diagram, step.from, closed) === edge.from &&
         representative(diagram, step.to, closed) === edge.to,
     );
-    return { edge, i, d, faded, onStep, labelBox: edge.label ? labelRect(edge, edge.labelW) : null };
+    const labelBox = edge.label ? labelRect(edge, edge.labelW) : null;
+    return { edge, i, d, faded, onStep, labelBox, tint: labelBox ? tintAt(labelBox) : null };
   });
 
   return (
@@ -1181,7 +1197,7 @@ export function DiagramCanvas({
             ))}
           </g>
           <g data-canvas-labels="">
-            {drawnConnections.map(({ edge, i, faded, onStep, labelBox }) => (
+            {drawnConnections.map(({ edge, i, faded, onStep, labelBox, tint }) => (
               <g
                 key={`${i}:${edge.from}->${edge.to}`}
                 data-canvas-connection=""
@@ -1200,9 +1216,21 @@ export function DiagramCanvas({
                       width={labelBox.w}
                       height={labelBox.h}
                       rx={2}
-                      className="fill-bg"
+                      className="fill-surface-2"
                       data-label-background=""
                     />
+                    {tint ? (
+                      <rect
+                        x={labelBox.x}
+                        y={labelBox.y}
+                        width={labelBox.w}
+                        height={labelBox.h}
+                        rx={2}
+                        style={{ fill: tint }}
+                        fillOpacity={0.18}
+                        data-label-tint=""
+                      />
+                    ) : null}
                     <text
                       x={edge.labelX}
                       y={edge.labelY}

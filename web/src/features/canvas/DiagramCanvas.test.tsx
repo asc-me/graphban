@@ -206,7 +206,7 @@ describe("GRPH-3238 canvas groups", () => {
       // path is painted in an earlier layer, including paths of later connections.
       expect([...el.children].map((child) => child.tagName)).toEqual(["rect", "text"]);
       expect(bg!.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
-      expect(bg!.getAttribute("class")).toContain("fill-bg");
+      expect(bg!.getAttribute("class")).toContain("fill-surface-2");
       const x = Number(bg!.getAttribute("x"));
       const y = Number(bg!.getAttribute("y"));
       const w = Number(bg!.getAttribute("width"));
@@ -288,7 +288,8 @@ describe("GRPH-3238 canvas groups", () => {
       const foreign = connectionPaths(canvas).filter(
         (path) => path !== connectionPath(group!) && pathHitsRect(path.getAttribute("d") ?? "", rect),
       );
-      expect(foreign.length, `${name} is crossed by another connection`).toBeGreaterThan(0);
+      // GRPH-3580: with a background as wide as its words the label finds a clear place.
+      expect(foreign.length, `${name} is not crossed by another connection`).toBe(0);
       for (const path of foreign) {
         expect(path.compareDocumentPosition(bg) & Node.DOCUMENT_POSITION_FOLLOWING, name).not.toBe(0);
         const text = group!.querySelector("text")!;

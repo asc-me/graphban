@@ -16,6 +16,7 @@ import {
   visibleScene,
   type LaidBox,
 } from "@/lib/canvas";
+import { labelRect, routeConnections, type LabelRect } from "@/lib/canvas/route";
 
 /**
  * A stand-in in the Stack map's shape: hosts are groups, the apps on a host are its
@@ -396,3 +397,31 @@ describe("GRPH-3244 same text, same picture", () => {
     }
   });
 });
+
+describe("GRPH-3580 crowded label fallback", () => {
+  it("puts a label that has no clear place where it covers the least line", () => {
+    // One short connection with several parallel lines crossing everything around it.
+    const boxes: Record<string, LaidBox> = {
+      a: { id: "a", x: 0, y: 0, w: 60, h: 40 },
+      b: { id: "b", x: 300, y: 0, w: 60, h: 40 },
+    };
+    const routed = routeConnections(
+      boxes,
+      [
+        { from: "a", to: "b" },
+        { from: "a", to: "b" },
+        { from: "a", to: "b" },
+      ],
+      () => 120,
+    );
+    const rects = routed.routes.map((route) => (route ? labelRect(route, 120) : null));
+    // No two labels over each other.
+    for (let i = 0; i < rects.length; i++)
+      for (let j = i + 1; j < rects.length; j++)
+        expect(rectsOverlapForTest(rects[i]!, rects[j]!)).toBe(false);
+  });
+});
+
+function rectsOverlapForTest(p: LabelRect, q: LabelRect): boolean {
+  return p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h;
+}
