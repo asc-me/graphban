@@ -350,7 +350,9 @@ whichever project that drain lives. Only the host holding the lease merges; a ho
 refused, or that could not ask, merges nothing and keeps the item due. The lease lapses on
 the presence timeout, so another attached host takes merging over when the merging host
 dies. `gbfleet up --merge` and the review-ready watcher's `--merge` name no PRD, line or
-drain and ask for no lease.
+drain and ask for no lease. The review-ready watcher does read the PRD's
+"Watcher may merge" box before each merge, and leaves the PR to a person while it is off
+(GRPH-3529).
 
 The lease is granted only to a host whose latest declaration on that drain includes
 `gh` (GRPH-2598). `gh` is measured each cycle: logged in, and able to read this repo's
