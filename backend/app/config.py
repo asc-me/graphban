@@ -9,6 +9,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # an exposed deploy.
 DEFAULT_JWT_SECRET = "dev-secret-change-me-in-production-0123456789abcdef"  # nosec B105
 
+# Every JWT_SECRET value this repository publishes: the built-in default (also the fallback in
+# docker-compose.yml) and the example in .env.example. Anyone can read them, so none is secret
+# however long it is (GRPH-3494). tests/test_published_secret_values.py reads both files.
+PUBLISHED_JWT_SECRETS = frozenset({
+    DEFAULT_JWT_SECRET,
+    "change-me-to-a-long-random-string-at-least-32-bytes",
+})
+
 # The dev SPA origin `app_base_url` falls back to. It is the Vite dev server's address, not
 # any box's: a surface that names "this deployment's address" must not print it (GRPH-2148).
 DEFAULT_APP_BASE_URL = "http://localhost:5173"
@@ -573,9 +581,19 @@ class Settings(BaseSettings):
         return self.database_url.startswith("sqlite")
 
     @property
+    def _jwt_secret_as_meant(self) -> str:
+        """The secret without the spaces or quotes an env file can leave around it. For the
+        checks only: tokens are still signed with `jwt_secret` exactly as given."""
+        return self.jwt_secret.strip().strip("\"'").strip()
+
+    @property
+    def jwt_secret_is_published(self) -> bool:
+        return self._jwt_secret_as_meant in PUBLISHED_JWT_SECRETS
+
+    @property
     def jwt_secret_is_weak(self) -> bool:
-        """The default secret, or anything too short to resist offline guessing."""
-        return self.jwt_secret == DEFAULT_JWT_SECRET or len(self.jwt_secret) < 32
+        """A published value, or anything too short to resist offline guessing."""
+        return self.jwt_secret_is_published or len(self._jwt_secret_as_meant) < 32
 
 
 @lru_cache
