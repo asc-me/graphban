@@ -350,3 +350,46 @@ def test_the_creator_comes_first_even_when_it_is_the_later_piece():
         [["a.py", "new.py"], ["a.py", "new.py"], ["new.py"]], {"new.py": 1})
     assert deps == [(0, 1), (2, 1)]
     assert prd_svc._split_file_deps([["a.py"], ["b.py"]], {}) == []
+
+
+# ---- GRPH-3593: a block's check is a test pytest collects, never a tests/ helper --------
+_DECOY = "backend/tests/decoy.py"
+
+
+def _graph_with_helper(client, auth, prd_id):
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    _graph(client, auth, prd_id)
+    db = SessionLocal()
+    pid = db.get(prd_svc.Prd, prd_id).project_id
+    code_graph.describe_code(
+        db, project_id=pid,
+        nodes=[{"path": _DECOY, "kind": "file", "summary": _DECOY}],
+        edges=[{"src": _DECOY, "dst": _SERVICE, "type": "imports"}])
+    db.close()
+
+
+def _blocks_with_helper(client, auth, clauses, intro=""):
+    body = ("# Tokens\n\n## Drain tokens\n" + intro + "\n\n### Acceptance\n"
+            + "".join(f"- {c}\n" for c in clauses) + "\n")
+    prd = client.post("/api/prds", json={"title": "Drain tokens", "body": body},
+                      headers=auth).json()
+    _graph_with_helper(client, auth, prd["id"])
+    return decompose(client, auth, prd["id"])
+
+
+def test_a_helper_under_tests_is_never_a_blocks_check(client, auth):
+    dry = _blocks_with_helper(client, auth, _CLAUSES, "The work of tokens.")
+    pieces = [p for b in dry["blocks"] for p in b["pieces"]]
+    assert pieces
+    for p in pieces:
+        assert (p["check"] or {}).get("path") != _DECOY
+        assert _DECOY not in p["touchpoints"]
+
+
+def test_a_test_file_the_section_names_is_the_blocks_check(client, auth):
+    dry = _blocks_with_helper(client, auth, _CLAUSES,
+                              f"Files: `{_SERVICE}`, `{_DECOY}`, `{_TEST}`")
+    [service] = [p for b in dry["blocks"] for p in b["pieces"] if p["layer"] == "service"]
+    assert service["check"] == {"kind": "test", "path": _TEST}
