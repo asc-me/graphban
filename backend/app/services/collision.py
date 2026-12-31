@@ -542,8 +542,18 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
                          prd_id: str | None = None,
                          line_id: str | None = None,
                          repo: str | None = None) -> list[dict]:
-    """Collision clusters over a project's work pool. Defaults to everything an agent could
-    actually take right now — which is NOT the same as the unstarted pool.
+    """Builder clusters for callers that do not need the planner's framing ids."""
+    clusters, _ = project_divvy(db, project_id, status, lease_seconds, prd_id, line_id, repo)
+    return clusters
+
+
+def project_divvy(db: Session, project_id: str | None, status: str | None = None,
+                  lease_seconds: int = items_svc.DEFAULT_LEASE_SECONDS,
+                  prd_id: str | None = None, line_id: str | None = None,
+                  repo: str | None = None) -> tuple[list[dict], set[str]]:
+    """Return builder clusters and the planner's framing ids from one open-item read.
+
+    The default pool includes everything an agent could actually take right now.
 
     It used to be `status in ("backlog", "next")`, and that quietly excluded ABANDONED work.
     An item whose holder died stays `in_progress`, because the lease expires lazily and nothing
@@ -562,23 +572,37 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     """
     from app.services import prioritization as prio
 
-    # GRPH-2970: neither rule below ever keeps a done item, so the query leaves them out.
+    # GRPH-2970: the default pool excludes done items in the query.
     # GRPH-3206: the open items are loaded ONCE, without their bodies, and the same list is
     # the readiness context's below. It was loaded twice, bodies and all: 20% of a box's
     # API time.
     open_items = items_svc.list_items(db, project_id=project_id, open_only=True, light=True)
+    ctx = prio.context(db, project_id, open_only=True, items=open_items)
+
+    # Scope both answers before partitioning. Status selects the builder pool only:
+    # the planner needs all unclaimed framing tickets on this PRD, line or repository.
+    def in_scope(items: list[Item]) -> list[Item]:
+        if prd_id:
+            items = [it for it in items if it.prd_id == prd_id]
+        if line_id:
+            items = [it for it in items if it.line_id == line_id]
+        if repo:
+            repos = items_svc.project_repos(db, items)
+            items = [it for it in items if items_svc.builds_in(db, it, repo, repos)]
+        return items
+
+    scoped = in_scope(open_items)
+    framing = items_svc.framing_ready_ids(db, scoped, ctx)
     if status is None:
-        pool = list(open_items)
+        pool = scoped
     elif status and status != "done":
-        pool = [it for it in open_items if it.status == status]
+        pool = [it for it in scoped if it.status == status]
     else:
-        # The two answers the open items cannot give. `done` is not among them. A blank
-        # status is no filter to `list_items`, so it answers every item, done ones included;
-        # compared to each item's status here it answered an empty board.
-        pool = items_svc.list_items(db, project_id=project_id, status=status, light=True)
-    # The two named readers of a body, filled in one statement per chunk rather than one lazy
-    # select per row: `claimable` (a live claim's evidence, a line item's description) and a
-    # touch-area prediction (the description of an item with no touchpoints).
+        # A blank status lists all items, including done ones absent from open_items.
+        pool = in_scope(items_svc.list_items(db, project_id=project_id, status=status, light=True))
+    pool = [it for it in pool if it.id not in framing]
+    # Batch both readers together. Separate fills cost an extra SELECT whenever an
+    # item needing a prediction wasn't already loaded for a claim or a line.
     items_svc.load_whole(db, [it for it in pool
                               if not it.touchpoints or items_svc.claimable_bodies(it)])
     if status is None:
@@ -589,31 +613,10 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
         # and no drain merges it, so its files never hold one of this project's builders.
         pool = [it for it in pool if items_svc.claimable(it, lease_seconds=lease_seconds)
                 or (it.status == "review" and not items_svc.is_outside(it))]
-    if prd_id:
-        # GRPH-797. `until` had no way to say which work a wave was for, so it drained the
-        # project: a run meant for one PRD delegated an epic and three unrelated items. Parking
-        # things in `backlog` is not a defence, because backlog is claimable BY DESIGN — that
-        # is GRPH-397, and it is right. The lever has to be here.
-        #
-        # Filtering the POOL rather than the finished clusters is the whole point: a cluster is
-        # a promise that its members do not collide, and dropping members from one afterwards
-        # would hand out a promise computed over items that are no longer in it.
-        pool = [it for it in pool if (it.prd_id or "") == prd_id]
-    if line_id:
-        # GRPH-1685. The same filter on the same side of the partition, for the same reason.
-        pool = [it for it in pool if (it.line_id or "") == line_id]
-    if repo:
-        # GRPH-2690 (P127 "Several repositories per project"). A drain runs in ONE checkout,
-        # so it takes only the items that build in that repository (`items.builds_in`). On the
-        # pool, before the partition, for the reason the PRD filter above gives.
-        # GRPH-3206: the projects' repo_url is read once, not once per item.
-        repos = items_svc.project_repos(db, pool)
-        pool = [it for it in pool if items_svc.builds_in(db, it, repo, repos)]
     # GRPH-885: filter out items with unmet dependencies. A cluster that includes a blocked
     # item is a promise the divvy cannot keep — the seed may be pinned or refused, and the
     # rest of the glob becomes the seed, skip-ahead the DAG. Withholding blocked items from
     # the pool means the partition only contains work that can actually be delegated.
-    ctx = prio.context(db, project_id, open_only=True, items=open_items)
     pool = [it for it in pool if it.status in ("in_progress", "review") or prio.ready(ctx, it)]
     areas, predicted = _areas_for(db, pool, project_id)
     from app.services import fleet as fleet_svc
@@ -632,7 +635,7 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     clusters = _with_drain_order(clusters, by_id, ctx)
     if prd_id or line_id:
         clusters = _scoped_order(clusters, by_id, ctx, (prd_id or "", line_id or ""))
-    return clusters
+    return clusters, framing
 
 
 def _blocking_line_fix(item: Item, ctx) -> bool:
