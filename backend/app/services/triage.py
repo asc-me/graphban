@@ -775,6 +775,68 @@ def _pending_link_count(db: Session, project_id: str) -> int:
         PrdLink.project_b_id == project_id, PrdLink.status == "pending")) or 0
 
 
+# Same sentence the Project links panel uses for what an outgoing link grants (GRPH-3496).
+PROJECT_LINK_ALLOWS = (
+    "An outgoing link lets this project's agents read the other project, "
+    "file items there, and add a dependency from their own item."
+)
+
+
+def _project_link_rows(db: Session, project_id: str, now, user: User | None = None) -> list[dict]:
+    """Pending project-link requests addressed to this project (GRPH-3496).
+
+    The owner sees the request where questions for them already appear. Read
+    straight off `ProjectLink` with `consent == requested` and no `removed_at`,
+    so accepting or declining removes the row with no second write.
+
+    `can_decide` is whether `user` is the signed-in owner of this project. A key
+    or a writer is not. No user, no."""
+    from app.models import Project, ProjectLink
+    from app.security import authz
+
+    links = db.scalars(select(ProjectLink).where(
+        ProjectLink.to_project_id == project_id,
+        ProjectLink.consent == "requested",
+        ProjectLink.removed_at.is_(None),
+    ).order_by(ProjectLink.created_at, ProjectLink.id)).all()
+    can_decide = bool(links) and user is not None \
+        and authz.project_role(db, user.id, project_id) == "owner"
+    agents = _agents_many(db, [link.created_by_agent_id for link in links if link.created_by_agent_id])
+    rows = []
+    for link in links:
+        src, dst = db.get(Project, link.from_project_id), db.get(Project, link.to_project_id)
+        aid = link.created_by_agent_id
+        outpost, agent = _outpost_of(agents.get(aid), aid)
+        by = link.created_by_agent_id or link.created_by_user_id or link.created_by_key_id or ""
+        src_name = src.name if src is not None else link.from_project_id
+        rows.append({
+            "id": link.id, "kind": "project_link",
+            "title": f"Project link request from {src_name}",
+            "age_seconds": _age(link.created_at, now),
+            "by": by, "reason": PROJECT_LINK_ALLOWS, "paths": [],
+            "from": {"id": link.from_project_id, "name": src.name if src is not None else None},
+            "to": {"id": link.to_project_id, "name": dst.name if dst is not None else None},
+            "can_decide": can_decide,
+            "view": "needs_you", "group": "other", "rank_reason": "a link to decide",
+            "next_step": "You accept or decline the link",
+            "issue": PROJECT_LINK_ALLOWS,
+            "work": "not_filed", "prd": None,
+            "affects": [], "holds_up": [],
+            "outpost": outpost, "agent": agent,
+        })
+    return rows
+
+
+def _pending_project_link_count(db: Session, project_id: str) -> int:
+    """The Triage row count for pending project-link requests, as one COUNT (GRPH-3496)."""
+    from app.models import ProjectLink
+
+    return db.scalar(select(func.count()).select_from(ProjectLink).where(
+        ProjectLink.to_project_id == project_id,
+        ProjectLink.consent == "requested",
+        ProjectLink.removed_at.is_(None))) or 0
+
+
 def _row_order(r: dict) -> tuple:
     """The approved design's order (GRPH-3344): Needs you first, grouped HOLDING UP A DRAIN,
     HOLDING UP OTHER WORK (most tickets first), OTHER QUESTIONS, EVERYTHING ELSE FOR YOU,
@@ -879,6 +941,7 @@ def feed(db: Session, project_id: str, user: User | None = None) -> dict:
     failed: list[str] = []
     for name, fn in (("requests", _request_rows), ("blockers", _blocker_rows),
                      ("collisions", _collision_rows), ("prd_links", partial(_prd_link_rows, user=user)),
+                     ("project_links", partial(_project_link_rows, user=user)),
                      ("answered", _answered_rows)):
         try:
             rows.extend(fn(db, project_id, now))
@@ -908,7 +971,8 @@ def _needs_you_count(db: Session, project_id: str, now) -> int:
     return (req_svc.untriaged_count(db, project_id)
             + sum(1 for r in _blocker_rows(db, project_id, now) if r["view"] == "needs_you")
             + len(_collision_rows(db, project_id, now))
-            + _pending_link_count(db, project_id))
+            + _pending_link_count(db, project_id)
+            + _pending_project_link_count(db, project_id))
 
 
 def waiting_count(db: Session, project_id: str) -> int | None:
@@ -951,7 +1015,7 @@ def _monotonic() -> float:
 
 def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
     """What the blocker, collision and pending-link rows are computed from, in one statement."""
-    from app.models import CollisionDecision, Link, PrdLink
+    from app.models import CollisionDecision, Link, PrdLink, ProjectLink
 
     def sub(*cols, model, where=()):
         return select(*cols).select_from(model).where(model.project_id == project_id, *where)
@@ -969,6 +1033,12 @@ def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
         # (GRPH-2668). PrdLink has no `project_id`; the receiving side is project_b_id.
         select(func.count()).select_from(PrdLink).where(
             PrdLink.project_b_id == project_id, PrdLink.status == "pending").scalar_subquery(),
+        # Pending project-link requests on this project (GRPH-3496): a request, a
+        # decision or a removal each move the fingerprint.
+        select(func.count()).select_from(ProjectLink).where(
+            ProjectLink.to_project_id == project_id,
+            ProjectLink.consent == "requested",
+            ProjectLink.removed_at.is_(None)).scalar_subquery(),
     )).one()
     return tuple(str(v) for v in row)
 
@@ -994,7 +1064,8 @@ def held_waiting_count(db: Session, project_id: str) -> int | None:
     try:
         rest = (sum(1 for r in _blocker_rows(db, project_id, now) if r["view"] == "needs_you")
                 + len(_collision_rows(db, project_id, now))
-                + _pending_link_count(db, project_id))
+                + _pending_link_count(db, project_id)
+                + _pending_project_link_count(db, project_id))
     except Exception:  # noqa: BLE001
         logger.warning("triage waiting count failed", exc_info=True)
         db.rollback()

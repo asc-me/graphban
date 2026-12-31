@@ -851,9 +851,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "report_utilization",
         "description": (
-            "Planner's wave-end report for org utilization (PRD-62 S5): waves that ended "
-            "on `capacity`, or items deferred to a vendor reset. Counts are summed into the "
-            "last full week on the Harness capacity rollup; unreported stays null, never 0."
+            "Planner's wave-end report (PRD-62 S5): waves that ended "
+            "on `capacity`, or items deferred to a vendor reset. Counts are summed into "
+            "the last full week; unreported stays null, never 0. "
+            "A PRD-limited key must pass `wave`."
         ),
         "inputSchema": {
             "type": "object",
@@ -861,6 +862,7 @@ TOOLS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "enum": list(headroom_svc.UTILIZATION_KINDS)},
                 "count": {"type": "integer"},
                 "agent_id": {"type": "string"},
+                "wave": {"type": "string"},
                 "project_id": {"type": "string"},
             },
             "required": ["kind", "count"],
@@ -4315,6 +4317,8 @@ def tool_create_project_link(call: ToolCall) -> Any:
         # source leaves the target's ledger empty.
         events_svc.record_project_link(
             db, link, surface="mcp", key=key,
+            action=("request_project_link" if link.consent == "requested"
+                    else "create_project_link"),
             project_ids=(link.from_project_id, link.to_project_id),
         )
     return payload
@@ -5260,7 +5264,7 @@ def tool_link_items(call: ToolCall) -> Any:
     if (key.project_id and ib.project_id != key.project_id and type_ == "dependency"
             and ia.project_id == key.project_id):
         _dep_link = project_links_svc.find(db, key.project_id, ib.project_id)
-        if _dep_link is not None and _dep_link.removed_at is None:
+        if _dep_link is not None and _dep_link.is_live:
             authz.refuse_if_narrowed(db, _dep_link, "dependency")
     # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
     # like a cycle. What could not be checked is said, not left to read as clean.

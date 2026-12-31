@@ -6221,6 +6221,18 @@ class ProjectLink(Base):
     removed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
     removed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
     removed_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: `live` | `requested` | `declined` (GRPH-P167). Only `live` gives reach. A row that
+    #: existed before consent was recorded stays `live` with no `agreed_by_user_id`.
+    consent: Mapped[str] = mapped_column(String, default="live", server_default="live")
+    agreed_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    agreed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    @property
+    def is_live(self) -> bool:
+        """Gives reach: not removed and agreed to (or from before agreement was recorded)."""
+        return self.removed_at is None and (self.consent or "live") == "live"
 
     __table_args__ = (
         UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),

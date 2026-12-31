@@ -2477,7 +2477,7 @@ def _text_only_cands(db: Session, project_id: str, kinds: tuple[str, ...]) -> li
         for link in db.scalars(select(ProjectLink).where(
                 or_(ProjectLink.from_project_id == project_id,
                     ProjectLink.to_project_id == project_id),
-                ProjectLink.removed_at.is_(None)).order_by(ProjectLink.id)):
+                ProjectLink.removed_at.is_(None), ProjectLink.consent == "live").order_by(ProjectLink.id)):
             doc = links_svc.load_contract(db, link, missing="soft")
             if doc is not None:
                 docs.append((doc, {"link_id": link.id}))

@@ -260,7 +260,7 @@ def _through_reverse(db: Session, back, home: str, target: str, tool: str,
     """
     from app.services import project_links as project_links_svc
 
-    if back.removed_at is not None:
+    if not back.is_live:
         if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
                 403, project_links_svc.filing_block(db, target, home) or "",
@@ -358,16 +358,16 @@ def through_link(db: Session, key: ApiKey, tool: str,
 
     row = project_links_svc.find(db, home, target)
     back = None
-    if row is None or row.removed_at is not None:
+    if row is None or not row.is_live:
         back = project_links_svc.find(db, target, home)
     if (row is not None or back is not None) and tool in _LINK_HOME_TOOLS:
         _require_home_access(db, key, home, target, tool)
-    if row is None or row.removed_at is not None:
-        if back is not None and (row is None or back.removed_at is None):
+    if row is None or not row.is_live:
+        if back is not None and (row is None or back.is_live):
             return _through_reverse(db, back, home, target, tool, kind)
     if row is None:
         return None
-    if row.removed_at is not None:
+    if not row.is_live:
         if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
                 403, project_links_svc.filing_block(db, home, target) or "",
@@ -428,7 +428,7 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
     # reaches instead.
     if project_links_svc.find(db, home, target) is None:
         back = project_links_svc.find(db, target, home)
-        if back is not None and back.removed_at is None:
+        if back is not None and back.is_live:
             return (
                 f"{LINK_REACH_RULE}: the project link from {target} to {home} lets "
                 f"{home} file a fix or a draft PRD on {target} and read back or edit only "
@@ -537,7 +537,7 @@ def linked_item_write(db: Session, key: ApiKey, item: Item, args: dict) -> str:
     from app.services import project_links as project_links_svc
 
     row = project_links_svc.find(db, home, target)
-    if row is not None and row.removed_at is None:
+    if row is not None and row.is_live:
         refuse_if_narrowed(db, row, act)
     if act == "withdraw":
         return "withdraw"
@@ -623,7 +623,7 @@ def linked_prd_write(db: Session, key: ApiKey, prd: Prd, args: dict) -> str:
         )
     act = "withdraw" if "withdraw" in sent else "edit"
     row = project_links_svc.find(db, home, target)
-    if row is not None and row.removed_at is None:
+    if row is not None and row.is_live:
         refuse_if_narrowed(db, row, act)
     return "withdraw" if act == "withdraw" else "text"
 
@@ -744,6 +744,8 @@ PRD_KEY_ALLOWED_WRITES = frozenset({
     # Its own agent: register, heartbeat and the self-claim tools.
     "register_agent", "heartbeat", "claim_next", "claim_cluster", "next_cluster",
     "claim_review", "release_item",
+    # GRPH-3535: wind down its own wave (PRD_KEY_WAVE_TOOLS bounds the wave to its PRD).
+    "retire_wave", "report_utilization",
     # Build, review and finish its own PRD's items (the item bound is in PRD_KEY_ITEM_WRITES).
     "update_item", "create_item", "bounce", "sign_off", "link_items", "unlink_items",
     "link_code", "unlink_code",
@@ -764,8 +766,8 @@ PRD_KEY_ALLOWED_WRITES = frozenset({
 })
 PRD_KEY_REFUSED_WRITES = frozenset({
     "create_project", "create_prd", "create_line", "close_prd", "decompose_prd",
-    "answer_grill", "request_rebaseline", "submit_verdict", "assign_role", "retire_wave",
-    "bench", "report_utilization", "set_entitlement", "put_preamble", "put_document",
+    "answer_grill", "request_rebaseline", "submit_verdict", "assign_role",
+    "bench", "set_entitlement", "put_preamble", "put_document",
     "put_contract", "create_project_link", "remove_project_link", "request_prd_link",
     "decide_prd_link", "propose_rule", "publish_memory", "reject_memory",
     "review_recommendation", "recommend_ruling", "file_finding", "file_suggested_item",
@@ -777,6 +779,32 @@ PRD_KEY_REFUSED_WRITES = frozenset({
 })
 #: Tools that name a PRD to edit, and the arg naming it.
 PRD_KEY_PRD_EDITS: dict[str, str] = {"update_prd": "prd_id"}
+#: GRPH-3535: tools that act on a wave. The wave must name seats, all minted for the key's PRD.
+PRD_KEY_WAVE_TOOLS = frozenset({"retire_wave", "report_utilization"})
+
+
+def require_prd_key_wave(db: Session, key: ApiKey, tool: str, args: dict) -> None:
+    """Refuse a PRD-limited key a wave that is not wholly its PRD's.
+
+    Seats are read in the key's own project. A same-named wave in another project is
+    not this wave, and must not refuse it. A wave that names no seat here is refused
+    with the same words, so the answer does not show whether it exists.
+    """
+    if not key.prd_id or tool not in PRD_KEY_WAVE_TOOLS:
+        return
+    from app.models import Enrolment
+
+    wave = args.get("wave")
+    home = _prd_key_home(db, key)
+    seats = []
+    if isinstance(wave, str) and wave and home[0]:
+        seats = list(db.scalars(select(Enrolment).where(
+            Enrolment.wave == wave, Enrolment.project_id == home[0])).all())
+    if not seats or not all(_prd_key_seat_inside(db, home, st) for st in seats):
+        raise Refused(
+            403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {tool} is refused "
+            f"for wave {str(wave)[:80]!r}, which is not wholly its PRD's", rule_id=PRD_KEY_RULE,
+            hint="name a wave whose seats were all minted for this key's PRD")
 
 
 def require_prd_key_tool(db: Session, key: ApiKey, tool: str, writes: bool, args: dict) -> None:
@@ -853,6 +881,8 @@ class PrdKeyRoute:
     needs: tuple[str, ...] = ()
     #: Field -> the only values a PRD-limited key may send in it.
     only: dict[str, frozenset[str]] = field(default_factory=dict)
+    #: Id field -> exact values that are fixed words, not ids, and are let through there.
+    words: dict[str, frozenset[str]] = field(default_factory=dict)
     #: Non-empty: the whole route is refused. Says whose record the route is.
     refused: str = ""
     #: Non-empty: a seat or delegation outside the PRD answers 404 with this detail, the
@@ -935,7 +965,10 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
                               "condition text"),
         needs=("body:prd", "body:drain"),
         only={"body:outcome": frozenset({"drained", "stalled", "reach_refused", "working",
-                                         "capability", "rate_limit"})}),
+                                         "capability", "rate_limit"})},
+        # A stall about the machine, not a ticket (GRPH-3534): the fleet client sends
+        # these where a ticket id goes. `test_prd_key_machine_notices.py` reads its source.
+        words={"body:open_items[].item": frozenset({"adapter", "push"})}),
     ("GET", "/fleet/watchers/paused"): PrdKeyRoute(ids={"query:project_id": "project"}),
     ("POST", "/fleet/watchers/report"): PrdKeyRoute(refused=_WATCHER_RECORD),
     ("GET", "/fleet/drain-notices/latest"): PrdKeyRoute(refused=_WATCHER_RECORD),
@@ -1100,7 +1133,20 @@ def require_prd_key_route(db: Session, key: ApiKey, method: str, path: str, *,
                 refuse(f"{name.partition(':')[2]} {str(value)[:40]!r} is not a notice its "
                        "drain posts")
     home = _prd_key_home(db, key)
-    named = {name: _prd_key_named(prd_key_route_values(name, query, body))
+    # Matched before `_prd_key_named` strips, so only the exact word passes.
+    # A blank on a words field is not that word. `_prd_key_named` drops it
+    # (empty is not named), so this route would accept a value that is not a
+    # ticket. Refuse it here (GRPH-3534).
+    for name, allowed in route.words.items():
+        kind = route.ids.get(name)
+        if not kind:
+            continue
+        for value in prd_key_route_values(name, query, body):
+            if isinstance(value, str) and value not in allowed and not value.strip():
+                refuse(_PRD_KEY_KIND_WORDS[kind].format(ref=value[:80]))
+    named = {name: _prd_key_named([
+                 v for v in prd_key_route_values(name, query, body)
+                 if not (isinstance(v, str) and v in route.words.get(name, ()))])
              for name in route.ids}
     for name, kind in route.ids.items():
         for ref in named[name]:
@@ -1163,6 +1209,7 @@ def require_prd_key_caller(db: Session, key: ApiKey, tool: str, agent_id,
             "agent_id this key registered", rule_id=PRD_KEY_RULE,
             hint="register_agent with this key and pass the agent_id it returns")
     require_prd_key_item_write(db, key, tool, args)
+    require_prd_key_wave(db, key, tool, args)
 
 
 # Item-targeting writes and the args naming the item(s) they write. Bounding claims alone is
