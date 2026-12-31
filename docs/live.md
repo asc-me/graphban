@@ -22,6 +22,10 @@
   blocked, in review, working, queued. An empty stage shows a dash. A cell that needs a person is
   tinted. "Blocked" means stopped without needing a person; a state the page does not know also
   reads blocked.
+- **PRD lanes**: the rooms read names each PRD with a ticket in the room, with its title, `done` of
+  `total` and last activity, and the same for fixes on the maintenance line. The counts are the
+  Roadmap card's, over every ticket of the PRD, including ones not on the board. A PRD in a project
+  you cannot read is not named.
 - **Tickets in motion** (lanes over the last ten minutes) and the **planner desk** (open
   allocations and anything waiting on a colliding area).
 

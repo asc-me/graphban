@@ -236,6 +236,22 @@ The env defaults (256 KiB/min and 30 requests/min) are what the process starts
 with. `PUT /api/sync/budget` replaces them for this process. Zero is a ceiling.
 Negative is `422`. A restart returns to the env.
 
+## The box push from the running sync (GRPH-3407)
+
+The running sync makes `POST /api/sync/box-push` at most once an hour, so the box learns what its
+console advertises (the repository-wide scan categories, stored in `sync_link.scan_categories`)
+without a person running a sync. What it sends depends on how the box is linked:
+
+- **Signed in with a deployment token:** the linked projects only, under the console's names. No
+  other project on the box is named. Per project: rule states and rates, item counts by status,
+  open claims, active agents and the two publish switches; for the box: its version and whether
+  project sync is failing, with the reason. The receipt opens only `box_build`, `rule_level` and
+  the scan categories. `triage_facts` and `detail_sharing` are not stored from this push.
+- **An API key and no token:** the body a manual sync sends, which names every project on the box.
+
+A linked project the token does not reach, or whose name the console holds twice, is left out. The
+console refuses the whole push while a linked project is archived there; it is tried again hourly.
+
 ## Team triage capabilities and the report (GRPH-3440)
 
 The box-push receipt may list `triage_facts` and `detail_sharing`. The last receipt's answer for
