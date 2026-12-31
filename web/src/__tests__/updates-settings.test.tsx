@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { docFor } from "@/features/docs/content";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { SettingsView } from "@/features/settings/SettingsView";
-import { installTiming, pageReload } from "@/features/settings/UpdatesPanel";
+import { installTiming, pageReload, parseCall } from "@/features/settings/UpdatesPanel";
 import { api } from "@/lib/api";
 import { settingsPath } from "@/lib/routes";
 import { readFileSync } from "node:fs";
@@ -1133,5 +1133,21 @@ describe("Updates panel layout pass (design audit)", () => {
     await userEvent.click(await screen.findByRole("radio", { name: /^Beta/ }));
     await waitFor(() => expect(api.setUpdateChannel).toHaveBeenCalledWith("beta"));
     await waitFor(() => expect(updateCheckSpy).toHaveBeenCalledWith(true));
+  });
+});
+
+describe("parseCall title colon", () => {
+  it("drops the colon left after a leading task number", () => {
+    const c = parseCall("- #4417 [feature] GRPH-3433: what the Arbiter page reads");
+    expect(c.tickets).toEqual(["GRPH-3433"]);
+    expect(c.title).toBe("what the Arbiter page reads");
+    expect(parseCall("- GRPH-1: Do the thing").title).toBe("Do the thing");
+  });
+  it("keeps a colon elsewhere in the title", () => {
+    expect(parseCall("- GRPH-1: Page: do the thing").title).toBe("Page: do the thing");
+    expect(parseCall("- Page: do the thing").title).toBe("Page: do the thing");
+  });
+  it("leaves a trailing bracketed task number as it was", () => {
+    expect(parseCall("- Do the thing (GRPH-1)").title).toBe("Do the thing");
   });
 });
