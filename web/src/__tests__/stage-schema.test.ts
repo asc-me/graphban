@@ -74,34 +74,52 @@ function serverStatuses(): string[] {
   return readStatuses(readFileSync(resolve(backend, "app/services/items.py"), "utf8"));
 }
 
-/** Names assigned a string in `_open_decision_state`, so `state = "deferred"; return state` is read. */
-function assignedIn(body: string, src: string): Map<string, string> {
-  const local = new Map<string, string>();
+/**
+ * Names assigned a string, so `state = "deferred"; return state` is read. A name assigned a
+ * call (`own = _open_decision_state(item)`) is a pass-through: `return own` names no new state.
+ */
+function assignedIn(body: string, src: string): { values: Map<string, string>; passed: Set<string> } {
+  const values = new Map<string, string>();
+  const passed = new Set<string>();
   const re =
     /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"\\]*)"|'([^'\\]*)'|([A-Z][A-Z0-9_]+))\s*(?:#.*)?$/gm;
   for (const a of body.matchAll(re)) {
     const name = a[1]!;
-    if (a[2] !== undefined) local.set(name, a[2]);
-    else if (a[3] !== undefined) local.set(name, a[3]);
+    if (a[2] !== undefined) values.set(name, a[2]);
+    else if (a[3] !== undefined) values.set(name, a[3]);
     else if (a[4] !== undefined) {
       const value = moduleString(src, a[4]);
-      if (value !== undefined) local.set(name, value);
+      if (value !== undefined) values.set(name, value);
     }
   }
-  return local;
+  for (const a of body.matchAll(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*\s*\(/gm)) {
+    passed.add(a[1]!);
+  }
+  return { values, passed };
 }
 
-/** One side of a return: a string, `None` (not a state), a constant, or a name assigned above. */
-function readOneState(raw: string, src: string, local: Map<string, string>): string[] {
+/** One side of a return: a string, `None`, a constant, a name assigned above, or a pass-through. */
+function readOneState(
+  raw: string,
+  src: string,
+  values: Map<string, string>,
+  passed: Set<string>,
+): string[] {
   const expr = raw.trim();
   if (expr === "None") return [];
   const quoted = pythonString(expr);
   if (quoted !== null) return [quoted];
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr) && local.has(expr)) return [local.get(expr)!];
-  if (/^[A-Z][A-Z0-9_]+$/.test(expr)) {
-    const value = moduleString(src, expr);
-    if (value !== undefined) return [value];
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr)) {
+    if (values.has(expr)) return [values.get(expr)!];
+    if (/^[A-Z][A-Z0-9_]+$/.test(expr)) {
+      const value = moduleString(src, expr);
+      if (value !== undefined) return [value];
+    }
+    if (passed.has(expr)) return [];
+    throw new Error(`cannot read a return in backend waits.py: ${expr}`);
   }
+  // A call or a lookup names no new state. A quote buried in one is still unreadable.
+  if ((/^[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(expr) || /[.\[]/.test(expr)) && !/["']/.test(expr)) return [];
   throw new Error(`cannot read a return in backend waits.py: ${expr}`);
 }
 
@@ -109,27 +127,47 @@ function readOneState(raw: string, src: string, local: Map<string, string>): str
  * States one `return` yields. In `A if cond else B` only A and B are states; the condition
  * names none. Anything else left on the line fails the read, even when another return parsed.
  */
-function readReturned(expr: string, src: string, local: Map<string, string>): string[] {
+function readReturned(
+  expr: string,
+  src: string,
+  values: Map<string, string>,
+  passed: Set<string>,
+): string[] {
   const clean = expr.replace(/#.*$/, "").trim();
   if (clean === "") throw new Error("cannot read a return in backend waits.py: <empty>");
   const tern = clean.match(/^(.+?) if (.*) else (.+)$/);
-  if (tern) return [...readOneState(tern[1]!, src, local), ...readOneState(tern[3]!, src, local)];
-  return readOneState(clean, src, local);
+  if (tern) {
+    return [
+      ...readOneState(tern[1]!, src, values, passed),
+      ...readOneState(tern[3]!, src, values, passed),
+    ];
+  }
+  return readOneState(clean, src, values, passed);
+}
+
+function functionBody(src: string, name: string): string {
+  const body = src.match(new RegExp(`^def ${name}\\(.*\\n((?:(?:[ \\t].*)?\\n)+)`, "m"))?.[1];
+  if (!body) throw new Error(`backend waits.py no longer defines ${name}`);
+  return body;
 }
 
 /**
- * Question states `_open_decision_state` can return, resolved to strings. Every `return` is
- * read. A return that yields nothing recognizable is a list the read cannot take, not a
- * return to skip.
+ * Question states the live read can give a ticket. `_open_decision_state` is one wait.
+ * `_state_with_deps` is what `question_states` returns for a blocked ticket, and
+ * `question_state` is the single-item read. A state named only on the dependency path
+ * still counts. Every `return` is read; one that yields nothing recognizable fails the
+ * read even when another return parsed. `None`, and a pass-through of another call, are
+ * not states.
  */
 function readQuestionStates(src: string): string[] {
-  const body = src.match(/^def _open_decision_state\(.*\n((?:(?:[ \t].*)?\n)+)/m)?.[1];
-  if (!body) throw new Error("backend waits.py no longer defines _open_decision_state");
-  const local = assignedIn(body, src);
-  const returns = [...body.matchAll(/^\s*return\b(.*)$/gm)];
-  if (returns.length === 0) throw new Error("backend question states read as empty");
   const returned: string[] = [];
-  for (const r of returns) returned.push(...readReturned(r[1] ?? "", src, local));
+  for (const name of ["_open_decision_state", "_state_with_deps", "question_state"]) {
+    const body = functionBody(src, name);
+    const { values, passed } = assignedIn(body, src);
+    const returns = [...body.matchAll(/^\s*return\b(.*)$/gm)];
+    if (returns.length === 0) throw new Error(`backend waits.py ${name} has no return the read can take`);
+    for (const r of returns) returned.push(...readReturned(r[1] ?? "", src, values, passed));
+  }
   if (returned.length === 0) throw new Error("backend question states read as empty");
   return [...new Set(returned)];
 }
@@ -158,15 +196,18 @@ describe("Live ticket states", () => {
   });
 });
 
-/** A stand-in for `waits.py`: the constants, then `_open_decision_state`, then the next def. */
-function decisionSource(body: string): string {
+/** A stand-in for `waits.py`: the constants, then the three functions the read walks. */
+function decisionSource(body: string, depsBody = "    return None"): string {
   return [
     'CHECKING = "checking"',
     'RESPONSE_NEEDED = "response_needed"',
     "def _open_decision_state(wait: Item) -> str | None:",
     body,
-    "def _state_with_deps(item):",
-    "    return None",
+    "def _state_with_deps(item, deps):",
+    depsBody,
+    "def question_state(db, item):",
+    "    own = _open_decision_state(item)",
+    "    return own",
     "",
   ].join("\n");
 }
@@ -206,6 +247,27 @@ describe("reading statuses and question states", () => {
       '    return RESPONSE_NEEDED if d.get("needs_person_at") else CHECKING',
     );
     expect(readQuestionStates(src).sort()).toEqual(["checking", "response_needed"]);
+  });
+
+  it("reads a question state returned only on the dependency path", () => {
+    const src = decisionSource(
+      '    return RESPONSE_NEEDED if d.get("needs_person_at") else CHECKING',
+      [
+        "    own = _open_decision_state(item)",
+        "    if own is not None:",
+        "        return own",
+        '    return "deferred"',
+      ].join("\n"),
+    );
+    expect(readQuestionStates(src).sort()).toEqual(["checking", "deferred", "response_needed"]);
+  });
+
+  it("rejects an unreadable dependency return even when other states parsed", () => {
+    const src = decisionSource(
+      '    return RESPONSE_NEEDED if d.get("needs_person_at") else CHECKING',
+      ["    own = _open_decision_state(item)", "    return own", "    return state"].join("\n"),
+    );
+    expect(() => readQuestionStates(src)).toThrow(/cannot read/);
   });
 });
 
