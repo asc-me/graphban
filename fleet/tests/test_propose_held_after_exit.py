@@ -206,7 +206,7 @@ def test_the_drain_opens_it_while_it_has_other_work_to_staff(
            "claimed_by": "GRPH-A1", "review_claimed_by": ""}
     workspace = tmp_path / "ws"
     planner, supervisor = _clients(
-        workspace, review=[row], clusters=1, cluster_items=[["GRPH-2"]],
+        workspace, review=[row], clusters=1, cluster_items=[["GRPH-2"]], sticky_clusters=True,
         item_details={"GRPH-1": row})
 
     run(repo, _factory(scripts, "works_then_exits"), planner, supervisor, api_key=KEY,
@@ -214,4 +214,5 @@ def test_the_drain_opens_it_while_it_has_other_work_to_staff(
         poll=0, sleep=lambda _: None, empty_ticks=1,
         limits=until.Limits(max_workers=1, max_children=1))
 
-    assert "gb/held" in forge.opened
+    # Before any child was started: work was still wanted, so only the new pass ran.
+    assert forge.opened[:1] == ["gb/held"], forge.opened
