@@ -470,6 +470,10 @@ def test_no_arbiter_key_for_a_question_about_an_item_request_review_filed(client
     seat = _mcp(client, watcher, "mint_enrolment",
                 {"agent_id": planner, "role": "worker", "review_only": True})["seat_id"]
 
+    # GRPH-3425: a start is refused while the arbiter is off for the project.
+    assert client.put("/api/projects/alpha/arbiter", json={"on": True},
+                      headers=auth).status_code == 200
+
     def mint(question):
         return client.post("/api/fleet/keys", headers={"X-API-Key": watcher}, json={
             "project_id": "alpha", "role": "worker", "wave": "arbiter-1",
