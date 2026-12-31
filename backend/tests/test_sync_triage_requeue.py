@@ -8,7 +8,9 @@ Sabotage: walk only direct links in `triage.linked_component` and
 `TRIAGE_MARK` check in `requeue_triage` and
 `test_rows_the_pass_queued_do_not_start_a_pass_of_their_own` fails; read each ticket's links
 separately in `linked_component` (one `Item` get and one link query per ticket) and
-`test_reads_grow_by_at_most_one_per_chain_level` fails.
+`test_reads_grow_by_at_most_one_per_chain_level` fails; take the `db.commit()` off the end of
+`project_sync_flush._requeue_dead_attempts` and
+`test_a_failed_triage_pass_does_not_lose_a_dead_arbiter_attempt` fails.
 """
 from __future__ import annotations
 
@@ -21,10 +23,14 @@ from app.db import engine
 from app.models import SyncManifest, SyncOutbox, SyncProject
 from app.services import items as items_svc
 from app.services import links as links_svc
+from app.services import project_sync_flush as flush
 from app.services import project_sync_outbox as outbox
 from app.services import project_sync_payload as payload
+from app.services import rulings as rulings_svc
 from app.services import triage as triage_svc
+from tests import test_sync_arbiter_status as arbiter
 from tests.test_project_sync_payload_bulk import _fresh, _project, _refs, db  # noqa: F401
+from tests.test_sync_arbiter_status import gates  # noqa: F401
 
 NOW = datetime(2026, 12, 31, 12, 0, 0, tzinfo=timezone.utc)
 LATER = datetime(2026, 12, 31, 12, 5, 0, tzinfo=timezone.utc)
@@ -313,3 +319,44 @@ def test_reads_grow_by_at_most_one_per_chain_level(db):
         f"reads grew by {counts[8] - counts[2]} from {counts[2]} at 2 levels "
         f"to {counts[8]} at 8 levels; allowed {extra_levels}"
     )
+
+
+def test_a_failed_triage_pass_does_not_lose_a_dead_arbiter_attempt(db, gates, monkeypatch):  # noqa: F811
+    """The flush runs the dead-attempt sweep (GRPH-3446) and then this pass, and a failed pass
+    rolls the session back. The sweep has committed what it queued by then, so the question
+    whose attempt died still goes out as `not_answered`."""
+    arbiter._on(db, True)
+    fake, cloud_id, wire, state = arbiter._linked(db)
+    item = arbiter._question(db)
+    now = datetime.now(timezone.utc)
+    item.decision = {**item.decision, "arbiter_working": arbiter._working(item, now)}
+    db.commit()
+    rulings_svc.queue_for_sync(db, item)
+    db.commit()
+    looking_at = arbiter._due(now)
+    assert flush.flush_once(db, now=looking_at, transport=wire, state=state, rng=lambda: 0) >= 1
+    assert arbiter._console_status(fake, cloud_id, item) == "looking"
+
+    # The attempt is past its limit; nothing is waiting until the sweep notices.
+    item.decision = {**item.decision, "arbiter_working": arbiter._working(
+        item, now - timedelta(seconds=rulings_svc.WORKING_SECONDS + 5))}
+    db.commit()
+    assert arbiter._rows(db, item) == []
+
+    failed = []
+
+    def broken_pass(db_, now_):
+        failed.append(now_)
+        raise RuntimeError("the triage pass failed")
+
+    monkeypatch.setattr(flush, "requeue_triage", broken_pass)
+    sweep_at = looking_at + timedelta(seconds=61)
+    flush.flush_once(db, now=sweep_at, transport=wire, state=state, rng=lambda: 0)
+    assert len(failed) == 1
+    assert len(arbiter._rows(db, item)) == 1
+
+    send_at = sweep_at + timedelta(seconds=6)
+    assert flush.flush_once(db, now=send_at, transport=wire, state=state, rng=lambda: 0) >= 1
+    assert len(failed) == 2
+    assert arbiter._console_status(fake, cloud_id, item) == "not_answered"
+    assert arbiter._rows(db, item) == []
