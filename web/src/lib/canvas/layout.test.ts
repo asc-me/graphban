@@ -17,6 +17,7 @@ import {
   type VisibleScene,
 } from "@/lib/canvas";
 import * as canvasRoute from "@/lib/canvas/route";
+import { labelTextWidth } from "@/lib/canvas/layout";
 
 function lay(lines: string[], closed: string[] = []): { scene: VisibleScene; layout: CanvasLayout } {
   const diagram = readCanvasDiagram(lines.join("\n"));
@@ -367,7 +368,7 @@ describe("GRPH-3238 layout keeps what the text says", () => {
     expectPlaced(scene, layout);
     const [edge] = layout.connections;
     expect(edge.labelAnchor).toBe("end");
-    expect(edge.labelX - label.length * 6).toBeGreaterThanOrEqual(0);
+    expect(edge.labelX - labelTextWidth(label)).toBeGreaterThanOrEqual(0);
   });
 
   it("makes the picture wide enough for a label beside a steep line", () => {
@@ -376,7 +377,7 @@ describe("GRPH-3238 layout keeps what the text says", () => {
     expectPlaced(scene, layout);
     const [edge] = layout.connections;
     expect(edge.labelAnchor).toBe("start");
-    expect(layout.width).toBeGreaterThanOrEqual(edge.labelX + label.length * 6);
+    expect(layout.width).toBeGreaterThanOrEqual(edge.labelX + labelTextWidth(label));
   });
 
   it("reads RL and BT from the other side", () => {
@@ -406,7 +407,7 @@ describe("GRPH-3238 layout keeps what the text says", () => {
     expect(layout.boxes.a.w).toBeGreaterThan(layout.boxes.b.w);
     expect(layout.boxes.a.w).toBeGreaterThanOrEqual("Check the password against the stored hash".length * 7);
     const gap = layout.boxes.b.x - (layout.boxes.a.x + layout.boxes.a.w);
-    expect(gap).toBeGreaterThanOrEqual("the password does not match".length * 6);
+    expect(gap).toBeGreaterThanOrEqual(labelTextWidth("the password does not match"));
   });
 
   it("puts a group after a box that connects into it, and before one it connects out to", () => {
@@ -740,7 +741,7 @@ describe("GRPH-3304 connection labels stay readable", () => {
     expect(labeled.length, "the diagram has labels to check").toBeGreaterThan(0);
     for (const edge of labeled) {
       expect(edge.labelW, `${edge.label}: background as wide as the text`).toBeGreaterThanOrEqual(
-        edge.label.length * 6,
+        labelTextWidth(edge.label),
       );
       expect(edge.labelH, `${edge.label}: background has height`).toBe(LABEL_H);
       const rect = labelRect(edge, edge.labelW);
@@ -976,5 +977,195 @@ describe("GRPH-3364 labels stay off other lines, and lanes are crossed, not gone
     }
     expectLabelsOwnTheirPlace(layout);
     expectRules(layout, lanes);
+  });
+});
+
+describe("GRPH-3580 labels hide as little as they can, and stay on their line", () => {
+  // The first diagrams of three real specs, without their flows: the drawing is the same.
+  const GRAPHBAN_RUN = [
+    "flowchart LR",
+    "  subgraph server [One Graphban server]",
+    "    build[Build]",
+    "    run[Run]",
+    "    subgraph shared [Shared by both]",
+    "      specs[(Specs)]",
+    "      line[Maintenance line]",
+    "      rules[Rules]",
+    "      stack[Stack map]",
+    "      audit[People and history]",
+    "    end",
+    "  end",
+    "  subgraph site [Where the product runs]",
+    "    checker[Run checker]",
+    "    product[Live product]",
+    "  end",
+    "  build -->|writes and locks| specs",
+    "  build -->|takes fixes from| line",
+    "  build --> rules",
+    "  build --> audit",
+    "  run -->|reads the live version| specs",
+    "  run -->|adds released fixes| line",
+    "  run --> rules",
+    "  run --> stack",
+    "  run --> audit",
+    "  checker -->|expectations and results| run",
+    "  checker -->|reads only| product",
+    "  build -->|release| product",
+  ];
+  const AUTH = [
+    "flowchart TB",
+    "    subgraph Clients",
+    "        WEB[\"Web app\"]",
+    "        CLI[\"gban CLI\"]",
+    "        AGENT[\"Agent or MCP client\"]",
+    "    end",
+    "    subgraph Boundary[\"API boundary\"]",
+    "        AUTH[\"Auth routes\"]",
+    "        KEYS[\"Key routes\"]",
+    "        OAUTH[\"OAuth routes\"]",
+    "        REST[\"Other REST routes\"]",
+    "        MCP[\"MCP endpoint\"]",
+    "        DEPS[\"Identity dependencies\"]",
+    "    end",
+    "    subgraph Core",
+    "        JWT[\"JWT\"]",
+    "        SESS[\"Sessions\"]",
+    "        APIKEY[\"API-key verification\"]",
+    "        AUTHZ[\"Authorization\"]",
+    "        SIGNIN[\"MCP sign-in\"]",
+    "    end",
+    "    DB[(\"Database\")]",
+    "    WEB -->|sign in, refresh, sign out| AUTH",
+    "    WEB -->|access token| REST",
+    "    CLI -->|sign in, refresh, sign out| AUTH",
+    "    CLI -->|mint, adopt, renew| KEYS",
+    "    AGENT -->|register, approve, get tokens| OAUTH",
+    "    AGENT -->|API key or sign-in token| MCP",
+    "    AUTH --> DEPS",
+    "    KEYS --> DEPS",
+    "    OAUTH --> DEPS",
+    "    REST --> DEPS",
+    "    MCP --> DEPS",
+    "    AUTH -->|mint and decode| JWT",
+    "    AUTH -->|start, refresh, revoke| SESS",
+    "    KEYS -->|mint, adopt, renew, revoke| APIKEY",
+    "    KEYS -->|project access| AUTHZ",
+    "    REST -->|project access| AUTHZ",
+    "    MCP -->|key reach and limits| AUTHZ",
+    "    OAUTH --> SIGNIN",
+    "    DEPS -->|decode| JWT",
+    "    DEPS -->|verify| APIKEY",
+    "    DEPS -->|resolve sign-in token| SIGNIN",
+    "    DEPS -->|user and session row| DB",
+    "    SIGNIN -->|person-owned key| APIKEY",
+    "    APIKEY -->|is the owning session live| SESS",
+    "    SESS -->|revoke the keys it owns| APIKEY",
+    "    SESS --> DB",
+    "    APIKEY --> DB",
+    "    AUTHZ --> DB",
+    "    SIGNIN --> DB",
+  ];
+  const IDEA = [
+    "flowchart LR",
+    "  subgraph ask[\"Someone asks\"]",
+    "    form[\"Feedback form\"]",
+    "    triage[\"Triage\"]",
+    "  end",
+    "  subgraph decide[\"Agree what to build\"]",
+    "    prd[\"PRD draft\"]",
+    "    grill[\"Grill\"]",
+    "    approved[\"Approved PRD\"]",
+    "  end",
+    "  subgraph build[\"Build it\"]",
+    "    tasks[\"Tasks\"]",
+    "    drain[\"Agents build and review\"]",
+    "    merged[\"Merged to main\"]",
+    "  end",
+    "  subgraph release[\"Put it on a server\"]",
+    "    beta[\"Beta release\"]",
+    "    stable[\"Stable release\"]",
+    "    server[\"Installed\"]",
+    "  end",
+    "  form --> triage",
+    "  triage --> tasks",
+    "  triage -.->|no button| prd",
+    "  prd --> grill",
+    "  grill --> approved",
+    "  approved --> tasks",
+    "  tasks --> drain",
+    "  drain --> merged",
+    "  merged --> beta",
+    "  beta --> stable",
+    "  beta -->|Beta boxes| server",
+    "  stable --> server",
+  ];
+
+  type Rect = { x: number; y: number; w: number; h: number };
+  const over = (a: Rect, b: Rect) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+  /** What each label's background hides, and how far the label stands from its own line. */
+  function faultsOf(scene: VisibleScene, layout: CanvasLayout): string[] {
+    const paths = layout.connections.map((edge) => pointsFromPath(edge.d));
+    const open = scene.boxes.filter((box) => box.kind === "group" && !box.closed);
+    const faults: string[] = [];
+    layout.connections.forEach((edge, i) => {
+      if (!edge.label) return;
+      const rect = labelRect(edge, edge.labelW);
+      const say = (what: string) => faults.push(`"${edge.label}" ${edge.from}->${edge.to} ${what}`);
+      const stretch = (a: { x: number; y: number }, b: { x: number; y: number }) => {
+        const w = Math.min(rect.x + rect.w, Math.max(a.x, b.x)) - Math.max(rect.x, Math.min(a.x, b.x));
+        const h = Math.min(rect.y + rect.h, Math.max(a.y, b.y)) - Math.max(rect.y, Math.min(a.y, b.y));
+        return w < 0 || h < 0 ? 0 : w + h;
+      };
+      paths.forEach((points, j) => {
+        const name = `${layout.connections[j].from}->${layout.connections[j].to}`;
+        points.slice(1).forEach((b, k) => {
+          // Straight across a background is its height. Anything longer runs along it.
+          if (j !== i && stretch(points[k], b) > LABEL_H + 0.01) say(`lies along ${name}`);
+        });
+        for (const p of points.slice(1, -1)) if (over(rect, { ...p, w: 0.01, h: 0.01 })) say(`hides a bend of ${name}`);
+        const tip = points[points.length - 1];
+        if (over(rect, { x: tip.x - 5, y: tip.y - 5, w: 10, h: 10 })) say(`hides the arrowhead of ${name}`);
+      });
+      for (const group of open) {
+        const f = layout.boxes[group.id];
+        if (over(rect, { x: f.x + 10, y: f.y + 4, w: group.label.length * 5.5, h: 13 })) say(`hides the title of ${group.id}`);
+        const corners = [
+          { x: f.x, y: f.y }, { x: f.x + f.w, y: f.y }, { x: f.x + f.w, y: f.y + f.h }, { x: f.x, y: f.y + f.h },
+        ];
+        corners.forEach((a, k) => {
+          if (stretch(a, corners[(k + 1) % 4]) > LABEL_H + 0.01) say(`lies along the border of ${group.id}`);
+        });
+      }
+      const gap = Math.min(...paths[i].slice(1).map((b, k) => {
+        const a = paths[i][k];
+        const dx = Math.max(Math.min(a.x, b.x) - rect.x - rect.w, rect.x - Math.max(a.x, b.x), 0);
+        const dy = Math.max(Math.min(a.y, b.y) - rect.y - rect.h, rect.y - Math.max(a.y, b.y), 0);
+        return Math.hypot(dx, dy);
+      }));
+      if (gap > 8) say(`stands ${Math.round(gap)} away from its line`);
+    });
+    return faults;
+  }
+
+  it.each([
+    { name: "graphban-run", lines: GRAPHBAN_RUN, labels: 7 },
+    { name: "auth", lines: AUTH, labels: 19 },
+    { name: "idea to shipped", lines: IDEA, labels: 2 },
+  ])("the $name diagram", ({ lines, labels }) => {
+    const { scene, layout } = lay(lines);
+    expectPlaced(scene, layout);
+    expect(layout.connections.filter((edge) => edge.label)).toHaveLength(labels);
+    expect(faultsOf(scene, layout)).toEqual([]);
+  });
+});
+
+describe("GRPH-3580 label width", () => {
+  it("is wider for wide letters than narrow ones and tracks the text, not a flat width", () => {
+    expect(labelTextWidth("WWW")).toBeGreaterThan(labelTextWidth("ill") * 2);
+// What Chromium draws at 10px in IBM Plex Sans; label-width.play.ts checks the rest there.
+    expect(labelTextWidth("sign in, refresh, sign out")).toBeCloseTo(106.5, 0);
+    // A character the table does not know still gets a background that covers it.
+    expect(labelTextWidth("漢字")).toBe(20);
   });
 });

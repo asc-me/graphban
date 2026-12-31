@@ -627,6 +627,81 @@ export function dispatches(rooms: { name: string; board: LiveBoard }[]): Dispatc
   return out;
 }
 
+function stamp(value: string | null | undefined): number {
+  if (!value) return 0;
+  const n = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`);
+  return Number.isNaN(n) ? 0 : n;
+}
+
+/** The most recent dispatch in words for the planner line; null when there is none. */
+export function latestDispatch(rooms: { name: string; board: LiveBoard }[]): Dispatch | null {
+  const sorted = dispatches(rooms)
+    .slice()
+    .sort(
+      (a, b) =>
+        stamp(b.row.created_at ?? b.row.claimed_at) - stamp(a.row.created_at ?? a.row.claimed_at),
+    );
+  return sorted[0] ?? null;
+}
+
+/** Online planners across the visible rooms, most recently seen first. A planner listed on
+ *  more than one board is one planner. */
+export function onlinePlanners(rooms: { board: LiveBoard }[]): LiveAgent[] {
+  const seen = new Map<string, LiveAgent>();
+  for (const r of rooms) {
+    for (const u of r.board.users) {
+      for (const a of u.agents) {
+        if (a.role !== "planner" || a.state === "offline") continue;
+        if (!seen.has(a.id)) seen.set(a.id, a);
+      }
+    }
+  }
+  return [...seen.values()].sort(
+    (a, b) =>
+      stamp(b.last_call?.at ?? b.last_seen_at) - stamp(a.last_call?.at ?? a.last_seen_at) ||
+      (a.label || a.id).localeCompare(b.label || b.id),
+  );
+}
+
+/** Tickets queued for work across the visible rooms: waiting tickets nobody holds, including
+ *  the backlog a room only counts. */
+export function plannerQueue(rooms: { board: LiveBoard; unheld?: LiveUnheld | null }[]): {
+  tickets: number;
+  projects: number;
+} {
+  let tickets = 0;
+  let projects = 0;
+  for (const r of rooms) {
+    const waiting = roomTickets(r.board, r.unheld).filter(
+      (t) => t.status === "next" || t.status === "backlog",
+    ).length;
+    const hidden = LIVE_STAGES.reduce(
+      (n, s) => n + unheldMore(r.unheld, s) + unheldBacklog(r.unheld, s),
+      0,
+    );
+    const n = waiting + hidden;
+    if (n > 0) {
+      tickets += n;
+      projects += 1;
+    }
+  }
+  return { tickets, projects };
+}
+
+/** A planner call in the project feed, with the verb that words it. */
+export interface PlannerDecision {
+  row: LiveFeedRow;
+  verb: PlannerVerb | null;
+}
+
+/** Latest planner decisions already in the project feed: planner tools and `plannerVerb`.
+ *  No second read is made for them. */
+export function plannerDecisions(rows: LiveFeedRow[]): PlannerDecision[] {
+  return rows
+    .filter((r) => PLANNER_TOOLS.has(r.tool) || plannerVerb(r.tool) !== null)
+    .map((row) => ({ row, verb: plannerVerb(row.tool) }));
+}
+
 /** Group a room's tickets by PRD; tickets with no PRD fall on the maintenance line. */
 export const MAINTENANCE = "Maintenance line";
 

@@ -642,7 +642,8 @@ describe("type menu (GRPH-3272)", () => {
     mocks.specDocument.mockResolvedValue(spec({ body }));
     mocks.putIdea.mockReturnValue(new Promise(() => {}));
     show("/prds/documents/DOC-S");
-    expect(await screen.findAllByTestId("type-menu")).toHaveLength(2);
+    expect(await screen.findAllByTestId("type-menu")).toHaveLength(1);
+    await userEvent.click(screen.getAllByRole("tab")[1]);
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "Diagram type 2" }), "logic-flow");
     await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
     const sent = mocks.putIdea.mock.calls[0][1].body as string;
@@ -671,6 +672,7 @@ describe("type menu (GRPH-3272)", () => {
     fireEvent.pointerDown(board.querySelector('[data-shape-id="n1"]')!, { clientX: 0, clientY: 0, pointerId: 1 });
     fireEvent.pointerMove(board.querySelector('[data-shape-id="n1"]')!, { clientX: 25, clientY: 4, pointerId: 1 });
     fireEvent.pointerUp(board.querySelector('[data-shape-id="n1"]')!, { clientX: 25, clientY: 4, pointerId: 1 });
+    await userEvent.click(screen.getAllByRole("tab")[0]);
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "Diagram type 1" }), "user-flow");
     await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
     const sent = mocks.putIdea.mock.calls[0][1].body as string;
@@ -741,6 +743,50 @@ describe("reading one spec (GRPH-3273)", () => {
     await waitFor(() => expect(reader).toHaveTextContent("PayInvoice"));
     expect(reader).not.toHaveTextContent("SignIn");
     expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "diagram-tab-1");
+  }, 20000);
+
+  it("scrolls the selected drawing, not the lead-in, on click and on keyboard", async () => {
+    const lead = Array.from({ length: 12 }, (_, i) => `Lead paragraph ${i} sits before any drawing.`).join("\n\n");
+    const body = [
+      lead,
+      fenceOf("user-flow", "flowchart TD", "  SignIn[SignIn] --> Done"),
+      fenceOf("logic-flow", "flowchart TD", "  Pay[PayInvoice] --> Settled"),
+    ].join("\n\n");
+    const scrolled: Element[] = [];
+    const spy = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+      scrolled.push(this);
+    });
+    try {
+      mocks.specDocument.mockResolvedValue(specDoc({ body }));
+      show("/prds/documents/DOC-S");
+      const panel = await screen.findByRole("tabpanel");
+      await waitFor(() => expect(panel).toHaveTextContent("SignIn"));
+      expect(panel).toHaveTextContent("Lead paragraph 0");
+      // Opening the page does not scroll. The lead stays in the panel, above the drawing.
+      expect(scrolled).toEqual([]);
+
+      await userEvent.click(within(screen.getByTestId("diagram-tabs")).getAllByRole("tab")[1]);
+      await waitFor(() => expect(panel).toHaveTextContent("PayInvoice"));
+      expect(panel).toHaveTextContent("Lead paragraph 0");
+      expect(panel).not.toHaveTextContent("SignIn");
+      const clicked = scrolled.at(-1);
+      expect(clicked?.id).not.toBe("diagram-tabpanel");
+      expect(clicked?.getAttribute("data-testid")).toBe("diagram-canvas");
+      expect(clicked?.textContent ?? "").not.toContain("Lead paragraph");
+      expect(panel.contains(clicked!)).toBe(true);
+
+      scrolled.length = 0;
+      within(screen.getByTestId("diagram-tabs")).getAllByRole("tab")[0].focus();
+      await userEvent.keyboard("{Enter}");
+      await waitFor(() => expect(panel).toHaveTextContent("SignIn"));
+      const keyed = scrolled.at(-1);
+      expect(keyed?.id).not.toBe("diagram-tabpanel");
+      expect(keyed?.getAttribute("data-testid")).toBe("diagram-canvas");
+      expect(keyed?.textContent ?? "").not.toContain("Lead paragraph");
+      expect(panel).toHaveTextContent("Lead paragraph 11");
+    } finally {
+      spy.mockRestore();
+    }
   }, 20000);
 
   const five: [string, Record<string, unknown>, unknown][] = [
@@ -1058,4 +1104,12 @@ describe("reading one spec (GRPH-3273)", () => {
     const states = (await screen.findAllByTestId("spec-history-state")).map((n) => n.textContent);
     expect(states).toEqual(expect.arrayContaining(["live", "superseded"]));
   }, 20000);
+});
+
+describe("typeRefusal article (GRPH-3579)", () => {
+  it("says an for er and a for flowchart", async () => {
+    const { typeRefusal } = await import("./diagramTypes");
+    expect(typeRefusal("user-flow", "er")).toContain("as an er diagram");
+    expect(typeRefusal("data-model", "flowchart")).toContain("as a flowchart diagram");
+  });
 });

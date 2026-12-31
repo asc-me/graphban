@@ -888,6 +888,9 @@ class PrdKeyRoute:
     #: Non-empty: a seat or delegation outside the PRD answers 404 with this detail, the
     #: answer the route gives an unknown one, instead of a 403.
     not_found: str = ""
+    #: Non-empty: for a key that may supervise, an item outside the PRD answers 404 with this
+    #: detail, the answer the route gives an item that does not exist. Other keys get 403.
+    item_not_found: str = ""
 
 
 def _fields(where: str, names: str) -> frozenset[str]:
@@ -950,7 +953,10 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
     ("POST", "/fleet/observations"): PrdKeyRoute(
         ids={"body:item_id": "item", "body:seats[]": "seat_code"},
         plain=_fields("body", "kind branch base url commit reason agent_id rule_id outcome "
-                              "diff pieces[]")),
+                              "diff pieces[]"),
+        # Published `gbfleet` and `gban doctor` probe with an item id that names nothing and
+        # pass on 404; a 403 here stopped every PRD drain at startup (GRPH-3570).
+        item_not_found="no such item"),
     ("POST", "/fleet/seat-launches"): PrdKeyRoute(
         ids={"body:enrolment_code": "seat_code"},
         plain=_fields("body", "vendor model tier effort host"),
@@ -1156,6 +1162,11 @@ def require_prd_key_route(db: Session, key: ApiKey, method: str, path: str, *,
                 raise HTTPException(404, "no such project")
             if route.not_found and kind in ("seat_code", "seat_id", "delegation"):
                 raise HTTPException(404, route.not_found)
+            if kind == "item" and route.item_not_found:
+                from app.services.fleet import _supervisor_wave_key
+
+                if _supervisor_wave_key(key):
+                    raise HTTPException(404, route.item_not_found)
             refuse(_PRD_KEY_KIND_WORDS[kind].format(ref=ref[:80]))
     if route.needs and not any(named[name] for name in route.needs):
         refuse("name its own " + " or ".join(n.partition(":")[2] for n in route.needs))

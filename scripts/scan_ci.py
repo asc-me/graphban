@@ -228,10 +228,11 @@ def touched(files: list[str]) -> Touched:
 
 # ---- fleet-only shadow comparison (GRPH-2952) -------------------------------------------
 
-# The MCP snapshot reads all Python sources. The three runtime readers import the checkout's
-# supervisor/client, scheduler and touchpoints respectively. Include them for the whole package
+# The MCP snapshot reads all Python sources. The four runtime readers import the checkout's
+# supervisor/client, scheduler, touchpoints and start-up preflight respectively. Include them for the whole package
 # so moving an import, including a lazy import, cannot silently narrow the selection.
-_RUNTIME = ("fleet_observations", "reservation_shrink", "glob_collides_by_match")
+_RUNTIME = ("fleet_observations", "reservation_shrink", "glob_collides_by_match",
+            "prd_key_observation_probe")
 _SOURCE = ("mcp_contract_snapshot", *_RUNTIME)
 # Reads every gbfleet source file for the fixed words a drain notice sends (GRPH-3534).
 _GBFLEET = (*_SOURCE, "prd_key_machine_notices")

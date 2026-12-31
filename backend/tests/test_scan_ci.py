@@ -216,7 +216,8 @@ def test_fleet_plan_selects_the_real_blocker_contract_and_imports():
     assert plan["tests"] == [
         _BLOCKERS, "backend/tests/test_fleet_observations.py",
         "backend/tests/test_glob_collides_by_match.py", "backend/tests/test_mcp_contract_snapshot.py",
-        "backend/tests/test_prd_key_machine_notices.py", "backend/tests/test_reservation_shrink.py",
+        "backend/tests/test_prd_key_machine_notices.py",
+        "backend/tests/test_prd_key_observation_probe.py", "backend/tests/test_reservation_shrink.py",
     ]
     assert plan["cost"] == "unmeasured"
     assert _WRITER in plan["reasons"][0] and "fleet_blocker_contract" in plan["reasons"][0]
