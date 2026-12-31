@@ -335,7 +335,8 @@ export interface Machine {
 }
 
 /** GET /api/auth/sessions — one sign-in (GRPH-P137 Sessions). `state` is `active`,
- *  `revoked` (signed out) or `expired` (idle past the refresh lifetime); `last_activity_at`
+ *  `revoked` (signed out) `expired` (idle past the refresh lifetime) or `max_age` (a browser sign-in past its
+ *  maximum age; `ends_at` is its end date, null for a CLI one); `last_activity_at`
  *  includes activity by any live key the session owns, `live_keys` counts them. */
 export interface Session {
   id: string;
@@ -349,7 +350,9 @@ export interface Session {
   revoked: boolean;
   revoked_at: string | null;
   live_keys: number;
-  state: "active" | "revoked" | "expired";
+  state: "active" | "revoked" | "expired" | "max_age";
+  /** When a browser sign-in ends however active it is; null for a CLI one. */
+  ends_at?: string | null;
   /** The caller's own sign-in — the session this browser tab is using. */
   current: boolean;
 }
@@ -5054,7 +5057,7 @@ export type FoundBugMode = "fix_in_build" | "file_ticket";
 /** One row of the bell's panel (GRPH-1527). */
 export interface AlertRow {
   id: string;
-  kind: "response_needed" | "drain_drained" | "drain_stalled" | "drain_stuck" | "watcher_cap" | "watcher_refused" | "watcher_notice";
+  kind: "response_needed" | "drain_drained" | "drain_stalled" | "drain_waiting" | "drain_stuck" | "watcher_cap" | "watcher_refused" | "watcher_notice";
   /** The project the wait lives in — the Triage row is there. */
   project: string;
   /** The project's tag, for the meta line. */

@@ -74,6 +74,8 @@ NOT_PROJECT_BOUND = {
 CANNOT_REACH = {
     ("GET", "/api/arbiter/wanted"):
         "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
+    ("GET", "/api/arbiter/pause"):
+        "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
     ("POST", "/api/arbiter/starts"):
         "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
     ("POST", "/api/arbiter/tries"):

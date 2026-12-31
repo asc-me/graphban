@@ -407,15 +407,38 @@ export function refusalRule(e: unknown): string | null {
   }
 }
 
+const SIGNIN_ENDED_KEY = "al_signin_ended";
+
+/** Why the last browser sign-in ended, and the page the person was on (GRPH-P167). Set when
+ *  a refresh is refused for maximum age; read once by the sign-in page. */
+export function takeSignInEnded(): { reason: "max_age"; path: string } | null {
+  const raw = sessionStorage.getItem(SIGNIN_ENDED_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+export function clearSignInEnded() {
+  sessionStorage.removeItem(SIGNIN_ENDED_KEY);
+}
+
 async function refresh(): Promise<boolean> {
   const rt = getRefreshToken();
   if (!rt) return false;
   const res = await fetch("/api/auth/refresh", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ refresh_token: rt }),
+    body: JSON.stringify({ refresh_token: rt, client: "browser" }),
   });
   if (!res.ok) {
+    if (res.status === 401 && (await res.clone().text().catch(() => "")).includes("session max_age")) {
+      sessionStorage.setItem(
+        SIGNIN_ENDED_KEY,
+        JSON.stringify({ reason: "max_age", path: window.location.pathname + window.location.search }),
+      );
+    }
     setRefreshToken(null);
     accessToken = null;
     return false;
@@ -540,6 +563,8 @@ export interface ProjectLink {
   /** `live`, `requested` (waiting for the linked project's owner) or `declined` (GRPH-3496). */
   consent?: "live" | "requested" | "declined";
   agreed_by_user_id?: string | null;
+  /** Live with no recorded agreement: made before owners were asked (GRPH-3497). */
+  made_before_owners_asked?: boolean;
 }
 
 /** GET /projects/{id}/links adds which end this project is. */

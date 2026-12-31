@@ -3611,16 +3611,33 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
     return _close_resolved(db, item, resolution, defer)
 
 
-def _last_build_outcome(evidence) -> str:
-    """The outcome of the newest `gbfleet: build outcome: <x>` note, else ''."""
+def _outcome_branch(detail: str) -> str:
+    """The branch a build-outcome note names: its first backticked token, else ''.
+
+    `_build_outcome_receipt` puts the branch there for every outcome. A later
+    backticked token is a short sha, not another branch."""
+    found = re.search(r"`([^`\s]+)`", detail)
+    return found.group(1) if found else ""
+
+
+def _last_build_outcome(evidence, branch: str | None = None) -> str:
+    """The outcome of the newest `gbfleet: build outcome: <x>` note, else ''.
+
+    Pass `branch` to keep only the notes that name it. A `nothing` recorded for an
+    older branch does not say the branch the item holds now is empty (GRPH-3548).
+    """
     from app.services.fleet import BUILD_OUTCOME_MARKER
+    want = (branch or "").strip()
     out = ""
     for e in (evidence or []):
         if not isinstance(e, dict):
             continue
         detail = str(e.get("detail") or "").strip()
-        if detail.startswith(BUILD_OUTCOME_MARKER):
-            out = (detail[len(BUILD_OUTCOME_MARKER):].split() or [""])[0].strip(":;,.")
+        if not detail.startswith(BUILD_OUTCOME_MARKER):
+            continue
+        if want and _outcome_branch(detail) != want:
+            continue
+        out = (detail[len(BUILD_OUTCOME_MARKER):].split() or [""])[0].strip(":;,.")
     return out
 
 
@@ -6391,6 +6408,11 @@ def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[lis
         return [], False
     if not shared or not dependent.branch or blocker.branch:
         return [], True
+    # A branch whose newest recorded build outcome for THAT branch is `nothing` holds no
+    # file; one with work, or with no outcome recorded for it, still does (GRPH-3548).
+    # A `nothing` for an older branch is not an outcome for the branch held now.
+    if _last_build_outcome(dependent.evidence, dependent.branch) == "nothing":
+        return [], True
     # A touchpoint names a file, a directory (`dir/`) or a symbol (`file::name`), and the code
     # map holds files and symbols (GRPH-2973). A directory is on the base when anything under
     # it is; a symbol when its file is. An exact `IN` read reported every directory missing.
@@ -6802,12 +6824,41 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
     return fields, ""
 
 
+def release_dependency_only_block(db: Session, item: Item) -> bool:
+    """Release a `blocked` item that only its dependency links were holding (GRPH-3552).
+
+    An empty blocker leaves `clear_satisfied_blocker` nothing to clear, so such a row stayed
+    `blocked` with nothing blocking it. Links of every reason count, including hand-made ones.
+    It needs at least one link and every linked item on the base: a row with no link, a typed
+    wait, or a dependency that is missing, closed without delivering or not yet merged stays.
+    """
+    if item.status != "blocked" or (item.blocker or "").strip():
+        return False
+    from app.services.waits import wait_tags_on
+    if wait_tags_on(item):
+        return False
+    dep_ids = dict.fromkeys(db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.a == item.id)).all())
+    deps = [db.get(Item, dep_id) for dep_id in dep_ids]
+    if not deps or not all(dep is not None and _on_base(dep) for dep in deps):
+        return False
+    item.evidence = append_evidence(item.evidence, [{
+        "kind": "note",
+        "detail": f"unblocked: every dependency done ({', '.join(d.key for d in deps)})",
+    }])
+    item.status = "in_progress" if _hold_live(item) else "next"
+    db.commit()
+    db.refresh(item)
+    return True
+
+
 def release_when_named_blockers_done(db: Session, finished: Item) -> list[str]:
     """After `finished` reaches `done`, clear blockers that named only done items.
 
     Covers a dependency link and a blocker text that mentions the key. A person,
     a decision, a typed wait, and a blocking-fix filing are left to their own
-    rules (GRPH-1530, GRPH-1772).
+    rules (GRPH-1530, GRPH-1772). A `blocked` dependent with no blocker text is
+    released once all its dependencies are on the base (GRPH-3552).
     """
     if finished.status != "done":
         return []
@@ -6825,7 +6876,7 @@ def release_when_named_blockers_done(db: Session, finished: Item) -> list[str]:
         item = db.get(Item, dep_id)
         if item is None:
             continue
-        if clear_satisfied_blocker(db, item):
+        if clear_satisfied_blocker(db, item) or release_dependency_only_block(db, item):
             released.append(item.id)
     return released
 

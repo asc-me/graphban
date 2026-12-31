@@ -917,6 +917,20 @@ def with_retry(fn, *, attempts: int = LEDGER_ATTEMPTS, backoff: float = LEDGER_B
             sleep(backoff * (2 ** n))
 
 
+def _replace_option(argv: list[str], name: str, value: str) -> list[str]:
+    out, skip = [], False
+    for i, a in enumerate(argv):
+        if skip:
+            skip = False
+        elif a == name:
+            skip = True
+        elif a.startswith(name + "="):
+            pass
+        else:
+            out.append(a)
+    return out + [name, value]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--commit", required=True)
@@ -933,6 +947,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", default="",
                     help="PR base sha; the receipt records `git rev-list base..commit` "
                          "(GRPH-1411). Omit on a push run.")
+    ap.add_argument("--covers", default="",
+                    help="push run on main (GRPH-3551): the newest earlier commit whose CI "
+                         "passed. Each commit in covers..commit, whose own run was dropped, "
+                         "is attested as its own run would have attested it (mode attest).")
     ap.add_argument("--mode", choices=("attest", "head", "failed", "started"), default="attest",
                     help="`head` records the observed commit and runs even when CI failed; "
                          "`attest` writes the receipt and must not; `failed` writes a "
@@ -951,6 +969,17 @@ def main(argv: list[str] | None = None) -> int:
                          "says its log could not be read (mode failed, GRPH-2388)")
     args = ap.parse_args(argv)
 
+    covered_rc = 0
+    if args.covers and args.mode == "attest":
+        for sha in reversed(covered_commits(args.covers, args.commit)):
+            if sha == args.commit:
+                continue
+            print(f"{sha[:12]}: its run was replaced by a newer push; attesting it from this run")
+            rest = [a for a in (argv if argv is not None else sys.argv[1:])]
+            sub = _replace_option(rest, "--commit", sha)
+            sub = _replace_option(sub, "--covers", "")
+            covered_rc = main(sub) or covered_rc
+
     url = os.environ.get("GRAPHBAN_URL", "").strip()
     key = os.environ.get("GRAPHBAN_GATE_KEY", "").strip()
     if not url or not key:
@@ -962,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::warning title=CI attestation skipped::{missing} is not set, so this green "
               f"run attested nothing. Items referenced by this PR cannot reach `done` until "
               f"a reviewer signs them off or the secret is configured.")
-        return 0
+        return covered_rc
 
     keys, mentioned = bound_keys(title=args.title, body=args.body, branch=args.branch,
                                  text=args.text)
@@ -991,7 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
     if not keys:
         also = f" (branch tickets not read for: {', '.join(unread)})" if unread else ""
         print(f"no Graphban item key in the branch or PR text — nothing to attest{also}")
-        return 0
+        return covered_rc
 
     commits = covered_commits(args.base, args.commit)
     matched = matched_by(args.title, args.body, args.text)
@@ -1102,7 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for f in failures:
         print(f"::error title=CI attestation failed::{f}")
-    return 1 if failures else 0
+    return 1 if failures or covered_rc else 0
 
 
 if __name__ == "__main__":

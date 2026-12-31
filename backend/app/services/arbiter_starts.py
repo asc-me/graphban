@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import ArbiterStart, Item, utcnow
-from app.services import arbiter_config
+from app.services import arbiter_config, arbiter_pause
 
 #: How long a start with no ending stands before it is given up. The watcher stops its own
 #: child at `rulings.WORKING_SECONDS` (15 minutes) and its report can arrive late, so this
@@ -43,6 +43,12 @@ def _slot(question_id: str, version: str) -> str:
 def open_start(db: Session, question_id: str, version: str) -> ArbiterStart | None:
     return db.scalars(select(ArbiterStart).where(
         ArbiterStart.open_slot == _slot(question_id, version))).first()
+
+
+def start_for_seat(db: Session, question_id: str, version: str, seat: str) -> ArbiterStart | None:
+    return db.scalars(select(ArbiterStart).where(
+        ArbiterStart.question_id == question_id, ArbiterStart.question_version == version,
+        ArbiterStart.seat_id == seat)).first()
 
 
 def open_question_ids(db: Session, project_id: str) -> set[str]:
@@ -229,6 +235,12 @@ def start_one(db: Session, *, user_id: str, question_ref: str, version: str, mac
                           "has a recommendation, is running, or is out of tries",
                           rule_id="arbiter.not_wanted",
                           hint="read the wanted list again")
+        if machine and (paused := arbiter_pause.is_paused(db, machine)) is not None:
+            raise Refused(409, f"the arbiter is paused on {machine}: its model is "
+                          f"{paused.reason.replace('_', ' ')}; no arbiter key was minted",
+                          rule_id="arbiter.paused",
+                          hint="it may start again at "
+                          f"{arbiter_pause._aware(paused.resume_at).isoformat()}; no try was used")
         _check_model(db, model, harness)
         limit = arbiter_config.read(db)["max_running"]
         if open_count(db) >= limit:

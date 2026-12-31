@@ -752,3 +752,21 @@ def test_no_workflow_step_hands_the_body_over_as_title_text():
                 assert "--text" not in run, f"{step.get('name')}: passes --text"
                 if "$PR_BODY" in run:
                     assert '--body "$PR_BODY"' in run, step.get("name")
+
+
+def test_covers_attests_each_dropped_commit_like_its_own_run(monkeypatch) -> None:
+    """GRPH-3551: a passing main run also attests commits whose runs were dropped."""
+    seen: list[str] = []
+    monkeypatch.setenv("GRAPHBAN_URL", "")
+    monkeypatch.setattr(attest_ci, "covered_commits",
+                        lambda base, head: ["c3", "c2", "c1"] if base == "c0" else [])
+    real_main = attest_ci.main
+
+    def spy(argv=None):
+        if argv and "--covers" in argv and argv[argv.index("--covers") + 1] == "":
+            seen.append(argv[argv.index("--commit") + 1])
+        return real_main(argv)
+
+    monkeypatch.setattr(attest_ci, "main", spy)
+    assert spy(["--commit", "c3", "--covers", "c0", "--branch", "main"]) == 0
+    assert seen == ["c1", "c2"]

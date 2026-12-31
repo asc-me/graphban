@@ -15,14 +15,18 @@ on:
 # holds self-hosted runners that the head's run is queued behind. For a pull request the
 # group is the PR's head ref and the older run is cancelled, queued or in progress.
 #
-# A push to `main` or `stable` is NEVER cancelled: each merged commit's run attests the items
-# it carries. Its group is the commit SHA, so no other run ever shares it — and that matters
-# beyond `cancel-in-progress: false`, because GitHub also replaces a PENDING run when a newer
-# one joins its group. A group of only the branch name would drop a queued trunk run.
+# A push to `stable` is NEVER cancelled: its group is the commit SHA, so no other run ever
+# shares it — and that matters beyond `cancel-in-progress: false`, because GitHub also
+# replaces a PENDING run when a newer one joins its group.
+#
+# A push to `main` (GRPH-3551) shares ONE group: a newer push replaces the run still waiting,
+# and a run already in progress is left to finish (`cancel-in-progress: false`). The run that
+# starts compares with the newest earlier main commit whose CI passed (scripts/ci_push_base.py)
+# and attests every commit since, so a dropped run loses neither coverage nor attestation.
 #
 # `security-scans` keeps its own job-level group; this one sits above it.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.head_ref) || format('{0}-{1}', github.ref, github.sha) }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.head_ref) || github.ref == 'refs/heads/main' && 'ci-main' || format('{0}-{1}', github.ref, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -40,11 +44,15 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, graphban-ci]
     outputs:
-      backend: ${{ steps.filter.outputs.backend }}
-      frontend: ${{ steps.filter.outputs.frontend }}
-      fleet: ${{ steps.filter.outputs.fleet }}
-      cli: ${{ steps.filter.outputs.cli }}
-      instructions: ${{ steps.filter.outputs.instructions }}
+      backend: ${{ steps.filter.outputs.backend == 'true' || steps.push_base.outputs.all == 'true' }}
+      # GRPH-3551: `all` is set on a push to main when the last passing commit cannot be read.
+      frontend: ${{ steps.filter.outputs.frontend == 'true' || steps.push_base.outputs.all == 'true' }}
+      fleet: ${{ steps.filter.outputs.fleet == 'true' || steps.push_base.outputs.all == 'true' }}
+      cli: ${{ steps.filter.outputs.cli == 'true' || steps.push_base.outputs.all == 'true' }}
+      instructions: ${{ steps.filter.outputs.instructions == 'true' || steps.push_base.outputs.all == 'true' }}
+      # What a push compared with; the fleet plan and the attestation read it.
+      base: ${{ steps.push_base.outputs.base }}
+      covers: ${{ steps.push_base.outputs.covers }}
       # `true` when the diff is precisely a release stamp: one version string in each of
       # backend/app/version.py, backend/pyproject.toml, backend/uv.lock and
       # web/package.json, agreeing, CalVer, and nothing else. Decided from the diff by
@@ -91,16 +99,27 @@ jobs:
           cache-local-path: ~/.cache/uv
       - name: Lint Python for undefined names (ruff)
         run: uvx ruff@0.17.8 check --output-format concise backend fleet cli scripts
+      # GRPH-3551: a push to main compares with the newest earlier main commit whose CI run
+      # passed, not with the previous commit, whose run may have been dropped.
+      - name: What this push compares with
+        id: push_base
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: python3 scripts/ci_push_base.py --ref "$GITHUB_REF" --before "$BEFORE_SHA" --head "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
       - name: Is this only a release stamp?
         id: stamp
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha || steps.push_base.outputs.base }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python3 scripts/stamp_only.py --base "$BASE" --head "$HEAD"
       - uses: dorny/paths-filter@v3
         id: filter
         with:
-          # On push to main the base is the previous commit; on a PR it is the merge base.
+          # On a push the base is steps.push_base's (the newest earlier passing main commit,
+          # or the previous commit on stable); on a PR it is the merge base.
+          base: ${{ github.event_name == 'push' && steps.push_base.outputs.base || '' }}
           filters: |
             backend:
               - 'backend/**'
@@ -663,6 +682,14 @@ jobs:
         run: |
           # Chromium's system libraries are installed on the runner hosts once (apt on
           # ubuntu-srv, pacman on rog-om-01), so this only fetches the browser.
+          #
+          # GRPH-3542: a job GitHub ended mid-bench left its playwright workers and browsers
+          # running (KillMode=process on the runner units): 240 Chrome processes, load 423.
+          # Clear what an earlier job left in THIS runner's work folder first (matched by
+          # working folder, never by name, so another runner's live tests are untouched), and
+          # bound the bench to 8 minutes (1-2 normally, the job limit is 15) so it ends its
+          # own process tree and fails with a message instead of being killed by the limit.
+          python3 ../scripts/ci_bench_guard.py sweep "$(dirname "$RUNNER_WORKSPACE")"
           pnpm exec playwright install chromium
           read -r BENCH_PORT LAYOUT_PORT < <(node -e '
             const net = require("node:net");
@@ -675,7 +702,7 @@ jobs:
             });')
           export BENCH_PORT LAYOUT_PORT
           echo "bench port $BENCH_PORT, layout port $LAYOUT_PORT"
-          pnpm bench
+          python3 ../scripts/ci_bench_guard.py run --timeout 480 -- pnpm bench
       - run: pnpm typecheck
       - run: pnpm build
 
@@ -1051,7 +1078,7 @@ jobs:
         continue-on-error: true
         working-directory: .
         env:
-          BASE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ needs.changes.outputs.base }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           echo "tree=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -1342,11 +1369,13 @@ jobs:
           HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          COVERS_SHA: ${{ needs.changes.outputs.covers }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           python3 scripts/attest_ci.py \
             --commit "$HEAD_SHA" \
+            --covers "$COVERS_SHA" \
             --base "$BASE_SHA" \
             --branch "$HEAD_REF" \
             --run-url "$RUN_URL" \

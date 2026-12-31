@@ -12,6 +12,8 @@ Three revocation levers, deliberately distinct:
   (logout-everywhere, password change, password reset). `token_version` stays the
   sign-out-everywhere epoch; the rows make the act visible and let a refresh of a
   revoked session be refused even before the JWT's own expiry.
+- maximum age — a browser sign-in ends `settings.browser_session_max_days` after it
+  started (GRPH-P167); a refresh never moves that date.
 - idle expiry — no activity by the session OR by any live key it owns for the refresh
   lifetime (`settings.refresh_token_days`). A drain that uses its key every day keeps
   its session alive without a `gban` command on that machine.
@@ -39,7 +41,8 @@ _FIELD_MAX = 80
 
 class SessionDead(Exception):
     """A refresh token's session cannot be renewed. `reason` is the one word the 401 says:
-    `revoked` (signed out), `expired` (idle past the refresh lifetime), `unknown` (no such
+    `revoked` (signed out), `expired` (idle past the refresh lifetime), `max_age` (a browser sign-in past
+    `settings.browser_session_max_days`), `unknown` (no such
     row, or another person's — the two are indistinguishable on purpose)."""
 
     def __init__(self, reason: str) -> None:
@@ -49,6 +52,19 @@ class SessionDead(Exception):
 
 def _aware(dt: datetime) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def ends_at(row: SessionRow) -> datetime | None:
+    """When a browser sign-in ends however active it is (GRPH-P167); None for a `gban` one.
+    Counted from `created_at`, which a refresh never moves."""
+    if row.kind != "browser":
+        return None
+    return _aware(row.created_at) + timedelta(days=settings.browser_session_max_days)
+
+
+def past_max_age(row: SessionRow, now: datetime) -> bool:
+    end = ends_at(row)
+    return end is not None and end <= now
 
 
 def start(db: Session, user, *, kind: str, machine_id: str | None = None,
@@ -135,6 +151,8 @@ def last_activity(db: Session, row: SessionRow) -> datetime:
 def _state(row: SessionRow, activity: datetime, now: datetime) -> str:
     if row.revoked_at is not None:
         return "revoked"
+    if past_max_age(row, now):
+        return "max_age"
     if activity + timedelta(days=settings.refresh_token_days) <= now:
         return "expired"
     return "active"
@@ -148,8 +166,9 @@ def check_refresh(db: Session, user, sid: str) -> SessionRow:
     if row.revoked_at is not None:
         raise SessionDead("revoked")
     now = utcnow()
-    if _state(row, last_activity(db, row), now) == "expired":
-        raise SessionDead("expired")
+    state = _state(row, last_activity(db, row), now)
+    if state in ("expired", "max_age"):
+        raise SessionDead(state)
     return row
 
 
@@ -207,6 +226,7 @@ def list_for(db: Session, user, current_sid: str | None = None) -> list[dict]:
             "last_activity_at": activity.isoformat(),
             "revoked": row.revoked_at is not None,
             "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
+            "ends_at": ends_at(row).isoformat() if ends_at(row) else None,
             "live_keys": key_counts.get(row.id, 0),
             "state": _state(row, activity, now),
             "current": row.id == current_sid,

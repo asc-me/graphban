@@ -6249,6 +6249,11 @@ class ProjectLink(Base):
         """Gives reach: not removed and agreed to (or from before agreement was recorded)."""
         return self.removed_at is None and (self.consent or "live") == "live"
 
+    @property
+    def made_before_owners_asked(self) -> bool:
+        """Live with no recorded agreement: made before owners were asked (GRPH-3497)."""
+        return (self.consent or "live") == "live" and self.agreed_at is None
+
     __table_args__ = (
         UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),
         CheckConstraint("from_project_id != to_project_id", name="ck_project_link_not_self"),
@@ -6355,6 +6360,25 @@ class ArbiterWatcherReport(Base):
     check_every_seconds: Mapped[int] = mapped_column(Integer, default=0, server_default="0",
                                                      nullable=False)
     last_checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ArbiterPause(Base):
+    """A machine the arbiter's model is out of quota or signed out on (GRPH-3429, P163): one row
+    per machine. The machine gets no starts until `resume_at`; the row stays until a start there
+    succeeds, so a retry that fails the same way pauses it again."""
+
+    __tablename__ = "arbiter_pauses"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    machine: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    reason: Mapped[str] = mapped_column(String, nullable=False)  # out_of_quota | signed_out
+    model: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    paused_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                nullable=False)
+    resume_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reset_known: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
+                                              server_default=false())
 
 
 class ArbiterStart(Base):
