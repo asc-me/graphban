@@ -3399,6 +3399,10 @@ class SyncLink(Base):
     #: The sign-in in flight: encrypted JSON `{console_url, device_code}` written by
     #: `link/start`. Cleared by an approved poll; refused and unknown leave it alone.
     pending_device_enc: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: GRPH-3407: the repository scan categories the latest box-push receipt advertised, as a
+    #: comma list. Kept here so every API worker and a restart read the same value. Cleared by
+    #: linking and unlinking.
+    scan_categories: Mapped[str] = mapped_column(String, default="", server_default="")
     #: Migrated rows only (L6): the old link key, encrypted, as it was in `api_key_enc`.
     #: Non-empty means `status.legacy`. An approved sign-in clears it.
     legacy_key: Mapped[str] = mapped_column(String, default="", server_default="")
@@ -5797,6 +5801,10 @@ class Document(Base):
     commit_checked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
     commit_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The shape of the Stack map when this version went live (GRPH-3458): component,
+    # infrastructure and external ids and connections with protocol, never liveness, labels
+    # or provenance. Null: no shape was stored (locked before this, or the map was unreadable).
+    stack_shape: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -6214,6 +6222,18 @@ class ProjectLink(Base):
     removed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
     removed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
     removed_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: `live` | `requested` | `declined` (GRPH-P167). Only `live` gives reach. A row that
+    #: existed before consent was recorded stays `live` with no `agreed_by_user_id`.
+    consent: Mapped[str] = mapped_column(String, default="live", server_default="live")
+    agreed_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    agreed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    @property
+    def is_live(self) -> bool:
+        """Gives reach: not removed and agreed to (or from before agreement was recorded)."""
+        return self.removed_at is None and (self.consent or "live") == "live"
 
     __table_args__ = (
         UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),

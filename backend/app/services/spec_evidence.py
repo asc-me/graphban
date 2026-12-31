@@ -18,7 +18,7 @@ box never probes anything.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -33,6 +33,14 @@ UNKNOWN = "unknown"
 BY_AUTHOR = "by_author"
 COMMIT_UNVERIFIED = "commit_unverified"
 VERIFIED = "verified"
+# S2 (GRPH-3458): is the design still current. `changed` wins over `overdue`.
+CURRENT = "current"
+CHANGED = "changed"
+OVERDUE = "overdue"
+NOT_COMPARABLE = "not_comparable"
+CURRENCY_STATUSES = (CURRENT, CHANGED, OVERDUE, NOT_COMPARABLE)
+REVIEW_DUE = timedelta(days=365)  # GBC-P38 D12: 12 months since the last review
+
 STATUSES = (UNREADABLE, UNKNOWN, BY_AUTHOR, COMMIT_UNVERIFIED, VERIFIED)
 
 #: What the CLI may report for a commit, and the reason shown on the box for each failure.
@@ -106,8 +114,13 @@ def authors_of(db: Session, doc: Document, rows: list[Document]) -> list[str | N
     return seen
 
 
-def evidence(db: Session, doc: Document, rows: list[Document] | None = None) -> dict:
-    """The evidence for one locked version."""
+_UNREAD = object()
+
+
+def evidence(db: Session, doc: Document, rows: list[Document] | None = None,
+             now_shape=_UNREAD) -> dict:
+    """The evidence for one locked version. `now_shape` is the Stack map's shape already
+    read for this request (None: unreadable); omitted, the map is read here."""
     rows = rows if rows is not None else documents_svc._spec_rows(db, doc.project_id, doc.slug)
     approver = (doc.approved_by or doc.accepted_by or "").strip() or None
     authors = authors_of(db, doc, rows)
@@ -148,6 +161,7 @@ def evidence(db: Session, doc: Document, rows: list[Document] | None = None) -> 
         "commit_checked_at": (doc.commit_checked_at.isoformat()
                               if doc.commit_checked_at is not None else None),
         "unreadable_lines": len(problems),
+        "currency": currency(db, doc, shape=now_shape),
     }
 
 
@@ -157,7 +171,8 @@ def live_specs(db: Session, project_id: str) -> list[dict]:
         Document.project_id == project_id, Document.kind == documents_svc.SYSTEM_SPEC,
         Document.status == documents_svc.LOCKED, Document.governing.is_(True),
         Document.slug != documents_svc.STACK_SLUG).order_by(Document.slug)).all()
-    return [evidence(db, d) for d in docs]
+    shape = readable_shape(db, project_id) if docs else None
+    return [evidence(db, d, now_shape=shape) for d in docs]
 
 
 def record_commit_check(
@@ -183,3 +198,78 @@ def record_commit_check(
     doc.commit_checked_at = datetime.now(timezone.utc)
     db.commit()
     return evidence(db, doc, rows)
+
+
+def _shape_of(exported: dict) -> dict:
+    """Ids and connections only: liveness, labels and provenance are left out, and so is a
+    box or connection drawn only because something is online now (as for snapshots)."""
+    boxes = sorted({str(b.get("id") or "") for b in exported.get("boxes") or []
+                    if isinstance(b, dict) and not b.get("drawn_when_online")} - {""})
+    edges = sorted({(str(e.get("from") or ""), str(e.get("to") or ""),
+                     str(e.get("protocol") or ""))
+                    for e in exported.get("connections") or []
+                    if isinstance(e, dict) and not e.get("drawn_when_online")})
+    return {"boxes": boxes, "connections": [list(e) for e in edges]}
+
+
+def current_shape(db: Session, project_id: str, *, require_current: bool = False) -> dict | None:
+    """The Stack map's shape today, or None when there is no map (or, with
+    `require_current`, no current one). Writes nothing."""
+    from app.services import stack as stack_svc
+
+    exported = stack_svc.export_map(db, project_id, release_offline=False)
+    state = exported.get("freshness") or "unmapped"
+    if state == "unmapped" or (require_current and state != "mapped"):
+        return None
+    return _shape_of(exported)
+
+
+def _edge_key(e) -> str:
+    a, b, proto = (list(e) + ["", "", ""])[:3]
+    return f"{a} > {b}" + (f" ({proto})" if proto else "")
+
+
+def _diff(old: dict, new: dict) -> dict:
+    ob, nb = set(old.get("boxes") or []), set(new.get("boxes") or [])
+    oe = {tuple(e) for e in old.get("connections") or []}
+    ne = {tuple(e) for e in new.get("connections") or []}
+    return {"added": sorted(nb - ob) + sorted(_edge_key(e) for e in ne - oe),
+            "removed": sorted(ob - nb) + sorted(_edge_key(e) for e in oe - ne)}
+
+
+def readable_shape(db: Session, project_id: str) -> dict | None:
+    """The current map's shape, or None when it cannot be read. The read runs in a
+    savepoint, so a database error leaves the request's transaction usable."""
+    try:
+        with db.begin_nested():
+            return current_shape(db, project_id, require_current=True)
+    except Exception:  # noqa: BLE001 — an unreadable map is unknown, not a pass
+        return None
+
+
+def currency(db: Session, doc: Document, now: datetime | None = None, *,
+             shape=_UNREAD) -> dict:
+    """Is a live version still current: `changed` (the map's shape differs from the one
+    stored at the last review, listing what was added and removed), `overdue` (more than 12
+    months since it), `not_comparable` (no shape then, or no readable current map now), or
+    `current`. Reads only; writes nothing."""
+    now = now or datetime.now(timezone.utc)
+    reviewed = doc.created_at
+    if reviewed is not None and reviewed.tzinfo is None:
+        reviewed = reviewed.replace(tzinfo=timezone.utc)
+    out = {"status": CURRENT, "reviewed_at": reviewed.isoformat() if reviewed else None,
+           "added": [], "removed": []}
+    now_shape = readable_shape(db, doc.project_id) if shape is _UNREAD else shape
+    then = doc.stack_shape if isinstance(doc.stack_shape, dict) else None
+    if then is None or now_shape is None:
+        out["status"] = NOT_COMPARABLE
+        out["reason"] = ("no Stack map was recorded when this version was last reviewed"
+                         if then is None else "there is no readable, current Stack map")
+        return out
+    diff = _diff(then, now_shape)
+    out.update(diff)
+    if diff["added"] or diff["removed"]:
+        out["status"] = CHANGED
+    elif reviewed is not None and now - reviewed > REVIEW_DUE:
+        out["status"] = OVERDUE
+    return out

@@ -13,6 +13,7 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import type { ProjectLinkView } from "@/lib/api";
 import { errorDetail } from "@/lib/errors";
 import {
+  useAnswerProjectLink,
   useCreateProjectLink,
   useMyMemberships,
   useProjectLinks,
@@ -25,7 +26,7 @@ const selectClass =
   "h-9 max-w-sm rounded-[9px] border border-control bg-surface-2 px-3 text-[13px] text-fg outline-none disabled:cursor-not-allowed";
 
 /** What an outgoing link grants. One sentence, so the person sees the grant before they add one. */
-const GRANT =
+export const GRANT =
   "An outgoing link lets this project's agents read the other project, file items there, and add a dependency from their own item.";
 
 function day(iso: string | null): string {
@@ -63,6 +64,8 @@ export function projectLabel(id: string, projects: Project[] | undefined, name?:
 /** `removed` only when the row says so. A missing filing is not "live". */
 function removalText(link: ProjectLinkView): string {
   if (link.removed_at) return `removed ${day(link.removed_at)}`;
+  if (link.consent === "requested") return "waiting";
+  if (link.consent === "declined") return "declined";
   if (link.filing && link.filing !== "open") return "removed";
   if (link.filing === "open") return "live";
   return "removal not recorded";
@@ -196,6 +199,7 @@ export function ProjectLinksPanel() {
   const links = useProjectLinks(projectId);
   const projects = useProjects();
   const remove = useRemoveProjectLink(projectId);
+  const answer = useAnswerProjectLink(projectId);
   const [pendingRemove, setPendingRemove] = React.useState<string | null>(null);
 
   if (!active) return null;
@@ -243,6 +247,40 @@ export function ProjectLinksPanel() {
                   <span className="text-faint">{removalText(link)}</span>
                   <ContractCell link={link} live={live} />
                 </div>
+                {link.consent === "requested" && !link.removed_at && (
+                  <p className="mt-1" data-testid="link-waiting">
+                    {link.direction === "out"
+                      ? "waiting for the owner"
+                      : "waiting for the owner of this project to answer"}
+                    {" — "}{GRANT}
+                  </p>
+                )}
+                {link.can_answer && (
+                  <div className="mt-2 flex gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={answer.isPending}
+                      onClick={() => answer.mutate({ linkId: link.id, accept: true })}
+                    >
+                      Accept
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={answer.isPending}
+                      onClick={() => answer.mutate({ linkId: link.id, accept: false })}
+                    >
+                      Decline
+                    </Button>
+                  </div>
+                )}
+                {answer.isError && link.can_answer && (
+                  <p className="mt-1 text-body text-red-500" role="alert">
+                    {errorDetail(answer.error, "Could not answer the request")}
+                  </p>
+                )}
                 {live && pendingRemove !== link.id && (
                   <Button
                     type="button"

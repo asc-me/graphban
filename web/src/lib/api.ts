@@ -535,14 +535,19 @@ export interface ProjectLink {
   removed_by_user_id: string | null;
   rule_spec_ids: string[];
   contract_spec_ids: string[];
-  /** `open` while filing works, or the sentence that the link is gone. */
+  /** `open` while filing works, or the sentence that the link is gone or waiting for the owner. */
   filing: string;
+  /** `live`, `requested` (waiting for the linked project's owner) or `declined` (GRPH-3496). */
+  consent?: "live" | "requested" | "declined";
+  agreed_by_user_id?: string | null;
 }
 
 /** GET /projects/{id}/links adds which end this project is. */
 export interface ProjectLinkView extends ProjectLink {
   /** `out` when this project is the source; `in` when it is the target. */
   direction: "out" | "in";
+  /** True only for the signed-in owner of this project when the link waits on them. */
+  can_answer?: boolean;
 }
 
 /** The three things an upstream report can be about (GRPH-P87). */
@@ -2182,6 +2187,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ to_project_id: toProjectId }),
     }),
+  /** The owner of the linked project answers a request (GRPH-3496). */
+  answerProjectLink: (linkId: string, accept: boolean) =>
+    request<ProjectLink>(
+      `/project-links/${encodeURIComponent(linkId)}/${accept ? "accept" : "decline"}`,
+      { method: "POST" },
+    ),
   /** Either end may remove. Items already filed in the target stay. */
   removeProjectLink: (id: string, linkId: string) =>
     request<ProjectLink>(

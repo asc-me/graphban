@@ -1,9 +1,11 @@
 import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { defaultTheme, resetTheme, saveTheme } from "@/lib/botTheme";
 import { VENDOR_BY_HARNESS } from "@/lib/modelFamily";
 
 import { AgentFace, ISSUE_COLOR, type IssueType } from "./AgentFace";
+import { ThemedAgentFace } from "./BotThemePanel";
 import {
   clampFaceSize,
   DEFAULT_SHAPE_BY_VENDOR,
@@ -144,5 +146,69 @@ describe("AgentFace", () => {
     expect(clampFaceSize(4)).toBe(10);
     expect(clampFaceSize(80)).toBe(40);
     expect(clampFaceSize(undefined)).toBe(16);
+  });
+});
+
+describe("eyes and working (PRD-164 Faces)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetTheme();
+  });
+
+  const eyes = () => screen.queryByTestId("agent-face-eyes");
+
+  it("a face with neither option renders the same markup as before", () => {
+    const { container } = render(<AgentFace vendor="claude-code" model="opus" />);
+    expect(container.innerHTML).toBe(
+      '<svg role="img" aria-label="opus (Anthropic)" data-testid="agent-face" data-shape="square" ' +
+        'data-variant="agent" data-size="16" data-family="Anthropic" data-fill="model" width="16" height="16" ' +
+        'viewBox="0 0 20 20" class="inline-block shrink-0 overflow-visible"><title>opus (Anthropic)</title>' +
+        '<path data-testid="agent-face-shape" d="M2 2h16v16H2z" fill="var(--color-face-anthropic)" ' +
+        'fill-rule="evenodd"></path></svg>',
+    );
+  });
+
+  it("a working agent's face has the closing-eyes style; an idle agent's face does not", () => {
+    const { rerender } = render(<AgentFace vendor="claude-code" model="opus" eyes working />);
+    expect(eyes()!.getAttribute("class")).toBe("kit-eyelid");
+    rerender(<AgentFace vendor="claude-code" model="opus" eyes />);
+    expect(eyes()!.getAttribute("class")).toBeNull();
+  });
+
+  it.each(FACE_SHAPES.flatMap((s) => [14, 40].map((n) => [s, n] as const)))(
+    "eyes render on %s at %ipx",
+    (shape, size) => {
+      render(<AgentFace vendor="claude-code" model="opus" shape={shape} size={size} eyes />);
+      expect(face().getAttribute("width")).toBe(String(size));
+      expect(eyes()!.querySelectorAll("rect")).toHaveLength(2);
+    },
+  );
+
+  it("with reduced motion matched, no face carries an animation class", () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+    const { container } = render(
+      <>
+        <AgentFace vendor="claude-code" model="opus" eyes working />
+        <AgentFace vendor="claude-code" model="opus" variant="unstick" working />
+        <AgentFace vendor="claude-code" model="opus" variant="escalation" working />
+      </>,
+    );
+    expect(container.querySelectorAll(".kit-eyelid, .kit-orbit, .kit-lift")).toHaveLength(0);
+  });
+
+  it.each(["unstick", "escalation"] as const)("a saved theme does not change the %s agent's look", (variant) => {
+    const props = { vendor: "claude-code", model: "opus", variant, issueType: "bug" as const, eyes: true };
+    const first = render(<ThemedAgentFace {...props} />);
+    const before = first.container.innerHTML;
+    first.unmount();
+
+    const theme = defaultTheme();
+    theme.shapeBy = "issue";
+    theme.issueShape.bug = "star";
+    theme.issueColor.bug = "issue:feedback";
+    saveTheme(theme);
+    const { container } = render(<ThemedAgentFace {...props} />);
+    expect(container.innerHTML).toBe(before);
+    expect(eyes()).toBeNull();
   });
 });

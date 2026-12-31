@@ -520,6 +520,12 @@ def build_parser() -> argparse.ArgumentParser:
              "arbiter, on a key limited to the question, for each question already handed to "
              "a person while the project's arbiter switch is on (GRPH-3110)")
     until.add_argument(
+        "--all-projects", action="store_true",
+        help="with --on ruling-wanted only: one watcher for every project on the server. It "
+             "needs no --repo, takes the arbiter model from the server, and starts a child per "
+             "wanted question in the server's order until the server's limit is reached "
+             "(GRPH-3431). Not with --project or --model")
+    until.add_argument(
         "--include-unopted", action="store_true",
         help="with --on prd-approved: also take approved PRDs with open work that have not "
              "been opted in to a standing watcher, on the same terms as opted-in ones (one "
@@ -841,6 +847,20 @@ def build_parser() -> argparse.ArgumentParser:
                      help="the trunk ref to rebase onto (default: the remote's default branch)")
     rec.add_argument("--dry-run", action="store_true",
                      help="judge the branch and print what would be replayed; change nothing")
+
+    arb = sub.add_parser(
+        "arbiter",
+        help="set up the whole-server arbiter on this machine (setup)",
+        description=(
+            "`gbfleet arbiter setup --server URL` reads the watcher's key from a hidden prompt\n"
+            "or standard input (never an argument), checks it, the server and the arbiter\n"
+            "model's harness, installs the one `arbiter` service and checks in once."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    arb_do = arb.add_subparsers(dest="act")
+    arb_setup = arb_do.add_parser("setup", help="install the whole-server arbiter watcher here")
+    arb_setup.add_argument("--server", default="", help="the Graphban server URL")
 
     ent = sub.add_parser(
         "entitlement",
@@ -1338,6 +1358,26 @@ def _restart_wait(client: Graphban) -> RestartWait:
     return RestartWait(lambda: client.server_info(),
                        lambda _event, detail: print(f"watcher: {detail}", flush=True),
                        timeouts=True)
+
+
+def _watch_all_projects(args, api_key: str) -> int:
+    """`--on ruling-wanted --all-projects` (GRPH-3431): the whole-server arbiter watcher."""
+    from . import arbiter_server
+
+    client = Graphban(base_url=args.server, api_key=api_key,
+                      allowed=watcher_mod.WATCHER_TOOLS)
+    raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
+    every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
+    template = [a for a in (args.argv or []) if a != "--"]
+    try:
+        return arbiter_server.run(
+            client, directory=watcher_mod.state_dir(args.on), server=args.server,
+            watcher_key=api_key, template=template, binary=args.binary, every=every)
+    except (ToolFailed, NotPermitted, ServerUnreachable, ObservationRefused) as exc:
+        print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        client.close()
 
 
 def _watch(args, api_key: str) -> int:
@@ -1845,6 +1885,9 @@ def _until(args) -> int:
         return 2
     api_key = _adopt_service_key(args, api_key)
 
+    if args.all_projects and not args.on:
+        print("gbfleet until: --all-projects needs --on ruling-wanted", file=sys.stderr)
+        return 2
     if args.strict_spend and not args.on:
         print("gbfleet until: --strict-spend needs --on: it changes a standing watcher's "
               "spend hold, and a plain drain has none", file=sys.stderr)
@@ -1858,6 +1901,23 @@ def _until(args) -> int:
             print(f"gbfleet until: {problem}", file=sys.stderr)
             return 2
         args.on = args.on[0]
+        if args.all_projects:
+            why = None
+            if args.on != watcher_mod.RULING_WANTED:
+                why = "--all-projects applies only to --on ruling-wanted"
+            elif args.project:
+                why = ("--all-projects and --project cannot be combined: one is every project "
+                       "on the server, the other is one")
+            elif args.model or ":" in args.adapter or args.request or args.tier:
+                why = ("--all-projects takes the arbiter model from the server (the admin's "
+                       "setting); --model, --adapter VENDOR:MODEL, --request and --tier cannot "
+                       "name one")
+            elif args.prd or args.line is not None or args.drain:
+                why = "--on cannot be combined with --prd, --line or --drain"
+            if why:
+                print(f"gbfleet until: {why}", file=sys.stderr)
+                return 2
+            return _watch_all_projects(args, api_key)
         if args.include_unopted and args.on != watcher_mod.PRD_APPROVED:
             print(f"gbfleet until: --include-unopted applies only to --on "
                   f"{watcher_mod.PRD_APPROVED}", file=sys.stderr)
@@ -3651,6 +3711,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "bench":
         return _bench(args)
+
+    if args.command == "arbiter":
+        if getattr(args, "act", None) != "setup":
+            print("gbfleet arbiter: try `gbfleet arbiter setup --help`.", file=sys.stderr)
+            return 2
+        from . import arbiter_setup
+        from .client import gban_url
+
+        server = (args.server or "").strip() or gban_url()
+        return arbiter_setup.setup(server, arbiter_setup.read_key())
 
     if args.command == "harnesses":
         from .harnesses import render

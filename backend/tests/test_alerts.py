@@ -248,3 +248,63 @@ def test_question_state_reads_checking_then_response_needed_for_the_side_panel(d
     assert waits.question_state(db, ticket) == waits.RESPONSE_NEEDED
     assert waits.question_states(db, [ticket, wait]) == {
         ticket.id: waits.RESPONSE_NEEDED, wait.id: waits.RESPONSE_NEEDED}
+
+
+# ---- GRPH-3515: the ticket's stage and the recommended answer ------------------------
+
+def _row_for(db, wait):
+    [row] = alerts_svc.write_for_wait(db, wait, ["u1"])
+    db.commit()
+    return alerts_svc.alert_dict(db, row)
+
+
+def _ruling(db, wait, **over):
+    from app.models import Ruling
+    from app.services import rulings as rulings_svc
+
+    fields = {"project_id": "core", "item_id": wait.id, "kind": "recommend", "option": "b",
+              "question_version": rulings_svc.question_version(wait), "reason": "arbiter why"}
+    db.add(Ruling(**{**fields, **over}))
+    db.commit()
+
+
+def _asker_pick(db, wait):
+    wait.decision = {**wait.decision,
+                     "asker_recommendation": {"option": "a", "reason": "asker why"}}
+    db.commit()
+
+
+def test_alert_carries_the_tickets_live_stage_and_null_with_no_ticket(db):
+    from app.services import live_stage as stage_svc
+
+    ticket, wait = _pair(db)
+    got = _row_for(db, wait)
+    assert got["stage"] == stage_svc.for_items(db, [ticket])[ticket.id]["stage"] and got["stage"]
+    assert got["recommendation"] is None
+    loose = items_svc.create_item(db, project_id="core", title="loose", status="blocked",
+                                  question="Anything?", options=["a", "b"])
+    assert _row_for(db, loose)["stage"] is None
+
+
+def test_alert_recommendation_follows_triage(db):
+    _, wait = _pair(db)
+    _asker_pick(db, wait)
+    mine = {"text": "a", "reason": "asker why", "source": "asker"}
+    assert _row_for(db, wait)["recommendation"] == mine
+    # Declined, held back to be answered first, or out of date: Triage shows none of them.
+    from app.models import Ruling
+    from app.services import rulings as rulings_svc
+
+    _ruling(db, wait, kind="decline")
+    [row] = db.query(Ruling).filter(Ruling.item_id == wait.id).all()
+    assert _row_for(db, wait)["recommendation"] == mine
+    row.kind, row.answer_first = "recommend", True
+    db.commit()
+    assert _row_for(db, wait)["recommendation"] == mine
+    row.answer_first, row.question_version = False, "old"
+    db.commit()
+    assert _row_for(db, wait)["recommendation"] == mine
+    row.question_version = rulings_svc.question_version(wait)
+    db.commit()
+    assert _row_for(db, wait)["recommendation"] == {
+        "text": "b", "reason": "arbiter why", "source": "arbiter"}

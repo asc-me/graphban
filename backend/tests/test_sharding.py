@@ -120,6 +120,63 @@ def test_unmarked_cases_can_commit_the_same_key_in_either_order(name):
         assert db.get(Project, key).name == name
 
 
+def _ci_jobs():
+    import yaml
+
+    path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+
+
+def _matrix_count(job):
+    """The job's shard count, having checked the matrix and `k/N` agree on it."""
+    shards = job["strategy"]["matrix"]["shard"]
+    assert shards == list(range(1, len(shards) + 1)), shards
+    assert job["env"][sharding.ENV] == "${{ matrix.shard }}/" + str(len(shards))
+    assert job["name"].endswith("(${{ matrix.shard }}/" + str(len(shards)) + ")")
+    return len(shards)
+
+
+@pytest.mark.pure
+def test_postgres_runs_as_four_balanced_shards(monkeypatch):
+    """GRPH-3531: three Postgres shards had grown to nearly the 15-minute pytest bound.
+
+    Weighed with the Postgres table, not the SQLite overlay this run may be using.
+    Sabotage: put the backend-postgres matrix back to `[1, 2, 3]` and the count fails."""
+    n = _matrix_count(_ci_jobs()["backend-postgres"])
+    assert n == 4
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@h/db")
+    w = sharding.load_weights()
+    shards = sharding.partition(_FILES, n, w)
+    assert len(shards) == n
+    assert sorted(f for s in shards for f in s) == _FILES
+    default = median(w.values())
+    loads = [sum(w.get(f, default) for f in s) for s in shards]
+    assert max(loads) <= 1.10 * (sum(loads) / n), loads
+
+
+@pytest.mark.pure
+def test_sqlite_stays_at_three_shards_and_the_ratchet_merges_three():
+    """GRPH-3531 split Postgres only. Sabotage: change `--shards 3` in the ratchet job."""
+    jobs = _ci_jobs()
+    n = _matrix_count(jobs["backend-sqlite"])
+    assert n == 3
+    merge = [s["run"].split() for s in jobs["backend-sqlite-ratchet"]["steps"]
+             if "schema_probe.py merge" in (s.get("run") or "")]
+    assert len(merge) == 1
+    assert merge[0][merge[0].index("--shards") + 1] == str(n)
+
+
+@pytest.mark.pure
+def test_the_backend_shard_time_limits_are_unchanged():
+    """The limits are the owner's: more shards, not a longer bound (GRPH-3531)."""
+    jobs = _ci_jobs()
+    for name in ("backend-sqlite", "backend-postgres"):
+        assert jobs[name]["timeout-minutes"] == 30, name
+        step = [s for s in jobs[name]["steps"] if s.get("name") == "pytest (this shard)"]
+        assert [s.get("timeout-minutes") for s in step] == [15], name
+    assert "backend-postgres" in jobs["ci"]["needs"]
+
+
 @pytest.mark.pure
 def test_a_file_with_no_weight_still_lands_somewhere():
     files = [*_FILES, "tests/test_brand_new_file.py"]

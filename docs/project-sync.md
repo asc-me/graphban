@@ -236,6 +236,22 @@ The env defaults (256 KiB/min and 30 requests/min) are what the process starts
 with. `PUT /api/sync/budget` replaces them for this process. Zero is a ceiling.
 Negative is `422`. A restart returns to the env.
 
+## The box push from the running sync (GRPH-3407)
+
+The running sync makes `POST /api/sync/box-push` at most once an hour, so the box learns what its
+console advertises (the repository-wide scan categories, stored in `sync_link.scan_categories`)
+without a person running a sync. What it sends depends on how the box is linked:
+
+- **Signed in with a deployment token:** the linked projects only, under the console's names. No
+  other project on the box is named. Per project: rule states and rates, item counts by status,
+  open claims, active agents and the two publish switches; for the box: its version and whether
+  project sync is failing, with the reason. The receipt opens only `box_build`, `rule_level` and
+  the scan categories. `triage_facts` and `detail_sharing` are not stored from this push.
+- **An API key and no token:** the body a manual sync sends, which names every project on the box.
+
+A linked project the token does not reach, or whose name the console holds twice, is left out. The
+console refuses the whole push while a linked project is archived there; it is tried again hourly.
+
 ## Team triage capabilities and the report (GRPH-3440)
 
 The box-push receipt may list `triage_facts` and `detail_sharing`. The last receipt's answer for
@@ -269,6 +285,18 @@ per `_Bulk`. A backfill of 2,000 items makes exactly the reads one of 20 does: a
 build (`backfill`, `entity_hashes`) finds its links by a subquery on the project's items, not by
 lists of 500 ids, and names their far ends (another project's item, a request) in two reads.
 A link is found by its end, so one filed under another project is still sent. Never on digests.
+
+**A ticket sent again when another ticket moves its `triage` (GRPH-3444).** Finishing A changes
+the next step of every ticket waiting on it, down the chain (C waits on B waits on A: C's
+`_chain_end` changes though C has no link to A), and `holds_up` of what A waited on. Adding or
+removing a ticket link captures both its ends (`links.create_link` / `delete_link` ->
+`project_sync_outbox.note_link_change`), a status change already captures its ticket. The
+flush then runs `project_sync_outbox.requeue_triage` once, outside the request: for each project
+at `full` with the `triage_facts` gate, it finds the connected tickets
+(`triage.linked_component`, one read per level, a loop ends at the revisit), builds their records
+once, and queues those whose body hash differs from the console's confirmed one, with a newer
+version. Rows it queues carry `hash` starting `triage:`, so they do not start another pass; a real
+change overwrites the hash. A ticket never confirmed is `backfill`'s, not this pass's.
 
 **`question` on an item record (GRPH-3443).** A ticket that asks one carries
 `question: {text, options, version}`, plus `answer` (the answer's text) once answered; an open
@@ -305,6 +333,29 @@ Behind `lifecycle.detail_fields_on` (sharing on, console stored `on`), an item r
   its own items'), the waiting tickets from the dependency links it already read, and the host
   agents from one project read; only when the gate is open. `test_project_sync_payload_bulk` pins
   the count with the gate open.
+
+## The arbiter's status on item records (GRPH-3446)
+
+Behind the same gate (`lifecycle.detail_fields_on`), an item with a question carries
+`arbiter: {status, at}`; with sharing off no body has it. `rulings.sync_status` reads, in order:
+`hidden_until_you_answer` (an answer-first recommendation for this version, question open),
+`answered` (any recommendation for this version), `left_to_you` (a decline, or the last try
+left to the person), `off` (`arbiter_config.arbiter_is_on`, so a project on Follow reads the
+server's setting; the project's own column is never read), `looking` / `writing`
+(`rulings.working_state`, which uses the attempt's own limit), else `not_answered`.
+
+- `at` is when this server read the status. `project_sync_payload.content_hash` leaves
+  `arbiter.at` out, so only a changed `status` changes a hash.
+- A start, an ending, a recommendation or decline (`rulings.queue_for_sync`) and a status report
+  beginning "writing" from an arbiter child (`fleet.report_status`) queue the item. A failed push
+  leaves its outbox row, so it goes on the next flush.
+- A dead attempt writes nothing. `project_sync_flush._requeue_dead_attempts` runs at most once a
+  minute: for each item with a stored start past its limit, it builds the record and queues the
+  item only when its hash differs from the confirmed one and no row is already waiting. Nothing on
+  the item is edited.
+- A child that reported "writing" and then goes stale (presence TTL) reads as `looking` on this
+  server, but nothing queues that change until the attempt's limit passes, so the console keeps
+  `writing` until then.
 
 ## Agent labels without their host (GRPH-3439)
 

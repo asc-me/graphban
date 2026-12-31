@@ -1209,6 +1209,10 @@ wait-decision`), the unstick child (`--on stuck`) and the arbiter (`--on ruling-
 bare vendor runs in the watcher's own directory, on a host that holds the watcher's key, and
 they read text other people wrote. They never get `--dangerously-skip-permissions`.
 
+With `--all-projects` (GRPH-3431) the arbiter's harness and model come from the server's
+setting, not from `--adapter`; the child is still granted by name, and only harnesses in
+`ARBITER_GRANT_VENDORS` start.
+
 Before GRPH-3145 the answer and unstick children were started as `claude --output-format json
 -p PROMPT` with nothing granted. On a host whose own Claude settings allow the Graphban tools
 that worked. On a host with no permission rules every tool call was refused, the child exited

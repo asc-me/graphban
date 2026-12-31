@@ -3,8 +3,8 @@
 Adds `project_areas`, `items.area` (null) and `items.area_chosen` (false), and gives the
 Graphban project its starting list. Reversible.
 
-Revision ID: 0360
-Revises: 0359
+Revision ID: 0363
+Revises: 0362
 """
 import uuid
 from typing import Sequence, Union
@@ -12,8 +12,8 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0360"
-down_revision: Union[str, None] = "0359"
+revision: str = "0363"
+down_revision: Union[str, None] = "0362"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -1624,12 +1624,25 @@ export interface TriagePrdLinkRow extends TriageFeedBase {
   can_decide: boolean;
 }
 
+/** A pending project-link request addressed to this project (GRPH-3496). The owner
+ *  sees it where questions for them already appear. `can_decide` is whether the
+ *  viewer is the signed-in owner of this project. */
+export interface TriageProjectLinkRow extends TriageFeedBase {
+  kind: "project_link";
+  by: string;
+  reason: string;
+  from: { id: string; name: string | null };
+  to: { id: string; name: string | null };
+  can_decide: boolean;
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
   | TriageCollisionRow
   | TriageAnsweredRow
-  | TriagePrdLinkRow;
+  | TriagePrdLinkRow
+  | TriageProjectLinkRow;
 
 export interface TriageFeed {
   rows: TriageFeedRow[];
@@ -3742,6 +3755,22 @@ export interface LiveRoom {
   /** Tickets no agent holds (GRPH-3404). Absent from a server that predates it: the room
    *  then draws only held tickets. */
   unheld?: LiveUnheld;
+  /** One entry per PRD with an open ticket in the room (GRPH-3514). Absent from an older server. */
+  prds?: LiveRoomPrd[];
+  /** The maintenance line's counts; null when the room has no open fix on it. */
+  maintenance?: LiveRoomProgress | null;
+}
+
+/** `done`/`total` are the Roadmap card's: every ticket, on the board or not. */
+export interface LiveRoomProgress {
+  done: number;
+  total: number;
+  last_activity_at: string | null;
+}
+
+export interface LiveRoomPrd extends LiveRoomProgress {
+  key: string;
+  title: string;
 }
 
 /** One ticket nobody holds right now: waiting for a builder, a reviewer or a person. */
@@ -5045,6 +5074,16 @@ export interface AlertRow {
   asked_by: string | null;
   created_at: string | null;
   read: boolean;
+  /** On `response_needed` rows (GRPH-3515): the ticket's stage as Live reads it; null with no ticket. */
+  stage?: LiveStage | null;
+  /** On `response_needed` rows: the recommendation Triage would offer first, else null. */
+  recommendation?: AlertRecommendation | null;
+}
+
+export interface AlertRecommendation {
+  text: string;
+  reason: string;
+  source: "arbiter" | "asker";
 }
 
 /** Browser push availability (GRPH-1528): `configured` is false without VAPID keys. */
