@@ -1,20 +1,23 @@
+import { execFileSync } from "node:child_process";
+
 /**
- * Ports and start commands for the Playwright web servers (GRPH-2179).
+ * Ports and start commands for the Playwright web servers (GRPH-2179, GRPH-3541).
  *
- * The self-hosted CI runners (ubuntu-srv-ci-1/2/3) share one host, so a fixed port
- * collides with a concurrent frontend job or a server a killed job left behind
- * ("http://127.0.0.1:5199 is already used"). CI picks a free port per job and passes
- * it in BENCH_PORT / LAYOUT_PORT; locally the defaults below apply.
+ * Every run gets its own two ports and starts its own two servers. The ports used to be fixed
+ * at 5199/5198 with `reuseExistingServer` on locally, so on a host with several worktrees a
+ * second `pnpm bench` adopted the first one's servers, serving the other tree's source. When
+ * the first run ended it killed them under the second: `read ECONNRESET`, then
+ * `ECONNREFUSED`, and whichever tests were loading failed as a missing element.
+ *
+ * BENCH_PORT / LAYOUT_PORT still pin a port (CI sets them). A port left unset is taken free
+ * from the kernel and written back to the environment: playwright loads this file again in
+ * each worker process, which inherits the environment and so agrees with the servers.
  *
  * The commands run vite through `node` from the local install, never `pnpm exec`:
  * playwright spawns `config.webServer.command` in `/bin/sh`, whose PATH on the runners
  * does not carry pnpm (`/bin/sh: 1: pnpm: not found`, exit 127).
  */
-export const DEFAULT_BENCH_PORT = 5199;
-export const DEFAULT_LAYOUT_PORT = 5198;
-
-export function portFrom(raw: string | undefined, fallback: number, name: string): number {
-  if (raw === undefined || raw === "") return fallback;
+export function portFrom(raw: string, name: string): number {
   const port = Number(raw);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`${name}=${JSON.stringify(raw)} is not a TCP port`);
@@ -22,8 +25,28 @@ export function portFrom(raw: string | undefined, fallback: number, name: string
   return port;
 }
 
-export const BENCH_PORT = portFrom(process.env.BENCH_PORT, DEFAULT_BENCH_PORT, "BENCH_PORT");
-export const LAYOUT_PORT = portFrom(process.env.LAYOUT_PORT, DEFAULT_LAYOUT_PORT, "LAYOUT_PORT");
+/** `count` distinct free ports. A child process, because the config has to load synchronously. */
+function freePorts(count: number): string[] {
+  const script = `
+    const net = require("node:net");
+    const take = () => new Promise((ok) => {
+      const s = net.createServer().listen(0, "127.0.0.1", () => ok(s));
+    });
+    Promise.all(Array.from({ length: ${count} }, take)).then((all) => {
+      console.log(all.map((s) => s.address().port).join(" "));
+      all.forEach((s) => s.close());
+    });`;
+  return execFileSync(process.execPath, ["-e", script], { encoding: "utf8" }).trim().split(" ");
+}
+
+const unset = ["BENCH_PORT", "LAYOUT_PORT"].filter((name) => !process.env[name]);
+if (unset.length > 0) {
+  const free = freePorts(unset.length);
+  unset.forEach((name, i) => (process.env[name] = free[i]));
+}
+
+export const BENCH_PORT = portFrom(process.env.BENCH_PORT!, "BENCH_PORT");
+export const LAYOUT_PORT = portFrom(process.env.LAYOUT_PORT!, "LAYOUT_PORT");
 
 export const BENCH_ORIGIN = `http://127.0.0.1:${BENCH_PORT}`;
 export const LAYOUT_ORIGIN = `http://127.0.0.1:${LAYOUT_PORT}`;

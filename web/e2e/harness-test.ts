@@ -23,6 +23,36 @@ export function fetchHeaders(original: Record<string, string>): Record<string, s
   return headers;
 }
 
+/** What Chrome itself holds open to one HTTP/1.1 origin. */
+export const CONNECTIONS_PER_PAGE = 6;
+
+/**
+ * GRPH-3541. Runs at most `max` calls at once; the rest wait their turn, each run once.
+ *
+ * Interception takes requests before Chrome's own per-origin limit, and with
+ * `connection: close` each `route.fetch` is a new TCP connection, so one page asked Vite for
+ * its whole module graph at once, on every worker. On a loaded host Vite is slow to accept,
+ * the listen queue (`kern.ipc.somaxconn`, 128 on macOS) fills, and macOS answers the next
+ * connection with a reset: `route.fetch: connect ECONNRESET`, a blank page, and a landmark
+ * reported missing.
+ */
+export function limiter(max: number) {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async <T>(run: () => Promise<T>): Promise<T> => {
+    // A finished call hands its slot straight to the next waiter, so `active` stays put.
+    if (active < max) active++;
+    else await new Promise<void>((turn) => waiting.push(turn));
+    try {
+      return await run();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
 /**
  * GRPH-3033. `test` for every `.play.ts` file. Its `page` differs in two ways.
  *
@@ -36,6 +66,7 @@ export function fetchHeaders(original: Record<string, string>): Record<string, s
  *    The fetch must not reuse a keep-alive socket. Node destroys an idle one after 5s
  *    (`keepAliveTimeout`); a module read after that is `read ECONNRESET` and the page stays
  *    blank (GRPH-3379). `fetchHeaders` sets `connection: close` so there is no socket to reuse.
+ *    At most `CONNECTIONS_PER_PAGE` are in flight (GRPH-3541, see `limiter`).
  *    The bench page has no dependencies to optimize, so its window is short, and it is
  *    loaded the same way. Its timings start after the load and make no requests.
  * 2. When a test fails, it prints what the browser reported. A blank page used to fail with
@@ -62,18 +93,19 @@ export const test = base.extend({
     page.on("requestfinished", (req) => pending.delete(req.url()));
     page.on("requestfailed", (req) => pending.delete(req.url()));
 
+    const inTurn = limiter(CONNECTIONS_PER_PAGE);
     for (const origin of ORIGINS) {
       await page.route(`${origin}/**`, async (route) => {
         // The server holds a dependency request until its first optimize ends, so this waits
         // as long as the landmark does. route.fetch's own default is 30s.
-        const response = await route
-          .fetch({
+        const response = await inTurn(() =>
+          route.fetch({
             timeout: COMPILE.timeout,
             headers: fetchHeaders(route.request().headers()),
-          })
-          .catch((err: Error) => {
-            if (!page.isClosed()) problems.push(`fetch failed: ${route.request().url()} ${err.message}`);
-          });
+          }),
+        ).catch((err: Error) => {
+          if (!page.isClosed()) problems.push(`fetch failed: ${route.request().url()} ${err.message}`);
+        });
         if (response) await route.fulfill({ response });
         else await route.abort();
       });
