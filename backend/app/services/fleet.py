@@ -2361,6 +2361,10 @@ def _release_to_open(db: Session, item: Item, status: str = "next") -> str:
     blocker waits on an open item or a typed wait the row goes `blocked` instead; otherwise
     the blocker clears and its text is kept as a note. Mutates without committing.
     """
+    if status == "next":
+        # GRPH-3485. A held row that never started (`backlog` or `blocked` with a holder) and
+        # has no type is not put in `next` by a release. A row leaving in_progress is.
+        status = items_svc.next_or_held(item)
     current = (item.blocker or "").strip()
     if not current:
         item.status = status

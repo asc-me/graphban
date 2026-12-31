@@ -551,7 +551,7 @@ timings.
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| GET | `/api/flow` | JWT (project reader) | The Flow page for one period (`flow.page`). `?project_id=` required; optional `start` and `end` (ISO date or time; default the 7 days to now, at most 366), `prd` and `line` (key or stored id), `kind` (`feature`, `fix`, `chore`), and `compare` (`previous`, `date`, `release`) with `at` (the moment the "before" side ends; required for `date` and `release`, never after `start`) and `label` (a release's name, carried back). Returns `headline` (`items_merged`, `median_hours` and `p90_hours` from ready to merged, `no_bounce_share`; null, never 0, when nothing merged), `item_count`, `total`, `stage_bar` (its parts add up to `total_hours`), `ci` (overlaps review, `in_total: false`, never part of the bar; when no run was measured its `reason` names why — the missing permission or token when the box could not read the project's CI, else that no run was read; heads whose workflow posted its own `suite_green` are read for timings too, GRPH-3036), `findings` or `findings_held` (fewer than 10 measured items), `merge_wait_left_out` (null, or `count`, `reasons` [`{reason, count}`], up to 20 `items` and a `sentence`: done items whose pull request the box could not read — no token, 403, 404, not a GitHub PR — whose waiting-to-merge hours are left out of the bar and the findings; GRPH-3035), `slowest` (the 10 slowest items), `merged` (a PR GitHub says was closed without merging ends its wait but is not merged, unless the drain's merge receipt or an owner close says it merged; a PR merged outside the drain closes its wait at GitHub's `merged_at`, read by the CI pull, which asks GitHub about at most 25 done items a pass, the never-asked first and then the one asked longest ago, so rows that never resolve do not keep the rows behind them from being asked; what GitHub said counts only for the pull request the item records now — its stored PR url, else the newest one in its evidence — so an item reopened and delivered on a second PR waits on that one), `coverage`, `filters`, `available_filters`, and `comparison` (null, or `mode`, `label`, `at`, `baseline` and `values`: per value its `current`, `baseline` and `difference`, null when either side is null; `item_count` is one of the values). 422 on a malformed period, filter or comparison. The same figures, without `merged`, are the MCP tool `get_flow` and `gban flow` (GRPH-2986) |
+| GET | `/api/flow` | JWT (project reader) | The Flow page for one period (`flow.page`). `?project_id=` required; optional `start` and `end` (ISO date or time; default the 7 days to now, at most 366), `prd` and `line` (key or stored id), `kind` (`feature`, `fix`, `performance`, `chore`), and `compare` (`previous`, `date`, `release`) with `at` (the moment the "before" side ends; required for `date` and `release`, never after `start`) and `label` (a release's name, carried back). Returns `headline` (`items_merged`, `median_hours` and `p90_hours` from ready to merged, `no_bounce_share`; null, never 0, when nothing merged), `item_count`, `total`, `stage_bar` (its parts add up to `total_hours`), `ci` (overlaps review, `in_total: false`, never part of the bar; when no run was measured its `reason` names why — the missing permission or token when the box could not read the project's CI, else that no run was read; heads whose workflow posted its own `suite_green` are read for timings too, GRPH-3036), `findings` or `findings_held` (fewer than 10 measured items), `merge_wait_left_out` (null, or `count`, `reasons` [`{reason, count}`], up to 20 `items` and a `sentence`: done items whose pull request the box could not read — no token, 403, 404, not a GitHub PR — whose waiting-to-merge hours are left out of the bar and the findings; GRPH-3035), `slowest` (the 10 slowest items), `merged` (a PR GitHub says was closed without merging ends its wait but is not merged, unless the drain's merge receipt or an owner close says it merged; a PR merged outside the drain closes its wait at GitHub's `merged_at`, read by the CI pull, which asks GitHub about at most 25 done items a pass, the never-asked first and then the one asked longest ago, so rows that never resolve do not keep the rows behind them from being asked; what GitHub said counts only for the pull request the item records now — its stored PR url, else the newest one in its evidence — so an item reopened and delivered on a second PR waits on that one), `coverage`, `filters`, `available_filters`, and `comparison` (null, or `mode`, `label`, `at`, `baseline` and `values`: per value its `current`, `baseline` and `difference`, null when either side is null; `item_count` is one of the values). 422 on a malformed period, filter or comparison. The same figures, without `merged`, are the MCP tool `get_flow` and `gban flow` (GRPH-2986) |
 | GET | `/api/flow/items/{item_ref}` | JWT (project reader) | One item's timeline as the slowest-items table opens it (`flow.item_view`): its `stage_bar` (stages, `ready_to_merged_hours`, `handout_to_merged_hours`) and its `ci` panel with every run, labelled as overlapping review. `?project_id=` required; 404 for an item outside the project |
 
 ## Runs (GRPH-2215)
@@ -1102,6 +1102,34 @@ leaves the item unchanged. Its `duplicate` decision serves `duplicate_of: {item_
 links the target as a duplicate of that item, or reports `refused` with `not_found` (an item this
 box does not hold) or `wrong_project`. A `404` on the first project means the console does not
 serve the route, and nothing is reported. A failed push never fails the sync.
+
+**A type before `next` (GRPH-3485).** `POST /api/items` with `status: next`, and a
+`PATCH /api/items/{id}` that moves a task from `backlog` or `blocked` to `next`, answer `422`
+when the task has no `kind`. The message names the four choices: `feature`, `fix`,
+`performance`, `chore`. Send `kind` in the same request to set it. An empty `kind` is never
+filled in. Two kinds of task are never refused. One is a task that was past `backlog` when the
+rule shipped (`items.kind_exempt`, set once by migration `0365`), including when it is blocked
+and released later. The other is a task returning to `next` from `in_progress` or `review`: a
+release or a bounce of work somebody took, which the claim paths can take straight from
+`backlog`. A release that happens with nobody there to name a type does not refuse and does
+not guess: a new task with no type whose blocker clears (the item it named is done, every
+dependency of a task its links alone were holding is on the base, the wait it depended on is
+answered, its blocking fix is done, `POST /api/items/{id}/unblock`, a dropped claim on a
+blocked task) goes to `backlog` and not `next`, with an evidence note that
+says a type is missing and names the four choices. The reply's `status` is `backlog`. A task
+with a type, and a task that was past `backlog` when the rule shipped, go to `next` as before.
+gbfleet's drain pass that clears a stale blocker (`clear_stale_blockers`, and the
+cross-project wait mark) asks for `next` through `update_item`; when the server answers this
+refusal it sends the same write with `backlog`, so the pass does not stop on that task.
+The console's `accept` of a task with no type
+is reported `refused`, and the `reason` it is sent is that same sentence, so the person reads
+what is missing; a `defer` still applies. Internal paths never fail on the check. A path that
+knows the type sets it: a bug request accepted onto the line is a `fix`, a feature request a
+`feature`, a bench task and a gitops plan item a `chore`. A path that does not know it leaves
+the task in `backlog`: a request of another type accepted into `next`, a request the console
+routed here, a suggested item, and a console `create` proposal that names no `kind`. A console
+`edit` proposal that moves an untyped task to `next` is refused with the same sentence. The
+in-app assistant's `update_item` and `create_item` tools take `kind`.
 
 ## Spec reader (GRPH-1319 / GRPH-P66)
 

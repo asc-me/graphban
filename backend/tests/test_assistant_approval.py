@@ -93,6 +93,29 @@ def test_revert_restores_prior_value(db):
     assert db.get(Item, "AL-08").status == orig  # restored
 
 
+def test_a_move_to_next_with_a_kind_applies_and_its_undo_restores_both(db):
+    """GRPH-3485. The assistant sends the type with the status; undo puts back the status
+    and the empty type the task had."""
+    from app.services import items as items_svc
+
+    item = items_svc.create_item(db, title="approval untyped", project_id="core")
+    thread = asst.create_thread(db, project_id="core", entity_type="item", entity_id=item.id,
+                                provider="anthropic")
+    execute = approval.executor(db, thread, user_id="u1")
+    execute(ToolCall(id="c1", name="update_item", input={"status": "next", "kind": "feature"}))
+    (pa,) = approval.list_pending(db, thread.id)
+    action, _ = approval.apply(db, pa.id, user_id="u1")
+    assert action.status == "applied"
+    assert action.prior_value == {"status": "backlog", "kind": ""}
+    row = db.get(Item, item.id)
+    assert (row.status, row.kind) == ("next", "feature")
+
+    action, _ = approval.revert(db, pa.id, user_id="u1")
+    assert action.status == "reverted"
+    row = db.get(Item, item.id)
+    assert (row.status, row.kind) == ("backlog", "")
+
+
 def test_apply_is_idempotent_against_double_click(db):
     thread = _item_thread(db)
     approval.executor(db, thread, user_id="u1")(
