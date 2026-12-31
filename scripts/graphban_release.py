@@ -1153,6 +1153,146 @@ def _not_beta(version: str, channel: str) -> str:
             "on Stable")
 
 
+#: GRPH-3613. The suites a release commit needs green: (label, check-run name regex, runs
+#: expected). A sharded matrix leg is one check run each, so a shard that never reported is
+#: as missing as a suite that did not run. The names are the `name:` of the jobs in ci.yml.
+REQUIRED_SUITES: tuple[tuple[str, str, int], ...] = (
+    ("backend tests (SQLite)", r"Backend tests \(SQLite\) \(\d+/\d+\)", 3),
+    ("backend tests (Postgres)", r"Backend tests \(Postgres \+ pgvector\) \(\d+/\d+\)", 4),
+    ("web tests and build", r"Frontend tests \+ typecheck \+ build", 1),
+    ("CLI tests", r"CLI tests", 1),
+    ("fleet tests", r"Fleet supervisor tests", 1),
+    ("Windows fleet tests", r"Fleet tests \(Windows\) \(\d+/\d+\)", 3),
+    ("Windows CLI tests", r"CLI tests \(Windows\)", 1),
+)
+FULL_PASS_STAMP_DEPTH = 5
+
+
+def check_runs(sha: str, *, gh_run=None) -> list[dict]:
+    """Every check run on `sha` as {name, status, conclusion}; RuntimeError when unreadable."""
+    proc = (gh_run or gh)(["api", "--paginate",
+                           f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs?per_page=100",
+                           "--jq", "[.check_runs[] | {name, status, conclusion}]"])
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh could not read the check runs on {sha[:12]}")
+    rows: list = []
+    # --paginate prints one JSON array per page.
+    dec = json.JSONDecoder()
+    text, i = (proc.stdout or "").strip(), 0
+    while i < len(text):
+        try:
+            page, end = dec.raw_decode(text, i)
+        except ValueError:
+            raise RuntimeError(f"gh returned unreadable check runs for {sha[:12]}") from None
+        if not isinstance(page, list):
+            raise RuntimeError(f"gh returned unreadable check runs for {sha[:12]}")
+        rows += page
+        i = end
+        while i < len(text) and text[i].isspace():
+            i += 1
+    return rows
+
+
+def is_stamp_commit(repo: pathlib.Path, sha: str, *, git_run=None) -> bool:
+    """True when `sha` differs from its parent only by the version stamp `stamp()` writes."""
+    run = git_run or git
+    parent = run(repo, "rev-parse", "--verify", f"{sha}^", check=False)
+    if parent.returncode != 0 or not (parent.stdout or "").strip():
+        return False
+    base = parent.stdout.strip()
+    names = run(repo, "diff", "--name-only", base, sha, check=False)
+    if names.returncode != 0:
+        return False
+    changed = {n for n in (names.stdout or "").split() if n}
+    if not changed or changed != {p.as_posix() for p in STAMP_PATHS}:
+        return False
+    version = read_stamped_at(repo, sha, git_run=run)
+    if not version:
+        return False
+    for rel_path in STAMP_PATHS:
+        old = run(repo, "show", f"{base}:{rel_path.as_posix()}", check=False)
+        now = run(repo, "show", f"{sha}:{rel_path.as_posix()}", check=False)
+        if old.returncode != 0 or now.returncode != 0:
+            return False
+        if _text_after_stamp(rel_path, old.stdout, version) != now.stdout:
+            return False
+    return True
+
+
+def full_pass_commit(repo: pathlib.Path, sha: str, *, git_run=None) -> str:
+    """The commit whose full CI run counts for `sha`: `sha`, or what it stamps over."""
+    run = git_run or git
+    for _ in range(FULL_PASS_STAMP_DEPTH):
+        if not is_stamp_commit(repo, sha, git_run=run):
+            break
+        sha = run(repo, "rev-parse", f"{sha}^").stdout.strip()
+    return sha
+
+
+def _suite_problems(rows: list[dict], prior: dict[str, list[dict]]) -> list[str]:
+    """What keeps `rows` from being a full pass. `prior` maps a suite label to the rows of
+    the named earlier pass that covers it (already read by the caller)."""
+    problems: list[str] = []
+    for label, pattern, expected in REQUIRED_SUITES:
+        mine = [r for r in rows if re.fullmatch(pattern, r.get("name") or "")]
+        results = [(r.get("conclusion") or r.get("status") or "unknown") for r in mine]
+        if len(mine) >= expected and all(c == "success" for c in results):
+            continue
+        failed = [c for c in results if c not in ("success", "skipped")]
+        if failed:
+            problems.append(f"{label}: {', '.join(sorted(set(failed)))}")
+            continue
+        named = [r for r in prior.get(label, [])
+                 if re.fullmatch(pattern, r.get("name") or "")]
+        if len(named) >= expected and all(r.get("conclusion") == "success" for r in named):
+            continue
+        if mine and all(c == "success" for c in results):
+            problems.append(f"{label}: only {len(mine)} of {expected} shards reported, "
+                            "and no earlier pass is named for the rest")
+        elif mine:
+            problems.append(f"{label}: skipped, and no earlier pass is named for it")
+        else:
+            problems.append(f"{label}: did not run")
+    return problems
+
+
+def check_full_pass(repo: pathlib.Path, sha: str, *, prior_passes: dict[str, str] | None = None,
+                    git_run=None, gh_run=None) -> tuple[str, list[str]]:
+    """(the commit whose run counts, what is missing). Nothing missing is a full pass.
+
+    `prior_passes` names an earlier commit per suite label: a suite skipped here (nothing
+    changed) counts only when that commit's run of it was green.
+    """
+    counted = full_pass_commit(repo, sha, git_run=git_run)
+    rows = check_runs(counted, gh_run=gh_run)
+    prior: dict[str, list[dict]] = {}
+    for label, prior_sha in (prior_passes or {}).items():
+        prior[label] = check_runs(prior_sha, gh_run=gh_run)
+    problems = _suite_problems(rows, prior)
+    gate = [r for r in rows if (r.get("name") or "").lower() == CI_CHECK_NAME.lower()]
+    if not gate or gate[0].get("conclusion") != "success":
+        problems.append(f"the {CI_CHECK_NAME!r} gate is not green")
+    return counted, problems
+
+
+def parse_prior_passes(raw: list[str]) -> dict[str, str]:
+    """`--prior-pass 'CLI tests=<sha>'` entries; ValueError names a bad one. A label that is
+    not a required suite is refused, so a typo cannot silently excuse nothing."""
+    known = {label for label, _p, _n in REQUIRED_SUITES}
+    out: dict[str, str] = {}
+    for item in raw or []:
+        label, _, named = item.rpartition("=")
+        if label not in known or not named.strip():
+            raise ValueError(f"--prior-pass {item!r}: want '<suite>=<commit>', suite one of "
+                             + ", ".join(sorted(known)))
+        out[label] = named.strip()
+    return out
+
+
+def override_note(by: str, reason: str) -> str:
+    return f"Full CI pass overridden by {by.strip()}: {reason.strip()}"
+
+
 def cmd_next(repo: pathlib.Path, *, today: dt.date, git_run=None) -> int:
     current = read_stamped(repo)
     nxt = next_calver(current, today, existing_tags(repo, git_run=git_run))
@@ -1333,8 +1473,14 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 ref: str, out: pathlib.Path, fetch: bool, api_only: bool,
                 dry_run: bool, git_run=None, pack=pack_release, gh_run=gh,
                 scan=scan_release_tree, items=server_item_states,
-                lock_now=time.time, record=None) -> int:
-    """Tag + pack + GitHub Release. Does not merge and does not apply."""
+                lock_now=time.time, record=None, full_pass=None,
+                prior_passes: dict[str, str] | None = None,
+                override_reason: str = "", override_by: str = "") -> int:
+    """Tag + pack + GitHub Release. Does not merge and does not apply.
+
+    `full_pass` is the GRPH-3613 check (`check_full_pass`); `main` always passes it. None
+    skips it, for callers that test the other rules.
+    """
     run = git_run or git
     if fetch:
         branch = ref.split("/", 1)[1] if ref.startswith("origin/") else "main"
@@ -1397,7 +1543,8 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
                               tarball=tarball, out=out, existing=existing, rules=rules,
                               where=where, api_only=api_only, dry_run=dry_run, run=run,
                               pack=pack, gh_run=gh_run, scan=scan, items=items,
-                              record=record)
+                              record=record, full_pass=full_pass, prior_passes=prior_passes,
+                              override_reason=override_reason, override_by=override_by)
     finally:
         if mine:
             release_lock(repo, mine, git_run=run)
@@ -1406,7 +1553,9 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
 def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, short: str,
                    want: str, tarball: pathlib.Path, out: pathlib.Path, existing,
                    rules: dict[str, bool], where: str, api_only: bool, dry_run: bool,
-                   run, pack, gh_run, scan, items, record=None) -> int:
+                   run, pack, gh_run, scan, items, record=None, full_pass=None,
+                   prior_passes: dict[str, str] | None = None,
+                   override_reason: str = "", override_by: str = "") -> int:
     """`cmd_publish` under the release lock: the remaining rules, then pack and release.
 
     The tag check runs here, not before the lock, so two sessions cannot both see the tag
@@ -1470,7 +1619,35 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
         if channel != "beta":
             return _fail(_not_beta(version, channel))
 
+    # GRPH-3613: before notes, pack and `gh release create`, so a refusal leaves nothing.
+    override_line = ""
+    if full_pass is not None:
+        if bool(override_reason.strip()) != bool(override_by.strip()):
+            return _fail("a full-pass override needs both --override-by (a person) and "
+                         "--override-reason")
+        try:
+            counted, missing = full_pass(repo, sha, prior_passes=prior_passes,
+                                         git_run=run, gh_run=gh_run)
+        except RuntimeError as e:
+            missing, counted = [f"could not read CI ({e})"], sha
+        if not missing:
+            via = "" if counted == sha else f" (the version stamp over {counted[:12]})"
+            print(f"full CI pass: {short}{via}")
+        elif override_reason.strip():
+            override_line = override_note(override_by, override_reason)
+            print(f"full CI pass: missing — {'; '.join(missing)}")
+            print(override_line)
+        else:
+            outcome = "publish would refuse" if dry_run else "not publishing"
+            return _fail(f"{short} has no full CI pass on {counted[:12]}: "
+                         + "; ".join(missing)
+                         + f" — {outcome}. Name an earlier pass for a skipped suite with "
+                         "--prior-pass '<suite>=<commit>', or an owner may pass "
+                         "--override-by <name> --override-reason <why>")
+
     notes, _prev, _changes = collect_notes(repo, version, sha, short, git_run=run)
+    if override_line:
+        notes = notes.rstrip() + "\n\n" + override_line + "\n"
 
     if dry_run:
         print(f"would pack {ref} ({short}) as {want}")
@@ -1499,6 +1676,11 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
             return _fail("gh release upload failed: "
                          + (up.stderr or up.stdout).strip())
         print(f"uploaded {want} onto existing {version}")
+        if override_line:
+            edit = gh_run(["release", "edit", version, "--notes", notes])
+            if edit.returncode != 0:
+                return _fail("gh release edit failed (the override was not recorded): "
+                             + (edit.stderr or edit.stdout).strip())
     else:
         created = gh_run([
             "release", "create", version, str(tarball),
@@ -4050,6 +4232,13 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("--api-only", action="store_true",
                        help="pass through to the packer (tests / API-only cut)")
     p_pub.add_argument("--dry-run", action="store_true")
+    p_pub.add_argument("--prior-pass", action="append", default=[], metavar="SUITE=COMMIT",
+                       help="a suite skipped on this commit counts only with the earlier "
+                            "commit whose green run of it is named here")
+    p_pub.add_argument("--override-by", default="",
+                       help="the person overriding a missing full CI pass")
+    p_pub.add_argument("--override-reason", default="",
+                       help="why; recorded in the release notes")
 
     p_promote = sub.add_parser(
         "promote",
@@ -4111,6 +4300,10 @@ def main(argv: list[str] | None = None) -> int:
             ref=args.ref, fetch=not args.no_fetch,
         )
     if args.cmd == "publish":
+        try:
+            prior = parse_prior_passes(args.prior_pass)
+        except ValueError as e:
+            return _fail(str(e))
         return cmd_publish(
             repo, args.version or None,
             ref=args.ref,
@@ -4118,6 +4311,10 @@ def main(argv: list[str] | None = None) -> int:
             fetch=not args.no_fetch,
             api_only=args.api_only,
             dry_run=args.dry_run,
+            full_pass=check_full_pass,
+            prior_passes=prior,
+            override_reason=args.override_reason,
+            override_by=args.override_by,
         )
     if args.cmd == "promote":
         return cmd_promote_many(repo, args.version, override=args.override,

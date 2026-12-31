@@ -101,6 +101,26 @@ The refusal is not fussiness. A version number on PyPI **can never be reused**: 
 published once is published forever, and the only remedy is another number. Everything the
 workflow does before uploading exists to make that impossible.
 
+## A release needs a full CI pass (GRPH-3613)
+
+`publish` refuses a CalVer cut unless CI passed in full on the commit it packs, or on the commit
+below it when this one differs only by the version stamp (the four files `stamp` writes, nothing
+else). Required, from the commit's check runs: every Backend SQLite shard (3) and Postgres shard
+(4), the web tests + build, the CLI tests, the fleet supervisor tests, the Windows fleet shards (3)
+and Windows CLI tests, and the `CI` gate. A suite that is missing, failed or skipped makes the
+refusal list it by name. This runs under `--dry-run` too, before anything is tagged.
+
+CI skips an area when nothing in it changed. A skipped suite counts only if you name an earlier
+commit whose green run of it covers it:
+
+```bash
+python3 scripts/graphban_release.py publish --prior-pass 'CLI tests=<commit>' --prior-pass 'Windows CLI tests=<commit>'
+```
+
+The suite is one of the labels printed in the refusal. To publish without a full pass, an owner
+passes `--override-by <name> --override-reason "<why>"`. Both are required; the release notes end
+with `Full CI pass overridden by <name>: <why>`.
+
 ## Recording a release with Graphban
 
 `publish` records each box release it publishes (GRPH-3489): after the GitHub Release exists it sends
