@@ -1102,7 +1102,7 @@ serve the route, and nothing is reported. A failed push never fails the sync.
 when the task has no `kind`. The message names the four choices: `feature`, `fix`,
 `performance`, `chore`. Send `kind` in the same request to set it. An empty `kind` is never
 filled in. Two kinds of task are never refused. One is a task that was past `backlog` when the
-rule shipped (`items.kind_exempt`, set once by migration `0357`), including when it is blocked
+rule shipped (`items.kind_exempt`, set once by migration `0358`), including when it is blocked
 and released later. The other is a task returning to `next` from `in_progress` or `review`: a
 release or a bounce of work somebody took, which the claim paths can take straight from
 `backlog`. A release that happens with nobody there to name a type does not refuse and does

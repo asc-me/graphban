@@ -172,7 +172,7 @@ def test_rest_and_mcp_refuse_a_new_blocked_task_with_no_type_on_its_way_to_next(
 
 
 def test_a_caller_cannot_set_the_mark_that_exempts_an_older_task(client, auth):
-    """`kind_exempt` is written by migration 0357 only. Sent on a create or an edit it is not
+    """`kind_exempt` is written by migration 0358 only. Sent on a create or an edit it is not
     stored, so it is not a way to put a new task in `next` with no type."""
     from app.db import SessionLocal
     from app.models import Item
@@ -219,7 +219,7 @@ def test_the_drain_pass_that_clears_a_stale_blocker_leaves_a_task_with_no_type_i
         dep.status = "done"
         for row in (new, older):
             row.status, row.blocker = "blocked", f"needs {dep.key}"
-        older.kind_exempt = True  # as migration 0357 leaves it
+        older.kind_exempt = True  # as migration 0358 leaves it
         db.commit()
         new_id, older_id, new_key, older_key = new.id, older.id, new.key, older.key
 
@@ -242,15 +242,15 @@ def test_the_drain_pass_that_clears_a_stale_blocker_leaves_a_task_with_no_type_i
         assert (older.status, older.blocker, older.kind) == ("next", "", "")
 
 
-def test_migration_0357_marks_the_tasks_past_backlog_and_no_others():
-    """Run 0357's own upgrade() against rows in every status. The mark goes on what was past
+def test_migration_0358_marks_the_tasks_past_backlog_and_no_others():
+    """Run 0358's own upgrade() against rows in every status. The mark goes on what was past
     backlog; no type is filled in; a row inserted afterwards has no mark."""
     path = (Path(__file__).resolve().parents[1] / "alembic" / "versions"
-            / "0357_item_kind_exempt.py")
-    spec = importlib.util.spec_from_file_location("mig_0357", path)
+            / "0358_item_kind_exempt.py")
+    spec = importlib.util.spec_from_file_location("mig_0358", path)
     mig = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mig)
-    assert mig.down_revision == "0356"
+    assert mig.down_revision == "0357"
 
     engine = sa.create_engine("sqlite://")
     statuses = ["backlog", "next", "in_progress", "review", "done", "blocked"]

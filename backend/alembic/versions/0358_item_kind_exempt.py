@@ -9,16 +9,16 @@ a task filed later is held to the rule from `blocked` as well as from `backlog`.
 
 No task's type changes: an empty `kind` still reads as not recorded. Reversible.
 
-Revision ID: 0357
-Revises: 0356
+Revision ID: 0358
+Revises: 0357
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0357"
-down_revision: Union[str, None] = "0356"
+revision: str = "0358"
+down_revision: Union[str, None] = "0357"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

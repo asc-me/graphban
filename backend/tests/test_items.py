@@ -312,7 +312,7 @@ def _new_untyped(db, title="New"):
 
 
 def _older(db, title, status, blocker=""):
-    """A task with no type as migration 0357 leaves it: past backlog when the rule shipped."""
+    """A task with no type as migration 0358 leaves it: past backlog when the rule shipped."""
     task = items_svc.create_item(db, title=title, project_id="core")
     task.status, task.blocker, task.kind_exempt = status, blocker, True
     db.commit()

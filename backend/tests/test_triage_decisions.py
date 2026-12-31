@@ -89,7 +89,7 @@ def test_accepting_an_untyped_task_that_is_past_backlog_is_not_refused(client, a
     """A task that was already blocked (or later) when the check shipped returns to `next`."""
     key = _item(client, auth, "Older", "backlog", kind="")
     row = db.query(Item).filter(Item.title == "Older").one()
-    # As migration 0357 leaves a task that was past backlog when this shipped.
+    # As migration 0358 leaves a task that was past backlog when this shipped.
     row.status, row.kind_exempt = "blocked", True
     db.commit()
     out = triage.apply_decision(db, _d(target=_at(key), decision="accept"))
