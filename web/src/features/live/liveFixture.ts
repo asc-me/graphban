@@ -111,7 +111,7 @@ const CORE: LiveRoom = {
   board: board(
     [
       agent("CORE-A1", "builder-1", [
-        holding("CORE-103", "Cache the board read", "build", { prd: "CORE-P1" }),
+        holding("CORE-1030", "Cache the board read", "build", { bounces: 2, prd: "CORE-P1" }),
       ]),
       agent("CORE-A2", "builder-2", [
         holding("CORE-104", "Export the audit log", "review", { status: "review", prd: "CORE-P1" }),
@@ -146,7 +146,7 @@ const CORE: LiveRoom = {
     {
       held: [{
         drain: "drain-1", prd_id: "CORE-P1", reported: true, posted_at: SERVED_AT,
-        items: [{ item: "CORE-102", kind: "collision", detail: "held: shares files with CORE-103" }],
+        items: [{ item: "CORE-102", kind: "collision", detail: "held: shares files with CORE-1030" }],
       }],
     },
   ),
@@ -253,7 +253,7 @@ const FEED: LiveFeed = {
     },
     {
       id: 1, at: "2026-12-31T11:58:00Z", source: "observed", tool: "get_item_details",
-      target: "CORE-103", ok: true, write: false, agent_id: "CORE-A1", agent_label: "builder-1",
+      target: "CORE-1030", ok: true, write: false, agent_id: "CORE-A1", agent_label: "builder-1",
     },
   ],
 };
