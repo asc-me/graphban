@@ -67,6 +67,7 @@ export function stateWord(row: TriageFeedRow): string {
     case "collision": return "Collision";
     case "answered": return "Answered";
     case "prd_link": return "PRD link";
+    case "project_link": return "Project link";
     case "bug": return "Bug";
     default: return "Your step"; // feature / enhancement / feedback: the person's to triage
   }
@@ -107,7 +108,7 @@ export function matchesFilters(row: TriageFeedRow, f: TriageFilters): boolean {
       row.id, row.title, row.issue ?? "", row.next_step ?? "",
       row.kind === "blocker" ? row.reason : "",
       row.kind === "blocker" ? row.decision?.question ?? "" : "",
-      row.kind === "prd_link" ? row.reason : "",
+      row.kind === "prd_link" || row.kind === "project_link" ? row.reason : "",
     ].join(" ").toLowerCase();
     if (!hay.includes(q)) return false;
   }
@@ -238,6 +239,29 @@ export function actionsFor(
   if (row.kind === "answered") return [];
   // A PRD-link request is decided here by a person with write access to this project
   // (GRPH-2810); the server says who that is. The first decision is final, so there is no undo.
+  if (row.kind === "project_link") {
+    if (!row.can_decide) return [];
+    const pair = `${row.from.id} → ${row.to.id}`;
+    const noUndo: Undo = () => Promise.reject(new Error("a decision on a project link request is final"));
+    return [
+      {
+        key: "a", label: "Accept", primary: true,
+        confirm: `Link ${pair}? ${row.reason} This can't be undone from Triage.`,
+        run: async () => {
+          await api.answerProjectLink(row.id, true);
+          return { result: `Accepted — ${pair} linked`, undo: noUndo };
+        },
+      },
+      {
+        key: "d", label: "Decline",
+        confirm: `Decline the link ${pair}? The asker may ask again after 7 days. This can't be undone from Triage.`,
+        run: async () => {
+          await api.answerProjectLink(row.id, false);
+          return { result: `Declined the link ${pair}`, undo: noUndo };
+        },
+      },
+    ];
+  }
   if (row.kind === "prd_link") {
     if (!row.can_decide) return [];
     const pair = `${row.from.id} → ${row.to.id}`;

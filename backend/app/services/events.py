@@ -101,7 +101,8 @@ def record_project_link(db: Session, link, *, surface: str, project_ids,
     is absent from the target's Activity. `project_ids` is the caller's pair:
     dropping one side writes that side nothing. `surface` selects the actor —
     `mcp` with the key, `rest` with the user. Neither actor writes nothing.
-    `action` is `create_project_link` or `remove_project_link` (GRPH-2576); a
+    `action` is `create_project_link`, `request_project_link`, `accept_project_link`,
+    `decline_project_link` or `remove_project_link` (GRPH-2576, GRPH-3496); a
     removal uses the same both-ledgers path as a create.
     """
     meta = {
@@ -111,6 +112,11 @@ def record_project_link(db: Session, link, *, surface: str, project_ids,
         "created_by_key_id": link.created_by_key_id,
         "created_by_user_id": link.created_by_user_id,
     }
+    meta["consent"] = link.consent
+    if action in ("accept_project_link", "decline_project_link"):
+        meta["decided_by_user_id"] = link.decided_by_user_id
+    if action == "create_project_link" and link.agreed_by_user_id:
+        meta["agreed_by_user_id"] = link.agreed_by_user_id
     if action == "remove_project_link":
         meta["removed_by_agent_id"] = link.removed_by_agent_id
         meta["removed_by_key_id"] = link.removed_by_key_id

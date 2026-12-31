@@ -381,7 +381,7 @@ def documents_to_store(db: Session, project_id: str) -> list[tuple]:
         used.add(name.lower())
         out.append((doc, f"{REFERENCES_SUBDIR}/{name}.md"))
     owned = {link.id for link in db.scalars(select(ProjectLink).where(
-        ProjectLink.to_project_id == project_id, ProjectLink.removed_at.is_(None)))}
+        ProjectLink.to_project_id == project_id, ProjectLink.removed_at.is_(None), ProjectLink.consent == "live"))}
     for r in rows:
         if r.kind == doc_svc.CONTRACT and r.governing and r.set_id in owned:
             out.append((r, f"{CONTRACTS_SUBDIR}/{r.set_id}.md"))
