@@ -100,6 +100,8 @@ export interface Project {
   auto_extract: boolean;
   mcp_enabled: boolean;
   embed_model: string;
+  /** A benchmark run created this project (GRPH-3513). */
+  is_benchmark?: boolean;
   /** Normalized repository (`github.com/acme/app`); null = never set (GRPH-1365). */
   repo_url?: string | null;
   /** Every repository the project owns, normalized, `repo_url` first (GRPH-2689); [] = never set. */
@@ -153,6 +155,8 @@ export interface ProjectSummary {
   last_activity_at: string | null;
   /** Only present on an `include_archived` read; null is live (GRPH-1955). */
   archived_at?: string | null;
+  /** A benchmark run created this project (GRPH-3513). */
+  is_benchmark?: boolean;
 }
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
