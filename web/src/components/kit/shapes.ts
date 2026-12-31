@@ -15,6 +15,27 @@ export interface FaceShapeDef {
   label: string;
   /** SVG path data in a 20×20 viewBox. */
   path: string;
+  /** Where the left eye's corner sits, if the default spot would fall outside the shape. */
+  eyes?: EyeSpot;
+}
+
+/** The left eye's top-left corner in the 20×20 box; the right eye mirrors it. */
+export interface EyeSpot {
+  x: number;
+  y: number;
+}
+
+export const EYE_W = 3;
+export const EYE_H = 4.6;
+const DEFAULT_EYES: EyeSpot = { x: 5.4, y: 6.2 };
+/** The undeclared mark is a ring, so its eyes sit small inside the hole. */
+const UNDECLARED_EYES = { x: 7.6, y: 8.2, w: 1.4, h: 3 };
+
+/** The two eyes a face of this shape draws, as rectangles. */
+export function eyeRects(shape: string): { x: number; y: number; w: number; h: number }[] {
+  const def = (SHAPES as Record<string, FaceShapeDef>)[shape];
+  const e = def ? { ...(def.eyes ?? DEFAULT_EYES), w: EYE_W, h: EYE_H } : UNDECLARED_EYES;
+  return [e, { ...e, x: 20 - e.x - e.w }];
 }
 
 export const SHAPES = {
@@ -22,11 +43,12 @@ export const SHAPES = {
   circle: { label: "Circle", path: "M10 1a9 9 0 1 0 0 18a9 9 0 1 0 0-18z" },
   diamond: { label: "Diamond", path: "M10 0.5L19.5 10L10 19.5L0.5 10z" },
   hex: { label: "Hex", path: "M10 1L18 5.5v9L10 19L2 14.5v-9z" },
-  triangle: { label: "Triangle", path: "M10 1.5L19 18H1z" },
+  triangle: { label: "Triangle", path: "M10 1.5L19 18H1z", eyes: { x: 6.2, y: 10.8 } },
   pentagon: { label: "Pentagon", path: "M10 1L19 7.6L15.6 18H4.4L1 7.6z" },
   star: {
     label: "Star",
     path: "M10 1L12.4 7.3L19.1 7.6L13.9 11.9L15.6 18.4L10 14.7L4.4 18.4L6.1 11.9L0.9 7.6L7.6 7.3z",
+    eyes: { x: 6.2, y: 7.7 },
   },
 } satisfies Record<string, FaceShapeDef>;
 

@@ -897,13 +897,20 @@ def make_plan(
             "--drain takes its scopes from the drain record; it cannot be combined with "
             "--prd or --line. Install the drain with --drain alone, and add each PRD or line "
             "to it with add_to_drain")
-    missing = [flag for flag in _REQUIRED_ARGS if flag not in until_args]
+    # `until --on ruling-wanted --all-projects` drains no repository (GRPH-3434): the unit
+    # runs from the config directory and needs no clone.
+    repoless = "--all-projects" in until_args
+    missing = [] if repoless else [flag for flag in _REQUIRED_ARGS if flag not in until_args]
     if missing:
         raise Refused(
             f"{' and '.join(missing)} must be given: a unit has no working directory worth "
             "inheriting, so a service without an explicit repository would drain whatever "
             "the supervisor happened to start it in")
-    repo = _value_of(until_args, "--repo")
+    if repoless:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        repo = str(CONFIG_DIR)
+    else:
+        repo = _value_of(until_args, "--repo")
     if repo is None or not Path(repo).is_absolute():
         raise Refused(
             f"--repo must be an absolute path (got {repo!r}). A relative one is resolved "
@@ -919,10 +926,13 @@ def make_plan(
     root = root.resolve()
     until_args = install_args(until_args)
     binary = binary or _this_gbfleet()
-    try:
-        common = repo_root(root)
-    except Exception as exc:  # noqa: BLE001 — reported as a refusal, not a traceback
-        raise Refused(f"--repo {root} is not inside a git repository ({exc})") from exc
+    if repoless:
+        common = root
+    else:
+        try:
+            common = repo_root(root)
+        except Exception as exc:  # noqa: BLE001 — reported as a refusal, not a traceback
+            raise Refused(f"--repo {root} is not inside a git repository ({exc})") from exc
     clash = install_clash(name, kind, until_args)
     if clash:
         # Replacing it would drop the other project's unit AND its key file, silently.
@@ -1491,8 +1501,11 @@ def install(plan: Plan, api_key: str, *,
     # GRPH-2640. Before anything is written: a drain whose push credential is read-only
     # fails every new-branch spawn, and nothing said so. Reported, not refused — a
     # review-only drain needs no push — and printed now, then again as a warning.
-    pushable, push_line = push_check(plan.repo)
-    (report or _print_err)(push_line)
+    if "--all-projects" in plan.until_args:
+        pushable, push_line = None, ""  # no repository, nothing to push (GRPH-3434)
+    else:
+        pushable, push_line = push_check(plan.repo)
+        (report or _print_err)(push_line)
     # A borrowed credential is never written: the file belongs to the service that owns it,
     # and a second copy of the same key is what `--credential` exists to avoid (GRPH-2293).
     warnings = [] if plan.credential else write_env(plan, api_key)
