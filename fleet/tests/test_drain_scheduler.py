@@ -1236,3 +1236,115 @@ def test_the_experiment_leaves_the_seat_plan_and_report_shadow_only(shadow_repo)
     # Shadow work takes no seat and changes no decision the drain makes.
     assert scheduler.plan(clusters, SCOPES, live_n=0, max_workers=4, capacity=None) == planned
     assert len(planned.chosen) == 2
+
+
+# ---------------------------------------------------------------------------------------------
+# GRPH-3612: grouped full runs on signed-off PRs, shared-file trial, main moving, scope reads.
+# ---------------------------------------------------------------------------------------------
+
+
+def test_shared_file_prs_group_apart_when_they_merge_cleanly(git_repo):
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    one = _pr(repo, "pr/s1", {"shared.txt": "l1\nl2\nl3\nl4\nl5\nl6\nl7\n"})
+    two = _pr(repo, "pr/s2", {"other.txt": "o\n", "shared.txt": "l1\nl2\nl3\nl4\nl5\nl6\nl7\n"},
+              base=one)
+    ind1 = _pr(repo, "pr/i1", {"i1.txt": "x\n"}, base=base)
+    ind2 = _pr(repo, "pr/i2", {"i2.txt": "x\n"}, base=base)
+    rows = [_input("GRPH-1", ind1, ["i1.txt"]), _input("GRPH-2", ind2, ["i2.txt"]),
+            _input("GRPH-3", one, ["shared.txt"]), _input("GRPH-4", two, ["shared.txt"]),
+            _input("GRPH-5", "5" * 40, ["z.txt"])]
+    plan = scheduler.shadow_trial_plan(
+        rows, merges_cleanly=lambda heads: worktree.group_merges_cleanly(repo, base, heads))
+    assert [[m.item for m in g] for g in plan["groups"]] == [["GRPH-1", "GRPH-2"]]
+    assert [[m.item for m in g] for g in plan["shared_groups"]] == [["GRPH-3", "GRPH-4"]]
+    assert plan["ungrouped"] == {"GRPH-5": "no partner ready"}  # never waits for a partner
+
+
+def test_shared_file_prs_that_conflict_are_ungrouped_with_the_reason(git_repo):
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    a = _pr(repo, "pr/c1", {"c.txt": "one\n"}, base=base)
+    b = _pr(repo, "pr/c2", {"c.txt": "two\n"}, base=base)
+    rows = [_input("GRPH-1", a, ["c.txt"]), _input("GRPH-2", b, ["c.txt"])]
+    plan = scheduler.shadow_trial_plan(
+        rows, merges_cleanly=lambda heads: worktree.group_merges_cleanly(repo, base, heads))
+    assert plan["shared_groups"] == []
+    assert set(plan["ungrouped"].values()) == {"conflicts on a shared file"}
+    rep = scheduler.trial_report([], plan)
+    assert rep["ungrouped_count"] == 2
+    assert rep["ungrouped_reasons"] == {"conflicts on a shared file": 2}
+    assert rep["approves"] is False and rep["merges"] is False
+
+
+def test_main_moving_discards_a_group_and_is_counted(shadow_repo):
+    repo, base, heads = shadow_repo
+    pair = [_input("GRPH-1", heads["GRPH-1"], ["c.txt"]),
+            _input("GRPH-2", heads["GRPH-2"], ["d.txt"])]
+    calls = []
+    out = scheduler.evaluate_group(repo, base, pair,
+                                   verify=lambda c: calls.append(c) or True,
+                                   read_head=lambda i: heads[i], budget=3,
+                                   read_base=lambda: "9" * 40)
+    assert out["outcome"] == "stale" and out["moved"] == ["main"] and calls == []
+    rep = scheduler.trial_report([out], main_moved=1, cycles=4)
+    assert rep["main_moved"] == 1 and rep["main_moved_rate"] == 0.25
+
+
+def test_trial_report_separates_shared_groups_and_failure_rate(shadow_repo):
+    repo, base, heads = shadow_repo
+    good = scheduler.evaluate_group(
+        repo, base, [_input("GRPH-1", heads["GRPH-1"], ["c.txt"]),
+                     _input("GRPH-2", heads["GRPH-2"], ["d.txt"])],
+        verify=_verify(repo), read_head=lambda i: heads[i], budget=3,
+        read_base=lambda: base)
+    bad = scheduler.evaluate_group(
+        repo, base, [_input("GRPH-3", heads["GRPH-3"], ["a.txt"]),
+                     _input("GRPH-4", heads["GRPH-4"], ["b.txt"])],
+        verify=_verify(repo), read_head=lambda i: heads[i], budget=3)
+    assert good["outcome"] == "passed" and bad["attribution"] == {
+        "combination": ["GRPH-3", "GRPH-4"]}
+    rep = scheduler.trial_report([good, bad], shared=[["GRPH-3", "GRPH-4"]])
+    assert rep["independent"]["groups"] == 1 and rep["independent"]["failure_rate"] == 0.0
+    assert rep["shared_file"]["groups"] == 1 and rep["shared_file"]["failure_rate"] == 1.0
+    assert rep["shared_file"]["group_sizes"] == [2]
+    assert rep["satisfies_required_check"] is False and rep["attestation"] is None
+
+
+def test_the_trial_never_starts_while_a_required_check_waits():
+    ok = dict(free_runners=3, required_demand=0, max_runs=2)
+    assert scheduler.trial_may_start(required_waiting=False, **ok) == 2
+    assert scheduler.trial_may_start(required_waiting=True, **ok) == 0
+    assert scheduler.trial_may_start(required_waiting=None, **ok) == 0
+
+
+class _Planner:
+    def __init__(self, rows):
+        self.rows, self.calls = rows, []
+
+    def call(self, name, **kw):
+        self.calls.append((name, kw))
+        return {"results": self.rows}
+
+
+def _row(i, **kw):
+    return {"id": i, "status": "done", "reviewed_by": "r", "pr": 1, "branch": f"b{i}",
+            "prd_id": "P1", **kw}
+
+
+def test_scope_reads_only_signed_off_tasks_in_scope_with_one_call():
+    from gbfleet import until_merge as um
+    rows = [_row("A"), _row("B", prd_id="P2"), _row("C", reviewed_by=""),
+            _row("D", pr=None), _row("E", status="review"), _row("F", line_id="L"),
+            _row("A")]
+    p = _Planner(rows)
+    assert [r["id"] for r in um.signed_off_scope_rows(p, "P1", None)] == ["A", "F"]
+    assert len(p.calls) == 1
+    p = _Planner(rows)
+    assert [r["id"] for r in um.signed_off_scope_rows(p, None, "L")] == ["F"]
+    p = _Planner(rows)
+    got = um.signed_off_scope_rows(p, None, None, inside=lambda r: r["id"] in ("A", "B"))
+    assert [r["id"] for r in got] == ["A", "B"] and len(p.calls) == 1
+    p = _Planner(rows)  # rows the cycle already read cost no call
+    assert um.signed_off_scope_rows(p, "P1", None, rows=rows) and p.calls == []
+    assert um.signed_off_scope_rows(p, None, None) == [] and p.calls == []

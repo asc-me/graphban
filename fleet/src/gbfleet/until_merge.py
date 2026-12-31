@@ -3662,6 +3662,41 @@ def _in_wave_scope(row: dict, prd: str | None, line: str | None) -> bool:
     return False
 
 
+def signed_off_scope_rows(
+    planner: Graphban, prd: str | None, line: str | None,
+    *, inside: Callable[[dict], bool] | None = None, rows: list[dict] | None = None,
+) -> list[dict]:
+    """Signed-off items with an open pull request, in this drain's own scope (GRPH-3612).
+
+    `--prd` and `--line` read their own tasks; `--drain` passes `inside`, the combined scope of
+    its PRDs and lines, each task once. `rows` are rows the cycle already read and are reused
+    with no call. With none, ONE combined `search_items` read is made, never one per task. An
+    unscoped drain matches nothing."""
+    if not prd and not line and inside is None:
+        return []
+    in_scope = inside if inside is not None else (lambda r: _in_wave_scope(r, prd, line))
+    if rows is None:
+        got = planner.call("search_items", status="done", fields="full", limit=_BUILDER_CI_LIMIT)
+        rows = got.get("results") if isinstance(got, dict) else None
+        if not isinstance(rows, list):
+            raise ToolFailed("search_items", "error", "done listing carried no results list")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        item_id = str(row.get("id") or "")
+        if not item_id or item_id in seen or not in_scope(row):
+            continue
+        if str(row.get("status") or "") != "done" or not str(row.get("reviewed_by") or "").strip():
+            continue
+        if not row.get("pr") or not str(row.get("branch") or "").strip():
+            continue
+        seen.add(item_id)
+        out.append(row)
+    return out
+
+
 def _has_wait_tag(row: dict) -> bool:
     tags = row.get("tags") or []
     return any(str(t) in wait_mod.WAIT_TAGS for t in tags if t)
