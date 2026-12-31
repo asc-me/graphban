@@ -8,7 +8,7 @@ import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { useReducedMotion } from "@/components/kit/shapes";
 import { useConfig, useFleet, useLive, useLiveFeed, useLiveProjectFeed, useLiveRooms, useLiveRoomsAll, useMyAlerts } from "@/lib/queries";
-import { projectPath } from "@/lib/routes";
+import { projectPath, tagFromPath } from "@/lib/routes";
 import type { AlertRow, LiveBoard, LiveRoom } from "@/lib/types";
 
 import { AgentBoard } from "./AgentBoard";
@@ -133,6 +133,27 @@ export function LiveView() {
   const filterId = filter ?? activeId ?? "";
   const [hidden, setHidden] = React.useState<Set<string>>(loadHiddenRooms);
   React.useEffect(() => saveHiddenRooms(hidden), [hidden]);
+  // "Show all" clears `hidden` here and tells Rooms to drop a room opened alone. Without
+  // the epoch, that room stays the only one drawn (GRPH-3525).
+  const [showAllEpoch, setShowAllEpoch] = React.useState(0);
+  // A /p/:tag/live address names one project. Saved chip visibility must not keep that
+  // room off the page. Hiding it again after arrival still sticks: this runs when the
+  // address's project changes, not when the set does.
+  const routeTag = tagFromPath(pathname);
+  const routedId = routeTag
+    ? projects.find((p) => p.tag?.toLowerCase() === routeTag.toLowerCase())?.id ?? null
+    : null;
+  const openedRoute = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!routedId || openedRoute.current === routedId) return;
+    openedRoute.current = routedId;
+    setHidden((h) => {
+      if (!h.has(routedId)) return h;
+      const n = new Set(h);
+      n.delete(routedId);
+      return n;
+    });
+  }, [routedId]);
   // Benchmark projects are left out of the Show list and "All projects" until asked for
   // (GRPH-3525). A direct link to one still reads its room: that is the single-project path.
   const [showBenchmark, setShowBenchmark] = React.useState(false);
@@ -368,7 +389,10 @@ export function LiveView() {
                     return n;
                   })
                 }
-                onShowAll={() => setHidden(new Set())}
+                onShowAll={() => {
+                  setHidden(new Set());
+                  setShowAllEpoch((n) => n + 1);
+                }}
               />
               {failedProjects.length > 0 && (
                 <div
@@ -406,6 +430,7 @@ export function LiveView() {
                     projectTags={projectTags}
                     stale={staleRooms}
                     hidden={hidden}
+                    showAllEpoch={showAllEpoch}
                     onHide={(id) => setHidden((h) => new Set(h).add(id))}
                     onShow={(id) =>
                       setHidden((h) => {

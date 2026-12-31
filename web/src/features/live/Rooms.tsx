@@ -67,16 +67,26 @@ interface RoomsProps {
   stale?: Set<string>;
   onHide: (projectId: string) => void;
   onShow: (projectId: string) => void;
+  /** Bumped by "Show all". A room opened alone would stay the only one drawn after the
+   *  page clears `hidden`, so this epoch drops that solo and every room comes back. */
+  showAllEpoch: number;
   /** A ticket id clicked in a room: the side panel's stream filters to it (GRPH-2941). */
   onTicket?: (ticketId: string) => void;
 }
 
 /** Each project in the filter is a room card in a grid (GRPH-2937, GRPH-3518). Clicking a
  *  project name opens that room alone at full width with its queues; "All rooms" goes back. */
-export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, onShow, onTicket }: RoomsProps) {
+export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, onShow, showAllEpoch, onTicket }: RoomsProps) {
   const reduced = useReducedMotion();
   const moved = useMovedTickets(rooms);
   const [soloId, setSoloId] = React.useState<string | null>(null);
+  const [seenEpoch, setSeenEpoch] = React.useState(showAllEpoch);
+  // Adjust during render so the click that shows every room does not paint one more
+  // frame of the room that was open alone.
+  if (showAllEpoch !== seenEpoch) {
+    setSeenEpoch(showAllEpoch);
+    setSoloId(null);
+  }
   const shown = rooms.filter((r) => !hidden.has(r.project_id));
   const solo = soloId && shown.some((r) => r.project_id === soloId) ? soloId : null;
   const visible = solo ? shown.filter((r) => r.project_id === solo) : shown;

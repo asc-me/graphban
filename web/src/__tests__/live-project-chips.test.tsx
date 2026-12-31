@@ -184,6 +184,27 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
     expect(chips().getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("Show all brings every room back after one was opened alone", async () => {
+    renderLive();
+    await roomEl("Core");
+    await roomEl("Side");
+    fireEvent.click(chips().getByRole("button", { name: "Side" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Room Side" })).not.toBeInTheDocument());
+
+    const core = await roomEl("Core");
+    fireEvent.click(core.getByRole("button", { name: "Core" }));
+    expect(screen.getByRole("button", { name: "All rooms" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Room Side" })).not.toBeInTheDocument();
+
+    fireEvent.click(chips().getByRole("button", { name: "Show all" }));
+    await roomEl("Core");
+    await roomEl("Side");
+    expect(chips().getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "true");
+    expect(chips().getByRole("button", { name: "Core" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: "All rooms" })).not.toBeInTheDocument();
+    expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project")).sort()).toEqual(["core", "side"]);
+  });
+
   it("benchmark projects are not in the Show list by default and are listed once Show benchmark projects is on", async () => {
     renderLive();
     await roomEl("Core");
@@ -224,6 +245,26 @@ describe("Live project chips and Show list (GRPH-3525)", () => {
     await roomEl("Bench Lab");
     expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project"))).toEqual(["bench"]);
     expect(screen.getByLabelText("Show benchmark projects")).not.toBeChecked();
+  });
+
+  it("a direct link opens its room even when that room was saved as hidden", async () => {
+    window.localStorage.setItem("gb_live_hidden_rooms", JSON.stringify(["bench"]));
+    vi.mocked(api.liveRooms).mockImplementation(async (id?: string) => selfRooms(id ?? "bench"));
+    renderLive("/p/BNCH/live");
+    await roomEl("Bench Lab");
+    expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project"))).toEqual(["bench"]);
+    expect(chips().getByRole("button", { name: "Bench Lab" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Show benchmark projects")).not.toBeChecked();
+  });
+
+  it("hiding the room after that direct link still hides it", async () => {
+    window.localStorage.setItem("gb_live_hidden_rooms", JSON.stringify(["bench"]));
+    vi.mocked(api.liveRooms).mockImplementation(async (id?: string) => selfRooms(id ?? "bench"));
+    renderLive("/p/BNCH/live");
+    await roomEl("Bench Lab");
+    fireEvent.click(chips().getByRole("button", { name: "Bench Lab" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Room Bench Lab" })).not.toBeInTheDocument());
+    expect(chips().getByRole("button", { name: "Bench Lab" })).toHaveAttribute("aria-pressed", "false");
   });
 
   it("with benchmark projects hidden, a room linked to one shows its name as a clickable link", async () => {
