@@ -201,12 +201,17 @@ defaults to true when leaving `sync`.
 
 `share_details` (GRPH-3438) is one yes/no per synced project: may this box share
 host names, recommendations and arbiter status with the console? Off for every
-row, existing and new. Only a signed-in box admin changes it (an API key or a
-project owner who is not a box admin gets 403 and nothing changes); the change
-records `enabled_by` / `enabled_at`. It adds to full sync and never changes the
-sync level. `project_sync_lifecycle.details_may_go_out(mapping)` is the one test
+row, existing and new. Only a signed-in box admin changes it: a project owner
+who is not a box admin gets 403 (`sync.link_needs_box_admin`), an API key gets
+401, and nothing changes. A change writes the audit event
+`set_sync_share_details` (the admin, the time, and `{share_details, was}`) and
+records `enabled_by` / `enabled_at`. Saving the stored value again is not a
+change and writes neither. It adds to full sync and never changes the sync
+level. `project_sync_lifecycle.details_may_go_out(mapping)` is the one test
 senders call: true only when `share_details` is on AND `holders_on` is true.
 The project list returns `share_details` on every `local` and `mapping` row.
+`GET /api/sync/status` returns it on each project the viewer can read, so the
+owner who cannot change it still sees it.
 
 `cloud_project_id` (with `sync_level` `sync` or `digests`, never with
 `create_in_org`) maps this one project to an existing cloud project. No other

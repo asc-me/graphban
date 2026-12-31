@@ -336,10 +336,12 @@ def project_view(mapping: SyncProject | None) -> dict:
         return {"mapped": False, "cloud_project_id": None, "cloud_project_tag": None,
                 "last_push_at": None,
                 "last_push_result": None, "last_push_reason": None,
-                "held_by": None, "rate_limit": None}
+                "held_by": None, "rate_limit": None, "share_details": False}
     rate_limit = rate_limit_hold(mapping)
     return {"mapped": True, "cloud_project_id": mapping.cloud_project_id,
             "cloud_project_tag": mapping.cloud_project_tag or "",
             "last_push_at": mapping.last_push_at, "last_push_result": mapping.last_push_result,
             "last_push_reason": mapping.last_push_reason,
-            "held_by": "rate_limit" if rate_limit else None, "rate_limit": rate_limit}
+            "held_by": "rate_limit" if rate_limit else None, "rate_limit": rate_limit,
+            # GRPH-3438: read-only here, so a project owner who may not change it sees it.
+            "share_details": bool(mapping.share_details)}

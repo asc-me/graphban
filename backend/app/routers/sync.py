@@ -459,7 +459,6 @@ def _mapping_view(db: Session, local: list[dict] | None = None) -> list[dict]:
             # No default of false: a mapping this read did not measure is null.
             "backlog_full": extra.get("backlog_full"),
             "held_by": extra.get("held_by"),
-            "share_details": extra.get("share_details", False),
         })
     return out
 

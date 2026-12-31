@@ -327,6 +327,10 @@ def holders_on(mapping: SyncProject | None) -> bool:
             and mapping.reported_sync == EFFECTIVE_FULL)
 
 
+#: The audit ledger action a change of the sharing setting is recorded under.
+SHARE_DETAILS_ACTION = "set_sync_share_details"
+
+
 def details_may_go_out(mapping: SyncProject | None) -> bool:
     """May host names, recommendations and arbiter status go to the console (GRPH-3438)?
 
@@ -338,17 +342,30 @@ def details_may_go_out(mapping: SyncProject | None) -> bool:
 
 def set_share_details(db: Session, project_id: str, share: bool, *,
                       user: User, now: datetime | None = None) -> dict:
-    """Turn detail sharing on or off. Box admin; same audit columns as a level change.
-    The sync level is not touched."""
+    """Turn detail sharing on or off. Box admin. The sync level is not touched.
+
+    A change writes one audit event (``set_sync_share_details``, who and when) and the
+    same audit columns as a level change. Saving the stored value again is not a change:
+    it writes neither.
+    """
     _require_admin(db, user, "change detail sharing for")
     mapping = db.get(SyncProject, project_id)
     if mapping is None:
         raise ValueError("a local-only project has no detail sharing to set")
-    mapping.share_details = bool(share)
-    _audit(mapping, user, _now(now))
+    was, share = bool(mapping.share_details), bool(share)
+    if share != was:
+        mapping.share_details = share
+        _audit(mapping, user, _now(now))
     enabled_by, enabled_at = mapping.enabled_by, mapping.enabled_at
     db.commit()
-    return {"project_id": project_id, "share_details": mapping.share_details,
+    if share != was:
+        from app.services import events  # lazy: events reaches the outbox, which is below this
+
+        events.record_user(
+            db, user, action=SHARE_DETAILS_ACTION, target_type="project",
+            target_id=project_id, project_id=project_id,
+            meta={"share_details": share, "was": was})
+    return {"project_id": project_id, "share_details": share, "changed": share != was,
             "enabled_by": enabled_by, "enabled_at": enabled_at}
 
 

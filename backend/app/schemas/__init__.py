@@ -1461,6 +1461,9 @@ class SyncProjectState(BaseModel):
     # GRPH-2803: set when the console's rate limit has refused pushes 5 times in a row.
     held_by: str | None = None  # rate_limit
     rate_limit: dict | None = None  # {count, retry_after}
+    #: GRPH-3438: may this box share host names and recommendations for this project.
+    #: Read-only here; only a box admin changes it (``PUT /api/sync/projects/{id}``).
+    share_details: bool = False
 
 
 class ProjectSyncIn(BaseModel):
