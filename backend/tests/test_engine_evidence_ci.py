@@ -210,3 +210,29 @@ def test_and_pr_merge_requires_ci_even_with_local_receipts(db, mode, cooldown):
     mode("agent_and_pr")
     with pytest.raises(items_svc.PRCINotGreen):
         _merge(db, [_full("postgres"), _full("sqlite")])
+
+
+GREEN_OLD = "5" * 40
+RED_MID = "7" * 40
+NEWEST = "e" * 40
+
+
+def _note(sha):
+    return {"kind": "note", "detail": f"gbfleet: committed {sha[:12]} by GRPH-A1"}
+
+
+def _scans(commit):
+    return {"kind": "attestation", "adapter": "scan", "commit": commit,
+            "predicates": [{"name": "scans_clean", "passed": True, "detail": "scan"}]}
+
+
+@pytest.mark.parametrize("recorded", [GREEN_OLD, RED_MID, NEWEST, ""])
+def test_targeted_newer_push_with_only_an_older_green_is_refused(db, mode, recorded):
+    """GRPH-3553: no `suite_green` at the newest pushed head means no pass, whatever the column says."""
+    mode("agent_targeted")
+    item = _item(db, [_note(GREEN_OLD), _ci(GREEN_OLD), _note(RED_MID), _ci(RED_MID, passed=False),
+                      _note(NEWEST), _scans(NEWEST)])
+    item.head_commit = recorded
+    db.flush()
+    with pytest.raises(items_svc.EvidenceRequired):
+        items_svc.require_engine_evidence(db, item, [], head=None)
