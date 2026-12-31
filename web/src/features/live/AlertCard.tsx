@@ -66,7 +66,7 @@ export function AlertCard({
       )}
     >
       <header className="flex flex-wrap items-baseline gap-x-2 gap-y-[3px]">
-        <span className="font-mono text-[11px]">
+        <span className="font-mono text-small leading-normal">
           <span data-testid="alert-card-project" className={tone} title={projectTag ?? undefined}>
             {projectLabel}
           </span>
@@ -85,7 +85,7 @@ export function AlertCard({
       </header>
       <p
         data-testid="alert-card-question"
-        className="line-clamp-2 text-[12.5px] leading-[1.45] text-fg"
+        className="line-clamp-2 text-body leading-[1.45] text-fg"
       >
         {question}
       </p>
