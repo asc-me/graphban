@@ -497,6 +497,26 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "member; while it is off a ruling-wanted watcher starts no child (GRPH-3110).",
          "enforced", _src("app/routers/projects.py", "_arbiter_person"), "code",
          risk="standard"),
+    Rule("keys.arbiter_watcher_limited", "build",
+         "The arbiter watcher's key reaches only its four calls",
+         "The whole-server watcher's key (gb_wk_, no project, no expiry) reaches "
+         "/api/arbiter/questions, /starts, /tries and /watcher and nothing else: every other "
+         "route, /api/mcp included, and a path with no route is refused by name, and a route "
+         "added later is refused until it is named (GRPH-3426).",
+         "enforced", _src("app/security/authz.py", "refuse_arbiter_watcher"), "code",
+         risk="standard"),
+    Rule("settings.arbiter_key_person_only", "build",
+         "The arbiter watcher's key is made, listed and revoked by a signed-in person",
+         "POST, GET and DELETE /api/settings/arbiter/keys refuse an API key by name; nothing "
+         "changes (GRPH-3426).",
+         "enforced", _src("app/routers/settings.py", "_watcher_key_admin"), "code",
+         risk="standard"),
+    Rule("settings.arbiter_key_needs_box_admin", "build",
+         "The arbiter watcher's key is managed by a server admin",
+         "The same routes refuse a signed-in person who is not a server admin; nothing "
+         "changes (GRPH-3426).",
+         "enforced", _src("app/routers/settings.py", "_watcher_key_admin"), "code",
+         risk="standard"),
     Rule("settings.arbiter_person_only", "build",
          "The server's arbiter setting is changed by a signed-in person",
          "PUT /api/settings/arbiter refuses an API key by name; nothing changes (GRPH-3424).",
