@@ -505,9 +505,14 @@ function TypeMenu({ doc, block, index, total, editable, onChange }: {
       </label>
       {locked && <span data-testid="type-menu-locked">Locked. The type cannot change on a locked version.</span>}
       {!locked && !editable && <span>The type changes on the newest idea only.</span>}
-      <ul className="space-y-0.5" data-testid="type-menu-why">
-        {why.map(({ t, reason }) => <li key={t.value}>{reason}</li>)}
-      </ul>
+      {why.length > 0 && (
+        <details className="w-full" data-testid="type-menu-details">
+          <summary className="cursor-pointer select-none text-faint hover:text-fg-2">Why some types are unavailable</summary>
+          <ul className="mt-1 space-y-0.5" data-testid="type-menu-why">
+            {why.map(({ t, reason }) => <li key={t.value}>{reason}</li>)}
+          </ul>
+        </details>
+      )}
     </div>
   );
 }
@@ -864,6 +869,14 @@ export function ReferenceReaderView() {
   useOpenAtHeading(!!doc && tab === "preview");
   React.useEffect(() => { setMoves({}); setSaveErr(""); setDiagramTab(0); setDraftPane("preview"); }, [docId]);
   React.useEffect(() => { if (doc?.body) setDraftBody(doc.body); }, [doc?.id, doc?.body]);
+  // Choosing a tab (not opening the page) brings the drawing into view.
+  const scrollToDrawing = React.useRef(false);
+  function pickDiagram(i: number) { scrollToDrawing.current = i !== diagramTab; setDiagramTab(i); }
+  React.useEffect(() => {
+    if (!scrollToDrawing.current) return;
+    scrollToDrawing.current = false;
+    document.getElementById("diagram-tabpanel")?.scrollIntoView?.({ block: "start" });
+  }, [diagramTab]);
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
   const spec = doc?.kind === "system_spec";
@@ -1016,15 +1029,15 @@ export function ReferenceReaderView() {
       </div>
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
       {spec && doc.body_state === "stored" && doc.body && !canEditDraft && (
-        <DiagramTabs body={doc.body} current={shownTab} onSelect={setDiagramTab} />
+        <DiagramTabs body={doc.body} current={shownTab} onSelect={pickDiagram} />
       )}
       {spec && state === "idea" && doc.body_state === "stored" && (
         <IdeaActions doc={doc} projectId={activeId} canAct={canWrite === true && canSavePositions} />
       )}
-      {spec && doc.body_state === "stored" && doc.body && !canEditDraft && blocks.map((block, index, all) => (
-        <TypeMenu key={block.index} doc={doc} block={block} index={index} total={all.length}
+      {spec && doc.body_state === "stored" && doc.body && !canEditDraft && blocks[shownTab] && (
+        <TypeMenu key={blocks[shownTab].index} doc={doc} block={blocks[shownTab]} index={shownTab} total={blocks.length}
           editable={canSavePositions} onChange={saveType} />
-      ))}
+      )}
       <div className={cn("min-h-0 flex-1 overflow-y-auto p-5", tab === "preview" && canEditDraft && "flex flex-col")}>
         {tab === "preview" ? (
           canEditDraft ? (

@@ -642,7 +642,8 @@ describe("type menu (GRPH-3272)", () => {
     mocks.specDocument.mockResolvedValue(spec({ body }));
     mocks.putIdea.mockReturnValue(new Promise(() => {}));
     show("/prds/documents/DOC-S");
-    expect(await screen.findAllByTestId("type-menu")).toHaveLength(2);
+    expect(await screen.findAllByTestId("type-menu")).toHaveLength(1);
+    await userEvent.click(screen.getAllByRole("tab")[1]);
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "Diagram type 2" }), "logic-flow");
     await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
     const sent = mocks.putIdea.mock.calls[0][1].body as string;
@@ -671,6 +672,7 @@ describe("type menu (GRPH-3272)", () => {
     fireEvent.pointerDown(board.querySelector('[data-shape-id="n1"]')!, { clientX: 0, clientY: 0, pointerId: 1 });
     fireEvent.pointerMove(board.querySelector('[data-shape-id="n1"]')!, { clientX: 25, clientY: 4, pointerId: 1 });
     fireEvent.pointerUp(board.querySelector('[data-shape-id="n1"]')!, { clientX: 25, clientY: 4, pointerId: 1 });
+    await userEvent.click(screen.getAllByRole("tab")[0]);
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "Diagram type 1" }), "user-flow");
     await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
     const sent = mocks.putIdea.mock.calls[0][1].body as string;
@@ -1058,4 +1060,12 @@ describe("reading one spec (GRPH-3273)", () => {
     const states = (await screen.findAllByTestId("spec-history-state")).map((n) => n.textContent);
     expect(states).toEqual(expect.arrayContaining(["live", "superseded"]));
   }, 20000);
+});
+
+describe("typeRefusal article (GRPH-3579)", () => {
+  it("says an for er and a for flowchart", async () => {
+    const { typeRefusal } = await import("./diagramTypes");
+    expect(typeRefusal("user-flow", "er")).toContain("as an er diagram");
+    expect(typeRefusal("data-model", "flowchart")).toContain("as a flowchart diagram");
+  });
 });
