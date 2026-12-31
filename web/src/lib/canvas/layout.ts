@@ -52,59 +52,36 @@ const MARGIN = 24;
 /** Room in a gap between two columns before any line turns in it: across, and down. */
 const TURN_ROOM_X = 32;
 const TURN_ROOM_Y = 24;
-/** Rough width of one character: 12px in a box, 11px in a group title, 10px on a connection. */
+/** Rough width of one character: 12px in a box, 11px in a group title. */
 const BOX_CHAR_W = 7;
 const TITLE_CHAR_W = 6.5;
-/** Per-character estimate for a connection label (10px sans), used where text cannot be measured. */
-const LABEL_CHAR_W = 4.7;
-const NARROW = /[ijl.,:;'!|]/;
-const WIDE = /[mwMW@%]/;
-const measured = new Map<string, number>();
-let measurer: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null | undefined;
-
-function measureContext(): CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null {
-  if (measurer !== undefined) return measurer;
-  measurer = null;
-  try {
-    if (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent)) return measurer;
-    const canvas =
-      typeof OffscreenCanvas !== "undefined"
-        ? new OffscreenCanvas(1, 1)
-        : typeof document !== "undefined"
-          ? document.createElement("canvas")
-          : null;
-    const ctx = canvas?.getContext("2d") as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null | undefined;
-    if (ctx) {
-      const family =
-        typeof document !== "undefined"
-          ? getComputedStyle(document.documentElement).getPropertyValue("--font-sans").trim()
-          : "";
-      ctx.font = `10px ${family || "system-ui, sans-serif"}`;
-      measurer = ctx;
-    }
-  } catch {
-    measurer = null;
-  }
-  return measurer;
-}
-
 /**
- * How wide a connection label is drawn at 10px. Measured with a canvas where the
- * browser has one; otherwise estimated per character class, which tracks "ill"
- * and "WWW" far better than one width for every character.
+ * Advance widths of IBM Plex Sans Regular, in thousandths of the font size, as the
+ * browser measures them. A table, not a measurement: the layout runs before the web
+ * font has loaded, and the same text must give the same picture everywhere.
  */
+const LABEL_FONT_SIZE = 10;
+const ADVANCE: Record<string, number> = {};
+for (const [width, chars] of [
+  [236, " "], [242, "'"], [250, "ij"], [273, ",.l’‘"], [284, "!"], [292, ":;"], [314, "|"], [317, "[]"],
+  [326, "f·"], [335, "()"], [343, "{}"], [351, "t"], [367, "r"], [383, "/\\"], [399, "-"], [400, "I"],
+  [419, '"'], [450, "*"], [464, "z"], [475, "“”"], [477, "?"], [487, "s"], [492, "v"], [499, "y"], [501, "L"],
+  [503, "c"], [507, "x"], [510, "J"], [527, "k"], [528, "g"], [534, "a"], [549, "eé"], [559, "F"], [560, "o"],
+  [565, "_"], [568, "hnu"], [572, "T"], [580, "Zbdpq"], [581, "S"], [583, "E"], [588, "–"], [593, "Y"], [598, "$"],
+  [600, "+0123456789<=>^`~×"], [606, "P"], [609, "V"], [613, "X"], [621, "C"], [634, "K"], [640, "R"], [641, "A"],
+  [653, "B"], [671, "D"], [678, "U"], [694, "&"], [695, "G"], [707, "HN"], [708, "OQ"], [713, "#"], [768, "w"],
+  [780, "—"], [803, "…"], [812, "M"], [873, "m"], [891, "@W"], [927, "%"],
+] as [number, string][]) {
+  for (const ch of chars) ADVANCE[ch] = width;
+}
+/** A character outside the table: wide enough that its background still covers it. */
+const UNKNOWN_ADVANCE = 1000;
+
+/** How wide a connection label is drawn. */
 export function labelTextWidth(text: string): number {
-  const hit = measured.get(text);
-  if (hit !== undefined) return hit;
-  const ctx = measureContext();
-  let width = 0;
-  if (ctx) width = Math.ceil(ctx.measureText(text).width);
-  if (!width) {
-    for (const ch of text) width += NARROW.test(ch) ? 3 : ch === " " ? 3.4 : WIDE.test(ch) ? 8 : /[A-Z0-9]/.test(ch) ? 6.4 : LABEL_CHAR_W;
-    width = Math.ceil(width);
-  }
-  measured.set(text, width);
-  return width;
+  let units = 0;
+  for (const ch of text) units += ADVANCE[ch] ?? UNKNOWN_ADVANCE;
+  return Math.ceil((units * LABEL_FONT_SIZE) / 100) / 10;
 }
 
 function sizeOf(box: VisibleBox, degree: number): { w: number; h: number } {
@@ -505,19 +482,21 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
   let height = Math.max(180, packed.h + MARGIN * 2);
 
   const lanes = scene.boxes.filter((box) => box.parent === null && box.kind === "group" && box.lane && !box.closed);
+  const titleOf = (group: VisibleBox): LaidBox => ({
+    id: group.id,
+    x: boxes[group.id].x,
+    y: boxes[group.id].y,
+    w: Math.min(boxes[group.id].w, group.label.length * TITLE_CHAR_W + 20),
+    h: TITLE,
+  });
   const routed = routeConnections(
     boxes,
     scene.connections,
     (index) => labelTextWidth(scene.connections[index].label),
     {
       open: new Set(lanes.map((lane) => lane.id)),
-      titles: lanes.map((lane) => ({
-        id: lane.id,
-        x: boxes[lane.id].x,
-        y: boxes[lane.id].y,
-        w: Math.min(boxes[lane.id].w, lane.label.length * TITLE_CHAR_W + 20),
-        h: TITLE,
-      })),
+      titles: lanes.map(titleOf),
+      groupTitles: scene.boxes.filter((box) => box.kind === "group" && !box.closed && boxes[box.id]).map(titleOf),
     },
   );
   width = Math.max(width, routed.width + MARGIN);

@@ -176,6 +176,8 @@ export interface Lanes {
   open: ReadonlySet<string>;
   /** The title of each open frame, by the frame's id. */
   titles: readonly LaidBox[];
+  /** The title of every open group, lane or not: a line may cross one, a label may not cover it. */
+  groupTitles?: readonly LaidBox[];
 }
 
 const NO_LANES: Lanes = { open: new Set(), titles: [] };
@@ -428,6 +430,10 @@ function shifted(rect: LabelRect, dx: number, dy: number): LabelRect {
 
 /** How far a label keeps from a line that is not its own, when there is room. */
 const LABEL_CLEAR = 3;
+/** Half the size of an arrowhead's box around the end of its line. */
+const ARROW = 8;
+/** What hiding a bend or an arrowhead costs, in units of hidden line length. */
+const MARK_COST = 200;
 const CELL = 64;
 
 /** Rectangles filed by the grid cells they cover, so a lookup reads only its neighbors. */
@@ -450,6 +456,10 @@ class Grid<T extends LabelRect> {
     }
   }
 
+  remove(item: T): void {
+    for (const key of this.keys(item)) this.cells.set(key, (this.cells.get(key) ?? []).filter((one) => one !== item));
+  }
+
   some(rect: LabelRect, test: (item: T) => boolean): boolean {
     return this.keys(rect).some((key) => (this.cells.get(key) ?? []).some(test));
   }
@@ -457,6 +467,8 @@ class Grid<T extends LabelRect> {
 
 /** The area one stretch of a line covers, and which connection it belongs to. */
 type Stroke = LabelRect & { index: number };
+/** The `index` of a stroke that is a group's border, not a connection. */
+const GROUP_BORDER = -1;
 
 type Anchor = "start" | "middle" | "end";
 
@@ -489,7 +501,8 @@ function placesOn(points: Point[], base: LabelRect, width: number): Place[] {
     const steep = isSteep(seg);
     const lo = steep ? Math.min(seg.y1, seg.y2) : Math.min(seg.x1, seg.x2);
     const hi = steep ? Math.max(seg.y1, seg.y2) : Math.max(seg.x1, seg.x2);
-    const step = Math.max(TRACK / 2, (hi - lo) / 40);
+    // Two labels fit one above the other beside a short line only at the right heights.
+    const step = hi - lo < 10 * TRACK ? TRACK / 4 : Math.max(TRACK / 2, (hi - lo) / 40);
     for (let at = lo; at <= hi; at += step) {
       if (steep) {
         add(seg.x1 - 6, at + 3, "end", false);
@@ -507,9 +520,12 @@ function placesOn(points: Point[], base: LabelRect, width: number): Place[] {
 /**
  * Keep label backgrounds off each other, off the lines of other connections and
  * off the boxes they would run up against. Labels are placed in text order, each
- * beside its own line. Where no such place is free, a label that collides with
- * another slides along its line, then steps across it, nearest place first. Open
- * group frames are not obstacles — a label inside a frame is where it belongs.
+ * beside its own line. Where no such place is clear, it takes the
+ * place on its own line that hides the least of other lines: a label away from its line
+ * says nothing about which connection it names. When labels already placed fill the whole
+ * line, one of them moves along its own line to make room. Only when none can does the
+ * label step off. Open group frames are not obstacles — a label inside a
+ * frame is where it belongs — but their borders count as lines and their titles as boxes.
  */
 function separateLabels(
   routes: (RoutedLine | null)[],
@@ -519,15 +535,13 @@ function separateLabels(
 ): void {
   const all = Object.values(boxes);
   const blockers = new Grid<LabelRect>();
-  for (const box of [...all.filter((box) => !all.some((other) => other.id !== box.id && contains(box, other))), ...lanes.titles]) {
+  for (const box of [...all.filter((box) => !all.some((other) => other.id !== box.id && contains(box, other))), ...(lanes.groupTitles ?? lanes.titles)]) {
     blockers.add({ x: box.x - 2, y: box.y - 2, w: box.w + 4, h: box.h + 4 });
   }
   const lines = new Grid<Stroke>();
-  // A group's border is a line a label must not lie along, and its title is text a
-  // label must not cover. Open groups are still not obstacles to a label inside them.
+  // A group's border is a line a label must not lie along. Its title is among the blockers.
   for (const group of all.filter((box) => all.some((other) => other.id !== box.id && contains(box, other)))) {
-    blockers.add({ x: group.x + 6, y: group.y + 2, w: Math.min(group.w - 12, 140), h: 18 });
-    const edge = (x: number, y: number, w: number, h: number) => lines.add({ x, y, w, h, index: -1 });
+    const edge = (x: number, y: number, w: number, h: number) => lines.add({ x, y, w, h, index: GROUP_BORDER });
     edge(group.x, group.y, group.w, 0);
     edge(group.x, group.y + group.h, group.w, 0);
     edge(group.x, group.y, 0, group.h);
@@ -545,23 +559,89 @@ function separateLabels(
     }
   });
   const placed = new Grid<LabelRect>();
+  const standing = new Map<number, LabelRect>();
+  const put = (index: number, place: Pick<Place, "labelX" | "labelY" | "labelAnchor">): void => {
+    const route = routes[index]!;
+    const before = standing.get(index);
+    if (before) placed.remove(before);
+    route.labelX = place.labelX;
+    route.labelY = place.labelY;
+    route.labelAnchor = place.labelAnchor;
+    const rect = labelRect(route, labelWidth(index));
+    standing.set(index, rect);
+    placed.add(rect);
+  };
   const free = (rect: LabelRect, against: Grid<LabelRect>): boolean =>
     !against.some(rect, (other) => rectsOverlap(rect, other));
   const offLines = (rect: LabelRect, index: number, gap: number): boolean => {
     const wide = { x: rect.x - gap, y: rect.y - gap, w: rect.w + 2 * gap, h: rect.h + 2 * gap };
     return !lines.some(wide, (line) => line.index !== index && rectsOverlap(wide, line));
   };
-  // Line length another connection or a group border has under a label's background.
-  const covered = (rect: LabelRect, index: number): number => {
-    let total = 0;
+  // Bends and arrowheads carry the direction of a line: hiding one costs more than hiding
+  // a straight stretch as long as a label.
+  const marks = new Grid<LabelRect>();
+  const ownBends: LabelRect[][] = routes.map((route) => {
+    if (!route) return [];
+    const bends = route.points.slice(1, -1).map((p) => ({ x: p.x - 1, y: p.y - 1, w: 2, h: 2 }));
+    const tip = route.points[route.points.length - 1];
+    const arrow = { x: tip.x - ARROW, y: tip.y - ARROW, w: 2 * ARROW, h: 2 * ARROW };
+    for (const mark of [...bends, arrow]) marks.add(mark);
+    return bends;
+  });
+  // How much a background here would hide: the length of other lines and group borders under
+  // it, and the bends and arrowheads.
+  const hidden = (rect: LabelRect, index: number): number => {
+    // A long line is filed under several grid cells; count it once.
+    const under = new Set<Stroke>();
     lines.some(rect, (line) => {
-      if (line.index !== index) {
-        total += Math.max(0, Math.min(rect.x + rect.w, line.x + line.w) - Math.max(rect.x, line.x)) +
-          Math.max(0, Math.min(rect.y + rect.h, line.y + line.h) - Math.max(rect.y, line.y));
-      }
+      if (line.index !== index && rectsOverlap(rect, line)) under.add(line);
       return false;
     });
+    const seen = new Set<LabelRect>();
+    marks.some(rect, (mark) => {
+      if (rectsOverlap(rect, mark)) seen.add(mark);
+      return false;
+    });
+    let total = seen.size * MARK_COST;
+    for (const line of under) {
+      const length =
+        Math.min(rect.x + rect.w, line.x + line.w) - Math.max(rect.x, line.x) +
+        Math.min(rect.y + rect.h, line.y + line.h) - Math.max(rect.y, line.y);
+      // A break in a group's border reads as a gap in the group: worse than a line crossed.
+      total += line.index === GROUP_BORDER ? 2 * length : length;
+    }
     return total;
+  };
+  /** Move one label along its own line so this one fits on its line too. False when none can. */
+  const makeRoom = (index: number, places: Place[]): boolean => {
+    const width = labelWidth(index);
+    const open = places
+      .map((place) => ({ place, rect: labelRect(place, width) }))
+      .filter(({ rect }) => free(rect, blockers));
+    let best: { cost: number; place: Place; other: number; moved: Place } | undefined;
+    for (const [other, stood] of standing) {
+      // Only this label may be in the way.
+      const mine = open.filter(
+        ({ rect }) => rectsOverlap(rect, stood) && !placed.some(rect, (one) => one !== stood && rectsOverlap(rect, one)),
+      );
+      if (mine.length === 0) continue;
+      const otherWidth = labelWidth(other);
+      const theirs = placesOn(routes[other]!.points, stood, otherWidth)
+        .map((place) => ({ place, rect: labelRect(place, otherWidth) }))
+        .filter(({ rect }) => free(rect, blockers) && !placed.some(rect, (one) => one !== stood && rectsOverlap(rect, one)))
+        .map((one) => ({ ...one, cost: hidden(one.rect, other) + one.place.cost }));
+      for (const { place, rect } of mine) {
+        const cost = hidden(rect, index) + place.cost;
+        for (const their of theirs) {
+          if (best && cost + their.cost >= best.cost) continue;
+          if (!rectsOverlap(rect, their.rect)) best = { cost: cost + their.cost, place, other, moved: their.place };
+        }
+      }
+    }
+    if (!best) return false;
+    put(best.other, best.moved);
+    put(index, best.place);
+    return true;
   };
   routes.forEach((route, index) => {
     if (!route) return;
@@ -569,21 +649,38 @@ function separateLabels(
     if (width <= 0) return;
     const base = labelRect(route, width);
     const clear = (rect: LabelRect, gap: number): boolean =>
-      free(rect, placed) && free(rect, blockers) && offLines(rect, index, gap);
+      free(rect, placed) &&
+      free(rect, blockers) &&
+      offLines(rect, index, gap) &&
+      !ownBends[index].some((bend) => rectsOverlap(rect, bend));
     if (clear(base, LABEL_CLEAR)) {
-      placed.add(base);
+      put(index, route);
       return;
     }
     const places = placesOn(route.points, base, width);
     for (const gap of [LABEL_CLEAR, 0]) {
       const place = places.find((p) => clear(labelRect(p, width), gap));
       if (!place) continue;
-      route.labelX = place.labelX;
-      route.labelY = place.labelY;
-      route.labelAnchor = place.labelAnchor;
-      placed.add(labelRect(place, width));
+      put(index, place);
       return;
     }
+    // No clear place: the place on its own line that hides the least, nearest first on a tie.
+    let least: Place | undefined;
+    let leastHidden = Infinity;
+    for (const place of places) {
+      const rect = labelRect(place, width);
+      if (!free(rect, placed) || !free(rect, blockers)) continue;
+      const cost = hidden(rect, index);
+      if (cost < leastHidden) {
+        least = place;
+        leastHidden = cost;
+      }
+    }
+    if (least) {
+      put(index, least);
+      return;
+    }
+    if (makeRoom(index, places)) return;
     const seg = labelSegment(route.points);
     const steep = seg ? isSteep(seg) : false;
     const along = Math.max(TRACK, width / 2 + LABEL_PAD_X + 1);
@@ -607,30 +704,29 @@ function separateLabels(
     // Nearest place first, so a label stays beside its line; a slide along the
     // line wins a tie with a step across it.
     candidates.sort((p, q) => p.dist - q.dist || Number(q.slide) - Number(p.slide));
-    // Crowded diagram: step up the page as well, so a label always has a place
-    // clear of every label already placed (two labels over each other cannot be read).
-    for (let k = 7; k <= 60; k++) candidates.push({ rect: shifted(base, 0, -k * TRACK), dist: k * TRACK, slide: false });
-    // Among places clear of other labels, take the one hiding the least line
-    // (nearest first on a tie); a box under the label is the lesser evil.
+    // Among places clear of other labels, take the one hiding the least and nearest its line:
+    // a unit further away counts like a unit hidden. A box under the label is the lesser evil: two labels over each other cannot be read.
     let chosen: LabelRect | undefined;
     let best = Infinity;
-    for (const { rect } of candidates) {
+    for (const { rect, dist } of candidates) {
       if (!free(rect, placed)) continue;
-      const cost = covered(rect, index) + (free(rect, blockers) ? 0 : 1e6);
+      const cost = hidden(rect, index) + dist + (free(rect, blockers) ? 0 : 1e6);
       if (cost < best) {
         best = cost;
         chosen = rect;
       }
-      if (cost === 0) break;
     }
-    for (let k = 61; k <= 500 && !chosen; k++) {
+    // Every place near the line is taken: step up the page until one is free.
+    for (let k = 7; k <= 500 && !chosen; k++) {
       const rect = shifted(base, 0, -k * TRACK);
       if (free(rect, placed)) chosen = rect;
     }
     chosen ??= base;
-    route.labelX += chosen.x - base.x;
-    route.labelY += chosen.y - base.y;
-    placed.add(chosen);
+    put(index, {
+      labelX: route.labelX + chosen.x - base.x,
+      labelY: route.labelY + chosen.y - base.y,
+      labelAnchor: route.labelAnchor,
+    });
   });
 }
 

@@ -9,6 +9,7 @@ import {
   flowIds,
   groupsAround,
   labelRect,
+  type LabelRect,
   layoutScene,
   numbersOnDrawn,
   outlineOf,
@@ -462,6 +463,17 @@ function BoxShape({
   );
 }
 
+/** How strongly the Show filter colours an open group, and how faint a dimmed part is drawn. */
+const TINT = 0.18;
+const DIMMED = 0.28;
+
+/** One layer of what is painted behind a label. No fill is the canvas panel itself. */
+interface GroundLayer {
+  rect: LabelRect;
+  fill?: string;
+  opacity: number;
+}
+
 export function DiagramCanvas({
   source,
   compareWith,
@@ -783,20 +795,31 @@ export function DiagramCanvas({
   // SVG paints in document order. A path drawn after a label paints over it, so a later
   // connection strikes through an earlier label when each connection draws its own line,
   // background and text together. Every line is painted first; labels come after, as one layer.
-  // A tinted open group paints its colour over the panel; a label inside it takes the
-  // innermost group's tint so its background matches what is behind it.
-  const tintAt = (rect: { x: number; y: number; w: number; h: number }): string | null => {
-    const cx = rect.x + rect.w / 2;
-    const cy = rect.y + rect.h / 2;
-    let best: { area: number; word: string | null } | null = null;
+  // A label's background is painted from the same layers as the ground it stands on: the
+  // panel, then each open group in the order the frames are painted, cut to the part of the
+  // label inside that group. A label across a group's border matches on both sides of it.
+  const groundAt = (rect: LabelRect): GroundLayer[] => {
+    let layers: GroundLayer[] = [{ rect, opacity: 1 }];
     for (const box of scene.boxes) {
       if (box.kind !== "group" || box.closed) continue;
       const laid = layout.boxes[box.id];
-      if (!laid || cx < laid.x || cx > laid.x + laid.w || cy < laid.y || cy > laid.y + laid.h) continue;
-      const area = laid.w * laid.h;
-      if (!best || area < best.area) best = { area, word: showWord(box.id) };
+      if (!laid) continue;
+      const x = Math.max(rect.x, laid.x);
+      const y = Math.max(rect.y, laid.y);
+      const w = Math.min(rect.x + rect.w, laid.x + laid.w) - x;
+      const h = Math.min(rect.y + rect.h, laid.y + laid.h) - y;
+      if (w <= 0 || h <= 0) continue;
+      const word = showWord(box.id);
+      const layer: GroundLayer = {
+        rect: { x, y, w, h },
+        fill: word ? colorOf(word) : "var(--color-surface)",
+        opacity: (word ? TINT : 1) * (dimmed(box.id) ? DIMMED : 1),
+      };
+      // Compared with room for rounding: the width comes back from a subtraction.
+      const hidesAll = layer.opacity === 1 && w > rect.w - 0.01 && h > rect.h - 0.01;
+      layers = hidesAll ? [layer] : [...layers, layer];
     }
-    return best?.word ? colorOf(best.word) : null;
+    return layers;
   };
   const drawnConnections = layout.connections.map((edge, i) => {
     const fromBox = diagram.boxes[edge.from];
@@ -816,7 +839,7 @@ export function DiagramCanvas({
         representative(diagram, step.to, closed) === edge.to,
     );
     const labelBox = edge.label ? labelRect(edge, edge.labelW) : null;
-    return { edge, i, d, faded, onStep, labelBox, tint: labelBox ? tintAt(labelBox) : null };
+    return { edge, i, d, faded, onStep, labelBox, ground: labelBox ? groundAt(labelBox) : [] };
   });
 
   return (
@@ -1142,7 +1165,7 @@ export function DiagramCanvas({
                   data-dimmed={faded ? "true" : undefined}
                   data-selected={selected === box.id ? "true" : undefined}
                   data-focused={kb.focusId === box.id ? "true" : undefined}
-                  opacity={faded ? 0.28 : 1}
+                  opacity={faded ? DIMMED : 1}
                 >
                   <rect
                     x={laid.x}
@@ -1153,7 +1176,7 @@ export function DiagramCanvas({
                     className="fill-surface stroke-diagram-outline"
                     // A style, not the attribute: the fill class would win over an attribute.
                     style={word ? { fill: colorOf(word) } : undefined}
-                    fillOpacity={word ? 0.18 : undefined}
+                    fillOpacity={word ? TINT : undefined}
                   />
                   <text
                     x={laid.x + 10}
@@ -1192,12 +1215,12 @@ export function DiagramCanvas({
                 className="stroke-fg-2"
                 strokeWidth={1.5}
                 markerEnd={`url(#${markerId})`}
-                opacity={faded ? 0.28 : undefined}
+                opacity={faded ? DIMMED : undefined}
               />
             ))}
           </g>
           <g data-canvas-labels="">
-            {drawnConnections.map(({ edge, i, faded, onStep, labelBox, tint }) => (
+            {drawnConnections.map(({ edge, i, faded, onStep, labelBox, ground }) => (
               <g
                 key={`${i}:${edge.from}->${edge.to}`}
                 data-canvas-connection=""
@@ -1206,34 +1229,31 @@ export function DiagramCanvas({
                 data-joined={edge.joined}
                 data-dimmed={faded ? "true" : undefined}
                 data-flow-step={onStep ? String(step!.number) : undefined}
-                opacity={faded ? 0.28 : 1}
+                opacity={faded ? DIMMED : 1}
               >
                 {edge.label && labelBox ? (
                   <>
-                    <rect
-                      x={labelBox.x}
-                      y={labelBox.y}
-                      width={labelBox.w}
-                      height={labelBox.h}
-                      rx={2}
-                      className="fill-surface-2"
-                      data-label-background=""
-                    />
-                    {tint ? (
+                    {ground.map((layer, k) => (
                       <rect
-                        x={labelBox.x}
-                        y={labelBox.y}
-                        width={labelBox.w}
-                        height={labelBox.h}
-                        rx={2}
-                        style={{ fill: tint }}
-                        fillOpacity={0.18}
-                        data-label-tint=""
+                        key={k}
+                        x={layer.rect.x}
+                        y={layer.rect.y}
+                        width={layer.rect.w}
+                        height={layer.rect.h}
+                        // Soft edges would mix the layers into a colour that is in neither.
+                        shapeRendering="crispEdges"
+                        className="fill-surface-2"
+                        style={layer.fill ? { fill: layer.fill } : undefined}
+                        fillOpacity={layer.opacity === 1 ? undefined : layer.opacity}
+                        data-label-background={k === 0 ? "" : undefined}
+                        data-label-tint={k > 0 ? "" : undefined}
                       />
-                    ) : null}
+                    ))}
                     <text
                       x={edge.labelX}
                       y={edge.labelY}
+                      // The layout adds up letter widths, so letters are drawn at those widths.
+                      style={{ fontKerning: "none", fontVariantLigatures: "none" }}
                       textAnchor={edge.labelAnchor}
                       fontSize={10}
                       className="fill-muted font-sans"
@@ -1302,7 +1322,7 @@ export function DiagramCanvas({
                   data-current-step={onCurrent ? "true" : undefined}
                   data-selected={selected === box.id ? "true" : undefined}
                   data-focused={kb.focusId === box.id ? "true" : undefined}
-                  opacity={faded ? 0.28 : 1}
+                  opacity={faded ? DIMMED : 1}
                   style={{ cursor: "pointer" }}
                   onClick={(event) => {
                     event.stopPropagation();

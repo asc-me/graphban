@@ -399,29 +399,39 @@ describe("GRPH-3244 same text, same picture", () => {
 });
 
 describe("GRPH-3580 crowded label fallback", () => {
-  it("puts a label that has no clear place where it covers the least line", () => {
-    // One short connection with several parallel lines crossing everything around it.
+  it("takes the place on its own line that hides the least of the lines crossing it", () => {
+    // One flat labeled line. Tall lines cross all of it, close together on the left and
+    // further apart on the right, so every place hides some and the right hides fewest.
     const boxes: Record<string, LaidBox> = {
-      a: { id: "a", x: 0, y: 0, w: 60, h: 40 },
-      b: { id: "b", x: 300, y: 0, w: 60, h: 40 },
+      a: { id: "a", x: 0, y: 200, w: 60, h: 40 },
+      b: { id: "b", x: 520, y: 200, w: 60, h: 40 },
     };
-    const routed = routeConnections(
-      boxes,
-      [
-        { from: "a", to: "b" },
-        { from: "a", to: "b" },
-        { from: "a", to: "b" },
-      ],
-      () => 120,
+    const connections = [{ from: "a", to: "b" }];
+    const at = [90, 102, 114, 126, 138, 150, 162, 174, 186, 198, 210, 222, 234, 270, 306, 342, 378, 414, 450, 486];
+    at.forEach((x, k) => {
+      boxes[`t${k}`] = { id: `t${k}`, x: x - 4, y: 0, w: 8, h: 20 };
+      boxes[`u${k}`] = { id: `u${k}`, x: x - 4, y: 420, w: 8, h: 20 };
+      connections.push({ from: `t${k}`, to: `u${k}` });
+    });
+    const WIDTH = 80;
+    const { routes } = routeConnections(boxes, connections, (index) => (index === 0 ? WIDTH : 0));
+    const own = routes[0]!;
+    const crossing = routes.slice(1).flatMap((route) =>
+      route!.points.slice(1).map((b, k) => [route!.points[k], b] as const),
     );
-    const rects = routed.routes.map((route) => (route ? labelRect(route, 120) : null));
-    // No two labels over each other.
-    for (let i = 0; i < rects.length; i++)
-      for (let j = i + 1; j < rects.length; j++)
-        expect(rectsOverlapForTest(rects[i]!, rects[j]!)).toBe(false);
+    const hides = (rect: LabelRect) =>
+      crossing.reduce((sum, [a, b]) => {
+        const w = Math.min(rect.x + rect.w, Math.max(a.x, b.x)) - Math.max(rect.x, Math.min(a.x, b.x));
+        const h = Math.min(rect.y + rect.h, Math.max(a.y, b.y)) - Math.max(rect.y, Math.min(a.y, b.y));
+        return w <= 0 && h <= 0 ? sum : w < 0 || h < 0 ? sum : sum + w + h;
+      }, 0);
+    const chosen = labelRect(own, WIDTH);
+    const y = own.points[0].y;
+    const everywhere: number[] = [];
+    for (let x = 60; x + WIDTH <= 520; x++) everywhere.push(hides(labelRect({ labelX: x + WIDTH / 2, labelY: y - 6, labelAnchor: "middle" }, WIDTH)));
+    expect(Math.min(...everywhere), "no place is clear").toBeGreaterThan(0);
+    expect(Math.max(...everywhere), "some places are worse").toBeGreaterThan(Math.min(...everywhere));
+    expect(hides(chosen)).toBe(Math.min(...everywhere));
+    expect(Math.abs(chosen.y + chosen.h / 2 - y), "beside its own line").toBeLessThan(20);
   });
 });
-
-function rectsOverlapForTest(p: LabelRect, q: LabelRect): boolean {
-  return p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h;
-}
