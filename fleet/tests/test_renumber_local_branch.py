@@ -40,6 +40,10 @@ def test_rework_after_a_bounce_is_pushed_to_the_same_branch(tmp_path):
     repo, reviewed = _second_pr(tmp_path)
     sha = _renumber(repo, reviewed)
 
+    # `resume_bounced` merges in its own git call, so the identity must live in the repo config
+    # (a CI runner has no global one).
+    _git(repo, "config", "user.email", "t@example.invalid")
+    _git(repo, "config", "user.name", "t")
     tree = tmp_path / "bounced"
     resumed = wt_mod.resume_bounced(repo, tree, _BRANCH, "origin/main")
     assert resumed.branch == _BRANCH
