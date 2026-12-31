@@ -3,7 +3,9 @@
 The fleet half is `fleet/tests/test_exit_before_ci.py`.
 
 Sabotage: drop the `ci_wait_open` line in `_is_claimable` or in `requeue_offline_items` and
-the first test fails.
+the first test fails. Put the deadline check ahead of the passing flag in `ci_wait_open` and
+the green-across-the-deadline test fails on both paths. Drop the holder comparison there and
+the one-claim test fails.
 """
 from __future__ import annotations
 
@@ -44,6 +46,55 @@ def test_the_wait_outlives_the_lease(db):
     assert item.status == "in_progress" and item.claimed_by == "GRPH-A3581"
 
 
+def test_a_green_head_keeps_its_hold_across_the_deadline(db):
+    """The drain was down across the deadline and CI passed meanwhile. The first sweep after
+    that must not offer finished, green work to a second builder: the limit is for a head
+    CI never reports. Both paths, the claim and the sweep."""
+    item = _exited(db, [_note(int(time.time()) - 1), _ci(NEW, passed=True)])
+
+    assert items_svc.ci_wait_open(item) is True
+    assert items_svc.ci_wait_end_reason(item) == ""
+    assert items_svc._is_claimable(item, _cutoff()) is False
+    assert fleet_svc.requeue_offline_items(db, project_id="core") == []
+    db.refresh(item)
+    assert item.status == "in_progress" and item.claimed_by == "GRPH-A3581"
+    assert not (item.bounce_reason or "") and _handbacks(item) == []
+
+
+def test_a_green_wait_is_one_claims_and_does_not_pin_a_later_builder(db):
+    """Green holds with no deadline, so it must not outlive the claim it was written for.
+
+    A second builder that lapses on an item whose old head once passed is requeued as any
+    lapsed claim is, with no CI sentence: its lapse is not that wait's ending."""
+    green = [_note(int(time.time()) + 3600), _ci(NEW, passed=True)]
+    other = _hold(db, green, who="GRPH-A2")
+    assert items_svc.ci_wait_open(other) is False
+    assert items_svc.ci_wait_end_reason(other) == ""
+
+    # The same agent again, after the item went to review and came back, or was handed back.
+    # `review_sequence` is the server's own stamp on a review transition; `update_item`
+    # drops it from a client's evidence, so the row is written as the server writes it.
+    bounced = {"kind": "note", "detail": "GRPH-R1 requested changes.", "review_sequence": 2,
+               "review_invalidated": True}
+    handback = {"kind": "note", "detail": "RELEASED (GRPH-A3581): starting over"}
+    for after in (bounced, handback):
+        again = _then(db, _hold(db, green, who="GRPH-A3581"), after)
+        assert items_svc.ci_wait_open(again) is False, after
+
+    item = _then(db, _exited(db, green), bounced)
+    assert items_svc._is_claimable(item, _cutoff()) is True
+    assert fleet_svc.requeue_offline_items(db, project_id="core") == [item.id]
+    db.refresh(item)
+    assert item.status == "next" and not (item.bounce_reason or "")
+
+
+def _then(db, item, row: dict):
+    item.evidence = [*(item.evidence or []), row]
+    db.commit()
+    db.refresh(item)
+    return item
+
+
 def _handbacks(item) -> list[str]:
     return [str(e.get("detail") or "") for e in (item.evidence or [])
             if isinstance(e, dict) and str(e.get("detail") or "").startswith("RELEASED")]
@@ -51,8 +102,10 @@ def _handbacks(item) -> list[str]:
 
 def test_red_ci_or_the_limit_ends_the_wait(db):
     later = int(time.time()) + 3600
-    assert items_svc.ci_wait_open(_hold(db, [_note(later), _ci(NEW, passed=True)]))
-    assert not items_svc.ci_wait_open(_hold(db, [_note(later), _ci(NEW, passed=False)]))
+    assert items_svc.ci_wait_open(
+        _hold(db, [_note(later), _ci(NEW, passed=True)], who="GRPH-A3581"))
+    assert not items_svc.ci_wait_open(
+        _hold(db, [_note(later), _ci(NEW, passed=False)], who="GRPH-A3581"))
 
     item = _exited(db, [_note(int(time.time()) - 1)])
     assert items_svc._is_claimable(item, _cutoff()) is True

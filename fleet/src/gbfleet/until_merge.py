@@ -535,7 +535,10 @@ def _adopt_ci_waits(planner: Graphban, exited: dict[str, dict], *, prd: str | No
     for row in (got.get("results") or []) if isinstance(got, dict) else []:
         if line and row.get("line_id") != line:
             continue
-        if row.get("status") == "in_progress" and ci_wait(row):
+        wait = ci_wait(row) if row.get("status") == "in_progress" else None
+        # Only the claim the note names. A builder who took the item since is at work, and
+        # adopting its row would hand an old green head to review under it.
+        if wait and str(row.get("claimed_by") or "") == wait["holder"]:
             exited.setdefault(str(row["id"]), {"child": "from an earlier run",
                                                "branch": str(row.get("branch") or "")})
 

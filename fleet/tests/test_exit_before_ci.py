@@ -4,23 +4,31 @@ The server half (the claim outlives the lease) is `backend/tests/test_exit_befor
 
 Sabotage: drop the `_wait_for_ci` call in `_exit_to_review` — the reap releases the item and
 the first test fails. Drop `_adopt_ci_waits` in `_loop` — a restarted drain never moves the
-green item to review.
+green item to review. Drop the holder comparison in `_adopt_ci_waits` and a row another
+builder holds is adopted.
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
+
 import gbfleet.supervisor as sup
 from gbfleet import until_merge
-from gbfleet.client import Graphban
-from gbfleet.until import run
+from gbfleet.client import ALLOWED_TOOLS, Graphban
+from gbfleet.cli import make_launch_factory
+from gbfleet.until import PLANNER_TOOLS, run
 
 from tests.test_merge_after_sign_off import _server
-from tests.test_supervisor import _factory
+from tests.test_supervisor import KEY, _factory
+from tests.test_until import _mcp
+
+from conftest import telemetry_ack  # noqa: E402
 
 HEAD = "deadbeefcafe1234"
 MIGRATION = "backend/alembic/versions/x.py"
@@ -197,3 +205,197 @@ def test_a_restarted_drain_waits_then_moves_the_green_item_without_a_second_buil
     moved = [a for t, a in calls if t == "update_item" and a.get("status") == "review"]
     assert moved and head[:12] in moved[0]["evidence"][0]["detail"]
     assert not [t for t, _ in calls if t in ("delegate", "release_item")]
+
+
+def test_a_restart_adopts_only_the_wait_of_the_claim_it_names():
+    """A builder who took the item since is at work. Its row is not an exited child's:
+    adopting it would hand the old green head to review under a live builder."""
+    note = _note(HEAD, int(time.time()) + 600, holder="GRPH-A1")
+    rows = [_row(id="GRPH-1", evidence=[note]),
+            _row(id="GRPH-2", claimed_by="GRPH-A2", evidence=[note, _ci(HEAD, True)]),
+            _row(id="GRPH-3", evidence=[])]
+    planner = MagicMock(spec=Graphban)
+    planner.call = MagicMock(return_value={"results": rows})
+    exited: dict = {}
+
+    until_merge._adopt_ci_waits(planner, exited)
+
+    assert list(exited) == ["GRPH-1"]
+
+
+# ---- one child, through the whole thing --------------------------------------------------
+
+UNREGISTERED = "(seat not registered yet)"
+LEASE_TICKS = 3   # polls after the child is gone before its claim counts as lapsed
+CI_TICKS = 12     # polls after the child is gone before CI answers: four leases later
+
+
+def _ledger_server(workspace: Path, items: dict, state: dict):
+    """A mock Graphban that keeps a ledger and sweeps lapsed claims as the server does.
+
+    The sweep runs on every roster read once the child's lease has lapsed. It requeues an
+    `in_progress` item whose holder is gone unless the item's CI wait is open, by the rule
+    `items.ci_wait_open` holds on the server (`backend/tests/test_exit_before_ci_claim.py`
+    pins that rule on both engines). An item back in `next` is offered in a cluster again,
+    which is how the second builder used to be started.
+    """
+    def wait_open(row: dict) -> bool:
+        wait = sup.ci_wait(row)
+        if not wait or wait["holder"] != row.get("claimed_by"):
+            return False
+        flags = [p["passed"] for e in row["evidence"] if e.get("kind") == "attestation"
+                 and e.get("commit") == wait["head"] for p in e["predicates"]]
+        if True in flags:
+            return True
+        return not flags and time.time() < wait["until"]
+
+    def sweep() -> None:
+        if state["gone_at"] is None or state["ticks"] - state["gone_at"] < LEASE_TICKS:
+            return
+        state["swept_at"].append(state["ticks"])
+        for row in items.values():
+            if row["status"] == "in_progress" and not wait_open(row):
+                row.update(status="next", claimed_by="")
+                state["requeued"].append(row["id"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ack = telemetry_ack(request)
+        if ack is not None:
+            return ack
+        body = json.loads(request.content)
+        tool = body["params"]["name"]
+        args = body["params"].get("arguments") or {}
+        rid = body["id"]
+        state["calls"].append((tool, args))
+        row = items.get(args.get("id"))
+        if tool == "register_agent":
+            return _mcp({"agent_id": "GRPH-P1", "active_role": "planner",
+                         "eligible_roles": ["planner"], "tools_off_limits": []}, rid)
+        if tool == "get_item_details":
+            return _mcp({**row, "brief": {"lane": {"value": "backend"},
+                                          "tier": {"value": "cheap"}, "text": "seed"}}, rid)
+        if tool == "update_item":
+            row["evidence"].extend(args.get("evidence") or [])
+            if args.get("status"):
+                row.update(status=args["status"], claimed_by="")
+            return _mcp({"id": row["id"], "status": row["status"]}, rid)
+        if tool == "release_item":
+            row.update(status="next", claimed_by="")
+            return _mcp({"id": row["id"], "status": "next"}, rid)
+        if tool == "delegate":
+            # A bound seat: registering on it claims the item. Who registered is known on
+            # the next roster read, when the child's worktree is there.
+            row.update(status="in_progress", claimed_by=UNREGISTERED)
+            return _mcp({"delegation_id": "d1", "state": "open", "brief": {},
+                         "enrolment_code": "WORKER-BOUND1" if args.get("seat") else None}, rid)
+        if tool == "collision_clusters":
+            rows = [{"items": [r["id"]]} for r in items.values() if r["status"] == "next"]
+            return _mcp({"clusters": rows, "total": len(rows)}, rid)
+        if tool == "search_items":
+            wanted = args.get("status")
+            return _mcp({"results": [dict(r) for r in items.values()
+                                     if wanted and r["status"] == wanted]}, rid)
+        if tool == "propose_allocation":
+            return _mcp({"workers": 1, "reviewers": 0, "mapping": [], "rationale": "fixture"},
+                        rid)
+        if tool == "mint_enrolment":
+            return _mcp({"enrolment_code": "WORKER-MINTED", "role": "worker", "seat_id": "s1"},
+                        rid)
+        if tool == "retire_wave":
+            return _mcp({"seats_revoked": 0, "agents": 0}, rid)
+        sweep()
+        trees = sorted(p for p in workspace.glob("*") if p.is_dir() and p.name != "logs")
+        for i, p in enumerate(trees):
+            if p.name not in state["trees"] and p.name != "shim":
+                state["trees"].append(p.name)
+                for r in items.values():
+                    if r["claimed_by"] == UNREGISTERED:
+                        r["claimed_by"] = f"GRPH-A{i + 1}"
+        return _mcp({"agents": [
+            {"id": f"GRPH-A{i + 1}", "worktree": str(p), "state": "idle", "enrolled": True,
+             "enrolment_id": f"seat-{i + 1}",
+             "holdings": [{"id": r["id"], "status": "in_progress"} for r in items.values()
+                          if r["status"] == "in_progress"
+                          and r["claimed_by"] == f"GRPH-A{i + 1}"]}
+            for i, p in enumerate(trees)]}, rid)
+
+    transport = httpx.MockTransport(handler)
+    return (Graphban("http://gb.invalid", KEY, allowed=PLANNER_TOOLS, transport=transport),
+            Graphban("http://gb.invalid", KEY, allowed=ALLOWED_TOOLS, transport=transport))
+
+
+def test_a_builder_that_exits_0_before_ci_is_not_started_again_while_ci_outlasts_its_lease(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """The acceptance in one run: a child commits and exits 0, CI answers four leases
+    later, the claim lapses in between, and no second child is started.
+
+    Nothing is prewritten. The drain delegates the item, the child commits and exits, the
+    reap writes the wait note, the mock server sweeps the lapsed claim on every roster read,
+    and CI turns green long after. The item must go to review once, with one delegation.
+    """
+    script = tmp_path / "commits_then_exits.py"
+    script.write_text(
+        "import pathlib, subprocess\n"
+        "pathlib.Path('feature.py').write_text('print(1)\\n', encoding='utf-8')\n"
+        "subprocess.run(['git', 'add', 'feature.py'], check=True)\n"
+        "subprocess.run(['git', 'commit', '-qm', 'GRPH-1: the work'], check=True)\n",
+        encoding="utf-8")
+    items = {"GRPH-1": {"id": "GRPH-1", "status": "next", "claimed_by": "", "branch": "",
+                        "touchpoints": [MIGRATION], "evidence": []}}
+    seen = {"ticks": 0, "gone_at": None, "requeued": [], "calls": [], "trees": [],
+            "swept_at": []}
+    events: list = []
+    real_emit = sup.observe.emit
+    monkeypatch.setattr(sup.observe, "emit",
+                        lambda event, **kw: (events.append((event, kw)), real_emit(event, **kw))[1])
+    monkeypatch.setattr(sup.propose_mod, "ci_green", lambda *a: False)  # CI has not answered
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("pending", "", ""))
+    real_release = sup._release_held_items
+
+    def release(wave, child, client, **kw):  # the reap: the child is gone from here on
+        if seen["gone_at"] is None:
+            seen["gone_at"] = seen["ticks"]
+        return real_release(wave, child, client, **kw)
+
+    monkeypatch.setattr(sup, "_release_held_items", release)
+
+    started = time.monotonic()
+
+    def sleep(_poll):
+        seen["ticks"] += 1
+        gone = seen["gone_at"]
+        if gone is None:  # the child is still running: wall clock, not polls, bounds this
+            assert time.monotonic() - started < 120, "the child was never reaped"
+            return
+        assert seen["ticks"] - gone < 200, "the drain never settled the item"
+        row = items["GRPH-1"]
+        if seen["ticks"] == gone + CI_TICKS:
+            wait = sup.ci_wait(row)
+            if wait:
+                row["evidence"] += [{"kind": "url", "url": URL, "detail": "draft PR"},
+                                    _ci(wait["head"], True)]
+
+    workspace = tmp_path / "ws"
+    planner, supervisor = _ledger_server(workspace, items, seen)
+    factory = make_launch_factory("fake", [str(scripts["python"]), str(script)])
+
+    result = run(git_repo, factory, planner, supervisor, api_key="k",
+                 server="http://gb.invalid", adapter="fake", state=state, workspace=workspace,
+                 poll=0, sleep=sleep, empty_ticks=1)
+
+    calls = seen["calls"]
+    assert seen["gone_at"] is not None, "the child was never reaped"
+    assert seen["ticks"] >= seen["gone_at"] + CI_TICKS > seen["gone_at"] + LEASE_TICKS
+    lapsed = seen["gone_at"] + LEASE_TICKS
+    assert [t for t in seen["swept_at"] if lapsed <= t < seen["gone_at"] + CI_TICKS], (
+        "no sweep ran between the lapse and CI's answer, so nothing was put to the test")
+    assert seen["requeued"] == [], "the lapsed claim was requeued while CI was out"
+    assert len([1 for t, _ in calls if t == "delegate"]) == 1, "a second child was started"
+    assert len(result.wave.spawned) == 1
+    assert not [a for t, a in calls if t == "release_item"]
+    waits = [kw for event, kw in events if event == "ci_wait"]
+    assert [w["item"] for w in waits] == ["GRPH-1"]
+    moved = [a for t, a in calls if t == "update_item" and a.get("status") == "review"]
+    assert len(moved) == 1 and waits[0]["commit"][:12] in moved[0]["evidence"][0]["detail"]
+    assert items["GRPH-1"]["status"] == "review"

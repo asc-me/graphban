@@ -6806,7 +6806,9 @@ def requeue_offline_items(db: Session, *, project_id: str | None = None,
         # builder waiting on CI is not here, and `_is_claimable` keeps their item.
         # An offline holder is released even while that wait is open: a dead builder
         # whose CI never reports must not pin the item past the lease.
-        # GRPH-3581. An exited builder's finished push waits for CI, up to the note's limit.
+        # GRPH-3581. An exited builder's finished push waits for CI. The note's limit is for
+        # a head CI never reports: a head that passed is kept past it, for the drain to move
+        # to review, also when the drain was down across the deadline.
         # A red suite, or a deadline with no verdict, ends that wait. The release carries
         # the failing job or the timeout: `fleet_status` often sweeps before the drain
         # settles the exited child, and a release with no reason hands the item back blank.

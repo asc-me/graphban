@@ -2437,12 +2437,19 @@ def _pushed_after_green(evidence, pushed: str, recorded: str) -> bool:
 #: GRPH-3581. Written by the fleet supervisor (`gbfleet.supervisor.CI_WAIT_MARKER`) when a
 #: child exited before CI answered for its push.
 CI_WAIT_MARKER = "gbfleet: waiting on CI for head "
-_CI_WAIT_RE = re.compile(re.escape(CI_WAIT_MARKER) + r"([0-9a-f]{7,40}) until (\d+),")
+_CI_WAIT_RE = re.compile(
+    re.escape(CI_WAIT_MARKER) + r"([0-9a-f]{7,40}) until (\d+), held by (\S+?)[;.]")
 
 
-def _ci_wait_fields(item) -> tuple[str, int, list]:
-    """`(head, until, suite_green flags)` of the newest CI-wait note. `head` is "" when none."""
-    head, until = "", 0
+def _ci_wait_fields(item) -> tuple[str, int, list, str]:
+    """`(head, until, suite_green flags, holder)` of the newest CI-wait note. `head` is ""
+    when there is none, or when the item has left that wait since.
+
+    A wait belongs to one claim. A handback (`RELEASED`) or a review transition written
+    after the note ends it: whoever holds the item next is building, not waiting. Without
+    that, a head that passed would keep a later builder's lapsed claim for good.
+    """
+    head, until, holder = "", 0, ""
     evidence = getattr(item, "evidence", None)
     bases = cut_from_commits(evidence)
     for e in evidence or []:
@@ -2451,8 +2458,11 @@ def _ci_wait_fields(item) -> tuple[str, int, list]:
         detail = str(e.get("detail") or "")
         got = _CI_WAIT_RE.search(detail)
         if got:
-            head, until = got.group(1), int(got.group(2))
+            head, until, holder = got.group(1), int(got.group(2)), got.group(3)
         elif head:
+            if "review_sequence" in e or detail.startswith("RELEASED ("):
+                head, until, holder = "", 0, ""
+                continue
             sha = _detail_push_sha(detail)
             if sha and not any(same_commit(sha, base) for base in bases):
                 head = sha
@@ -2462,7 +2472,7 @@ def _ci_wait_fields(item) -> tuple[str, int, list]:
                  if same_commit(str(a.get("commit") or ""), head)
                  for q in a.get("predicates") or []
                  if isinstance(q, dict) and q.get("name") == CI_PREDICATE]
-    return head, until, flags
+    return head, until, flags, holder
 
 
 def _failed_suite_detail(evidence, head: str) -> str:
@@ -2480,13 +2490,22 @@ def _failed_suite_detail(evidence, head: str) -> str:
 def ci_wait_open(item, now: datetime | None = None) -> bool:
     """Whether an exited builder's item is still held for CI, lease or no lease.
 
-    Open until the note's deadline unless `suite_green` FAILED at the waited head, which
-    offers it for rework. A pass keeps it: the drain moves it to review.
+    Only for the claim the note names: an item somebody else holds now is not in this wait.
+
+    - `suite_green` passed at the waited head: held, also past the note's deadline. The
+      drain moves it to review, and a drain that was down across the deadline must still
+      find it. Requeueing it starts a second builder on finished, green work.
+    - `suite_green` failed there: not held. It is offered for rework.
+    - No verdict: held until the deadline. The limit is for a head CI never reports.
     """
-    head, until, flags = _ci_wait_fields(item)
-    if not head or (now or datetime.now(timezone.utc)).timestamp() >= until:
+    head, until, flags, holder = _ci_wait_fields(item)
+    if not head or holder != str(getattr(item, "claimed_by", None) or ""):
         return False
-    return not flags or True in flags
+    if True in flags:
+        return True
+    if flags:
+        return False
+    return (now or datetime.now(timezone.utc)).timestamp() < until
 
 
 def ci_wait_end_reason(item, now: datetime | None = None) -> str:
@@ -2496,9 +2515,10 @@ def ci_wait_end_reason(item, now: datetime | None = None) -> str:
     A pass is "": the drain moves it to review, and a deadline must not call that a timeout.
     The sentence is what `requeue_offline_items` passes to `release_item`, and what the
     drain passes when it settles the child first — the same words on both paths (GRPH-3581).
+    "" as well when another agent holds the item now: its lapse is not this wait's ending.
     """
-    head, until, flags = _ci_wait_fields(item)
-    if not head:
+    head, until, flags, holder = _ci_wait_fields(item)
+    if not head or str(getattr(item, "claimed_by", None) or "") not in ("", holder):
         return ""
     passed = True in flags
     failed = any(flag is False for flag in flags)
