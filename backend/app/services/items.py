@@ -6379,6 +6379,10 @@ def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[lis
         return [], False
     if not shared or not dependent.branch or blocker.branch:
         return [], True
+    # A branch whose newest recorded build outcome is `nothing` holds no file; one with work,
+    # or with no outcome recorded, still does (GRPH-3548).
+    if _last_build_outcome(dependent.evidence) == "nothing":
+        return [], True
     # A touchpoint names a file, a directory (`dir/`) or a symbol (`file::name`), and the code
     # map holds files and symbols (GRPH-2973). A directory is on the base when anything under
     # it is; a symbol when its file is. An exact `IN` read reported every directory missing.
