@@ -48,6 +48,8 @@ services:
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-0}
       # Seconds a worker has to answer the supervisor's ping before it is replaced (GRPH-3495).
       WORKER_HEALTHCHECK_TIMEOUT_SECONDS: ${WORKER_HEALTHCHECK_TIMEOUT_SECONDS:-15}
+      # Days a browser sign-in lasts from the day it started, 1 to 365 (GRPH-P167).
+      BROWSER_SESSION_MAX_DAYS: ${BROWSER_SESSION_MAX_DAYS:-90}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me-in-production-0123456789abcdef}
       # One proxy in front (Caddy), so the rate limiter reads one hop from the RIGHT of
       # X-Forwarded-For — what Caddy actually observed, rather than the client-supplied
