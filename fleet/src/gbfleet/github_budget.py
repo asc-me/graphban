@@ -403,6 +403,9 @@ def _as_gh(row: dict) -> dict:
         "isDraft": row.get("draft") if "draft" in row else row.get("isDraft"),
         "mergeCommit": {"oid": merge_sha} if merge_sha else row.get("mergeCommit"),
     }
+    if isinstance(row.get("labels"), list):  # GRPH-3488: names only, as `gh pr list` prints
+        shaped["labels"] = [{"name": x.get("name")} if isinstance(x, dict) else {"name": x}
+                            for x in row["labels"]]
     return shaped
 
 

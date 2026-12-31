@@ -258,3 +258,95 @@ def test_open_pr_logs_when_a_task_cannot_be_read(wire, tmp_path, capsys):
     assert "T-1" in got.labels_note and "could not be read" in got.labels_note
     assert fake.adds() == []
     assert "T-1" in capsys.readouterr().out
+
+
+# --- GRPH-3488: labels follow the task on open pull requests ---------------------------
+
+
+class _Client:
+    allowed = frozenset({"get_item_details", "get_prd"})
+
+    def __init__(self, tasks):
+        self.tasks = tasks
+
+    def call(self, tool, **kw):
+        if tool == "get_prd":
+            return {"title": "T"}
+        if kw["id"] not in self.tasks:
+            raise RuntimeError("not found")
+        return dict(self.tasks[kw["id"]])
+
+
+def _runner(existing=(), fail_add=""):
+    calls: list[list[str]] = []
+
+    def run(*a):
+        calls.append(list(a))
+        line = " ".join(a)
+        if "labels?per_page" in line:
+            return subprocess.CompletedProcess(a, 0, "".join(f"{n}\n" for n in existing), "")
+        if fail_add and "/issues/5/labels" in line and "POST" in line and "labels[]" in line:
+            return subprocess.CompletedProcess(a, 1, "", fail_add)
+        return subprocess.CompletedProcess(a, 0, "{}", "")
+    return run, calls
+
+
+def _row(labels, title="GRPH-1: x", body=""):
+    return {"number": 5, "url": "u5", "title": title, "body": body,
+            "labels": [{"name": n} for n in labels]}
+
+
+T1 = {"id": "GRPH-1", "kind": "fix", "prd_id": "GRPH-P9", "area": "web"}
+
+
+def test_unchanged_labels_make_no_github_call():
+    run, calls = _runner()
+    notes = pr_labels.reconcile(run, _Client({"GRPH-1": T1}),
+                                [_row(["type: fix", "GRPH-P9", "area: web", "bug"])])
+    assert notes == [] and calls == []
+
+
+def test_changed_task_swaps_labels_and_leaves_others():
+    run, calls = _runner(existing=["type: fix", "GRPH-P9", "area: web", "type: feature"])
+    task = {**T1, "kind": "feature"}
+    pr_labels.reconcile(run, _Client({"GRPH-1": task}),
+                        [_row(["type: fix", "GRPH-P9", "area: web", "bug", "OTHER-P1"])])
+    deletes = [c for c in calls if "DELETE" in c]
+    assert [c[-1].rsplit("/", 1)[1] for c in deletes] == ["type%3A%20fix"]
+    adds = [a for c in calls if "POST" in c for a in c if a.startswith("labels[]=")]
+    assert adds == ["labels[]=type: feature"]
+    assert not any("bug" in " ".join(c) or "OTHER-P1" in " ".join(c) for c in calls)
+
+
+def test_person_pr_labelled_when_it_names_a_task_else_untouched():
+    run, calls = _runner()
+    c = _Client({"GRPH-1": T1})
+    pr_labels.reconcile(run, c, [_row([], title="mine", body="closes GRPH-1")])
+    assert any("labels[]=type: fix" in " ".join(x) for x in calls)
+    run2, calls2 = _runner()
+    assert pr_labels.reconcile(run2, c, [_row([], title="nothing", body="")]) == []
+    assert pr_labels.reconcile(run2, c, [_row([], title="OTHER-7 thing")]) == []
+    assert calls2 == []
+
+
+def test_refused_label_is_retried_and_named_each_pass():
+    c = _Client({"GRPH-1": T1})
+    for _ in range(2):
+        run, calls = _runner(fail_add="HTTP 403")
+        notes = pr_labels.reconcile(run, c, [_row([])])
+        assert notes and "type: fix" in notes[0] and "HTTP 403" in notes[0]
+        assert any("POST" in x and "labels[]=type: fix" in " ".join(x) for x in calls)
+
+
+def test_row_without_label_list_is_left_alone():
+    run, calls = _runner()
+    row = {"number": 5, "url": "u", "title": "GRPH-1", "body": ""}
+    assert pr_labels.reconcile(run, _Client({"GRPH-1": T1}), [row]) == [] and calls == []
+
+
+def test_label_pass_never_raises(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("nope")
+    monkeypatch.setattr(supervisor.propose_mod, "open_prs", boom)
+    monkeypatch.setattr(supervisor, "_label_pass_at", None)
+    supervisor._keep_pr_labels([], _Client({}))

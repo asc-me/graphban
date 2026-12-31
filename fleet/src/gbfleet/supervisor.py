@@ -3227,6 +3227,7 @@ def watch_tick(
     # that exits during this tick is still the reap's.
     _propose_on_push(wave, children, client, base_branch=base_branch)
     _report_exits(children, client, wave)
+    _keep_pr_labels(children, client)
     # GRPH-1530. Each drain pass, not a separate command: a blocker that names
     # only done items is cleared here, and one that names a person or a decision
     # is left. A client that cannot write skips the read.
@@ -3236,6 +3237,43 @@ def watch_tick(
         observe.emit("blocker_clear_failed", detail=str(exc))
     if persist is not None:
         persist()
+
+
+#: GRPH-3488. Seconds between label passes: the open listing is one conditional GET.
+LABEL_PASS_S = 60.0
+_label_pass_at: float | None = None
+
+
+def _keep_pr_labels(children: Sequence[Child], client: Graphban | None) -> None:
+    """Make the labels on open pull requests follow their tasks (GRPH-3488).
+
+    Reads the open listing once per `LABEL_PASS_S` (a 304 costs no quota), and calls GitHub
+    again only for a pull request whose labels differ. Reported in the drain log, never fatal:
+    nothing here can delay proposing, reviewing or merging.
+    """
+    global _label_pass_at
+    if client is None:
+        return
+    now = time.monotonic()
+    if _label_pass_at is not None and now - _label_pass_at < LABEL_PASS_S:
+        return
+    _label_pass_at = now
+    try:
+        from . import pr_labels
+        from .state import repo_root
+
+        repo = _repo_of(children[0]) if children else repo_root(Path.cwd())
+        if propose_mod.on_gitlab(repo):
+            return
+        rows = propose_mod.open_prs(repo)
+        if not rows:
+            return
+        project = ""
+        for line in pr_labels.reconcile(lambda *a: propose_mod._gh(repo, *a), client, rows,
+                                        project):
+            print(f"gbfleet: {line}", flush=True)
+    except Exception as exc:  # noqa: BLE001 — a label is never worth a stopped drain
+        print(f"gbfleet: labels not checked ({exc})", flush=True)
 
 
 def _release_held_items(wave: Wave, child: Child, client: Graphban | None,

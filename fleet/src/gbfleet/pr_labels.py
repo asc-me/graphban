@@ -9,9 +9,11 @@ here raises or stops the pull request from opening.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from urllib.parse import quote
 
 #: GitHub refuses a label description longer than this.
 DESCRIPTION_LIMIT = 100
@@ -170,3 +172,99 @@ def tasks_for(client: object, items: Iterable[str]) -> tuple[list[dict], str]:
     if unread:
         note = "labels missing: " + ", ".join(unread) + " (task could not be read)"
     return out, note
+
+
+# --- keeping labels current on open pull requests (GRPH-3488) ------------------------
+
+_ITEM = re.compile(r"(?<![A-Za-z0-9_-])([A-Z][A-Z0-9]{0,9})-(\d+)(?![A-Za-z0-9_])")
+_PRD = re.compile(r"^([A-Z][A-Z0-9]{0,9})-P\d+$")
+
+
+def named_items(row: dict) -> list[str]:
+    """Task ids a pull request names: its `Items:`/`Attests:` lines, else its title, else its body."""
+    body = str(row.get("body") or "")
+    lines = [ln for ln in body.splitlines() if ln.startswith(("Items:", "Attests:"))]
+    for text in ("\n".join(lines), str(row.get("title") or ""), body):
+        found = [f"{p}-{n}" for p, n in _ITEM.findall(text)]
+        if found:
+            return list(dict.fromkeys(found))
+    return []
+
+
+def managed(name: str, prefixes: set[str]) -> bool:
+    """A label of the three forms gbfleet writes: `type: x`, `area: x`, a PRD id of this project."""
+    if name.startswith(("type: ", "area: ")):
+        return True
+    m = _PRD.match(name)
+    return bool(m) and m.group(1) in prefixes
+
+
+def label_names(row: dict) -> list[str] | None:
+    """The label names a listing row carries, or None when the row does not say."""
+    labels = row.get("labels")
+    if not isinstance(labels, list):
+        return None
+    return [x if isinstance(x, str) else str((x or {}).get("name") or "") for x in labels]
+
+
+def _delete(run: Run, number: int, name: str) -> str:
+    done = run("api", "-X", "DELETE",
+               f"repos/{{owner}}/{{repo}}/issues/{number}/labels/{quote(name, safe='')}")
+    if done.returncode != 0 and "not found" not in f"{done.stderr} {done.stdout}".lower():
+        return _fail(done)
+    return ""
+
+
+def reconcile(run: Run, client: object, rows: Iterable[dict], project: str = "") -> list[str]:
+    """Make each open pull request's labels match the tasks it names. Returns log lines.
+
+    Works from the listing the pass already read: GitHub is called only for a row whose
+    managed labels differ from the wanted ones. A row that names no task of this project,
+    or whose labels the listing did not carry, is left alone. Nothing here raises.
+    """
+    notes: list[str] = []
+    for row in rows:
+        try:
+            note = _one(run, client, row, project)
+        except Exception as exc:  # noqa: BLE001  # nosec B112 - a label never stops the drain
+            note = f"labels not checked ({exc})"
+        if note:
+            notes.append(f"{row.get('url') or row.get('number')} {note}")
+    return notes
+
+
+def _one(run: Run, client: object, row: dict, project: str) -> str:
+    if not isinstance(row, dict) or type(row.get("number")) is not int:
+        return ""
+    current = label_names(row)
+    ids = named_items(row)
+    if current is None or not ids:
+        return ""
+    tasks, note = tasks_for(client, ids)
+    if project:
+        tasks = [t for t in tasks if not _text(t.get("project_id")) or _text(t.get("project_id")) == project]
+    if not tasks:
+        return ""  # names no task of this project (or none that can be read): left alone
+    prefixes = {i.split("-")[0] for i in ids}
+    wanted = labels_for(tasks)
+    names = {lb.name.lower() for lb in wanted}
+    have = {c.lower() for c in current}
+    add = [lb for lb in wanted if lb.name.lower() not in have]
+    drop = [c for c in current if managed(c, prefixes) and c.lower() not in names]
+    problems: list[str] = []
+    if note:
+        problems.append(note)
+    if not add and not drop:
+        return "; ".join(problems)
+    number = row["number"]
+    try:
+        for name in drop:
+            why = _delete(run, number, name)
+            if why:
+                problems.append(f"labels not removed: {name} ({why})")
+        said = apply(run, number, add)
+        if said:
+            problems.append(said)
+    except (OSError, subprocess.SubprocessError) as exc:
+        problems.append(f"labels not changed (gh could not run: {exc})")
+    return "; ".join(problems)

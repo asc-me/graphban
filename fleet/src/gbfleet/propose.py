@@ -1113,7 +1113,7 @@ def _listed_checked(repo: Path, state: str, fields: str) -> tuple[list[dict], st
 
 def open_prs(repo: Path) -> list[dict]:
     """Every open PR with what is needed to tell whose it is, or [] when it cannot be read."""
-    return _listed(repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body")
+    return _listed(repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body,labels")
 
 
 def open_prs_for_item(repo: Path, item_id: str) -> list[str]:

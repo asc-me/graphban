@@ -34,6 +34,16 @@ request still opens and the drain log prints `labels missing: <names> (<reason>)
 the drain cannot read, or a client that may not call `get_item_details`, is named in that
 same log line. Creating a label that another drain just created is treated as success.
 
+Labels then follow the task (GRPH-3488). About once a minute the drain reads the open pull
+requests it already lists (a conditional REST read that carries each one's labels) and compares
+them with the labels its task wants. Only a pull request that differs costs a GitHub call: the old
+`type: x`, `area: x` or PRD label of this project is removed and the new one added. Labels of any
+other form are never touched, and a label changed by hand does not change the task. A pull request
+a person opened is labelled the same way when its `Items:` line, title or body names a task of
+this project; one that names none, or another project's, is left alone. A label GitHub refused is
+tried again on the next pass, and each pass's log line names it and why. A label failure never
+delays proposing, reviewing or merging. Pull requests merged before this shipped are not labelled.
+
 ### Which key supervises a wave
 
 A supervisor (`gbfleet up` / `until`) records each child's base, lease and PR on
