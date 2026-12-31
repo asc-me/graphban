@@ -21,7 +21,7 @@ from functools import partial
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, defer
 
-from app.models import Item, Request, User, utcnow
+from app.models import FlowStage, Item, Request, User, utcnow
 from app.services import alerts as alerts_svc
 from app.services import collision as collision_svc
 from app.services import duplicates as dup_svc
@@ -749,6 +749,87 @@ def _row_order(r: dict) -> tuple:
     if view == "no_reason":
         return (2, 0, 0, -r["age_seconds"])
     return (3, 0, 0, r["age_seconds"])
+
+
+def _blocked_by_log(events: list):
+    """When the audit log says the ticket last moved INTO `blocked`, or None.
+
+    `mcp_server._audit_tool` stamps `meta.status` on every item write whose result carries
+    evidence, so an edit of a blocked ticket logs another `blocked` row. Only the first
+    `blocked` row after the latest row with another status is the change. A `meta.status`
+    that is no item status (a refusal's HTTP code) says nothing about the ticket."""
+    entered = None
+    for e in sorted((e for e in events if e.ts), key=lambda e: (_aware(e.ts), e.id or 0)):
+        status = (e.meta or {}).get("status")
+        if status not in items_svc.STATUSES:
+            continue
+        if status != "blocked":
+            entered = None
+        elif entered is None:
+            entered = _aware(e.ts)
+    return entered
+
+
+def _waiting_since(item: Item, events: list, entered=None):
+    """When the ticket began waiting: the time its open question was asked, else the time of
+    the status change that put it in `blocked`. None when neither is recorded. Never
+    `updated_at`, and never the newest audit row that names `blocked`: an edit of the
+    description must not move it (GRPH-3442).
+
+    `entered` is the start of the ticket's open `blocked` stage (`flow_stages`), the one
+    record every status write goes through. The audit log is read only when the ticket has
+    no such row."""
+    d = item.decision or {}
+    if d.get("question") and not d.get("answer") and item.created_at is not None:
+        return _aware(item.created_at)
+    if item.status == "blocked":
+        return _aware(entered) if entered is not None else _blocked_by_log(events)
+    return None
+
+
+def _blocked_stage_starts(db: Session, project_id: str) -> dict[str, object]:
+    """Item id -> when its open `blocked` stage began, for the whole project in one read."""
+    from app.services import flow_stages
+
+    return dict(db.execute(
+        select(FlowStage.item_id, func.max(FlowStage.started_at))
+        .where(FlowStage.project_id == project_id, FlowStage.stage == flow_stages.BLOCKED,
+               FlowStage.ended_at.is_(None))
+        .group_by(FlowStage.item_id)).all())
+
+
+def sync_facts(db: Session, project_id: str, items: list[Item],
+               events: dict[str, list] | None = None) -> dict[str, dict]:
+    """The `triage` facts the team sync sends for each open item, keyed by item id (GRPH-3442).
+
+    `view` and `next_step` are the Triage feed's own, read from `_blocker_rows` (which uses
+    `_blocker_facts`, `_chain_end`, `_work_of` and `_affects_many`) once for the whole call. A
+    ticket Triage does not list has no `view`. No `next_step` where Triage says "Not recorded".
+    `work` and `holds_up` go for every open ticket; `holds_up` is `[]` only after looking.
+    `since` is a datetime, left out when not recorded. The number of reads does not depend on
+    how many items are passed."""
+    listed = {r["id"]: r for r in _blocker_rows(db, project_id, utcnow())}
+    open_items = [it for it in items if it.status != "done"]
+    rest = [it for it in open_items if it.key not in listed]
+    held = _blocks_many(db, rest)[0] if rest else {}
+    entered = _blocked_stage_starts(db, project_id)
+    out: dict[str, dict] = {}
+    for it in open_items:
+        row = listed.get(it.key)
+        if row is not None:
+            facts = {"view": row["view"], "work": row["work"],
+                     "holds_up": list(row.get("holds_up") or [])}
+            if row.get("next_step") and row["next_step"] != NOT_RECORDED:
+                facts["next_step"] = row["next_step"]
+        else:
+            facts = {"work": _work_of(it),
+                     "holds_up": list((held.get(it.id) or {}).get("holds_up") or [])}
+        evs = [e for ident in {it.id, it.key} for e in (events or {}).get(ident, [])]
+        since = _waiting_since(it, evs, entered.get(it.id))
+        if since is not None:
+            facts["since"] = since
+        out[it.id] = facts
+    return out
 
 
 def feed(db: Session, project_id: str, user: User | None = None) -> dict:
