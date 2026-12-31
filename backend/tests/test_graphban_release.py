@@ -2420,6 +2420,68 @@ def test_change_filters_are_read_from_ci_yml():
     assert not rel.path_in_filter("web/src/App.tsx", filters["cli"])
 
 
+def test_every_required_suite_has_globs_in_the_real_ci_yml():
+    """A renamed or re-shaped `changes` filter fails here, not at the next release."""
+    text = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    filters = rel.ci_change_filters(text)
+    assert {label for label, _p, _n in rel.REQUIRED_SUITES} == set(rel.SUITE_CHANGE_FILTER)
+    for label, area in rel.SUITE_CHANGE_FILTER.items():
+        assert filters.get(area), f"{label}: ci.yml has no readable {area!r} filter"
+        assert rel.filter_unreadable(label, filters) is None
+
+
+_CI_FILTERS = """\
+jobs:
+  changes:
+    steps:
+      - uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            backend:
+              - 'backend/**'
+            frontend:
+              - 'web/**'
+%s
+            fleet:
+              - 'fleet/**'
+  next:
+    name: Next job
+"""
+
+
+@pytest.mark.parametrize("cli_filter", [
+    "            gban:\n              - 'cli/**'",             # renamed
+    "            cli:",                                        # no globs
+    "            cli: ['cli/**']",                             # a form the parser skips
+    "            cli:\n              - cli/**",                # unquoted entry
+    "            cli:\n              - 'cli/**'\n              - '!cli/docs/**'",  # negation
+    "            cli:\n              - 'cli/**'\n              - added: 'x/**'",
+], ids=["renamed", "empty", "flow-list", "unquoted", "negated", "change-type"])
+def test_a_filter_that_cannot_be_read_has_no_globs_and_says_so(cli_filter):
+    filters = rel.ci_change_filters(_CI_FILTERS % cli_filter)
+    assert not filters.get("cli")
+    assert filters["backend"] == ["backend/**"] and filters["fleet"] == ["fleet/**"]
+    why = rel.filter_unreadable("CLI tests", filters)
+    assert "'cli' change filter could not be read" in why
+    assert rel.filter_unreadable("fleet tests", filters) is None
+
+
+def test_re_indented_filters_are_still_read():
+    text = _CI_FILTERS % "            cli:\n              - \"cli/**\"  # why"
+    shifted = "\n".join(("    " + line) if line.startswith("        ") else line
+                        for line in text.splitlines())
+    assert rel.ci_change_filters(shifted) == rel.ci_change_filters(text)
+    assert rel.ci_change_filters(shifted)["cli"] == ["cli/**"]
+    assert rel.ci_change_filters("jobs: {}\n") == {}
+
+
+def test_no_globs_is_a_change_not_an_unchanged_area(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    assert rel.area_change(src, older, older, []) is not None
+    assert rel.area_change(src, older, older, ["cli/**"]) is None
+
+
 def test_a_skipped_suite_counts_only_with_a_named_green_earlier_pass():
     skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
     rows = _rows(**{"CLI tests": skipped})
@@ -2585,6 +2647,124 @@ def test_a_skipped_suite_refusal_names_the_newest_qualifying_prior_pass(tmp_path
     _counted, missing = rel.check_full_pass(src, newer, gh_run=_fake_runs(rows))
     got = "\n".join(missing)
     assert f"--prior-pass 'CLI tests={older}'" in got
+
+
+def _unreadable_cli_filter(monkeypatch):
+    real = rel.ci_change_filters
+    monkeypatch.setattr(rel, "ci_change_filters",
+                        lambda text: {k: v for k, v in real(text).items() if k != "cli"})
+
+
+def test_a_named_pass_is_refused_when_the_change_filter_cannot_be_read(tmp_path, monkeypatch):
+    """The same commits as test_a_valid_prior_pass_covers_a_skipped_suite, which passes."""
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "cli/src/gban/cli.py", "print(1)\n", "cli change")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    _unreadable_cli_filter(monkeypatch)
+    _counted, missing = rel.check_full_pass(
+        src, newer, prior_passes={"CLI tests": older}, gh_run=_fake_runs(rows))
+    assert missing == [f"CLI tests: named pass {older[:12]} refused because the 'cli' "
+                       "change filter could not be read from .github/workflows/ci.yml, "
+                       "so no earlier pass can be checked"]
+
+
+def test_no_prior_pass_is_suggested_when_the_change_filter_cannot_be_read(
+        tmp_path, monkeypatch):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "web/src/App.tsx", "export {}\n", "web only")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    _unreadable_cli_filter(monkeypatch)
+    assert rel.newest_prior_pass(src, newer, "CLI tests", filters={},
+                                 gh_run=_fake_runs(rows)) is None
+    _counted, missing = rel.check_full_pass(src, newer, gh_run=_fake_runs(rows))
+    assert len(missing) == 1 and "--prior-pass" not in missing[0]
+    assert missing[0].startswith("CLI tests: skipped, and the 'cli' change filter could "
+                                 "not be read")
+
+
+def test_a_skipped_suite_is_one_line_of_the_refusal(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "docs/note.md", "n\n", "docs only")
+    skip = lambda name: [{"name": name, "status": "completed",  # noqa: E731
+                          "conclusion": "skipped"}]
+    red = [{"name": "Frontend tests + typecheck + build", "status": "completed",
+            "conclusion": "failure"}]
+    rows = {
+        newer: _rows(**{"CLI tests": skip("CLI tests"),
+                        "web tests and build": skip("Frontend tests + typecheck + build")}),
+        older: _rows(**{"web tests and build": red}),
+    }
+    _counted, missing = rel.check_full_pass(src, newer, gh_run=_fake_runs(rows))
+    assert missing == [
+        "web tests and build: skipped, and no earlier commit qualifies as a prior pass",
+        f"CLI tests: skipped, try --prior-pass 'CLI tests={older}'",
+    ]
+    # A named pass that is refused is still one line: why, then the pass to name instead.
+    _counted, missing = rel.check_full_pass(
+        src, newer, gh_run=_fake_runs(rows),
+        prior_passes={"web tests and build": older, "CLI tests": "nosuchcommit"})
+    assert missing == [
+        f"web tests and build: named pass {older[:12]} did not pass this suite in full, "
+        "and no earlier commit qualifies as a prior pass",
+        "CLI tests: named pass 'nosuchcommit' is not a commit in this repository, "
+        f"try --prior-pass 'CLI tests={older}'",
+    ]
+
+
+@pytest.mark.parametrize("view", [
+    subprocess.CompletedProcess([], 1, "", "HTTP 502"),
+    subprocess.CompletedProcess([], 0, "not json", ""),
+    subprocess.CompletedProcess([], 0, "[]", ""),
+    subprocess.CompletedProcess([], 0, json.dumps({"body": None}), ""),
+], ids=["failed", "not-json", "not-an-object", "no-body"])
+def test_an_unread_release_body_is_refused_and_nothing_is_uploaded_or_edited(
+        tmp_path, capsys, view):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+
+    class NoBody(FakeGH):
+        def __call__(self, args):
+            if args[:2] == ["release", "view"] and args[-1] == "body":
+                self.calls.append(list(args))
+                return view
+            return super().__call__(args)
+
+    gh = NoBody()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": True,
+                        "assets": [], "body": "Hand-edited notes stay.\n"}
+    for kw in ({"full_pass": _full_pass(["CLI tests: did not run"]),
+                "override_by": "alex", "override_reason": "hotfix for the outage"},
+               {"full_pass": _full_pass([]), "prior_passes": {"CLI tests": "abc123"}}):
+        gh.calls.clear()
+        rc, packed, gh = publish(src, tmp_path, gh=gh, scan=_never, **kw)
+        err = capsys.readouterr().err
+        assert rc != 0 and packed == []
+        assert f"could not read the current notes of release {VER}" in err
+        assert not [c for c in gh.calls if c[:2] in (["release", "edit"],
+                                                     ["release", "upload"])]
+    assert gh.releases[VER]["body"] == "Hand-edited notes stay.\n"
+    assert gh.releases[VER]["assets"] == []
+
+
+def test_a_release_with_empty_notes_still_gets_the_override_line(tmp_path):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    gh = FakeGH()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": True,
+                        "assets": [], "body": ""}
+    rc, _p, gh = publish(src, tmp_path, gh=gh, scan=_never,
+                         full_pass=_full_pass(["CLI tests: did not run"]),
+                         override_by="alex", override_reason="hotfix for the outage")
+    assert rc == 0
+    assert gh.releases[VER]["body"] == ("Full CI pass overridden by alex: hotfix for "
+                                        "the outage\n")
 
 
 def test_an_override_on_an_existing_release_appends_to_the_current_notes(tmp_path):

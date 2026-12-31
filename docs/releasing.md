@@ -114,8 +114,11 @@ CI skips an area when nothing in it changed. A skipped suite counts only if you 
 commit whose green run of it covers it. That commit must be an ancestor of the commit whose run
 counts, and no file in that suite's area (the `changes` filters in `.github/workflows/ci.yml`)
 may have changed between the two. A named pass is refused for a suite that did not run unless
-GitHub reported the job as skipped. The refusal prints, for each skipped suite, a ready
-`--prior-pass` argument for the newest earlier commit that qualifies, or says that none does:
+GitHub reported the job as skipped. It is also refused when that suite's filter cannot be read
+from `ci.yml` (renamed, empty, or written in a form the script does not parse): an area that
+cannot be compared is not treated as unchanged. The refusal has one entry for each skipped suite,
+with a ready `--prior-pass` argument for the newest earlier commit that qualifies, or a statement
+that none does:
 
 ```bash
 python3 scripts/graphban_release.py publish --prior-pass 'CLI tests=<commit>' --prior-pass 'Windows CLI tests=<commit>'
@@ -125,7 +128,8 @@ The suite is one of the labels printed in the refusal. Named passes are printed 
 the release notes. To publish without a full pass, an owner passes `--override-by <name>
 --override-reason "<why>"`. Both are required; the release notes end with
 `Full CI pass overridden by <name>: <why>`. Uploading onto an existing release appends that
-line to the notes already on GitHub.
+line to the notes already on GitHub. Those notes are read first; if `gh` cannot read them,
+`publish` stops before uploading anything, because editing would replace them with the one line.
 
 ## Recording a release with Graphban
 
