@@ -2,16 +2,16 @@
 
 Every existing project is at `advise`. Reversible.
 
-Revision ID: 0360
-Revises: 0359
+Revision ID: 0361
+Revises: 0360
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0360"
-down_revision: Union[str, None] = "0359"
+revision: str = "0361"
+down_revision: Union[str, None] = "0360"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
