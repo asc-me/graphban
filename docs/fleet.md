@@ -601,6 +601,18 @@ once: it only recommends, and the person decides on the Triage page
 - Stopping the watcher stops new recommendations and nothing else: questions still reach the
   person as before.
 
+- **`gbfleet arbiter setup --server URL` (GRPH-3434).** One command on the machine that will
+  host the whole-server arbiter. It reads the watcher's key from a hidden prompt, or from
+  standard input when piped (`gban ... | gbfleet arbiter setup --server URL`); the key is never
+  an argument. Before writing anything it checks the key against the server, that the server is
+  new enough, the model the admin chose, and that the model's harness is installed and signed
+  in here; any of these stops it with a sentence saying what to do. It then installs one service
+  named `arbiter` (`until --on ruling-wanted --all-projects --adapter <harness>`, no repo or
+  clone), with the key only in the owner-only `arbiter.env`, and makes one check-in itself so
+  the server has seen it before the command ends. Running it again replaces the key and the
+  service under the same name. A per-project arbiter service already on the machine is named
+  and left alone.
+
 ## Harness config
 
 - **Tier map**: harness × tier, editable for this deployment. An override is stored beside the
