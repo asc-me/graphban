@@ -20,7 +20,7 @@ import json
 import os
 import random
 import re
-import subprocess
+import subprocess  # nosec B404 — starts this server and ps
 import sys
 import threading
 import time
@@ -59,7 +59,7 @@ def seed_database(items: int, open_share: float) -> str:
     from app.seed import seed
 
     run_migrations()
-    rng = random.Random(3495)
+    rng = random.Random(3495)  # nosec B311 — test data
     words = ("claim lease worker review branch commit drain fleet evidence sabotage "
              "server query index memory session thread token cluster touchpoint").split()
 
@@ -101,7 +101,7 @@ def call(port: int, key: str, name: str, args: dict, timeout: float = 120) -> in
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/api/mcp", data=body,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
-    with urllib.request.urlopen(req, timeout=timeout) as res:  # noqa: S310 — loopback
+    with urllib.request.urlopen(req, timeout=timeout) as res:  # nosec B310 — loopback
         reply = res.read()
     if b'"isError": true' in reply or b'"isError":true' in reply:
         raise RuntimeError(f"{name} refused: {reply[:300]!r}")
@@ -132,7 +132,7 @@ def rss_mb(pid: int) -> float | None:
             for line in status.read_text().splitlines():
                 if line.startswith("VmRSS:"):
                     return int(line.split()[1]) / 1024
-        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)],
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)],  # nosec B603 B607 — fixed argv
                              capture_output=True, text=True).stdout.strip()
         return int(out) / 1024 if out else None
     except (OSError, ValueError):
@@ -156,7 +156,7 @@ def main() -> int:
     sys.path.insert(0, str(BACKEND))
     key = seed_database(args.items, args.open_share)
 
-    server = subprocess.Popen([sys.executable, "-c", LAUNCHER], cwd=BACKEND,
+    server = subprocess.Popen([sys.executable, "-c", LAUNCHER], cwd=BACKEND,  # nosec B603 — fixed argv
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     pings: dict[int, float] = {}   # pid -> longest answered or unanswered ping
     notable: list[str] = []
@@ -179,7 +179,7 @@ def main() -> int:
     deadline = time.monotonic() + 180
     while True:
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=5)  # noqa: S310
+            urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=5)  # nosec B310 — loopback
             break
         except (OSError, urllib.error.URLError):
             if server.poll() is not None or time.monotonic() > deadline:
@@ -194,7 +194,7 @@ def main() -> int:
     failed: list[str] = []
 
     def client(n: int) -> None:
-        rng = random.Random(n)
+        rng = random.Random(n)  # nosec B311 — load mix
         while not stop.is_set():
             try:
                 name = one_call(args.port, key, args.items, rng)
