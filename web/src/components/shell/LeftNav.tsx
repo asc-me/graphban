@@ -144,6 +144,23 @@ function prefersReducedMotion(): boolean {
     && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+/** Below this the sidebar opens over the page instead of beside it (GRPH-3609). */
+const PHONE_QUERY = "(max-width: 767px)";
+
+function usePhoneWidth(): boolean {
+  const [phone, setPhone] = React.useState(
+    () => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_QUERY).matches,
+  );
+  React.useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(PHONE_QUERY);
+    const on = () => setPhone(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  return phone;
+}
+
 const EASE = "cubic-bezier(.2,.8,.2,1)";
 
 function badgeCount(page: Page, counts: BadgeCounts | undefined): number | undefined {
@@ -254,7 +271,20 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
   const current = sectionFromPath(pathname);
   const view = viewSegment(pathname);
 
-  const [collapsed, setCollapsed] = React.useState(readSidebarCollapsed);
+  // On a phone the sidebar starts collapsed whatever was saved for a wide screen, and a
+  // toggle there is not saved: a person's wide-screen choice stays theirs (GRPH-3609).
+  const phone = usePhoneWidth();
+  const phoneRef = React.useRef(phone);
+  phoneRef.current = phone;
+  const [collapsed, setCollapsed] = React.useState(() => phone || readSidebarCollapsed());
+  const firstWidth = React.useRef(true);
+  React.useEffect(() => {
+    if (firstWidth.current) {
+      firstWidth.current = false;
+      return;
+    }
+    setCollapsed(phone || readSidebarCollapsed());
+  }, [phone]);
   // Expanded, the sections are an accordion: one folded out at a time, or none.
   const [open, setOpen] = React.useState<Section | null>(current);
   const [tip, setTip] = React.useState<Tip | null>(null);
@@ -325,7 +355,7 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
     setCollapsed((c) => {
       const next = !c;
       try {
-        localStorage.setItem(SIDEBAR_STORAGE_KEY, next ? "1" : "0");
+        if (!phoneRef.current) localStorage.setItem(SIDEBAR_STORAGE_KEY, next ? "1" : "0");
       } catch {
         // Private mode: the toggle still works for this page.
       }
@@ -342,6 +372,17 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [toggle]);
+
+  // Phone: Escape closes the open overlay.
+  const overlay = phone && !collapsed;
+  React.useEffect(() => {
+    if (!overlay) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !e.defaultPrevented) toggle();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [overlay, toggle]);
 
   const meta = (p: Page) => badgeText(p, counts);
   const metaLabel = (p: Page) => badgeLabel(p, counts);
@@ -381,12 +422,34 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
   });
 
   return (
+    <>
+    {phone && (
+      // Phone: the rail keeps its 60px in the row; the open sidebar floats over the page.
+      <div aria-hidden="true" className="w-[60px] flex-none" />
+    )}
+    {overlay && (
+      <button
+        type="button"
+        aria-label="Close sidebar"
+        data-testid="sidebar-backdrop"
+        onClick={toggle}
+        className="absolute inset-0 z-30 bg-black/50"
+      />
+    )}
     <aside
       ref={asideRef}
       aria-label="Sidebar"
       data-collapsed={collapsed ? "true" : "false"}
-      style={{ width: collapsed ? 60 : 216, transition: reduce ? "none" : `width 240ms ${EASE}` }}
-      className="relative flex-none border-r border-line bg-[rgba(9,11,13,0.5)]"
+      data-overlay={overlay ? "true" : undefined}
+      style={{
+        width: collapsed ? 60 : 216,
+        transition: reduce ? "none" : `width 240ms ${EASE}`,
+        ...(phone ? { position: "absolute", top: 0, bottom: 0, left: 0, zIndex: overlay ? 40 : 20 } : null),
+      }}
+      className={cn(
+        "border-r border-line",
+        phone ? "bg-surface" : "relative flex-none bg-[rgba(9,11,13,0.5)]",
+      )}
     >
       <div className="absolute inset-0 overflow-hidden">
         {/* Rail */}
@@ -604,6 +667,7 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
 
       {!hosted && <CloudOrgLinkDialog open={orgDialogOpen} onOpenChange={setOrgDialogOpen} />}
     </aside>
+    </>
   );
 }
 
