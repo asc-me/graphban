@@ -515,6 +515,7 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
     arbiter_starts.close(db, wait.id, version, ending="recommended")
     if opened is not None:
         arbiter_pause.succeeded(db, opened.machine)  # GRPH-3429: the pause on it ends
+    queue_for_sync(db, wait)
     db.commit()
     return {"wait": wait.key, "ruling": to_dict(row, version), "rulings": for_item(db, wait)}
 
@@ -790,6 +791,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                 wait.decision = d
                 flag_modified(wait, "decision")
             arbiter_starts.note_launch(db, wait.id, version, seat, model=model, harness=detail)
+            queue_for_sync(db, wait)
             db.commit()
             return {"wait": wait.key, "try": None, "working": working, "left_to_person": None}
         # GRPH-3425. The ending closes the start it names. One that arrives after its start
@@ -820,6 +822,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                 "failed_to_start", "timed_out"):
             arbiter_pause.succeeded(db, started.machine)
         if closed == "late":
+            queue_for_sync(db, wait)
             db.commit()
             left = _decision(wait).get("arbiter_left_to_person") or {}
             return {"wait": wait.key, "try": None, "late": True,
@@ -864,6 +867,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                                            "reason": LEFT_TO_PERSON.format(n=entry["n"])}
         wait.decision = d
         flag_modified(wait, "decision")
+        queue_for_sync(db, wait)
         db.commit()
     except Exception:
         db.rollback()
@@ -953,6 +957,62 @@ def working_state(db: Session | None, item: Item, *, now=None) -> dict | None:
     return {"question_version": version, "phase": phase, "started_at": w.get("started_at"),
             "model": w.get("model") or "", "harness": w.get("harness") or "",
             "limit_seconds": int(limit)}
+
+
+# ---- the arbiter's status on a synced item record (GRPH-3446) -----------------------------------
+
+#: The statuses an item record's `arbiter` may carry.
+SYNC_STATUSES = ("off", "looking", "writing", "answered", "left_to_you",
+                 "hidden_until_you_answer", "not_answered")
+
+
+def sync_status(db: Session, item: Item, rows: list[Ruling], *, arbiter_on: bool,
+                now=None) -> str:
+    """The arbiter's status on a question for the console, from what is stored now.
+
+    `rows` are the item's rulings. Order: a recommendation to be answered first (while the
+    question is open) is `hidden_until_you_answer`; any other recommendation for this version
+    is `answered`; a decline, or the last try ending with nothing, is `left_to_you`; then `off`
+    when the arbiter is off for the project; then a live attempt (`working_state`, which
+    carries its own limit) as `looking` or `writing`. Anything else, including an attempt past
+    its limit, is `not_answered`. Nothing is stored: an attempt that dies simply stops reading
+    as live."""
+    version = question_version(item)
+    current = [r for r in rows if r.question_version == version]
+    answered = _answered(item) or item.status == "done"
+    if any(r.kind == "recommend" and r.answer_first and not answered for r in current):
+        return "hidden_until_you_answer"
+    if any(r.kind == "recommend" for r in current):
+        return "answered"
+    if any(r.kind == "decline" for r in current):
+        return "left_to_you"
+    left = _decision(item).get("arbiter_left_to_person")
+    if isinstance(left, dict) and left.get("question_version") == version:
+        return "left_to_you"
+    if not arbiter_on:
+        return "off"
+    live = working_state(db, item, now=now)
+    if live is not None:
+        return live["phase"]
+    return "not_answered"
+
+
+def queue_for_sync(db: Session, item: Item) -> None:
+    """Queue the item's record for the console after the arbiter's status on it may have
+    moved (a start, looking to writing, a ruling, a decline, an ending). Does not commit.
+    The flush drops a send whose body the console already holds, so a call that changes
+    nothing costs nothing."""
+    from app.services import project_sync_outbox as outbox
+
+    try:
+        with db.begin_nested():
+            outbox.capture(db, project_id=item.project_id, entity_type="item",
+                           entity_id=item.key, change_class=outbox.CHANGE_STATUS,
+                           action="arbiter.status", meta={"item": item.key})
+    except Exception:  # noqa: BLE001 — the sync must never break the arbiter's own write
+        import logging
+
+        logging.getLogger("graphban.rulings").exception("arbiter status capture failed")
 
 
 # ---- the person's answer (GRPH-P153 "The person's answer", GRPH-3111) --------------------------

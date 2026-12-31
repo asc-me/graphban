@@ -79,7 +79,13 @@ def canonical(value) -> str:
 
 
 def content_hash(body: dict) -> str:
-    """``sha256:`` of the canonical body. The envelope is not part of the hash."""
+    """``sha256:`` of the canonical body. The envelope is not part of the hash, and neither is
+    ``arbiter.at`` (GRPH-3446): it is when this server read the status, so it moves on every
+    read, and counting it would make every pass find every question changed. Only a changed
+    ``arbiter.status`` changes the hash."""
+    arbiter = body.get("arbiter") if isinstance(body, dict) else None
+    if isinstance(arbiter, dict) and "at" in arbiter:
+        body = {**body, "arbiter": {k: v for k, v in arbiter.items() if k != "at"}}
     digest = hashlib.sha256(canonical(body).encode("utf-8")).hexdigest()
     return "sha256:" + digest
 
@@ -373,6 +379,7 @@ class _Bulk:
         # agents a host is read from are fetched here, once per build.
         self.details_on = detail_fields_allowed(db, project_id)
         self.rulings: dict[str, list] = {}
+        self.arbiter_on: bool | None = None  # read once per build, on first use (GRPH-3446)
         self.askers: dict[str, Item | None] = {}
         self.host_agents: dict[str, object] = {}
         if self.details_on:
@@ -673,7 +680,27 @@ def item_details(db: Session, item: Item, bulk: "_Bulk | None", question: dict |
     stale_only = bool(rows) and not current
     if recs or not (hidden or stale_only):
         out["recommendations"] = recs
+    out["arbiter"] = arbiter_of(db, item, rows, bulk)
     return out
+
+
+def arbiter_of(db: Session, item: Item, rows: list, bulk: "_Bulk | None") -> dict:
+    """``{status, at}`` for a question (GRPH-3446): ``rulings.sync_status`` and the moment this
+    server read it. Whether the arbiter is on is ``arbiter_config.arbiter_is_on``, the one
+    function that knows a project on Follow takes the server's setting; the project's own
+    column is never read here."""
+    from app.services import arbiter_config
+    from app.services import rulings as rulings_svc
+
+    on = getattr(bulk, "arbiter_on", None) if bulk is not None else None
+    if on is None:
+        project = db.get(Project, item.project_id)
+        on = project is not None and arbiter_config.arbiter_is_on(db, project)
+        if bulk is not None:
+            bulk.arbiter_on = on
+    now = datetime.now(timezone.utc)
+    return {"status": rulings_svc.sync_status(db, item, rows, arbiter_on=on, now=now),
+            "at": now.isoformat()}
 
 
 def question_of(item: Item, events=None, db: Session | None = None) -> dict | None:
