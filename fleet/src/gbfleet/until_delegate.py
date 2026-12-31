@@ -20,8 +20,8 @@ from . import cycle_ledger as ledger_mod
 from . import drain_outcome as outcome_mod
 from . import observe
 from . import watchdog as watchdog_mod
-from .client import (Graphban, NotPermitted, ObservationRefused, ServerUnreachable, TickReads,
-                     ToolFailed)
+from .client import (Graphban, Moved, NotPermitted, ObservationRefused, ServerUnreachable,
+                     TickReads, ToolFailed)
 from . import block as block_mod
 from . import seat as seat_mod
 from . import worktree as wt_mod
@@ -259,17 +259,16 @@ def notify_adapter_dead(planner: Graphban, wave: Wave, prd: str | None, *,
 def notify_model_limited(planner: Graphban, wave: Wave, prd: str | None, hold, *,
                          item: str = "",
                          on_notice: Callable[[dict], None] | None = None) -> dict | None:
-    """A notice that one model is usage-limited, not that the drain stalled (GRPH-2665).
+    """Report a model's usage limit once when the caller stores the hold (GRPH-2665).
 
-    The outcome is `waiting`: the item is held until the vendor's reset and the other
-    tiers on the same adapter keep spawning. A `stalled` outcome would read as the
-    adapter death this hold exists to avoid. Sent once, by the caller, when the hold
-    is first stored.
+    The server and hook both receive `waiting` so the run stays open while other tiers
+    keep spawning. The open row names the ticket, or `adapter` when the spawn had none
+    (GRPH-3536).
     """
     from .drain_outcome import hold_sentence
 
     sentence = hold_sentence(hold)
-    open_items = [{"item": item or hold.display, "reason": sentence}]
+    open_items = [{"item": item or "adapter", "reason": sentence}]
     notice = {
         "prd": prd or None,
         "outcome": "waiting",
@@ -282,7 +281,8 @@ def notify_model_limited(planner: Graphban, wave: Wave, prd: str | None, hold, *
     }
     if prd:
         try:
-            planner.post_drain_notice(prd=prd, outcome="waiting", open_items=open_items)
+            planner.post_drain_notice(
+                prd=prd, outcome=notice["outcome"], open_items=open_items)
         except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
             observe.emit("drain_notice_failed", detail=str(exc))
     if on_notice is not None:
@@ -468,8 +468,12 @@ def _capacity_detail(wave: Wave, last: str, configured: list[str] | None = None)
     return f"no entitlement with headroom is left (exhausted: {names}).{left} {last}"
 
 
-def _report_capacity_utilization(planner: Graphban, wave: Wave) -> None:
-    """Best-effort planner report when a wave ends on `capacity` (GRPH-1480)."""
+def _report_capacity_utilization(planner: Graphban, wave: Wave, wave_name: str) -> None:
+    """Best-effort planner report when a wave ends on `capacity` (GRPH-1480).
+
+    `wave_name` is this drain's wave. A PRD-limited key is refused a report that
+    names none, and the counts are then lost (GRPH-3535).
+    """
     if wave.ledger_off:
         return
     agent_id = getattr(wave, "planner_agent_id", None)
@@ -478,10 +482,10 @@ def _report_capacity_utilization(planner: Graphban, wave: Wave) -> None:
     deferred = list(getattr(wave, "deferred_to_reset", None) or [])
     try:
         planner.call("report_utilization", kind="wave_ended_capacity", count=1,
-                     agent_id=agent_id)
+                     agent_id=agent_id, wave=wave_name)
         if deferred:
             planner.call("report_utilization", kind="item_deferred_reset",
-                         count=len(deferred), agent_id=agent_id)
+                         count=len(deferred), agent_id=agent_id, wave=wave_name)
     except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
         observe.emit("utilization_off", detail=str(exc))
 
@@ -1545,7 +1549,7 @@ def set_wave_repo(repo: str) -> None:
 def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
               scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
               owner: "sched.CycleOwners | None" = None,
-              leased: dict | None = None, **kw) -> dict:
+              leased: dict | None = None, wave: Wave | None = None, **kw) -> dict:
     """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697, GRPH-2639).
 
     A `--line` wave sends `line_id` and asks the server to filter before the partition.
@@ -1568,21 +1572,37 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
         # GRPH-2690. A drain takes only items that build in its repository.
         kw = {**kw, "repo": _wave_repo["repo"]}
     if scopes is not None:
-        got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **kw))
-        return sched.arrange(planner, got, scopes, ours=ours, owner=owner, leased=leased)
-    scope = dict(_scope(prd))
-    if line:
-        scope["line_id"] = line
-    raw = planner.call("collision_clusters", **scope, **kw)
-    rows = _hold_rows(planner, line) if line else None
-    got = _lift_stale_review_holds(planner, raw, rows)
-    if not line:
-        return got
-    # GRPH-2816. The line's ready items, from the read this already makes: an exit names the
-    # ones no cluster offered, which the clusters alone cannot.
-    return {**_line_clusters(got, rows or {}, line),
-            "line_ready": sorted(i for i, r in (rows or {}).items()
-                                 if r.get("line_id") == line and sched._ready_row(r))}
+        raw = planner.call("collision_clusters", **kw)
+        got = _lift_stale_review_holds(planner, raw)
+        got = sched.arrange(planner, got, scopes, ours=ours, owner=owner, leased=leased)
+    else:
+        scope = dict(_scope(prd))
+        if line:
+            scope["line_id"] = line
+        raw = planner.call("collision_clusters", **scope, **kw)
+        rows = _hold_rows(planner, line) if line else None
+        got = _lift_stale_review_holds(planner, raw, rows)
+        if line:
+            got = _line_clusters(got, rows or {}, line)
+            # GRPH-2816. Name ready items no cluster offered from the same line read.
+            got["line_ready"] = sorted(i for i, r in (rows or {}).items()
+                                       if r.get("line_id") == line and sched._ready_row(r))
+    if wave is not None:
+        _name_framing_ready(got, wave)
+    return got
+
+
+def _name_framing_ready(clusters, wave: Wave) -> None:
+    """GRPH-3530. A decisions-only ticket whose work is done is no builder's: name it once
+    as ready for a planner to close with `update_item(resolution={kind: framing})`."""
+    keys = clusters.get("framing_ready") if isinstance(clusters, dict) else None
+    for key in keys or []:
+        if key in wave.framing_logged:
+            continue
+        wave.framing_logged.add(key)
+        observe.emit("framing_ready_for_planner",
+                     detail=f"{key} is a decisions-only ticket whose work is done: ready "
+                            "for a planner to close as framing, not for a builder")
 
 
 #: Statuses a collision cluster can hold a member in: the claim pool plus `review`, which
@@ -1619,7 +1639,9 @@ def _line_clusters(got: dict | None, rows: dict[str, dict], line: str) -> dict:
                 members.append(i)
         if members:
             out.append({**c, "items": members})
-    return {**(got or {}), "clusters": out, "total": len(out)}
+    framing = [key for key in (got or {}).get("framing_ready") or []
+               if rows.get(key, {}).get("line_id") == line]
+    return {**(got or {}), "clusters": out, "total": len(out), "framing_ready": framing}
 
 
 def _line_keys(planner: Graphban, line: str) -> set[str]:
@@ -1722,14 +1744,22 @@ def _hold(planner: Graphban, item_id: str, details: dict, absent: list[dict], ba
         return True
     try:
         planner.call("update_item", id=item_id, blocker=text)
+    except Moved:
+        # GRPH-3546. Not sent: the caller decides again from the next pass's listing.
+        raise
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("hold_unrecorded", item=item_id, detail=str(exc))
         return False
     return True
 
 
-def _lift(planner: Graphban, item_id: str) -> None:
-    """Clear a GRPH-950 hold. Only ever called for items this module held."""
+def _lift(planner: Graphban, item_id: str) -> bool:
+    """Clear a GRPH-950 hold. Only ever called for items this module held.
+
+    False when the server was not told (GRPH-3546: a `Moved` write among them). The caller
+    keeps the hold in `held`, so the next recheck tries again rather than leaving a blocker
+    on an item nothing will lift.
+    """
     try:
         got = planner.call("get_item_details", id=item_id) or {}
         if isinstance(got, dict) and deps.is_hold(str(got.get("blocker") or "")):
@@ -1741,6 +1771,8 @@ def _lift(planner: Graphban, item_id: str) -> None:
             planner.call("update_item", **args)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("hold_unlifted", item=item_id, detail=str(exc))
+        return False
+    return True
 
 
 def _release_delegated(delegated: set[str], owners: dict[str, object], finished: list,
@@ -1861,7 +1893,8 @@ def _recheck_holds(planner: Graphban, held: dict[str, list[str]], delegated: set
         absent, _ = deps.check(planner, item_id, repo, base)
         if absent:
             continue
-        _lift(planner, item_id)
+        if not _lift(planner, item_id):
+            continue
         held.pop(item_id, None)
         delegated.discard(item_id)
         observe.emit("hold_lifted", item=item_id,
@@ -2437,6 +2470,18 @@ def _candidate_in_merge_set(merger: Merger, details: dict) -> bool:
     return bool(prd) and prd in prds
 
 
+#: GRPH-3549. Prefix of a `refused_text` entry held on an S attempt cap; the wait's key
+#: follows. `_refusal_print` is a JSON list, so no refusal of the other kind starts with it.
+_S_CAP_HELD = "s_attempt_cap wait="
+
+
+def _note_moved(bound_out: dict | None, item_id: str, exc: Moved) -> None:
+    """An item changed under this pass, so nothing was written; the next pass decides."""
+    observe.emit("delegate_moved", item=item_id, detail=str(exc))
+    if bound_out is not None:
+        bound_out.setdefault("moved", []).append(item_id)
+
+
 def _delegate_next(
     planner: Graphban,
     agent_id: str,
@@ -2466,6 +2511,7 @@ def _delegate_next(
     batch_cap: int | None = None,
     model_hold: Callable[[str, dict, str], str | None] | None = None,
     lane_tiers: LaneTiers | None = None,
+    wave: Wave | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
 
@@ -2509,6 +2555,8 @@ def _delegate_next(
     spin on it, but it is re-read on every pass: once its text no longer matches what was
     refused (the planner edited out the reach signal), it is offered again with the text
     just read. Refused again, the row names the current refusal, not the cached one.
+    GRPH-3549: an item refused at the S attempt cap is offered again once the wait the
+    refusal named is `done`.
     """
     # GRPH-2816. The calls of this pass the server never answered. Handed back even when
     # empty, so a pass that read everything clears what the last one could not.
@@ -2529,7 +2577,7 @@ def _delegate_next(
         owner = sched.CycleOwners(scopes)
     try:
         clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
-                             leased=leased)
+                             leased=leased, wave=wave)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("delegate_skipped", detail=f"collision_clusters: {exc}")
         _missed(getattr(exc, "tool", "") or "collision_clusters", [], exc)
@@ -2598,13 +2646,31 @@ def _delegate_next(
             if recheck:
                 # GRPH-2430. Same text as the refusal: the server will say the same thing,
                 # so it is not asked again. Changed text: offered again, as read now.
-                if _refusal_print(got) == refused_text.get(item_id):
+                refusal = str(refused_text.get(item_id))
+                if refusal.startswith(_S_CAP_HELD):
+                    # GRPH-3549. An S cap hold ends when its question is answered, not when
+                    # the text changes: `delegate` is not called while the wait is open.
+                    wait_key = refusal[len(_S_CAP_HELD):]
+                    if str(got.get("status") or "") not in ("next", "backlog"):
+                        continue
+                    try:
+                        answered = _member_details(planner, wait_key) or {}
+                    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+                        observe.emit("delegate_skipped", item=item_id,
+                                     detail=f"{item_id}: wait {wait_key} unread: {exc}")
+                        _missed(f"get_item_details({wait_key})", [item_id], exc)
+                        continue
+                    if str(answered.get("status") or "") != "done":
+                        continue
+                    why = f"its S attempt cap wait {wait_key} is answered"
+                elif _refusal_print(got) == refusal:
                     continue
+                else:
+                    why = "text changed since its delegation was refused"
                 delegated.discard(item_id)
                 refused_text.pop(item_id, None)
                 observe.emit("delegate_reread", item=item_id,
-                             detail=f"{item_id}: text changed since its delegation was "
-                                    "refused; offered again")
+                             detail=f"{item_id}: {why}; offered again")
             details_for[item_id] = got
             status = str(got.get("status") or "")
             if status == "review":
@@ -2708,7 +2774,11 @@ def _delegate_next(
             if absent:
                 observe.emit("delegate_held", item=candidate,
                              detail=deps.explain(candidate, absent, base))
-                _hold(planner, candidate, details, absent, base)
+                try:
+                    _hold(planner, candidate, details, absent, base)
+                except Moved as exc:
+                    _note_moved(bound_out, candidate, exc)
+                    continue
                 # Marked delegated so the next tick does not re-offer it and spin. It is held for
                 # this wave, not refused forever — a merge changes the answer, and under
                 # `--merge` (GRPH-846) the dependency it names is the next merge to finish.
@@ -2881,6 +2951,11 @@ def _delegate_next(
                                        else None) or "")
                 got_code = reply.get("enrolment_code") if isinstance(reply, dict) else None
                 code = str(got_code) if got_code else None
+            except Moved as exc:
+                # GRPH-3546. A `ToolFailed`, but not a refusal: nothing was sent. Not
+                # marked delegated, not remembered and not noted on the item.
+                _note_moved(bound_out, candidate, exc)
+                continue
             except ToolFailed as exc:
                 stamp = _bounce_pin_stamp(exc)
                 if stamp is not None:
@@ -2912,6 +2987,12 @@ def _delegate_next(
                         lines = bound_out.setdefault("pin_waits", [])
                         if cap_line not in lines:
                             lines.append(cap_line)
+                    if refused_text is not None:
+                        # GRPH-3549. The wait to watch; with none named, an edit re-offers.
+                        named = re.search(r"\bwait=([A-Za-z0-9]+-\d+)", str(exc))
+                        refused_text[candidate] = (
+                            _S_CAP_HELD + named.group(1) if named
+                            else _refusal_print(details))
                     delegated.add(candidate)
                     continue
                 observe.emit("bound_seat_refused", item=candidate, detail=str(exc))
@@ -3382,7 +3463,7 @@ def _wanted_workers(
                 ledger.note_divvy(stopped="no slot: a spend limit stops every scope")
             return 0
     clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
-                         leased=leased)
+                         leased=leased, wave=wave)
     # FREE clusters, not all of them (GRPH-803). An item's lease and its areas are different
     # holds: `claimable` excludes an item somebody claimed and says nothing about one whose
     # files are reserved by an agent working something else. Counting every cluster spawned a

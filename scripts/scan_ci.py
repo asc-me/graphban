@@ -228,15 +228,18 @@ def touched(files: list[str]) -> Touched:
 
 # ---- fleet-only shadow comparison (GRPH-2952) -------------------------------------------
 
-# The MCP snapshot reads all Python sources. The three runtime readers import the checkout's
-# supervisor/client, scheduler and touchpoints respectively. Include them for the whole package
+# The MCP snapshot reads all Python sources. The four runtime readers import the checkout's
+# supervisor/client, scheduler, touchpoints and start-up preflight respectively. Include them for the whole package
 # so moving an import, including a lazy import, cannot silently narrow the selection.
-_RUNTIME = ("fleet_observations", "reservation_shrink", "glob_collides_by_match")
+_RUNTIME = ("fleet_observations", "reservation_shrink", "glob_collides_by_match",
+            "prd_key_observation_probe")
 _SOURCE = ("mcp_contract_snapshot", *_RUNTIME)
+# Reads every gbfleet source file for the fixed words a drain notice sends (GRPH-3534).
+_GBFLEET = (*_SOURCE, "prd_key_machine_notices")
 FLEET_READERS = {
-    "fleet/src/gbfleet/*.py": (*_SOURCE, "fleet_blocker_contract"),
-    "fleet/src/gbfleet/adapters/*.py": _SOURCE,
-    "fleet/src/gbfleet/bench/*.py": _SOURCE,
+    "fleet/src/gbfleet/*.py": (*_GBFLEET, "fleet_blocker_contract"),
+    "fleet/src/gbfleet/adapters/*.py": _GBFLEET,
+    "fleet/src/gbfleet/bench/*.py": _GBFLEET,
     "fleet/src/gbagent/*.py": _SOURCE,
     # Additional direct readers. A path takes the union of every matching row.
     "fleet/src/gbfleet/block.py": ("blocks",),
@@ -251,8 +254,8 @@ FLEET_READERS = {
     "fleet/src/gbfleet/until_review.py": ("red_hold_bounce",),
     "fleet/src/gbagent/coord.py": ("agent_calls",),
     # A review-seat key's start-up through the real supervisor, client and seat (GRPH-3087).
-    "fleet/src/gbfleet/supervisor.py": ("review_seat_key",),
-    "fleet/src/gbfleet/client.py": ("review_seat_key", "outside_review", "rulings"),
+    "fleet/src/gbfleet/supervisor.py": ("review_seat_key", "item_kind"),
+    "fleet/src/gbfleet/client.py": ("review_seat_key", "outside_review", "rulings", "item_kind"),
     "fleet/src/gbfleet/seat.py": ("review_seat_key",),
     # The box's mirrored matrix, release stamp, version and locked test dependencies.
     "fleet/src/gbfleet/matrix.toml": ("fleet_matrix", *_RUNTIME),

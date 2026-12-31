@@ -201,6 +201,35 @@ prints it under the service line:
 "stalled (held)" is a drain stall. The existing `stalled (...)` service line is the
 `loop_silent` check (a supervisor that stopped writing) and keeps its own wording.
 
+### A migration number taken on main (GRPH-3528)
+
+CI tests a PR merged with main, so once main takes the migration number a PR in review uses,
+its backend jobs fail on two Alembic heads. On each pass the drain renumbers such a branch
+and pushes it, whether or not CI has failed yet.
+
+- One PR per Alembic head has the turn: one that already chains off the head, else the first
+  clashing one in review order. The others are not renumbered, reviewed or sent back, and
+  each is reported as `waiting for the migration turn`, naming the PR that has it.
+- A signed-off PR keeps the turn until that Alembic head changes or the PR merges. A commit
+  on main that leaves the head where it is does not release it, even when the signed-off
+  item is no longer in the review rows. The turn also passes on when that item is sent
+  back or blocked, or its PR is closed.
+- A red run counts as the clash only when the message of every failed test shows the two
+  heads. Two messages do: Alembic's own error (`CommandError: Multiple head revisions are
+  present`, `MultipleHeads: Multiple heads are present`, `CommandError: The script directory
+  has multiple heads`), and an assertion that lists two or more heads which are all main's
+  head or the branch's new revisions, such as `assert ['0359', '0359'] == ['0359']`. A
+  test's name decides nothing: `test_revision_is_the_single_head_after_0220` failing with
+  `wrong parent` is another failure, and so are a message cut short and an assertion that
+  only says "Multiple heads". Any other failure sends the item back as usual. A red job
+  that names no failed test has to print Alembic's error.
+- A migration file that main and the branch both added at the same path, with different
+  bodies, is the branch's own new migration and is renumbered like any other. The same
+  bytes at the same path are one migration and nothing is rewritten.
+- A branch with a live builder or reviewer is not rewritten.
+- A renumber that cannot be done (a migration that imports another, or an edit of an
+  existing one) sends the item back to its builder with that reason.
+
 ### The drain record (GRPH-P122)
 
 A drain is also a ledger record: one per repo, covering any number of PRDs and lines. A
@@ -350,7 +379,9 @@ whichever project that drain lives. Only the host holding the lease merges; a ho
 refused, or that could not ask, merges nothing and keeps the item due. The lease lapses on
 the presence timeout, so another attached host takes merging over when the merging host
 dies. `gbfleet up --merge` and the review-ready watcher's `--merge` name no PRD, line or
-drain and ask for no lease.
+drain and ask for no lease. The review-ready watcher does read the PRD's
+"Watcher may merge" box before each merge, and leaves the PR to a person while it is off
+(GRPH-3529).
 
 The lease is granted only to a host whose latest declaration on that drain includes
 `gh` (GRPH-2598). `gh` is measured each cycle: logged in, and able to read this repo's
@@ -507,6 +538,14 @@ second host that is the unit you just installed.
 
 ### The arbiter (`--on ruling-wanted`, GRPH-P153)
 
+*Pause (GRPH-3429).* A start that ends `out_of_quota` or `signed_out` uses no try and leaves the
+question wanted. It pauses that machine: no starts (409 `arbiter.paused`) until the reset time
+the child reported, or 30 minutes; then one start is allowed, and the machine pauses again if
+it fails the same way. The arbiter as a whole is paused only when every machine that checked in
+recently is paused; then one alert goes to the server's admins, cleared when a start succeeds.
+Read it at `GET /api/arbiter/pause`. A child that already recommended is recorded as
+`recommended` even if the watcher later reports `out_of_quota` or `signed_out` (GRPH-3432).
+
 `gbfleet until --on ruling-wanted --project <id>` starts one arbiter child for each question in
 the project that has already been handed to a person and carries no recommendation for its
 current version. The child follows the `graphban-arbiter` skill and calls `recommend_ruling`
@@ -535,6 +574,24 @@ once: it only recommends, and the person decides on the Triage page
   against every start with no ending, so two machines cannot both pass it; a refusal is a 409
   (`arbiter.at_start_limit`), uses no try and leaves nothing behind. A start made by an older
   per-project watcher counts towards the limit and is never refused by it.
+- **`--all-projects` (GRPH-3431).** `gbfleet until --on ruling-wanted --all-projects` is the
+  whole-server watcher: no `--repo`, and refused with a reason beside `--project`, `--model`,
+  `--adapter VENDOR:MODEL`, `--request`, `--tier` or any `--on` but `ruling-wanted`. Each cycle
+  (`arbiter_server.cycle`) it records the children that ended (`reap_arbiters`, so a restarted
+  watcher still records the ones it had running; a child that ended by itself on its harness's
+  own final error record saying the model is out of quota or signed out is recorded
+  `out_of_quota` or `signed_out`, with the reset time when the harness gave one, so the server
+  pauses and no try is used — GRPH-3432; a child that already recommended is recorded as
+  `recommended` even if a quota or signed-out message follows; a normal result that merely
+  quotes such words is `exited`, and only the kind and the reset time are sent), reports itself with
+  `PUT /api/arbiter/watcher` (machine, model, interval), reads `GET /api/arbiter/wanted`, and
+  asks `POST /api/arbiter/starts` for each question in the order given, stopping when the server
+  says the limit is reached. The model is the server's; the start returns the seat and the
+  child's key, so the watcher registers no agent and mints no enrolment. A 409 is "not now": it
+  is logged once, uses no try and starts no child. A child that cannot be spawned after the
+  server recorded its start is recorded as `failed_to_start` in the same cycle. The watcher's
+  key is in neither the child's environment, command line nor files. A server without
+  `/api/arbiter` answers 404 and the watcher says so and starts nothing.
 - **One model for the server (GRPH-3428).** The server setting stores one `harness:model`.
   `GET /api/settings/arbiter` lists `choices`: the packaged tier map's (`fleet_matrix.ROWS`)
   `frontier` and `s` rows on a harness whose child can be limited to the arbiter's tools
@@ -585,6 +642,22 @@ once: it only recommends, and the person decides on the Triage page
   `{seat_file}`.
 - Stopping the watcher stops new recommendations and nothing else: questions still reach the
   person as before.
+
+- **`gbfleet arbiter setup --server URL` (GRPH-3434).** One command on the machine that will
+  host the whole-server arbiter. It reads the watcher's key from a hidden prompt, or from
+  standard input when piped (`gban ... | gbfleet arbiter setup --server URL`); the key is never
+  an argument. Before writing anything it checks the key against the server, that the server is
+  new enough, the model the admin chose, and that the model's harness is installed and signed
+  in here; any of these stops it with a sentence saying what to do. On macOS a signed-in
+  Claude Code keeps its login in the Keychain rather than `~/.claude/.credentials.json`, so
+  setup asks whether that Keychain item exists and never reads the secret. A login that is
+  only `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` in the setup shell is named in the
+  output: the installed service does not inherit that environment. It then installs one service
+  named `arbiter` (`until --on ruling-wanted --all-projects --adapter <harness>`, no repo or
+  clone), with the key only in the owner-only `arbiter.env`, and makes one check-in itself so
+  the server has seen it before the command ends. Running it again replaces the key and the
+  service under the same name. A per-project arbiter service already on the machine is named
+  and left alone.
 
 ## Harness config
 

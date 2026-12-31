@@ -3,7 +3,7 @@ import * as React from "react";
 import { useReducedMotion } from "@/components/kit/shapes";
 import type { LiveRoom } from "@/lib/types";
 
-import { Room, type RoomsView } from "./Room";
+import { Room, type RoomLinks, type RoomsView } from "./Room";
 import { roomTickets } from "./liveUtils";
 import "./live.css";
 
@@ -29,9 +29,37 @@ function useMovedTickets(rooms: LiveRoom[]): Set<string> {
   return moved;
 }
 
+/** Which projects a room links to or is linked from, as tags when the project read has them.
+ *  Directions on the read are relative to the filter's home room (`self`); invert them for a
+ *  linked room so its header still describes its own links. */
+function roomLinks(
+  room: LiveRoom,
+  rooms: LiveRoom[],
+  label: (r: LiveRoom) => string,
+): RoomLinks {
+  const to: string[] = [];
+  const from: string[] = [];
+  if (room.direction === "self") {
+    for (const other of rooms) {
+      if (other.project_id === room.project_id) continue;
+      if (other.direction === "out" || other.direction === "both") to.push(label(other));
+      if (other.direction === "in" || other.direction === "both") from.push(label(other));
+    }
+  } else {
+    const home = rooms.find((r) => r.direction === "self");
+    if (home && home.project_id !== room.project_id) {
+      if (room.direction === "in" || room.direction === "both") to.push(label(home));
+      if (room.direction === "out" || room.direction === "both") from.push(label(home));
+    }
+  }
+  return { to, from };
+}
+
 interface RoomsProps {
   rooms: LiveRoom[];
-  view: RoomsView;
+  initialView: RoomsView;
+  /** Project id -> tag, from the project read. */
+  projectTags?: Record<string, string>;
   hidden: Set<string>;
   /** Rooms not updating, by project id: their tickets stop showing as moving. */
   stale?: Set<string>;
@@ -41,13 +69,17 @@ interface RoomsProps {
   onTicket?: (ticketId: string) => void;
 }
 
-/** Each project in the filter is a room (GRPH-2937). */
-export function Rooms({ rooms, view, hidden, stale, onHide, onShow, onTicket }: RoomsProps) {
+/** Each project in the filter is a room card in a grid (GRPH-2937, GRPH-3518). Clicking a
+ *  project name opens that room alone at full width with its queues; "All rooms" goes back. */
+export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, onShow, onTicket }: RoomsProps) {
   const reduced = useReducedMotion();
   const moved = useMovedTickets(rooms);
-  const [openId, setOpenId] = React.useState<string | null>(null);
+  const [soloId, setSoloId] = React.useState<string | null>(null);
   const shown = rooms.filter((r) => !hidden.has(r.project_id));
   const hiddenRooms = rooms.filter((r) => hidden.has(r.project_id));
+  const solo = soloId && shown.some((r) => r.project_id === soloId) ? soloId : null;
+  const visible = solo ? shown.filter((r) => r.project_id === solo) : shown;
+  const label = (r: LiveRoom) => projectTags?.[r.project_id] ?? r.name;
   return (
     <div className="space-y-3">
       {hiddenRooms.length > 0 && (
@@ -65,24 +97,40 @@ export function Rooms({ rooms, view, hidden, stale, onHide, onShow, onTicket }: 
           ))}
         </div>
       )}
-      {shown.map((r) => {
-        const roomMoved = new Set(
-          [...moved].filter((k) => k.startsWith(`${r.project_id}:`)).map((k) => k.slice(r.project_id.length + 1)),
-        );
-        return (
-          <Room
-            key={r.project_id}
-            room={r}
-            view={view}
-            open={openId === r.project_id}
-            moved={roomMoved}
-            reduced={reduced || !!stale?.has(r.project_id)}
-            onToggleOpen={() => setOpenId((id) => (id === r.project_id ? null : r.project_id))}
-            onHide={() => onHide(r.project_id)}
-            onTicket={onTicket}
-          />
-        );
-      })}
+      {solo && (
+        <button
+          type="button"
+          onClick={() => setSoloId(null)}
+          className="rounded-lg border border-control px-2.5 py-1 text-[12px] text-muted hover:border-control-hover hover:text-fg-2"
+        >
+          All rooms
+        </button>
+      )}
+      <div className="live-rooms-grid">
+        {visible.map((r) => {
+          const roomMoved = new Set(
+            [...moved].filter((k) => k.startsWith(`${r.project_id}:`)).map((k) => k.slice(r.project_id.length + 1)),
+          );
+          return (
+            <Room
+              key={r.project_id}
+              room={r}
+              tag={projectTags?.[r.project_id] ?? r.project_id.toUpperCase()}
+              links={roomLinks(r, rooms, label)}
+              initialView={initialView}
+              open={solo === r.project_id}
+              moved={roomMoved}
+              reduced={reduced || !!stale?.has(r.project_id)}
+              onOpenAlone={() => setSoloId(r.project_id)}
+              onHide={() => {
+                if (solo === r.project_id) setSoloId(null);
+                onHide(r.project_id);
+              }}
+              onTicket={onTicket}
+            />
+          );
+        })}
+      </div>
       {shown.length === 0 && rooms.length > 0 && (
         <p className="text-[11.5px] text-faint">Every room is hidden.</p>
       )}

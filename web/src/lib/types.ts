@@ -20,7 +20,7 @@ export interface ItemCreateBody extends Partial<ItemDetail> {
   blocks?: string;
 }
 
-export type ItemKind = "feature" | "fix" | "chore" | "";
+export type ItemKind = "feature" | "fix" | "performance" | "chore" | "";
 /**
  * Where an item's work lands (GRPH-832). `repo` changes files in a worktree; `deploy` acts on
  * a running system and is refused to every spawned agent, on every path. Only a signed-in
@@ -100,6 +100,8 @@ export interface Project {
   auto_extract: boolean;
   mcp_enabled: boolean;
   embed_model: string;
+  /** A benchmark run created this project (GRPH-3513). */
+  is_benchmark?: boolean;
   /** Normalized repository (`github.com/acme/app`); null = never set (GRPH-1365). */
   repo_url?: string | null;
   /** Every repository the project owns, normalized, `repo_url` first (GRPH-2689); [] = never set. */
@@ -153,6 +155,8 @@ export interface ProjectSummary {
   last_activity_at: string | null;
   /** Only present on an `include_archived` read; null is live (GRPH-1955). */
   archived_at?: string | null;
+  /** A benchmark run created this project (GRPH-3513). */
+  is_benchmark?: boolean;
 }
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -331,7 +335,8 @@ export interface Machine {
 }
 
 /** GET /api/auth/sessions — one sign-in (GRPH-P137 Sessions). `state` is `active`,
- *  `revoked` (signed out) or `expired` (idle past the refresh lifetime); `last_activity_at`
+ *  `revoked` (signed out) `expired` (idle past the refresh lifetime) or `max_age` (a browser sign-in past its
+ *  maximum age; `ends_at` is its end date, null for a CLI one); `last_activity_at`
  *  includes activity by any live key the session owns, `live_keys` counts them. */
 export interface Session {
   id: string;
@@ -345,7 +350,9 @@ export interface Session {
   revoked: boolean;
   revoked_at: string | null;
   live_keys: number;
-  state: "active" | "revoked" | "expired";
+  state: "active" | "revoked" | "expired" | "max_age";
+  /** When a browser sign-in ends however active it is; null for a CLI one. */
+  ends_at?: string | null;
   /** The caller's own sign-in — the session this browser tab is using. */
   current: boolean;
 }
@@ -1042,6 +1049,8 @@ export interface Item {
   status: Status;
   tags: string[];
   touchpoints: string[];
+  /** Suggested from the touchpoints, or chosen (GRPH-3486); null = none. */
+  area?: string | null;
   effort: number;
   sort_order: number;
   blocker: string;
@@ -1622,12 +1631,25 @@ export interface TriagePrdLinkRow extends TriageFeedBase {
   can_decide: boolean;
 }
 
+/** A pending project-link request addressed to this project (GRPH-3496). The owner
+ *  sees it where questions for them already appear. `can_decide` is whether the
+ *  viewer is the signed-in owner of this project. */
+export interface TriageProjectLinkRow extends TriageFeedBase {
+  kind: "project_link";
+  by: string;
+  reason: string;
+  from: { id: string; name: string | null };
+  to: { id: string; name: string | null };
+  can_decide: boolean;
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
   | TriageCollisionRow
   | TriageAnsweredRow
-  | TriagePrdLinkRow;
+  | TriagePrdLinkRow
+  | TriageProjectLinkRow;
 
 export interface TriageFeed {
   rows: TriageFeedRow[];
@@ -3740,6 +3762,22 @@ export interface LiveRoom {
   /** Tickets no agent holds (GRPH-3404). Absent from a server that predates it: the room
    *  then draws only held tickets. */
   unheld?: LiveUnheld;
+  /** One entry per PRD with an open ticket in the room (GRPH-3514). Absent from an older server. */
+  prds?: LiveRoomPrd[];
+  /** The maintenance line's counts; null when the room has no open fix on it. */
+  maintenance?: LiveRoomProgress | null;
+}
+
+/** `done`/`total` are the Roadmap card's: every ticket, on the board or not. */
+export interface LiveRoomProgress {
+  done: number;
+  total: number;
+  last_activity_at: string | null;
+}
+
+export interface LiveRoomPrd extends LiveRoomProgress {
+  key: string;
+  title: string;
 }
 
 /** One ticket nobody holds right now: waiting for a builder, a reviewer or a person. */
@@ -5019,7 +5057,7 @@ export type FoundBugMode = "fix_in_build" | "file_ticket";
 /** One row of the bell's panel (GRPH-1527). */
 export interface AlertRow {
   id: string;
-  kind: "response_needed" | "drain_drained" | "drain_stalled" | "drain_stuck" | "watcher_cap" | "watcher_refused" | "watcher_notice";
+  kind: "response_needed" | "drain_drained" | "drain_stalled" | "drain_waiting" | "drain_stuck" | "watcher_cap" | "watcher_refused" | "watcher_notice";
   /** The project the wait lives in — the Triage row is there. */
   project: string;
   /** The project's tag, for the meta line. */
@@ -5043,6 +5081,16 @@ export interface AlertRow {
   asked_by: string | null;
   created_at: string | null;
   read: boolean;
+  /** On `response_needed` rows (GRPH-3515): the ticket's stage as Live reads it; null with no ticket. */
+  stage?: LiveStage | null;
+  /** On `response_needed` rows: the recommendation Triage would offer first, else null. */
+  recommendation?: AlertRecommendation | null;
+}
+
+export interface AlertRecommendation {
+  text: string;
+  reason: string;
+  source: "arbiter" | "asker";
 }
 
 /** Browser push availability (GRPH-1528): `configured` is false without VAPID keys. */
@@ -5629,4 +5677,11 @@ export interface FlowItemTimeline {
     reason: string | null;
     runs: { measured: boolean; elapsed_seconds: number | null; jobs: { name: string; runner_wait_seconds: number | null; running_seconds: number | null }[] }[];
   };
+}
+
+/** One entry in a project's area list (GRPH-3486). A subject wins over a part of the code. */
+export interface ProjectArea {
+  name: string;
+  kind: "code" | "subject";
+  paths: string[];
 }

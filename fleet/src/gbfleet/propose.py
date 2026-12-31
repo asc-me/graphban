@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1876,6 +1877,20 @@ def reviewed_commit(item: dict) -> str:
     return found
 
 
+#: The words in the supervisor's note that it left a CI-green head behind the trunk
+#: (GRPH-3582). Written by `supervisor._keep_green_head`, read by `kept_green`.
+KEPT_GREEN = "kept at its green head"
+
+
+def kept_green(item: dict) -> bool:
+    """Whether this item's branch was left behind the trunk to keep its `suite_green`."""
+    return any(
+        isinstance(e, dict) and e.get("kind") == "note"
+        and str(e.get("detail") or "").startswith("gbfleet: ")
+        and KEPT_GREEN in str(e.get("detail") or "")
+        for e in item.get("evidence") or [])
+
+
 def green_commits(item: dict) -> set[str]:
     """Every commit some attestation reports `suite_green` PASSED on.
 
@@ -2003,6 +2018,11 @@ def release_ref(roster: dict | None) -> str:
 
 
 MERGE_METHODS = ("squash", "merge", "rebase")
+
+#: GRPH-3529. The `checked` entries of a merge held for the PRD's "Watcher may merge" box.
+WATCHER_MERGE_OFF = "watcher-merge-off"
+WATCHER_MERGE_UNREAD = "watcher-merge-unread"
+MergeHold = Callable[[], tuple[str, str] | None]
 
 
 def merge_method(ctx: dict | None) -> str:
@@ -2401,6 +2421,45 @@ def replays_clean(repo: Path, reviewed: str, head: str, base: str, *,
     return bool(made) and made[0].strip() == want
 
 
+def _untested_overlap(repo: Path, base_ref: str, branch: str,
+                      head: str) -> tuple[list[str], str]:
+    """(files `head` and the base commits it lacks both change, why it could not be asked).
+
+    GRPH-3582. The same test that would have merged the trunk in before the proposal
+    (`supervisor._classify_behind`), asked against the base as it is now. A question git
+    cannot answer is a reason, never "no overlap".
+    """
+    from .worktree import changed_paths
+
+    base = f"origin/{base_ref}" if base_ref else "origin/HEAD"
+    unread = f"cannot tell whether {head[:12] or 'the head'} has been tested against {base}"
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True,
+                              timeout=120)
+
+    try:
+        if not head or not Path(repo).is_dir():
+            return [], unread
+        wanted = [f"+refs/heads/{n}:refs/remotes/origin/{n}" for n in (base_ref,) if n]
+        if git("fetch", "-q", "origin", *wanted).returncode != 0:
+            return [], f"{unread}: fetch failed"
+        if branch and not _commit_here(repo, head):
+            git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+        if _contains(repo, head, base):
+            return [], ""
+        fork = git("merge-base", head, base)
+        if fork.returncode != 0:
+            return [], unread
+        missed = changed_paths(repo, fork.stdout.strip(), base)
+        own = changed_paths(repo, fork.stdout.strip(), head)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"{unread}: {exc}"
+    if missed is None or own is None:
+        return [], unread
+    return sorted(set(missed) & set(own)), ""
+
+
 def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: str, head: str,
                    checked: list[str], method: str = "squash") -> Merged:
     """A PR behind its base is rebased and left for CI to run at the new head (GRPH-1389).
@@ -2522,7 +2581,9 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
           siblings: list[str] | tuple[str, ...] = (),
           covering=(), local_full: bool = False,
           red: set[str] | frozenset[str] = frozenset(),
-          branch: str = "") -> Merged:
+          branch: str = "",
+          hold: MergeHold | None = None,
+          keep_current: bool = False) -> Merged:
     """Finish one item's merge, or say exactly which precondition stopped it.
 
     `reviewed` is the commit the sign-off attestation names; `green` is every commit CI has
@@ -2549,6 +2610,11 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     never the reviewed commit, and with no GRPH-1032 exemption: merging main brings in the
     code the scan exists to check. Any other base, or an unset ref, skips it. Nothing here
     calls `scan_status` or reads Stack.
+
+    `keep_current` is `kept_green`: gbfleet left this branch behind the trunk to keep its
+    CI pass (GRPH-3582), so a head missing trunk commits that change its files is treated as
+    BEHIND here, whatever the forge says. This repository's forge does not require a PR to be
+    up to date, and would otherwise merge a result nothing has tested.
 
     `siblings` are the item's other PRs (`pr_receipts`). When the selected PR's head is not
     the reviewed commit, the one sibling at that commit (already MERGED first, else OPEN)
@@ -2580,6 +2646,13 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     marked ready, rebased, merged and closed with the installation holder's token through
     `gitlab_remote`, and `gh` is never asked; nothing else differs.
 
+    `hold` is asked once a PR is found OPEN, before anything touches it, and again
+    immediately before each forge merge: the `--auto` write and the plain retry when
+    auto-merge is disallowed (GRPH-3529). It returns None to go on, or `(check, reason)`
+    to leave the PR as it is. A PR somebody else merged is read and recorded without
+    asking. The callback stays a callback: a sibling lookup's reason is a separate value,
+    and writing it over `hold` drops the policy on a hit.
+
     Never raises and never fails a wave. Every path returns a `Merged` that says what it did,
     and names the release ref it used.
     """
@@ -2588,10 +2661,35 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     got = _merge(repo, item_id, selector, reviewed=reviewed, green=green, paths=paths,
                  release=release, method=method, scans=scans, siblings=tuple(siblings or ()),
                  covering=covering if callable(covering) else tuple(covering or ()),
-                 local_full=local_full, red=frozenset(red), branch=branch)
+                 local_full=local_full, red=frozenset(red), branch=branch, hold=hold,
+                 keep_current=keep_current)
     if got.ok and siblings:
         got = replace(got, closed=_close_superseded(repo, got, siblings))
     return replace(got, release=release_phrase(release))
+
+
+def held_merge(item_id: str, selector: str, url: str, held: tuple[str, str],
+               checked: list[str] | tuple[str, ...] = ()) -> "Merged":
+    """A merge `hold` stopped (GRPH-3529). Pending: the item stays `done` and is asked again."""
+    check, reason = held
+    return Merged(item=item_id, selector=selector, url=url, pending=True, reason=reason,
+                  checked=tuple(checked) + (check,))
+
+
+def _ask_hold(hold, item_id: str, selector: str, url: str,
+              checked: list[str]) -> Merged | None:
+    """What `hold` says now, or None to go on (GRPH-3529).
+
+    Only a callable is a policy. The sibling lookup returns a reason string from the same
+    slot; treating that string as the callback dropped the policy whenever a sibling hit
+    (the reason is "" on a hit, which then read as "nothing is holding the merge").
+    """
+    if not callable(hold):
+        return None
+    held = hold()
+    if not held:
+        return None
+    return held_merge(item_id, selector, url, held, checked)
 
 
 def close_after_merge(repo: Path, got: "Merged") -> "Merged":
@@ -2688,21 +2786,25 @@ def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed:
                  green: set[str], paths, release: str, scans, siblings: tuple[str, ...],
                  method: str = "squash", covering=(), local_full: bool = False,
                  red: frozenset[str] = frozenset(),
-                 checked: list[str], miss: Merged | None = None) -> Merged:
+                 checked: list[str], miss: Merged | None = None, hold=None,
+                 keep_current: bool = False) -> Merged:
     """Merge the item's sibling PR at `reviewed` in place of the selected `pr`, or hold
     naming every PR checked (`miss` instead, when given). The recursion gets no siblings,
     so it cannot loop (GRPH-1219)."""
     url = str(pr.get("url") or "")
     head = str(pr.get("headRefOid") or "")
-    sibling, hold, rereview = _sibling_at(repo, item_id, selector, url, head, reviewed, siblings)
+    # `why` is the lookup's reason. It must stay off `hold`: that parameter is the policy
+    # callback, and "" on a hit used to replace it, so the sibling merged with the box off.
+    sibling, why, rereview = _sibling_at(repo, item_id, selector, url, head, reviewed, siblings)
     if not sibling:
         if miss is not None:
             return miss
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
-                      rereview=rereview, reason=hold)
+                      rereview=rereview, reason=why)
     got = _merge(repo, item_id, sibling, reviewed=reviewed, green=green, paths=paths,
                  covering=covering, local_full=local_full, red=red,
-                 release=release, scans=scans, method=method)
+                 release=release, scans=scans, method=method, hold=hold,
+                 keep_current=keep_current)
     # The selected PR is the one we are leaving. Say so whether its head moved or it is
     # simply closed: a closed PR at the reviewed commit still yields to the open sibling.
     why = (f"sibling={sibling} (selected {_pr_ref(pr, selector)} head {head[:12] or '?'}"
@@ -2801,7 +2903,8 @@ def _push_unpushed_descendant(repo: Path, item_id: str, selector: str, url: str,
 def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set[str],
            paths, release: str, scans, siblings: tuple[str, ...] = (),
            method: str = "squash", covering=(), local_full: bool = False,
-           red: frozenset[str] = frozenset(), branch: str = "") -> Merged:
+           red: frozenset[str] = frozenset(), branch: str = "", hold=None,
+           keep_current: bool = False) -> Merged:
     checked: list[str] = []
     from . import gitlab_remote
     lab = on_gitlab(repo)
@@ -2896,7 +2999,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             got = _via_sibling(repo, item_id, selector, pr, reviewed=reviewed, green=green,
                                paths=paths, release=release, scans=scans, method=method,
                                siblings=siblings, covering=covering, checked=checked,
-                               local_full=local_full, red=red)
+                               local_full=local_full, red=red, hold=hold,
+                  keep_current=keep_current)
             if got.ok or got.pending:
                 return got
             return replace(got, rereview=False, skipped=True, ok=False, reason=uncovered,
@@ -2915,7 +3019,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             return _via_sibling(repo, item_id, selector, pr, reviewed=reviewed, green=green,
                                 paths=paths, release=release, scans=scans, method=method,
                                 siblings=siblings, covering=covering, checked=checked, miss=not_open,
-                                local_full=local_full, red=red)
+                                local_full=local_full, red=red, hold=hold,
+                  keep_current=keep_current)
         return not_open
     checked.append("open")
     if pr.get("isCrossRepository"):
@@ -2923,6 +3028,13 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                       reason="PR comes from a fork; the supervisor merges only branches of "
                              "this repository", checked=tuple(checked))
     checked.append("same-repo")
+
+    # GRPH-3529. Asked here, before a push, a rebase, a bounce or the merge itself, and on
+    # every attempt. Asked again at the forge write below: this read is before the checks,
+    # and a box unticked while those run must still stop the write.
+    stopped = _ask_hold(hold, item_id, selector, url, checked)
+    if stopped is not None:
+        return stopped
 
     # THE CHECK THIS EXISTS FOR. Commit against commit, never branch against branch: a push
     # after review keeps the branch name and changes the head, and a comparison on names
@@ -2947,7 +3059,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         # PR" is the hold that means none of them is at the commit.
         kw = dict(reviewed=reviewed, green=green, paths=paths, release=release,
                   scans=scans, method=method, covering=covering, checked=checked,
-                  local_full=local_full, red=red)
+                  local_full=local_full, red=red, hold=hold,
+                  keep_current=keep_current)
         known = tuple(siblings)
         sibling_hold = (_via_sibling(repo, item_id, selector, pr, siblings=known, **kw)
                         if known else None)
@@ -3099,6 +3212,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # person reads should name `not_approved`, not only the GitHub word it was mapped to.
     its_word = str(pr.get("mergeStatusDetail") or "").strip()
     its_word = f"; GitLab says {its_word}" if its_word else ""
+    if (keep_current and status not in ("BEHIND", "DIRTY") and mergeable != "CONFLICTING"):
+        untested, why = _untested_overlap(repo, base_ref, str(pr.get("headRefName") or branch),
+                                          head)
+        if why:
+            return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                          reason=why)
+        if untested:
+            status = "BEHIND"
     if status == "BEHIND":
         # GRPH-2608. A stale migration has to be rewritten and pushed BEFORE
         # `pr update-branch`. Rebasing first replays the branch's file beside the
@@ -3183,6 +3304,11 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # GRPH-2008: pinned to the head checked above. Without it a push between that check and
     # this call merges a head the sign-off does not cover; with it `gh` refuses instead.
     pin = ["--match-head-commit", head] if head else []
+    # GRPH-3529. The read above is before the checks. This one is the forge write: a box
+    # unticked while alembic, a renumber or CI was being read still stops the merge.
+    stopped = _ask_hold(hold, item_id, selector, url, checked)
+    if stopped is not None:
+        return stopped
     try:
         if lab:
             # The same pin as `--match-head-commit`: GitLab's `sha`. The request is CLEAN
@@ -3212,7 +3338,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             # GitHub does not see the PR as mergeable this instant. That is a setting, not a
             # defect in the item: ask once more as a plain merge, still pinned to the
             # reviewed head, and if the forge is not ready either, hold for a later tick.
-            return _merge_without_auto(repo, item_id, selector, url, method, pin, checked)
+            return _merge_without_auto(
+                repo, item_id, selector, url, method, pin, checked, hold=hold)
         said = tail[-1][:200] if tail else done.returncode
         return Merged(item=item_id, selector=selector, url=url, skipped=True,
                       checked=tuple(checked),
@@ -3249,23 +3376,29 @@ def auto_merge_not_allowed(text: str) -> bool:
 
 
 def _merge_without_auto(repo: Path, item_id: str, selector: str, url: str, method: str,
-                        pin: list[str], checked: list[str]) -> Merged:
+                        pin: list[str], checked: list[str], *, hold=None) -> Merged:
     """Merge with no `--auto`, pinned like the first try; a refusal is a hold (GRPH-3032).
 
     Neither `skipped` nor a leave-done marker: the item keeps its sign-off and no builder is
     handed a repository setting. The next tick asks again, and merges once the PR is ready.
     The forge's own words are not quoted into the reason, so none of them can read as a
     leave-done marker.
+
+    `hold` is asked again here, at this write. The read before `--auto` is not this write:
+    a box unticked while that call ran must still stop the plain retry (GRPH-3529).
     """
-    hold = ("the repository does not allow auto-merge, and the PR is not mergeable at once; "
-            "the merge is tried again on a later tick")
+    stopped = _ask_hold(hold, item_id, selector, url, checked)
+    if stopped is not None:
+        return stopped
+    again = ("the repository does not allow auto-merge, and the PR is not mergeable at once; "
+             "the merge is tried again on a later tick")
     try:
         _gh(repo, "pr", "merge", selector,
             f"--{method if method in MERGE_METHODS else 'squash'}", *pin, timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url,
                       checked=tuple(checked) + ("auto-merge=disallowed",),
-                      reason=f"{hold} (gh could not run: {exc})")
+                      reason=f"{again} (gh could not run: {exc})")
     after, _ = view(repo, selector)
     if after is not None and str(after.get("state") or "").upper() == "MERGED":
         commit = _merge_commit(after)
@@ -3273,7 +3406,7 @@ def _merge_without_auto(repo: Path, item_id: str, selector: str, url: str, metho
                       checked=tuple(checked) + ("auto-merge=disallowed", "merged"),
                       reason="" if commit else "merged, but gh reported no merge commit")
     return Merged(item=item_id, selector=selector, url=url,
-                  checked=tuple(checked) + ("auto-merge=disallowed",), reason=hold)
+                  checked=tuple(checked) + ("auto-merge=disallowed",), reason=again)
 
 
 # --- backport onto stable (GRPH-2622) -----------------------------------------------------------
@@ -3348,6 +3481,7 @@ class Backport:
     reopen: bool = False
     reason: str = ""
     write: bool = True
+    held: tuple[str, str] | None = None
 
     def column(self) -> dict:
         return {
@@ -3529,7 +3663,8 @@ def _open_stable_pr(repo: Path, item_id: str, branch: str) -> dict | None:
     return None
 
 
-def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str) -> Backport:
+def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str,
+                hold: MergeHold | None) -> Backport:
     """Mark the stable PR ready and squash-merge it. No new sign-off.
 
     The caller has already checked that the diff matches and CI is green.
@@ -3537,6 +3672,9 @@ def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str)
     """
     try:
         _gh(repo, "pr", "ready", selector)
+        # The PRD can change while the forge marks the stable PR ready.
+        if hold is not None and (held := hold()):
+            return replace(state_fields, write=False, reason=held[1], held=held)
         done = _gh(
             repo, "pr", "merge", selector, "--squash", "--auto",
             "--match-head-commit", head,
@@ -3576,7 +3714,7 @@ def _land_clean(repo: Path, *, state_fields: Backport, selector: str, head: str)
 
 
 def _finish_signed(repo: Path, item: dict, green: set[str], main: str,
-                   branch: str, pr_url: str) -> Backport:
+                   branch: str, pr_url: str, hold: MergeHold | None) -> Backport:
     """A conflict (or a diff that did not match) waits on an independent sign-off.
 
     When the latest sign-off names the stable PR's head and that head is green,
@@ -3610,7 +3748,7 @@ def _finish_signed(repo: Path, item: dict, green: set[str], main: str,
             reason="signed-off backport is on stable",
         )
     return _land_clean(
-        repo, state_fields=waiting, selector=url or pr_url or name, head=head,
+        repo, state_fields=waiting, selector=url or pr_url or name, head=head, hold=hold,
     )
 
 
@@ -3680,7 +3818,7 @@ def _open_cherry_pick(repo: Path, item: dict, main: str, branch: str) -> Backpor
 
 
 def _advance_pending(repo: Path, item: dict, green: set[str], main: str,
-                     branch: str, pr_url: str) -> Backport:
+                     branch: str, pr_url: str, hold: MergeHold | None) -> Backport:
     pr, err = _load_pr(repo, pr_url)
     if pr is None:
         return Backport(
@@ -3717,11 +3855,11 @@ def _advance_pending(repo: Path, item: dict, green: set[str], main: str,
     current = Backport(
         state="pending", pr=url, branch=name, main_commit=main, stable_commit=head,
     )
-    return _land_clean(repo, state_fields=current, selector=url or name, head=head)
+    return _land_clean(repo, state_fields=current, selector=url or name, head=head, hold=hold)
 
 
 def advance_backport(repo: Path, item: dict, *, green: set[str],
-                     main_commit: str = "") -> Backport | None:
+                     main_commit: str = "", hold: MergeHold | None = None) -> Backport | None:
     """Move one marked item toward `stable`. None when it is not a backport.
 
     A clean cherry-pick whose patch-id matches the squash is opened against
@@ -3741,7 +3879,7 @@ def advance_backport(repo: Path, item: dict, *, green: set[str],
     branch = str(column.get("branch") or "") or backport_branch(item_id)
     pr_url = str(column.get("pr") or "")
     if state == "conflict":
-        return _finish_signed(repo, item, green, main, branch, pr_url)
+        return _finish_signed(repo, item, green, main, branch, pr_url, hold)
     if state == "pending" and pr_url:
-        return _advance_pending(repo, item, green, main, branch, pr_url)
+        return _advance_pending(repo, item, green, main, branch, pr_url, hold)
     return _open_cherry_pick(repo, item, main, branch)

@@ -133,7 +133,8 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict, asking_k
         item = items_svc.create_item(
             db, title=str(t.get("title") or t["id"]), description=str(t.get("description") or ""),
             tags=["bench"], touchpoints=list(t.get("touchpoints") or []),
-            project_id=scratch.id, status="review" if is_review else "next", commit=False)
+            project_id=scratch.id, status="review" if is_review else "next",
+            kind="chore", commit=False)
         if is_review:
             # A review task is work someone else built: attributed to the run's planner agent,
             # branch = the task's ref, so `claim_review` hands it to the reviewer child.

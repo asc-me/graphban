@@ -1,4 +1,4 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -407,15 +407,38 @@ export function refusalRule(e: unknown): string | null {
   }
 }
 
+const SIGNIN_ENDED_KEY = "al_signin_ended";
+
+/** Why the last browser sign-in ended, and the page the person was on (GRPH-P167). Set when
+ *  a refresh is refused for maximum age; read once by the sign-in page. */
+export function takeSignInEnded(): { reason: "max_age"; path: string } | null {
+  const raw = sessionStorage.getItem(SIGNIN_ENDED_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+export function clearSignInEnded() {
+  sessionStorage.removeItem(SIGNIN_ENDED_KEY);
+}
+
 async function refresh(): Promise<boolean> {
   const rt = getRefreshToken();
   if (!rt) return false;
   const res = await fetch("/api/auth/refresh", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ refresh_token: rt }),
+    body: JSON.stringify({ refresh_token: rt, client: "browser" }),
   });
   if (!res.ok) {
+    if (res.status === 401 && (await res.clone().text().catch(() => "")).includes("session max_age")) {
+      sessionStorage.setItem(
+        SIGNIN_ENDED_KEY,
+        JSON.stringify({ reason: "max_age", path: window.location.pathname + window.location.search }),
+      );
+    }
     setRefreshToken(null);
     accessToken = null;
     return false;
@@ -535,14 +558,21 @@ export interface ProjectLink {
   removed_by_user_id: string | null;
   rule_spec_ids: string[];
   contract_spec_ids: string[];
-  /** `open` while filing works, or the sentence that the link is gone. */
+  /** `open` while filing works, or the sentence that the link is gone or waiting for the owner. */
   filing: string;
+  /** `live`, `requested` (waiting for the linked project's owner) or `declined` (GRPH-3496). */
+  consent?: "live" | "requested" | "declined";
+  agreed_by_user_id?: string | null;
+  /** Live with no recorded agreement: made before owners were asked (GRPH-3497). */
+  made_before_owners_asked?: boolean;
 }
 
 /** GET /projects/{id}/links adds which end this project is. */
 export interface ProjectLinkView extends ProjectLink {
   /** `out` when this project is the source; `in` when it is the target. */
   direction: "out" | "in";
+  /** True only for the signed-in owner of this project when the link waits on them. */
+  can_answer?: boolean;
 }
 
 /** The three things an upstream report can be about (GRPH-P87). */
@@ -1104,6 +1134,13 @@ export const api = {
     request<{ ok: boolean; started: boolean; tag: string }>("/platform/update-apply", {
       method: "POST",
       body: JSON.stringify({ tag }),
+    }),
+  projectAreas: (projectId: string) =>
+    request<{ areas: ProjectArea[] }>(`/projects/${projectId}/areas`),
+  putProjectAreas: (projectId: string, areas: ProjectArea[]) =>
+    request<{ areas: ProjectArea[] }>(`/projects/${projectId}/areas`, {
+      method: "PUT",
+      body: JSON.stringify({ areas }),
     }),
   gitops: (projectId: string) => request<GitopsView>(`/projects/${projectId}/gitops`),
   updateGitops: (projectId: string, body: GitopsPatch) =>
@@ -2175,6 +2212,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ to_project_id: toProjectId }),
     }),
+  /** The owner of the linked project answers a request (GRPH-3496). */
+  answerProjectLink: (linkId: string, accept: boolean) =>
+    request<ProjectLink>(
+      `/project-links/${encodeURIComponent(linkId)}/${accept ? "accept" : "decline"}`,
+      { method: "POST" },
+    ),
   /** Either end may remove. Items already filed in the target stay. */
   removeProjectLink: (id: string, linkId: string) =>
     request<ProjectLink>(

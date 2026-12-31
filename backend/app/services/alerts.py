@@ -24,7 +24,7 @@ KIND = "response_needed"
 #: is finished for the watcher — a planner's acknowledgement or a person, not a retry, clears
 #: it — so the next queued PRD may start. The refused items stay listed in the notice.
 DRAIN_KINDS = {"drained": "drain_drained", "stalled": "drain_stalled",
-               "reach_refused": "drain_reach_refused"}
+               "waiting": "drain_waiting", "reach_refused": "drain_reach_refused"}
 DRAIN_OUTCOMES = (*DRAIN_KINDS, "working")
 #: The alert kind -> the outcome it records, for reading a PRD's last drain outcome back.
 DRAIN_OUTCOME_BY_KIND = {kind: outcome for outcome, kind in DRAIN_KINDS.items()}
@@ -73,6 +73,8 @@ def _drain_text(prd_key: str, outcome: str, open_items: list[dict],
     lines = [f"{o['item']}: {o['reason']}" if o.get("reason") else str(o["item"]) for o in open_items]
     if drain:
         lines.insert(0, f"In drain '{drain}':")
+    if outcome == "waiting":
+        return f"{prd_key} waiting on a model limit", "\n".join(lines)
     if outcome == "reach_refused":
         # GRPH-2727. Finished for the watcher, not drained: the items below are refused for
         # reach and no retry moves them. The two ways forward are named, so the notice is an
@@ -172,7 +174,7 @@ def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
         ids.append(new.id)
         push.append(new.id)
     runs_svc.close_from_alert(db, project_id=prd.project_id, prd_id=prd.id, outcome=outcome,
-                              text=body)  # GRPH-2214: the alert closes its run
+                              text=body)  # GRPH-2214: only terminal outcomes close the run
     db.commit()
     return {"alerts": ids, "push": push, "changed": changed}
 
@@ -744,6 +746,38 @@ def _askers(db: Session, wait_ids: list[str]) -> dict[str, Item]:
     return {wait_id: tickets[0] for wait_id, tickets in unfinished_dependants(db, wait_ids).items()}
 
 
+def _stages(db: Session, tickets: list[Item]) -> dict[str, str | None]:
+    """`{ticket id: stage}` as the Live read decides it (GRPH-3515), in a fixed number of
+    statements. A ticket here is unfinished, so its stage never reads the `evidence` that
+    `_LIGHT` defers."""
+    from app.services import live_stage as stage_svc
+
+    return {i: row["stage"] for i, row in stage_svc.for_items(db, tickets).items()}
+
+
+def _recommendations(db: Session, waits: list[Item]) -> dict[str, dict | None]:
+    """`{wait id: {text, reason, source} | None}` (GRPH-3515), one statement for all of them.
+
+    Triage's rule: its primary Accept is the arbiter's `recommend` row for this version of
+    the question, shown; one held back to be answered first is not read here either. With no
+    such row, the asking agent's own pick. None is "neither exists"."""
+    from app.services import rulings as rulings_svc
+
+    rows = rulings_svc.rows_for(db, waits)
+    out: dict[str, dict | None] = {}
+    for wait in waits:
+        arbiter = next((r for r in rulings_svc.for_item(db, wait, rows[wait.id])
+                        if r["kind"] == "recommend" and not r["hidden"]
+                        and not r["out_of_date"]), None)
+        rec, source = arbiter, "arbiter"
+        if rec is None:
+            rec, source = (wait.decision or {}).get("asker_recommendation"), "asker"
+        text = (rec.get("option") or rec.get("text")) if rec else None
+        out[wait.id] = {"text": text, "reason": rec.get("reason") or "",
+                        "source": source} if text else None
+    return out
+
+
 def _asker(db: Session, wait: Item) -> Item | None:
     return _askers(db, [wait.id]).get(wait.id)
 
@@ -768,6 +802,9 @@ class _Lookup:
         self.projects = {p.id: p for p in db.scalars(
             select(Project).where(Project.id.in_({r.project_id for r in rows})))}
         self._drain: dict[tuple[str, str | None], str] = {}
+        asked = [r.item_id for r in rows if r.kind == KIND and r.item_id in self.waits]
+        self.stages = _stages(db, [self.askers[w] for w in asked if w in self.askers])
+        self.recommendations = _recommendations(db, [self.waits[w] for w in asked])
         # GRPH-3063: every PRD a row renders — a drain notice's own, and the `prd_key` of a
         # wait or its asker — read in one statement. A `get(Prd, id)` per row cost a statement
         # each (the identity map holds them weakly, and a stored PRD id may be shared by two
@@ -948,6 +985,9 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
         "ticket": ticket.key if ticket is not None else None,
         "prd": prd_key,
         "asked_by": (ticket.claimed_by or ticket.built_by) if ticket is not None else None,
+        **({"stage": seen.stages.get(ticket.id) if ticket is not None else None,
+            "recommendation": seen.recommendations.get(wait.id) if wait is not None else None}
+           if row.kind == KIND else {}),
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "read": row.read_at is not None,
     }

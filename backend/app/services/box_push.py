@@ -63,6 +63,8 @@ _PROBE_TIMEOUT = 10.0
 
 #: Payload hash the console last refused. Same process, same payload: do not post again.
 _refused_key: str | None = None
+#: The console and credential of the last linked push (the credential hashed).
+_linked_auth: tuple[str, str] | None = None
 
 
 #: GBC-279: the receipt capability that lets a push carry `build` and `failing`. Until a
@@ -97,7 +99,6 @@ SCAN_CATEGORY_CAPABILITIES = {
     "config": "scan_config",
     "branch_protection": "scan_branch_protection",
 }
-_scan_categories_seen: frozenset[str] = frozenset()
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
@@ -121,8 +122,8 @@ def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
     global _work_summary_seen, _work_summary_v2_seen, _rule_level_seen, _proposal_item_seen
-    global _scan_categories_seen
-    _scan_categories_seen = frozenset()
+    global _last_sync_push, _linked_auth
+    _last_sync_push = _linked_auth = None
     _rule_level_seen = False
     _proposal_item_seen = False
     _refused_key = None
@@ -344,9 +345,31 @@ def _publishing(project: Project) -> dict:
             "item_digests": bool(project.publish_item_digests)}
 
 
+def _named_by_the_box(db: Session) -> dict[str, str]:
+    """{name: project id} for every project on this box, less any name two of them share."""
+    rows = db.scalars(select(Project).order_by(Project.name, Project.id))
+    return _unique_names([((row.name or "").strip(), row.id) for row in rows])
+
+
+def _unique_names(pairs: list[tuple[str, str]]) -> dict[str, str]:
+    seen: dict[str, str] = {}
+    shared: set[str] = set()
+    for name, project_id in pairs:
+        if not name:
+            continue
+        if name in seen:
+            shared.add(name)
+        seen[name] = project_id
+    if shared:
+        logger.warning("box push omitted projects whose names are not unique: %s",
+                       ", ".join(sorted(shared)))
+    return {name: pid for name, pid in seen.items() if name not in shared}
+
+
 def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool = False,
                    with_publication: bool = False,
-                   with_rule_level: bool = False) -> dict | None:
+                   with_rule_level: bool = False,
+                   linked: dict[str, str] | None = None) -> dict | None:
     """The console's `box_push` record, or None when this box has no projects.
 
     A project name that is shared by two projects on the box is left out and
@@ -360,26 +383,14 @@ def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool =
 
     `with_rule_level` adds `level` to each rule that has one (GRPH-2910), as the gates apply
     it now (`rules.levels_in_force`). Only a console whose receipt listed `rule_level`.
+
+    `linked` ({console's name: local project id}) limits the push to those projects
+    (GRPH-3407). It leaves out the primitive gaps, whose labels are not counts and which the
+    console's `counts` does not accept.
     """
-    rows = list(db.scalars(select(Project).order_by(Project.name, Project.id)))
-    seen: dict[str, str] = {}
-    skipped: list[str] = []
-    for row in rows:
-        name = (row.name or "").strip()
-        if not name:
-            continue
-        if name in seen:
-            skipped.append(name)
-            continue
-        seen[name] = row.id
-    if skipped:
-        logger.warning("box push omitted projects whose names are not unique: %s",
-                       ", ".join(sorted(set(skipped))))
-        for name in set(skipped):
-            seen.pop(name, None)
+    seen = _named_by_the_box(db) if linked is None else linked
     rule_ids = [rid for rid in rule_toggles.LIBRARY if _RULE_ID.match(rid)]
     projects = []
-    by_id = {row.id: row for row in rows}
     for name, project_id in seen.items():
         levels = rules_svc.levels_in_force(db, project_id) if with_rule_level else {}
         entry = {
@@ -390,10 +401,10 @@ def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool =
             entry["counts"] = project_counts(db, project_id)
             # GRPH-1780: primitive gaps ride the same opt-in as the other counts, stage and
             # label only. Without it they stay on the box.
-            gaps = rule_proposals.gap_counts(db, project_id)
+            gaps = rule_proposals.gap_counts(db, project_id) if linked is None else []
             if gaps:
                 entry["counts"]["primitive_gaps"] = gaps
-            entry["publishing"] = _publishing(by_id[project_id])
+            entry["publishing"] = _publishing(db.get(Project, project_id))
         projects.append(entry)
     if not projects:
         return None
@@ -416,7 +427,6 @@ def payload_key(body: dict) -> str:
 
 def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
     """POST the org-view push. Never raises for a refusal; a network error does."""
-    global _refused_key
     if db.scalar(select(func.count(Project.id))) == 0:
         return {"pushed": False, "reason": "no projects"}
     if not _box_build_seen:
@@ -431,13 +441,65 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
     )
     if body is None:
         return {"pushed": False, "reason": "no projects"}
+    return _post_box_push(db, body, cloud_url=cloud_url, auth={"X-API-Key": api_key})
+
+
+def _linked_names(db: Session) -> dict[str, str] | None:
+    """{console's name: local project id} for the linked projects the token reaches; None when
+    the console gave no list. One name the console cannot place refuses the whole push, so a
+    project it did not list, or whose console name is not unique, is left out."""
+    from app.services import code_sync, link_device
+
+    names = code_sync.console_project_names(db)
+    if names is None:
+        return None
+    ids = list(names.values())
+    pairs = [(names[m.cloud_project_id], local)
+             for local, m in sorted(link_device.mappings(db).items())
+             if m.cloud_project_id in names and ids.count(names[m.cloud_project_id]) == 1
+             and db.get(Project, local) is not None]
+    return _unique_names(pairs)
+
+
+def push_linked_view(db: Session, *, base: str, auth: dict) -> dict:
+    """The box push of a box signed in with a deployment token (GRPH-3407): its linked
+    projects only, under the console's names, so no other project on the box is named.
+
+    It carries rule states and rates, item, claim and agent counts, the publish switches, the
+    box's build and whether its sync is failing. Its receipt opens only those fields and the
+    scan categories: what else a console lists (`triage_facts`, `detail_sharing`, ...) would
+    start other records being sent, so it is not stored from here."""
+    global _box_build_seen, _rule_level_seen, _refused_key, _linked_auth
+    who = (base, hashlib.sha256(json.dumps(auth, sort_keys=True).encode()).hexdigest())
+    if who != _linked_auth:  # another sign-in: what the last console accepts says nothing
+        _linked_auth = who
+        _box_build_seen = _rule_level_seen = False
+        _refused_key = None
+    linked = _linked_names(db)
+    if linked is None:
+        return {"pushed": False, "reason": "the console gave no project list"}
+    if not linked:
+        return {"pushed": False, "reason": "no linked projects"}
+    if not _box_build_seen:
+        _failing(db)  # as in `push_box_view`
+    config = _read_console_config(base)
+    body = build_box_push(
+        db, linked=linked,
+        with_counts=config is not None and _advertises(config, COUNTS_FEATURE),
+        with_build=_box_build_seen, with_rule_level=_rule_level_seen)
+    return _post_box_push(db, body, cloud_url=base, auth=auth, linked=True)
+
+
+def _post_box_push(db: Session, body: dict, *, cloud_url: str, auth: dict,
+                   linked: bool = False) -> dict:
+    global _refused_key
     key = payload_key(body)
     if key == _refused_key:
         return {"pushed": False, "refused": True, "repeated": True}
     resp = httpx.post(
         f"{cloud_url.rstrip('/')}/api/sync/box-push",
         json=body,
-        headers={"X-API-Key": api_key, "Idempotency-Key": key},
+        headers={**auth, "Idempotency-Key": key},
         timeout=_TIMEOUT,
     )
     if resp.status_code == 422:
@@ -450,7 +512,7 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
         return {"pushed": False, "refused": True, "failures": failures}
     resp.raise_for_status()
     _refused_key = None
-    _read_receipt(resp, db)
+    _read_receipt(resp, db, linked=linked)
     return {"pushed": True, "projects": [p["project"] for p in body["projects"]],
             "idempotency_key": key}
 
@@ -460,12 +522,13 @@ TRIAGE_FACTS_CAPABILITY = "triage_facts"
 DETAIL_SHARING_CAPABILITY = "detail_sharing"
 
 
-def _read_receipt(resp: object, db: Session | None = None) -> None:
+def _read_receipt(resp: object, db: Session | None = None, *, linked: bool = False) -> None:
     """Note whether the receipt's `capabilities` names `box_build`, `assignable_self`,
     `work_summary`, `work_summary_v2`, `rule_level`, `proposal_item_id` and each
-    `scan_<category>`."""
+    `scan_<category>`. A `linked` push reads only `box_build`, `rule_level` and the scan
+    categories (see `push_linked_view`)."""
     global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
-    global _rule_level_seen, _proposal_item_seen, _scan_categories_seen
+    global _rule_level_seen, _proposal_item_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -473,17 +536,35 @@ def _read_receipt(resp: object, db: Session | None = None) -> None:
     caps = data.get("capabilities") if isinstance(data, dict) else None
     listed = isinstance(caps, (list, tuple))
     _box_build_seen = listed and BUILD_CAPABILITY in caps
+    _rule_level_seen = listed and RULE_LEVEL_CAPABILITY in caps
+    if db is not None:
+        _store_scan_categories(db, frozenset(
+            cat for cat, cap in SCAN_CATEGORY_CAPABILITIES.items() if listed and cap in caps))
+    if linked:
+        return
     _assignable_self_seen = listed and SELF_CAPABILITY in caps
     _work_summary_seen = listed and WORK_SUMMARY_CAPABILITY in caps
     _work_summary_v2_seen = listed and WORK_SUMMARY_V2_CAPABILITY in caps
-    _rule_level_seen = listed and RULE_LEVEL_CAPABILITY in caps
     _proposal_item_seen = listed and PROPOSAL_ITEM_CAPABILITY in caps
-    _scan_categories_seen = frozenset(
-        cat for cat, cap in SCAN_CATEGORY_CAPABILITIES.items() if listed and cap in caps)
     if db is not None:
         _store_group_capabilities(
             db, triage=listed and TRIAGE_FACTS_CAPABILITY in caps,
             sharing=listed and DETAIL_SHARING_CAPABILITY in caps)
+
+
+def _store_scan_categories(db: Session, cats: frozenset[str]) -> None:
+    """Keep the advertised categories on the link row (GRPH-3407): every process reads it."""
+    from app.models import SyncLink
+
+    from app.services import single_row
+
+    # An env link has no row until now. Another process may be linking at this moment, so the
+    # insert is the one that loses a race quietly.
+    link, created = single_row.get_or_insert(db, SyncLink, {"id": "instance"})
+    value = ",".join(sorted(cats))
+    if created or link.scan_categories != value:
+        link.scan_categories = value
+        db.commit()
 
 
 def _store_group_capabilities(db: Session, *, triage: bool, sharing: bool) -> None:
@@ -519,10 +600,55 @@ def assignable_self_seen() -> bool:
     return _assignable_self_seen
 
 
-def scan_categories_seen() -> frozenset[str]:
+def scan_categories_seen(db: Session) -> frozenset[str]:
     """The repository-wide scan categories whose `scan_<category>` capability the latest
-    box-push receipt listed. Until a receipt lists one, the stack report omits it."""
-    return _scan_categories_seen
+    box-push receipt listed, read from the link row. Until a receipt lists one, the stack
+    report omits it."""
+    from app.models import SyncLink
+
+    link = db.get(SyncLink, "instance")  # the identity map answers when it is loaded
+    raw = link.scan_categories if link is not None else ""
+    return frozenset(c for c in raw.split(",") if c in SCAN_CATEGORY_CAPABILITIES)
+
+
+#: The running sync makes the box push at most this often.
+SYNC_PUSH_SECONDS = 3600
+_last_sync_push: datetime | None = None
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def push_due(db: Session, now: datetime | None = None) -> dict | None:
+    """The box push from the running sync (GRPH-3407), at most once an hour, so a linked box
+    learns what its console advertises. A box signed in with a deployment token pushes its
+    linked projects only (`push_linked_view`), to the console its stack report goes to; one
+    with an API key alone sends the body a manual sync sends. Nothing else rides it. Never
+    raises; a refused or failed push is retried an hour on."""
+    global _last_sync_push
+    from app.services import code_sync
+
+    now = now or _utcnow()
+    if _last_sync_push is not None and now < _last_sync_push + timedelta(seconds=SYNC_PUSH_SECONDS):
+        return None
+    try:
+        try:
+            base, auth = code_sync._console_auth(db)
+        except code_sync.NotLinked:
+            auth = {}
+        if "Authorization" in auth:
+            _last_sync_push = now
+            return push_linked_view(db, base=base, auth=auth)
+        creds = code_sync.cloud_credentials(db)
+        if creds is None:
+            return None
+        _last_sync_push = now
+        return push_box_view(db, cloud_url=creds[0], api_key=creds[1])
+    except Exception as e:  # noqa: BLE001 — never stops the stack report
+        db.rollback()
+        logger.warning("box push from the running sync failed: %s", e)
+        return {"pushed": False, "error": f"{type(e).__name__}: {e}"}
 
 
 def proposal_item_seen() -> bool:

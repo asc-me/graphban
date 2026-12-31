@@ -98,6 +98,9 @@ class RegisterIn(BaseModel):
 
 class RefreshIn(BaseModel):
     refresh_token: str
+    # The web app says so; a browser refresh token that names no session is refused
+    # (GRPH-P167: a sign-in from before sessions existed has no start date).
+    client: str | None = None
 
 
 class TokenOut(BaseModel):
@@ -609,6 +612,8 @@ class ProjectOut(ORMModel):
     pattern: str = "none"
     visibility: str
     description: str
+    # A benchmark run created this project (GRPH-3513).
+    is_benchmark: bool = False
     share_global_memory: bool
     auto_extract: bool
     mcp_enabled: bool
@@ -676,6 +681,8 @@ class ProjectSummaryOut(BaseModel):
     default_branch: str | None = None
     last_activity_at: datetime | None = None
     archived_at: datetime | None = None
+    # A benchmark run created this project (GRPH-3513).
+    is_benchmark: bool = False
 
 
 class ProjectCreate(BaseModel):
@@ -728,7 +735,7 @@ class ItemCreate(BaseModel):
     #: GRPH-3108: what kind of decision the question asks for, and a short name for what it is about.
     question_kind: str | None = None
     subject: str | None = None
-    #: `feature` / `fix` / `chore` (GRPH-1358). Unset takes the service default — `fix` for a
+    #: `feature` / `fix` / `performance` / `chore` (GRPH-1358). Unset takes the service default — `fix` for a
     #: `bug`-tagged item, otherwise "" (not recorded).
     kind: str | None = None
     #: GRPH-1683. A fix's scope, severity and the PRD item it blocks.
@@ -778,6 +785,8 @@ class ItemUpdate(BaseModel):
     touchpoints: list[str] | None = None
     #: Paths to take OFF the item's touchpoints (GRPH-1388); `touchpoints` only unions.
     touchpoints_remove: list[str] | None = None
+    #: The task's area (GRPH-3486): a name from the project's list; "" clears it.
+    area: str | None = None
     prd_id: str | None = None
     prd_section: str | None = None
     evidence: list[dict] | None = None  # proof-on-done receipts (AL-53)
@@ -828,6 +837,8 @@ class ItemOut(ORMModel):
     status: str
     tags: list[str]
     touchpoints: list[str] = []
+    #: Suggested from the touchpoints, or chosen (GRPH-3486); null = none.
+    area: str | None = None
     effort: int
     sort_order: int
     blocker: str
@@ -852,7 +863,7 @@ class ItemOut(ORMModel):
     #: needs a value to bind to whether or not it has been touched.
     reach: str = "repo"
     fidelity: str = "low"
-    #: `feature` / `fix` / `chore`, or "" = not recorded (GRPH-1358). Read per item by the
+    #: `feature` / `fix` / `performance` / `chore`, or "" = not recorded (GRPH-1358). Read per item by the
     #: release script; an empty value means nobody said, not "not a feature".
     kind: str = ""
     created_at: datetime
@@ -2704,3 +2715,15 @@ class ReleaseRecord(BaseModel):
     commit: str = Field(min_length=1)
     published_at: datetime
     commits: list[str] = Field(default_factory=list)
+
+
+class AreaIn(BaseModel):
+    """One area in a project's list (GRPH-3486)."""
+    name: str
+    kind: Literal["code", "subject"] = "code"
+    paths: list[str] = []
+
+
+class AreasWrite(BaseModel):
+    areas: list[AreaIn]
+

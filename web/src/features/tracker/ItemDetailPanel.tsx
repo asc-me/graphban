@@ -1,4 +1,5 @@
 import { BadgeCheck, ExternalLink, FlaskConical, GitPullRequest, Radio } from "lucide-react";
+import * as React from "react";
 
 import { Avatar } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -8,10 +9,11 @@ import { AssistantPanel } from "@/features/assistant/AssistantPanel";
 import { useHideDocsTrigger } from "@/features/docs/DocsReader";
 import { LinkedCode } from "@/features/code/LinkedCode";
 import { useProjectCtx } from "@/features/ProjectContext";
+import { errorDetail } from "@/lib/errors";
 import { Markdown } from "@/lib/markdown";
 import { CHECK_COLOR, PR_STATE_COLOR } from "@/lib/meta";
-import { useItem, useItems, useLinks, useShards, useUpdateItem } from "@/lib/queries";
-import type { Fidelity, FiledFrom, Item, Reach, Status } from "@/lib/types";
+import { useItem, useItems, useLinks, useProjectAreas, useShards, useUpdateItem } from "@/lib/queries";
+import type { Fidelity, FiledFrom, Item, ItemKind, Reach, Status } from "@/lib/types";
 
 import { BlockPieces, isBlock } from "./BlockPieces";
 import { lineNeeds, SecurityChip } from "./LineBadges";
@@ -56,7 +58,22 @@ export function ItemDetailPanel({
   useHideDocsTrigger(open);
   const linked = shards.filter((s) => s.item_id === item.id);
   const setFidelity = (f: Fidelity) => updateItem.mutate({ id: item.id, body: { fidelity: f } });
+  // A refused type change (a fix with no PRD or line) rolls back in useUpdateItem. Without
+  // the reason here the select would snap back and say nothing (GRPH-3485).
+  const [kindRefusal, setKindRefusal] = React.useState<string | null>(null);
+  React.useEffect(() => setKindRefusal(null), [item.id]);
+  const setKind = (k: ItemKind) => {
+    setKindRefusal(null);
+    updateItem.mutate(
+      { id: item.id, body: { kind: k } },
+      { onError: (err) => setKindRefusal(errorDetail(err, `Could not change the type of ${item.id}`)) },
+    );
+  };
   const setReach = (r: Reach) => updateItem.mutate({ id: item.id, body: { reach: r } });
+  const projectAreas = useProjectAreas(item.project_id);
+  const areaNames = (projectAreas.data?.areas ?? []).map((a) => a.name);
+  // "" clears; either way it is a choice, so a later touchpoint change keeps it (GRPH-3486).
+  const setArea = (a: string) => updateItem.mutate({ id: item.id, body: { area: a } });
 
   // A blocker may live in another project (GRPH-1063): its status rides on the link, since
   // `allItems` holds only this project's. One the viewer cannot read has no status and counts
@@ -124,6 +141,28 @@ export function ItemDetailPanel({
               </span>
             )}
           </div>
+
+          {/* The type. "Not recorded" is a real value and is never guessed (GRPH-3485). */}
+          <label className="flex items-center gap-2 text-body text-fg-2">
+            Type
+            <select
+              data-testid="item-kind"
+              className="rounded border border-control bg-transparent px-1 py-0.5"
+              value={item.kind ?? ""}
+              onChange={(e) => setKind(e.target.value as ItemKind)}
+            >
+              <option value="">Not recorded</option>
+              <option value="feature">Feature</option>
+              <option value="fix">Fix</option>
+              <option value="performance">Performance</option>
+              <option value="chore">Chore</option>
+            </select>
+          </label>
+          {kindRefusal && (
+            <p role="alert" data-testid="item-kind-refusal" className="text-small text-st-blocked">
+              {kindRefusal}
+            </p>
+          )}
 
           {/* A fix's provenance; "not recorded" is a real value and always shows. */}
           {item.kind === "fix" && detail && (
@@ -309,6 +348,23 @@ export function ItemDetailPanel({
                   </div>
                 ))}
               </div>
+            </Section>
+          )}
+
+          {(areaNames.length > 0 || item.area) && (
+            <Section label="Area">
+              <select
+                aria-label="Area"
+                value={item.area ?? ""}
+                onChange={(e) => setArea(e.target.value)}
+                className="h-8 rounded border border-border bg-transparent px-2 text-body"
+              >
+                <option value="">No area</option>
+                {item.area && !areaNames.includes(item.area) && <option value={item.area}>{item.area}</option>}
+                {areaNames.map((n) => (
+                  <option key={n} value={n}>{n}</option>
+                ))}
+              </select>
             </Section>
           )}
 

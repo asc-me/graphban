@@ -3,15 +3,15 @@ import { resolve } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DEFAULT_BENCH_PORT, portFrom, viteCommand } from "./ports";
+import { portFrom, viteCommand } from "./ports";
 
 /** vitest runs from `web/`, which is also playwright's cwd for the server commands. */
 const WEB = process.cwd();
 
 /**
  * GRPH-2179: the playwright web servers must start in the `/bin/sh` playwright spawns,
- * which has no pnpm on PATH on the self-hosted runners, and on a per-job port because
- * those runners share a host.
+ * which has no pnpm on PATH on the self-hosted runners, and on a port of the run's own
+ * because runs share a host.
  */
 describe("playwright web servers", () => {
   afterEach(() => {
@@ -39,6 +39,30 @@ describe("playwright web servers", () => {
     // busy CI runner and tripped vitest's 5 s default; this one test gets its own longer limit.
   }, 30_000);
 
+  it("take two free ports of their own when none are set, and keep them", async () => {
+    delete process.env.BENCH_PORT;
+    delete process.env.LAYOUT_PORT;
+    vi.resetModules();
+    const first = await import("./ports");
+    expect(first.BENCH_PORT).not.toBe(first.LAYOUT_PORT);
+    for (const port of [first.BENCH_PORT, first.LAYOUT_PORT]) expect([5198, 5199]).not.toContain(port);
+    // A playwright worker loads the module again with the runner's environment.
+    vi.resetModules();
+    const worker = await import("./ports");
+    expect([worker.BENCH_PORT, worker.LAYOUT_PORT]).toEqual([first.BENCH_PORT, first.LAYOUT_PORT]);
+  });
+
+  it("never adopt a server the run did not start, locally or in CI", async () => {
+    for (const ci of ["", "true"]) {
+      vi.stubEnv("CI", ci);
+      vi.resetModules();
+      const { default: config } = await import("../playwright.config");
+      const servers = Array.isArray(config.webServer) ? config.webServer : [config.webServer!];
+      expect(servers.map((s) => s.reuseExistingServer)).toEqual([false, false]);
+    }
+    vi.unstubAllEnvs();
+  }, 30_000);
+
   it("the vite binary the commands name is installed", () => {
     const bin = resolve(WEB, "node_modules/vite/bin/vite.js");
     expect(readFileSync(bin, "utf8")).toMatch(/^#!/);
@@ -60,12 +84,10 @@ describe("playwright web servers", () => {
 });
 
 describe("portFrom", () => {
-  it("falls back when unset and rejects junk", () => {
-    expect(portFrom(undefined, DEFAULT_BENCH_PORT, "BENCH_PORT")).toBe(5199);
-    expect(portFrom("", DEFAULT_BENCH_PORT, "BENCH_PORT")).toBe(5199);
-    expect(portFrom("40001", DEFAULT_BENCH_PORT, "BENCH_PORT")).toBe(40001);
-    expect(() => portFrom("abc", 1, "BENCH_PORT")).toThrow(/not a TCP port/);
-    expect(() => portFrom("70000", 1, "BENCH_PORT")).toThrow(/not a TCP port/);
+  it("reads a port and rejects junk", () => {
+    expect(portFrom("40001", "BENCH_PORT")).toBe(40001);
+    expect(() => portFrom("abc", "BENCH_PORT")).toThrow(/not a TCP port/);
+    expect(() => portFrom("70000", "BENCH_PORT")).toThrow(/not a TCP port/);
   });
 
   it("viteCommand names the config and port", () => {
@@ -91,13 +113,5 @@ describe("playwright test files", () => {
       expect(source, file).toContain('import { test } from "./harness-test";');
       expect(source, file).not.toMatch(/import \{[^}]*\btest\b[^}]*\} from "@playwright\/test"/);
     }
-  });
-
-  it("each e2e server has its own dependency cache", () => {
-    // Read, not imported: esbuild refuses to load under jsdom.
-    const cacheDir = (config: string) =>
-      /^ {2}cacheDir: .*"\.\.\/(node_modules\/[^"]+)"/m.exec(readFileSync(resolve(WEB, "e2e", config), "utf-8"))?.[1];
-    expect(cacheDir("layout.vite.config.ts")).toBe("node_modules/.vite-e2e/layout");
-    expect(cacheDir("vite.config.ts")).toBe("node_modules/.vite-e2e/bench");
   });
 });

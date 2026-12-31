@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Agent, ApiKey, ArbiterStart, Item, Project, Ruling
-from app.services import arbiter_config, arbiter_starts
+from app.services import arbiter_config, arbiter_pause, arbiter_starts
 from app.services import waits as waits_svc
 
 KINDS = ("recommend", "decline")
@@ -511,7 +511,11 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
         wait.decision = wd
         flag_modified(wait, "decision")
     # GRPH-3425. The recommendation closes the start it came from.
+    opened = arbiter_starts.open_start(db, wait.id, version)
     arbiter_starts.close(db, wait.id, version, ending="recommended")
+    if opened is not None:
+        arbiter_pause.succeeded(db, opened.machine)  # GRPH-3429: the pause on it ends
+    queue_for_sync(db, wait)
     db.commit()
     return {"wait": wait.key, "ruling": to_dict(row, version), "rulings": for_item(db, wait)}
 
@@ -530,6 +534,8 @@ MAX_TRIES = 2
 #: it never started. Whether it recommended is read from the `rulings` table here, never taken
 #: on the watcher's word: an `exited` try is stored as `recommended` or `no_recommendation`.
 TRY_ENDINGS = ("exited", "timed_out", "failed_to_start")
+#: Endings that add no try and pause the machine instead (GRPH-3429).
+PAUSE_ENDINGS = ("out_of_quota", "signed_out")
 #: What is recorded when the last try left nothing (`decision.arbiter_left_to_person`).
 LEFT_TO_PERSON = ("{n} arbiter tries on this version of the question ended without a "
                   "recommendation; it is left to the person")
@@ -625,14 +631,21 @@ def wanted_rows(db: Session, project_ids: list[str]) -> list[tuple[Item, dict]]:
 
     Every read is made once for all the projects named, so the statement count does not grow
     with the questions: the open decisions, the starts with no ending, the recommendations
-    and the work each question is about (`_outside_work`) are each one query."""
+    and the work each question is about (`_outside_work`) are each one query.
+
+    Named more than one project, it settles the stale starts of every project on the server,
+    not only the ones named, so a reader of some projects (a member's
+    `GET /api/settings/arbiter/status`) also gives up stale starts in projects they cannot
+    read. That is the same giving up each project's own read would have done; nothing of those
+    projects is returned."""
     from app.models import Link
     from app.services import outside_review
 
     if not project_ids:
         return []
-    for pid in project_ids:
-        arbiter_starts.settle(db, project_id=pid)
+    # One statement however many projects; settling every project's stale starts is what each
+    # of them would have done (GRPH-3433).
+    arbiter_starts.settle(db, project_id=project_ids[0] if len(project_ids) == 1 else None)
     running = {(q, v) for q, v in db.execute(select(
         ArbiterStart.question_id, ArbiterStart.question_version).where(
         ArbiterStart.project_id.in_(project_ids), ArbiterStart.open_slot.is_not(None)))}
@@ -707,7 +720,8 @@ def _try_owns_ruling(db: Session, wait: Item, row: Ruling, agent_id: str, seat: 
 
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
                detail: str = "", question_version: str = "", harness: str = "",
-               agent_id: str = "", seat: str = "", _gave_up: bool = False) -> dict:
+               agent_id: str = "", seat: str = "", reset_at: str = "",
+               _gave_up: bool = False) -> dict:
     """Record one arbiter child on the question it ran for: its model and harness, the asker's
     model and harness beside them, and how it ended. The last try on a version that left no
     recommendation, and one that never started, also record `decision.arbiter_left_to_person`
@@ -743,8 +757,10 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     from app.models import utcnow
 
     ended = (ended or "").strip().lower()
-    if ended != START_EVENT and ended not in TRY_ENDINGS and not _gave_up:
-        raise ArbiterTryRefused(f"`ended` is one of {', '.join(TRY_ENDINGS)} or {START_EVENT!r}")
+    if (ended != START_EVENT and ended not in TRY_ENDINGS and ended not in PAUSE_ENDINGS
+            and not _gave_up):
+        raise ArbiterTryRefused(f"`ended` is one of {', '.join(TRY_ENDINGS + PAUSE_ENDINGS)} "
+                                f"or {START_EVENT!r}")
     try:
         found = waits_svc._get(db, wait_ref)
     except Exception as e:  # noqa: BLE001 - the router answers 404 the same way for both
@@ -782,13 +798,43 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                 wait.decision = d
                 flag_modified(wait, "decision")
             arbiter_starts.note_launch(db, wait.id, version, seat, model=model, harness=detail)
+            queue_for_sync(db, wait)
             db.commit()
             return {"wait": wait.key, "try": None, "working": working, "left_to_person": None}
         # GRPH-3425. The ending closes the start it names. One that arrives after its start
         # was given up adds no second try and closes nothing else.
+        # GRPH-3432. Whether it recommended is read from the rulings table, never from the
+        # watcher's ending: a child that recommended is recorded as `exited` (then
+        # `recommended`) even if a quota or signed-out message follows.
+        if ended in PAUSE_ENDINGS and _has_ruling(db, wait, version):
+            ended = "exited"
+        if ended in PAUSE_ENDINGS:
+            # GRPH-3429. Out of quota or signed out: no try. The start closes, the machine it
+            # ran on pauses, and the question stays wanted. `waits.hand_to_person` is not run.
+            start = (arbiter_starts.start_for_seat(db, wait.id, version, seat) if seat
+                     else arbiter_starts.open_start(db, wait.id, version))
+            closed = arbiter_starts.close(db, wait.id, version, seat=seat, ending=ended)
+            if closed == "closed" and start is not None:
+                arbiter_pause.pause(db, start.machine, ended, reset_at=reset_at, model=model)
+            d = dict(_decision(wait))
+            working = d.get("arbiter_working")
+            if isinstance(working, dict) and working.get("question_version") == version and (
+                    not seat or not working.get("seat") or working["seat"] == seat):
+                d.pop("arbiter_working", None)
+                wait.decision = d
+                flag_modified(wait, "decision")
+            db.commit()
+            return {"wait": wait.key, "try": None, "paused": closed == "closed",
+                    "left_to_person": None}
+        started = (arbiter_starts.start_for_seat(db, wait.id, version, seat) if seat
+                   else arbiter_starts.open_start(db, wait.id, version))
         closed = arbiter_starts.close(db, wait.id, version, seat=seat, ending=ended,
                                       gave_up=_gave_up)
+        if closed == "closed" and started is not None and not _gave_up and ended not in (
+                "failed_to_start", "timed_out"):
+            arbiter_pause.succeeded(db, started.machine)
         if closed == "late":
+            queue_for_sync(db, wait)
             db.commit()
             left = _decision(wait).get("arbiter_left_to_person") or {}
             return {"wait": wait.key, "try": None, "late": True,
@@ -833,6 +879,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                                            "reason": LEFT_TO_PERSON.format(n=entry["n"])}
         wait.decision = d
         flag_modified(wait, "decision")
+        queue_for_sync(db, wait)
         db.commit()
     except Exception:
         db.rollback()
@@ -922,6 +969,62 @@ def working_state(db: Session | None, item: Item, *, now=None) -> dict | None:
     return {"question_version": version, "phase": phase, "started_at": w.get("started_at"),
             "model": w.get("model") or "", "harness": w.get("harness") or "",
             "limit_seconds": int(limit)}
+
+
+# ---- the arbiter's status on a synced item record (GRPH-3446) -----------------------------------
+
+#: The statuses an item record's `arbiter` may carry.
+SYNC_STATUSES = ("off", "looking", "writing", "answered", "left_to_you",
+                 "hidden_until_you_answer", "not_answered")
+
+
+def sync_status(db: Session, item: Item, rows: list[Ruling], *, arbiter_on: bool,
+                now=None) -> str:
+    """The arbiter's status on a question for the console, from what is stored now.
+
+    `rows` are the item's rulings. Order: a recommendation to be answered first (while the
+    question is open) is `hidden_until_you_answer`; any other recommendation for this version
+    is `answered`; a decline, or the last try ending with nothing, is `left_to_you`; then `off`
+    when the arbiter is off for the project; then a live attempt (`working_state`, which
+    carries its own limit) as `looking` or `writing`. Anything else, including an attempt past
+    its limit, is `not_answered`. Nothing is stored: an attempt that dies simply stops reading
+    as live."""
+    version = question_version(item)
+    current = [r for r in rows if r.question_version == version]
+    answered = _answered(item) or item.status == "done"
+    if any(r.kind == "recommend" and r.answer_first and not answered for r in current):
+        return "hidden_until_you_answer"
+    if any(r.kind == "recommend" for r in current):
+        return "answered"
+    if any(r.kind == "decline" for r in current):
+        return "left_to_you"
+    left = _decision(item).get("arbiter_left_to_person")
+    if isinstance(left, dict) and left.get("question_version") == version:
+        return "left_to_you"
+    if not arbiter_on:
+        return "off"
+    live = working_state(db, item, now=now)
+    if live is not None:
+        return live["phase"]
+    return "not_answered"
+
+
+def queue_for_sync(db: Session, item: Item) -> None:
+    """Queue the item's record for the console after the arbiter's status on it may have
+    moved (a start, looking to writing, a ruling, a decline, an ending). Does not commit.
+    The flush drops a send whose body the console already holds, so a call that changes
+    nothing costs nothing."""
+    from app.services import project_sync_outbox as outbox
+
+    try:
+        with db.begin_nested():
+            outbox.capture(db, project_id=item.project_id, entity_type="item",
+                           entity_id=item.key, change_class=outbox.CHANGE_STATUS,
+                           action="arbiter.status", meta={"item": item.key})
+    except Exception:  # noqa: BLE001 — the sync must never break the arbiter's own write
+        import logging
+
+        logging.getLogger("graphban.rulings").exception("arbiter status capture failed")
 
 
 # ---- the person's answer (GRPH-P153 "The person's answer", GRPH-3111) --------------------------
@@ -1062,7 +1165,14 @@ def _empty_kind(kind: str) -> dict:
 
 
 def summary(db: Session, project_id: str) -> dict:
-    """Per question kind, what was done with the arbiter's recommendations in `project_id`.
+    """The agreement numbers of one project; see `summary_many`."""
+    return summary_many(db, [project_id])[project_id]
+
+
+def summary_many(db: Session, project_ids: list[str]) -> dict[str, dict]:
+    """`summary` for several projects in two statements (GRPH-3433), keyed by project id.
+
+    Per question kind, what was done with the arbiter's recommendations in `project_id`.
 
     - `recommendations`: `recommend` rows on any version; `declined`: `decline` rows, which
       never get an outcome and are counted only there.
@@ -1082,13 +1192,18 @@ def summary(db: Session, project_id: str) -> dict:
     Every kind in `waits.QUESTION_KINDS` is listed; one with no recommendations reads zeros
     and `agreement` None. Two statements: the rulings, then their questions.
     """
-    from statistics import median
-
-    rows = db.scalars(select(Ruling).where(Ruling.project_id == project_id)
-                      .order_by(Ruling.id)).all()
-    ids = sorted({r.item_id for r in rows})
+    all_rows = db.scalars(select(Ruling).where(Ruling.project_id.in_(project_ids))
+                          .order_by(Ruling.id)).all() if project_ids else []
+    ids = sorted({r.item_id for r in all_rows})
     items = {it.id: it for it in db.scalars(select(Item).where(Item.id.in_(ids))).all()} \
         if ids else {}
+    return {pid: _summary_of(pid, [r for r in all_rows if r.project_id == pid], items)
+            for pid in project_ids}
+
+
+def _summary_of(project_id: str, rows: list, items: dict) -> dict:
+    from statistics import median
+
     kinds = {k: _empty_kind(k) for k in waits_svc.QUESTION_KINDS}
     waits: dict[str, list[float]] = {k: [] for k in kinds}
     for r in rows:

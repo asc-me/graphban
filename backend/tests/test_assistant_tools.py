@@ -45,6 +45,67 @@ def test_dispatch_update_item_is_scoped_to_the_thread_entity(db):
     assert db.get(Item, "AL-08").status == "review"
 
 
+# ---- GRPH-3485: the assistant can set the type the `next` check asks for ----------------
+
+
+def test_update_and_create_item_advertise_kind(db):
+    specs = {s.name: s for s in at.available_tools(_ctx(db, "item", "AL-08"))}
+    for name in ("update_item", "create_item"):
+        assert specs[name].input_schema["properties"]["kind"] == {"type": "string"}, name
+    assert "kind" in specs["update_item"].description
+
+
+def test_a_kind_that_is_not_a_type_is_refused_naming_the_four(db):
+    """The schema is a plain string (the prompt-size line), so the refusal carries the list."""
+    r = at.dispatch(_ctx(db, "item", "AL-08"),
+                    ToolCall(id="c1", name="update_item", input={"kind": "perf"}))
+    assert r.is_error and "feature, fix, performance, chore" in r.content
+
+
+def test_update_item_moves_an_untyped_task_to_next_once_it_sends_a_kind(db):
+    from app.services import items as items_svc
+
+    item = items_svc.create_item(db, title="assistant untyped", project_id="core")
+    ctx = _ctx(db, "item", item.id)
+    bare = at.dispatch(ctx, ToolCall(id="c1", name="update_item", input={"status": "next"}))
+    # The refusal reaches the model as a tool error that says what to send.
+    assert bare.is_error and "set kind to one of feature, fix, performance, chore" in bare.content
+    db.expire_all()
+    assert db.get(Item, item.id).status == "backlog"
+    typed = at.dispatch(ctx, ToolCall(id="c2", name="update_item",
+                                      input={"status": "next", "kind": "performance"}))
+    assert not typed.is_error, typed.content
+    db.expire_all()
+    row = db.get(Item, item.id)
+    assert (row.status, row.kind) == ("next", "performance")
+
+
+def test_update_item_changes_the_kind_alone(db):
+    r = at.dispatch(_ctx(db, "item", "AL-08"),
+                    ToolCall(id="c1", name="update_item", input={"kind": "chore"}))
+    assert not r.is_error, r.content
+    db.expire_all()
+    assert db.get(Item, "AL-08").kind == "chore"
+
+
+def test_create_item_records_the_kind_it_is_given_and_guesses_none(db):
+    ctx = _ctx(db, "item", "AL-08")
+    r = at.dispatch(ctx, ToolCall(id="c1", name="create_item",
+                                  input={"title": "assistant typed", "kind": "performance"}))
+    assert not r.is_error, r.content
+    r = at.dispatch(ctx, ToolCall(id="c2", name="create_item",
+                                  input={"title": "assistant bare"}))
+    assert not r.is_error, r.content
+    db.expire_all()
+    typed = db.query(Item).filter(Item.title == "assistant typed").one()
+    bare = db.query(Item).filter(Item.title == "assistant bare").one()
+    assert (typed.status, typed.kind) == ("backlog", "performance")
+    assert (bare.status, bare.kind) == ("backlog", "")
+    bad = at.dispatch(ctx, ToolCall(id="c3", name="create_item",
+                                    input={"title": "assistant bad", "kind": "speed"}))
+    assert bad.is_error and "invalid kind" in bad.content
+
+
 def test_update_item_unavailable_on_a_prd_thread(db):
     r = at.dispatch(_ctx(db, "prd", "PRD-1"),
                     ToolCall(id="c1", name="update_item", input={"status": "done"}))

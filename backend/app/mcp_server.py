@@ -319,7 +319,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "update_item",
-        "description": "Patch an item's fields or status; returns the item.",
+        "description": "Patch item fields or status; returns it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -851,9 +851,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "report_utilization",
         "description": (
-            "Planner's wave-end report for org utilization (PRD-62 S5): waves that ended "
-            "on `capacity`, or items deferred to a vendor reset. Counts are summed into the "
-            "last full week on the Harness capacity rollup; unreported stays null, never 0."
+            "Planner's wave-end report (PRD-62 S5): waves that ended "
+            "on `capacity`, or items deferred to a vendor reset. Counts are summed into "
+            "the last full week; unreported stays null, never 0. "
+            "A PRD-limited key must pass `wave`."
         ),
         "inputSchema": {
             "type": "object",
@@ -861,6 +862,7 @@ TOOLS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "enum": list(headroom_svc.UTILIZATION_KINDS)},
                 "count": {"type": "integer"},
                 "agent_id": {"type": "string"},
+                "wave": {"type": "string"},
                 "project_id": {"type": "string"},
             },
             "required": ["kind", "count"],
@@ -911,9 +913,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "collision_clusters",
         "description": (
-            "Partition ready work into clusters that provably do not share touch-areas — the "
-            "divvy a planner allocates from. `predicted: true` means the grouping leaned on "
-            "inferred areas rather than declared ones, so treat it as lower confidence."
+            "Cluster ready work by disjoint touch-areas. `predicted: true` signals inferred areas. "
+            "`framing_ready` lists ticket keys a planner can close as framing outside the clusters."
         ),
         "inputSchema": {
             "type": "object",
@@ -2244,7 +2245,10 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
     },
     "collision_clusters": {
         "type": "object",
-        "properties": {"clusters": {"type": "array"}, "total": {"type": "integer"}},
+        "properties": {
+            "clusters": {"type": "array"}, "total": {"type": "integer"},
+            "framing_ready": {"type": "array", "items": {"type": "string"}},
+        },
     },
     "claim_cluster": {
         "type": "object",
@@ -2748,6 +2752,7 @@ _FLEET_ONLY_ARGS = {
         # manifest has no headroom. The dispatcher accepts it whether or not it was advertised.
         "touchpoints_remove": {"type": "array", "items": {"type": "string"}},
         **_ITEM_REPO_ARG,
+        "area": {"type": "string"},
         # GRPH-1671. Planner-only, so fleet-only for the reason every entry here is.
         "resolution": {
             "type": "object",
@@ -4313,6 +4318,8 @@ def tool_create_project_link(call: ToolCall) -> Any:
         # source leaves the target's ledger empty.
         events_svc.record_project_link(
             db, link, surface="mcp", key=key,
+            action=("request_project_link" if link.consent == "requested"
+                    else "create_project_link"),
             project_ids=(link.from_project_id, link.to_project_id),
         )
     return payload
@@ -4681,6 +4688,12 @@ def tool_update_item(call: ToolCall) -> Any:
     # merger's. Unknown extras stay on `args`; this is the line that applies one.
     _bp_role, _bp_agent = fleet_svc.role_for_call(
         db, api_key=key, agent_id=args.get("agent_id"))
+    if args.get("area") is not None and _bp_role not in ("planner", "*"):
+        # GRPH-3486. Choosing an area is a planner's or a person's call, as removing a
+        # touchpoint is; a builder's suggestion comes from its touchpoints.
+        from app.errors import Validation
+        raise Validation("only a planner or a person can choose an item's area; "
+                         "builders get a suggested one from their touchpoints")
     if args.get("status") == "in_progress":
         items_svc.claim_for_in_progress(db, args["id"], caller)
     if args.get("touchpoints"):
@@ -4720,6 +4733,7 @@ def tool_update_item(call: ToolCall) -> Any:
         evidence=args.get("evidence"),
         branch=args.get("branch"),
         repo=args.get("repo"),
+        area=args.get("area"),
         clear_branch=args.get("clear_branch") is True,
         severity=args.get("severity"),
         # Only when sent: a None here would read as "clear the line".
@@ -5258,7 +5272,7 @@ def tool_link_items(call: ToolCall) -> Any:
     if (key.project_id and ib.project_id != key.project_id and type_ == "dependency"
             and ia.project_id == key.project_id):
         _dep_link = project_links_svc.find(db, key.project_id, ib.project_id)
-        if _dep_link is not None and _dep_link.removed_at is None:
+        if _dep_link is not None and _dep_link.is_live:
             authz.refuse_if_narrowed(db, _dep_link, "dependency")
     # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
     # like a cycle. What could not be checked is said, not left to read as clean.
@@ -5515,7 +5529,7 @@ def tool_collision_clusters(call: ToolCall) -> Any:
         want_repo = items_svc.normalize_item_repo(args.get("repo"))
     except ValueError as exc:
         raise errors.Validation(str(exc)) from exc
-    clusters = collision_svc.clusters_for_project(
+    clusters, framing = collision_svc.project_divvy(
         db, pid, args.get("status"),
         prd_id=_prd_ref(db, pid, args.get("prd_id")),
         line_id=stored_line, repo=want_repo)
@@ -5524,10 +5538,14 @@ def tool_collision_clusters(call: ToolCall) -> Any:
     # is frozen; the boundary is where they become the tag-rendered form.
     # GRPH-3206: one narrow read for every key. `db.get(Item, i).key` per member was a
     # whole-row select each, description and evidence included, and a project read.
-    keys = items_svc.rendered_keys(db, [i for c in clusters for i in c.get("items") or []])
+    members = [i for c in clusters for i in c.get("items") or []]
+    keys = items_svc.rendered_keys(db, members + sorted(framing))
     out = [{**c, "items": [keys[i] for i in c.get("items") or [] if i in keys]}
            for c in clusters]
     reply = {"clusters": out, "total": len(out)}
+    # GRPH-3530. Decisions-only tickets a planner may close now: no cluster offers them, so
+    # the drain names them from here, once.
+    reply["framing_ready"] = sorted(keys[i] for i in framing if i in keys)
     if args.get("holds"):
         # Only when asked. Every wave polls this tool once a second, and a reservation
         # table on every reply would be paid for by every caller to answer a question

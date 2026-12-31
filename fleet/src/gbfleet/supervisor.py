@@ -599,6 +599,8 @@ class Wave:
     #: item per run: the refusal is recorded once, and the item is skipped for the rest of
     #: the run instead of re-refused every cycle. Empty means none were refused for reach.
     reach_noticed: set[str] = field(default_factory=set)
+    #: GRPH-3530. Framing tickets already named for a planner in this drain.
+    framing_logged: set[str] = field(default_factory=set)
     #: GRPH-2701. `{item, paths}` for a ready item whose touchpoints name no file in
     #: this repo, though a top-level directory they name does. Empty means this pass
     #: found none. A missing list would read as "another repo", which is how a wrong
@@ -2757,6 +2759,28 @@ def _parked_on_person(row: dict) -> bool:
     return bool(_PERSON_OR_DECISION.search(str(row.get("blocker") or "")))
 
 
+#: The server's refusal of a task with no type on its way to `next` (GRPH-3485): the words of
+#: `backend/app/services/items.py::missing_kind_message`. `backend/tests/test_item_kind.py`
+#: runs this pass against the server, so a reworded refusal fails there.
+NEEDS_A_TYPE = "needs a type before it moves to next"
+
+
+def _clear_blocker(client: Graphban, fields: dict) -> None:
+    """Send one blocker-clearing `update_item`.
+
+    A blocked task that leaves for `next` needs a type, and the server refuses a new one that
+    has none (GRPH-3485). This pass cannot name a type and must not stop on that task every
+    time it runs: the same write is sent again with `backlog`, so the stale blocker still
+    clears and the type is left for a person. Any other refusal is raised as before.
+    """
+    try:
+        client.call("update_item", **fields)
+    except ToolFailed as exc:
+        if fields.get("status") != "next" or NEEDS_A_TYPE not in str(exc):
+            raise
+        client.call("update_item", **{**fields, "status": "backlog"})
+
+
 def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[str]:
     """Clear blockers whose named items are done and on the base. Report is the caller's.
 
@@ -2854,7 +2878,7 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
                 # GRPH-3202. The blocker read above is the pass's shared listing; a person
                 # may have replaced it since. It is cleared only while it is still that one.
                 continue
-            client.call("update_item", **fields)
+            _clear_blocker(client, fields)
             cleared.append(item_id)
             observe.emit(
                 "blocker_cleared", item=item_id,
@@ -3035,7 +3059,7 @@ def _absorb_wait(client: Graphban, row: dict, status: str, item_id: str, *,
 def _finish_waits(client: Graphban, sentences: list[str], other: list[str],
                   writes: list[dict]) -> tuple[list[str], list[str]]:
     for fields in writes:
-        client.call("update_item", **fields)
+        _clear_blocker(client, fields)
     return sentences, other
 
 
@@ -3724,6 +3748,8 @@ def _merge_behind(wave: Wave, repo: Path, branch: str, base: str, items: list[st
             "each item is replayed onto it"
         )
         return
+    if _keep_green_head(wave, client, repo, branch, behind, ref, shared, items):
+        return
     refusal = (f"{behind} commit(s) behind {ref}; missed commits also change "
                f"{_shown(shared)}")
     generator, patterns = _regen_config(client)
@@ -3752,6 +3778,40 @@ def _merge_behind(wave: Wave, repo: Path, branch: str, base: str, items: list[st
         # the reviewer will read. Without it that head is known to nobody but git.
         _observe(wave, client, item_id, "trunk merge not recorded",
                  kind="merged_trunk", branch=branch, reason=note, commit=merged.sha or None)
+
+
+def _keep_green_head(wave: Wave, client: Graphban | None, repo: Path, branch: str,
+                     behind: int, ref: str, shared: list, items: list[str]) -> bool:
+    """Leave a head CI already passed where it is (GRPH-3582). True when it was kept.
+
+    A merge commit here moves the head, the `suite_green` on it is lost and every check runs
+    again. The merge is not dropped, only moved: the note is recorded on the item, and the
+    merge step reads it and updates the branch before merging (`propose.kept_green`). So a
+    head is kept only when that note landed. False, and the trunk is merged in as before,
+    for a head with no passing `suite_green`, any conflict (generated files included), or a
+    ledger that cannot be read or written.
+    """
+    if client is None or not items:
+        return False
+    item_id = items[0]
+    try:
+        head = _branch_head(repo, branch)
+        details = client.call("get_item_details", id=item_id)
+        if not head or not isinstance(details, dict) or not any(
+                propose_mod.same_commit(head, c) for c in propose_mod.green_commits(details)):
+            return False
+        if wt_mod.conflicted_paths(repo, ref, branch) != []:
+            return False
+        note = (f"{behind} behind {ref}, shares {_shown(shared)}, merges clean; "
+                f"{propose_mod.KEPT_GREEN} {head[:12]} so its suite_green stands. The merge "
+                "step updates the branch and waits for CI before merging")
+        client.post_observation(item_id=item_id, kind="merged_trunk", branch=branch,
+                                reason=note)
+    except Exception as exc:  # noqa: BLE001 — unread or unrecorded: merge as before
+        _note_once(wave, f"{branch}: green head not kept ({exc})")
+        return False
+    wave.behind_clean[branch] = note
+    return True
 
 
 def _send_back_conflicted(wave: Wave, client: Graphban | None, items: list[str],
@@ -6255,6 +6315,11 @@ class Merger:
     #: False: only items put in `watching` by the caller are asked (GRPH-2359, the review-ready
     #: watcher), never every done item in scope.
     discover: bool = True
+    #: GRPH-3529. True: an item on a PRD is merged only while that PRD's `watcher_merge` is on,
+    #: read before each merge (the review-ready watcher). A drain uses `scopes` instead.
+    follow_prd_box: bool = False
+    #: Ids whose last attempt was left to a person because that box is off.
+    left_to_person: set[str] = field(default_factory=set)
     #: Set once the client turned out not to hold a tool this needs. Reported once and the
     #: merger stops asking, rather than a refusal per tick for the length of the wave.
     disabled_because: str = ""
@@ -6375,8 +6440,13 @@ class Merger:
                     or "this host does not hold the merger lease")
                 break
             self.asked_at[item_id] = stamp
+            self.left_to_person.discard(item_id)
             got = self._attempt(wave, item_id, release)
             if got is None:
+                continue
+            if propose_mod.WATCHER_MERGE_OFF in got.checked:
+                # GRPH-3529. Not a failed merge: the watcher says it, once, and waits on nothing.
+                self.left_to_person.add(item_id)
                 continue
             wave.merged[item_id] = got
             self._say(item_id, got)
@@ -6983,8 +7053,10 @@ class Merger:
         if propose_mod.merge_receipt(item) and propose_mod.backport_outstanding(item):
             # GRPH-2622. Main has landed. Stable has not. Returning the recorded
             # skip here would drop the cherry-pick on every later tick.
-            self._advance_backport(wave, item)
-            return None
+            held = self._box_hold(item)
+            if held:
+                return propose_mod.held_merge(item_id, selector, "", held)
+            return self._advance_backport(wave, item)
         if propose_mod.uncovered_merge(item):
             # GRPH-2511: already found merged at an unreviewed head and written down.
             self.watching.pop(item_id, None)
@@ -7006,6 +7078,8 @@ class Merger:
             # before giving up (GRPH-1348). `view` already does this when the selector
             # IS the branch.
             branch=str(item.get("branch") or ""),
+            hold=lambda: self._box_hold(item),
+            keep_current=propose_mod.kept_green(item),
         )
         if not got.ok and (got.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
             # GRPH-2588: one drain notice naming the missing credential, not only a
@@ -7038,7 +7112,13 @@ class Merger:
             got = self._record(wave, got)
             if propose_mod.marked_for_stable(item):
                 # The receipt just written is not on this in-memory item yet.
-                self._advance_backport(wave, item, main_commit=got.commit)
+                held = self._box_hold(item)
+                if held:
+                    # A person merged it with the box off: the stable PR waits for the box.
+                    return propose_mod.held_merge(item_id, got.selector, got.url, held)
+                stable_hold = self._advance_backport(wave, item, main_commit=got.commit)
+                if stable_hold:
+                    return stable_hold
         if got.uncovered and got.skipped and not got.ok:
             self._record_uncovered(wave, got)
         if got.conflicts or got.rereview:
@@ -7046,6 +7126,25 @@ class Merger:
         elif _should_leave_done(got):
             self._leave_done(wave, item_id, got)
         return got
+
+    def _box_hold(self, item: dict) -> tuple[str, str] | None:
+        """Why this item's PRD keeps the watcher from merging it, or None (GRPH-3529)."""
+        prd = str(item.get("prd_id") or "")
+        if not (self.follow_prd_box and prd):
+            return None
+        try:
+            got = self.client.call("get_prd", prd_id=prd)
+        except (ToolFailed, NotPermitted, ServerUnreachable, ProtocolError) as exc:
+            why = str(exc)
+        else:
+            if isinstance(got, dict) and "watcher_merge" in got:
+                if got["watcher_merge"]:
+                    return None
+                return (propose_mod.WATCHER_MERGE_OFF,
+                        f'{prd}\'s "Watcher may merge" box is off')
+            why = "the reply carried no watcher_merge"
+        return (propose_mod.WATCHER_MERGE_UNREAD,
+                f"held: {prd}'s watcher_merge could not be read ({why}); asked again")
 
     def _say_rate_limit(self, item_id: str, reason: str) -> None:
         """Log a spent GitHub limit once per distinct sentence (GRPH-2636)."""
@@ -7364,7 +7463,8 @@ class Merger:
             wave.failures.append(
                 f"{item_id}: reopened to next but the note was not recorded ({exc})")
 
-    def _advance_backport(self, wave: Wave, item: dict, main_commit: str = "") -> None:
+    def _advance_backport(self, wave: Wave, item: dict,
+                          main_commit: str = "") -> propose_mod.Merged | None:
         """Open or land the stable cherry-pick for one item (GRPH-2622).
 
         A conflict reopens the same item to `next`. That is not `bounce`: the
@@ -7377,13 +7477,18 @@ class Merger:
                 self.repo, item,
                 green=propose_mod.green_commits(item),
                 main_commit=main_commit,
+                hold=lambda: self._box_hold(item),
             )
         except Exception as exc:  # noqa: BLE001 — a backport miss is not a failed main merge
             observe.emit("merge_unread", item=item_id,
                          detail=f"backport not advanced: {exc}")
-            return
-        if result is None or not result.write:
-            return
+            return None
+        if result is None:
+            return None
+        if result.held:
+            return propose_mod.held_merge(item_id, result.branch, result.pr, result.held)
+        if not result.write:
+            return None
         self._write_backport(item_id, result)
         if result.state == "on_stable":
             self._seen.add(item_id)
@@ -7391,6 +7496,7 @@ class Merger:
         elif result.reopen:
             self._seen.discard(item_id)
             self.watching.pop(item_id, None)
+        return None
 
     def _write_backport(self, item_id: str, result) -> None:
         note = f"gbfleet: backport {result.state} — {result.reason}".strip()

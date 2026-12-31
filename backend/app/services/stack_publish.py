@@ -230,7 +230,7 @@ def build_report(
     from app.services import stack as stack_svc
 
     if advertised is None:
-        advertised = box_push.scan_categories_seen()
+        advertised = box_push.scan_categories_seen(db)
 
     record, unreadable = stack_svc._load_app_record(db, project_id)
     if unreadable or record is None:
@@ -443,7 +443,7 @@ class _Sent:
 _PROCESS = _Sent()
 
 
-def _marker(db: Session, project_id: str) -> tuple:
+def _marker(db: Session, project_id: str, scan_categories: tuple = ()) -> tuple:
     """A small stand-in for the report's inputs: the newest scan record, the app topology
     record and the code map's head. Three queries that load no code node or edge, so asking
     whether a report may be due costs nothing next to building it."""
@@ -461,7 +461,7 @@ def _marker(db: Session, project_id: str) -> tuple:
         select(func.count(CodeNode.id), func.max(CodeNode.updated_at), func.max(CodeNode.revision))
         .where(CodeNode.project_id == project_id)).first()
     return (tuple(scan) if scan else None, tuple(topo) if topo else None,
-            tuple(head) if head else None)
+            tuple(head) if head else None, scan_categories)
 
 
 def _digest(doc: dict) -> str:
@@ -516,6 +516,7 @@ def _send_due(db: Session, now: datetime, state: _Sent, log) -> list[dict]:
         log.warning("stack report: could not read the link", exc_info=True)
         return []
     results = []
+    advertised = tuple(sorted(box_push.scan_categories_seen(db)))
     for pid, cloud in rows:
         last = state.by_project.get(pid)
         try:
@@ -523,7 +524,7 @@ def _send_due(db: Session, now: datetime, state: _Sent, log) -> list[dict]:
                 continue
             if last and last["not_before"] is not None and now < last["not_before"]:
                 continue
-            marker = _marker(db, pid)
+            marker = _marker(db, pid, advertised)
             if last and last["built_at"] is not None:
                 moved = marker != last["marker"]
                 if now < last["built_at"] + timedelta(seconds=BUILD_SECONDS):

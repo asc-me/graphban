@@ -387,7 +387,10 @@ def test_an_observation_about_another_prds_item_is_refused(client, db, two_drain
         return client.post("/api/fleet/observations", headers=d["limited_hdr"], json={
             "item_id": item, "kind": "base", "branch": "b", "base": "a" * 40})
 
-    _refused(post(outside))
+    # A supervisor key is answered as for a missing item (GRPH-3570).
+    got = post(outside)
+    assert got.status_code == 404, got.text
+    assert got.json() == {"detail": "no such item"}
     # control: its own PRD's item is not refused by the PRD limit
     assert "limited to PRD" not in post(inside).text
 

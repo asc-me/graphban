@@ -235,6 +235,8 @@ def accept_request(
         if line is None:
             raise ValueError(lines_svc.NO_LINE)
         kind, line_id = "fix", line.id
+    elif req.type == "feature":
+        kind = "feature"
 
     item = items_svc.create_item(
         db,
@@ -244,7 +246,7 @@ def accept_request(
         tags=[req.type] if req.type else [],
         project_id=req.project_id,
         reporter=reporter,
-        status=status,
+        status=items_svc.backlog_if_untyped(status, kind),
         prd_id=prd_id,
         kind=kind,
         line_id=line_id,

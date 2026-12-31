@@ -1,7 +1,7 @@
 {
   "name": "graphban-web",
   "private": true,
-  "version": "2026.12.92",
+  "version": "2026.12.94",
   "license": "SEE LICENSE IN LICENSE.md",
   "type": "module",
   "packageManager": "pnpm@10.32.1",
@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
-    "bench": "playwright test"
+    "bench": "playwright test",
+    "shoot:live": "node e2e/live-floor/shoot.ts"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.1.0",

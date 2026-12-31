@@ -386,6 +386,14 @@ gban --project <id> stack snapshot
 
 Saves the project's current Stack map as the next version (`1.0`, `2.0`) with `POST /api/platform/stack/snapshot`. Needs a project-write API key. An unchanged map — same boxes and connections, liveness left out — returns the newest snapshot and stores nothing. Prints the saved document as JSON.
 
+## `gban stack verify-specs`
+
+```bash
+gban --project <id> stack verify-specs [--repo DIR]
+```
+
+Checks the commit each live system spec was accepted against (GRPH-3457): it must exist in this checkout and be on the default branch (origin/HEAD, else origin/main or origin/master). Posts each result to `POST /api/specs/commit-check`; until a run has checked it a spec reads `commit_unverified`, and a commit that is missing or off the default branch stays `commit_unverified` with that reason on the box. Reports only — nothing is refused. Needs a project-write API key. Prints one `{slug, spec_version, commit, result, reason}` per spec as JSON.
+
 ## `gban scan`
 
 ```bash

@@ -121,6 +121,33 @@ def _chain_end(ctx, item: Item):
     return cur
 
 
+def linked_component(db: Session, seed_ids, limit: int = 5000) -> set[str]:
+    """Ids of every ticket reachable from `seed_ids` by ticket-to-ticket links, in either
+    direction, seeds included (GRPH-3444).
+
+    A change to one ticket moves the next step of whatever waits on it down a chain, and what
+    is held up by whatever it waited on, so a direct-link read is not enough. One statement
+    per level of the chain. A loop ends at the ticket already visited; `limit` bounds a
+    pathological graph."""
+    from sqlalchemy import or_
+
+    from app.models import Link
+
+    seen = {i for i in seed_ids if i}
+    frontier = set(seen)
+    while frontier and len(seen) < limit:
+        nxt: set[str] = set()
+        for a, b in db.execute(select(Link.a, Link.b).where(
+                Link.type.in_(_AFFECT_LINK_TYPES),
+                or_(Link.a.in_(frontier), Link.b.in_(frontier)))).all():
+            for end in (a, b):
+                if end not in seen:
+                    nxt.add(end)
+        seen |= nxt
+        frontier = nxt
+    return seen
+
+
 def _outpost_of(agent, agent_id: str | None) -> tuple[str, dict | None]:
     """The outpost (the host the agent ran on) and the bot facts a row carries.
 
@@ -135,6 +162,20 @@ def _outpost_of(agent, agent_id: str | None) -> tuple[str, dict | None]:
     host = projects_svc.outpost_host(caps.get("host"), agent.label if agent is not None else "")
     return (host or NO_HOST), {"id": agent_id, "vendor": str(caps.get("vendor") or ""),
                                "model": str(caps.get("model") or "")}
+
+
+def outpost_agent_id(item: Item, asker: Item | None) -> str | None:
+    """The agent whose host a row names, the one rule Triage and the sync record share: for a
+    question, the holder or else the builder of the first ticket that waits on it (`asker`, the
+    lowest-numbered unfinished dependant); the question ticket's own only when nothing waits
+    on it. A plain ticket is its own."""
+    who = asker if asker is not None else item
+    return who.claimed_by or who.built_by
+
+
+def first_dependant(dependants: list[Item]) -> Item | None:
+    """The first unfinished ticket waiting on a question, by number then key (`_blocks_many`)."""
+    return min(dependants, key=lambda t: (t.number or 0, t.key)) if dependants else None
 
 
 def _agents_many(db: Session, ids) -> dict:
@@ -385,8 +426,7 @@ def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
         agent_ids = []
         for b, item in found:
             asker = first_dep.get(item.id) if b.get("decision") else None
-            agent_ids.append((asker.claimed_by or asker.built_by) if asker is not None
-                             else (item.claimed_by or item.built_by))
+            agent_ids.append(outpost_agent_id(item, asker))
         agents = _agents_many(db, agent_ids)
         prd_ids = {h.prd_id for h in holders.values()} | {
             o.prd_id for ends in affects.values() for o in ends}
@@ -735,6 +775,68 @@ def _pending_link_count(db: Session, project_id: str) -> int:
         PrdLink.project_b_id == project_id, PrdLink.status == "pending")) or 0
 
 
+# Same sentence the Project links panel uses for what an outgoing link grants (GRPH-3496).
+PROJECT_LINK_ALLOWS = (
+    "An outgoing link lets this project's agents read the other project, "
+    "file items there, and add a dependency from their own item."
+)
+
+
+def _project_link_rows(db: Session, project_id: str, now, user: User | None = None) -> list[dict]:
+    """Pending project-link requests addressed to this project (GRPH-3496).
+
+    The owner sees the request where questions for them already appear. Read
+    straight off `ProjectLink` with `consent == requested` and no `removed_at`,
+    so accepting or declining removes the row with no second write.
+
+    `can_decide` is whether `user` is the signed-in owner of this project. A key
+    or a writer is not. No user, no."""
+    from app.models import Project, ProjectLink
+    from app.security import authz
+
+    links = db.scalars(select(ProjectLink).where(
+        ProjectLink.to_project_id == project_id,
+        ProjectLink.consent == "requested",
+        ProjectLink.removed_at.is_(None),
+    ).order_by(ProjectLink.created_at, ProjectLink.id)).all()
+    can_decide = bool(links) and user is not None \
+        and authz.project_role(db, user.id, project_id) == "owner"
+    agents = _agents_many(db, [link.created_by_agent_id for link in links if link.created_by_agent_id])
+    rows = []
+    for link in links:
+        src, dst = db.get(Project, link.from_project_id), db.get(Project, link.to_project_id)
+        aid = link.created_by_agent_id
+        outpost, agent = _outpost_of(agents.get(aid), aid)
+        by = link.created_by_agent_id or link.created_by_user_id or link.created_by_key_id or ""
+        src_name = src.name if src is not None else link.from_project_id
+        rows.append({
+            "id": link.id, "kind": "project_link",
+            "title": f"Project link request from {src_name}",
+            "age_seconds": _age(link.created_at, now),
+            "by": by, "reason": PROJECT_LINK_ALLOWS, "paths": [],
+            "from": {"id": link.from_project_id, "name": src.name if src is not None else None},
+            "to": {"id": link.to_project_id, "name": dst.name if dst is not None else None},
+            "can_decide": can_decide,
+            "view": "needs_you", "group": "other", "rank_reason": "a link to decide",
+            "next_step": "You accept or decline the link",
+            "issue": PROJECT_LINK_ALLOWS,
+            "work": "not_filed", "prd": None,
+            "affects": [], "holds_up": [],
+            "outpost": outpost, "agent": agent,
+        })
+    return rows
+
+
+def _pending_project_link_count(db: Session, project_id: str) -> int:
+    """The Triage row count for pending project-link requests, as one COUNT (GRPH-3496)."""
+    from app.models import ProjectLink
+
+    return db.scalar(select(func.count()).select_from(ProjectLink).where(
+        ProjectLink.to_project_id == project_id,
+        ProjectLink.consent == "requested",
+        ProjectLink.removed_at.is_(None))) or 0
+
+
 def _row_order(r: dict) -> tuple:
     """The approved design's order (GRPH-3344): Needs you first, grouped HOLDING UP A DRAIN,
     HOLDING UP OTHER WORK (most tickets first), OTHER QUESTIONS, EVERYTHING ELSE FOR YOU,
@@ -839,6 +941,7 @@ def feed(db: Session, project_id: str, user: User | None = None) -> dict:
     failed: list[str] = []
     for name, fn in (("requests", _request_rows), ("blockers", _blocker_rows),
                      ("collisions", _collision_rows), ("prd_links", partial(_prd_link_rows, user=user)),
+                     ("project_links", partial(_project_link_rows, user=user)),
                      ("answered", _answered_rows)):
         try:
             rows.extend(fn(db, project_id, now))
@@ -856,8 +959,22 @@ def feed(db: Session, project_id: str, user: User | None = None) -> dict:
         counts["all"] += 1
     # Only Response Needed is waiting on a person; Checking context is an agent still looking.
     on_person = sum(r.get("question_state") == waits_svc.RESPONSE_NEEDED for r in rows)
+    # GRPH-3433: why no recommendation is coming while the arbiter is on for the project.
+    # A failed read is named in `failed_sources`: `None` is also the value when the arbiter
+    # is off or a machine is running, so a silent null would look as if a recommendation
+    # were coming.
+    try:
+        from app.models import Project
+        from app.services import arbiter_status
+
+        no_arbiter = arbiter_status.not_coming(db, db.get(Project, project_id), now)
+    except Exception:  # noqa: BLE001 — named in failed_sources; the rows still return
+        logger.warning("triage arbiter state failed", exc_info=True)
+        db.rollback()
+        failed.append("arbiter")
+        no_arbiter = None
     return {"rows": rows, "counts": counts, "failed_sources": failed,
-            "waiting_on_person": on_person}
+            "waiting_on_person": on_person, "arbiter_not_coming": no_arbiter}
 
 
 def _needs_you_count(db: Session, project_id: str, now) -> int:
@@ -868,7 +985,8 @@ def _needs_you_count(db: Session, project_id: str, now) -> int:
     return (req_svc.untriaged_count(db, project_id)
             + sum(1 for r in _blocker_rows(db, project_id, now) if r["view"] == "needs_you")
             + len(_collision_rows(db, project_id, now))
-            + _pending_link_count(db, project_id))
+            + _pending_link_count(db, project_id)
+            + _pending_project_link_count(db, project_id))
 
 
 def waiting_count(db: Session, project_id: str) -> int | None:
@@ -911,7 +1029,7 @@ def _monotonic() -> float:
 
 def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
     """What the blocker, collision and pending-link rows are computed from, in one statement."""
-    from app.models import CollisionDecision, Link, PrdLink
+    from app.models import CollisionDecision, Link, PrdLink, ProjectLink
 
     def sub(*cols, model, where=()):
         return select(*cols).select_from(model).where(model.project_id == project_id, *where)
@@ -929,6 +1047,12 @@ def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
         # (GRPH-2668). PrdLink has no `project_id`; the receiving side is project_b_id.
         select(func.count()).select_from(PrdLink).where(
             PrdLink.project_b_id == project_id, PrdLink.status == "pending").scalar_subquery(),
+        # Pending project-link requests on this project (GRPH-3496): a request, a
+        # decision or a removal each move the fingerprint.
+        select(func.count()).select_from(ProjectLink).where(
+            ProjectLink.to_project_id == project_id,
+            ProjectLink.consent == "requested",
+            ProjectLink.removed_at.is_(None)).scalar_subquery(),
     )).one()
     return tuple(str(v) for v in row)
 
@@ -954,7 +1078,8 @@ def held_waiting_count(db: Session, project_id: str) -> int | None:
     try:
         rest = (sum(1 for r in _blocker_rows(db, project_id, now) if r["view"] == "needs_you")
                 + len(_collision_rows(db, project_id, now))
-                + _pending_link_count(db, project_id))
+                + _pending_link_count(db, project_id)
+                + _pending_project_link_count(db, project_id))
     except Exception:  # noqa: BLE001
         logger.warning("triage waiting count failed", exc_info=True)
         db.rollback()
@@ -992,17 +1117,19 @@ DECISIONS_FEATURE_PATH = "/api/sync/triage-decisions"
 # `duplicate` carries `duplicate_of: {item_id}`; `assign` carries `assignee: {id, name}`, a PERSON
 # from the list `push_assignable_people` sent — not the team tag `assign_team` writes.
 DECISION_TYPES = ("accept", "decline", "defer", "duplicate", "assign", "moved",
-                  "duplicate_of", "park", "assign_team")
+                  "duplicate_of", "park", "assign_team", "answer")
 PEOPLE_FEATURE_PATH = "/api/sync/assignable-people"
 APPLIED_ACTION = "triage_decision_applied"
 _TIMEOUT = 30.0
 
 
 class DecisionRefused(Exception):
-    def __init__(self, reason: str, detail: str = ""):
+    def __init__(self, reason: str, detail: str = "", answer: str | None = None):
         super().__init__(detail or reason)
         self.reason = reason
         self.detail = detail or reason
+        #: The recorded answer's text, carried by `already_answered` only.
+        self.answer = answer
 
 
 def _author_label(decision: dict) -> str:
@@ -1072,6 +1199,8 @@ def _apply_one(db: Session, target, decision: dict) -> dict:
     reason = str(decision.get("note") or decision.get("reason") or "")
     if kind not in DECISION_TYPES:
         raise DecisionRefused("unknown_decision", f"unknown decision {kind!r}")
+    if kind == "answer":
+        return _apply_answer(db, target, decision)
     _check_unmoved(target, decision)
     is_req = isinstance(target, Request)
     try:
@@ -1112,10 +1241,96 @@ def _apply_one(db: Session, target, decision: dict) -> dict:
         # `item_moved` is a different code (the status changed); a move's own refusals pass through.
         code = e.reason if e.reason in ("already_done", "typed_wait", "claimed") else "refused"
         raise DecisionRefused(code, str(e))
+    except items_svc.MissingKind as e:
+        db.rollback()
+        # GRPH-3485. The console shows the person only the reason it is sent, and `refused`
+        # would not say what to do: an accept of an untyped task reports the sentence, which
+        # names the missing type and the choices. No type is guessed to let it through.
+        raise DecisionRefused(str(e), str(e))
     except ValueError as e:
         db.rollback()
         raise DecisionRefused("refused", str(e))
     return {"decision": kind}
+
+
+def _answer_text(item: Item) -> str:
+    """The recorded answer as the pushed record says it (`question.answer`, the wait record's
+    `answer`): the one function both use, so `already_answered` never tells the console a text
+    that differs from the record it holds. A choice with a text is "choice: text"; an answer
+    stored as a plain string is that string."""
+    from app.services import project_sync_payload
+
+    return project_sync_payload._answer_text(
+        item.decision if isinstance(item.decision, dict) else {})
+
+
+def _apply_answer(db: Session, target, decision: dict) -> dict:
+    """An answer a person gave on the console (GRPH-3447), applied through `waits.answer_wait`.
+
+    The payload (`choice`, `text`, `accept`, `question_version`, `answered_by`) is read flat or
+    under `answer`. The report's `already_answered` carries the recorded text; a different
+    question version, or an item that asks nothing now, is `question_changed`; anything else
+    `answer_wait` refuses is `other`. The applied event is written in the answer's transaction.
+    """
+    from app.models import Event
+    from app.services import rulings as rulings_svc
+    from app.services import waits as waits_svc
+
+    if isinstance(target, Request):
+        raise DecisionRefused("unsupported_target", "an answer is an item decision")
+    body = decision.get("answer") if isinstance(decision.get("answer"), dict) else decision
+
+    def field(name):
+        v = body.get(name, decision.get(name))
+        return v if isinstance(v, str) else ""
+
+    version = field("question_version")
+    if not version:
+        raise DecisionRefused("other", "an answer carries the question_version it was given for")
+    if isinstance(target.decision, dict) and target.decision.get("answer"):
+        raise DecisionRefused("already_answered", "already answered", _answer_text(target))
+    if not waits_svc.is_decision_wait(target):
+        raise DecisionRefused("question_changed", f"{target.key} asks nothing now")
+    by = decision.get("answered_by")
+    if isinstance(by, dict):
+        by = by.get("name") or by.get("email") or by.get("id")
+    did = str(decision.get("id") or "")
+
+    # A label only: the name the console gave, never an account id here.
+    who = str(by or "").strip() or _author_label(decision)
+
+    def record_delivery(session: Session) -> None:
+        session.add(Event(
+            actor_type="console", actor_label=who, surface="rest",
+            action=APPLIED_ACTION, target_type="item", target_id=target.key,
+            project_id=target.project_id,
+            meta={"decision_id": did, "decision": "answer", "author": who}))
+
+    key = target.key
+    try:
+        waits_svc.answer_wait(
+            db, target.id, choice=field("choice") or None, text=field("text") or None,
+            surface="sync", defer=None,
+            console={"by": str(by or ""), "version": version,
+                     "accept": bool(body.get("accept", decision.get("accept"))),
+                     "in_transaction": record_delivery})
+    except rulings_svc.QuestionChanged as e:
+        db.rollback()
+        raise DecisionRefused("question_changed", str(e))
+    except waits_svc.ActionRefused as e:
+        db.rollback()
+        fresh = db.get(Item, target.id)
+        if fresh is not None and isinstance(fresh.decision, dict) and fresh.decision.get("answer"):
+            raise DecisionRefused("already_answered", str(e), _answer_text(fresh))
+        # Closed with no answer on it (`answer_wait` calls that answered): there is no text to
+        # report, and the item asks nothing now.
+        if fresh is None or not waits_svc.is_decision_wait(fresh) or fresh.status == "done":
+            raise DecisionRefused("question_changed", f"{key} asks nothing now")
+        raise DecisionRefused("other", str(e))
+    except ValueError as e:
+        db.rollback()
+        raise DecisionRefused("other", str(e))
+    return {"decision": "answer", "recorded": True, "key": key}
 
 
 def _apply_duplicate(db: Session, target, decision: dict) -> None:
@@ -1336,8 +1551,12 @@ def _route_request(db: Session, target: dict, decision: dict, project_id: str | 
         user = _assignable_user(db, decision, project_id,
                                 need="a routed accept's assignee is {id}")
     try:
+        # GRPH-3485. A request typed `feature` is a feature; any other is filed with no type
+        # and waits in backlog for a person to set one, never in `next` on a guess.
+        kind = "feature" if target.get("type") == "feature" else None
         item = items_svc.create_item(db, title=title, description=str(target.get("body") or ""),
-                                     project_id=project_id, status="next", commit=False)
+                                     project_id=project_id, commit=False, kind=kind,
+                                     status=items_svc.backlog_if_untyped("next", kind))
         if user is not None:
             from app.services import handles
             item.assignee = handles.project_handle(db, user, project_id)
@@ -1369,8 +1588,29 @@ def _check_move(decision: dict, kind: str) -> None:
             f"request, never to a local item by key")
 
 
+#: The codes an `answer` refusal reports (GRPH-3447). Every other reason is `other`.
+ANSWER_CODES = ("already_answered", "question_changed")
+
+
+def _answer_refusal(did: str, reason: str, detail: str = "", answer: str | None = None) -> dict:
+    """The report row of a refused `answer`: always a `code`, and for `other` the reason in words.
+
+    `already_answered` carries the recorded answer's text. A refusal that is neither that nor
+    `question_changed` (another project, no such item, a choice that is not an option) is
+    `other`; `detail` says why, and the bare reason stands in when nothing longer was given.
+    """
+    if reason in ANSWER_CODES:
+        res = {"id": did, "result": "refused", "code": reason, "reason": reason}
+        if reason == "already_answered" and answer is not None:
+            res["answer"] = answer
+        return res
+    words = detail if detail and detail != reason else reason.replace("_", " ")
+    return {"id": did, "result": "refused", "code": "other", "reason": words}
+
+
 def apply_decision(db: Session, decision: dict, project_id: str | None = None) -> dict:
-    """Apply one console decision. Returns the report row: `{id, result, reason?}`.
+    """Apply one console decision. Returns the report row: `{id, result, reason?}`. A refused
+    `answer` also carries `code` (and `answer` when it is `already_answered`).
 
     `target` is the console's object (see `_target_of`); `project_id` is the project the decision
     was pulled for, which is where a routed request's new item lands and outside which an item
@@ -1383,8 +1623,14 @@ def apply_decision(db: Session, decision: dict, project_id: str | None = None) -
     from app.services import events as events_svc
 
     did = str(decision.get("id") or "")
+
+    def refused(reason: str, detail: str = "", answer: str | None = None) -> dict:
+        if decision.get("decision") != "answer":
+            return {"id": did, "result": "refused", "reason": reason}
+        return _answer_refusal(did, reason, detail, answer)
+
     if not did:
-        return {"id": did, "result": "refused", "reason": "bad_decision"}
+        return refused("bad_decision", "a decision carries its id")
     prior = _applied_event(db, did)
     if prior is not None:
         res = {"id": did, "result": "applied"}
@@ -1394,7 +1640,7 @@ def apply_decision(db: Session, decision: dict, project_id: str | None = None) -
         return res
     kind, payload = _target_of(decision)
     if not kind:
-        return {"id": did, "result": "refused", "reason": "bad_decision"}
+        return refused("bad_decision", "the decision names no item this server can read")
     try:
         _check_move(decision, kind)
         if kind == "request":
@@ -1403,12 +1649,15 @@ def apply_decision(db: Session, decision: dict, project_id: str | None = None) -
         else:
             target = _find_target(db, payload)
             if target is None:
-                return {"id": did, "result": "refused", "reason": "not_found"}
+                return refused("not_found", f"there is no item {payload} on this server")
             if project_id is not None and target.project_id != project_id:
-                return {"id": did, "result": "refused", "reason": "wrong_project"}
+                return refused("wrong_project",
+                               f"{payload} is not in the project the decision was made for")
             out = _apply_one(db, target, decision)
     except DecisionRefused as e:
-        return {"id": did, "result": "refused", "reason": e.reason}
+        return refused(e.reason, e.detail, e.answer)
+    if out.get("recorded"):
+        return {"id": did, "result": "applied"}
     events_svc.record(
         db, actor_type="console", actor_label=_author_label(decision), surface="rest",
         action=APPLIED_ACTION, target_type="request" if isinstance(target, Request) else "item",
@@ -1457,6 +1706,10 @@ def pull_decisions(db: Session, *, cloud_url: str, api_key: str) -> dict:
             # 422 `decision_id is required`, so a refusal it never hears about stays pending.
             report = {"decision_id": r["id"], "outcome": outcome,
                       "reason": reason if outcome == "refused" else ""}
+            if outcome == "refused" and r.get("code"):
+                report["code"] = r["code"]
+                if r.get("answer") is not None:
+                    report["answer"] = r["answer"]
             if outcome == "applied" and r.get("created_item_id"):
                 report["created_item_id"] = r["created_item_id"]
             try:
