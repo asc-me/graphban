@@ -799,14 +799,23 @@ def _database_refused():
     `_no_name_resolution` for a swallowed lookup.
     """
     import sqlite3
+    import sys
 
     import psycopg
     from sqlalchemy.pool import Pool
 
     refusals = _Refusals()
+    real_sqlite_connect = sqlite3.connect
 
     def refuse(seam):
         def refused(*args, **kwargs):
+            # GRPH-3610: the run that records the test map (`--cov-context=test`) has
+            # coverage open its own data file at every test's setup, call and teardown,
+            # on the test's thread. That file is coverage's, not the app's database. Only
+            # a call made from coverage's own module passes; every other caller is refused.
+            if (seam == "sqlite3.connect"
+                    and sys._getframe(1).f_globals.get("__name__") == "coverage.sqlitedb"):
+                return real_sqlite_connect(*args, **kwargs)
             refusals.add(seam)
             pytest.fail(f"{_PURE_REFUSED} ({seam}). Remove @pytest.mark.pure to restore a snapshot.")
 
