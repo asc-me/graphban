@@ -454,7 +454,7 @@ def open_project_link(db: Session, x: str, y: str) -> ProjectLink | None:
     link between them needs no second decision. A removed link (`removed_at` set) does not
     count. The oldest open direction is the one named."""
     return db.scalar(select(ProjectLink).where(
-        ProjectLink.removed_at.is_(None),
+        ProjectLink.removed_at.is_(None), ProjectLink.consent == "live",
         or_((ProjectLink.from_project_id == x) & (ProjectLink.to_project_id == y),
             (ProjectLink.from_project_id == y) & (ProjectLink.to_project_id == x)),
     ).order_by(ProjectLink.created_at, ProjectLink.id).limit(1))

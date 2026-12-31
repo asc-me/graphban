@@ -71,6 +71,7 @@ const removed = row({
 const projectLinks = vi.fn(async () => ({ results: [outgoing, incoming, removed] }));
 const createProjectLink = vi.fn(async (_id: string, _to: string) => outgoing);
 const removeProjectLink = vi.fn(async (_id: string, _linkId: string) => removed);
+const answerProjectLink = vi.fn(async (_id: string, _accept: boolean) => outgoing);
 const myMemberships = vi.fn(async () => memberships);
 
 vi.mock("@/lib/api", () => ({
@@ -81,6 +82,7 @@ vi.mock("@/lib/api", () => ({
     myMemberships: () => myMemberships(),
     projectLinks: () => projectLinks(),
     createProjectLink: (id: string, to: string) => createProjectLink(id, to),
+    answerProjectLink: (id: string, accept: boolean) => answerProjectLink(id, accept),
     removeProjectLink: (id: string, linkId: string) => removeProjectLink(id, linkId),
     config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
     syncStatus: vi.fn(async () => ({ linked: false, url: "", projects: [] })),
@@ -219,4 +221,31 @@ it("shows \"no contract\" for a link without one and links to the reader for a l
   const gone = screen.getByRole("listitem", { name: "outgoing Old (OLD)" });
   expect(within(gone).getByTestId("link-contract")).toHaveTextContent("no contract");
   expect(within(gone).queryByRole("link")).toBeNull();
+});
+
+it("shows a waiting request with Accept and Decline to the owner only, and \"waiting for the owner\" to the asker (GRPH-3496)", async () => {
+  const ask = row({
+    id: "pjl_ask", direction: "in", from_project_id: "ledger", to_project_id: "core",
+    consent: "requested", filing: "the link from ledger to core is waiting for the owner of core",
+    can_answer: true,
+  });
+  const mine = row({
+    id: "pjl_mine", direction: "out", to_project_id: "other", consent: "requested",
+    filing: "the link from core to other is waiting for the owner of other",
+  });
+  const notOwner = { ...ask, id: "pjl_ask2", from_project_id: "old", can_answer: false };
+  projectLinks.mockResolvedValue({ results: [ask, mine, notOwner] });
+  renderSettings();
+
+  const inc = await screen.findByRole("listitem", { name: "incoming Ledger (LEDG)" });
+  await userEvent.click(within(inc).getByRole("button", { name: "Accept" }));
+  expect(answerProjectLink).toHaveBeenCalledWith("pjl_ask", true);
+  expect(within(inc).getByRole("button", { name: "Decline" })).toBeInTheDocument();
+
+  const out = screen.getByRole("listitem", { name: "outgoing Other (OTHR)" });
+  expect(within(out).getByTestId("link-waiting")).toHaveTextContent("waiting for the owner");
+  expect(within(out).queryByRole("button", { name: "Accept" })).toBeNull();
+
+  const other = screen.getByRole("listitem", { name: "incoming Old (OLD)" });
+  expect(within(other).queryByRole("button", { name: "Accept" })).toBeNull();
 });

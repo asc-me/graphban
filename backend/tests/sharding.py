@@ -332,6 +332,12 @@ scale. Three serial Postgres 16 passes of those 26 plus the 34 reference files i
 1.2-3.0 band nearest 1.88s (committed sum 63.35), 622 passed each pass. The references ran
 at 0.7039x, 0.7478x and 0.7347x, so each pass was divided by its ratio and the median of the
 three committed.
+On 2026-12-31 (GRPH-3537) the 23 files with no entry, and two at the median
+(`tests/test_password_reset.py`, `tests/test_rule_human_clause.py`), were put on that same
+scale. Three serial Postgres 16 passes of those 25 plus 34 reference files in the
+1.2-3.0 band nearest 1.88s (committed sum 63.51), 614 passed each pass. The references ran
+at 1.2885x, 2.1591x and 1.4279x (the host was loaded), so each pass was divided by its ratio
+and the median of the three committed.
 """
 from __future__ import annotations
 
