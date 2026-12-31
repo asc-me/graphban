@@ -9,25 +9,38 @@ import pytest
 
 from gbfleet import pr_labels
 from gbfleet import propose as propose_mod
+from gbfleet import supervisor
+from gbfleet.client import ALLOWED_TOOLS, ToolFailed
+from gbfleet.until import PLANNER_TOOLS
 
 URL = "https://github.com/o/r/pull/77"
 RATE = "GraphQL: API rate limit already exceeded for user ID 1"
 REPO = Path("/tmp/does-not-matter")
+_REAL_RUN = subprocess.run
+BRANCH = "gb/grph-3487-labels"
 
 
 class Gh:
-    def __init__(self, *, route="gh", existing=(), refuse_create="", refuse_add=""):
+    def __init__(self, *, route="gh", existing=(), refuse_create="", refuse_add="",
+                 pages=None):
         self.route, self.existing = route, list(existing)
         self.refuse_create, self.refuse_add = refuse_create, refuse_add
+        self.pages = pages
         self.calls: list[list[str]] = []
 
-    def __call__(self, argv, **kw):
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None, **kw):
+        if argv and argv[0] == "git":
+            return _REAL_RUN(
+                argv, cwd=cwd, capture_output=capture_output, text=text, timeout=timeout, **kw)
         self.calls.append(list(argv))
         line = " ".join(argv)
         ok = lambda out="": subprocess.CompletedProcess(argv, 0, out, "")  # noqa: E731
         bad = lambda msg: subprocess.CompletedProcess(argv, 1, "", msg)  # noqa: E731
         if "labels?per_page" in line:
-            return ok(json.dumps([[{"name": n} for n in self.existing]]))
+            names = self.existing
+            if self.pages is not None:
+                names = [n for page in self.pages for n in page]
+            return ok("".join(f"{n}\n" for n in names))
         if "-X POST repos/{owner}/{repo}/labels" in line:
             return bad(self.refuse_create) if self.refuse_create else ok("{}")
         if "/issues/77/labels" in line:
@@ -137,3 +150,111 @@ def test_security_task_is_not_marked_anywhere_gbfleet_writes(wire):
     assert "secur" not in written.lower()
     for text in (title, body, branch):
         assert "secur" not in text.lower()
+
+
+def test_label_list_uses_no_slurp_and_reads_every_page(wire):
+    fake = wire(Gh(pages=[["bug", "enhancement"], ["type: fix", "GRPH-P156", "area: web"]]))
+    _open([TASK])
+    listed = [c for c in fake.calls if "labels?per_page" in " ".join(c)]
+    assert listed, fake.calls
+    for call in listed:
+        assert "--slurp" not in call
+        assert "--paginate" in call
+        assert "--jq" in call and ".[].name" in call
+    assert fake.label_creates() == []
+    assert _added(fake) == ["GRPH-P156", "area: web", "type: fix"]
+
+
+def test_label_already_exists_is_success_and_still_added(wire):
+    fake = wire(Gh(refuse_create="Validation Failed: already_exists"))
+    got = _open([TASK])
+    assert got.ok and got.url == URL and got.labels_note == ""
+    assert _added(fake) == ["GRPH-P156", "area: web", "type: fix"]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return _REAL_RUN(
+        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", BRANCH)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "GRPH-3487: labels")
+    return repo
+
+
+class DrainClient:
+    """The planner client `until` holds when it opens a pull request."""
+
+    def __init__(self, *, allowed=PLANNER_TOOLS, fail=()):
+        self.allowed = frozenset(allowed)
+        self.fail = set(fail)
+        self.posted: list[dict] = []
+        self.reads: list[str] = []
+
+    def call(self, tool, **kw):
+        if tool not in self.allowed:
+            raise RuntimeError(f"this credential may not call {tool!r}")
+        if tool == "get_item_details":
+            item = kw["id"]
+            self.reads.append(item)
+            if item in self.fail:
+                raise ToolFailed("get_item_details", "unreadable", "unreadable")
+            return {"id": item, "status": "review", "kind": "fix",
+                    "prd_id": "GRPH-P156", "area": "web"}
+        if tool == "get_prd":
+            return {"prd_id": kw.get("prd_id"), "title": "The PRD"}
+        raise AssertionError(tool)
+
+    def post_observation(self, **payload):
+        self.posted.append(payload)
+        return {"ok": True}
+
+
+def test_open_pr_labels_with_the_drain_client(wire, tmp_path, capsys):
+    fake = wire(Gh())
+    repo = _repo(tmp_path)
+    client = DrainClient()
+    wave = supervisor.Wave()
+    supervisor._open_pr(wave, repo, BRANCH, ["T-1"], "main", "GRPH-3487: labels",
+                        client=client)
+    got = wave.proposed[BRANCH]
+    assert got.ok and got.url == URL and got.labels_note == ""
+    assert "T-1" in client.reads
+    assert _added(fake) == ["GRPH-P156", "area: web", "type: fix"]
+    assert "labels missing" not in capsys.readouterr().out
+
+
+def test_open_pr_logs_when_the_drain_client_may_not_read_tasks(wire, tmp_path, capsys):
+    fake = wire(Gh())
+    repo = _repo(tmp_path)
+    client = DrainClient(allowed=ALLOWED_TOOLS)
+    wave = supervisor.Wave()
+    supervisor._open_pr(wave, repo, BRANCH, ["T-1"], "main", "GRPH-3487: labels",
+                        client=client)
+    got = wave.proposed[BRANCH]
+    assert got.ok and got.url == URL
+    assert "T-1" in got.labels_note and "get_item_details" in got.labels_note
+    assert fake.label_creates() == [] and fake.adds() == []
+    assert "labels missing" in capsys.readouterr().out
+
+
+def test_open_pr_logs_when_a_task_cannot_be_read(wire, tmp_path, capsys):
+    fake = wire(Gh())
+    repo = _repo(tmp_path)
+    client = DrainClient(fail=["T-1"])
+    wave = supervisor.Wave()
+    supervisor._open_pr(wave, repo, BRANCH, ["T-1"], "main", "GRPH-3487: labels",
+                        client=client)
+    got = wave.proposed[BRANCH]
+    assert got.ok and got.url == URL
+    assert "T-1" in got.labels_note and "could not be read" in got.labels_note
+    assert fake.adds() == []
+    assert "T-1" in capsys.readouterr().out

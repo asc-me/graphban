@@ -9,7 +9,6 @@ here raises or stops the pull request from opening.
 """
 from __future__ import annotations
 
-import json
 import subprocess
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -72,19 +71,19 @@ def _fail(done: subprocess.CompletedProcess) -> str:
 
 
 def _existing(run: Run) -> tuple[set[str], str]:
-    done = run("api", "--paginate", "--slurp", "repos/{owner}/{repo}/labels?per_page=100")
+    # gh 2.46 (ms-s1-ubt, ubuntu-srv) has --paginate and --jq, and not --slurp.
+    # --paginate with --jq writes one name per line across every page.
+    done = run("api", "--paginate", "repos/{owner}/{repo}/labels?per_page=100",
+               "--jq", ".[].name")
     if done.returncode != 0:
         return set(), _fail(done)
-    try:
-        pages = json.loads(done.stdout or "[]")
-    except ValueError:
-        return set(), "the label list was not readable"
-    names: set[str] = set()
-    for page in pages if isinstance(pages, list) else []:
-        for row in page if isinstance(page, list) else [page]:
-            if isinstance(row, dict) and row.get("name"):
-                names.add(str(row["name"]).lower())
+    names = {line.strip().lower() for line in (done.stdout or "").splitlines() if line.strip()}
     return names, ""
+
+
+def _already_exists(done: subprocess.CompletedProcess) -> bool:
+    text = f"{done.stderr or ''} {done.stdout or ''}".lower()
+    return "already exists" in text or "already_exists" in text
 
 
 def apply(run: Run, number: int, labels: list[Label]) -> str:
@@ -108,7 +107,7 @@ def apply(run: Run, number: int, labels: list[Label]) -> str:
             if label.description:
                 args += ["-f", f"description={label.description}"]
             done = run(*args)
-            if done.returncode != 0:
+            if done.returncode != 0 and not _already_exists(done):
                 failed[label.name] = _fail(done)
         usable = [lb for lb in labels if lb.name not in failed]
         if usable:
@@ -129,26 +128,45 @@ def _missing(labels: list[Label], why: str) -> str:
     return "labels missing: " + ", ".join(lb.name for lb in labels) + f" ({why})"
 
 
-def tasks_for(client: object, items: Iterable[str]) -> list[dict]:
+def tasks_for(client: object, items: Iterable[str]) -> tuple[list[dict], str]:
     """The tasks `items` name, read from the server, each with its PRD's title.
 
-    A task or PRD that cannot be read adds nothing: labels never hold up work.
+    Returns `(tasks, note)`. `note` is "" when every named task was read. A client
+    that may not call `get_item_details`, or a task that cannot be read, still
+    returns the tasks that were read and a note naming what is missing and why:
+    labels never hold up work, and the drain log has to say so.
     """
+    ids = [str(item) for item in items if item]
+    if not ids:
+        return [], ""
     allowed = getattr(client, "allowed", frozenset()) or frozenset()
     if client is None or "get_item_details" not in allowed:
-        return []
+        why = ("no client to read the tasks" if client is None
+               else "this credential may not call get_item_details")
+        return [], f"labels missing: {', '.join(ids)} ({why})"
     out: list[dict] = []
     titles: dict[str, str] = {}
-    for item in items:
+    unread: list[str] = []
+    for item in ids:
         try:
             task = dict(client.call("get_item_details", id=item) or {})  # type: ignore[attr-defined]
-            prd = _text(task.get("prd_id"))
-            if prd and "get_prd" in allowed and "prd_title" not in task:
+        except Exception as exc:  # noqa: BLE001  # nosec B112 - a label is never worth a failed wave
+            unread.append(f"{item} ({exc})")
+            continue
+        if not task:
+            unread.append(f"{item} (empty)")
+            continue
+        prd = _text(task.get("prd_id"))
+        if prd and "get_prd" in allowed and "prd_title" not in task:
+            try:
                 if prd not in titles:
                     got = client.call("get_prd", prd_id=prd) or {}  # type: ignore[attr-defined]
                     titles[prd] = _text(got.get("title"))
                 task["prd_title"] = titles[prd]
-            out.append(task)
-        except Exception:  # noqa: BLE001  # nosec B112 - a label is never worth a failed wave
-            continue
-    return out
+            except Exception:  # noqa: BLE001  # nosec B112 - the id still labels; the title is optional
+                pass
+        out.append(task)
+    note = ""
+    if unread:
+        note = "labels missing: " + ", ".join(unread) + " (task could not be read)"
+    return out, note

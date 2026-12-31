@@ -30,7 +30,9 @@ A task with `severity: security` gets these labels and nothing that says it is a
 not in a label, label description, title, body, branch name or comment.
 
 Labels never hold up work. If GitHub refuses one or the call allowance is spent, the pull
-request still opens and the drain log prints `labels missing: <names> (<reason>)`.
+request still opens and the drain log prints `labels missing: <names> (<reason>)`. A task
+the drain cannot read, or a client that may not call `get_item_details`, is named in that
+same log line. Creating a label that another drain just created is treated as success.
 
 ### Which key supervises a wave
 

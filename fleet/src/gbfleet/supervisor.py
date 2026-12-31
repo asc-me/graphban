@@ -5763,9 +5763,13 @@ def _open_pr(wave: Wave, repo: Path, branch: str, items: list[str], base: str, s
         if pieces:
             body = body.rstrip() + f"\n\nBlock pieces and their commits: {pieces}\n"
     from . import pr_labels
+    tasks, read_note = pr_labels.tasks_for(client, items)
     got = propose_mod.propose(repo, branch, base, title=title, body=body,
                               head=_branch_head(repo, branch) or "", items=items,
-                              tasks=pr_labels.tasks_for(client, items))
+                              tasks=tasks)
+    note = "; ".join(n for n in (got.labels_note, read_note) if n)
+    if note:
+        got = replace(got, labels_note=note)
     wave.proposed[branch] = got
     if got.labels_note:
         # GRPH-3487: reported, never fatal. The PR is open; a person can add the labels.
