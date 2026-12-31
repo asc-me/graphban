@@ -4061,6 +4061,13 @@ def lock_review_row(db: Session, item: Item) -> None:
     db.refresh(item, with_for_update=True)
 
 
+def _bug_inputs(item: Item) -> str:
+    """What a review verdict reads off a bug (`harness.on_bug_updated`, GRPH-3575)."""
+    return json.dumps([item.status, sorted(map(str, item.touchpoints or [])),
+                       sorted(map(str, item.tags or [])), item.resolution],
+                      sort_keys=True, default=str)
+
+
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
                 *, closed_by_owner: bool = False, actor_role: str | None = None,
                 **fields) -> Item | None:
@@ -4094,6 +4101,7 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         fields = {**fields, "head_commit": None}
     prev_status = item.status
     prev_prd_id = item.prd_id
+    prev_bug_inputs = _bug_inputs(item)
     # GRPH-2622. Adding or removing the mark is a person's or a planner's act.
     # Raised before any write, so a refused call leaves the row as it was. The
     # progress object is not this check: the merger writes that as a worker.
@@ -4666,7 +4674,10 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     if item.status != prev_status:
         from app.services import documents as documents_svc
         documents_svc.on_item_status(db, item, prev_status)
-    if any(isinstance(t, str) and t.strip().lower() == "bug" for t in (item.tags or [])):
+    # GRPH-3575. A note or a CI receipt changes nothing a verdict reads. A change of work
+    # classification calls the harness from `prds.classify_work`.
+    if _bug_inputs(item) != prev_bug_inputs and any(
+            isinstance(t, str) and t.strip().lower() == "bug" for t in (item.tags or [])):
         from app.services import harness as harness_svc
         harness_svc.on_bug_updated(db, item)
         db.commit()
