@@ -180,6 +180,87 @@ def test_a_whole_project_build_does_not_grow_with_its_items(db, build):
     assert len(large) <= len(small) + 2, (build, len(small), len(large))
 
 
+def _far_ends(db, project, other, count: int) -> list:
+    """``count`` items of ``project`` that each link to an item of ``other`` (the link row
+    filed under ``other``), to a request of their own, and to an id no row has."""
+    made = []
+    for n in range(count):
+        item = items_svc.create_item(db, title=f"Near {n}", project_id=project.id,
+                                     status="next")
+        far = items_svc.create_item(db, title=f"Far {n}", project_id=other.id, status="next")
+        ask = requests_svc.create_request(db, type_="bug", title=f"Ask {n}",
+                                          project_id=project.id)
+        db.add(Link(project_id=other.id, a=far.id, b=item.id, type="dependency", reason="r"))
+        db.add(Link(project_id=project.id, a=item.id, b=ask.id, type="semantic", reason="r"))
+        db.add(Link(project_id=project.id, a=item.id, b=f"gone_{item.id}", type="code",
+                    reason="r"))
+        made.append((item, far, ask))
+    db.commit()
+    return made
+
+
+def test_a_whole_build_reads_its_links_once_whatever_the_chunk(db, monkeypatch):
+    """GRPH-3442: a whole-project build names the project's items by a subquery. With ids
+    cut into lists the count grew by one read per list (41 against 44 for 20 and 2,000
+    items). A list of 3 puts that boundary inside a small project. Sabotage: drop
+    ``whole and`` from the link read's test in ``_Bulk`` and this fails."""
+    monkeypatch.setattr(payload, "_CHUNK", 3)
+    project, prd, line = _project(db)
+    other, _other_prd, _other_line = _project(db, tag="ELSE")
+    _far_ends(db, project, other, 1)
+    project_id = project.id
+    del project, prd, line, other
+    counts = {}
+    for build in ("backfill", "entity_hashes"):
+        _fresh(db)
+        counts[build] = len(_reads(_statements(lambda: getattr(payload, build)(db, project_id))))
+    from app.models import Project
+
+    _far_ends(db, db.get(Project, project_id),
+              db.scalars(select(Project).where(Project.tag == "ELSE")).one(), 10)
+    for build, small in counts.items():
+        _fresh(db)
+        large = len(_reads(_statements(lambda: getattr(payload, build)(db, project_id))))
+        assert large == small, (build, small, large)
+
+
+def test_a_whole_build_still_names_the_far_end_of_every_link(db):
+    """The subquery finds a link by its end, so a link row filed under another project is
+    read, and its far end is named as the single read names it: another project's item by
+    its key, a request by its key, an id no row has by itself.
+
+    A stored id is the key the row was filed under, so both projects are re-tagged here:
+    without that an end left as its stored id reads the same as one that was named."""
+    project, prd, line = _project(db)
+    other, _other_prd, _other_line = _project(db, tag="ELSE")
+    made = _far_ends(db, project, other, 4)
+    project.tag, other.tag = "NEAR", "AWAY"
+    db.commit()
+    whole = {(r["type"], r["id"]): r for r in payload.backfill(db, project.id)}
+    for item, far, ask in made:
+        assert item.key.startswith("NEAR-") and item.key != item.id
+        assert far.key.startswith("AWAY-") and far.key != far.id
+        assert ask.key.startswith("NEAR-R") and ask.key != ask.id
+        record = whole[("item", item.key)]
+        assert record["body"]["links"] == [
+            {"type": "dependency", "a": far.key, "b": item.key, "reason": "r"},
+            {"type": "semantic", "a": item.key, "b": ask.key, "reason": "r"},
+            {"type": "code", "a": item.key, "b": f"gone_{item.id}", "reason": "r"},
+        ]
+        assert record == payload.entity(db, "item", item.key)
+        assert record["body"] == payload._body(db, "item", item, None)
+    assert payload.entity_hashes(db, project.id) == [
+        (r["type"], r["id"], r["hash"]) for r in whole.values()]
+    # The other project's build holds the same link from its own end.
+    theirs = {(r["type"], r["id"]): r for r in payload.backfill(db, other.id)}
+    item, far, _ask = made[0]
+    assert theirs[("item", far.key)]["body"]["links"] == [
+        {"type": "dependency", "a": far.key, "b": item.key, "reason": "r"}]
+    # ``whole`` with a part of the project holds no link of an item it was not given.
+    bulk = payload._Bulk(db, project.id, [item], [], [])
+    assert set(bulk.links) == {item.id, far.id, _ask.id, f"gone_{item.id}"}
+
+
 def test_a_batch_reads_its_own_items_events_not_the_projects_ledger(db):
     """One flush batch is a part of the project. Reading every item event of the project
     for it would load the whole audit ledger once per batch."""

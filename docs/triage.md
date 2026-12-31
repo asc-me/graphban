@@ -162,6 +162,12 @@ also counted apart from those for which it did not, each with its own share. The
 not let the arbiter decide anything; they are collected
 so that a later decision about that can rest on them.
 
+## Team sync (GRPH-3442)
+
+`triage.sync_facts` gives the sync the page's own view, next step and holds-up for many tickets
+at once, from `_blocker_rows`; the sync does not copy the rules. See
+[project-sync.md](project-sync.md).
+
 ## Related
 
 [requests-and-feedback.md](requests-and-feedback.md), [fleet.md](fleet.md), [tracker.md](tracker.md).
