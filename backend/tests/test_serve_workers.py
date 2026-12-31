@@ -221,6 +221,14 @@ def supervisor():
             signal.signal(s, handler)
 
 
+def _drain(worker) -> None:
+    """Discard late ping replies. uvicorn leaves the answer to a ping that timed out in the
+    pipe (a slow boot does that), and the next ping reads it as its own, so a worker that has
+    just stopped would pass one more check."""
+    while worker.parent_conn.poll(0.5):
+        worker.parent_conn.recv()
+
+
 def _replacement_line(caplog) -> logging.LogRecord:
     (record,) = [r for r in caplog.records if hasattr(r, "worker")]
     return record
@@ -231,7 +239,9 @@ def test_a_worker_that_stops_answering_is_replaced_and_logged(supervisor, caplog
     old = supervisor.processes[0].pid
     supervisor.keep_subprocess_alive()  # healthy: nothing replaced, nothing said
     assert supervisor.processes[0].pid == old
+    _drain(supervisor.processes[0])
     os.kill(old, signal.SIGSTOP)
+    os.waitpid(old, os.WUNTRACED)  # the signal is asynchronous; wait until it has stopped
     with caplog.at_level("WARNING", logger="graphban.serve"):
         supervisor.keep_subprocess_alive()
     assert supervisor.processes[0].pid != old

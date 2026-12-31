@@ -83,7 +83,7 @@ Worker [13] had already exited: reason=exited exit_code=-9 age_s=340.0 rss_mb=74
 - `age_s` is how long it had run; `rss_mb` its memory at the last answered ping (for an
   unresponsive one, at the kill). `unknown` means `/proc` could not be read.
 
-With `LOG_JSON=true` the same values are in the line's `worker` object.
+In JSON logs the same values are in the line's `worker` object.
 
 To measure memory and ping delay under fleet load, run `backend/scripts/worker_load.py` inside
 the backend image against a disposable Postgres. Measured 2026-12-31 (3,500 tickets, 4 workers,
