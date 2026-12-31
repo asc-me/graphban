@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import { HandOff } from "@/components/kit/HandOff";
 import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import { TicketChip } from "@/components/kit/TicketChip";
@@ -11,6 +13,7 @@ import {
   type RoomTicket,
   roomCounts,
   roomTickets,
+  ticketUrgency,
   unheldMore,
   ticketsByPrd,
   ticketFaceFill,
@@ -19,21 +22,25 @@ import {
 
 export type RoomsView = "stage" | "prd";
 
-const DIRECTION: Record<LiveRoom["direction"], string> = {
-  self: "this project",
-  out: "linked from here",
-  in: "links here",
-  both: "linked both ways",
-};
+/** Projects a room links to or is linked from, named by their tags when known. */
+export interface RoomLinks {
+  to: string[];
+  from: string[];
+}
 
 interface RoomProps {
   room: LiveRoom;
-  view: RoomsView;
+  /** The room's project tag, from the project read. */
+  tag: string;
+  links: RoomLinks;
+  /** The room's initial view: `stage`, or `prd` for an old `view=prd` link. */
+  initialView: RoomsView;
+  /** True when the room is opened alone at full width with its queues. */
   open: boolean;
   /** Tickets that changed stage on the last poll; they travel unless motion is reduced. */
   moved: Set<string>;
   reduced: boolean;
-  onToggleOpen: () => void;
+  onOpenAlone: () => void;
   onHide: () => void;
   /** Clicking a ticket id filters the side panel's stream to that ticket (GRPH-2941). */
   onTicket?: (ticketId: string) => void;
@@ -131,64 +138,164 @@ function StageRow({
   );
 }
 
-/** One room (GRPH-2937): a project's seven stages, its tickets as Ticket Chips, the ticket
- *  total and state above each stage, and a count line. */
-export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide, onTicket }: RoomProps) {
+/** One room (GRPH-2937, GRPH-3518): a project's seven stages, its tickets as Ticket Chips,
+ *  the ticket total and state above each stage, a count line, a view choice per room, and
+ *  collapse / open-alone. A ticket that needs a person borders the card and adds its badge. */
+export function Room({
+  room,
+  tag,
+  links,
+  initialView,
+  open,
+  moved,
+  reduced,
+  onOpenAlone,
+  onHide,
+  onTicket,
+}: RoomProps) {
   const tickets = roomTickets(room.board, room.unheld);
   const counts = roomCounts(room.board, tickets);
+  const needsYou = tickets.filter((t) => ticketUrgency(t) === "needs_you").length;
+  const [view, setView] = useState<RoomsView>(initialView);
+  const [collapsed, setCollapsed] = useState(false);
   return (
     <section
       data-testid="live-room"
       data-project={room.project_id}
+      data-needs-you={needsYou > 0 ? needsYou : undefined}
       aria-label={`Room ${room.name}`}
-      className="rounded-[11px] border border-line-2 bg-surface-2 p-3.5"
-    >
-      <header className="flex flex-wrap items-baseline gap-2">
-        <h3 className="text-[13px] font-semibold">{room.name}</h3>
-        <span className="text-small text-faint">{DIRECTION[room.direction]}</span>
-        <p data-testid="room-counts" className="ml-auto font-mono text-small text-muted">
-          {formatCount(counts.inFlight)} in flight ·{" "}
-          <span
-            title={
-              room.board.done_today
-                ? `Done since 00:00 ${room.board.done_today.timezone}`
-                : "This server does not send a done-today count."
-            }
-          >
-            {counts.doneToday === null
-              ? "done today not reported"
-              : `${formatCount(counts.doneToday)} done today`}
-          </span>{" "}
-          · {formatCount(counts.bounces)} {counts.bounces === 1 ? "bounce" : "bounces"} ·{" "}
-          {counts.held === null ? "held not reported" : `${formatCount(counts.held)} held`}
-        </p>
-        <button
-          type="button"
-          onClick={onToggleOpen}
-          aria-expanded={open}
-          className="text-[11.5px] text-muted hover:text-fg-2"
-        >
-          {open ? "Close" : "Open"} {room.name}
-        </button>
-        <button type="button" onClick={onHide} className="text-[11.5px] text-muted hover:text-fg-2">
-          Hide {room.name}
-        </button>
-      </header>
-      <StageCells tickets={tickets} unheld={room.unheld} />
-      {view === "stage" ? (
-        <StageRow tickets={tickets} moved={moved} reduced={reduced} onTicket={onTicket} unheld={room.unheld} />
-      ) : (
-        <div className="mt-1 space-y-1">
-          {ticketsByPrd(tickets).map((g) => (
-            <div key={g.key} data-testid="room-prd" data-prd={g.key}>
-              <div className="px-1 text-small font-medium text-fg-2">{g.key}</div>
-              <StageRow tickets={g.tickets} moved={moved} reduced={reduced} label={g.key} onTicket={onTicket} />
-            </div>
-          ))}
-          {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets.</p>}
-        </div>
+      className={cn(
+        "rounded-[11px] border bg-surface-2 p-3.5",
+        needsYou > 0 ? "border-st-needs_you" : "border-line-2",
       )}
-      {open && <RoomQueues tickets={tickets} name={room.name} unheld={room.unheld} />}
+    >
+      <header
+        className={cn(
+          "-mx-3.5 border-b border-line-2 px-3.5 pb-2.5",
+          open ? "flex flex-wrap items-center gap-x-3 gap-y-2" : "space-y-2",
+        )}
+      >
+        <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+          <h3 className="min-w-0 text-[15px] font-semibold">
+            <button
+              type="button"
+              onClick={onOpenAlone}
+              title={`Open ${room.name} alone`}
+              className="truncate text-left hover:underline"
+            >
+              {room.name}
+            </button>
+          </h3>
+          <span data-testid="room-tag" className="font-mono text-small text-faint">
+            {tag}
+          </span>
+          {(links.to.length > 0 || links.from.length > 0) && (
+            <span
+              data-testid="room-links"
+              className="rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-muted"
+            >
+              {links.to.length > 0 && (
+                <span data-testid="room-linked-to" className="text-st-next">
+                  Linked to {links.to.join(", ")}
+                </span>
+              )}
+              {links.to.length > 0 && links.from.length > 0 && " · "}
+              {links.from.length > 0 && <>Linked from {links.from.join(", ")}</>}
+            </span>
+          )}
+        </div>
+        <div className={cn("flex flex-wrap items-center gap-2", open && "ml-auto")}>
+          <p data-testid="room-counts" className="text-small text-muted">
+            {formatCount(counts.inFlight)} in flight ·{" "}
+            <span
+              title={
+                room.board.done_today
+                  ? `Done since 00:00 ${room.board.done_today.timezone}`
+                  : "This server does not send a done-today count."
+              }
+            >
+              {counts.doneToday === null
+                ? "done today not reported"
+                : `${formatCount(counts.doneToday)} done today`}
+            </span>{" "}
+            · {formatCount(counts.bounces)} {counts.bounces === 1 ? "bounce" : "bounces"} ·{" "}
+            {counts.held === null ? "held back not reported" : `${formatCount(counts.held)} held back`}
+          </p>
+          {needsYou > 0 && (
+            <span
+              data-testid="room-needs-you"
+              className="inline-flex items-center gap-1.5 rounded-md border border-st-needs_you/70 bg-st-needs_you/10 px-2 py-0.5 text-small font-medium text-st-needs_you"
+            >
+              <span aria-hidden="true" className="h-2 w-2 rounded-[1px] bg-current" />
+              {needsYou} needs you
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div
+            role="group"
+            aria-label={`${room.name} view`}
+            className="inline-flex overflow-hidden rounded-lg border border-control"
+          >
+            <button
+              type="button"
+              aria-pressed={view === "stage"}
+              onClick={() => setView("stage")}
+              className={cn(
+                "px-2 py-1 text-[11.5px]",
+                view === "stage" ? "bg-surface-3 text-fg" : "text-muted hover:text-fg-2",
+              )}
+            >
+              By stage
+            </button>
+            <button
+              type="button"
+              aria-pressed={view === "prd"}
+              onClick={() => setView("prd")}
+              className={cn(
+                "border-l border-control px-2 py-1 text-[11.5px]",
+                view === "prd" ? "bg-surface-3 text-fg" : "text-muted hover:text-fg-2",
+              )}
+            >
+              PRDs and maintenance
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCollapsed((c) => !c)}
+            aria-expanded={!collapsed}
+            className="rounded-lg border border-control px-2 py-1 text-[11.5px] text-muted hover:border-control-hover hover:text-fg-2"
+          >
+            {collapsed ? "Expand" : "Collapse"}
+          </button>
+          <button
+            type="button"
+            onClick={onHide}
+            aria-label={`Hide ${room.name}`}
+            className="rounded-lg border border-control px-2 py-1 text-[11.5px] text-muted hover:border-control-hover hover:text-fg-2"
+          >
+            Hide
+          </button>
+        </div>
+      </header>
+      <div data-testid="stage-row" className="-mx-3.5 border-b border-line-2 px-3.5 pb-2">
+        <StageCells tickets={tickets} unheld={room.unheld} />
+      </div>
+      {!collapsed &&
+        (view === "stage" ? (
+          <StageRow tickets={tickets} moved={moved} reduced={reduced} onTicket={onTicket} unheld={room.unheld} />
+        ) : (
+          <div className="mt-1 space-y-1">
+            {ticketsByPrd(tickets).map((g) => (
+              <div key={g.key} data-testid="room-prd" data-prd={g.key}>
+                <div className="px-1 text-small font-medium text-fg-2">{g.key}</div>
+                <StageRow tickets={g.tickets} moved={moved} reduced={reduced} label={g.key} onTicket={onTicket} />
+              </div>
+            ))}
+            {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets.</p>}
+          </div>
+        ))}
+      {!collapsed && open && <RoomQueues tickets={tickets} name={room.name} unheld={room.unheld} />}
     </section>
   );
 }
