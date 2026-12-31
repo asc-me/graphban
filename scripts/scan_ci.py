@@ -233,10 +233,12 @@ def touched(files: list[str]) -> Touched:
 # so moving an import, including a lazy import, cannot silently narrow the selection.
 _RUNTIME = ("fleet_observations", "reservation_shrink", "glob_collides_by_match")
 _SOURCE = ("mcp_contract_snapshot", *_RUNTIME)
+# Reads every gbfleet source file for the fixed words a drain notice sends (GRPH-3534).
+_GBFLEET = (*_SOURCE, "prd_key_machine_notices")
 FLEET_READERS = {
-    "fleet/src/gbfleet/*.py": (*_SOURCE, "fleet_blocker_contract"),
-    "fleet/src/gbfleet/adapters/*.py": _SOURCE,
-    "fleet/src/gbfleet/bench/*.py": _SOURCE,
+    "fleet/src/gbfleet/*.py": (*_GBFLEET, "fleet_blocker_contract"),
+    "fleet/src/gbfleet/adapters/*.py": _GBFLEET,
+    "fleet/src/gbfleet/bench/*.py": _GBFLEET,
     "fleet/src/gbagent/*.py": _SOURCE,
     # Additional direct readers. A path takes the union of every matching row.
     "fleet/src/gbfleet/block.py": ("blocks",),
