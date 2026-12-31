@@ -228,7 +228,10 @@ export function Stations({
           {BOTTOM.map((s) => station(s))}
           <span
             data-testid="walkway-done"
-            className="absolute left-0 top-1/2 translate-y-1 whitespace-nowrap font-mono text-[10px] uppercase tracking-wide text-faint"
+            className={cn(
+              "absolute left-0 top-1/2 w-[14%] translate-y-1 wrap-anywhere font-sans text-[10px] leading-tight text-faint",
+              doneToday !== null && "uppercase",
+            )}
             title={
               doneToday === null
                 ? "This server does not send a done-today count."

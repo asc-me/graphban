@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { expect } from "@playwright/test";
 
-import { test } from "./harness-test";
+import { fetchHeaders, test } from "./harness-test";
 import { screenshotTargets, shoot } from "./live-floor/shoot";
 import { LAYOUT_ORIGIN } from "./ports";
 
@@ -337,6 +337,43 @@ test("a pill's state word is visible on keyboard focus", async ({ page }) => {
   expect(box?.width ?? 0).toBeGreaterThan(4);
   expect(box?.height ?? 0).toBeGreaterThan(4);
 });
+
+for (const missing of [false, true]) {
+  const label = missing ? "Done not reported" : "Done 4";
+  test(`${label} clears Learn and its pills on the 380px Core card`, async ({ page }) => {
+    await page.setViewportSize({ width: 420, height: 900 });
+    if (missing) {
+      // The fixture serves reads in memory. Omit the field before the app reads Core.
+      await page.route("**/liveFixture.ts*", async (route) => {
+        const response = await route.fetch({ headers: fetchHeaders(route.request().headers()) });
+        const source = await response.text();
+        await route.fulfill({ response, body: `${source}\ndelete CORE.board.done_today;` });
+      });
+    }
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const core = page.locator('[data-testid="live-room"][data-project="core"]');
+    await expect(core.getByTestId("walkway-done")).toHaveText(`◀ ${label}`);
+    await page.evaluate(() => document.fonts.ready);
+    const bounds = await core.evaluate((room) => {
+      const learn = room.querySelector('[data-testid="station"][data-stage="learn"]')!;
+      const done = room.querySelector('[data-testid="walkway-done"]')!;
+      return {
+        width: room.getBoundingClientRect().width,
+        right: done.getBoundingClientRect().right,
+        learn: learn.getBoundingClientRect().left,
+        pills: [...learn.querySelectorAll('[data-testid="room-ticket"]')].map(
+          (pill) => pill.getBoundingClientRect().left,
+        ),
+        overflow: done.scrollWidth - done.clientWidth,
+      };
+    });
+    expect(bounds.width).toBe(380);
+    expect(bounds.pills.length).toBeGreaterThan(0);
+    expect.soft(bounds.right).toBeLessThanOrEqual(bounds.learn);
+    for (const left of bounds.pills) expect.soft(bounds.right).toBeLessThanOrEqual(left);
+    expect(bounds.overflow).toBeLessThanOrEqual(0);
+  });
+}
 
 test("the dashed walkway runs from In through all seven stations to Done at 380px and full width", async ({ page }) => {
   const problems = async () =>
