@@ -4,16 +4,16 @@
 replaces `projects.arbiter_on`: a project that had the arbiter on becomes `on`, every other
 `follow`. Downgrade: `on` and, with the server setting on, `follow` read as on again.
 
-Revision ID: 0350
-Revises: 0349
+Revision ID: 0351
+Revises: 0350
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0350"
-down_revision: Union[str, None] = "0349"
+revision: str = "0351"
+down_revision: Union[str, None] = "0350"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
