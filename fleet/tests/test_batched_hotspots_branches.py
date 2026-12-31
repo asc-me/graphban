@@ -51,6 +51,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from gbfleet import propose as propose_mod
 from gbfleet import until, until_delegate
 from gbfleet import worktree as wt_mod
@@ -808,3 +810,114 @@ def test_a_numbered_cut_is_gated_recorded_and_proposed(
                                       set(), planner=_Ledger())
     assert [r["id"] for r in ready] == ["GRPH-2"] and not waiting
     assert [head for head, _ in gh.created] == [numbered]
+
+
+# --- GRPH-3623: a later batch item's rework is pushed -------------------------------------
+
+
+def _mate_with_a_pr(git_repo: Path, tmp_path: Path, *, running: bool):
+    """A batch of two, both branches on the remote, then a rework committed on the second."""
+    from gbfleet.adapters import ADAPTERS
+    from gbfleet.spawn import Child
+
+    bare = _with_remote(git_repo, tmp_path)
+    tree, _first, nxt = _batch_tree(git_repo, tmp_path)
+    _commit(tree.path, "lead.py", "GRPH-1: the first item")
+    _git(tree.path, "switch", "-q", nxt)
+    _commit(tree.path, "mate.py", "GRPH-2: the second item")
+    _git(tree.path, "push", "-q", "origin", nxt)
+    _commit(tree.path, "mate2.py", "GRPH-2: the rework")
+    _git(tree.path, "switch", "-q", tree.branch)
+
+    class _Gone(_Live):
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+    child = Child(adapter=ADAPTERS["claude"], worktree=tree.path, branch=tree.branch,
+                  base=tree.base, seat_path=tmp_path / "seat.json",
+                  process=_Live() if running else _Gone(), started_at=0.0,
+                  log_dir=tmp_path / "logs", seat_id="seat-1",
+                  assigned={"item": "GRPH-1", "state": "claimed"},
+                  held_items=["GRPH-1", "GRPH-2"])
+    child.ever_held = ["GRPH-1", "GRPH-2"]
+    child.batch = (("GRPH-1", "d1"), ("GRPH-2", "d2"))
+    ledger = _ReviewLedger(["GRPH-1", "GRPH-2"],
+                           {"GRPH-1": ["lead.py", "a.txt"], "GRPH-2": ["mate.py", "mate2.py"]})
+    return bare, tree, nxt, child, ledger
+
+
+def _remote_sha(bare: Path, branch: str) -> str:
+    return _git(bare, "rev-parse", f"refs/heads/{branch}")
+
+
+@pytest.mark.parametrize("running", [False, True], ids=["exited", "still-running"])
+def test_a_later_items_rework_is_pushed_with_the_first_items_branch(
+    git_repo: Path, tmp_path: Path, running: bool,
+):
+    """Sabotage: drop the `_push_batch_mate` call and the second branch stays at its first
+    build in both cases."""
+    from gbfleet import supervisor
+
+    bare, tree, nxt, child, ledger = _mate_with_a_pr(git_repo, tmp_path, running=running)
+    rework = _git(git_repo, "rev-parse", nxt)
+    lead = _git(git_repo, "rev-parse", tree.branch)
+    wave = supervisor.Wave()
+
+    if running:
+        supervisor._publish_in_review(wave, [child], ledger)
+    else:
+        supervisor._reap_exited(wave, [child], ledger)
+
+    assert _remote_sha(bare, nxt) == rework, wave.failures
+    assert _remote_sha(bare, tree.branch) == lead, wave.failures
+
+
+def test_a_diverged_later_branch_is_not_forced_and_the_item_says_why(
+    git_repo: Path, tmp_path: Path,
+):
+    from gbfleet import supervisor
+
+    bare, tree, nxt, child, ledger = _mate_with_a_pr(git_repo, tmp_path, running=True)
+    theirs = _git(git_repo, "commit-tree", "-p", "main", "-m", "other", "main^{tree}")
+    _git(git_repo, "push", "-q", "-f", "origin", f"{theirs}:refs/heads/{nxt}")
+    wave = supervisor.Wave()
+
+    supervisor._publish_in_review(wave, [child], ledger)
+
+    assert _remote_sha(bare, nxt) == theirs
+    notes = [p for p in ledger.posts if p["kind"] == "unpushed"]
+    assert [(p["item_id"], p["branch"]) for p in notes] == [("GRPH-2", nxt)]
+    assert "push refused" in notes[0]["reason"]
+
+
+@pytest.mark.parametrize("diverged", [False, True], ids=["pushed", "diverged"])
+def test_the_drain_pushes_or_names_an_unpushed_review_head(
+    git_repo: Path, tmp_path: Path, monkeypatch, diverged: bool,
+):
+    """The head GitHub names is behind the branch under review. Sabotage: drop the
+    `_push_review_head` call and the drain only logs that it waits for CI."""
+    from gbfleet import observe, until_merge
+
+    bare, _tree, nxt, _child, _ledger = _mate_with_a_pr(git_repo, tmp_path, running=True)
+    old = _remote_sha(bare, nxt)
+    rework = _git(git_repo, "rev-parse", nxt)
+    if diverged:
+        theirs = _git(git_repo, "commit-tree", "-p", "main", "-m", "other", "main^{tree}")
+        _git(git_repo, "push", "-q", "-f", "origin", f"{theirs}:refs/heads/{nxt}")
+    events: list[str] = []
+    monkeypatch.setattr(observe, "emit", lambda event, **_kw: events.append(event))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda _r, _b: ("pending", old, ""))
+    monkeypatch.setattr(until_merge, "_release_if_ci_will_not_run", lambda *_a, **_k: False)
+    rows = [{"id": "GRPH-2", "branch": nxt, "evidence": []}]
+
+    until_merge._ci_attested(rows, git_repo, set(), base="origin/main")
+
+    if diverged:
+        assert _remote_sha(bare, nxt) == theirs
+        assert "review_head_unpushed" in events
+        assert "review_waits_on_ci" not in events
+    else:
+        assert _remote_sha(bare, nxt) == rework
+        assert "review_head_pushed" in events

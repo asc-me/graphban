@@ -4967,9 +4967,10 @@ def _gate_batch_mates(wave: Wave, child: Child, repo: Path, own: dict[str, str],
     No PR opened for the later item's own branch and the drain waited on nothing.
 
     Here each later item's branch is measured on its own and compared with that item's
-    declaration alone. A refusal is posted on that item with ITS branch. A pass posts
-    nothing: the item's branch is the one it registered with, and the drain opens its PR
-    from there (`until_merge._pr_opened`).
+    declaration alone. A refusal is posted on that item with ITS branch. A pass pushes that
+    branch (`_push_batch_mate`, GRPH-3623): `_publish` pushes only the first item's, so a
+    rework of a later item that already had a PR never left the clone. Opening the PR stays
+    with the drain (`until_merge._pr_opened`).
     """
     mode, observing = _undeclared_rule(client)
     for item, branch in own.items():
@@ -5001,7 +5002,44 @@ def _gate_batch_mates(wave: Wave, child: Child, repo: Path, own: dict[str, str],
             # Not marked tried: the builder fixes the branch and moves the item again.
             _hold_undeclared(wave, client, [item], branch, missing, in_review={item})
             continue
+        if _held_for_block(wave, client, repo, branch, item):
+            continue  # Not marked tried, as in `_publish_in_review`.
         wave.review_publish_tried[branch] = head
+        _push_batch_mate(wave, client, repo, branch, child.base, item, in_review)
+
+
+def _push_batch_mate(wave: Wave, client: Graphban | None, repo: Path, branch: str,
+                     base: str, item: str, in_review: set[str]) -> None:
+    """Push a later batch item's own branch once it is in `review` (GRPH-3623).
+
+    Never forced. A branch the remote refuses is named on its item, not moved to a free
+    name: the item's PR is on this name.
+    """
+    try:
+        target, divert_reason = _push_target(wave, repo, branch, base, item, client)
+        pushed = wt_mod.push_branch(repo, target, base)
+    except Exception as exc:  # noqa: BLE001 — a failed publish is reported, never fatal
+        _note_once(wave, f"{branch}: publish on review failed ({exc})")
+        wave.review_unreadable[branch] = [item]
+        return
+    wave.published[target] = pushed
+    if divert_reason:
+        wave.diverted[branch] = (target, divert_reason)
+        _note_once(wave, f"{branch}: diverted to {target} ({divert_reason})")
+        if pushed.ok:
+            _record_salvage_receipt(wave, client, [item], target, _branch_head(repo, target),
+                                    reason=divert_reason)
+            return
+    if pushed.ok:
+        wave.review_unreadable.pop(branch, None)
+        return
+    if pushed.skipped:
+        return
+    wave.review_unreadable[branch] = [item]
+    _note_once(wave, f"{branch}: {pushed.reason}")
+    _observe(wave, client, item, "unpushed branch not recorded", kind="unpushed",
+             branch=branch, reason=pushed.reason)
+    _block_unpushable(client, [item], pushed, in_review)
 
 
 def _gate_reaped_mates(wave: Wave, child: Child, repo: Path, own: dict[str, str],

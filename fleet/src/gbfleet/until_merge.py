@@ -1081,6 +1081,43 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
     return f"branch {branch} was never pushed and the push failed: {why}"
 
 
+def _push_review_head(repo: Path, branch: str, base: str, item: str, head: str) -> str:
+    """Push `head`, the head under review, when the remote lacks it (GRPH-3623).
+
+    "" when the remote holds it, this call put it there, or there is nothing to say (no
+    remote, no answer, or the commits past it are another item's). Else why it is unpushed.
+    Never forced.
+    """
+    from .supervisor import _carries_another_item
+
+    try:
+        remote = wt_mod.remote_name(repo, branch)
+        if not remote.known or not remote.remote:
+            return ""
+        if remote.exists:
+            if not _tip(repo, f"{remote.sha}^{{commit}}"):
+                _fetch_remote_branch(repo, remote.remote, branch)
+            if _same_tip(remote.sha, head) or wt_mod.is_ancestor(repo, head, remote.sha):
+                return ""
+        else:
+            return f"branch {branch} is not on the remote"
+        tip = _tip(repo, branch)
+        if not tip or not (_same_tip(tip, head) or wt_mod.is_ancestor(repo, head, tip)):
+            return f"this clone's {branch} does not hold it"
+        # A batch's first branch also carries the later items' commits (GRPH-1407). Those
+        # are not this item's to publish, and not what it is under review for.
+        if _carries_another_item(repo, branch, base, [item]):
+            return ""
+        pushed = wt_mod.push_branch(repo, branch, base)
+    except (OSError, subprocess.SubprocessError, wt_mod.GitError) as exc:
+        return f"the push could not be tried: {exc}"
+    if pushed.ok:
+        observe.emit("review_head_pushed", item=item, commit=tip,
+                     detail=f"{item}: pushed {branch} at {tip[:12]}, the head under review")
+        return ""
+    return pushed.reason or "the push failed"
+
+
 def _record_moved(planner, item: str, branch: str, moved, repo: Path, logged: set) -> None:
     """Point `item`'s branch at the name its tip was moved to (GRPH-2479). Never fatal."""
     reason = (f"{branch} on {moved.remote} carries another item's commits (the push was "
@@ -2057,6 +2094,25 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 observe.emit(
                     "statuses_unread", item=item, commit=head,
                     detail=f"{item}: {statuses_note}")
+        # GRPH-3623. A head under review that is not on the remote has no CI to wait for.
+        newer = _unpushed_tip_past(repo, branch, head, row)
+        if newer and (why := _push_review_head(repo, branch, base, item, newer)):
+            key = ("review_head_unpushed", item, newer)
+            if key not in logged:
+                logged.add(key)
+                detail = f"{item}: the head under review, {newer[:12]}, is unpushed: {why}"
+                observe.emit("review_head_unpushed", item=item, commit=newer, detail=detail)
+                if planner is not None:
+                    try:
+                        planner.post_observation(item_id=item, kind="unpushed",
+                                                 branch=branch, reason=why)
+                    except Exception as exc:  # noqa: BLE001 — reported, never fatal
+                        observe.emit("unpushed_note_lost", item=item,
+                                     detail=f"{item}: unpushed note not recorded: {exc}")
+            if observed is not None and item in observed:
+                observed[item] = ("pending", newer)
+            waiting.append(row)
+            continue
         # A rollup already queued or running. The ledger can also turn `unknown`
         # into `pending` when nothing has attested this head; that is not a run.
         github_pending = state == "pending"
