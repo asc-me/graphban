@@ -63,6 +63,9 @@ def _seed_alerts(db, user_id, n, start=0, projects=PROJECTS):
         wait = items_svc.create_item(db, project_id=project, title=f"question {i}",
                                      status="blocked", question="Which store?", options=["a", "b"])
         links_svc.create_link(db, a=ticket.id, b=wait.id, type_="dependency", project_id=project)
+        # GRPH-3515: a recommendation on every wait, so a per-row read of one would show.
+        wait.decision = {**wait.decision,
+                         "asker_recommendation": {"option": "a", "reason": f"why {i}"}}
         alerts_svc.write_for_wait(db, wait, [user_id])
         out.append((wait.key, ticket.key, project, db.get(Project, project).tag))
     db.commit()
@@ -105,6 +108,8 @@ def test_get_me_alerts_statement_count_is_flat_in_alerts(client, auth, db):
     assert {(a["wait"], a["ticket"], a["project"], a["project_tag"])
             for a in body["alerts"]} == set(seeded)
     assert all(a["impact"] == "blocks" for a in body["alerts"])
+    assert all(a["stage"] == "build" and a["recommendation"]["text"] == "a"
+               for a in body["alerts"])
 
 
 def test_get_me_alerts_statement_count_is_flat_in_readable_projects(client, auth, db):

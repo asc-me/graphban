@@ -744,6 +744,8 @@ PRD_KEY_ALLOWED_WRITES = frozenset({
     # Its own agent: register, heartbeat and the self-claim tools.
     "register_agent", "heartbeat", "claim_next", "claim_cluster", "next_cluster",
     "claim_review", "release_item",
+    # GRPH-3535: wind down its own wave (PRD_KEY_WAVE_TOOLS bounds the wave to its PRD).
+    "retire_wave", "report_utilization",
     # Build, review and finish its own PRD's items (the item bound is in PRD_KEY_ITEM_WRITES).
     "update_item", "create_item", "bounce", "sign_off", "link_items", "unlink_items",
     "link_code", "unlink_code",
@@ -764,8 +766,8 @@ PRD_KEY_ALLOWED_WRITES = frozenset({
 })
 PRD_KEY_REFUSED_WRITES = frozenset({
     "create_project", "create_prd", "create_line", "close_prd", "decompose_prd",
-    "answer_grill", "request_rebaseline", "submit_verdict", "assign_role", "retire_wave",
-    "bench", "report_utilization", "set_entitlement", "put_preamble", "put_document",
+    "answer_grill", "request_rebaseline", "submit_verdict", "assign_role",
+    "bench", "set_entitlement", "put_preamble", "put_document",
     "put_contract", "create_project_link", "remove_project_link", "request_prd_link",
     "decide_prd_link", "propose_rule", "publish_memory", "reject_memory",
     "review_recommendation", "recommend_ruling", "file_finding", "file_suggested_item",
@@ -777,6 +779,32 @@ PRD_KEY_REFUSED_WRITES = frozenset({
 })
 #: Tools that name a PRD to edit, and the arg naming it.
 PRD_KEY_PRD_EDITS: dict[str, str] = {"update_prd": "prd_id"}
+#: GRPH-3535: tools that act on a wave. The wave must name seats, all minted for the key's PRD.
+PRD_KEY_WAVE_TOOLS = frozenset({"retire_wave", "report_utilization"})
+
+
+def require_prd_key_wave(db: Session, key: ApiKey, tool: str, args: dict) -> None:
+    """Refuse a PRD-limited key a wave that is not wholly its PRD's.
+
+    Seats are read in the key's own project. A same-named wave in another project is
+    not this wave, and must not refuse it. A wave that names no seat here is refused
+    with the same words, so the answer does not show whether it exists.
+    """
+    if not key.prd_id or tool not in PRD_KEY_WAVE_TOOLS:
+        return
+    from app.models import Enrolment
+
+    wave = args.get("wave")
+    home = _prd_key_home(db, key)
+    seats = []
+    if isinstance(wave, str) and wave and home[0]:
+        seats = list(db.scalars(select(Enrolment).where(
+            Enrolment.wave == wave, Enrolment.project_id == home[0])).all())
+    if not seats or not all(_prd_key_seat_inside(db, home, st) for st in seats):
+        raise Refused(
+            403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {tool} is refused "
+            f"for wave {str(wave)[:80]!r}, which is not wholly its PRD's", rule_id=PRD_KEY_RULE,
+            hint="name a wave whose seats were all minted for this key's PRD")
 
 
 def require_prd_key_tool(db: Session, key: ApiKey, tool: str, writes: bool, args: dict) -> None:
@@ -1181,6 +1209,7 @@ def require_prd_key_caller(db: Session, key: ApiKey, tool: str, agent_id,
             "agent_id this key registered", rule_id=PRD_KEY_RULE,
             hint="register_agent with this key and pass the agent_id it returns")
     require_prd_key_item_write(db, key, tool, args)
+    require_prd_key_wave(db, key, tool, args)
 
 
 # Item-targeting writes and the args naming the item(s) they write. Bounding claims alone is
