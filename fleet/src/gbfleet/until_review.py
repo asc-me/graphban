@@ -2320,16 +2320,19 @@ from .until_merge import (  # noqa: E402
 from .propose import SIGN_OFF_ADAPTER  # noqa: E402
 
 
-def _count_reviewer_exit(fails: dict[str, int], scope: str, *, reviewed: bool,
+def _count_reviewer_exit(fails: dict[str, int], scope: str, *, reviewed: bool | None,
                          scope_unheld: bool, held: bool) -> None:
     """Update the per-scope failed-reviewer count for one exited child (GRPH-3540).
 
     A reviewer that signed off, bounced or passed an item (`reviewed`) is not a failure,
     whatever it holds when it exits. A real failure, exiting with nothing reviewed while a
-    row in ITS scope is still unheld, counts against that scope alone.
+    row in ITS scope is still unheld, counts against that scope alone. `reviewed=None` is
+    "cannot be told": the count is left as it was, neither reset nor raised.
     """
     if reviewed or held:
         fails[scope] = 0
+    elif reviewed is None:
+        return
     elif scope_unheld:
         fails[scope] = fails.get(scope, 0) + 1
 
@@ -2340,46 +2343,180 @@ def _rows_still_reviewable(rows: list, fails: dict[str, int], row_scope, limit: 
     return [r for r in rows if fails.get(row_scope(r), 0) < limit]
 
 
-def _review_disposition(details: dict | None) -> bool:
-    """True when this item was signed off, bounced or passed out of review (GRPH-3540).
+@dataclass
+class ReviewerRun:
+    """What the drain saw of ONE reviewer it started (GRPH-3540).
 
-    A live review claim is not a disposition: the item is still in `review`. An unread
-    item is not a disposition either — nobody looked, so the reviewer is not credited.
+    A review outcome is credited to the reviewer that made it, never to whichever reviewer
+    exits next. A sign-off and a pass name their reviewer on the item. A bounce names
+    nobody, so it is credited from what was seen: who held the row's review claim, and
+    whether any other reviewer could have made it.
     """
-    if not isinstance(details, dict):
-        return False
-    status = str(details.get("status") or "")
-    if status == "review" or not status:
-        return False
-    if status == "done" or details.get("reviewed_by"):
-        return True
-    if str(details.get("bounce_reason") or "").strip():
-        return True
+    #: The scope its seat was minted for.
+    scope: str
+    #: Rows of that scope nobody was reviewing when it started, each with the bounce reason
+    #: the row carried then. A row another reviewer already held is not one of them.
+    offered: dict[str, str] = field(default_factory=dict)
+    #: Rows it was seen holding a review claim on, each with the bounce reason the row
+    #: carried when first seen (None when no row was read with it).
+    held: dict[str, str | None] = field(default_factory=dict)
+    #: Rows somebody else was seen holding a review claim on while it ran.
+    others: set[str] = field(default_factory=set)
+    #: No other reviewer of this run that could take its rows ran while it did. A reviewer
+    #: some other run started is known here only through `others`: one of those that bounced
+    #: a row without ever being seen holding it cannot be told from this reviewer, because
+    #: the server records no reviewer on a bounce.
+    alone: bool = True
+
+
+def _start_reviewer_run(runs: dict[int, ReviewerRun], child, scope: str, offered: list,
+                        live: list) -> ReviewerRun:
+    """Record a reviewer this run just started for `scope`, offered the unheld `offered` rows.
+    A reviewer of the same scope that is still running overlaps it, and both are marked."""
+    run = ReviewerRun(scope=scope, offered={
+        str(r["id"]): str(r.get("bounce_reason") or "") for r in offered if r.get("id")})
+    for other in live:
+        seen = runs.get(id(other))
+        if other is child or seen is None or seen.scope != scope or _exited(other):
+            continue
+        seen.alone = run.alone = False
+    runs[id(child)] = run
+    return run
+
+
+def _note_review_holds(runs: dict[int, ReviewerRun], children: list, rows: list) -> None:
+    """Record who holds which review claim this poll, per reviewer of this run (GRPH-3540).
+
+    Read from the review rows (`review_claimed_by`) and from each child's roster reading
+    (`review_items`). A reviewer's own holds go to `held`, everybody else's to `others`.
+    """
+    if not runs:
+        return
+    holders: dict[str, set[str]] = {}
+    reason_of: dict[str, str] = {}
+    for row in rows:
+        rid = str(row.get("id") or "")
+        if not rid:
+            continue
+        reason_of[rid] = str(row.get("bounce_reason") or "")
+        holder = str(row.get("review_claimed_by") or "")
+        if holder and review_held(row):
+            holders.setdefault(holder, set()).add(rid)
+    for child in children:
+        aid = str(getattr(child, "agent_id", None) or "")
+        for rid in getattr(child, "review_items", None) or []:
+            if aid and rid:
+                holders.setdefault(aid, set()).add(str(rid))
+    for child in children:
+        run = runs.get(id(child))
+        if run is None:
+            continue
+        aid = str(getattr(child, "agent_id", None) or "")
+        for holder, ids in holders.items():
+            if aid and holder == aid:
+                for rid in ids:
+                    run.held.setdefault(rid, reason_of.get(rid, run.offered.get(rid)))
+            else:
+                run.others |= ids
+
+
+#: The texts the server writes that name a reviewer. Sign-offs: the receipt's
+#: `independent_review` predicate and the danger-mode note. Others: the note a review
+#: hand-back writes, and a held review's change request.
+_SIGNED_BY = re.compile(r"^(?:signed off|self-reviewed) by (\S+) ")
+_PASSED_BY = re.compile(r"^(?:NOT YET \(([^)\s]+)\):|(\S+) requested changes\.)")
+
+
+def _review_names(details: dict, *, signed_only: bool = False) -> set[str]:
+    """Every agent the item names as a reviewer of it: `reviewed_by` and the evidence texts
+    above. `signed_only` leaves out the passes and change requests."""
+    names = {str(details.get("reviewed_by") or "")}
     for entry in details.get("evidence") or []:
         if not isinstance(entry, dict):
             continue
-        adapter = str(entry.get("adapter") or "")
-        kind = str(entry.get("kind") or "")
-        if adapter in ("fleet.sign_off", "fleet.bounce") or kind in ("sign_off", "bounce"):
-            return True
+        texts = [str(entry.get("detail") or "")]
+        if entry.get("adapter") == SIGN_OFF_ADAPTER:
+            texts += [str(p.get("detail") or "") for p in entry.get("predicates") or []
+                      if isinstance(p, dict)]
+        for text in texts:
+            for pattern in (_SIGNED_BY,) if signed_only else (_SIGNED_BY, _PASSED_BY):
+                match = pattern.match(text)
+                if match:
+                    names.update(g for g in match.groups() if g)
+    names.discard("")
+    return names
+
+
+def _program_bounce(details: dict, reason: str) -> bool:
+    """Whether the item's bounce was made by a program, not a reviewer (GRPH-3540): gbfleet's
+    own returns (red CI, a gone branch) and the server's red-CI hold. Read from the reason's
+    `gbfleet` lead and from the attempt's stored `delivery` class."""
+    if reason.lower().startswith("gbfleet"):
+        return True
+    brief = details.get("brief")
+    attempts = brief.get("attempts") if isinstance(brief, dict) else None
+    for attempt in reversed(attempts or []):
+        if isinstance(attempt, dict) and attempt.get("outcome") == "bounced":
+            return (attempt.get("failure_class") == "delivery"
+                    and str(attempt.get("bounce_reason") or "").startswith(reason))
     return False
 
 
-def _reviewer_reviewed(planner: Graphban, item_ids, still_in_review: set[str]) -> bool:
-    """Whether this reviewer signed off, bounced or passed an item (GRPH-3540).
+def _reviewer_bounce(details: dict, before: str | None) -> bool:
+    """Whether a reviewer bounced this item since `before`, the bounce reason it carried when
+    the reviewer was first given or seen with it (GRPH-3540). `bounce_reason` outlasts the
+    bounce, so an unchanged one is an earlier review's, not this one's."""
+    status = str(details.get("status") or "")
+    if status in ("", "review", "done"):
+        return False
+    reason = str(details.get("bounce_reason") or "").strip()
+    if not reason or (before is not None and reason == before.strip()):
+        return False
+    return not _program_bounce(details, reason)
 
-    `ever_claimed` and `review_items` are roster readings. A reviewer that claims and
-    bounces between polls has neither at reap, so the items themselves are read. A claim
-    that is still held is not a disposition.
+
+def _reviewer_reviewed(planner: Graphban, run: ReviewerRun, agent_id: str,
+                       in_review: dict[str, dict]) -> bool | None:
+    """Whether THIS reviewer signed off, bounced or passed an item (GRPH-3540).
+
+    True when it did, False when it did not, None when that cannot be told. `in_review` is
+    the review rows as just read, by id; an item that has left review is read by itself.
+
+    - The item names the reviewer (sign-off, pass, change request): it reviewed, wherever the
+      item is now. Another reviewer's name on an item credits nobody else.
+    - A reviewer's bounce names nobody. It is this reviewer's when only it was seen holding
+      the row, or when nobody was seen holding it, no other reviewer that could take the row
+      ran at the same time, and nobody else's sign-off is on it. Seen held only by somebody
+      else, it is theirs.
+    - A bounce a program made (red CI, a gone branch) is not a review.
+    - Otherwise it is not known whose it was, and nothing is concluded from it.
+
+    `ever_claimed` and `review_items` are roster readings and a claim is not a disposition: a
+    reviewer that claims and bounces between two polls has neither, so the items are read.
     """
-    seen: list[str] = []
-    for raw in item_ids or []:
-        item_id = str(raw or "")
-        if not item_id or item_id in seen:
+    unknown = False
+    for item in dict.fromkeys([*run.held, *run.offered]):
+        row = in_review.get(item)
+        details = row if row is not None else _read_item(planner, item)
+        if not isinstance(details, dict) or not details:
+            unknown = True  # unread: nobody looked, so nothing is said either way
             continue
-        seen.append(item_id)
-        if item_id in still_in_review:
-            continue
-        if _review_disposition(_read_item(planner, item_id)):
+        if agent_id and agent_id in _review_names(details):
             return True
-    return False
+        if row is not None:
+            continue  # still in review, and nothing on it names this reviewer
+        before = run.held[item] if item in run.held else run.offered.get(item)
+        if not _reviewer_bounce(details, before):
+            continue
+        mine, theirs = item in run.held, item in run.others
+        if theirs and not mine:
+            continue
+        if mine and not theirs:
+            return True
+        if not mine and run.alone and not _review_names(details, signed_only=True) - {agent_id}:
+            # Nobody was seen with it and nobody else could have taken it. Somebody else's
+            # sign-off on it would make this the return of THEIR sign-off (a merge that did
+            # not land), which names no reviewer either.
+            return True
+        unknown = True
+    return None if unknown else False
