@@ -327,6 +327,51 @@ def holders_on(mapping: SyncProject | None) -> bool:
             and mapping.reported_sync == EFFECTIVE_FULL)
 
 
+#: GRPH-3440: the groups this release can send. `answer_decision` is added by the ticket that
+#: applies answers.
+SENDS_TRIAGE = "triage_facts"
+SENDS_SHARING = "detail_sharing"
+
+
+def wanted_report(db: Session, mapping: SyncProject) -> tuple[str, list[str] | None, str | None]:
+    """(level, sends, detail_sharing) this box would report now. A part whose capability the
+    console has not listed is None and is left out of the body, so against a console that lists
+    neither the body is what it was before GRPH-3440."""
+    from app.services import box_push
+
+    triage_seen, sharing_seen = box_push.group_capabilities(db)
+    sends = None
+    if triage_seen:
+        sends = [SENDS_TRIAGE] + ([SENDS_SHARING] if sharing_seen else [])
+    sharing = ("on" if mapping.share_details else "off") if sharing_seen else None
+    return effective_sync(mapping), sends, sharing
+
+
+def _stored_sends(mapping: SyncProject) -> list[str] | None:
+    if mapping.reported_sends is None:
+        return None
+    return [x for x in mapping.reported_sends.split(",") if x]
+
+
+def triage_facts_on(db: Session, mapping: SyncProject | None) -> bool:
+    """May this project's item records carry `triage`, `question`, `model`, `harness` and
+    `asked_by`? Open only after the 200 that stored a report naming `triage_facts` (GRPH-3440)."""
+    from app.services import box_push
+
+    return (mapping is not None and box_push.group_capabilities(db)[0]
+            and SENDS_TRIAGE in (_stored_sends(mapping) or []))
+
+
+def detail_fields_on(db: Session, mapping: SyncProject | None) -> bool:
+    """May item records carry `host`, `recommendations` and `arbiter`? The sharing setting is
+    on now, the console listed `detail_sharing`, and it stored `on` (the 200). Turning sharing
+    off closes this at once, before any report is answered."""
+    from app.services import box_push
+
+    return (details_may_go_out(mapping) and box_push.group_capabilities(db)[1]
+            and mapping.reported_detail_sharing == "on")
+
+
 #: The audit ledger action a change of the sharing setting is recorded under.
 SHARE_DETAILS_ACTION = "set_sync_share_details"
 
@@ -495,7 +540,8 @@ def record_refusal(db: Session, mapping: SyncProject | None, what: str, *,
 
 def report(db: Session, mapping: SyncProject, *, transport=None,
            now: datetime | None = None, force: bool = False) -> str | None:
-    """Report this mapping's effective level when it differs from what the console stored.
+    """Report this mapping's effective level, `sends` and `detail_sharing` when any differs from
+    what the console stored (GRPH-3440).
 
     Returns the level the console now holds for this box (``reported_sync``), or None when
     nothing has been stored yet. A refusal is recorded on link status; no answer leaves
@@ -509,13 +555,16 @@ def report(db: Session, mapping: SyncProject, *, transport=None,
         # The console has not stated a choice (not read yet, or it predates GBC-P23).
         # There is nothing to answer, and an older console does not serve the route.
         return None
-    wanted = effective_sync(mapping)
-    if mapping.reported_sync == wanted and not force:
+    wanted, sends, sharing = wanted_report(db, mapping)
+    unchanged = (mapping.reported_sync == wanted
+                 and (sends is None or _stored_sends(mapping) == sends)
+                 and (sharing is None or mapping.reported_detail_sharing == sharing))
+    if unchanged and not force:
         return wanted
     project_id = mapping.local_project_id
     result = client.report_effective_sync(
         db, cloud_project_id=mapping.cloud_project_id, effective_sync=wanted,
-        transport=transport)
+        sends=sends, detail_sharing=sharing, transport=transport)
     mapping = db.get(SyncProject, project_id)
     if mapping is None:
         return None
@@ -525,8 +574,14 @@ def report(db: Session, mapping: SyncProject, *, transport=None,
         return mapping.reported_sync
     if result.status != "ok":
         return mapping.reported_sync
-    moved = mapping.reported_sync != result.version
+    moved = (mapping.reported_sync != result.version
+             or (sends is not None and _stored_sends(mapping) != sends)
+             or (sharing is not None and mapping.reported_detail_sharing != sharing))
     mapping.reported_sync = result.version
+    if sends is not None:
+        mapping.reported_sends = ",".join(sends)
+    if sharing is not None:
+        mapping.reported_detail_sharing = sharing
     if moved and mapping.sync_level == outbox.SYNC_LEVEL_SYNC:
         _resume(db, project_id, _now(now))
     db.commit()

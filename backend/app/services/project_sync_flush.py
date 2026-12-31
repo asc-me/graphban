@@ -442,7 +442,8 @@ def _build(db: Session, project_id: str, keys: list[Key], now: datetime) -> list
 
 #: A 422 naming one of these is the console's stored level refusing holders or a non-home
 #: item (GBC-P23). It is not the entity's fault, so the rows are not parked for it.
-_LEVEL_FIELDS = ("assignee", "held_by", "entities")
+_LEVEL_FIELDS = ("assignee", "held_by", "entities", "triage", "question", "asked_by", "host",
+                 "recommendations", "arbiter")
 
 
 def _rebuild(db: Session, project_id: str, fitted: list[tuple],

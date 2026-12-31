@@ -3255,6 +3255,12 @@ class SyncProject(Base):
     #: The ``effective_sync`` the console last answered 200 to, for this mapping. Null until
     #: the first report. Holders go out only while this is ``full``.
     reported_sync: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: GRPH-3440: the ``sends`` list (comma-joined, sorted) and the ``detail_sharing`` value the
+    #: console last answered 200 to. Null: never reported. Gates open only while these say so;
+    #: sharing turned off leaves "on" here until a report is confirmed, so Settings can say the
+    #: deletion is not confirmed.
+    reported_sends: Mapped[str | None] = mapped_column(String, nullable=True)
+    reported_detail_sharing: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=True)
 
@@ -3387,6 +3393,13 @@ class SyncLink(Base):
     #: box is already linked, else a fresh uuid — and never changed after, so every
     #: registration from this box names the same deployment. Never derived from hostname/IP.
     instance_id: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: GRPH-3440: did the console's last box-push receipt list `triage_facts` / `detail_sharing`?
+    #: Kept with the link so a restart or a second worker still knows before any new receipt;
+    #: forgotten when the box links to another console.
+    triage_facts_seen: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
+    detail_sharing_seen: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
