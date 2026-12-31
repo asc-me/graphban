@@ -663,6 +663,14 @@ jobs:
         run: |
           # Chromium's system libraries are installed on the runner hosts once (apt on
           # ubuntu-srv, pacman on rog-om-01), so this only fetches the browser.
+          #
+          # GRPH-3542: a job GitHub ended mid-bench left its playwright workers and browsers
+          # running (KillMode=process on the runner units): 240 Chrome processes, load 423.
+          # Clear what an earlier job left in THIS runner's work folder first (matched by
+          # working folder, never by name, so another runner's live tests are untouched), and
+          # bound the bench to 8 minutes (1-2 normally, the job limit is 15) so it ends its
+          # own process tree and fails with a message instead of being killed by the limit.
+          python3 ../scripts/ci_bench_guard.py sweep "$(dirname "$RUNNER_WORKSPACE")"
           pnpm exec playwright install chromium
           read -r BENCH_PORT LAYOUT_PORT < <(node -e '
             const net = require("node:net");
@@ -675,7 +683,7 @@ jobs:
             });')
           export BENCH_PORT LAYOUT_PORT
           echo "bench port $BENCH_PORT, layout port $LAYOUT_PORT"
-          pnpm bench
+          python3 ../scripts/ci_bench_guard.py run --timeout 480 -- pnpm bench
       - run: pnpm typecheck
       - run: pnpm build
 

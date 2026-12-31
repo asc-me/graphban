@@ -540,7 +540,7 @@ def notify_worktree_unavailable(planner: Graphban, *, item: str, path: str,
     posted again changes nothing.
     """
     reason = f"no worktree: {path}"
-    open_items = [{"item": item or "?", "reason": reason}]
+    open_items = [{"item": item or "adapter", "reason": reason}]
     if prd:
         try:
             got = planner.post_drain_notice(prd=prd, outcome=outcome_mod.STALLED,
