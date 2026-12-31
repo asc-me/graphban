@@ -9839,8 +9839,14 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         # GRPH-2609. Union only. The declared file touchpoint stays: this records what
         # the diff changed, and it does not shrink the reservation (that is a later item).
         # An empty reason is refused in the receipt, before this write.
-        item.touchpoints = items_svc.union_touchpoints(
-            item.touchpoints, _changed_symbol_paths(reason))
+        widened = items_svc.union_touchpoints(item.touchpoints, _changed_symbol_paths(reason))
+        grew = list(widened or []) != list(item.touchpoints or [])
+        item.touchpoints = widened
+        if grew:
+            # GRPH-3585. A save of the bug skips the verdict update unless its own inputs
+            # changed, so widening them here updates the verdicts itself (bugs only).
+            from app.services import harness as harness_svc
+            harness_svc.on_bug_updated(db, item)
         from app.services import areas as areas_svc
         areas_svc.refresh_item(db, item)  # GRPH-3486: new touchpoints can change a suggestion
     if kind == "moved":
