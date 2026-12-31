@@ -7,6 +7,8 @@ record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
 `documents.link_spec`, `documents.unlink_spec`, `documents.accept_spec` and
 `diagram_edit.start_flow`.
 """
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
@@ -291,6 +293,33 @@ class ReviewIn(BaseModel):
     sound: list[str] = []
     not_checked: list[str] = []
     findings: list[dict] = []
+    model: str = ""
+    independent: bool = False
+    not_true: list = []
+    decisions: list[str] = []
+
+
+class FindingStateIn(BaseModel):
+    project_id: str
+    state: str
+    item_id: str = ""
+    reason: str = ""
+    until: datetime | None = None
+
+
+@router.post("/{slug}/security-review/findings/{finding_id}/state")
+def set_security_finding_state(slug: str, finding_id: str, body: FindingStateIn,
+                               db: Session = Depends(get_db),
+                               user: User = Depends(get_current_user)):
+    """End a finding: fixed, spec corrected, or risk accepted (owner or admin only)."""
+    authz.require_writable(db, user.id, body.project_id)
+    try:
+        return _call(reviews_svc.set_finding_state, db, project_id=body.project_id, slug=slug,
+                     finding_id=finding_id, state=body.state, actor=f"user:{user.id}",
+                     role=authz.project_role(db, user.id, body.project_id),
+                     item_id=body.item_id, reason=body.reason, until=body.until)
+    except reviews_svc.NotPermitted as e:
+        raise HTTPException(403, str(e)) from e
 
 
 @router.get("/{slug}/security-review")
@@ -330,4 +359,6 @@ def record_security_review(slug: str, body: ReviewIn, db: Session = Depends(get_
     authz.require_writable(db, user.id, body.project_id)
     return _call(reviews_svc.record_review, db, project_id=body.project_id, slug=slug,
                  commit=body.commit, sound=body.sound, not_checked=body.not_checked,
-                 findings=body.findings, reviewer=f"user:{user.id}")
+                 findings=body.findings, reviewer=f"user:{user.id}",
+                 model=body.model, independent=body.independent, not_true=body.not_true,
+                 decisions=body.decisions)
