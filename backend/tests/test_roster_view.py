@@ -23,7 +23,8 @@ def _payload():
     return {
         "agents": [
             {"id": "A1", "key": "CORE-A1", "state": "working", "active_role": "worker",
-             "enrolment_id": "e1", "worktree": "/w/1", "assigned": {"item": "X-1"},
+             "enrolment_id": "e1", "delegation_id": "dlg-1", "worktree": "/w/1",
+             "assigned": {"item": "X-1"},
              "label": "claude @ box", "capabilities": {"vendor": "claude"},
              "credential_roles": ["worker"], "last_refusal": None, "enrolled": True,
              "dismissed": False, "branch": "gb/w-1", "branch_orphaned": False,
@@ -47,8 +48,8 @@ def test_lean_keeps_everything_a_supervisor_reads():
     row it became."""
     row = fleet_svc.roster_view(_payload(), "lean")["agents"][0]
 
-    for field in ("id", "state", "enrolment_id", "worktree", "assigned", "holdings",
-                  "registered_at"):
+    for field in ("id", "state", "enrolment_id", "delegation_id", "worktree", "assigned",
+                  "holdings", "registered_at"):
         assert field in row, f"lean dropped {field}, which the supervisor reads"
     held = row["holdings"][0]
     for field in ("id", "status", "phase", "claimed_by", "touchpoints"):

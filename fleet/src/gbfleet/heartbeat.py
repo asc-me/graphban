@@ -226,23 +226,56 @@ def _checked_out(child) -> str | None:
         return None
 
 
+def _batch_delegations(child) -> set[str]:
+    """Delegation ids this child's batch seats were minted under. Empty when unrecorded."""
+    return {str(d) for _item, d in tuple(getattr(child, "batch", None) or ()) if d}
+
+
+def _batch_seats(child) -> set[str]:
+    """The enrolment this child matched at registration, when it has one."""
+    seat = getattr(child, "seat_id", None)
+    return {str(seat)} if seat else set()
+
+
 def _childs_agents(child, roster: dict) -> set[str]:
-    """Every agent this child registered: its worktree, since it started (GRPH-3576).
+    """Every agent this child registered: its seats, not every row on its worktree (GRPH-3576).
 
     Offline rows count: a lapsed presence is what this keeps from releasing live work.
+    A recent registration on the same path is not enough. Another seat can redeem there
+    and take an item; extending that claim keeps the new holder and hides the loss.
+    When this child knows its batch's delegation ids and the roster carries
+    `delegation_id`, a row counts only if that id is one of them, or its `enrolment_id`
+    is a seat this child already matched. A roster that does not carry the field cannot
+    say which seat a row redeemed — a fixture or a server from before it — and the path
+    rule remains for that roster.
     """
     from . import spawn
 
     here = spawn._resolved(str(child.worktree))
     since = spawn._started_wall(child) - spawn._REGISTRATION_SLACK
     mine = {child.agent_id} if child.agent_id else set()
+    delegations = _batch_delegations(child)
+    seats = _batch_seats(child)
+    candidates = []
     for agent in roster.get("agents") or []:
         if not agent.get("id") or agent.get("retired") or agent.get("dismissed"):
             continue
         if spawn._resolved(str(agent.get("worktree") or "")) != here:
             continue
         registered = spawn._registered_at(agent)
-        if registered is None or registered >= since:
+        if registered is not None and registered < since:
+            continue
+        candidates.append(agent)
+    # The field has to be on the row. A missing key is "the server did not say", which
+    # is not "this row is someone else's seat".
+    identified = bool(delegations) and any("delegation_id" in agent for agent in candidates)
+    for agent in candidates:
+        if not identified:
+            mine.add(agent["id"])
+            continue
+        delegation = str(agent.get("delegation_id") or "")
+        enrolment = str(agent.get("enrolment_id") or "")
+        if (delegation and delegation in delegations) or (enrolment and enrolment in seats):
             mine.add(agent["id"])
     return mine
 
