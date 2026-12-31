@@ -3145,6 +3145,13 @@ class SpecReview(Base):
     reviewer: Mapped[str] = mapped_column(String, default="", server_default="")
     sound: Mapped[list] = mapped_column(JSON)
     not_checked: Mapped[list] = mapped_column(JSON)
+    # GRPH-3472: what was reviewed, statements that are not true, decisions for the owner,
+    # and each section's hash at review time (so a later version names what changed).
+    model: Mapped[str] = mapped_column(String, default="", server_default="")
+    independent: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    not_true: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    decisions: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    section_hashes: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -3168,6 +3175,16 @@ class SpecFinding(Base):
     details: Mapped[str] = mapped_column(String, default="", server_default="")
     fingerprint: Mapped[str] = mapped_column(String)
     item_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # GRPH-3472: where in the spec, how it was confirmed, what to do, and how it ended.
+    spec_part: Mapped[str] = mapped_column(String, default="", server_default="")
+    confirmation: Mapped[str] = mapped_column(String, default="not confirmed",
+                                              server_default="not confirmed")
+    recommendation: Mapped[str] = mapped_column(String, default="", server_default="")
+    state: Mapped[str] = mapped_column(String, default="open", server_default="open")
+    fixed_by_item: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    accepted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

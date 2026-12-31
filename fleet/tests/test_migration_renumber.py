@@ -52,7 +52,8 @@ _V = "backend/alembic/versions"
 
 
 def _git(repo: Path, *args: str) -> str:
-    done = subprocess.run(["git", *_CFG, *args], cwd=repo, capture_output=True, text=True)
+    done = subprocess.run(["git", *_CFG, *args], cwd=repo, capture_output=True,
+                          text=True, encoding="utf-8")
     assert done.returncode == 0, done.stderr or done.stdout
     return done.stdout.strip()
 

@@ -1,6 +1,7 @@
 """Item (tracker) service — shared by REST routers and the MCP server."""
 from __future__ import annotations
 
+import base64
 import contextvars
 import functools
 import hashlib
@@ -8,6 +9,7 @@ import json
 import logging
 import re  # nosec B404 — argv lists only, never shell=True
 import time
+import zlib
 
 from contextlib import contextmanager
 from datetime import timedelta, timezone
@@ -15,6 +17,7 @@ from datetime import timedelta, timezone
 from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, text as sql_text, update
 from sqlalchemy.orm import Session, defer, selectinload
 
+from app import tagging
 from app.config import settings
 from app.errors import Refused
 from app.models import (
@@ -4734,7 +4737,7 @@ def search_items(
     db: Session,
     query: str = "",
     status: str | None = None,
-    limit: int = 25,
+    limit: int | None = 25,
     project_id: str | None = None,
     tags: list[str] | None = None,
     prd_id: str | None = None,
@@ -4750,6 +4753,9 @@ def search_items(
     #
     # `light` leaves out the bodies the match does not read; the caller hands the rows it will
     # render to `load_whole` (GRPH-2972). Evidence is never matched on and is most of a row.
+    #
+    # `limit=None` is the whole match set. `changed_since` needs that: a cap that still
+    # reports the page as complete hides every later edit (GRPH-3509).
     #
     # Status/project/PRD/line are simple column filters (SQL); the free-text query and
     # tag matching run in Python so `query` can match a tag too and stay dialect-agnostic
@@ -4823,7 +4829,83 @@ def search_items(
             return False
         return True
 
-    return [it for it in rows if matches(it)][:limit]
+    matched = [it for it in rows if matches(it)]
+    return matched if limit is None else matched[:limit]
+
+
+#: How long a `changed_since` marker is honoured (GRPH-3509). An older one gets the whole scope.
+MARKER_TTL_S = 3600
+
+#: The most a marker may inflate to; a larger one is not one of ours.
+_MARKER_MAX_BYTES = 4_000_000
+
+
+def items_by_key(db: Session, project_id: str, wanted: list[str]) -> list[Item]:
+    """This project's items among the rendered keys `wanted`, in one statement. A key that
+    names nothing here, or an item of another project, is left out."""
+    names = set(wanted)
+    numbers = [p[2] for p in (tagging.parse(k) for k in names) if p and p[1] == "item"]
+    if not numbers:
+        return []
+    rows = db.scalars(select(Item).where(
+        Item.project_id == project_id, Item.number.in_(numbers)).order_by(Item.number))
+    return [it for it in rows if it.key in names]
+
+
+def _read_marker(marker: str) -> dict | None:
+    try:
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(base64.urlsafe_b64decode(marker.encode()), _MARKER_MAX_BYTES)
+        if inflater.unconsumed_tail or not inflater.eof:
+            return None
+        got = json.loads(raw)
+    except (ValueError, zlib.error):
+        return None
+    if not isinstance(got, dict) or not isinstance(got.get("v"), dict) \
+            or not isinstance(got.get("t"), int) or not isinstance(got.get("q"), str):
+        return None
+    return got
+
+
+def changes_since(db: Session, items: list[Item], readable: list[str] | None, marker: str,
+                  question: str) -> dict:
+    """What of `items`, the whole answer to `question`, a caller holding `marker` has not
+    seen (GRPH-3509).
+
+    The marker is the caller's own last answer: each row's key and `item_versions` version.
+    Nothing is stored here, so it works on any server process and across a restart. A change
+    that writes nothing to the item (a lapsed lease, a linked item's status) moves the version,
+    which is why this compares versions and not `updated_at`.
+
+    A marker that cannot be read, is older than `MARKER_TTL_S`, or was made for another
+    question is not used: every item is `changed` and `reset` says why. So an empty
+    `changed` means nothing changed."""
+    asked = hashlib.blake2b(question.encode(), digest_size=8).hexdigest()
+    now = int(time.time())
+    held = _read_marker(marker) if marker else None
+    reset = None
+    if not marker:
+        reset = "first"
+    elif held is None:
+        reset = "unknown"
+    elif held["q"] != asked:
+        reset = "scope"
+    elif now - held["t"] > MARKER_TTL_S:
+        reset = "expired"
+    before: dict = {} if reset else held["v"]
+    versions = item_versions(db, items, readable)
+    current = {it.key: versions[it.id] for it in items}
+    changed = [it for it in items if before.get(it.key) != current[it.key]]
+    payload = json.dumps({"q": asked, "t": now, "v": current}, separators=(",", ":"))
+    return {
+        "changed": changed,
+        "versions": current,
+        "removed": [k for k in before if k not in current],
+        # Drag order moves no version, so it is compared by itself.
+        "order": list(current) if reset or list(current) != list(before) else None,
+        "marker": base64.urlsafe_b64encode(zlib.compress(payload.encode())).decode(),
+        "reset": reset,
+    }
 
 
 def get_backlog(db: Session, limit: int = 20, project_id: str | None = None) -> list[Item]:

@@ -557,6 +557,41 @@ describe("StackView", () => {
     expect(prov).toHaveTextContent("GRPH-A3282");
   });
 
+  it("shows what the repository skipped and turned off beside the config result", async () => {
+    const user = userEvent.setup();
+    const withConfig = structuredClone(health);
+    withConfig.components[0].categories.config = {
+      label: "Configuration · encryption · logging",
+      state: "clean_at_sha",
+      scanner: "checkov",
+      scanned_sha: "abc",
+      scanned_at: null,
+      findings: [],
+      skipped_paths: ["samples/fixtures"],
+      skipped_checks: ["CKV_T_2", "framework helm"],
+    };
+    vi.mocked(api.stackHealth).mockResolvedValue(withConfig);
+    wrap(<StackView />);
+    await user.click(await screen.findByTestId("stack-node-api"));
+    const inspector = await screen.findByTestId("stack-inspector");
+    expect(await within(inspector).findByTestId("stack-health-skipped_paths")).toHaveTextContent(
+      "Paths the repository skips: samples/fixtures",
+    );
+    expect(within(inspector).getByTestId("stack-health-skipped_checks")).toHaveTextContent(
+      "Checks the repository turned off: CKV_T_2, framework helm",
+    );
+  });
+
+  it("shows nothing extra when nothing was skipped or turned off", async () => {
+    const user = userEvent.setup();
+    wrap(<StackView />);
+    await user.click(await screen.findByTestId("stack-node-api"));
+    const inspector = await screen.findByTestId("stack-inspector");
+    await within(inspector).findByTestId("stack-health-categories");
+    expect(within(inspector).queryByTestId("stack-health-skipped_paths")).toBeNull();
+    expect(within(inspector).queryByTestId("stack-health-skipped_checks")).toBeNull();
+  });
+
   it("inspector renders a finding's cross-reference as a routed link", async () => {
     const user = userEvent.setup();
     wrap(<StackView />);
