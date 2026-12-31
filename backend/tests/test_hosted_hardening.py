@@ -91,6 +91,7 @@ def test_hosted_mode_without_a_trusted_proxy_says_what_it_costs(monkeypatch, cap
     monkeypatch.setattr(settings, "trusted_proxy", False)
     monkeypatch.setattr(settings, "secret_encryption_key", "x" * 44)
     monkeypatch.setattr(settings, "database_url", "postgresql+psycopg://u:p@h/db")
+    monkeypatch.setattr(settings, "jwt_secret", "x" * 40)  # a published secret is refused (GRPH-3499)
 
     startup.check_security()
     out = caplog.text
@@ -111,6 +112,7 @@ def test_the_proxy_warning_is_silent_when_correctly_configured(monkeypatch, capl
     monkeypatch.setattr(settings, "trusted_proxy", True)
     monkeypatch.setattr(settings, "secret_encryption_key", "x" * 44)
     monkeypatch.setattr(settings, "database_url", "postgresql+psycopg://u:p@h/db")
+    monkeypatch.setattr(settings, "jwt_secret", "x" * 40)  # a published secret is refused (GRPH-3499)
 
     startup.check_security()
     assert "TRUSTED_PROXY" not in caplog.text, \

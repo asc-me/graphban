@@ -77,7 +77,7 @@ Compose from a clone, a native service, or a deployment — see [Run it from a c
 ## Run it from a clone (Docker Compose)
 
 ```bash
-cp .env.example .env      # optional; defaults work with zero external services
+sed "s|^JWT_SECRET=.*|JWT_SECRET=$(openssl rand -hex 32)|" .env.example > .env   # sets your own secret
 docker compose up --build
 ```
 
