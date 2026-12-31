@@ -20,7 +20,7 @@ export interface ItemCreateBody extends Partial<ItemDetail> {
   blocks?: string;
 }
 
-export type ItemKind = "feature" | "fix" | "chore" | "";
+export type ItemKind = "feature" | "fix" | "performance" | "chore" | "";
 /**
  * Where an item's work lands (GRPH-832). `repo` changes files in a worktree; `deploy` acts on
  * a running system and is refused to every spawned agent, on every path. Only a signed-in
