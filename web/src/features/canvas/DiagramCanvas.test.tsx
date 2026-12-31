@@ -207,6 +207,8 @@ describe("GRPH-3238 canvas groups", () => {
       expect([...el.children].map((child) => child.tagName)).toEqual(["rect", "text"]);
       expect(bg!.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
       expect(bg!.getAttribute("class")).toContain("fill-surface-2");
+      // Drawn at the widths the layout added up, on every system (GRPH-3580).
+      expect(text.getAttribute("text-rendering")).toBe("geometricPrecision");
       const x = Number(bg!.getAttribute("x"));
       const y = Number(bg!.getAttribute("y"));
       const w = Number(bg!.getAttribute("width"));

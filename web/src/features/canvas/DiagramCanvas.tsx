@@ -1253,6 +1253,8 @@ export function DiagramCanvas({
                       x={edge.labelX}
                       y={edge.labelY}
                       // The layout adds up letter widths, so letters are drawn at those widths.
+                      // Without geometricPrecision, Chromium on Linux rounds each one at this size.
+                      textRendering="geometricPrecision"
                       style={{ fontKerning: "none", fontVariantLigatures: "none" }}
                       textAnchor={edge.labelAnchor}
                       fontSize={10}
