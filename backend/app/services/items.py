@@ -109,8 +109,15 @@ FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype 
 KINDS = ["feature", "fix", "performance", "chore"]
 
 
-#: Tests switch this off for the files that predate the check (tests/conftest.py).
+#: Tests switch this off for the files that predate the check (tests/conftest.py). A test
+#: marked `kind_gate` runs with it on, as production does.
 _KIND_GATE = True
+
+
+class MissingKind(ValueError):
+    """An untyped task was sent to `next` (GRPH-3485). A `ValueError`, so every surface
+    that reports one reports this; its own class so a caller that only passes a short
+    code on (the triage console report) can send the sentence instead."""
 
 
 def missing_kind_message() -> str:
@@ -120,8 +127,8 @@ def missing_kind_message() -> str:
 
 def check_kind_for_next(status: str, kind: str | None) -> None:
     """A new task needs a type to be in `next` (GRPH-3485). Empty is never guessed."""
-    if status == "next" and not kind:
-        raise ValueError(missing_kind_message())
+    if _KIND_GATE and status == "next" and not kind:
+        raise MissingKind(missing_kind_message())
 
 
 def backlog_if_untyped(status: str, kind: str | None) -> str:
@@ -249,7 +256,8 @@ def _place_through_link(db: Session, *, project_id: str, kind: str | None,
     """Where an item filed through a project link lands (GRPH-2577).
 
     An open approved PRD of this project wins. A fix or a chore with no PRD lands
-    on this project's maintenance line. A feature with no PRD is refused. Both a
+    on this project's maintenance line. A feature with no PRD is refused, and so is
+    a `performance` task (GRPH-3485): it is planned work, like a feature. Both a
     PRD and a line is refused. A PRD that is missing, in another project, or not
     `approved` is refused by name — it does not fall through onto the line.
     """
@@ -3999,11 +4007,10 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         raise ValueError(f"invalid fidelity: {fields['fidelity']}")
     if fields.get("kind") is not None:
         _check_kind(fields["kind"])
-    if (_KIND_GATE and fields.get("status") == "next" and item.status == "backlog"
-            and not (fields["kind"] if fields.get("kind") is not None else item.kind)):
+    if fields.get("status") == "next" and item.status == "backlog":
         # GRPH-3485. Only a task still in backlog is held to this: one already in next or
         # later (a bounce, an edit, a release) is never refused.
-        raise ValueError(missing_kind_message())
+        check_kind_for_next("next", fields["kind"] if fields.get("kind") is not None else item.kind)
     if fields.get("effort") is not None:
         effort_update = int(fields["effort"])
         if effort_update < 0:

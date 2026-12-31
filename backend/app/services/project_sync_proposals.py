@@ -434,10 +434,14 @@ def _apply_create(db: Session, project: SyncProject, proposal_id: str, proposal:
     if tags is not None and not all(isinstance(tag, str) for tag in tags):
         raise ValueError("tags must be a list of strings")
     status = body.get("status") if isinstance(body.get("status"), str) and body.get("status") else "backlog"
+    # GRPH-3485. A create may name the task's type, as an edit may. With none, a create that
+    # asks for `next` waits in backlog: the box does not guess a type to let it through.
+    kind = body.get("kind") if isinstance(body.get("kind"), str) else None
     actor_label = _actor_label(proposal)
     with _HoldCommit(db):
         item = items_svc.create_item(
-            db, title=title.strip(), description=description, tags=tags, status=items_svc.backlog_if_untyped(status, None),
+            db, title=title.strip(), description=description, tags=tags, kind=kind,
+            status=items_svc.backlog_if_untyped(status, kind),
             project_id=project.local_project_id, commit=False,
         )
         _history(db, item=item, action="create_item", proposal_id=proposal_id,

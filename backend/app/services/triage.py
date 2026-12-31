@@ -1031,6 +1031,12 @@ def _apply_one(db: Session, target, decision: dict) -> dict:
         # `item_moved` is a different code (the status changed); a move's own refusals pass through.
         code = e.reason if e.reason in ("already_done", "typed_wait", "claimed") else "refused"
         raise DecisionRefused(code, str(e))
+    except items_svc.MissingKind as e:
+        db.rollback()
+        # GRPH-3485. The console shows the person only the reason it is sent, and `refused`
+        # would not say what to do: an accept of an untyped task reports the sentence, which
+        # names the missing type and the choices. No type is guessed to let it through.
+        raise DecisionRefused(str(e), str(e))
     except ValueError as e:
         db.rollback()
         raise DecisionRefused("refused", str(e))
@@ -1255,11 +1261,12 @@ def _route_request(db: Session, target: dict, decision: dict, project_id: str | 
         user = _assignable_user(db, decision, project_id,
                                 need="a routed accept's assignee is {id}")
     try:
+        # GRPH-3485. A request typed `feature` is a feature; any other is filed with no type
+        # and waits in backlog for a person to set one, never in `next` on a guess.
+        kind = "feature" if target.get("type") == "feature" else None
         item = items_svc.create_item(db, title=title, description=str(target.get("body") or ""),
-                                     project_id=project_id, commit=False,
-                                     kind="feature" if target.get("type") == "feature" else None,
-                                     status=items_svc.backlog_if_untyped(
-                                         "next", "feature" if target.get("type") == "feature" else None))
+                                     project_id=project_id, commit=False, kind=kind,
+                                     status=items_svc.backlog_if_untyped("next", kind))
         if user is not None:
             from app.services import handles
             item.assignee = handles.project_handle(db, user, project_id)

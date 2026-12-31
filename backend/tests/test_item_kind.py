@@ -55,7 +55,7 @@ def test_bad_kind_is_refused_naming_allowed_values(client, auth):
     assert r["isError"] is True
     err = r["structuredContent"]["error"]
     text = f"{err.get('message', '')} {err.get('hint', '')}"
-    for allowed in ("feature", "fix", "chore"):
+    for allowed in ("feature", "fix", "performance", "chore"):
         assert allowed in text, text
     item_id = _mcp(client, key, "create_item", {"title": "Ok"})["structuredContent"]["id"]
     r = _mcp(client, key, "update_item", {"id": item_id, "kind": "feat"})
@@ -74,6 +74,71 @@ def test_rest_refuses_bad_kind_and_accepts_good(client, auth):
     assert r.status_code == 422
     r = client.patch(f"/api/items/{ok.json()['id']}", json={"kind": "chore"}, headers=auth)
     assert r.json()["kind"] == "chore"
+
+
+# ---- GRPH-3485: `performance`, and a type before `next`. This file runs with the check on
+# ---- (tests/conftest.py KIND_GATE_FILES), as production does. --------------------------------
+
+
+def test_performance_is_set_on_rest_and_mcp_and_filters_the_flow_page(client, auth):
+    made = client.post("/api/items", headers=auth,
+                       json={"title": "Faster list", "project_id": "core", "kind": "performance"})
+    assert made.status_code == 201 and made.json()["kind"] == "performance"
+    other = client.post("/api/items", headers=auth,
+                        json={"title": "Becomes perf", "project_id": "core", "kind": "feature"})
+    r = client.patch(f"/api/items/{other.json()['id']}", json={"kind": "performance"},
+                     headers=auth)
+    assert r.status_code == 200 and r.json()["kind"] == "performance"
+    key = _key(client, auth)
+    out = _mcp(client, key, "create_item", {"title": "Faster claim", "kind": "performance"})
+    assert out["structuredContent"]["kind"] == "performance"
+    item_id = _mcp(client, key, "create_item", {"title": "Later perf"})["structuredContent"]["id"]
+    out = _mcp(client, key, "update_item", {"id": item_id, "kind": "performance"})
+    assert out["structuredContent"]["kind"] == "performance"
+    flow = client.get("/api/flow", headers=auth, params={
+        "project_id": "core", "start": "2026-11-10T00:00:00+00:00",
+        "end": "2026-11-17T00:00:00+00:00", "kind": "performance"})
+    assert flow.status_code == 200, flow.text
+    assert flow.json()["filters"]["kind"] == "performance"
+    assert flow.json()["available_filters"]["kinds"] == ["feature", "fix", "performance", "chore"]
+
+
+def test_rest_refuses_an_untyped_task_in_next_naming_the_four_choices(client, auth):
+    direct = client.post("/api/items", headers=auth,
+                         json={"title": "Straight to next", "project_id": "core", "status": "next"})
+    assert direct.status_code == 422
+    assert "needs a type" in direct.json()["detail"]
+    assert "feature, fix, performance, chore" in direct.json()["detail"]
+    held = client.post("/api/items", headers=auth,
+                       json={"title": "Backlog first", "project_id": "core"}).json()["id"]
+    moved = client.patch(f"/api/items/{held}", json={"status": "next"}, headers=auth)
+    assert moved.status_code == 422
+    assert "feature, fix, performance, chore" in moved.json()["detail"]
+    got = client.get(f"/api/items/{held}", headers=auth).json()
+    assert (got["status"], got["kind"]) == ("backlog", "")  # not moved, and nothing filled in
+    typed = client.patch(f"/api/items/{held}", json={"status": "next", "kind": "performance"},
+                         headers=auth)
+    assert typed.status_code == 200
+    assert (typed.json()["status"], typed.json()["kind"]) == ("next", "performance")
+
+
+def test_mcp_refuses_an_untyped_task_in_next_naming_the_four_choices(client, auth):
+    key = _key(client, auth)
+
+    def refusal(result):
+        assert result["isError"] is True, result
+        err = result["structuredContent"]["error"]
+        return f"{err.get('message', '')} {err.get('hint', '')}"
+
+    text = refusal(_mcp(client, key, "create_item", {"title": "Agent next", "status": "next"}))
+    assert "needs a type" in text and "feature, fix, performance, chore" in text
+    item_id = _mcp(client, key, "create_item", {"title": "Agent backlog"})["structuredContent"]["id"]
+    text = refusal(_mcp(client, key, "update_item", {"id": item_id, "status": "next"}))
+    assert "needs a type" in text and "feature, fix, performance, chore" in text
+    out = _mcp(client, key, "update_item", {"id": item_id, "status": "next", "kind": "feature"})
+    assert not out.get("isError"), out
+    assert (out["structuredContent"]["status"], out["structuredContent"]["kind"]) == (
+        "next", "feature")
 
 
 def test_bug_tag_without_kind_defaults_to_fix(client, auth):

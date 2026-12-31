@@ -213,11 +213,52 @@ def _kind_gate_marker(config):
         "markers", "kind_gate: run the GRPH-3485 check (a type before `next`) as production does")
 
 
+#: GRPH-3485. Test files of the internal paths that create a task or promote one to `next`.
+#: Every test in them runs with the check ON, so a path that starts failing on it fails
+#: here. A fixture in one of these files that puts a task in `next` gives it a type. A new
+#: internal path's test file belongs on this list.
+KIND_GATE_FILES = frozenset({
+    "test_assistant_approval.py",       # the in-app assistant's update_item / create_item
+    "test_assistant_tools.py",
+    "test_bench_key_limits.py",         # bench.open_run
+    "test_bench_runs.py",
+    "test_decompose.py",                # decompose_prd, splits, walk items
+    "test_decompose_blocks.py",
+    "test_decompose_prd.py",
+    "test_decompose_split_dependencies.py",
+    "test_decompose_walk_clauses.py",
+    "test_delegation.py",               # the S attempt cap's wait
+    "test_dropped_scope_promotion.py",  # prds.promote_dropped
+    "test_evals.py",                    # eval fixtures
+    "test_gitops.py",                   # gitops.file_migration_plan
+    "test_item_kind.py",
+    "test_line_intake.py",              # a bug request accepted onto the line
+    "test_link_oversight.py",           # suggestions.file_suggestion
+    "test_outside_review.py",           # outside_review.file
+    "test_phase5.py",                   # the GitHub issue webhook, the platform issue route
+    "test_prd_link_delivery.py",
+    "test_prd_links.py",
+    "test_project_link_specs.py",       # project_links' proposed contract change
+    "test_project_sync_proposals.py",   # console proposals: create and edit
+    "test_request_triage_actions.py",   # requests.accept_request
+    "test_runs_api.py",
+    "test_shard_refresh_item.py",       # the shard-weight filing
+    "test_spec_review_details.py",      # spec_reviews' security fix
+    "test_spec_reviews.py",
+    "test_triage_console_wire.py",      # triage accept, routed requests
+    "test_triage_decisions.py",
+    "test_triage_moves.py",
+})
+
+
 def pytest_collection_modifyitems(config, items):
-    """CI sharding: keep only this shard's files (see tests/sharding.py). A no-op unless
-    `GRAPHBAN_TEST_SHARD` is set."""
+    """Mark the `KIND_GATE_FILES` tests, then CI sharding: keep only this shard's files (see
+    tests/sharding.py), a no-op unless `GRAPHBAN_TEST_SHARD` is set."""
     from tests import sharding
 
+    for it in items:
+        if it.path.name in KIND_GATE_FILES:
+            it.add_marker(pytest.mark.kind_gate)
     kept, dropped = sharding.select(items, sharding.env_value())
     if dropped:
         config.hook.pytest_deselected(items=dropped)
@@ -305,12 +346,10 @@ def _no_name_resolution():
 @pytest.fixture(autouse=True)
 def _kind_gate_off(request, monkeypatch):
     # GRPH-3485: production refuses an untyped new task in `next`. The existing suite files
-    # many `next` tasks as bare fixtures that no type would change; only a test marked
-    # `kind_gate` (test_items.py's GRPH-3485 tests) runs the check.
+    # many `next` tasks as bare fixtures that no type would change; a test marked
+    # `kind_gate` runs the check, and so does every test in a `KIND_GATE_FILES` file.
     if request.node.get_closest_marker("kind_gate") is None:
         from app.services import items as items_svc
-        monkeypatch.setattr(items_svc, "check_kind_for_next", lambda status, kind: None)
-        monkeypatch.setattr(items_svc, "missing_kind_message", lambda: "")
         monkeypatch.setattr(items_svc, "_KIND_GATE", False)
     yield
 

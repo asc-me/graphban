@@ -34,9 +34,10 @@ def db(client):
         s.close()
 
 
-def _item(client, auth, title, status="backlog"):
+def _item(client, auth, title, status="backlog", kind="feature"):
+    # Typed, as a task must be to reach `next` (GRPH-3485); `kind=""` files one with no type.
     r = client.post("/api/items", headers=auth,
-                    json={"title": title, "project_id": "core", "status": status})
+                    json={"title": title, "project_id": "core", "status": status, "kind": kind})
     assert r.status_code in (200, 201), r.text
     return r.json()["id"]  # `ItemOut.id` is the item's key — what the digest publishes
 
@@ -238,6 +239,26 @@ def test_defer_parks_the_item_and_accept_queues_it(client, auth, db, monkeypatch
     assert db.query(Item).filter(Item.title == "Accept me").one().status == "next"
 
 
+def test_an_accept_of_a_task_with_no_type_tells_the_console_what_is_missing(client, auth, db,
+                                                                         monkeypatch):
+    """GRPH-3485. The reason is all the console shows the person. `refused` alone would not
+    say that a type is missing, so the report carries the sentence and the four choices."""
+    untyped = _item(client, auth, "No type yet", "backlog", kind="")
+    name = _project_name(db)
+    console = _Console({name: [_decision(_did(1), _at(untyped), "accept")]}).install(monkeypatch)
+
+    assert triage.pull_decisions(db, cloud_url="https://c", api_key="k") == {
+        "applied": 0, "refused": 1, "errors": []}
+    assert console.refused == []  # the console took the report
+    (_, report), = console.posts
+    assert report["decision_id"] == _did(1) and report["outcome"] == "refused"
+    assert "needs a type" in report["reason"]
+    assert "feature, fix, performance, chore" in report["reason"]
+    db.expire_all()
+    row = db.query(Item).filter(Item.title == "No type yet").one()
+    assert (row.status, row.kind) == ("backlog", "")  # nothing guessed, nothing moved
+
+
 def test_a_decline_carries_the_consoles_note(client, auth, db, monkeypatch):
     """The console's free text is `note`; a decline that lost it would record no reason."""
     req = Request(id="req_9", project_id="core", number=909, type="feature",
@@ -268,10 +289,22 @@ def test_an_accepted_console_request_lands_as_a_new_item(client, auth, db, monke
     db.expire_all()
     made = db.query(Item).filter(Item.title == "Please add a CSV export").one()
     assert made.description == "Every month, by hand."
-    assert made.project_id == "core" and made.status == "backlog"  # GRPH-3485: no type known, so it is not offered as next
+    # GRPH-3485: the console sends no type, none is guessed, so it waits in backlog.
+    assert made.project_id == "core" and (made.status, made.kind) == ("backlog", "")
     assert console.posts == [("https://c/api/sync/triage-decisions/applied",
                               {"decision_id": _did(7), "outcome": "applied", "reason": "",
                                "created_item_id": made.key})]
+
+
+def test_a_routed_request_typed_feature_lands_in_next_as_a_feature(client, auth, db):
+    """The one type a request names that is also a task type. Any other stays untyped."""
+    target = {"kind": "request", "request_id": "44444444-2222-4333-8444-555555555555",
+              "title": "Typed request", "body": "", "type": "feature"}
+    out = triage.apply_decision(db, _decision(_did(12), target, "accept"), "core")
+    assert out["result"] == "applied"
+    db.expire_all()
+    made = db.query(Item).filter(Item.title == "Typed request").one()
+    assert (made.status, made.kind) == ("next", "feature")
 
 
 def test_a_routed_request_is_not_created_twice_when_the_report_failed(client, auth, db,

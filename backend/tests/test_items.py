@@ -319,11 +319,97 @@ def test_older_untyped_task_stays_not_recorded(db):
 
 
 @pytest.mark.kind_gate
-def test_untyped_internal_filers_do_not_fail(db):
+def test_backlog_if_untyped_holds_only_an_untyped_task_bound_for_next():
     assert items_svc.backlog_if_untyped("next", "") == "backlog"
+    assert items_svc.backlog_if_untyped("next", None) == "backlog"
     assert items_svc.backlog_if_untyped("next", "fix") == "next"
     assert items_svc.backlog_if_untyped("blocked", "") == "blocked"
-    from app.services import bench, gitops, requests, suggestions, triage  # noqa: F401
+    assert items_svc.backlog_if_untyped("review", "") == "review"
+
+
+#: Every module that files a task, and a test file that drives it with the check ON
+#: (tests/conftest.py KIND_GATE_FILES). The acceptance is "no internal path that creates
+#: or promotes tasks fails because of the new check; a test covers each one": a new filer
+#: fails `test_every_module_that_files_or_promotes_a_task_is_tested_with_the_check_on`
+#: until it is listed here with a test file that runs as production does.
+FILERS = {
+    "app/mcp_server.py": "test_item_kind.py",
+    "app/routers/items.py": "test_item_kind.py",
+    "app/routers/platform.py": "test_phase5.py",
+    "app/routers/public.py": "test_phase5.py",
+    "app/services/assistant_tools.py": "test_assistant_tools.py",
+    "app/services/bench.py": "test_bench_runs.py",
+    "app/services/delegation.py": "test_delegation.py",
+    "app/services/evals.py": "test_evals.py",
+    "app/services/gitops.py": "test_gitops.py",
+    "app/services/items.py": "test_shard_refresh_item.py",
+    "app/services/outside_review.py": "test_outside_review.py",
+    "app/services/prds.py": "test_decompose_prd.py",
+    "app/services/project_links.py": "test_project_link_specs.py",
+    "app/services/project_sync_proposals.py": "test_project_sync_proposals.py",
+    "app/services/requests.py": "test_request_triage_actions.py",
+    "app/services/spec_reviews.py": "test_spec_review_details.py",
+    "app/services/suggestions.py": "test_prd_links.py",
+    "app/services/triage.py": "test_triage_decisions.py",
+}
+
+
+def _filers_and_promoters() -> set[str]:
+    """Modules under app/ that call `create_item`, or call `update_item` with a status that
+    can be `next`: a `status=` that is not a fixed other status, or `**fields`."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    found = set()
+    for path in sorted((root / "app").rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name == "create_item":
+                found.add(path.relative_to(root).as_posix())
+            elif name == "update_item":
+                for kw in node.keywords:
+                    fixed = isinstance(kw.value, ast.Constant) and kw.value.value != "next"
+                    if kw.arg is None or (kw.arg == "status" and not fixed):
+                        found.add(path.relative_to(root).as_posix())
+    return found
+
+
+def test_every_module_that_files_or_promotes_a_task_is_tested_with_the_check_on():
+    from pathlib import Path
+
+    from tests import conftest
+
+    assert _filers_and_promoters() == set(FILERS)
+    for module, test_file in FILERS.items():
+        assert test_file in conftest.KIND_GATE_FILES, (module, test_file)
+        assert (Path(__file__).parent / test_file).is_file(), test_file
+
+
+@pytest.mark.kind_gate
+def test_the_check_is_on_under_the_marker_and_off_without_it_only_in_tests():
+    assert items_svc._KIND_GATE is True
+
+
+def test_an_unmarked_test_in_an_unlisted_file_runs_with_the_check_off():
+    """The rest of the suite files bare `next` fixtures; this is the switch they rely on.
+    `app/` itself never turns it off: the default in the module is True."""
+    import ast
+    from pathlib import Path
+
+    assert items_svc._KIND_GATE is False
+    app = Path(__file__).resolve().parent.parent / "app"
+    for path in app.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for t in targets:
+                    name = t.attr if isinstance(t, ast.Attribute) else getattr(t, "id", "")
+                    if name == "_KIND_GATE":
+                        assert path.name == "items.py" and node.value.value is True, path
 
 
 @pytest.mark.kind_gate
@@ -342,12 +428,3 @@ def test_accepting_an_untyped_request_into_next_lands_in_backlog(db):
     req = req_svc.create_request(db, project_id="core", type_="enhancement", title="t", detail="d")
     _, item = req_svc.accept_request(db, req.id, status="next")
     assert item.status == "backlog" and item.kind == ""
-
-
-@pytest.mark.kind_gate
-def test_a_suggested_item_with_no_kind_is_held_in_backlog(db):
-    assert items_svc.backlog_if_untyped("next", None) == "backlog"
-    item = items_svc.create_item(
-        db, title="s", project_id="core",
-        status=items_svc.backlog_if_untyped("next", None))
-    assert item.status == "backlog"

@@ -1065,6 +1065,20 @@ links the target as a duplicate of that item, or reports `refused` with `not_fou
 box does not hold) or `wrong_project`. A `404` on the first project means the console does not
 serve the route, and nothing is reported. A failed push never fails the sync.
 
+**A type before `next` (GRPH-3485).** `POST /api/items` with `status: next`, and a
+`PATCH /api/items/{id}` that moves a task from `backlog` to `next`, answer `422` when the task
+has no `kind`. The message names the four choices: `feature`, `fix`, `performance`, `chore`.
+Send `kind` in the same request to set it. A task that is already in `next` or later is never
+refused, and an empty `kind` is never filled in. The console's `accept` of a task with no type
+is reported `refused`, and the `reason` it is sent is that same sentence, so the person reads
+what is missing; a `defer` still applies. Internal paths never fail on the check. A path that
+knows the type sets it: a bug request accepted onto the line is a `fix`, a feature request a
+`feature`, a bench task and a gitops plan item a `chore`. A path that does not know it leaves
+the task in `backlog`: a request of another type accepted into `next`, a request the console
+routed here, a suggested item, and a console `create` proposal that names no `kind`. A console
+`edit` proposal that moves an untyped task to `next` is refused with the same sentence. The
+in-app assistant's `update_item` and `create_item` tools take `kind`.
+
 ## Spec reader (GRPH-1319 / GRPH-P66)
 
 The reader's surface over the preamble, set constraints, design sets and reference documents,
