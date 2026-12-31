@@ -123,7 +123,7 @@ def get_agent_key(
 #: added later is refused until it is named here. `main.fence_arbiter_watcher_key` applies the
 #: same list to every request, so a route that never reads a key still refuses one.
 ARBITER_WATCHER_KEY_ROUTES = frozenset({
-    "/api/arbiter/questions", "/api/arbiter/starts", "/api/arbiter/tries", "/api/arbiter/watcher"})
+    "/api/arbiter/wanted", "/api/arbiter/starts", "/api/arbiter/tries", "/api/arbiter/watcher"})
 
 
 def watcher_route_allowed(path: str) -> bool:

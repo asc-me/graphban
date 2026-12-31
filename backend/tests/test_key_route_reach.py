@@ -72,7 +72,7 @@ NOT_PROJECT_BOUND = {
 
 #: Routes a read-only project key cannot drive as far as the reach check, and why.
 CANNOT_REACH = {
-    ("GET", "/api/arbiter/questions"):
+    ("GET", "/api/arbiter/wanted"):
         "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
     ("POST", "/api/arbiter/starts"):
         "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",

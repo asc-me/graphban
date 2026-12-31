@@ -7655,7 +7655,7 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    session_id: str | None = None, asking_key=None,
                    review_seat: str = "", review_item: str = "",
                    arbiter_seat: str = "", question: str = "", machine: str = "",
-                   model: str = "", harness: str = "") -> tuple:
+                   model: str = "", harness: str = "", commit: bool = True) -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `session_id` is the signed-in session that asked and becomes the key's owner.
@@ -7794,8 +7794,11 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     if arbiter is not None:
         row.arbiter_seat_id = arbiter.id
         row.arbiter_question_id = bound_question.id
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()  # GRPH-3427: the caller's transaction commits the key with its other rows
     return row, plaintext
 
 
@@ -7817,8 +7820,12 @@ def issue_enrolment(db: Session, *, project_id: str, role: str, wave: str | None
                     line_id: str | None = None,
                     review_only: bool = False,
                     bound_only: bool = False,
-                    batch_of: str | None = None) -> tuple[Enrolment, str]:
+                    batch_of: str | None = None,
+                    commit: bool = True) -> tuple[Enrolment, str]:
     """Mint one SEAT and return (row, plaintext). The code is shown once.
+
+    `commit=False` (GRPH-3427) flushes instead, so the seat is written in the caller's
+    transaction with the rows that go with it.
 
     One seat per agent, never one per role: two agents redeeming the same code would share an
     enrolment and therefore fail `independent`, so a wave that looked correctly provisioned
@@ -7885,8 +7892,11 @@ def issue_enrolment(db: Session, *, project_id: str, role: str, wave: str | None
         db, project_id=project_id, wave=wave, minted_by=minted_by, issued_by=issued_by,
         prd_id=prd_id, line_id=line_id).id
     db.add(row)
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
     return row, code
 
 
