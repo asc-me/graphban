@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from "react";
+
 import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import { cn } from "@/lib/cn";
 import type { LiveRoom, LiveStage, LiveStageCount } from "@/lib/types";
@@ -47,6 +49,72 @@ export function Stations({
   onTicket,
 }: StationsProps) {
   const byStage = ticketsByStage(tickets);
+  const routeRef = useRef<HTMLDivElement>(null);
+  const [route, setRoute] = useState("");
+
+  // The walkway is drawn from the measured station boxes so every segment touches the two
+  // stations it joins: In -> Spec ... Review -> Merge (the bend at the right) ... -> Learn ->
+  // Done N. It is redrawn when the layout or the stations' content changes.
+  useEffect(() => {
+    const wrap = routeRef.current;
+    if (!wrap) return;
+    const measure = () => {
+      const box = wrap.getBoundingClientRect();
+      const rect = (stage: LiveStage) => {
+        const el = wrap.querySelector<HTMLElement>(
+          `[data-testid="station"][data-stage="${stage}"]`,
+        );
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        const left = r.left - box.left;
+        const top = r.top - box.top;
+        return {
+          left,
+          right: left + r.width,
+          top,
+          bottom: top + r.height,
+          cx: left + r.width / 2,
+          cy: top + r.height / 2,
+        };
+      };
+      const spec = rect("spec");
+      const plan = rect("plan");
+      const build = rect("build");
+      const review = rect("review");
+      const merge = rect("merge");
+      const release = rect("release");
+      const learn = rect("learn");
+      if (!spec || !plan || !build || !review || !merge || !release || !learn) return;
+      const inEl = wrap.querySelector<HTMLElement>('[data-testid="walkway-in"]');
+      const startX = inEl ? inEl.getBoundingClientRect().right - box.left : 0;
+      // Review's bottom centre is to the right of Merge; clamp inside Review so the bend
+      // never cuts through a station.
+      const bendX = Math.min(Math.max(review.cx, merge.right + 6), review.right - 4);
+      const p = (x: number, y: number) => `${x.toFixed(1)} ${y.toFixed(1)}`;
+      const seg = (x1: number, y1: number, x2: number, y2: number) =>
+        `M ${p(x1, y1)} L ${p(x2, y2)}`;
+      const d = [
+        seg(startX, spec.cy, spec.left, spec.cy),
+        seg(spec.right, spec.cy, plan.left, plan.cy),
+        seg(plan.right, plan.cy, build.left, build.cy),
+        seg(build.right, build.cy, review.left, review.cy),
+        seg(bendX, review.bottom, bendX, merge.cy),
+        seg(bendX, merge.cy, merge.right, merge.cy),
+        seg(merge.left, merge.cy, release.right, release.cy),
+        seg(release.left, release.cy, learn.right, learn.cy),
+        seg(learn.left, learn.cy, 0, learn.cy),
+      ].join(" ");
+      setRoute(d);
+    };
+    measure();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    ro?.observe(wrap);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [tickets, unheld, stages, doneToday, moved, reduced]);
 
   const station = (s: LiveStage) => {
     const list = s === "release" ? [] : byStage[s];
@@ -115,57 +183,52 @@ export function Stations({
     );
   };
 
-  const row = (list: LiveStage[], reverse: boolean) => (
-    <div
-      data-testid={reverse ? "stations-bottom" : "stations-top"}
-      className={cn("flex items-stretch gap-0.5", reverse && "flex-row-reverse px-7")}
-    >
-      {list.flatMap((s, i) => {
-        const parts = [];
-        if (i > 0) {
-          parts.push(
-            <span
-              key={`${s}-walkway`}
-              aria-hidden="true"
-              className="my-auto w-1 shrink-0 border-t border-dashed border-line-2"
-            />,
-          );
-        }
-        parts.push(station(s));
-        return parts;
-      })}
-    </div>
-  );
-
   const done = doneToday === null ? "Done not reported" : `Done ${doneToday}`;
   return (
     <div className="live-floor-grid relative mt-2 rounded-lg p-1" data-testid="stations">
-      <div className="relative">
-        {row(TOP, false)}
-        <div className="relative my-1.5 flex items-center justify-end pr-10">
+      <div ref={routeRef} className="relative">
+        <svg
+          data-testid="walkway-path"
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+        >
+          <path
+            d={route}
+            fill="none"
+            stroke="var(--color-line-hover)"
+            strokeWidth={1}
+            strokeDasharray="4 4"
+          />
+        </svg>
+        <div
+          data-testid="stations-top"
+          className="relative z-10 flex items-stretch gap-2"
+        >
           <span
             data-testid="walkway-in"
-            className="mr-1 font-mono text-[10px] uppercase tracking-wide text-faint"
+            className="w-4 shrink-0 self-center text-center font-mono text-[10px] uppercase tracking-wide text-faint"
           >
             In
           </span>
-          <span aria-hidden="true" className="h-3 border-l border-dashed border-line-2" />
+          {TOP.map((s) => station(s))}
         </div>
-        {row(BOTTOM, true)}
-      </div>
-      <div className="mt-1.5 flex items-center gap-1.5 text-small text-faint">
-        <span
-          data-testid="walkway-done"
-          className="font-mono text-[10px] uppercase tracking-wide"
-          title={
-            doneToday === null
-              ? "This server does not send a done-today count."
-              : "Tickets done since the start of today"
-          }
+        <div
+          data-testid="stations-bottom"
+          className="relative z-10 mt-2 flex flex-row-reverse items-stretch gap-2 px-[18%]"
         >
-          ◀ {done}
-        </span>
-        <span aria-hidden="true" className="h-px flex-1 border-t border-dashed border-line-2" />
+          {BOTTOM.map((s) => station(s))}
+          <span
+            data-testid="walkway-done"
+            className="absolute left-0 top-1/2 translate-y-1 whitespace-nowrap font-mono text-[10px] uppercase tracking-wide text-faint"
+            title={
+              doneToday === null
+                ? "This server does not send a done-today count."
+                : "Tickets done since the start of today"
+            }
+          >
+            ◀ {done}
+          </span>
+        </div>
       </div>
     </div>
   );

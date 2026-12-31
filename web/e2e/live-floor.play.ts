@@ -131,6 +131,104 @@ test("a pill's state word is visible on keyboard focus", async ({ page }) => {
   expect(box?.height ?? 0).toBeGreaterThan(4);
 });
 
+test("the dashed walkway runs from In through all seven stations to Done at 380px and full width", async ({ page }) => {
+  const problems = async () =>
+    page.evaluate(() => {
+      const out: string[] = [];
+      const rooms = [...document.querySelectorAll<HTMLElement>('[data-testid="live-room"]')];
+      for (const room of rooms) {
+        const name = room.getAttribute("data-project") ?? "?";
+        const wrap = room.querySelector<HTMLElement>('[data-testid="stations"] > div');
+        const svg = wrap?.querySelector<SVGSVGElement>('svg[data-testid="walkway-path"]');
+        const path = svg?.querySelector("path");
+        if (!wrap || !svg || !path) {
+          out.push(`${name}: no walkway path`);
+          continue;
+        }
+        const box = svg.getBoundingClientRect();
+        const rect = (stage: string) => {
+          const el = wrap.querySelector<HTMLElement>(`[data-testid="station"][data-stage="${stage}"]`);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          const left = r.left - box.left;
+          const top = r.top - box.top;
+          return { left, right: left + r.width, top, bottom: top + r.height, cy: top + r.height / 2 };
+        };
+        const spec = rect("spec")!;
+        const plan = rect("plan")!;
+        const build = rect("build")!;
+        const review = rect("review")!;
+        const merge = rect("merge")!;
+        const release = rect("release")!;
+        const learn = rect("learn")!;
+        const segs = [...(path.getAttribute("d") ?? "").matchAll(/M ([\d.-]+) ([\d.-]+) L ([\d.-]+) ([\d.-]+)/g)].map(
+          (m) => ({ x1: Number(m[1]), y1: Number(m[2]), x2: Number(m[3]), y2: Number(m[4]) }),
+        );
+        const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+        const seg = (ax: number, ay: number, bx: number, by: number) =>
+          segs.some(
+            (s) =>
+              (near(s.x1, ax) && near(s.y1, ay) && near(s.x2, bx) && near(s.y2, by)) ||
+              (near(s.x2, ax) && near(s.y2, ay) && near(s.x1, bx) && near(s.y1, by)),
+          );
+        if (
+          !segs.some(
+            (s) =>
+              (near(s.x1, spec.left) && near(s.y1, spec.cy) && s.x2 <= spec.left + 1) ||
+              (near(s.x2, spec.left) && near(s.y2, spec.cy) && s.x1 <= spec.left + 1),
+          )
+        ) {
+          out.push(`${name}: In does not join Spec`);
+        }
+        if (!seg(spec.right, spec.cy, plan.left, plan.cy)) out.push(`${name}: Spec does not join Plan`);
+        if (!seg(plan.right, plan.cy, build.left, build.cy)) out.push(`${name}: Plan does not join Build`);
+        if (!seg(build.right, build.cy, review.left, review.cy)) out.push(`${name}: Build does not join Review`);
+        const bend = segs.find(
+          (s) =>
+            near(s.x1, s.x2) &&
+            near(s.y1, review.bottom) &&
+            near(s.y2, merge.cy) &&
+            s.x1 >= review.left - 1 &&
+            s.x1 <= review.right + 1,
+        );
+        if (!bend) {
+          out.push(`${name}: Review does not bend down to Merge`);
+        } else if (!seg(bend.x1, merge.cy, merge.right, merge.cy)) {
+          out.push(`${name}: the right bend does not join Merge`);
+        }
+        if (!seg(merge.left, merge.cy, release.right, release.cy)) out.push(`${name}: Merge does not join Release`);
+        if (!seg(release.left, release.cy, learn.right, learn.cy)) out.push(`${name}: Release does not join Learn`);
+        if (
+          !segs.some(
+            (s) =>
+              (near(s.x1, learn.left) && near(s.y1, learn.cy) && s.x2 <= 1) ||
+              (near(s.x2, learn.left) && near(s.y2, learn.cy) && s.x1 <= 1),
+          )
+        ) {
+          out.push(`${name}: Learn does not exit to Done`);
+        }
+        if (!wrap.querySelector('[data-testid="walkway-in"]')) out.push(`${name}: no In label`);
+        if (!wrap.querySelector('[data-testid="walkway-done"]')) out.push(`${name}: no Done label`);
+      }
+      return out;
+    });
+
+  for (const width of [420, 1568]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    await page.getByTestId("live-room").nth(2).waitFor({ timeout: 120_000 });
+    await expect.poll(problems, { timeout: 5_000 }).toEqual([]);
+  }
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await expect.poll(problems, { timeout: 5_000 }).toEqual([]);
+});
+
 test("refuses a folder inside the repo, directly or through a symlink, and writes nothing", async ({ page }) => {
   const running = { page, origin: LAYOUT_ORIGIN };
   const before = readdirSync(E2E).sort();
