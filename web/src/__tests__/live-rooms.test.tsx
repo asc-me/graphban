@@ -545,6 +545,7 @@ describe("Live rooms (GRPH-2937)", () => {
     }));
     renderLive();
     const strip = within(await screen.findByRole("region", { name: "Planner strip" }));
+    fireEvent.click(strip.getByRole("button", { name: "Planner detail" }));
     expect(strip.getByText(/shares api.ts with CORE-2/)).toBeInTheDocument();
     expect(strip.getByText("CORE-4")).toBeInTheDocument();
     expect(strip.getByText(/not reported/)).toBeInTheDocument();
@@ -565,6 +566,8 @@ describe("Live rooms (GRPH-2937)", () => {
       ],
     }));
     renderLive();
+    const strip = within(await screen.findByRole("region", { name: "Planner strip" }));
+    fireEvent.click(strip.getByRole("button", { name: "Planner detail" }));
     const rows = (await screen.findAllByTestId("planner-held")).map((r) => r.textContent ?? "");
     const row = (id: string) => rows.find((t) => t.includes(id)) ?? "";
     expect(row("CORE-5")).toContain("CORE-5 held: none of its touchpoints is here");
