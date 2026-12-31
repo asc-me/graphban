@@ -41,7 +41,11 @@ from app.models import Session as SessionRow
 
 # Every prefix this product has ever issued. NOTHING is ever removed from this tuple:
 # keys are long-lived, stored only as a hash, and cannot be rewritten in place.
-ACCEPTED_PREFIXES = ("gb_sk_", "al_sk_")
+ACCEPTED_PREFIXES = ("gb_sk_", "al_sk_", "gb_wk_")
+
+# The arbiter watcher key's own prefix (GRPH-3426): the request fence knows a watcher key from
+# its text alone, so every route and every unmatched path is fenced without a lookup.
+WATCHER_PREFIX = "gb_wk_"
 
 # The one used for new keys. Moved to gb_sk_ in AL-263, once AL-262 (accept-both) was
 # confirmed live on both the self-host and the hosted tenant. Existing al_sk_ keys keep
@@ -150,6 +154,23 @@ def generate_api_key(
         db.refresh(row)
     else:
         db.flush()
+    return row, raw
+
+
+def generate_watcher_key(db: Session, user_id: str, name: str) -> tuple[ApiKey, str]:
+    """The arbiter watcher key (GRPH-3426): no project, no expiry, no owner session and no idle
+    window. Returns (row, plaintext); the plaintext is not persisted. Commits."""
+    raw = WATCHER_PREFIX + secrets.token_hex(20)
+    row = ApiKey(
+        id=str(uuid.uuid4()), user_id=user_id, project_id=None, name=name,
+        prefix=raw[: len(WATCHER_PREFIX) + 4], hashed_key=_hash_key(raw),
+        scopes=[], roles=[], tool_tiers=None, expires_at=None, origin="arbiter_watcher",
+        arbiter_watcher=True, owner_kind=None, owner_id=None, session_id=None,
+        unowned_idle_from=None,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
     return row, raw
 
 
@@ -280,8 +301,11 @@ def idle_window(row: ApiKey) -> timedelta | None:
     """How long this key may go unused, or None when no idle window applies to it.
 
     A key a session owns is an agent's: the box's 12- or 24-hour window. A key a person
-    or the org owns sits in somebody's secret store: 30 days. Unowned keys: None.
+    or the org owns sits in somebody's secret store: 30 days. Unowned keys: None. The arbiter
+    watcher key has none: it lasts until it is revoked (GRPH-3426).
     """
+    if row.arbiter_watcher:
+        return None
     if _session_owner_id(row):
         return timedelta(hours=settings.agent_key_idle_hours)
     if row.owner_kind in ("person", "org"):
@@ -529,8 +553,9 @@ def is_unowned(row: ApiKey) -> bool:
     """Minted before owners: no owner recorded and no session link (GRPH-2722).
 
     A key GRPH-2719 linked to a session before owners shipped is that session's key
-    (`_session_owner_id`), so it is not unowned here either."""
-    return row.owner_kind is None and not row.session_id
+    (`_session_owner_id`), so it is not unowned here either. The watcher key (GRPH-3426)
+    is nobody's to adopt."""
+    return row.owner_kind is None and not row.session_id and not row.arbiter_watcher
 
 
 def stamp_unowned_idle_windows(db: Session, *, commit: bool = True) -> int:
@@ -543,6 +568,7 @@ def stamp_unowned_idle_windows(db: Session, *, commit: bool = True) -> int:
     rows = db.scalars(select(ApiKey).where(
         ApiKey.owner_kind.is_(None),
         ApiKey.session_id.is_(None),
+        ApiKey.arbiter_watcher.is_(False),
         ApiKey.unowned_idle_from.is_(None),
         ApiKey.revoked.is_(False),
     )).all()
@@ -574,6 +600,8 @@ def lapse_act(row: ApiKey, now=None) -> str | None:
     - `idle`: an adoption successor never used within `ADOPTION_PENDING_HOURS` of its mint:
       the swap failed, and the old key is still the one in the key file.
     """
+    if row.arbiter_watcher:
+        return None  # lasts until revoked (GRPH-3426)
     now = now or utcnow()
     if row.adopts_key_id and row.last_used is None:
         if _aware(row.created_at) + timedelta(hours=ADOPTION_PENDING_HOURS) <= now:
