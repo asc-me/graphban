@@ -129,12 +129,10 @@ def main() -> None:
     explain_replacements()
     uvicorn.run(
         "app.main:app",
-        # HARDCODED, and it must stay that way. `web/nginx.conf.template` sets `ipv6=off`
-        # on its resolver *because* this bind is IPv4-only, and says in as many words that
-        # whoever changes the bind changes that in the same commit. An env override here
-        # would let the two drift with no commit to notice — an AAAA answer would point
-        # nginx at an address nothing listens on.
-        host="0.0.0.0",  # noqa: S104 — a container binds all interfaces  # nosec B104
+        # The native units set HOST from `--bind`, loopback by default (GRPH-3577). A
+        # container sets no HOST and has to listen on every interface: Caddy and the
+        # published port reach the API from outside its network namespace.
+        host=os.environ.get("HOST") or "0.0.0.0",  # noqa: S104  # nosec B104
         port=int(os.environ.get("PORT", "8000")),
         log_config=None,
         workers=effective_workers(),
