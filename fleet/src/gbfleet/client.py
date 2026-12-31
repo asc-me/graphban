@@ -797,6 +797,13 @@ class Graphban:
             # row read since says the item's version has not moved.
             if tool == item_cache_mod.DETAILS:
                 held = cache.answer(arguments)
+                if held is None and self.reads.active:
+                    # GRPH-3509. A look at what changed vouches for every unchanged
+                    # ticket at once, where a read answers for one.
+                    listing = item_cache_mod.listing_arguments(arguments)
+                    if cache.worth_looking(_question(listing), arguments):
+                        self._pass_rows(listing)
+                        held = cache.answer(arguments)
                 if held is not None:
                     self.reads.put(tool, arguments, held, self.reads.stamp)
                     return held
@@ -817,8 +824,9 @@ class Graphban:
                              "sent"),
                     hint="the next pass lists it again and decides on what it says then")
         if tool == item_cache_mod.LIST:
-            shared_listing = _question(arguments) == _question(
-                item_cache_mod.listing_arguments(arguments))
+            shared_listing = _question({
+                k: v for k, v in arguments.items() if k not in ("changed_since", "watch")
+            }) == _question(item_cache_mod.listing_arguments(arguments))
         stamp = self.reads.stamp
 
         CALLS.add(tool)
@@ -873,25 +881,51 @@ class Graphban:
     def _from_pass_listing(self, arguments: dict) -> dict | None:
         """The answer to a status/tag `search_items` from this pass's one open listing, or
         None to ask the server the question itself (the listing failed, or was not whole)."""
-        cache = self.item_cache
-        asked = item_cache_mod.listing_arguments(arguments)
-        question = _question(asked)
-        epoch, now = cache.epoch, cache.now()
-        held, rows = self.reads.listing(question, epoch, now)
-        if not held:
-            try:
-                reply = self.call(item_cache_mod.LIST, **asked)
-            except (ToolFailed, ProtocolError):
-                # Not the caller's question: theirs is asked as it always was.
-                return None
-            rows = item_cache_mod.complete(reply)
-            self.reads.put_listing(question, epoch, now, rows)
+        rows = self._pass_rows(item_cache_mod.listing_arguments(arguments))
         if rows is None:
             return None
         page = item_cache_mod.from_listing(rows, arguments)
         named = {r.get("id") for r in page["results"]}
         self.reads.hand(r for r in rows if r.get("id") in named)
         return page
+
+    def _pass_rows(self, asked: dict) -> list[dict] | None:
+        """The pass's one listing of open items, asked when it is not held. None when the
+        listing failed or was not whole."""
+        cache = self.item_cache
+        question = _question(asked)
+        epoch, now = cache.epoch, cache.now()
+        held, rows = self.reads.listing(question, epoch, now)
+        if held:
+            return rows
+        try:
+            rows = self._look(asked, question)
+        except (ToolFailed, ProtocolError):
+            # Not the caller's question: theirs is asked as it always was.
+            return None
+        self.reads.put_listing(question, epoch, now, rows)
+        return rows
+
+    def _look(self, asked: dict, question: str) -> list[dict] | None:
+        """The listing as `changed_since` gives it (GRPH-3509), or whole from a server
+        without it."""
+        cache = self.item_cache
+        delta = cache.delta(question)
+        if delta is not None:
+            extra, before = delta
+            began = cache.begin()
+            try:
+                reply = self.call(item_cache_mod.LIST, **asked, **extra)
+            except ToolFailed as exc:
+                if exc.code != "validation" or "changed_since" not in str(exc):
+                    raise
+                cache.no_delta()
+            else:
+                if "marker" in reply:
+                    return cache.looked(question, before, reply, began)
+                # A server that ignored the argument answered with the whole board.
+                return item_cache_mod.complete(reply)
+        return item_cache_mod.complete(self.call(item_cache_mod.LIST, **asked))
 
     def listed_row_now(self, row: dict) -> dict | None:
         """`row` as a site may re-decide on it. The row itself when the server answered it

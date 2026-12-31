@@ -53,6 +53,13 @@ is a status, and sometimes a tag, filter over the same open items. So:
   `distrust(item)`, ends it. A write by anybody else does not, so the merger and the
   blocker sweep read the item again (`client.item_now`) before they act on it.
 
+A pass keeps its board across passes (GRPH-3509). A server that takes `changed_since` is sent
+the marker of its last answer and returns only the rows that changed, arrived or left; the
+board is that answer applied to the last one, and every row on it vouches as a listed row
+does, so an unchanged ticket is not read. `watch` names the items this process holds an answer
+for, so a done or linked one the open statuses leave out is vouched for too. A server without
+it refuses the argument, is not asked again, and is listed as before.
+
 It also holds the opposite answer: a key the server said names no item (GRPH-3205). No list row
 can vouch for that one, so it stands for `ABSENT_S` and is then asked again. Only the blocker
 sweep reads it. `Graphban.call` does not: a caller about to act on one item gets the server's word.
@@ -99,6 +106,14 @@ DONE_TRUST_S = 300.0
 #: The statuses one pass lists once (GRPH-3202). `done` is not one: the project's history
 #: is most of its items and no pass's question asks for it.
 OPEN: tuple[str, ...] = ("next", "backlog", "blocked", "in_progress", "review")
+
+#: The most held items a `changed_since` call asks the server to keep watching.
+WATCH_CAP = 1000
+
+#: The least time between two looks a `get_item_details` asks for itself. Under it, the read
+#: goes to the server as before: a write and a read of the same item in turn would
+#: otherwise cost a look at the whole board for each.
+REFRESH_MIN_S = 5.0
 
 #: The most rows the shared listing asks for. A page that says there are more is not used.
 LISTING_LIMIT = 10_000
@@ -182,6 +197,33 @@ def from_listing(rows: list[dict], arguments: dict[str, Any]) -> dict:
     return out
 
 
+class Board:
+    """The open items as the last `changed_since` answer left them (GRPH-3509)."""
+
+    def __init__(self, marker: str, rows: dict[str, dict], order: list[str],
+                 at: float) -> None:
+        self.marker, self.rows, self.order, self.at = marker, rows, order, at
+
+    def applied(self, reply: dict, at: float) -> "Board | None":
+        """This board with `reply` applied, or None when the two do not add up to a whole
+        board: then nothing is answered from it."""
+        rows = {} if reply.get("reset") else dict(self.rows)
+        for item in reply.get("removed") or []:
+            rows.pop(str(item), None)
+        for row in reply.get("results") or []:
+            if isinstance(row, dict) and row.get("id"):
+                rows[str(row["id"])] = row
+        order = reply.get("order")
+        order = self.order if order is None else [str(i) for i in order]
+        marker = reply.get("marker")
+        if not isinstance(marker, str) or len(order) != len(rows) \
+                or reply.get("total") != len(rows) or any(i not in rows for i in order) \
+                or complete({"results": list(rows.values()), "total": len(rows),
+                             "has_more": False}) is None:
+            return None
+        return Board(marker, rows, order, at)
+
+
 def _named(arguments: dict[str, Any]) -> set[str]:
     found: set[str] = set()
     for key in ("id", "item", "item_id", "a", "b", "items"):
@@ -217,6 +259,10 @@ class ItemCache:
         self._epoch = 0
         #: item id -> (version, when stored) for a held done answer that links to nothing
         self._done: dict[str, tuple[str, float]] = {}
+        #: the shared listing's question -> its board (GRPH-3509)
+        self._boards: dict[str, Board] = {}
+        #: The server refused `changed_since`: it is one from before GRPH-3509.
+        self._no_delta = False
 
     @staticmethod
     def _key(arguments: dict[str, Any]) -> tuple[str, str]:
@@ -274,6 +320,48 @@ class ItemCache:
                 self._done[key[0]] = (version, self._clock())
             else:
                 self._done.pop(key[0], None)
+
+    def delta(self, question: str) -> tuple[dict[str, Any], Board] | None:
+        """What to add to the listing to ask only for changes, and the board the answer
+        applies to. None for a server that refused it."""
+        with self._lock:
+            if self._no_delta:
+                return None
+            board = self._boards.get(question) or Board("", {}, [], 0.0)
+            watch = list(dict.fromkeys(key[0] for key in self._answers if key[0]))
+        extra: dict[str, Any] = {"changed_since": board.marker}
+        if watch:
+            extra["watch"] = watch[-WATCH_CAP:]
+        return extra, board
+
+    def looked(self, question: str, before: Board, reply: dict,
+               began: tuple[int, float]) -> list[dict] | None:
+        """The whole board after a `changed_since` answer, each row vouching for its item;
+        None when it could not be put together, and the next look starts over."""
+        board = before.applied(reply, began[1])
+        with self._lock:
+            if board is None:
+                self._boards.pop(question, None)
+                return None
+            self._boards[question] = board
+        rows = copy.deepcopy([board.rows[i] for i in board.order])
+        self.listed({"results": rows}, began)
+        return rows
+
+    def no_delta(self) -> None:
+        with self._lock:
+            self._no_delta = True
+            self._boards.clear()
+
+    def worth_looking(self, question: str, arguments: dict[str, Any]) -> bool:
+        """Whether a fresh look at the board could stand in for this read: an answer is
+        held for it, and the board is old enough to be worth asking about."""
+        if not self.holds(arguments):
+            return False
+        with self._lock:
+            board = self._boards.get(question)
+            return board is not None and self._key(arguments) in self._answers \
+                and self._clock() - board.at >= REFRESH_MIN_S
 
     def listed(self, reply: dict, began: tuple[int, float]) -> None:
         rows = reply.get("results")

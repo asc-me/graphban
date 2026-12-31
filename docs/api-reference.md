@@ -927,6 +927,27 @@ is sent.
 
 See [MCP tools](mcp.md) for the tool catalog.
 
+### `search_items` `changed_since` (GRPH-3509)
+
+Not in the tool's advertised schema; a drain sends it. `changed_since` is the `marker` from the
+last answer, `""` the first time. The scope is whatever the other filters match, plus the item
+ids in `watch` (at most 1000, this project's only), whatever their status. `watch` needs
+`changed_since`, and neither goes with `hold`.
+
+The answer is never paged (`limit` and `offset` do not apply):
+
+| Field | Meaning |
+| --- | --- |
+| `results` | Only the rows that changed or arrived, with their `version`. |
+| `removed` | Ids that have left the scope. |
+| `order` | Every id in the scope, in drag order. Omitted when unchanged since the marker. |
+| `total` | Rows in the whole scope. |
+| `marker` | Send it next time. |
+| `reset` | Present when the marker was not used, and `results` is then the whole scope: `first`, `unknown`, `expired` (over an hour old) or `scope` (made for other filters or another key). |
+
+Changes are found by comparing each item's `version`, so a lapsed lease or a linked item's
+status change is reported although nothing was written to the item.
+
 ## Public (unauthenticated)
 
 | Method | Path | Purpose |
