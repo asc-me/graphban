@@ -47,8 +47,10 @@ PRD_KEYS = (
 #: only when there is a holder to name. ``assignee`` is ``{id, name}`` from the assignable
 #: people list; ``held_by`` is ``{kind, label, owner?, agent_kind?}``. Never an email, an
 #: agent or seat id, a claim token or an enrolment code.
-HOLDER_KEYS = ("assignee", "held_by")
-HELD_BY_KEYS = ("kind", "label", "owner", "agent_kind")
+HOLDER_KEYS = ("assignee", "held_by", "asked_by")
+#: ``model`` and ``harness`` (GRPH-3441) are the agent's declared ones, sent only behind the
+#: ``triage_facts`` gate and only when declared: never the vendor, never an empty value.
+HELD_BY_KEYS = ("kind", "label", "owner", "agent_kind", "model", "harness")
 
 # Comments have no answer and waits do. Both types carry the same four keys
 # so a new column on either model is still an edit to this tuple.
@@ -320,11 +322,12 @@ class _Bulk:
         # GRPH-3442: the `triage` facts, read once for this build and only behind the
         # `triage_facts` gate at the `full` level. Never on a digest.
         self.triage: dict[str, dict] = {}
-        self.triage_on = triage_facts_sent(db, project_id)
-        if self.triage_on and items:
+        self.triage_sent = triage_facts_sent(db, project_id)
+        if self.triage_sent and items:
             from app.services import triage as triage_svc
 
             self.triage = triage_svc.sync_facts(db, project_id, items, self.events)
+        self.triage_on = self.holders_on and triage_facts_allowed(db, project_id)
         self.share_details = details_shared(db, project_id)
         self.agent_hosts: tuple[str, ...] = (
             () if self.share_details else agent_hosts(db, project_id))
@@ -443,7 +446,7 @@ def _item_body(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
     body = allow(source, "item")
     if bulk.holders_on if bulk is not None else holders_allowed(db, item.project_id):
         body.update(holders(db, item, bulk))
-    if bulk is not None and bulk.triage_on and item.id in bulk.triage:
+    if bulk is not None and bulk.triage_sent and item.id in bulk.triage:
         facts = dict(bulk.triage[item.id])
         if "since" in facts:
             facts["since"] = _iso(facts["since"])
@@ -496,6 +499,21 @@ def short_agent_label(label: str, hosts: "tuple[str, ...] | list[str]" = ()) -> 
     for host in sorted({h for h in hosts if h}, key=lambda h: (-len(h), h)):
         text = text.replace(host, " ")
     return " ".join(text.split()) or "agent"
+
+
+def triage_facts_allowed(db: Session, project_id: str | None) -> bool:
+    """Has the console stored a report naming ``triage_facts`` for this project?"""
+    from app.models import SyncProject
+    from app.services import project_sync_lifecycle
+
+    if not project_id:
+        return False
+    return project_sync_lifecycle.triage_facts_on(db, db.get(SyncProject, project_id))
+
+
+def _declared(caps: object, key: str) -> str:
+    value = caps.get(key) if isinstance(caps, dict) else None
+    return value.strip() if isinstance(value, str) else ""
 
 
 def holders_allowed(db: Session, project_id: str | None) -> bool:
@@ -552,6 +570,9 @@ def holders(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
         out["assignee"] = _person(db, assignee, item.project_id, bulk)
     holder = (item.claimed_by or "").strip()
     if not holder:
+        asked = _asked_by(db, item, bulk)
+        if asked is not None:
+            out["asked_by"] = asked
         return out
     agent = bulk.agents.get(holder) if bulk is not None else db.get(Agent, holder)
     if agent is not None:
@@ -575,7 +596,15 @@ def holders(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
             agent.capabilities, dict) else None
         if isinstance(vendor, str) and vendor.strip():
             held["agent_kind"] = vendor.strip()
+        if bulk.triage_on if bulk is not None else triage_facts_allowed(db, item.project_id):
+            for key in ("model", "harness"):
+                value = _declared(agent.capabilities, key)
+                if value:
+                    held[key] = _short(value)
         out["held_by"] = held
+        asked = _asked_by(db, item, bulk)
+        if asked is not None:
+            out["asked_by"] = asked
         return out
     person = people.get(holder)
     if person is not None:
@@ -585,6 +614,47 @@ def holders(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
         # A lease under a name this box cannot place (a key name, a removed agent). The
         # string itself may be a seat or key id, so only the fact of the hold goes out.
         out["held_by"] = {"kind": "agent", "label": "agent"}
+    asked = _asked_by(db, item, bulk)
+    if asked is not None:
+        out["asked_by"] = asked
+    return out
+
+
+def _short(value: str) -> str:
+    return short_agent_label(value)
+
+
+def _asked_by(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict | None:
+    """``{kind, label, model?, harness?}`` for the agent that asked an open question, from
+    what was stored when it asked (``decision.asked_by``, ``asker_model``, ``asker_harness``).
+    The asker's current model is never looked up. Nothing of the agent's id goes out: the
+    label is ``agent`` unless the agent row still exists with a plain label."""
+    from app.models import Agent
+    from app.services import waits as waits_svc
+
+    if not (bulk.triage_on if bulk is not None else triage_facts_allowed(db, item.project_id)):
+        return None
+    decision = item.decision if isinstance(item.decision, dict) else {}
+    if (not decision or decision.get("answer") or item.status == "done"
+            or not waits_svc.is_decision_wait(item)):
+        return None
+    asker = str(decision.get("asked_by") or "").strip()
+    model = str(decision.get("asker_model") or "").strip()
+    harness = str(decision.get("asker_harness") or "").strip()
+    if not (asker or model or harness):
+        return None
+    label = "agent"
+    row = db.get(Agent, asker) if asker else None
+    if row is not None:
+        text = (row.label or "").strip()
+        if text and not _looks_email(text) and asker not in text:
+            label = short_agent_label(text, bulk.agent_hosts if bulk is not None
+                                      else agent_hosts(db, item.project_id))
+    out: dict = {"kind": "agent", "label": label}
+    if model:
+        out["model"] = _short(model)
+    if harness:
+        out["harness"] = _short(harness)
     return out
 
 
