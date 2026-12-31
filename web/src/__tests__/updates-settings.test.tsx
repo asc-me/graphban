@@ -1150,4 +1150,12 @@ describe("parseCall title colon", () => {
   it("leaves a trailing bracketed task number as it was", () => {
     expect(parseCall("- Do the thing (GRPH-1)").title).toBe("Do the thing");
   });
+  it("does not eat a later id that starts with the leading id", () => {
+    const a = parseCall("- GRPH-35: follow up on GRPH-3501");
+    expect(a.tickets).toEqual(["GRPH-35", "GRPH-3501"]);
+    expect(a.title).toBe("follow up on");
+    const b = parseCall("- #1 [feature] GRPH-1: Fix GRPH-12 too");
+    expect(b.tickets).toEqual(["GRPH-1", "GRPH-12"]);
+    expect(b.title).toBe("Fix too");
+  });
 });
