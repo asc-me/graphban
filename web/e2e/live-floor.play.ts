@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 
 import { expect } from "@playwright/test";
 
-import { fetchHeaders, test } from "./harness-test";
+import { test } from "./harness-test";
+import { fetchHeaders } from "./harness-test";
 import { screenshotTargets, shoot } from "./live-floor/shoot";
 import { LAYOUT_ORIGIN } from "./ports";
 
