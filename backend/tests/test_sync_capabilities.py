@@ -218,7 +218,7 @@ def test_poll_to_a_different_console_forgets_both(db, monkeypatch):
 
 
 def test_poll_to_the_same_console_keeps_both(db, monkeypatch):
-    box = _box(db, monkeypatch, "triage_facts", "detail_sharing")
+    box = _box(db, monkeypatch, "triage_facts", "detail_sharing", "scan_secrets")
     box.tail()
     sends = box.mapping().reported_sends
     sharing = box.mapping().reported_detail_sharing
@@ -228,6 +228,7 @@ def test_poll_to_the_same_console_keeps_both(db, monkeypatch):
     assert link_device.poll(db)["status"] == "approved"
     db.expire_all()
     assert box_push.group_capabilities(db) == (True, True)
+    assert box_push.scan_categories_seen(db) == {"secrets"}
     mapping = box.mapping()
     assert mapping.reported_sends == sends
     assert mapping.reported_detail_sharing == sharing

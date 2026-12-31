@@ -851,9 +851,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "report_utilization",
         "description": (
-            "Planner's wave-end report for org utilization (PRD-62 S5): waves that ended "
-            "on `capacity`, or items deferred to a vendor reset. Counts are summed into the "
-            "last full week on the Harness capacity rollup; unreported stays null, never 0."
+            "Planner's wave-end report (PRD-62 S5): waves that ended "
+            "on `capacity`, or items deferred to a vendor reset. Counts are summed into "
+            "the last full week; unreported stays null, never 0. "
+            "A PRD-limited key must pass `wave`."
         ),
         "inputSchema": {
             "type": "object",
@@ -861,6 +862,7 @@ TOOLS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "enum": list(headroom_svc.UTILIZATION_KINDS)},
                 "count": {"type": "integer"},
                 "agent_id": {"type": "string"},
+                "wave": {"type": "string"},
                 "project_id": {"type": "string"},
             },
             "required": ["kind", "count"],

@@ -468,8 +468,12 @@ def _capacity_detail(wave: Wave, last: str, configured: list[str] | None = None)
     return f"no entitlement with headroom is left (exhausted: {names}).{left} {last}"
 
 
-def _report_capacity_utilization(planner: Graphban, wave: Wave) -> None:
-    """Best-effort planner report when a wave ends on `capacity` (GRPH-1480)."""
+def _report_capacity_utilization(planner: Graphban, wave: Wave, wave_name: str) -> None:
+    """Best-effort planner report when a wave ends on `capacity` (GRPH-1480).
+
+    `wave_name` is this drain's wave. A PRD-limited key is refused a report that
+    names none, and the counts are then lost (GRPH-3535).
+    """
     if wave.ledger_off:
         return
     agent_id = getattr(wave, "planner_agent_id", None)
@@ -478,10 +482,10 @@ def _report_capacity_utilization(planner: Graphban, wave: Wave) -> None:
     deferred = list(getattr(wave, "deferred_to_reset", None) or [])
     try:
         planner.call("report_utilization", kind="wave_ended_capacity", count=1,
-                     agent_id=agent_id)
+                     agent_id=agent_id, wave=wave_name)
         if deferred:
             planner.call("report_utilization", kind="item_deferred_reset",
-                         count=len(deferred), agent_id=agent_id)
+                         count=len(deferred), agent_id=agent_id, wave=wave_name)
     except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
         observe.emit("utilization_off", detail=str(exc))
 
