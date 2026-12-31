@@ -201,6 +201,23 @@ prints it under the service line:
 "stalled (held)" is a drain stall. The existing `stalled (...)` service line is the
 `loop_silent` check (a supervisor that stopped writing) and keeps its own wording.
 
+### A migration number taken on main (GRPH-3528)
+
+CI tests a PR merged with main, so once main takes the migration number a PR in review uses,
+its backend jobs fail on two Alembic heads. On each pass the drain renumbers such a branch
+and pushes it, whether or not CI has failed yet.
+
+- One PR per main head has the turn: one that already chains off the head, else the first
+  clashing one in review order. The others are not renumbered, reviewed or sent back, and
+  each is reported as `waiting for the migration turn`, naming the PR that has it.
+- A signed-off PR keeps the turn until it merges. The turn passes on when that item is sent
+  back or blocked, or its PR is closed.
+- A red run counts as the clash only when every failed job's log names the two heads and no
+  other test failed. Any other failure sends the item back as usual.
+- A branch with a live builder or reviewer is not rewritten.
+- A renumber that cannot be done (a migration that imports another, or an edit of an
+  existing one) sends the item back to its builder with that reason.
+
 ### The drain record (GRPH-P122)
 
 A drain is also a ledger record: one per repo, covering any number of PRDs and lines. A

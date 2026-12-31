@@ -12,6 +12,7 @@ import subprocess
 import json
 import math
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 from . import deps
@@ -1711,6 +1712,187 @@ def _release_if_ci_will_not_run(
         planner, item, at, reason, agent_id, logged, event="review_ci_never_ran")
 
 
+#: What a job log says when the merged tree has two migration heads (GRPH-3528).
+_CLASH_LOG = re.compile(r"Multiple head revisions are present|Multiple heads are present"
+                        r"|MultipleHeads|single_head")
+#: A pytest outcome line two migration heads explain. `Mul` is a summary cut to width.
+_CLASH_LINE = re.compile(r"Multiple head|MultipleHeads|CommandError: Mul|single_head")
+
+#: In every wait line for a row behind another's renumber. Old ones are dropped each pass.
+MIGRATION_WAIT = "waiting for the migration turn"
+
+
+@dataclass
+class MigrationTurns:
+    """What one pass decided about review rows that add migrations (GRPH-3528).
+
+    `held` rows are not staffed, read for CI or sent back on this pass. `poll` names those
+    whose new head CI has not answered for. `base` and `item` outlive the pass: the item
+    renumbered onto (or already fitting) that main head, which keeps the turn after it is
+    signed off and until it merges.
+    """
+
+    base: str = ""
+    item: str = ""
+    held: list[dict] = field(default_factory=list)
+    waits: list[str] = field(default_factory=list)
+    poll: list[str] = field(default_factory=list)
+
+
+def _remote_heads(repo: Path, remote: str) -> dict[str, str]:
+    """`{branch: sha}` on `remote`, or {} when it did not answer."""
+    proc = wt_mod._bounded_git(["git", "ls-remote", "--heads", remote], repo)
+    if proc.returncode != 0:
+        return {}
+    heads: dict[str, str] = {}
+    for line in (proc.stdout or "").splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref.startswith("refs/heads/"):
+            heads[ref[len("refs/heads/"):]] = sha
+    return heads
+
+
+def _versions_of(repo: Path, remote: str, branch: str, sha: str) -> dict[str, str] | None:
+    """The migrations at `sha`, fetching `branch` when the commit is not here yet."""
+    from . import migration_renumber
+    files = migration_renumber.versions_at(repo, sha)
+    if files is None:
+        wt_mod._bounded_git(["git", "fetch", "--no-tags", remote, f"refs/heads/{branch}"], repo)
+        files = migration_renumber.versions_at(repo, sha)
+    return files
+
+
+def _turn_lapsed(planner, repo: Path, item: str, row: dict | None) -> bool:
+    """Whether the item holding the turn was sent back, closed or blocked."""
+    from . import propose
+    from .until_review import review_needs_person
+    if row is None:
+        try:
+            row = planner.call("get_item_details", id=item)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            return False
+        if not isinstance(row, dict):
+            return False
+        # `done` is signed off and not merged yet: main has not moved, so it keeps the turn.
+        if str(row.get("status") or "") not in ("review", "done"):
+            return True
+    if row.get("blocker") or review_needs_person(row):
+        return True
+    url = _recorded_pr_url(row)
+    if url:
+        try:
+            pr, _err = propose.view(repo, url)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pr = None
+        if isinstance(pr, dict) and str(pr.get("state") or "").upper() == "CLOSED":
+            return True
+    return False
+
+
+def migration_turns(planner, repo: Path, base: str, remote: str, rows: list[dict], *,
+                    turns: MigrationTurns, live: list, under_review: set[str],
+                    review_spawn_open: bool, stopped, logged: set,
+                    agent_id: str = "") -> MigrationTurns:
+    """Renumber at most one review branch onto main's current migration head (GRPH-3528).
+
+    CI tests a PR merged with main, so a taken migration number turns it red before it can
+    be signed off, and the merger's renumber is never reached. `rows` are in the drain's
+    review order. A row already fitting main's head has the turn; else the first clashing
+    one is renumbered. The other clashing rows wait until main's head moves. A row with a
+    live builder or reviewer is never rewritten, and a red run with any other failure is
+    left to the ordinary send-back.
+    """
+    from . import migration_renumber
+    from .until_review import _live_on, review_held
+    turns.held, turns.waits, turns.poll = [], [], []
+    if not rows or not remote or not base.startswith(remote + "/") or not Path(repo).is_dir():
+        return turns
+    heads = _remote_heads(repo, remote)
+    main = base[len(remote) + 1:]
+    base_sha = heads.get(main, "")
+    if not base_sha:
+        return turns
+    base_files = _versions_of(repo, remote, main, base_sha)
+    if base_files is None:
+        return turns
+    if turns.base != base_sha:
+        turns.base, turns.item = base_sha, ""
+    by_id = {str(r.get("id") or ""): r for r in rows}
+    if turns.item and _turn_lapsed(planner, repo, turns.item, by_id.get(turns.item)):
+        turns.item = ""
+
+    fits: list[str] = []
+    clashing: list[tuple[dict, str, str, str, object]] = []
+    for row in rows:
+        item = str(row.get("id") or "")
+        branch, _ = review_ci_branch(repo, row, logged)
+        sha = heads.get(branch, "")
+        if not item or not sha or item in stopped:
+            continue
+        files = _versions_of(repo, remote, branch, sha)
+        if files is None:
+            continue
+        where, planned = migration_renumber.standing(base_files, files)
+        if where in ("none", "unknown") or _turn_lapsed(planner, repo, item, row):
+            continue
+        state, at, _job = ci_verdict(repo, branch)
+        if where == "fits":
+            fits.append(item)
+            if state == "red" and at and at != sha:
+                # The red is on the head before the renumber. CI has not answered for this one.
+                turns.held.append(row)
+                turns.poll.append(item)
+            continue
+        if state == "red" and at == sha and not _red_jobs_matching(
+                repo, branch, _CLASH_LOG, stderr_ok=False, skip=_GATE_LINE,
+                tolerate=_CLASH_LINE):
+            continue
+        clashing.append((row, item, branch, sha, planned))
+
+    if not turns.item and fits:
+        turns.item = fits[0]
+    for row, item, branch, sha, planned in clashing:
+        busy = (review_spawn_open or review_held(row) or item in under_review
+                or _live_on(live, item, branch))
+        refused = bool(getattr(planned, "refused", ""))
+        holder = turns.item if turns.item != item else ""
+        if holder and not refused:
+            url = _recorded_pr_url(by_id.get(holder) or {})
+            named = f"{holder} ({url})" if url else holder
+            line = f"{item}: {MIGRATION_WAIT}; {named} has it"
+            turns.waits.append(line)
+            turns.held.append(row)
+            key = ("migration_turn_wait", item, f"{holder}@{base_sha}")
+            if key not in logged:
+                logged.add(key)
+                observe.emit("review_migration_waits", item=item, commit=sha, detail=line)
+            continue
+        if busy:
+            # Not rewritten under somebody. It keeps its place in the order.
+            turns.item = turns.item or ("" if refused else item)
+            turns.held.append(row)
+            continue
+        attempt = migration_renumber.renumber_for_merge(Path(repo), base_sha, sha, branch)
+        if attempt.action == "refused":
+            if _bounce_review(planner, item, sha, attempt.reason, agent_id, logged,
+                              event="review_migration_refused"):
+                turns.held.append(row)
+                if turns.item == item:
+                    turns.item = ""
+            continue
+        if attempt.action == "none":
+            continue
+        turns.item = item
+        turns.held.append(row)
+        turns.poll.append(item)
+        if attempt.action == "pushed":
+            observe.emit("review_migration_renumbered", item=item, commit=attempt.sha,
+                         detail=f"{item}: migration renumbered onto {base_sha[:12]}")
+        else:
+            observe.emit("review_migration_held", item=item, commit=sha, detail=attempt.reason)
+    return turns
+
+
 def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                  planner: Graphban | None = None,
                  agent_id: str = "",
@@ -1958,11 +2140,13 @@ def check_name(check: dict) -> str:
 def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
                        stderr_ok: bool = True, logs: dict | None = None,
                        names: dict | None = None,
-                       skip: re.Pattern | None = None) -> list[str]:
+                       skip: re.Pattern | None = None,
+                       tolerate: re.Pattern | None = None) -> list[str]:
     """Job ids of the failed checks when EVERY one matches `pattern`, else [].
 
     `stderr_ok` lets a failed log read match on gh's own error. `logs` caches reads by job id.
     A job whose log matches `skip` and names no failed test is left out and decides nothing.
+    A failed pytest line matching `tolerate` does not count as a failed test (GRPH-3528).
     """
     from . import propose
     logs = {} if logs is None else logs
@@ -1994,7 +2178,7 @@ def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
                 return []
         else:
             log = _ANSI.sub("", got.stdout or "")
-            if _failed_tests_from_log(log):
+            if _other_failures(log, tolerate):
                 return []
             if skip is not None and skip.search(log):
                 continue
@@ -2004,6 +2188,16 @@ def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
         if names is not None:
             names[m.group(1)] = check_name(check)
     return jobs
+
+
+def _other_failures(log: str, tolerate: re.Pattern | None) -> bool:
+    """Whether `log` names a failed test that `tolerate` does not explain."""
+    if tolerate is None:
+        return bool(_failed_tests_from_log(log))
+    lines = log.replace("\r", "").splitlines()
+    if any((m := _FAILED_LINE.match(line)) and not tolerate.search(m.group(1)) for line in lines):
+        return True
+    return bool(_vitest_and_tsc_from_log([_LOG_STAMP.sub("", line) for line in lines], 1))
 
 
 def _take_attestation_failure(planner: Graphban, repo: Path, branch: str, item: str, head: str,

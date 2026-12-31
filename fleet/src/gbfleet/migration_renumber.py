@@ -168,6 +168,24 @@ def plan(base_files: dict[str, str], head_files: dict[str, str]) -> Plan | None:
     return Plan(rewrites=tuple(built))
 
 
+def standing(base_files: dict[str, str], head_files: dict[str, str]) -> tuple[str, Plan | None]:
+    """Where a branch's new migrations stand against the base (GRPH-3528).
+
+    ``("none", None)``: it adds no migration. ``("fits", None)``: they chain off the base's
+    single head. ``("clashes", plan)``: ``renumber_for_merge`` would rewrite or refuse.
+    ``("unknown", None)``: anything else; the single-head check at merge stands.
+    """
+    added = {p: s for p, s in head_files.items() if p not in base_files}
+    if not added:
+        return "none", None
+    planned = plan(base_files, head_files)
+    if planned is not None:
+        return "clashes", planned
+    if len(heads_of(base_files)) == 1 and len(heads_of({**base_files, **added})) == 1:
+        return "fits", None
+    return "unknown", None
+
+
 def renumber_for_merge(repo: Path, base_rev: str, head_sha: str, branch: str) -> Attempt:
     """Rewrite ``branch`` so its new migrations chain off ``base_rev``, and push that commit.
 
