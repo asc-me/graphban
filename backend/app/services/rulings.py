@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Agent, ApiKey, Item, Project, Ruling
-from app.services import arbiter_config
+from app.services import arbiter_config, arbiter_starts
 from app.services import waits as waits_svc
 
 KINDS = ("recommend", "decline")
@@ -474,6 +474,8 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
     if wd.pop("arbiter_working", None) is not None:
         wait.decision = wd
         flag_modified(wait, "decision")
+    # GRPH-3425. The recommendation closes the start it came from.
+    arbiter_starts.close(db, wait.id, version, ending="recommended")
     db.commit()
     return {"wait": wait.key, "ruling": to_dict(row, version), "rulings": for_item(db, wait)}
 
@@ -587,7 +589,11 @@ def wanted(db: Session, project_id: str) -> list[dict]:
     failed to start.
 
     A question not handed yet is never here: the answering child looks for a source first, and
-    the arbiter is started only for what that left to a person."""
+    the arbiter is started only for what that left to a person. A question whose current version
+    already has a start with no ending is not here either (GRPH-3425); starts that have run
+    past their limit are given up first."""
+    arbiter_starts.settle(db, project_id=project_id)
+    running = arbiter_starts.open_question_ids(db, project_id)
     rows = db.scalars(select(Item).where(Item.project_id == project_id,
                                          Item.decision.is_not(None),
                                          Item.status != "done")).all()
@@ -597,6 +603,8 @@ def wanted(db: Session, project_id: str) -> list[dict]:
         if not waits_svc.is_decision_wait(item) or d.get("answer") or not d.get("needs_person_at"):
             continue
         version = question_version(item)
+        if item.id in running and arbiter_starts.open_start(db, item.id, version) is not None:
+            continue
         tries = _tries(item, version)
         if len(tries) >= MAX_TRIES or _has_ruling(db, item, version) or _outside_work(db, item):
             continue
@@ -643,7 +651,7 @@ def _try_owns_ruling(db: Session, wait: Item, row: Ruling, agent_id: str, seat: 
 
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
                detail: str = "", question_version: str = "", harness: str = "",
-               agent_id: str = "", seat: str = "") -> dict:
+               agent_id: str = "", seat: str = "", _gave_up: bool = False) -> dict:
     """Record one arbiter child on the question it ran for: its model and harness, the asker's
     model and harness beside them, and how it ended. The last try on a version that left no
     recommendation, and one that never started, also record `decision.arbiter_left_to_person`
@@ -679,7 +687,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     from app.models import utcnow
 
     ended = (ended or "").strip().lower()
-    if ended != START_EVENT and ended not in TRY_ENDINGS:
+    if ended != START_EVENT and ended not in TRY_ENDINGS and not _gave_up:
         raise ArbiterTryRefused(f"`ended` is one of {', '.join(TRY_ENDINGS)} or {START_EVENT!r}")
     try:
         found = waits_svc._get(db, wait_ref)
@@ -717,8 +725,18 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                 d["arbiter_working"] = {**working, "seat": seat}
                 wait.decision = d
                 flag_modified(wait, "decision")
+            arbiter_starts.note_launch(db, wait.id, version, seat, model=model, harness=detail)
             db.commit()
             return {"wait": wait.key, "try": None, "working": working, "left_to_person": None}
+        # GRPH-3425. The ending closes the start it names. One that arrives after its start
+        # was given up adds no second try and closes nothing else.
+        closed = arbiter_starts.close(db, wait.id, version, seat=seat, ending=ended,
+                                      gave_up=_gave_up)
+        if closed == "late":
+            db.commit()
+            left = _decision(wait).get("arbiter_left_to_person") or {}
+            return {"wait": wait.key, "try": None, "late": True,
+                    "left_to_person": left if left.get("question_version") == version else None}
         recommended = _has_ruling(db, wait, version)
         if ended == "exited":
             ended = "recommended" if recommended else "no_recommendation"

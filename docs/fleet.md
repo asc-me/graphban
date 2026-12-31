@@ -513,6 +513,19 @@ current version. The child follows the `graphban-arbiter` skill and calls `recom
 once: it only recommends, and the person decides on the Triage page
 ([triage.md](triage.md)). `--project` is required.
 
+- **One start per question (GRPH-3425).** Minting an arbiter's key (`POST /api/fleet/keys` with
+  `arbiter_seat` and `question`; optional `machine`, `model`, `harness`) records the start in
+  the same transaction, in `arbiter_starts`. A question version has at most one start with no
+  ending, enforced by the database: of two callers asking at the same moment one gets the key
+  and the other a **409** (`arbiter.one_start_per_question`). A start asked for after the
+  arbiter was turned off, for the project or the server it follows, is a 409 too
+  (`arbiter.turned_off`) and mints no key. It is a 409 and never a 403 because an installed
+  watcher treats a 403 as final and leaves the question to the person; on a 409 it retires the
+  seat and looks again next cycle. Neither refusal costs a try. A recommendation or an ending
+  closes the start. A start with no ending 20 minutes after it began is given up, counts as one
+  of the question's two tries and is settled when the wanted list is read, a start is asked
+  for or an ending is reported; an ending that arrives after that adds no second try and closes
+  no newer start. A question with a running start is not in the wanted list.
 - Nothing starts while the project's arbiter switch is off. Off is the default; a signed-in
   project owner or admin turns it on from the Triage page, and an API key cannot.
 - The answering child (`--on wait-decision`) still looks for a source first, and the person is

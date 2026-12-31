@@ -871,7 +871,7 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
     ("POST", "/fleet/keys"): PrdKeyRoute(
         ids={"body:project_id": "project", "body:review_seat": "seat_id",
              "body:item": "item", "body:arbiter_seat": "seat_id", "body:question": "item"},
-        plain=_fields("body", "role also[] wave label")),
+        plain=_fields("body", "role also[] wave label machine model harness")),
     ("POST", "/fleet/merger-lease"): PrdKeyRoute(
         ids=_DRAIN_HOST_IDS, plain=_fields("body", "agent_id release"),
         needs=("body:drain", "body:scope")),

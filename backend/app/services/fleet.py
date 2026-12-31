@@ -7654,7 +7654,8 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    wave: str, label: str = "", also: Sequence[str] = (),
                    session_id: str | None = None, asking_key=None,
                    review_seat: str = "", review_item: str = "",
-                   arbiter_seat: str = "", question: str = "") -> tuple:
+                   arbiter_seat: str = "", question: str = "", machine: str = "",
+                   model: str = "", harness: str = "") -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `session_id` is the signed-in session that asked and becomes the key's owner.
@@ -7756,6 +7757,14 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
         _check_fleet_mint_within(asking_key, wanted, scopes)
     else:
         owner_kind, owner_id = ("session" if session_id else None), session_id
+    if arbiter is not None:
+        # GRPH-3425. The start is recorded in this transaction, before the key exists: refused
+        # with a 409 (turned off, or one already running) it leaves no key and costs no try.
+        from app.models import Project
+        from app.services import arbiter_starts
+
+        arbiter_starts.begin(db, project=db.get(Project, project_id), question=bound_question,
+                             seat_id=arbiter.id, machine=machine, model=model, harness=harness)
     row, plaintext = generate_api_key(
         db, user_id, label or f"fleet {'+'.join(dict.fromkeys(wanted))}", scopes, project_id,
         FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet", commit=False,

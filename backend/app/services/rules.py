@@ -476,6 +476,20 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "request_review (or that is one): that question goes to a person (GRPH-3109).",
          "enforced", _src("app/services/fleet.py", "_arbiter_binding"), "code",
          risk="standard"),
+    Rule("arbiter.one_start_per_question", "build",
+         "One arbiter runs on a question version at a time",
+         "Minting an arbiter key records its start, and a question version with a start that "
+         "has no ending refuses another with a 409, never a 403, so a watcher retires the seat "
+         "and looks again; no try is used. A start with no ending after 20 minutes is given up "
+         "and counts as one try (GRPH-3425).",
+         "enforced", _src("app/services/arbiter_starts.py", "begin"), "code",
+         risk="standard"),
+    Rule("arbiter.turned_off", "build",
+         "No arbiter starts once it is turned off",
+         "A start asked for after the arbiter was turned off, for the project or the server it "
+         "follows, is refused with a 409 and no key is minted; no try is used (GRPH-3425).",
+         "enforced", _src("app/services/arbiter_starts.py", "begin"), "code",
+         risk="standard"),
     Rule("project.arbiter_person_only", "build",
          "The arbiter is turned on by a signed-in project owner or admin",
          "A project's arbiter switch is off until a signed-in owner or admin turns it on "

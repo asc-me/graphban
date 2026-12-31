@@ -6210,6 +6210,35 @@ class ArbiterSetting(Base):
                                              nullable=False)
 
 
+class ArbiterStart(Base):
+    """One arbiter start on one question version (GRPH-3425, P163).
+
+    Written in the transaction that mints the arbiter's key, before the child runs. `open_slot`
+    is `"<question id>:<version>"` while the start has no ending and NULL after, under a unique
+    index, so the database allows one open start per question version. `ending` is how it
+    ended: `recommended`, a watcher ending (`exited`, `timed_out`, `failed_to_start`) or
+    `gave_up` (no ending 20 minutes after it began)."""
+
+    __tablename__ = "arbiter_starts"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    question_id: Mapped[str] = mapped_column(
+        String, ForeignKey("items.id", ondelete="CASCADE"), index=True, nullable=False)
+    question_version: Mapped[str] = mapped_column(String, nullable=False)
+    seat_id: Mapped[str] = mapped_column(String, nullable=False, default="")
+    machine: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    model: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    harness: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ending: Mapped[str | None] = mapped_column(String, nullable=True)
+    open_slot: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+
+
 class InstallationCatalog(Base):
     """What this box knows about the org's installations catalog (GRPH-2846, GRPH-P136).
 
