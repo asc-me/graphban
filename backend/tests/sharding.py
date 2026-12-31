@@ -326,6 +326,12 @@ measured in the 2026-12-11 refresh.
 - `tests/test_stack_publish.py`: 8.212/7.992/8.468s, scaled 6.486/6.312/6.740, median 6.49.
 - `tests/test_one_item_per_branch.py`: 3.376/3.322/3.627s, scaled 2.667/2.624/2.887, median 2.67.
 - `tests/test_sync_credential.py`: 0.948/0.915/0.991s, scaled 0.749/0.723/0.789, median 0.75.
+On 2026-12-30 (GRPH-3483) the 24 files with no entry, and the two sitting at the median
+(`tests/test_tls_ca.py`, `tests/test_watcher_opt_in_on_approval.py`), were put on that same
+scale. Three serial Postgres 16 passes of those 26 plus the 34 reference files in the
+1.2-3.0 band nearest 1.88s (committed sum 63.35), 622 passed each pass. The references ran
+at 0.7039x, 0.7478x and 0.7347x, so each pass was divided by its ratio and the median of the
+three committed.
 """
 from __future__ import annotations
 

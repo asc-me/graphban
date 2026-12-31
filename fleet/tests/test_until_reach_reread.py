@@ -49,7 +49,7 @@ class _Planner:
             item = kw["id"]
             self.delegate_calls.append(item)
             desc = str(self.details[item].get("description") or "")
-            if OLD in desc:
+            if OLD in desc and not self.details[item].get("reach_ack"):
                 raise ToolFailed("delegate", "refused", _reach_refusal(item, desc.splitlines()[0]))
             return {"enrolment_code": f"WORKER-{item}", "bound_only": True}
         if tool == "update_item":
@@ -161,3 +161,18 @@ def test_the_drains_own_note_is_not_read_as_an_edit(tmp_path: Path):
     assert planner.details["GBC-398"].get("evidence"), "note written"
     _pass(planner, delegated, refused_text, tmp_path)
     assert planner.delegate_calls == ["GBC-398"]
+
+
+def test_an_acknowledged_item_is_delegated_next_pass_without_a_text_edit(tmp_path: Path):
+    """GRPH-3484. `ack_reach` recorded after a refusal is seen by the same run.
+
+    Sabotage: drop `reach_ack` from `_refusal_print`; the second pass delegates nothing.
+    """
+    planner = _Planner({"GBC-398": _item("GBC-398", OLD, ["platform-command"])})
+    delegated: set[str] = set()
+    refused_text: dict[str, str] = {}
+    seed, _c, _f = _pass(planner, delegated, refused_text, tmp_path)
+    assert seed is None
+    planner.details["GBC-398"]["reach_ack"] = {"by": "GRPH-P1", "reason": "repo work"}
+    seed, code, _f = _pass(planner, delegated, refused_text, tmp_path)
+    assert seed == "GBC-398" and code == "WORKER-GBC-398"

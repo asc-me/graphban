@@ -606,7 +606,7 @@ function RulingCard({ r }: { r: TriageRuling }) {
       )}
       {r.preamble_version === 0 && (
         <p data-testid="ruling-no-preamble" className="mt-1 text-small text-muted">
-          {r.no_preamble || "The arbiter had no statement of what the app is for: this project has no preamble."}
+          {r.no_preamble || "This project has no stated purpose, so the recommendation wasn't checked against one."}
         </p>
       )}
       {!!r.standards?.length && (

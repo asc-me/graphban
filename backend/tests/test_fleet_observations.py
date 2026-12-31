@@ -1292,6 +1292,64 @@ def test_another_users_seat_is_an_unknown_seat_and_its_item_still_404s(client, a
     assert ok.status_code == 200, ok.text
 
 
+def test_a_key_made_for_another_project_gets_an_unknown_seat(client, auth, db):
+    """The person's grant is not the key's. One person, two projects: every key made for
+    the first project gets `unknown seat` for a seat in the second, exactly what an invented
+    code gets — not the seat's fragment, its minter or its project. A key of the seat's own
+    project is still told who minted it and which key to run on.
+
+    Sabotage: drop the `key_readable_ids` test in `check_seats` and the three keys of the
+    other project are told the seat's fragment and project.
+    """
+    theirs, their_hand, _planner = _project(client, auth)
+    their_setup, _ = _setup_key(client, auth, theirs)
+    minter, seat = _mint(client, their_setup, theirs)
+    code = seat["enrolment_code"]
+    fragment = _seats(client, their_setup, [code])["checked"][0]["seat"]
+    assert fragment
+
+    mine, _hand, my_wave = _project(client, auth)
+    assert mine != theirs
+    my_setup, _ = _setup_key(client, auth, mine)
+    read_only = client.post(
+        "/api/api-keys", headers=auth,
+        json={"name": "ro-mine", "project_id": mine, "scopes": ["read"]}).json()["plaintext"]
+    for key in (my_setup, my_wave, read_only):
+        got = _seats(client, key, [code])
+        invented = _seats(client, key, ["WORKER-NOSUCH"])
+        assert got == invented, got
+        assert got["checked"] == [
+            {"index": 0, "seat": "", "ok": False, "reason": "unknown seat"}]
+        assert theirs not in str(got) and minter["agent_id"] not in str(got)
+
+    # Same project, another key of the same person: still explained.
+    same = _seats(client, their_hand, [code])["checked"][0]
+    assert same["seat"] == fragment and same["minted_by"] == minter["agent_id"]
+    assert "run gbfleet on that key" in same["reason"]
+
+
+def test_a_supervising_key_without_the_write_scope_fails_the_seat_check(client, auth, db):
+    """The check answers whether this key can RECORD the seat. A key that minted the seat
+    but holds no `write` scope cannot — every observation it posts is the 404 a missing
+    item gets — so the check says so before a child spawns, and still names the seat."""
+    proj, _hand, _planner = _project(client, auth)
+    setup, setup_id = _setup_key(client, auth, proj)
+    minter, seat = _mint(client, setup, proj)
+    code = seat["enrolment_code"]
+    assert _seats(client, setup, [code])["ok"] is True
+
+    row = db.get(ApiKey, setup_id)
+    row.scopes = ["read"]
+    db.commit()
+
+    got = _seats(client, setup, [code])
+    assert got["ok"] is False
+    told = got["checked"][0]
+    assert told["seat"] and told["minted_by"] == minter["agent_id"]
+    assert "`write` scope" in told["reason"]
+    assert code not in str(got)
+
+
 def test_the_real_gbfleet_seat_check_reaches_the_route_and_reads_its_answer(client, auth, db):
     """The body `gbfleet` sends (`item_id=""`, `kind="seats"`) is one the route validates,
     and the answer is one it reads: the minter's key passes, another key of the same user

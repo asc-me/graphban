@@ -221,7 +221,7 @@ def test_an_api_key_cannot_turn_the_arbiter_on(client, auth, db):
         assert r.status_code == 403, r.text
         assert "project.arbiter_person_only" in r.text
     db.expire_all()
-    assert db.get(Project, "core").arbiter_on is False
+    assert db.get(Project, "core").arbiter_mode == "follow"
 
 
 def test_the_arbiter_is_off_until_an_owner_or_admin_turns_it_on(client, auth, db):
@@ -1702,6 +1702,7 @@ def test_only_the_authors_seat_fills_a_ruling_after_another_child_times_out(
     version = rulings.question_version(wait)
     seat_a, _, _ = child(wait)
     _start(client, headers, wait, seat=seat_a, version=version)
+    _give_up(db, seat_a)
     seat_b, key_b, b = child(wait)
     _start(client, headers, wait, seat=seat_b, version=version,
            model="sonnet", harness="codex")
@@ -1730,6 +1731,20 @@ def test_only_the_authors_seat_fills_a_ruling_after_another_child_times_out(
     after_b = end_and_read(seat_b, "exited", "sonnet", "codex")
     assert (after_b["model"], after_b["harness"], after_b["identity_note"]) == (
         "sonnet", "codex", "")
+
+
+def _give_up(db, seat):
+    """GRPH-3425: a second child on the same version starts only once the first start is over.
+    Age that start past its limit and settle, the way the next read of the wanted list would."""
+    from datetime import timedelta
+
+    from app.models import ArbiterStart, utcnow
+    from app.services import arbiter_starts
+
+    db.query(ArbiterStart).filter(ArbiterStart.seat_id == seat).update(
+        {"started_at": utcnow() - timedelta(minutes=21)})
+    db.commit()
+    arbiter_starts.settle(db, project_id="core")
 
 
 def _writing(client, akey, agent_id):
@@ -1831,6 +1846,7 @@ def test_a_restart_on_the_same_version_ignores_the_earlier_childs_writing(client
     _start(client, key, wait, seat=seat_a, version=version)
     _writing(client, key_a, a)
     assert _phases(client, auth, wkey, wait) == ("writing", "writing")
+    _give_up(db, seat_a)
     seat_b, key_b, b = child(wait)
     _start(client, key, wait, seat=seat_b, version=version)
     assert _phases(client, auth, wkey, wait) == ("looking", "looking")
@@ -1863,3 +1879,25 @@ def test_the_working_limit_is_the_watchers_arbiter_limit():
     from gbfleet import watcher
 
     assert rulings.WORKING_SECONDS == watcher.ARBITER_LIMIT
+
+
+def test_a_recommendation_refuses_a_source_from_another_project_and_an_answer_does_not(db):
+    """A recommendation citing a memory shard or decision in another or no project is refused, naming it; the question's own project is accepted."""
+    from app.models import Project
+
+    db.add(Project(id="other", name="other", tag="OTH"))
+    db.flush()
+    db.add(MemoryShard(id="m_far", project_id="other", text="elsewhere", status="published"))
+    db.add(MemoryShard(id="m_org", project_id=None, text="shared", status="published"))
+    db.commit()
+    own = _shard(db)
+    _, wait = _pair(db)
+    for ref in ("m_far", "m_org"):
+        with pytest.raises(rulings.SourceRefused, match=ref):
+            rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                              sources=[{"kind": "memory", "ref": ref, "quote": "q"}])
+    # An answer's source check is unchanged: it still resolves a shard from anywhere.
+    assert waits._resolve_source(db, {"kind": "memory", "ref": "m_far", "quote": "q"})["ref"] == "m_far"
+    r = rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                          sources=[{"kind": "memory", "ref": own, "quote": "q"}])["ruling"]
+    assert r["sources"][0]["ref"] == own

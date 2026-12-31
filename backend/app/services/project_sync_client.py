@@ -176,6 +176,7 @@ EFFECTIVE_SYNC_LEVELS = ("full", "summaries")
 
 
 def report_effective_sync(db: Session, *, cloud_project_id: str, effective_sync: str,
+                          sends: list[str] | None = None, detail_sharing: str | None = None,
                           transport: httpx.BaseTransport | None = None) -> SyncResult:
     """``POST /api/sync/project-sync`` ``{effective_sync}`` with ``X-Cloud-Project``.
 
@@ -184,8 +185,13 @@ def report_effective_sync(db: Session, *, cloud_project_id: str, effective_sync:
     """
     if effective_sync not in EFFECTIVE_SYNC_LEVELS:
         raise ValueError(f"effective_sync must be one of {', '.join(EFFECTIVE_SYNC_LEVELS)}")
+    body: dict = {"effective_sync": effective_sync}
+    if sends is not None:  # GRPH-3440: only once the capability each depends on was seen
+        body["sends"] = list(sends)
+    if detail_sharing is not None:
+        body["detail_sharing"] = detail_sharing
     result, resp = _call(db, "POST", "/api/sync/project-sync",
-                         json_body={"effective_sync": effective_sync},
+                         json_body=body,
                          extra_headers={"X-Cloud-Project": cloud_project_id},
                          transport=transport)
     if result is not None:

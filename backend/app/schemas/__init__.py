@@ -1461,6 +1461,15 @@ class SyncProjectState(BaseModel):
     # GRPH-2803: set when the console's rate limit has refused pushes 5 times in a row.
     held_by: str | None = None  # rate_limit
     rate_limit: dict | None = None  # {count, retry_after}
+    #: GRPH-3438: may this box share host names and recommendations for this project.
+    #: Read-only here; only a box admin changes it (``PUT /api/sync/projects/{id}``).
+    share_details: bool = False
+    #: GRPH-3448: what is sent (`full` only when this server and the console both chose
+    #: full sync). Null when the project has no mapping. The Settings row a non-admin
+    #: reads from this payload, because GET /api/sync/projects is admin-only.
+    effective_sync: str | None = None
+    #: Sharing is off here but the console last stored `on`: it has not confirmed deleting.
+    share_details_unconfirmed: bool = False
 
 
 class ProjectSyncIn(BaseModel):
@@ -1474,6 +1483,8 @@ class ProjectSyncIn(BaseModel):
     #: no other project's mapping, unlike ``PUT /api/sync/projects``.
     cloud_project_id: str | None = None
     cloud_project_tag: str = ""
+    #: Share host names, recommendations and arbiter status with the console (GRPH-3438).
+    share_details: bool | None = None
 
 
 class SyncBudgetIn(BaseModel):

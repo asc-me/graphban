@@ -120,6 +120,12 @@ def project_view(db: Session, project_id: str, *, backfill_now: dict | None = No
         "console_home": mapping.console_home if mapping is not None else None,
         "effective_sync": lifecycle.effective_sync(mapping) if mapping is not None else None,
         "reported_sync": mapping.reported_sync if mapping is not None else None,
+        "share_details": bool(mapping.share_details) if mapping is not None else False,
+        # GRPH-3448: sharing is off here but the console last stored `on`, so it has not
+        # confirmed deleting what it holds. A project that never shared reads False.
+        "share_details_unconfirmed": bool(
+            mapping is not None and not mapping.share_details
+            and mapping.reported_detail_sharing == "on"),
     }
 
 
@@ -190,6 +196,7 @@ def _point(db: Session, project_id: str, cloud_project_id: str, tag: str) -> Non
     row.last_push_at = row.last_push_result = row.last_push_reason = None
     # The console's choice and the level it stored belong to the old cloud project.
     row.console_sync = row.console_home = row.reported_sync = None
+    row.share_details = False  # an admin's yes was for the old console project (GRPH-3481)
     row.rate_limit_count, row.rate_limit_retry_after = 0, None
     db.commit()
 
@@ -197,7 +204,8 @@ def _point(db: Session, project_id: str, cloud_project_id: str, tag: str) -> Non
 def configure_project(db: Session, project_id: str, *, sync_level: str | None,
                       cloud_permission: str | None, create_in_org: bool,
                       purge: bool, user: User, cloud_project_id: str | None = None,
-                      cloud_project_tag: str = "", defer=None) -> dict:
+                      cloud_project_tag: str = "", defer=None,
+                      share_details: bool | None = None) -> dict:
     """Apply one project's level, create-in-org or cloud target, and permission.
 
     ``defer(fn, *args)`` schedules the outbox seed after the response (the
@@ -215,7 +223,8 @@ def configure_project(db: Session, project_id: str, *, sync_level: str | None,
     if db.get(Project, project_id) is None:
         raise LookupError(project_id)
     target = (cloud_project_id or "").strip()
-    if sync_level is None and cloud_permission is None and not create_in_org and not target:
+    if (sync_level is None and cloud_permission is None and not create_in_org and not target
+            and share_details is None):
         raise ValueError("nothing to change")
     if target and create_in_org:
         raise ValueError("cloud_project_id and create_in_org are exclusive")
@@ -254,6 +263,9 @@ def configure_project(db: Session, project_id: str, *, sync_level: str | None,
 
     if cloud_permission is not None:
         lifecycle.set_cloud_permission(db, project_id, cloud_permission, user=user)
+
+    if share_details is not None:
+        lifecycle.set_share_details(db, project_id, share_details, user=user)
 
     seeding = started is not None and bool(started.get("seeding"))
     db.commit()

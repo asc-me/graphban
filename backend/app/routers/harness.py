@@ -380,9 +380,16 @@ def set_telemetry_share(body: ShareIn, db: Session = Depends(get_db),
             "platform_cells": rows}
 
 
+def _require_harness_write(db: Session, key) -> None:
+    """Instance-wide jobs have no project argument. Require a key with write reach."""
+    if not authz.key_writable_ids(db, key):
+        raise HTTPException(404, "no such project with write access for this key")
+
+
 @router.post("/contribute")
 def contribute(db: Session = Depends(get_db), key=Depends(get_agent_key)):
     """Nightly self-hosted contribution. Posts D11 rollups over the sync credential."""
+    _require_harness_write(db, key)
     out = harness_svc.post_contributions(db)
     db.commit()
     return out
@@ -391,6 +398,7 @@ def contribute(db: Session = Depends(get_db), key=Depends(get_agent_key)):
 @router.post("/snapshot/fetch")
 def fetch_snapshot(db: Session = Depends(get_db), key=Depends(get_agent_key)):
     """Pull the hosted capability snapshot into capability_priors."""
+    _require_harness_write(db, key)
     out = harness_svc.fetch_snapshot(db)
     db.commit()
     return out
@@ -403,6 +411,7 @@ def roll_snapshot(db: Session = Depends(get_db), key=Depends(get_agent_key)):
 
     if not settings.hosted_mode:
         raise HTTPException(404, "the platform snapshot is a hosted-service feature")
+    _require_harness_write(db, key)
     harness_svc.platform_roll(db)
     out = harness_svc.publish_snapshot(db)
     db.commit()
@@ -434,7 +443,8 @@ def run_review_checks(project_id: str | None = None, db: Session = Depends(get_d
     pid = project_id or getattr(key, "project_id", None)
     if not pid:
         raise HTTPException(422, "name a project_id")
-    authz.require_writable(db, key.user_id, pid)
+    if pid not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "project not found")
     rows = harness_svc.check_reviews(db, pid)
     db.commit()
     return {"checks": rows}
@@ -451,6 +461,7 @@ def roll_platform(db: Session = Depends(get_db), key=Depends(get_agent_key)):
 
     if not settings.hosted_mode:
         raise HTTPException(404, "the platform average is a hosted-service feature")
+    _require_harness_write(db, key)
     rows = harness_svc.platform_roll(db)
     db.commit()
     return {"cells": rows}

@@ -19,6 +19,7 @@ MCP maps :class:`Forbidden` to an ``unauthorized`` tool error; REST uses
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import NoReturn
 
 from fastapi import HTTPException
@@ -126,6 +127,8 @@ def writable_project_ids(db: Session, user_id: str) -> list[str]:
 def key_readable_ids(db: Session, key: ApiKey) -> list[str]:
     """Projects this key may read: its scope project (if the owner can read it),
     else all projects the owner can read."""
+    if key.arbiter_watcher:
+        return []  # no project is not every project (GRPH-3426)
     readable = readable_project_ids(db, key.user_id)
     if key.project_id:
         return [key.project_id] if key.project_id in readable else []
@@ -135,8 +138,8 @@ def key_readable_ids(db: Session, key: ApiKey) -> list[str]:
 def key_writable_ids(db: Session, key: ApiKey) -> list[str]:
     """Projects this key may write: requires the 'write' scope on the key AND
     write access for the key's owner (a key never out-ranks its minter)."""
-    if "write" not in (key.scopes or []):
-        return []
+    if key.arbiter_watcher or "write" not in (key.scopes or []):
+        return []  # a watcher key writes to no project (GRPH-3426)
     writable = writable_project_ids(db, key.user_id)
     if key.project_id:
         return [key.project_id] if key.project_id in writable else []
@@ -288,6 +291,47 @@ def _through_reverse(db: Session, back, home: str, target: str, tool: str,
     )
 
 
+_LINK_HOME_TOOLS = LINKED_READ_TOOLS | LINKED_FILING_TOOLS | frozenset(
+    {"update_item", "update_prd"})
+
+
+def _org_holds_home(db: Session, key: ApiKey, home: str) -> bool:
+    """Whether the org that owns this key still holds `home` (`Project.org_id`)."""
+    if not key.owner_id:
+        return False
+    project = db.get(Project, home)
+    return project is not None and project.org_id == key.owner_id
+
+
+def _require_home_access(db: Session, key: ApiKey, home: str, target: str,
+                         tool: str) -> None:
+    """A link gives reach only while the key's owner still has access to `home`.
+
+    Session, person and unowned keys use the minter's membership: read needs
+    read access; filing or editing needs write access. An org-owned key uses
+    the organization's own hold on `home` (`project.org_id == key.owner_id`).
+    Checked at the time of the call. Access to the target is not checked here.
+    """
+    reading = tool in LINKED_READ_TOOLS
+    if key.owner_kind == "org":
+        if _org_holds_home(db, key, home):
+            return
+        raise Refused(
+            403,
+            f"a link from {home} to {target} is not used: the key's organization "
+            f"no longer holds {home}",
+            rule_id=LINK_REACH_RULE,
+        )
+    ok = (can_read if reading else can_write)(db, key.user_id, home)
+    if not ok:
+        raise Refused(
+            403,
+            f"a link from {home} to {target} is not used: the key's person no "
+            f"longer has {'read' if reading else 'write'} access to {home}",
+            rule_id=LINK_REACH_RULE,
+        )
+
+
 def through_link(db: Session, key: ApiKey, tool: str,
                  target_project_id: str | None, *,
                  kind: str | None = None) -> str | None:
@@ -313,8 +357,12 @@ def through_link(db: Session, key: ApiKey, tool: str,
     from app.services import project_links as project_links_svc
 
     row = project_links_svc.find(db, home, target)
+    back = None
     if row is None or row.removed_at is not None:
         back = project_links_svc.find(db, target, home)
+    if (row is not None or back is not None) and tool in _LINK_HOME_TOOLS:
+        _require_home_access(db, key, home, target, tool)
+    if row is None or row.removed_at is not None:
         if back is not None and (row is None or back.removed_at is None):
             return _through_reverse(db, back, home, target, tool, kind)
     if row is None:
@@ -689,6 +737,389 @@ PRD_KEY_RULE = "keys.prd_limited"
 PRD_KEY_CLAIM_TOOLS = frozenset({"claim_next", "claim_cluster", "next_cluster", "claim_review"})
 
 
+# A PRD-limited key is an allowlist, like the review-seat and arbiter keys: every tool that
+# writes is on exactly one of these two lists, and the test in test_prd_key_allowlist.py
+# fails for a new writing tool on neither. A read-only tool is not listed here.
+PRD_KEY_ALLOWED_WRITES = frozenset({
+    # Its own agent: register, heartbeat and the self-claim tools.
+    "register_agent", "heartbeat", "claim_next", "claim_cluster", "next_cluster",
+    "claim_review", "release_item",
+    # Build, review and finish its own PRD's items (the item bound is in PRD_KEY_ITEM_WRITES).
+    "update_item", "create_item", "bounce", "sign_off", "link_items", "unlink_items",
+    "link_code", "unlink_code",
+    # describe_code writes the project's code graph after a drain changes paths: the next
+    # child of this drain reads that record, so it is a record the drain needs.
+    "describe_code",
+    # The records its drain needs for them.
+    "delegate", "mint_enrolment", "add_to_drain", "remove_from_drain",
+    # add_memory writes a candidate shard the drain's next child searches; item_id, when
+    # sent, is bound in PRD_KEY_ITEM_WRITES. answer_wait and extract_lessons name an item.
+    "add_memory", "answer_wait", "report_entitlement_event",
+    "extract_lessons", "report_graphban_issue",
+    # Edits only its own PRD (PRD_KEY_PRD_EDITS).
+    "update_prd",
+    # Plan reads the tracker marks as writes.
+    "collision_clusters", "propose_allocation", "get_document", "get_design_set",
+    "search_docs",
+})
+PRD_KEY_REFUSED_WRITES = frozenset({
+    "create_project", "create_prd", "create_line", "close_prd", "decompose_prd",
+    "answer_grill", "request_rebaseline", "submit_verdict", "assign_role", "retire_wave",
+    "bench", "report_utilization", "set_entitlement", "put_preamble", "put_document",
+    "put_contract", "create_project_link", "remove_project_link", "request_prd_link",
+    "decide_prd_link", "propose_rule", "publish_memory", "reject_memory",
+    "review_recommendation", "recommend_ruling", "file_finding", "file_suggested_item",
+    "resolve_finding", "record_scan", "open_design", "put_canvas", "put_set_constraints",
+    "compile_prompts", "confirm_tier",
+    # A PRD drain does not file an outside-review item (request_review names no PRD) or
+    # post on a PRD-link thread (post_comment names a two-project link).
+    "request_review", "post_comment",
+})
+#: Tools that name a PRD to edit, and the arg naming it.
+PRD_KEY_PRD_EDITS: dict[str, str] = {"update_prd": "prd_id"}
+
+
+def require_prd_key_tool(db: Session, key: ApiKey, tool: str, writes: bool, args: dict) -> None:
+    """Refuse a PRD-limited key a writing tool that is not on its allowlist, by name."""
+    if not key.prd_id or not writes:
+        return
+    if tool not in PRD_KEY_ALLOWED_WRITES:
+        raise Refused(
+            403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {tool} is not a tool "
+            "that key may call", rule_id=PRD_KEY_RULE,
+            hint="this key builds, reviews and answers for its own PRD only")
+    arg = PRD_KEY_PRD_EDITS.get(tool)
+    if arg is None:
+        return
+    from app.services import keys as keys_svc
+
+    asked = args.get(arg)
+    resolved = (keys_svc.resolve_prd(db, asked) or asked) if isinstance(asked, str) else asked
+    if resolved != key.prd_id:
+        raise Refused(
+            403, f"api key {key.name!r} is limited to PRD {key.prd_id} and cannot {tool} "
+            f"{asked!r}", rule_id=PRD_KEY_RULE, hint="this key edits only its own PRD")
+
+
+# ---- The fleet routes a PRD-limited key may call (GRPH-3422) ------------------------------
+#
+# Every route in routers/fleet.py that an API key can authenticate is listed here, and every
+# query and body field it takes is classified: under `ids` with the kind of record it names,
+# or under `plain` when it names none. `require_prd_key_route` is the one check in front of
+# all of them: the fleet router takes a key only through its own key dependencies, and each
+# calls it once the key is resolved and before any handler runs. It resolves every named id
+# and refuses the whole request when one is outside the key's PRD or names nothing. A key
+# route that is not listed is refused to a PRD-limited key; the router's other routes take a
+# session and no key. test_prd_key_routes.py fails for a key route or a field that is not
+# classified here, and for a key route that takes its key around the check.
+#
+# A field is written `body:<path>` or `query:<name>`; `[]` steps into a list, `.` into an
+# object, so `body:held[].item` is the `item` of every row of `held`. The kinds:
+#
+#   project     the key's own project, else the 404 an unknown project gets
+#   prd         the key's PRD
+#   scope       a drain scope: the key's PRD, never a line
+#   line        a maintenance line: never the key's PRD, so always refused
+#   drain       a drain of the key's project that holds its PRD
+#   item        an item of the key's PRD
+#   seat_code   an enrolment code of a seat minted for the key's PRD or bound to its item
+#   seat_id     the row id of such a seat
+#   delegation  a delegation of one of the key's PRD's items
+#   watcher     a standing watcher's tag: a watcher runs across a project and never on one
+#               PRD's drain, so always refused
+#
+# `agent_id` is plain: it is the caller's own agent, which `fleet.minter_for` holds to this
+# key on the routes that write in its name, and the lease keep-alive only compares it with
+# the item's holder. Untyped objects list the keys the service reads: a `keep` row is
+# {item, branch, head}; `reservation_waits` is {measured, items: [{item, seconds, holder,
+# reserved, seated}], paths: [{path, waits, seconds}]}, where holder and reserved are text.
+
+PRD_KEY_ID_KINDS = frozenset({
+    "project", "prd", "scope", "line", "drain", "item", "seat_code", "seat_id",
+    "delegation", "watcher",
+})
+
+
+@dataclass(frozen=True)
+class PrdKeyRoute:
+    """One key-authenticated fleet route, as a PRD-limited key may call it."""
+
+    #: Field -> the kind of record it names.
+    ids: dict[str, str] = field(default_factory=dict)
+    #: Fields that name no record. A name covers everything under it (`body:diff`).
+    plain: frozenset[str] = frozenset()
+    #: At least one of these id fields must be named, so the route cannot fall back to a
+    #: drain or PRD the request did not name.
+    needs: tuple[str, ...] = ()
+    #: Field -> the only values a PRD-limited key may send in it.
+    only: dict[str, frozenset[str]] = field(default_factory=dict)
+    #: Non-empty: the whole route is refused. Says whose record the route is.
+    refused: str = ""
+    #: Non-empty: a seat or delegation outside the PRD answers 404 with this detail, the
+    #: answer the route gives an unknown one, instead of a 403.
+    not_found: str = ""
+
+
+def _fields(where: str, names: str) -> frozenset[str]:
+    return frozenset(f"{where}:{name}" for name in names.split())
+
+
+_WATCHER_RECORD = "a standing watcher's record"
+_DRAIN_HOST_IDS = {"body:project_id": "project", "body:drain": "drain", "body:scope": "scope"}
+
+PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
+    # Mints a key that copies this key's PRD. The seat and the item or question it is
+    # narrowed to are this PRD's. `wave` is the tag stored on the new key.
+    ("POST", "/fleet/keys"): PrdKeyRoute(
+        ids={"body:project_id": "project", "body:review_seat": "seat_id",
+             "body:item": "item", "body:arbiter_seat": "seat_id", "body:question": "item"},
+        plain=_fields("body", "role also[] wave label machine model harness")),
+    ("POST", "/fleet/merger-lease"): PrdKeyRoute(
+        ids=_DRAIN_HOST_IDS, plain=_fields("body", "agent_id release"),
+        needs=("body:drain", "body:scope")),
+    ("POST", "/fleet/cluster-lease"): PrdKeyRoute(
+        ids={"body:project_id": "project", "body:drain": "drain", "body:items[]": "item",
+             "body:scopes[]": "scope"},
+        plain=_fields("body", "agent_id host takeover release hold reason branch"),
+        needs=("body:drain",)),
+    ("POST", "/fleet/drain-host"): PrdKeyRoute(
+        ids={**_DRAIN_HOST_IDS, "body:keep[].item": "item", "body:scopes[]": "scope",
+             "body:reservation_waits.items[].item": "item"},
+        plain=_fields("body", "agent_id host host_id host_proof capacity adapters[] seats "
+                              "github_rate_limits capabilities[] renew_leases update_offer"),
+        needs=("body:drain", "body:scope")),
+    ("POST", "/fleet/github-token"): PrdKeyRoute(
+        ids=_DRAIN_HOST_IDS, plain=_fields("body", "agent_id host host_id"),
+        needs=("body:drain", "body:scope")),
+    ("POST", "/fleet/gitlab-token"): PrdKeyRoute(
+        ids=_DRAIN_HOST_IDS, plain=_fields("body", "agent_id host host_id"),
+        needs=("body:drain", "body:scope")),
+    ("POST", "/fleet/drain-cycle"): PrdKeyRoute(
+        ids={"body:project_id": "project", "body:drain": "drain"},
+        plain=_fields("body", "agent_id host host_id fleet_version box_version cli_version "
+                              "stalled channel"),
+        needs=("body:drain",)),
+    # Names no drain: `drains.list_cycles` lists only the drain holding the key's PRD.
+    ("GET", "/fleet/drain-cycles"): PrdKeyRoute(ids={"query:project_id": "project"}),
+    ("GET", "/fleet/tier-map"): PrdKeyRoute(ids={"query:project_id": "project"}),
+    ("POST", "/fleet/attempts"): PrdKeyRoute(
+        ids={"body:enrolment_code": "seat_code", "body:enrolment_id": "seat_id",
+             "body:delegation_id": "delegation"},
+        plain=_fields("body", "winner runner_up source adapter resolution binary_version "
+                              "turns_used turn_budget wall_seconds tokens_in tokens_out "
+                              "token_source exit_meaning branch_published diff_shape "
+                              "tool_errors session_id last_turn_at session_host "
+                              "resumed_session context_full served_model backfill "
+                              "setup_seconds test_seconds"),
+        not_found="no such attempt"),
+    ("GET", "/fleet/spend-limits"): PrdKeyRoute(ids={"query:project_id": "project"}),
+    ("GET", "/fleet/watcher-attempts"): PrdKeyRoute(refused=_WATCHER_RECORD),
+    # Names no seat: `harness.unreported_qwen_attempts` lists only the key's PRD's seats.
+    ("GET", "/fleet/qwen-unreported"): PrdKeyRoute(plain=_fields("query", "since")),
+    # `pieces` are the named item's own pieces; `rule_id` is a rule of the registry.
+    ("POST", "/fleet/observations"): PrdKeyRoute(
+        ids={"body:item_id": "item", "body:seats[]": "seat_code"},
+        plain=_fields("body", "kind branch base url commit reason agent_id rule_id outcome "
+                              "diff pieces[]")),
+    ("POST", "/fleet/seat-launches"): PrdKeyRoute(
+        ids={"body:enrolment_code": "seat_code"},
+        plain=_fields("body", "vendor model tier effort host"),
+        not_found="no such seat"),
+    # A drain's own notices only: a `cap`, `refused` or `watcher_*` notice is a watcher's.
+    # `condition` is then the capability a `capability` notice names.
+    ("POST", "/fleet/drain-notices"): PrdKeyRoute(
+        ids={"body:project_id": "project", "body:prd": "prd", "body:drain": "drain",
+             "body:line": "line", "body:watcher": "watcher",
+             "body:open_items[].item": "item", "body:held[].item": "item"},
+        plain=_fields("body", "outcome open_items[].reason held[].kind held[].detail "
+                              "condition text"),
+        needs=("body:prd", "body:drain"),
+        only={"body:outcome": frozenset({"drained", "stalled", "reach_refused", "working",
+                                         "capability", "rate_limit"})}),
+    ("GET", "/fleet/watchers/paused"): PrdKeyRoute(ids={"query:project_id": "project"}),
+    ("POST", "/fleet/watchers/report"): PrdKeyRoute(refused=_WATCHER_RECORD),
+    ("GET", "/fleet/drain-notices/latest"): PrdKeyRoute(refused=_WATCHER_RECORD),
+    ("POST", "/fleet/unstick"): PrdKeyRoute(refused=_WATCHER_RECORD),
+    ("POST", "/fleet/model-inventory"): PrdKeyRoute(
+        ids={"body:project_id": "project"},
+        plain=_fields("body", "machine harness binary_version models[] asked_at")),
+}
+
+
+def prd_key_route_values(field_name: str, query, body) -> list:
+    """Every value a request carries at one table field, lists flattened. None is kept."""
+    where, _, path = field_name.partition(":")
+    if where == "query":
+        return list(query.getlist(path)) if hasattr(query, "getlist") else [
+            v for v in [(query or {}).get(path)] if v is not None]
+    nodes = [body]
+    for part in path.split("."):
+        many, name = part.endswith("[]"), part.removesuffix("[]")
+        found = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            value = node.get(name)
+            if many and isinstance(value, list):
+                found.extend(value)
+            else:
+                found.append(value)
+        nodes = found
+    return nodes
+
+
+def _prd_key_named(values: list) -> list[str]:
+    """The ids among a field's values. Empty is not named; a value that is not text or a
+    number cannot be resolved, and is kept as "" so the check refuses it."""
+    named = []
+    for value in values:
+        if value is None or value == "" or value == []:
+            continue
+        if isinstance(value, str):
+            if value.strip():
+                named.append(value.strip())
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            named.append(str(value))
+        else:
+            named.append("")
+    return named
+
+
+def _prd_key_home(db: Session, key: ApiKey) -> tuple[str, str]:
+    """The project and stored id of the PRD a key is limited to. A PRD key is pinned to its
+    PRD's project when it is minted; an older row without one reads the PRD's."""
+    project = key.project_id
+    if not project:
+        prd = db.get(Prd, key.prd_id)
+        project = prd.project_id if prd is not None else ""
+    return project or "", key.prd_id
+
+
+def _prd_key_seat_inside(db: Session, home: tuple[str, str], seat, item_id=None) -> bool:
+    """A seat needs a matching PRD or bound item. When it names both, both must match.
+    A delegation (`seat` None) is checked by its item."""
+    if seat is not None:
+        if seat.project_id != home[0] or seat.line_id:
+            return False
+        if seat.prd_id and seat.prd_id != home[1]:
+            return False
+        if not seat.item_id:
+            return seat.prd_id == home[1]
+        item_id = seat.item_id
+    item = db.get(Item, item_id) if item_id else None
+    return item is not None and (item.project_id, item.prd_id) == home
+
+
+def _prd_key_id_inside(db: Session, key: ApiKey, home: tuple[str, str], kind: str,
+                       ref: str) -> bool:
+    """Whether one named id resolves to a record of the key's PRD. False for an id that
+    names nothing, so an unresolved id is refused like a foreign one."""
+    from app.models import Delegation, Enrolment
+    from app.models.drain import DrainScope
+    from app.services import drains as drains_svc
+    from app.services import keys as keys_svc
+
+    if not ref or kind in ("line", "watcher"):
+        return False
+    if kind == "project":
+        return ref in key_writable_ids(db, key)
+    if kind == "item":
+        item = db.get(Item, keys_svc.resolve_item(db, ref) or ref)
+        return item is not None and (item.project_id, item.prd_id) == home
+    if kind == "prd":
+        prd = keys_svc.prd_for_ref(db, ref, [home[0]])
+        return prd is not None and (prd.project_id, prd.id) == home
+    if kind == "scope":
+        try:
+            scope_kind, target = drains_svc._resolve_scope(db, ref, [home[0]])
+        except Exception:  # noqa: BLE001 - a scope that names nothing is not its PRD
+            return False
+        return scope_kind == "prd" and (target.project_id, target.id) == home
+    if kind == "drain":
+        drain = drains_svc.find(db, home[0], ref)
+        return drain is not None and db.scalar(select(DrainScope.id).where(
+            DrainScope.drain_id == drain.id, DrainScope.prd_id == home[1])) is not None
+    if kind == "seat_code":
+        from app.services.fleet import _hash_code
+
+        seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(ref)))
+        return seat is not None and _prd_key_seat_inside(db, home, seat)
+    if kind == "seat_id":
+        seat = db.get(Enrolment, ref)
+        return seat is not None and _prd_key_seat_inside(db, home, seat)
+    if kind == "delegation":
+        row = db.get(Delegation, ref)
+        return (row is not None and row.project_id == home[0]
+                and _prd_key_seat_inside(db, home, None, row.item_id))
+    raise ValueError(f"unknown PRD-key id kind {kind!r}")
+
+
+#: What a refusal calls each kind. A seat's code is a bearer token and is never echoed.
+_PRD_KEY_KIND_WORDS = {
+    "prd": "PRD {ref!r} is not its PRD",
+    "scope": "scope {ref!r} is not its PRD",
+    "line": "line {ref!r} is not its PRD",
+    "drain": "drain {ref!r} does not hold its PRD",
+    "item": "item {ref!r} is not one of its PRD's items",
+    "seat_code": "the seat named is not one of its PRD's seats",
+    "seat_id": "seat {ref!r} is not one of its PRD's seats",
+    "delegation": "delegation {ref!r} is not for one of its PRD's items",
+    "watcher": "watcher {ref!r} is a standing watcher, which runs on no single PRD",
+}
+
+
+def require_prd_key_route(db: Session, key: ApiKey, method: str, path: str, *,
+                          query=None, body=None) -> None:
+    """The one check in front of every key-authenticated fleet route (GRPH-3422).
+
+    `path` is the route's path under the API prefix, as the table writes it. An unlimited
+    key returns at once. For a key limited to one PRD the route must be in
+    `PRD_KEY_FLEET_ROUTES`, and every id the request names in a field listed there must
+    resolve to that PRD: its project, the PRD itself, a drain holding it, its items, its
+    seats. One id outside it, or one that names nothing, refuses the whole request, and
+    this runs before the handler, so nothing has been written.
+    """
+    if not key.prd_id:
+        return
+
+    def refuse(what: str) -> NoReturn:
+        raise Refused(403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {what}",
+                      rule_id=PRD_KEY_RULE,
+                      hint="this key reaches only its own PRD: that PRD's items and seats, "
+                           "and the drain holding it")
+
+    route = PRD_KEY_FLEET_ROUTES.get((method.upper(), path))
+    if route is None:
+        refuse(f"{method.upper()} {path} is not a route that key may call")
+    if route.refused:
+        refuse(f"{method.upper()} {path} is {route.refused}, which that key does not read "
+               "or write")
+    for name, allowed in route.only.items():
+        for value in prd_key_route_values(name, query, body):
+            if value is not None and not (isinstance(value, str) and value in allowed):
+                refuse(f"{name.partition(':')[2]} {str(value)[:40]!r} is not a notice its "
+                       "drain posts")
+    home = _prd_key_home(db, key)
+    named = {name: _prd_key_named(prd_key_route_values(name, query, body))
+             for name in route.ids}
+    for name, kind in route.ids.items():
+        for ref in named[name]:
+            if _prd_key_id_inside(db, key, home, kind, ref):
+                continue
+            if kind == "project":
+                raise HTTPException(404, "no such project")
+            if route.not_found and kind in ("seat_code", "seat_id", "delegation"):
+                raise HTTPException(404, route.not_found)
+            refuse(_PRD_KEY_KIND_WORDS[kind].format(ref=ref[:80]))
+    if route.needs and not any(named[name] for name in route.needs):
+        refuse("name its own " + " or ".join(n.partition(":")[2] for n in route.needs))
+
+
+def _read_only_tools() -> frozenset:
+    from app.mcp_server import _READ_ONLY
+    return frozenset(_READ_ONLY)
+
+
 def agent_key_prd(db: Session, agent_id: str | None) -> str:
     """The PRD the key this agent registered on is limited to, or "" for an unlimited key."""
     if not agent_id:
@@ -710,6 +1141,15 @@ def require_prd_key_caller(db: Session, key: ApiKey, tool: str, agent_id,
     """
     if not key.prd_id:
         return
+    args = args or {}
+    require_prd_key_tool(db, key, tool, tool not in _read_only_tools(), args)
+    # Registration commits the seat and agent before attempting a bound claim.
+    # Check the code here, even for a seat with no item to claim.
+    if tool == "register_agent" and (code := args.get("enrolment_code")):
+        if not _prd_key_id_inside(db, key, _prd_key_home(db, key), "seat_code", code):
+            raise Refused(
+                403, f"api key {key.name!r} is limited to PRD {key.prd_id}; register_agent "
+                "requires a seat for that PRD or one of its items", rule_id=PRD_KEY_RULE)
     if isinstance(agent_id, str) and agent_id:
         agent = db.get(Agent, agent_id)
         if agent is None or agent.api_key_id != key.id:
@@ -722,7 +1162,7 @@ def require_prd_key_caller(db: Session, key: ApiKey, tool: str, agent_id,
             403, f"api key {key.name!r} is limited to PRD {key.prd_id}; {tool} needs the "
             "agent_id this key registered", rule_id=PRD_KEY_RULE,
             hint="register_agent with this key and pass the agent_id it returns")
-    require_prd_key_item_write(db, key, tool, args or {})
+    require_prd_key_item_write(db, key, tool, args)
 
 
 # Item-targeting writes and the args naming the item(s) they write. Bounding claims alone is
@@ -743,6 +1183,10 @@ PRD_KEY_ITEM_WRITES: dict[str, tuple[str, ...]] = {
     "delegate": ("id",),
     "mint_enrolment": ("item",),
     "create_item": ("blocks", "found_during"),
+    # GRPH-3422: these write an item and were on the allowlist with no PRD bound.
+    "answer_wait": ("wait",),
+    "extract_lessons": ("id",),
+    "add_memory": ("item_id",),
     # GRPH-2394: these name no item, only a PRD or line (PRD_KEY_PRD_ARGS below).
     "add_to_drain": (),
     "remove_from_drain": (),
@@ -1036,3 +1480,15 @@ def arbiter_key_args(db: Session, key: ApiKey, tool: str, args: dict) -> dict:
     if not key.arbiter_seat_id or tool not in ARBITER_KEY_PINNED:
         return args
     return {**args, "project_id": arbiter_project(db, key)}
+
+
+# ── The arbiter watcher key (GRPH-3426, P163 "Keys") ───────────────────────────────────
+# One key for the whole-server watcher. It belongs to no project and reaches only the four
+# calls of `/api/arbiter`; everything else, `/api/mcp` included, is refused by this rule.
+ARBITER_WATCHER_KEY_RULE = "keys.arbiter_watcher_limited"
+
+
+def refuse_arbiter_watcher(path: str, allowed) -> NoReturn:
+    raise Refused(403, f"the arbiter watcher key reaches only its own calls; it cannot call "
+                  f"{path or 'this route'}", rule_id=ARBITER_WATCHER_KEY_RULE,
+                  hint="this key reaches only " + ", ".join(sorted(allowed)))

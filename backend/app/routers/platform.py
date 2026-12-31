@@ -774,7 +774,7 @@ class StackScanIn(BaseModel):
 
 def _require_scan_write(db: Session, key: ApiKey, project_id: str) -> None:
     """The one write gate for recording a scan, shared by every scan-producer route."""
-    if not authz.can_write(db, key.user_id, project_id):
+    if project_id not in authz.key_writable_ids(db, key):
         raise HTTPException(403, "write access on the project is required to record a scan")
 
 
@@ -892,7 +892,7 @@ def post_stack_app(body: StackAppIn, db: Session = Depends(get_db),
     a dangling edge, or an env value is refused whole (422, a list of `{path, reason}`)
     and writes nothing. A valid post replaces the one current record.
     """
-    if not authz.can_write(db, key.user_id, body.project_id):
+    if body.project_id not in authz.key_writable_ids(db, key):
         raise HTTPException(403, "write access on the project is required to post an app topology")
     try:
         return stack_svc.replace_app_topology(

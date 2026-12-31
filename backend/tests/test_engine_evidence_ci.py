@@ -14,6 +14,7 @@ from app.models import utcnow
 from app.services import items as items_svc
 from app.services import rule_toggles as T
 from app.services import rules as R
+from tests.test_review_head_commit import _error, _mint, _rpc
 
 RULE = "build.engine_evidence"
 HEAD = "a" * 40
@@ -87,6 +88,71 @@ def test_targeted_failing_ci_does_not_satisfy(db, mode):
     mode("agent_targeted")
     with pytest.raises(items_svc.EvidenceRequired):
         _gate(db, _item(db, [_ci(passed=False)]))
+
+
+def _red(commit=HEAD, detail="failing check: tests/test_docs.py::test_links (failure)"):
+    a = _ci(commit=commit, passed=False)
+    a["predicates"][0]["detail"] = detail
+    return a
+
+
+def _refusal(db, item):
+    with pytest.raises(items_svc.EvidenceRequired) as exc:
+        _gate(db, item)
+    return exc.value
+
+
+def test_targeted_failed_ci_says_fix_and_push(db, mode):
+    mode("agent_targeted")
+    err = _refusal(db, _item(db, [_red()]))
+    text = str(err)
+    assert isinstance(err, items_svc.EvidenceCIFailed)
+    assert f"CI failed at {HEAD[:12]}" in text
+    assert "tests/test_docs.py::test_links" in text
+    assert "Fix it on this branch and push" in text
+    for waiting in ("waiting for CI", "do not exit", "Keep the claim"):
+        assert waiting not in text
+
+
+def test_targeted_no_report_keeps_the_waiting_sentence(db, mode):
+    mode("agent_targeted")
+    err = _refusal(db, _item(db))
+    assert not isinstance(err, items_svc.EvidenceCIFailed)
+    assert (f"CI's postgres run: suite_green must be attested at its current head {HEAD[:12]}. "
+            "Keep the claim; do not exit.") in str(err)
+
+
+def test_targeted_failure_at_an_older_commit_is_not_reported(db, mode):
+    mode("agent_targeted")
+    err = _refusal(db, _item(db, [_red(commit=OTHER)]))
+    assert not isinstance(err, items_svc.EvidenceCIFailed)
+    assert "waiting for CI" in str(err)
+
+
+def test_targeted_pass_after_failure_at_head_lets_it_through(db, mode):
+    mode("agent_targeted")
+    _gate(db, _item(db, [_red(), _ci()]))
+
+
+def test_targeted_newest_verdict_wins_over_an_earlier_pass(db, mode):
+    mode("agent_targeted")
+    err = _refusal(db, _item(db, [_ci(), _red()]))
+    assert isinstance(err, items_svc.EvidenceCIFailed)
+
+
+def test_targeted_failed_ci_hint_does_not_say_wait(client, auth, db, mode):
+    mode("agent_targeted")
+    key = _mint(client, auth)
+    item = _item(db, [_red()])
+    item.head_commit = HEAD
+    item.branch = "gb/x"
+    db.commit()
+
+    err = _error(_rpc(client, key, "update_item", {"id": item.id, "status": "review"}))
+
+    assert "CI failed at" in err["message"]
+    assert "do not wait" in err["hint"]
+    assert "keep the claim and wait" not in err["hint"]
 
 
 def test_targeted_local_full_receipt_still_satisfies(db, mode):

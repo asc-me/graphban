@@ -229,12 +229,14 @@ class Project(Base):
     # start an agent that recommends an answer to a question already handed to a person? Off
     # until a signed-in project owner or admin turns it on; an API key cannot
     # (`project.arbiter_person_only`). Off, the watcher starts no child and nothing else moves.
-    arbiter_on: Mapped[bool] = mapped_column(
-        Boolean, default=False, server_default=false(), nullable=False
+    # GRPH-3424: `follow` (the server setting decides, the default), `on` or `off`; read only
+    # through `services/arbiter_config.arbiter_is_on`.
+    arbiter_mode: Mapped[str] = mapped_column(
+        String, default="follow", server_default="follow", nullable=False
     )
     # GRPH-3200: may the default arbiter child search the web for industry standards on a
     # question the project's own record does not settle? Off by default (Graphban works offline
-    # by default); same authority as `arbiter_on`. On, the watcher grants WebSearch (never
+    # by default); same authority as the arbiter switch. On, the watcher grants WebSearch (never
     # WebFetch) and `recommend_ruling` takes `standards` / `standards_searched`.
     arbiter_standards: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
@@ -656,6 +658,10 @@ class CliPair(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     approved_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The approver's `User.token_version` at approval: a later sign-out-everywhere, password
+    # change or reset bumps it, and redeem then refuses the pairing.
+    approved_token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0",
+                                                        nullable=False)
 
 
 class Machine(Base):
@@ -2881,6 +2887,11 @@ class ApiKey(Base):
     #: the question is answered (`authz.require_arbiter_key_call`, `verify_api_key`).
     arbiter_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
     arbiter_question_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: The WATCHER key (GRPH-3426, P163 "Keys"): the whole-server arbiter watcher's key. It
+    #: belongs to no project (`project_id` NULL does NOT mean "every project" for it), never
+    #: expires or idles out, and reaches only `/api/arbiter` (`deps.ARBITER_WATCHER_KEY_ROUTES`).
+    arbiter_watcher: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
+                                                  nullable=False)
     last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Where the deployment using this credential says it can be reached (PRD-21 D6).
     #
@@ -2921,6 +2932,9 @@ class ApiKey(Base):
     successor_id: Mapped[str | None] = mapped_column(ForeignKey("api_keys.id"), nullable=True)
     # Adoption (GRPH-2722, migration 0301). On a NEW key: the unowned key it replaces; the
     # new key's first successful call supersedes that one. NULL = not an adoption successor.
+    # The key that asked for this one to be minted (a bench run's key). Set, this key is
+    # refused as soon as that key is revoked, expired or gone. NULL = not minted on a key's say.
+    minted_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
     adopts_key_id: Mapped[str | None] = mapped_column(
         ForeignKey("api_keys.id"), nullable=True, index=True)
     # On an OLD (unowned) key: why the last adoption of it failed, and when. NULL = no
@@ -3106,6 +3120,50 @@ class SpecPublish(Base):
         DateTime(timezone=True), nullable=True)
 
 
+class SpecReview(Base):
+    """A security review of one system spec version at one code commit (GRPH-3470, P165).
+
+    A record, not spec text: an approved version is locked and a review can come later, so
+    recording one never makes a spec version. `sound` and `not_checked` are both required
+    and non-empty — a review never reads as "secure" without saying what it left unread."""
+
+    __tablename__ = "spec_reviews"
+    __table_args__ = (Index("ix_spec_reviews_spec", "project_id", "slug"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    slug: Mapped[str] = mapped_column(String)
+    spec_version: Mapped[str] = mapped_column(String)
+    commit: Mapped[str] = mapped_column(String)
+    reviewer: Mapped[str] = mapped_column(String, default="", server_default="")
+    sound: Mapped[list] = mapped_column(JSON)
+    not_checked: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SpecFinding(Base):
+    """One finding of a security review (GRPH-3471, P165).
+
+    `summary` is what the spec section, exports and tickets say. `details` is how the problem
+    works: kept on the box, shown only to people who can write, and never placed in a
+    published or exported spec, a pull request, a ticket or a console report. `fingerprint`
+    (severity + summary) is what makes recording the same review twice file nothing new."""
+
+    __tablename__ = "spec_findings"
+    __table_args__ = (Index("ix_spec_findings_spec", "project_id", "slug"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    slug: Mapped[str] = mapped_column(String)
+    review_id: Mapped[str] = mapped_column(ForeignKey("spec_reviews.id"))
+    severity: Mapped[str] = mapped_column(String)
+    summary: Mapped[str] = mapped_column(String)
+    details: Mapped[str] = mapped_column(String, default="", server_default="")
+    fingerprint: Mapped[str] = mapped_column(String)
+    item_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class RemoteSpec(Base):
     """A spec whose home is ANOTHER deployment, as last read from the console (GRPH-1677).
 
@@ -3194,9 +3252,20 @@ class SyncProject(Base):
     #: Is this box the project's home on the console? Null is "the console did not say",
     #: which pushes as before; only an explicit false stops ``prd``/``comment``/``wait``.
     console_home: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    #: May this box share host names, recommendations and arbiter status with the console
+    #: (GRPH-3438)? Off for every row. Only a box admin changes it; it adds to full sync and
+    #: never changes the level. Read it through `project_sync_lifecycle.details_may_go_out`.
+    share_details: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
     #: The ``effective_sync`` the console last answered 200 to, for this mapping. Null until
     #: the first report. Holders go out only while this is ``full``.
     reported_sync: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: GRPH-3440: the ``sends`` list (comma-joined, sorted) and the ``detail_sharing`` value the
+    #: console last answered 200 to. Null: never reported. Gates open only while these say so;
+    #: sharing turned off leaves "on" here until a report is confirmed, so Settings can say the
+    #: deletion is not confirmed.
+    reported_sends: Mapped[str | None] = mapped_column(String, nullable=True)
+    reported_detail_sharing: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=True)
 
@@ -3333,6 +3402,13 @@ class SyncLink(Base):
     #: box is already linked, else a fresh uuid — and never changed after, so every
     #: registration from this box names the same deployment. Never derived from hostname/IP.
     instance_id: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: GRPH-3440: did the console's last box-push receipt list `triage_facts` / `detail_sharing`?
+    #: Kept with the link so a restart or a second worker still knows before any new receipt;
+    #: forgotten when the box links to another console.
+    triage_facts_seen: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
+    detail_sharing_seen: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
@@ -6163,6 +6239,64 @@ class Installation(Base):
     grants: Mapped[list["InstallationGrant"]] = relationship(
         back_populates="installation", cascade="all, delete-orphan",
         order_by="InstallationGrant.id")
+
+
+class ArbiterSetting(Base):
+    """The server-wide arbiter setting (GRPH-3424, P163). One row (`id="server"`); no row
+    reads as off, no model and 2 arbiters at once. Read through `services/arbiter_config`."""
+
+    __tablename__ = "arbiter_settings"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default="server")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
+                                          nullable=False)
+    model: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
+    max_running: Mapped[int] = mapped_column(Integer, default=2, server_default="2",
+                                             nullable=False)
+
+
+class ArbiterWatcherReport(Base):
+    """What a watcher key last reported about itself (GRPH-3426): one row per key and machine."""
+
+    __tablename__ = "arbiter_watcher_reports"
+    __table_args__ = (UniqueConstraint("key_id", "machine", name="uq_arbiter_watcher_key_machine"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    key_id: Mapped[str] = mapped_column(ForeignKey("api_keys.id"), index=True)
+    machine: Mapped[str] = mapped_column(String, nullable=False)
+    model: Mapped[str] = mapped_column(String, default="", server_default="", nullable=False)
+    check_every_seconds: Mapped[int] = mapped_column(Integer, default=0, server_default="0",
+                                                     nullable=False)
+    last_checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ArbiterStart(Base):
+    """One arbiter start on one question version (GRPH-3425, P163).
+
+    Written in the transaction that mints the arbiter's key, before the child runs. `open_slot`
+    is `"<question id>:<version>"` while the start has no ending and NULL after, under a unique
+    index, so the database allows one open start per question version. `ending` is how it
+    ended: `recommended`, a watcher ending (`exited`, `timed_out`, `failed_to_start`) or
+    `gave_up` (no ending 20 minutes after it began)."""
+
+    __tablename__ = "arbiter_starts"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    question_id: Mapped[str] = mapped_column(
+        String, ForeignKey("items.id", ondelete="CASCADE"), index=True, nullable=False)
+    question_version: Mapped[str] = mapped_column(String, nullable=False)
+    seat_id: Mapped[str] = mapped_column(String, nullable=False, default="")
+    machine: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    model: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    harness: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ending: Mapped[str | None] = mapped_column(String, nullable=True)
+    open_slot: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
 
 
 class InstallationCatalog(Base):

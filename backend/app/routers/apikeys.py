@@ -54,7 +54,8 @@ def list_keys(db: Session = Depends(get_db), user: User = Depends(get_current_us
     # GRPH-2722: a key that lapsed for want of use is revoked before it is listed, so a
     # key nothing calls any more does not keep reading as live under "No owner".
     revoke_lapsed_keys(db, user.id)
-    return [_out(row) for row in db.scalars(select(ApiKey).where(ApiKey.user_id == user.id))]
+    return [_out(row) for row in db.scalars(select(ApiKey).where(
+        ApiKey.user_id == user.id, ApiKey.arbiter_watcher.is_(False)))]
 
 
 @router.post("/adopt", response_model=ApiKeyAdoptOut)
@@ -140,7 +141,7 @@ def create_key(body: ApiKeyCreate, request: Request, db: Session = Depends(get_d
         body.project_id = prd.project_id
     if body.project_id is not None:
         if db.get(Project, body.project_id) is None:
-            raise HTTPException(422, f"unknown project: {body.project_id!r}")
+            raise HTTPException(404, "project not found")
         # A key inherits its power from its owner's memberships; minting one for a
         # project the owner can't read would only produce a dead key.
         authz.require_readable(db, user.id, body.project_id)
@@ -243,8 +244,8 @@ def revoke_key(key_id: str, db: Session = Depends(get_db), user: User = Depends(
     the caller asked for a state and that state is what it gets.
     """
     row = db.get(ApiKey, key_id)
-    if row is None or row.user_id != user.id:
-        raise HTTPException(404, "key not found")
+    if row is None or row.user_id != user.id or row.arbiter_watcher:
+        raise HTTPException(404, "key not found")  # a watcher key is revoked in settings
     project_id, name = row.project_id, row.name
     mark_revoked(row, "person", user_id=user.id)
     db.commit()
@@ -273,7 +274,7 @@ def rotate_key(key_id: str, body: ApiKeyRotate, db: Session = Depends(get_db),
     this out of create plus the soft delete, which could strand a user with no working key.
     """
     old = db.get(ApiKey, key_id)
-    if old is None or old.user_id != user.id:
+    if old is None or old.user_id != user.id or old.arbiter_watcher:
         raise HTTPException(404, "key not found")
     if old.revoked:
         raise Refused(409, "key is already revoked", rule_id=ROTATE_RULE)

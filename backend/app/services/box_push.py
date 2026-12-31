@@ -454,6 +454,11 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
             "idempotency_key": key}
 
 
+#: GRPH-3440: the receipt names that open the team triage groups. Stored with the link.
+TRIAGE_FACTS_CAPABILITY = "triage_facts"
+DETAIL_SHARING_CAPABILITY = "detail_sharing"
+
+
 def _read_receipt(resp: object, db: Session | None = None) -> None:
     """Note whether the receipt's `capabilities` names `box_build`, `assignable_self`,
     `work_summary`, `work_summary_v2`, `rule_level`, `proposal_item_id` and each
@@ -475,6 +480,9 @@ def _read_receipt(resp: object, db: Session | None = None) -> None:
     if db is not None:
         _store_scan_categories(db, frozenset(
             cat for cat, cap in SCAN_CATEGORY_CAPABILITIES.items() if listed and cap in caps))
+        _store_group_capabilities(
+            db, triage=listed and TRIAGE_FACTS_CAPABILITY in caps,
+            sharing=listed and DETAIL_SHARING_CAPABILITY in caps)
 
 
 def _store_scan_categories(db: Session, cats: frozenset[str]) -> None:
@@ -490,6 +498,34 @@ def _store_scan_categories(db: Session, cats: frozenset[str]) -> None:
     if created or link.scan_categories != value:
         link.scan_categories = value
         db.commit()
+
+
+def _store_group_capabilities(db: Session, *, triage: bool, sharing: bool) -> None:
+    """Keep the last receipt's answer for the two triage groups on the link, not in a global.
+
+    Commits when the stored flags change. `push_box_view` calls this through `_read_receipt`
+    after the console has already accepted the push, so the commit does not sit inside an
+    open write of that push.
+    """
+    from app.models import SyncLink
+
+    link = db.get(SyncLink, "instance")
+    if link is None or (bool(link.triage_facts_seen) == triage
+                        and bool(link.detail_sharing_seen) == sharing):
+        return
+    link.triage_facts_seen = triage
+    link.detail_sharing_seen = sharing
+    db.commit()
+
+
+def group_capabilities(db: Session) -> tuple[bool, bool]:
+    """(`triage_facts`, `detail_sharing`) as the last receipt left them on the link."""
+    from app.models import SyncLink
+
+    link = db.get(SyncLink, "instance")
+    if link is None:
+        return False, False
+    return bool(link.triage_facts_seen), bool(link.detail_sharing_seen)
 
 
 def assignable_self_seen() -> bool:

@@ -21,31 +21,38 @@ from __future__ import annotations
 import dataclasses
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
+from app.errors import Refused
 from app.config import settings
 from app.db import get_db
-from app.models import Installation, User
+from app.models import ApiKey, ArbiterWatcherReport, Installation, User
+from app.security.apikey import generate_watcher_key, is_api_key, mark_revoked
 from app.security.deps import get_current_user
+from app.services import arbiter_config, code_sync
 from app.services import events as events_svc
-from app.services import github_app, gitlab, installation_sync, logexport, origin_app
+from app.services import code_sync, github_app, gitlab, installation_sync, logexport, origin_app
 from app.services import linear as linear_svc
 from app.services import projects as projects_svc
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
+BOX_ADMIN_ONLY = "Only the admin of this box can change its box-wide settings."
 HOSTED_REFUSED = ("This is a hosted instance: its operator configures log export, not a tenant "
                   "of it.")
 
 
-def _operator(user: User = Depends(get_current_user)) -> User:
-    """A logged-in operator on a self-host box. The gate the other "This box" panels use."""
+def _operator(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> User:
+    """The box admin on a self-host box (`code_sync.is_box_admin`, as installs and auto-update)."""
     if settings.hosted_mode:
         raise HTTPException(403, HOSTED_REFUSED)
+    if not code_sync.is_box_admin(db, user):
+        raise errors.Refused(403, BOX_ADMIN_ONLY, rule_id="settings.needs_box_admin")
     return user
 
 
@@ -748,3 +755,145 @@ def rotate_gitlab_token(installation_id: str, body: GitLabRotateIn,
                                  "fingerprint": row.token_fingerprint})
     db.commit()
     return installation_sync.catalog_view(db)
+
+
+# ---- the arbiter: one setting for the server (GRPH-3424, GRPH-P163) ----
+
+ARBITER_SETTING_PERSON_RULE = "settings.arbiter_person_only"
+ARBITER_SETTING_ADMIN_RULE = "settings.arbiter_needs_box_admin"
+
+
+class ArbiterSettingIn(BaseModel):
+    """Every field optional; one left out is left as it is."""
+    on: bool | None = None
+    model: str | None = Field(default=None, max_length=200)
+    max_running: int | None = Field(default=None, ge=1, le=100)
+
+
+def _arbiter_setting_out(db: Session, user: User) -> dict:
+    return {**arbiter_config.read(db), "can_change": code_sync.is_box_admin(db, user)}
+
+
+@router.get("/arbiter")
+def get_arbiter_setting(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """The server's arbiter setting: `{on, model, max_running, can_change}`. A signed-in person."""
+    return _arbiter_setting_out(db, user)
+
+
+@router.put("/arbiter")
+def put_arbiter_setting(
+    body: ArbiterSettingIn,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Change the server's arbiter setting. A server admin who is signed in only: an API key
+    (`settings.arbiter_person_only`) and any other person (`settings.arbiter_needs_box_admin`)
+    are refused and nothing changes. Each change writes a `set_arbiter_setting` event."""
+    bearer = authorization.split(" ", 1)[1] if authorization and \
+        authorization.lower().startswith("bearer ") else ""
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(403, "changing the server's arbiter setting is a person's act: an API key "
+                      "cannot do it", rule_id=ARBITER_SETTING_PERSON_RULE,
+                      hint="a server admin does it from the settings page")
+    user = get_current_user(request=request, authorization=authorization, db=db)
+    if not code_sync.is_box_admin(db, user):
+        raise Refused(403, "only a server admin can change the arbiter setting",
+                      rule_id=ARBITER_SETTING_ADMIN_RULE,
+                      hint="ask the server's operator, or an owner/admin of one of their projects")
+    if body.on is None and body.model is None and body.max_running is None:
+        raise HTTPException(422, "send `on`, `model`, `max_running` or any of them")
+    before, after = arbiter_config.write(db, on=body.on, model=body.model,
+                                         max_running=body.max_running)
+    if before != after:
+        events_svc.record_user(db, user, action="set_arbiter_setting", target_type="instance",
+                               target_id="arbiter", meta={"from": before, "to": after})
+    return _arbiter_setting_out(db, user)
+
+
+# ---- the arbiter watcher's key (GRPH-3426, GRPH-P163 "Keys") ----
+ARBITER_KEY_PERSON_RULE = "settings.arbiter_key_person_only"
+ARBITER_KEY_ADMIN_RULE = "settings.arbiter_key_needs_box_admin"
+
+
+def _watcher_key_admin(request: Request, authorization: str | None, x_api_key: str | None,
+                       db: Session) -> User:
+    """A signed-in server admin, and nobody else: an API key and any other person are refused."""
+    bearer = authorization.split(" ", 1)[1] if authorization and \
+        authorization.lower().startswith("bearer ") else ""
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(403, "the arbiter watcher's key is made, listed and revoked by a person: "
+                      "an API key cannot", rule_id=ARBITER_KEY_PERSON_RULE,
+                      hint="a server admin does it from the settings page")
+    user = get_current_user(request=request, authorization=authorization, db=db)
+    if not code_sync.is_box_admin(db, user):
+        raise Refused(403, "only a server admin can manage the arbiter watcher's key",
+                      rule_id=ARBITER_KEY_ADMIN_RULE,
+                      hint="ask the server's operator, or an owner/admin of one of their projects")
+    return user
+
+
+class ArbiterKeyIn(BaseModel):
+    name: str = Field(default="arbiter watcher", min_length=1, max_length=100)
+
+
+def _watcher_key_out(db: Session, row: ApiKey) -> dict:
+    reports = db.scalars(select(ArbiterWatcherReport).where(
+        ArbiterWatcherReport.key_id == row.id).order_by(ArbiterWatcherReport.machine)).all()
+    return {"id": row.id, "name": row.name, "prefix": row.prefix, "created_at": row.created_at,
+            "last_used": row.last_used, "revoked": row.revoked, "revoked_at": row.revoked_at,
+            "watchers": [{"machine": r.machine, "model": r.model,
+                          "check_every_seconds": r.check_every_seconds,
+                          "last_checked_at": r.last_checked_at} for r in reports]}
+
+
+@router.post("/arbiter/keys", status_code=201)
+def make_arbiter_key(
+    body: ArbiterKeyIn,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Make the whole-server arbiter watcher's key. A signed-in server admin only. The key has
+    no project and does not expire; its plaintext (`plaintext`) is in this reply and nowhere
+    else, and the audit event carries the id and name only."""
+    user = _watcher_key_admin(request, authorization, x_api_key, db)
+    row, raw = generate_watcher_key(db, user.id, body.name.strip() or "arbiter watcher")
+    events_svc.record_user(db, user, action="make_arbiter_watcher_key", target_type="api_key",
+                           target_id=row.id, meta={"name": row.name})
+    return {**_watcher_key_out(db, row), "plaintext": raw}
+
+
+@router.get("/arbiter/keys")
+def list_arbiter_keys(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """The watcher keys, with their last use and what each watcher reported. Never a plaintext."""
+    _watcher_key_admin(request, authorization, x_api_key, db)
+    rows = db.scalars(select(ApiKey).where(ApiKey.arbiter_watcher.is_(True))
+                      .order_by(ApiKey.created_at.desc())).all()
+    return [_watcher_key_out(db, r) for r in rows]
+
+
+@router.delete("/arbiter/keys/{key_id}", status_code=204)
+def revoke_arbiter_key(
+    key_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Revoke a watcher key; it stops working on its next call. Idempotent."""
+    user = _watcher_key_admin(request, authorization, x_api_key, db)
+    row = db.get(ApiKey, key_id)
+    if row is None or not row.arbiter_watcher:
+        raise HTTPException(404, "key not found")
+    mark_revoked(row, "person", user_id=user.id)
+    db.commit()
+    events_svc.record_user(db, user, action="revoke_arbiter_watcher_key", target_type="api_key",
+                           target_id=row.id, meta={"name": row.name})

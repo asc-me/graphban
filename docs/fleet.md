@@ -428,7 +428,11 @@ A host that stops renewing lapses after the presence timeout (150s), or the drai
 host then takes its work, after checking that the dead host's branch did not move past the last
 commit it reported; when it moved with work that has not landed, the open items that own that
 branch are blocked "held for a person" rather than built twice (GRPH-2677) — a move whose PR is
-merged with a tree identical to the merge commit's already landed, and is taken. A remote branch
+merged with a tree identical to the merge commit's already landed, and is taken. An item owns a
+branch when its own `branch` or a supervisor note on it names that branch. An item that was only
+in the dead host's cluster does not: it is taken without the check and is never held over the
+seated item's branch (GRPH-3452). A host renews only the seated item's lease with the seat's
+branch and head; the other items of the cluster are renewed without one. A remote branch
 that is an ancestor of the last reported head has not moved: the host stopped before it pushed.
 The cluster is taken, the log says the remote is behind the reported head, and the rework
 continues from that head (GRPH-3059). Any other tip that a gbfleet head note on the item records
@@ -509,6 +513,19 @@ current version. The child follows the `graphban-arbiter` skill and calls `recom
 once: it only recommends, and the person decides on the Triage page
 ([triage.md](triage.md)). `--project` is required.
 
+- **One start per question (GRPH-3425).** Minting an arbiter's key (`POST /api/fleet/keys` with
+  `arbiter_seat` and `question`; optional `machine`, `model`, `harness`) records the start in
+  the same transaction, in `arbiter_starts`. A question version has at most one start with no
+  ending, enforced by the database: of two callers asking at the same moment one gets the key
+  and the other a **409** (`arbiter.one_start_per_question`). A start asked for after the
+  arbiter was turned off, for the project or the server it follows, is a 409 too
+  (`arbiter.turned_off`) and mints no key. It is a 409 and never a 403 because an installed
+  watcher treats a 403 as final and leaves the question to the person; on a 409 it retires the
+  seat and looks again next cycle. Neither refusal costs a try. A recommendation or an ending
+  closes the start. A start with no ending 20 minutes after it began is given up, counts as one
+  of the question's two tries and is settled when the wanted list is read, a start is asked
+  for or an ending is reported; an ending that arrives after that adds no second try and closes
+  no newer start. A question with a running start is not in the wanted list.
 - Nothing starts while the project's arbiter switch is off. Off is the default; a signed-in
   project owner or admin turns it on from the Triage page, and an API key cannot.
 - The answering child (`--on wait-decision`) still looks for a source first, and the person is

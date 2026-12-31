@@ -32,6 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Agent, ApiKey, Item, Project, Ruling
+from app.services import arbiter_config, arbiter_starts
 from app.services import waits as waits_svc
 
 KINDS = ("recommend", "decline")
@@ -51,7 +52,7 @@ NOTHING_RECORDED = ("Nothing recorded decides this question: this recommendation
 PREAMBLE_CAP = 6000
 
 #: What the person reads on a recommendation made when the project had no preamble.
-NO_PREAMBLE = "The arbiter had no statement of what the app is for: this project has no preamble."
+NO_PREAMBLE = "This project has no stated purpose, so the recommendation wasn't checked against one."
 
 
 class RulingRefused(ValueError):
@@ -212,6 +213,42 @@ def question_version(item: Item) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+#: Ledger actions that move the sync version of a question (GRPH-3443): an edit of its text or
+#: options (`waits.set_decision`) and the undo of an answer (`waits.undo`). Events are never
+#: restored by an undo, so the count only climbs.
+_VERSION_ACTIONS = ("question.edit", "blocker.undo")
+
+
+def _moves_version(event) -> bool:
+    if event.action == "question.edit":
+        return True
+    return event.action == "blocker.undo" and (event.meta or {}).get("action") == "blocker.answer"
+
+
+def sync_question_version(item: Item, events=()) -> str:
+    """The version the console keeps an answer against. The one function for it: sending the
+    question and applying an answer both call it.
+
+    `question_version` (the arbiter's digest) is its base and stays as it is. Each edit of the
+    text or options and each undone answer adds one to a counter kept in the audit ledger,
+    not in `decision`, so an edit back or an undo never returns an earlier version. A question
+    with none of those events has the bare digest, so a ruling recorded before this ticket
+    still matches without a rewrite. `events` is the item's ledger rows (any others are ignored).
+    """
+    digest = question_version(item)
+    n = sum(1 for e in events if _moves_version(e))
+    return digest if n == 0 else f"{digest}-{n}"
+
+
+def sync_question_version_for(db: Session, item: Item) -> str:
+    from app.models import Event
+
+    rows = db.scalars(select(Event).where(
+        Event.target_type == "item", Event.target_id.in_({item.key, item.id}),
+        Event.action.in_(_VERSION_ACTIONS))).all()
+    return sync_question_version(item, rows)
+
+
 #: `record_try` takes a `question_version` argument, which shadows the function there.
 _version_of = question_version
 
@@ -338,6 +375,31 @@ def preamble_for_arbiter(db: Session, project_id: str | None) -> dict | None:
     return out
 
 
+def _own_project_source(db: Session, project_id: str, src: dict) -> None:
+    """Refuse a source that belongs to another project (GRPH-3430), linked or not. A shared or
+    org-wide memory shard is another project's source here too. Only `recommend` checks this;
+    an answer to a question resolves sources as before."""
+    from app.models import MemoryShard, Prd
+    from app.services import keys
+
+    kind, ref = src["kind"], src["ref"]
+    owner: str | None = None
+    if kind == "prd":
+        prd = db.get(Prd, keys.resolve_prd(db, ref) or ref)
+        owner = prd.project_id if prd is not None else None
+    elif kind == "memory":
+        shard = db.get(MemoryShard, ref)
+        owner = shard.project_id if shard is not None else None
+    elif kind == "decision":
+        other = db.get(Item, keys.resolve_item(db, ref) or ref)
+        owner = other.project_id if other is not None else None
+    else:
+        return
+    if owner != project_id:
+        raise SourceRefused(f"source {kind} {ref!r} belongs to another project; a "
+                            "recommendation rests only on its own project's record")
+
+
 def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
               option: str | None = None, text: str | None = None, reason: str | None = None,
               would_change: str | None = None, sources: list | None = None,
@@ -384,9 +446,11 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
             raise SourceRefused("a standard is not a source: send it in `standards`, never "
                                 "`sources`; it decides nothing recorded")
         try:
-            resolved.append(waits_svc._resolve_source(db, src))
+            one = waits_svc._resolve_source(db, src)
         except ValueError as e:
             raise SourceRefused(str(e).replace("an agent answer", "a source")) from e
+        _own_project_source(db, wait.project_id, one)
+        resolved.append(one)
     if kind == "recommend" and not resolved:
         if not nothing_recorded:
             raise SourceRefused(
@@ -446,6 +510,8 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
     if wd.pop("arbiter_working", None) is not None:
         wait.decision = wd
         flag_modified(wait, "decision")
+    # GRPH-3425. The recommendation closes the start it came from.
+    arbiter_starts.close(db, wait.id, version, ending="recommended")
     db.commit()
     return {"wait": wait.key, "ruling": to_dict(row, version), "rulings": for_item(db, wait)}
 
@@ -559,7 +625,11 @@ def wanted(db: Session, project_id: str) -> list[dict]:
     failed to start.
 
     A question not handed yet is never here: the answering child looks for a source first, and
-    the arbiter is started only for what that left to a person."""
+    the arbiter is started only for what that left to a person. A question whose current version
+    already has a start with no ending is not here either (GRPH-3425); starts that have run
+    past their limit are given up first."""
+    arbiter_starts.settle(db, project_id=project_id)
+    running = arbiter_starts.open_question_ids(db, project_id)
     rows = db.scalars(select(Item).where(Item.project_id == project_id,
                                          Item.decision.is_not(None),
                                          Item.status != "done")).all()
@@ -569,6 +639,8 @@ def wanted(db: Session, project_id: str) -> list[dict]:
         if not waits_svc.is_decision_wait(item) or d.get("answer") or not d.get("needs_person_at"):
             continue
         version = question_version(item)
+        if item.id in running and arbiter_starts.open_start(db, item.id, version) is not None:
+            continue
         tries = _tries(item, version)
         if len(tries) >= MAX_TRIES or _has_ruling(db, item, version) or _outside_work(db, item):
             continue
@@ -583,8 +655,8 @@ def wanted(db: Session, project_id: str) -> list[dict]:
 
 def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
     """The project's arbiter switch and, while it is on, the questions wanted now."""
-    on = bool(project.arbiter_on)
-    return {"project_id": project.id, "on": on, "can_change": can_change,
+    on = arbiter_config.arbiter_is_on(db, project)
+    return {"project_id": project.id, "on": on, "mode": project.arbiter_mode, "can_change": can_change,
             # GRPH-3200: may the default child search for industry standards. A watcher that
             # reads no such field grants no web tool.
             "standards": bool(project.arbiter_standards),
@@ -615,7 +687,7 @@ def _try_owns_ruling(db: Session, wait: Item, row: Ruling, agent_id: str, seat: 
 
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
                detail: str = "", question_version: str = "", harness: str = "",
-               agent_id: str = "", seat: str = "") -> dict:
+               agent_id: str = "", seat: str = "", _gave_up: bool = False) -> dict:
     """Record one arbiter child on the question it ran for: its model and harness, the asker's
     model and harness beside them, and how it ended. The last try on a version that left no
     recommendation, and one that never started, also record `decision.arbiter_left_to_person`
@@ -651,7 +723,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     from app.models import utcnow
 
     ended = (ended or "").strip().lower()
-    if ended != START_EVENT and ended not in TRY_ENDINGS:
+    if ended != START_EVENT and ended not in TRY_ENDINGS and not _gave_up:
         raise ArbiterTryRefused(f"`ended` is one of {', '.join(TRY_ENDINGS)} or {START_EVENT!r}")
     try:
         found = waits_svc._get(db, wait_ref)
@@ -689,8 +761,18 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                 d["arbiter_working"] = {**working, "seat": seat}
                 wait.decision = d
                 flag_modified(wait, "decision")
+            arbiter_starts.note_launch(db, wait.id, version, seat, model=model, harness=detail)
             db.commit()
             return {"wait": wait.key, "try": None, "working": working, "left_to_person": None}
+        # GRPH-3425. The ending closes the start it names. One that arrives after its start
+        # was given up adds no second try and closes nothing else.
+        closed = arbiter_starts.close(db, wait.id, version, seat=seat, ending=ended,
+                                      gave_up=_gave_up)
+        if closed == "late":
+            db.commit()
+            left = _decision(wait).get("arbiter_left_to_person") or {}
+            return {"wait": wait.key, "try": None, "late": True,
+                    "left_to_person": left if left.get("question_version") == version else None}
         recommended = _has_ruling(db, wait, version)
         if ended == "exited":
             ended = "recommended" if recommended else "no_recommendation"

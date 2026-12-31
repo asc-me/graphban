@@ -192,12 +192,32 @@ box is inside a console `Retry-After` (a 429, a timeout, or a 5xx). A 429
 records `last_push_result: unknown` and does not park the row.
 
 `PUT /api/sync/projects/{id}` body is `{sync_level?, cloud_permission?,
-create_in_org?, purge?, cloud_project_id?, cloud_project_tag?}`. `sync_level` is
+create_in_org?, purge?, cloud_project_id?, cloud_project_tag?, share_details?}`. `sync_level` is
 `sync`, `digests`, or `local`. `create_in_org` with no stored cloud id calls the
 console register. A `409` answers `{detail: tag_taken, owner_label}` and stores
 no mapping. A project that is already mapped keeps its mapping: create-in-org
 syncs to the cloud project it has, and a refusal changes nothing. `purge`
 defaults to true when leaving `sync`.
+
+`share_details` (GRPH-3438) is one yes/no per synced project: may this box share
+host names, recommendations and arbiter status with the console? Off for every
+row, existing and new. Only a signed-in box admin changes it: a project owner
+who is not a box admin gets 403 (`sync.link_needs_box_admin`), an API key gets
+401, and nothing changes. A change writes the audit event
+`set_sync_share_details` (the admin, the time, and `{share_details, was}`) and
+records `enabled_by` / `enabled_at`. Saving the stored value again is not a
+change and writes neither. It adds to full sync and never changes the sync
+level. `project_sync_lifecycle.details_may_go_out(mapping)` is the one test
+senders call: true only when `share_details` is on AND `holders_on` is true.
+Pointing a project at a different console project (`set_project_map`, the project
+sync admin save, a legacy link fill) turns it back off, so an admin has to say yes
+again (GRPH-3481); saving the same console project keeps it.
+The project list returns `share_details` on every `local` and `mapping` row.
+`GET /api/sync/status` returns it on each project the viewer can read, so the
+owner who cannot change it still sees it. Status also returns `effective_sync`
+and `share_details_unconfirmed` on that row: Settings draws the sharing switch
+from status when the viewer is not a box admin, because `GET /api/sync/projects`
+is admin-only.
 
 `cloud_project_id` (with `sync_level` `sync` or `digests`, never with
 `create_in_org`) maps this one project to an existing cloud project. No other
@@ -215,3 +235,70 @@ and returns `{retried}`. Zero means the project was read and nothing was parked.
 The env defaults (256 KiB/min and 30 requests/min) are what the process starts
 with. `PUT /api/sync/budget` replaces them for this process. Zero is a ceiling.
 Negative is `422`. A restart returns to the env.
+
+## Team triage capabilities and the report (GRPH-3440)
+
+The box-push receipt may list `triage_facts` and `detail_sharing`. The last receipt's answer for
+each is stored on `sync_link` (`triage_facts_seen`, `detail_sharing_seen`), not in a process
+global, so a restart or a second worker still knows. Linking to a different console forgets both,
+and the last report of every project (`sync_project.reported_sends`, `reported_detail_sharing`).
+
+`POST /api/sync/project-sync` carries `sends` (`triage_facts`, plus `detail_sharing` once seen;
+`answer_decision` is added by the ticket that applies answers) and `detail_sharing` (`on`/`off`)
+beside `effective_sync`, each only once the capability it depends on has been seen. A console
+that lists neither gets the body it always did. `lifecycle.report` compares all three with what
+the console last answered 200 to and sends nothing when none moved; a change requeues the
+project's entities (`_resume`). Two gates, open only after that 200:
+`lifecycle.triage_facts_on` (`triage`, `question`, `model`, `harness`, `asked_by`) and
+`lifecycle.detail_fields_on` (`host`, `recommendations`, `arbiter`; the setting is on now and the
+console stored `on`). Turning sharing off closes the second at once, before any report; the
+stored `on` stays until a report of `off` is answered. A 422 naming `triage`, `question`,
+`asked_by`, `host`, `recommendations` or `arbiter` re-reads the choice, reports again and rebuilds.
+
+**`question` on an item record (GRPH-3443).** A ticket that asks one carries
+`question: {text, options, version}`, plus `answer` (the answer's text) once answered; an open
+question has no `answer` key. It rides the asking item's own record behind `triage_facts_on`, on a
+home and a non-home server alike; only the home server also sends `wait` records.
+`version` is `rulings.sync_question_version`, the one function sending and applying an answer
+both use. It is the arbiter's `question_version` digest (unchanged) with `-N` added, where N
+counts the ledger's `question.edit` events (text or options changed) and `blocker.undo` events
+of an answer. Ledger rows are not restored by `waits.undo`, so the version never comes back.
+A question with none of those has the bare digest, so earlier rulings still match.
+
+## Agent labels without their host (GRPH-3439)
+
+Unless the project's sharing setting (`share_details`, GRPH-3438) is on, every agent label
+sent to the console goes through `project_sync_payload.short_agent_label`: everything from
+`@` on is dropped, and so is any host an agent registered with (`capabilities.host`), wherever
+it appears. Nothing left means `agent`. It applies to `held_by.label` (`holders`, in item
+records and digests) and to each agent `actor` in `status_history` (`_display_actor`); a
+person's name is never shortened. `asked_by` must use it too. With sharing on, labels go as
+registered. After an upgrade `_resume` queues the items whose body hash changed, once.
+
+The Live snapshot has no sender today and none is built here. When it is built, its labels
+must use `short_agent_label`.
+
+## The sharing switch in Settings (GRPH-3448)
+
+Each project's row in Settings, cloud sync, has "Share host names and recommendations with the
+console". It saves through `PUT /api/sync/projects/{id}` with `share_details` (box admin); a
+refused save shows why and the switch stays on the stored value. A person who is not an admin
+sees the value and a disabled control with the reason. That read is `GET /api/sync/status`,
+not the admin-only project list. While `effective_sync` is not `full` the
+row says nothing is sent whatever the switch says. `GET /api/sync/projects` and
+`GET /api/sync/status` return `share_details_unconfirmed` on each project: sharing is off here
+but `reported_detail_sharing` is still `on`, so the console has not confirmed deleting. The row
+then shows that the server tries again on each sync; a project that never shared reads `false`.
+
+## Model, harness and who asked (GRPH-3441)
+
+Behind the `triage_facts` gate (`project_sync_lifecycle.triage_facts_on`) and `holders_on`,
+`held_by` also carries `model` and `harness` from the holder's declared capabilities, and an
+item with an open decision question carries `asked_by`: `{kind: "agent", label, model?,
+harness?}`. `asked_by` is read from what was stored when the question was asked
+(`decision.asked_by`, `asker_model`, `asker_harness`); the asker's current model is never
+looked up, so an asker that changed model or was removed keeps the stored one. The vendor never
+stands in for either; an unknown value is left out, never sent empty. The label is the agent's
+shortened label, or `agent` when the row is gone; no agent id, seat id, key name or email is
+sent. An answered question carries no `asked_by`. At summaries, or without the capability, none
+of the three keys goes out.

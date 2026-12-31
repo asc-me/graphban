@@ -47,7 +47,8 @@ def run_loop(body: RunIn, db: Session = Depends(get_db),
     """
     project_id = body.project_id or key.project_id or "core"
     # Writable, not readable: this stage creates shards and recommendations in the project.
-    authz.require_writable(db, key.user_id, project_id)
+    if project_id not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "project not found")
     try:
         return learning_svc.run(db, stage=body.stage, project_id=project_id,
                                 limit_sources=body.limit_sources)

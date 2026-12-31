@@ -54,4 +54,13 @@ describe("RegistrationStatus (GRPH-2110)", () => {
     expect(await screen.findByText("Registration status unavailable")).toBeTruthy();
     expect(screen.queryByText("Pending")).toBeNull();
   });
+
+  it("shows a non-admin the plain box-admin message, not a retryable failure (GRPH-3414)", async () => {
+    statusSpy.mockRejectedValueOnce(Object.assign(
+      new Error("Only the admin of this box can change its box-wide settings."), { status: 403 }));
+    renderPanel();
+    expect(await screen.findByRole("status")).toHaveTextContent("Only the box admin can change these settings");
+    expect(screen.queryByText("Registration status unavailable")).toBeNull();
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+  });
 });

@@ -7654,7 +7654,8 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    wave: str, label: str = "", also: Sequence[str] = (),
                    session_id: str | None = None, asking_key=None,
                    review_seat: str = "", review_item: str = "",
-                   arbiter_seat: str = "", question: str = "") -> tuple:
+                   arbiter_seat: str = "", question: str = "", machine: str = "",
+                   model: str = "", harness: str = "") -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `session_id` is the signed-in session that asked and becomes the key's owner.
@@ -7756,6 +7757,14 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
         _check_fleet_mint_within(asking_key, wanted, scopes)
     else:
         owner_kind, owner_id = ("session" if session_id else None), session_id
+    if arbiter is not None:
+        # GRPH-3425. The start is recorded in this transaction, before the key exists: refused
+        # with a 409 (turned off, or one already running) it leaves no key and costs no try.
+        from app.models import Project
+        from app.services import arbiter_starts
+
+        arbiter_starts.begin(db, project=db.get(Project, project_id), question=bound_question,
+                             seat_id=arbiter.id, machine=machine, model=model, harness=harness)
     row, plaintext = generate_api_key(
         db, user_id, label or f"fleet {'+'.join(dict.fromkeys(wanted))}", scopes, project_id,
         FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet", commit=False,
@@ -9212,10 +9221,14 @@ def check_seats(db: Session, api_key, codes: Sequence[str]) -> dict:
     """Can this supervisor credential record observations for each of these seats? (GRPH-1648)
 
     The start-up check `gbfleet up` and `until` run before spawning a child. Read-only.
-    A seat this key's USER cannot see — an unknown code, another user's seat, a project the
-    user cannot write — answers `unknown seat`, the same for all three, so the check is no
-    better a probe than the 404 it replaces. A seat of the same user is explained: who
-    minted it, on what kind of key, and which key to run on instead.
+    A seat this KEY cannot see — an unknown code, another user's seat, a project the user
+    cannot write, a project outside the key's own (`authz.key_readable_ids`) — answers
+    `unknown seat`, the same for all four, so the check is no better a probe than the 404
+    it replaces. The person's grant is not the key's: a key made for one project learns
+    nothing of a seat in another, not its fragment, its minter or its project. A seat of
+    the same user inside the key's reach is explained: who minted it, on what kind of key,
+    and which key to run on instead. A key that supervises the seat but has no `write`
+    scope is told so, because every observation it posts would be refused.
     """
     from app.security import authz
 
@@ -9227,26 +9240,29 @@ def check_seats(db: Session, api_key, codes: Sequence[str]) -> dict:
         rows.append((c, db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(c)))))
     minters = _minter_keys(db, [r for _, r in rows if r is not None])
     user = getattr(api_key, "user_id", None)
-    key_project = getattr(api_key, "project_id", None)
+    readable = set(authz.key_readable_ids(db, api_key))
+    writable = set(authz.key_writable_ids(db, api_key))
     out: list[dict] = []
     for index, (_code, seat) in enumerate(rows):
         # The index in the list sent, and the display fragment: never the code itself, which
         # is a bearer token for as long as the seat lives.
-        if (seat is None or _seat_user(seat, minters) != user
+        if (seat is None or seat.project_id not in readable
+                or _seat_user(seat, minters) != user
                 or not authz.can_write(db, user, seat.project_id)):
             out.append({"index": index, "seat": "", "ok": False, "reason": "unknown seat"})
             continue
         shown = {"index": index, "seat": seat.code_prefix}
         if _key_supervises_seat(api_key, seat, minters):
+            if seat.project_id not in writable:
+                out.append({**shown, "ok": False, "minted_by": seat.minted_by,
+                            "reason": "this key has no `write` scope, so it cannot record "
+                                      "the seat's work; run gbfleet on a key that has it"})
+                continue
             out.append({**shown, "ok": True, "minted_by": seat.minted_by})
             continue
         minter_key = minters.get(seat.minted_by) if seat.minted_by else None
         who = f"agent {seat.minted_by}" if seat.minted_by else "the Fleet view"
-        if key_project and key_project != seat.project_id:
-            why = (f"the seat was minted by {who} in project {seat.project_id}, and this key "
-                   f"is scoped to project {key_project}; run on a key scoped to "
-                   f"{seat.project_id}")
-        elif minter_key is not None and not minter_key.project_id:
+        if minter_key is not None and not minter_key.project_id:
             why = (f"the seat was minted by {who} on an UNSCOPED key ({minter_key.prefix}), "
                    f"which can never supervise its own seats, so no key can record this "
                    f"wave; {SETUP_KEY_FIX}, and mint the seats again from there")
@@ -9707,7 +9723,7 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         raise ObservationError(422, "an observation names an item")
     stored = keys_svc.resolve_item(db, named)
     item = db.get(Item, stored) if stored else None
-    if item is None or not authz.can_write(db, api_key.user_id, item.project_id):
+    if item is None or item.project_id not in authz.key_writable_ids(db, api_key):
         raise ObservationError(404, "no such item")
     if not _wave_cut_item(db, api_key, item):
         raise ObservationError(404, "no such item")

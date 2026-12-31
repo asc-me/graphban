@@ -239,6 +239,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "signed-in member who is not a box admin is refused before anything runs.",
          "enforced", _src("app/routers/platform.py", "_refuse_install_unless_box_admin"), "code",
          scope="org", risk="standard"),
+    Rule("settings.needs_box_admin", "build", "Box-wide settings need the box admin",
+         "On a self-hosted box, the HTTPS, sign-in address, log export, GitHub App, installation "
+         "and client-metadata settings belong to the box admin. A signed-in person who is not "
+         "the box admin is refused.",
+         "enforced", _src("app/routers/settings.py", "_operator"), "code",
+         scope="org", risk="standard"),
     Rule("github_app.hosted_operator", "build", "A hosted box's GitHub App is the operator's",
          "The App belongs to the box's org and its private key is a box secret. On a hosted "
          "box the operator connects it; the callback that receives the App's id and key is "
@@ -470,12 +476,58 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "request_review (or that is one): that question goes to a person (GRPH-3109).",
          "enforced", _src("app/services/fleet.py", "_arbiter_binding"), "code",
          risk="standard"),
+    Rule("arbiter.one_start_per_question", "build",
+         "One arbiter runs on a question version at a time",
+         "Minting an arbiter key records its start, and a question version with a start that "
+         "has no ending refuses another with a 409, never a 403, so a watcher retires the seat "
+         "and looks again; no try is used. A start with no ending after 20 minutes is given up "
+         "and counts as one try (GRPH-3425).",
+         "enforced", _src("app/services/arbiter_starts.py", "begin"), "code",
+         risk="standard"),
+    Rule("arbiter.turned_off", "build",
+         "No arbiter starts once it is turned off",
+         "A start asked for after the arbiter was turned off, for the project or the server it "
+         "follows, is refused with a 409 and no key is minted; no try is used (GRPH-3425).",
+         "enforced", _src("app/services/arbiter_starts.py", "begin"), "code",
+         risk="standard"),
     Rule("project.arbiter_person_only", "build",
          "The arbiter is turned on by a signed-in project owner or admin",
          "A project's arbiter switch is off until a signed-in owner or admin turns it on "
          "(PUT /api/projects/{id}/arbiter). An API key is refused by name and so is any other "
          "member; while it is off a ruling-wanted watcher starts no child (GRPH-3110).",
          "enforced", _src("app/routers/projects.py", "_arbiter_person"), "code",
+         risk="standard"),
+    Rule("keys.arbiter_watcher_limited", "build",
+         "The arbiter watcher's key reaches only its four calls",
+         "The whole-server watcher's key (gb_wk_, no project, no expiry) reaches "
+         "/api/arbiter/questions, /starts, /tries and /watcher and nothing else: every other "
+         "route, /api/mcp included, and a path with no route is refused by name, and a route "
+         "added later is refused until it is named (GRPH-3426).",
+         "enforced", _src("app/security/authz.py", "refuse_arbiter_watcher"), "code",
+         risk="standard"),
+    Rule("settings.arbiter_key_person_only", "build",
+         "The arbiter watcher's key is made, listed and revoked by a signed-in person",
+         "POST, GET and DELETE /api/settings/arbiter/keys refuse an API key by name; nothing "
+         "changes (GRPH-3426).",
+         "enforced", _src("app/routers/settings.py", "_watcher_key_admin"), "code",
+         risk="standard"),
+    Rule("settings.arbiter_key_needs_box_admin", "build",
+         "The arbiter watcher's key is managed by a server admin",
+         "The same routes refuse a signed-in person who is not a server admin; nothing "
+         "changes (GRPH-3426).",
+         "enforced", _src("app/routers/settings.py", "_watcher_key_admin"), "code",
+         risk="standard"),
+    Rule("settings.arbiter_person_only", "build",
+         "The server's arbiter setting is changed by a signed-in person",
+         "PUT /api/settings/arbiter refuses an API key by name; nothing changes (GRPH-3424).",
+         "enforced", _src("app/routers/settings.py", "put_arbiter_setting"), "code",
+         risk="standard"),
+    Rule("settings.arbiter_needs_box_admin", "build",
+         "The server's arbiter setting is changed by a server admin",
+         "PUT /api/settings/arbiter refuses a signed-in person who is not a server admin (the "
+         "check behind full sync); nothing changes and each admin change writes an audit event "
+         "(GRPH-3424).",
+         "enforced", _src("app/routers/settings.py", "put_arbiter_setting"), "code",
          risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "

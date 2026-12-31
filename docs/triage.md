@@ -78,8 +78,8 @@ recorded source decided. **It only recommends.** It never answers a question, ne
 the work waiting on it, never moves a claim, and never overrules or loosens a rule. You decide,
 exactly as before.
 
-**Turning it on.** The arbiter is off for every project until a signed-in project admin (the
-owner or an admin) turns it on with the **Arbiter** switch at the top of this page. Only they
+**Turning it on.** One setting for the whole server (off by default; only a server admin changes it, `PUT /api/settings/arbiter`) covers every project on **Follow**, which new projects are. A project can instead be **On** or **Off** whatever the server setting is. A signed-in project admin (the
+owner or an admin) chooses it with the **Arbiter** switch at the top of this page. Only they
 see the switch. An API key cannot turn it on or off: that call is refused by
 `project.arbiter_person_only`. A recommendation is made only while a `gbfleet until --on
 ruling-wanted --project <id>` watcher is running for the project ([fleet.md](fleet.md)).
@@ -100,8 +100,10 @@ preamble: the statement of what the app is for that a person writes for the proj
 cannot write it). It uses it as a limit, never as proof: the preamble is not a source, and it
 does not settle anything the PRD leaves open. When the arbiter's recommendation goes against
 the preamble, the recommendation says so in one sentence ("Goes against what the app is for:
-…"). When the project had no preamble, the recommendation says that the arbiter had no
-statement of what the app is for. When there was a preamble and no conflict, nothing is added.
+…"). When the project had no preamble, the recommendation says "This project has no stated
+purpose, so the recommendation wasn't checked against one." A recommendation may cite only its own
+project's PRDs, memory and decisions; a source from another project, a shared or org-wide memory
+shard included, is refused even when the projects are linked. When there was a preamble and no conflict, nothing is added.
 Each recommendation records the preamble version it was made under, so a later edit does not
 change what an earlier one was weighed against. On a question to be answered first, the
 conflict stays hidden with the rest of the recommendation until you answer. Recommendations

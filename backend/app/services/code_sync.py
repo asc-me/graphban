@@ -69,7 +69,10 @@ def set_link(db: Session, *, cloud_url: str, api_key: str, org: str = "") -> Syn
     never read back out to the UI; a blank `api_key` on a re-link keeps the stored one so the
     redacted round-trip from the form can't wipe it. Overrides env SYNC_CLOUD_URL/KEY."""
     link, _ = single_row.get_or_insert(db, SyncLink, {"id": _LINK_ID})
-    link.cloud_url = cloud_url.strip().rstrip("/")
+    new_url = cloud_url.strip().rstrip("/")
+    if new_url != link.cloud_url:
+        forget_capabilities(db, link)
+    link.cloud_url = new_url
     if api_key:
         link.api_key_enc = secrets.encrypt(api_key)
     link.org = org.strip()
@@ -85,12 +88,23 @@ def set_link(db: Session, *, cloud_url: str, api_key: str, org: str = "") -> Syn
     return link
 
 
+def forget_capabilities(db: Session, link: SyncLink) -> None:
+    """Another console may not list what the last one did, and holds no report from this box
+    (GRPH-3440): forget both capabilities and what each project last reported."""
+    link.triage_facts_seen = False
+    link.detail_sharing_seen = False
+    for mapping in db.scalars(select(SyncProject)).all():
+        mapping.reported_sends = None
+        mapping.reported_detail_sharing = None
+
+
 def clear_link(db: Session) -> None:
     """Unlink — stops all sync. Local data (graph, manifests) is untouched; the row is
     blanked so a later re-link starts clean."""
     link = db.get(SyncLink, _LINK_ID)
     if link is not None:
         link.cloud_url = ""
+        forget_capabilities(db, link)
         link.api_key_enc = ""
         link.org = ""
         link.linked_at = None
@@ -504,6 +518,7 @@ def set_project_map(db: Session, mappings: list[tuple[str, str]],
             row.cloud_project_tag = ""
             # The console's choice and the stored level were the old project's.
             row.console_sync = row.console_home = row.reported_sync = None
+            row.share_details = False  # an admin's yes was for the old console project (GRPH-3481)
             row.last_push_at = row.last_push_result = row.last_push_reason = None
         if cloud in tags:
             row.cloud_project_tag = tags[cloud]

@@ -24,6 +24,7 @@ from app.routers import (
     agent,
     analytics,
     apikeys,
+    arbiter as arbiter_routes,
     assistant,
     auth,
     bench,
@@ -863,6 +864,27 @@ app.add_middleware(
 app.add_middleware(RequestIdMiddleware)
 
 
+@app.middleware("http")
+async def fence_arbiter_watcher_key(request, call_next):
+    """The arbiter watcher key reaches its four calls and nothing else (GRPH-3426). Its text
+    says what it is (`gb_wk_`), so this refuses it on every other path with no lookup, on a
+    route that reads no key and on a path with no route as well. One rule names the refusal."""
+    from app.security.apikey import WATCHER_PREFIX
+    from app.security.authz import ARBITER_WATCHER_KEY_RULE
+    from app.security.deps import ARBITER_WATCHER_KEY_ROUTES, watcher_route_allowed
+
+    raw = request.headers.get("x-api-key") or ""
+    auth = request.headers.get("authorization") or ""
+    if not raw and auth.lower().startswith("bearer "):
+        raw = auth.split(" ", 1)[1]
+    if raw.startswith(WATCHER_PREFIX) and not watcher_route_allowed(request.url.path):
+        return await _refused_handler(request, Refused(
+            403, f"the arbiter watcher key reaches only its own calls; it cannot call "
+            f"{request.url.path}", rule_id=ARBITER_WATCHER_KEY_RULE,
+            hint="this key reaches only " + ", ".join(sorted(ARBITER_WATCHER_KEY_ROUTES))))
+    return await call_next(request)
+
+
 _seen_hosts: set[str] = set()
 
 
@@ -923,6 +945,7 @@ app.include_router(bench.router, prefix=API)
 app.include_router(live.router, prefix=API)
 app.include_router(learning.router, prefix=API)
 app.include_router(apikeys.router, prefix=API)
+app.include_router(arbiter_routes.router, prefix=API)
 app.include_router(agent.router, prefix=API)
 app.include_router(assistant.router, prefix=API)
 app.include_router(prds.router, prefix=API)

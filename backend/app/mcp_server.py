@@ -324,7 +324,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 # ADVERTISED, and it was not — so the role gate on `status: done` was unreachable through the published schema. A worker wrote `done` on the acceptance walk by simply not sending what it had no way to know it should.
-                "agent_id": {"type": "string", "description": "You. Required to move past review when a fleet runs."},
+                "agent_id": {"type": "string", "description": "Required past fleet review or to attest as an agent."},
                 "id": {"type": "string"},
                 "status": {"type": "string", "enum": _STATUS_ENUM},
                 "title": {"type": "string"},
@@ -3155,13 +3155,24 @@ def _item_dict(item) -> dict:
     return items_svc.item_dict(item)
 
 
+def _out_of_reach(db, key, project_id: str, missing: str, refusal: str, *,
+                  missing_hint: str | None = None, refusal_hint: str | None = None):
+    """A record outside the key's reach answers exactly as a missing one does, so a lookup
+    by id cannot tell the two apart. Someone who can already read the record (the key's
+    own person is a member of its project) is told what is missing: nothing is hidden."""
+    if key is not None and key.user_id and authz.can_read(db, key.user_id, project_id):
+        raise authz.Forbidden(refusal, hint=refusal_hint)
+    raise errors.NotFound(missing, hint=missing_hint)
+
+
 def _readable_prd(db, prd_id: str, readable, *, key=None, tool: str = "get_prd"):
     prd = prd_svc.get_prd(db, prd_id, project_ids=readable)
     if prd is None:
         raise errors.NotFound(f"prd not found: {prd_id}")
     if prd.project_id not in readable:
         if key is None or authz.through_link(db, key, tool, prd.project_id) != "read":
-            raise authz.Forbidden(f"prd {prd_id!r} is outside this key's project scope")
+            _out_of_reach(db, key, prd.project_id, f"prd not found: {prd_id}",
+                          f"prd {prd_id!r} is outside this key's project scope")
     return prd
 
 
@@ -3187,14 +3198,15 @@ def _key_user_id(db, key: ApiKey) -> str | None:
     return key.user_id if key.user_id and db.get(User, key.user_id) is not None else None
 
 
-def _writable_prd(db, prd_id: str, allowed):
+def _writable_prd(db, prd_id: str, allowed, key=None):
     """Scope-gated like every other write tool. Checked BEFORE the service call, so a key
     without write scope cannot learn whether a PRD exists by reading the error."""
     prd = prd_svc.get_prd(db, prd_id, project_ids=allowed)
     if prd is None:
         raise errors.NotFound(f"prd not found: {prd_id}")
     if prd.project_id not in allowed:
-        raise authz.Forbidden(f"prd {prd_id!r} is outside this key's write scope")
+        _out_of_reach(db, key, prd.project_id, f"prd not found: {prd_id}",
+                      f"prd {prd_id!r} is outside this key's write scope")
     return prd
 
 
@@ -3549,11 +3561,12 @@ def _scoped_item(db: Session, item_id: str, scope_ids: list[str], *,
         if (reached == "read_filed" and tool == "get_item_details"
                 and item.filed_from_project_id == key.project_id):
             return item
-    raise authz.Forbidden(
+    _out_of_reach(
+        db, key, item.project_id, f"item not found: {item_id}",
         f"item {item_id!r} is outside this key's project scope",
-        hint=(authz.missing_link_hint(db, key, tool, item.project_id)
-              if key is not None and tool else None),
-    )
+        missing_hint="use search_items to find a valid id",
+        refusal_hint=(authz.missing_link_hint(db, key, tool, item.project_id)
+                      if key is not None and tool else None))
 
 
 def _unregistered_planner_call(tool: str, project_id: str) -> errors.Validation:
@@ -3864,9 +3877,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     # Refused rather than silently demoted to a `note`. A demotion here would leave the
     # caller believing it had attested something and the item quietly unprovable — the
     # failure would surface much later, at a refusal nobody could explain.
+    evidence = args.get("evidence") or []
     if writes and any(
             isinstance(e, dict) and e.get("adapter") == items_svc.OWNER_CLOSE_ADAPTER
-            for e in (args.get("evidence") or [])):
+            for e in evidence):
         # THE CALL (GRPH-1030). A gate-scoped key could otherwise mint `owner.close`
         # and complete through update_item, impersonating a human owner. The adapter
         # is a REST-only act.
@@ -3875,20 +3889,19 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             hint="record proof as test or sabotage receipts; a human owner closes "
                  "merged work from Tracker",
         )
-    if writes and (args.get("head_commit") or any(
-            (e or {}).get("kind") == "attestation"
-            for e in (args.get("evidence") or []) if isinstance(e, dict))):
-        attesting = any(
-            (e or {}).get("kind") == "attestation"
-            for e in (args.get("evidence") or []) if isinstance(e, dict))
+    attestations = [
+        e for e in evidence
+        if isinstance(e, dict) and items_svc.evidence_kind(e) == "attestation"
+    ] if writes else []
+    if writes and (args.get("head_commit") or attestations):
         if "gate" not in (key.scopes or []):
             # An attestation stays gate-only. A head_commit alone is the builder naming
             # the push the supervisor already recorded (GRPH-2637). An unverified head
             # is still refused, and the refusal still names `head_commit`.
-            if attesting or not _builder_head_on_branch(db, key, args, session_id):
+            if attestations or not _builder_head_on_branch(db, key, args, session_id):
                 why = (
                     "the head is not on the item's branch"
-                    if not attesting
+                    if not attestations
                     else "those need the 'gate' scope, which is held by completion "
                          "adapters (CI, a reviewer signing off), not by building agents"
                 )
@@ -3911,9 +3924,33 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # this decides whether the identified caller may attest THIS item.  Keyed on the
             # same `built_by` column `claim_review` (fleet.py:1311) and `sign_off` (fleet.py:1420)
             # already use — the self-review ban was never held up by the role, it was held up
-            # by authorship.  An adapter key (CI, a sync bridge) carries no agent identity, so
-            # `_agent_for_call` returns None, the comparison has nothing to compare, and the
-            # write proceeds exactly as today.
+            # by authorship. A fleet-wave key needs attribution even before its first
+            # registration. A standalone adapter key can attest without an agent.
+            if attestations and (
+                    (key.fleet_wave or "").strip()
+                    or db.query(Agent.id).filter(Agent.api_key_id == key.id).first() is not None):
+                _named = args.get("agent_id")
+                _named_id = _named.strip() if isinstance(_named, str) else ""
+                # `_agent_for_call` ignores an id that is not on this key and falls
+                # back to the session (or None). A made-up or foreign id would then
+                # skip the built_by comparison. Require the named id to resolve.
+                if (not _named_id
+                        or _agent_for_call(db, key, args, session_id) != _named_id):
+                    raise errors.Refused(
+                        403,
+                        f"api key {key.name!r} requires an `attestation` to name "
+                        "an agent registered on this key",
+                        rule_id="review.role_gated_tools",
+                        hint="pass `agent_id` with the attestation",
+                    )
+                if any(str(e.get("adapter") or "").strip().lower() == "ci" for e in attestations):
+                    raise errors.Refused(
+                        403,
+                        f"api key {key.name!r} cannot store an attestation under the `ci` adapter name",
+                        rule_id="review.role_gated_tools",
+                        hint="use your own adapter name. `ci` is reserved for keys outside a fleet wave "
+                             "with no registered agents",
+                    )
             _author = _agent_for_call(db, key, args, session_id)
             if _author:
                 _item_ref = args.get("id") or args.get("item_id")
@@ -4830,7 +4867,7 @@ def tool_add_memory(call: ToolCall) -> Any:
     if cached is not None:
         return _shard_dict(cached)
     if args.get("item_id"):
-        _scoped_item(db, args["item_id"], allowed)
+        _scoped_item(db, args["item_id"], allowed, key=key)
     quotas.enforce_shard_quota(db, quotas.org_id_for_project(db, pid))
     # Agent-written memory enters as a CANDIDATE — it reaches the trusted
     # retrieval path only after a human publishes it (AL-49).
@@ -5313,7 +5350,7 @@ def tool_set_entitlement(call: ToolCall) -> Any:
 
 def tool_delegate(call: ToolCall) -> Any:
     db, args, key, session_id, readable = call.db, call.args, call.key, call.session_id, call.readable
-    item = _scoped_item(db, args["id"], readable)
+    item = _scoped_item(db, args["id"], readable, key=key)
     me = _agent_for_call(db, key, args, session_id)
     if not me:
         raise _unregistered_planner_call("delegate", item.project_id)
@@ -5632,7 +5669,7 @@ def tool_sign_off(call: ToolCall) -> Any:
 
 def tool_bounce(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    _scoped_item(db, args["id"], allowed)
+    _scoped_item(db, args["id"], allowed, key=key)
     agent = fleet_svc.caller_identity(args.get("agent_id"), key)
     try:
         item = fleet_svc.bounce(
@@ -5754,7 +5791,7 @@ def tool_mint_enrolment(call: ToolCall) -> Any:
     project_id = pid
     item = None
     if item_key:
-        item = _scoped_item(db, item_key, readable)
+        item = _scoped_item(db, item_key, readable, key=key)
         item_id = item.id
         project_id = item.project_id
     # GRPH-1039. Checked for EVERY mint, not only the bound one, and after the project is
@@ -5845,7 +5882,7 @@ def tool_bench(call: ToolCall) -> Any:
     try:
         if args.get("action") == "open_run":
             return bench_svc.open_run(db, project_id=pid, user_id=key.user_id,
-                                      body=args.get("body") or {})
+                                      body=args.get("body") or {}, asking_key=key)
         if args.get("action") == "post_result":
             return bench_svc.post_result(db, project_id=pid, body=args.get("body") or {})
         if args.get("action") == "get_suite":
@@ -5905,7 +5942,7 @@ def tool_heartbeat(call: ToolCall) -> Any:
         return {"agent_id": live.id, "state": live.state,
                 "heartbeat_interval_seconds": fleet_svc.heartbeat_interval_seconds(),
                 "presence_ttl_seconds": fleet_svc.presence_ttl_seconds()}
-    _scoped_item(db, args["id"], allowed)  # raises the precise error first
+    _scoped_item(db, args["id"], allowed, key=key)  # raises the precise error first
     # One call keeps BOTH alive (PRD-17 D1). An agent that heartbeats its item lease but
     # not its presence would be declared dead while visibly working — and the roster
     # would then be reporting the opposite of what is happening.
@@ -5928,7 +5965,7 @@ def tool_heartbeat(call: ToolCall) -> Any:
 
 def tool_release_item(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    _scoped_item(db, args["id"], allowed)
+    _scoped_item(db, args["id"], allowed, key=key)
     agent = fleet_svc.caller_identity(args.get("agent_id"), key)
     item = items_svc.release_item(db, args["id"], agent,
                                   to_status=args.get("to_status", "next"),
@@ -6017,7 +6054,7 @@ def tool_file_suggested_item(call: ToolCall) -> Any:
 
 def tool_answer_wait(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    _scoped_item(db, args["wait"], allowed)
+    _scoped_item(db, args["wait"], allowed, key=key)
     agent = fleet_svc.caller_identity(args.get("agent_id"), key)
     user = db.get(User, key.user_id) if key.user_id else None
     try:
@@ -6035,7 +6072,7 @@ def tool_recommend_ruling(call: ToolCall) -> Any:
     from app.services import rulings as rulings_svc
 
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    _scoped_item(db, args["wait"], allowed)
+    _scoped_item(db, args["wait"], allowed, key=key)
     agent = fleet_svc.caller_identity(args.get("agent_id"), key)
     try:
         return rulings_svc.recommend(
@@ -6061,7 +6098,8 @@ def tool_recommend_ruling(call: ToolCall) -> Any:
 
 def tool_extract_lessons(call: ToolCall) -> Any:
     db, args, defer, allowed = call.db, call.args, call.defer, call.allowed
-    _scoped_item(db, args["id"], allowed)
+    key = call.key
+    _scoped_item(db, args["id"], allowed, key=key)
     item_id = args["id"]
 
     def _run_extract() -> None:
@@ -6095,7 +6133,8 @@ def tool_prd_coverage(call: ToolCall) -> Any:
         raise errors.NotFound(f"prd not found: {args['prd_id']}")
     if prd.project_id not in readable:
         if authz.through_link(db, key, name, prd.project_id) != "read":
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+            _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's project scope")
     return prd_svc.coverage(db, prd)
 
 
@@ -6109,7 +6148,8 @@ def tool_decompose_prd(call: ToolCall) -> Any:
         # A live link does not admit this write. through_link names the tool;
         # no row keeps today's sentence.
         authz.through_link(db, key, name, prd.project_id)
-        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+        _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's project scope")
     # GRPH-2377. Answered inside the client's timeout, or `pending` with a job: the
     # same call sent again resumes it.
     from app.services import decompose as decompose_svc
@@ -6188,10 +6228,11 @@ def tool_get_prd(call: ToolCall) -> Any:
         back_read = reached == "read_filed" and authz.linked_prd_editor(
             db, key.project_id or "", prd) is not None
         if reached != "read" and not back_read:
-            raise authz.Forbidden(
+            _out_of_reach(
+                db, key, prd.project_id, f"prd not found: {args['prd_id']}",
                 f"prd {args['prd_id']!r} is outside this key's project scope",
-                hint=(authz.missing_link_hint(db, key, name, prd.project_id)
-                      if reached == "read_filed" else None))
+                refusal_hint=(authz.missing_link_hint(db, key, name, prd.project_id)
+                              if reached == "read_filed" else None))
     return {
         "id": prd.key,
         "project_id": prd.project_id,
@@ -6240,7 +6281,8 @@ def tool_update_prd(call: ToolCall) -> Any:
         # GRPH-2914. A live link admits the row; which PRD, which field and until when is
         # `linked_prd_write`, before any write.
         if authz.through_link(db, key, name, prd.project_id) != "edit":
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+            _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's project scope")
         withdrawing = authz.linked_prd_write(db, key, prd, args) == "withdraw"
         projects_svc.refuse_if_archived(db, prd.project_id, "update_prd")
         linked_edit = any(args.get(f) is not None for f in ("title", "body"))
@@ -6309,7 +6351,8 @@ def tool_answer_grill(call: ToolCall) -> Any:
         raise errors.NotFound(f"prd not found: {args['prd_id']}")
     if prd.project_id not in allowed:
         authz.through_link(db, key, name, prd.project_id)
-        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's write scope")
+        _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's write scope")
     answer = (args.get("answer") or "").strip()
     if not answer:
         raise errors.Validation("answer is empty; relay what the author actually said")
@@ -6379,7 +6422,8 @@ def tool_grill_prd(call: ToolCall) -> Any:
     if prd is None:
         raise errors.NotFound(f"prd not found: {args['prd_id']}")
     if prd.project_id not in readable:
-        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+        _out_of_reach(db, key, prd.project_id, f"prd not found: {args['prd_id']}",
+                          f"prd {args['prd_id']!r} is outside this key's project scope")
     # Not `ai_command_detail`. That call sends the body to `_COMMANDS["grill"]`
     # and never reads the transcript, so a settled grill was asked a fresh list
     # (GRPH-1123). This is the stream's prompt, and it still writes nothing.
@@ -6445,7 +6489,7 @@ def tool_prd_acceptance(call: ToolCall) -> Any:
 
 def tool_request_rebaseline(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    prd = _writable_prd(db, args["prd_id"], allowed)
+    prd = _writable_prd(db, args["prd_id"], allowed, key)
     try:
         prd_svc.request_rebaseline(
             db, prd, reason_type=args["reason_type"], reason=args["reason"],
@@ -6460,7 +6504,7 @@ def tool_request_rebaseline(call: ToolCall) -> Any:
 
 def tool_submit_verdict(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    prd = _writable_prd(db, args["prd_id"], allowed)
+    prd = _writable_prd(db, args["prd_id"], allowed, key)
     try:
         v = prd_svc.record_verdict(
             db, prd, outcome=args["outcome"], citations=args["citations"],
@@ -6477,7 +6521,7 @@ def tool_submit_verdict(call: ToolCall) -> Any:
 
 def tool_close_prd(call: ToolCall) -> Any:
     db, args, key, allowed = call.db, call.args, call.key, call.allowed
-    prd = _writable_prd(db, args["prd_id"], allowed)
+    prd = _writable_prd(db, args["prd_id"], allowed, key)
     try:
         out = dict(prd_svc.close_prd(
             db, prd, dispositions=args["dispositions"], verdict=args.get("verdict", ""),
@@ -7490,7 +7534,10 @@ async def mcp_endpoint(
             # start another child. Other modes still need the local receipt.
             hint = ("run the FULL suite on the named engine and attach a test receipt whose "
                     "detail says so, e.g. 'Postgres full suite: N passed', then send review again")
-            if "waiting for CI" in str(e):
+            if isinstance(e, items_svc.EvidenceCIFailed):
+                hint = ("do not wait: CI has failed at this head. Keep the claim, fix the "
+                        "failure on this branch, push, and send review again")
+            elif "waiting for CI" in str(e):
                 hint = ("keep the claim and wait for suite_green at the named head; do not "
                         "exit. The drain must not start another child while that head has "
                         "no suite_green")

@@ -34,6 +34,9 @@ _PUBLIC = ("id", "kind", "target_type", "target_id", "base_version", "payload",
 _OMIT_WHEN_NULL = ("target_type", "target_id", "base_version")
 
 
+_SENDS = ("triage_facts", "detail_sharing", "answer_decision")
+
+
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -101,12 +104,18 @@ class FakeConsole:
         self._raise: BaseException | None = None
         self._status: int | None = None
         self._retry_after: int | None = None
+        #: Next project-entities POST answers 422 naming this field (GRPH-3440).
+        self._entities_field: str | None = None
         #: GBC-P23. What the box-push receipt lists in ``capabilities``.
         self.receipt_capabilities: list[str] = []
         #: What ``GET /api/config`` advertises.
         self.features: dict = {"item_digests": True}
         #: Every ``POST /api/sync/project-sync`` the console stored: (token, project, level).
         self.effective_reports: list[tuple[str, str, str]] = []
+        #: GRPH-3440: every report body stored, as (token, project, body), and the last
+        #: ``sends`` / ``detail_sharing`` per (token, project): None when not reported.
+        self.report_bodies: list[tuple[str, str, dict]] = []
+        self.reported: dict[tuple[str, str], dict] = {}
         #: Every 403/422 answered, as (path, status, detail, field).
         self.refusals: list[tuple[str, int, str, str | None]] = []
         #: Accepted bodies: digests by (token, project name), people by (token, project name).
@@ -237,6 +246,10 @@ class FakeConsole:
         """The next call answers 429 with ``Retry-After: seconds``."""
         self._retry_after = seconds
 
+    def refuse_entities_once(self, field: str) -> None:
+        """The next ``POST /api/sync/project-entities`` answers 422 naming ``field``."""
+        self._entities_field = field
+
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
 
@@ -290,6 +303,9 @@ class FakeConsole:
         if path == "/api/sync/project-sync" and request.method == "POST":
             return self._project_sync(request, token)
         if path == "/api/sync/project-entities" and request.method == "POST":
+            if self._entities_field is not None:
+                field, self._entities_field = self._entities_field, None
+                return self._problem(422, f"{field} is not accepted", field=field)
             return self._push(request, token)
         if path == "/api/sync/project-entities" and request.method == "DELETE":
             return self._purge(request, token)
@@ -550,9 +566,19 @@ class FakeConsole:
         if level not in ("full", "summaries"):
             return self._problem(422, "effective_sync must be full or summaries",
                                  field="effective_sync")
+        sends = body.get("sends")
+        if "sends" in body and (not isinstance(sends, list) or len(set(sends)) != len(sends)
+                                or any(x not in _SENDS for x in sends)):
+            return self._problem(422, "sends names an unknown or repeated group", field="sends")
+        sharing = body.get("detail_sharing")
+        if "detail_sharing" in body and sharing not in ("on", "off"):
+            return self._problem(422, "detail_sharing must be on or off", field="detail_sharing")
         replica.effective[token] = level
         self.effective_reports.append((token, project, level))
-        return self._respond(200, json={"project_id": project, "effective_sync": level})
+        self.report_bodies.append((token, project, dict(body)))
+        self.reported[(token, project)] = {"sends": sends, "detail_sharing": sharing}
+        return self._respond(200, json={"project_id": project, "effective_sync": level,
+                                        "sends": sends, "detail_sharing": sharing})
 
     def _by_name(self, name: str, token: str) -> _Replica | None:
         for replica in self._by_id.values():
