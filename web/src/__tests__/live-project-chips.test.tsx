@@ -1,0 +1,251 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { LiveView } from "@/features/live/LiveView";
+import { ProjectProvider } from "@/features/ProjectContext";
+import { api } from "@/lib/api";
+import type { AlertRow, LiveAgent, LiveBoard, LiveRoom, LiveRooms, LiveStage } from "@/lib/types";
+import { LIVE_STAGES } from "@/lib/types";
+
+/** GRPH-3525 (PRD GRPH-P164 "Project chips and header"): project chips show and hide rooms,
+ *  hidden rooms are remembered in the browser, and the Show list leaves benchmark projects
+ *  out until "Show benchmark projects" is on. */
+
+const base = {
+  visibility: "private", description: "", share_global_memory: false, auto_extract: true,
+  mcp_enabled: true, embed_model: "", credential_id: null, model_override: "",
+  memory_auto_reject: true, memory_write_mode: "review", memory_llm_judge: false,
+  agent_adjudication: false, allow_self_review: false,
+};
+
+const projects = [
+  { ...base, id: "core", tag: "CORE", name: "Core", accent: "#c6f24e", is_benchmark: false },
+  { ...base, id: "side", tag: "SIDE", name: "Side", accent: "#7ca2ff", is_benchmark: false },
+  { ...base, id: "bench", tag: "BNCH", name: "Bench Lab", accent: "#f2a24e", is_benchmark: true },
+];
+
+type Holding = LiveAgent["holdings"][number];
+
+function holding(id: string, stage: LiveStage | null, over: Partial<Holding> = {}): Holding {
+  return {
+    id, title: `title ${id}`, status: "in_progress", phase: "building", phase_basis: "x",
+    pr: { state: "unrecorded" }, stage, blocked: false, bounces: 0, escalated: false,
+    sort_order: 0, number: Number(id.split("-")[1]), kind: "feature", prd: null, line: null,
+    ...over,
+  };
+}
+
+function agent(id: string, holdings: Holding[], over: Partial<LiveAgent> = {}): LiveAgent {
+  return {
+    id, key: id.toUpperCase(), label: `agent-${id}`, role: "worker", vendor: "anthropic",
+    model: "opus", state: "working", last_seen_at: "2026-12-25T12:00:00Z", worktree: null,
+    branch: null, branch_orphaned: false, last_call: null, calls_in_window: 0,
+    silence_seconds: null, call_state: "never", status: null, status_state: "unreported",
+    file_state: "leased", files: [], holdings, ...over,
+  };
+}
+
+function board(agents: LiveAgent[], over: Partial<LiveBoard> = {}): LiveBoard {
+  return {
+    served_at: "2026-12-25T12:00:10Z", heartbeat_interval_seconds: 50, presence_ttl_seconds: 150,
+    truncated: false, total_agents: agents.length, online_agents: agents.length,
+    unattributed_count: 0, by_role: {}, roles: ["planner", "worker", "reviewer"],
+    window_seconds: 500, retention_days: 7,
+    users: agents.length
+      ? [{ user_id: "u1", label: "Blair", initials: "BL", color: null, online: agents.length,
+           total: agents.length, unattributed_calls: 0, unattributed_by_key: [], agents }]
+      : [],
+    user_counts: [],
+    stages: LIVE_STAGES.map((stage) => ({ stage, agents: 0 })),
+    ...over,
+  };
+}
+
+function room(project_id: string, name: string, b: LiveBoard, direction: LiveRoom["direction"] = "self"): LiveRoom {
+  return { project_id, name, direction, board: b };
+}
+
+function selfRooms(id: string): LiveRooms {
+  const p = projects.find((x) => x.id === id)!;
+  return { served_at: "", project_id: id, rooms: [room(id, p.name, board([]))] };
+}
+
+let rooms: LiveRooms;
+let alerts: AlertRow[] = [];
+
+vi.mock("@/lib/api", () => ({
+  setActiveProjectId: vi.fn(),
+  api: {
+    projects: vi.fn(async () => projects),
+    config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
+    live: vi.fn(async () => rooms.rooms[0]?.board ?? board([])),
+    liveRooms: vi.fn(async () => rooms),
+    liveFeed: vi.fn(async () => ({ served_at: "", retention_days: 7, state: "never", rows: [] })),
+    liveProjectFeed: vi.fn(async () => ({ served_at: "", retention_days: 7, state: "never", rows: [] })),
+    fleet: vi.fn(async () => ({
+      agents: [], online: 0, total: 0, by_role: {}, posture: "single-agent", roles: [],
+      presence_ttl_seconds: 150, heartbeat_interval_seconds: 50, review_queue: [], clusters: [],
+      seats: [], credentials: [], waves: [], profile: null, policy: null, measured: [],
+    })),
+    myAlerts: vi.fn(async () => ({ unread: alerts.length, alerts })),
+  },
+}));
+
+function renderLive(path = "/live") {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[path]}>
+        <ProjectProvider>
+          <Routes>
+            <Route path="/live" element={<LiveView />} />
+            <Route path="/p/:tag/live" element={<LiveView />} />
+          </Routes>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+async function roomEl(name: string) {
+  return within(await screen.findByRole("region", { name: `Room ${name}` }));
+}
+
+function chips() {
+  return within(screen.getByTestId("project-chips"));
+}
+
+describe("Live project chips and Show list (GRPH-3525)", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.mocked(api.liveRooms).mockReset();
+    alerts = [];
+    rooms = {
+      served_at: "2026-12-25T12:00:10Z", project_id: "core",
+      rooms: [
+        room("core", "Core", board([
+          agent("a1", [holding("CORE-1", "build", {
+            status: "blocked", blocked: true, question_state: "response_needed",
+          })]),
+        ])),
+        room("side", "Side", board([]), "out"),
+      ],
+    };
+    vi.mocked(api.liveRooms).mockImplementation(async () => rooms);
+  });
+
+  afterEach(() => {
+    window.localStorage.clear();
+  });
+
+  it("a chip hides its room with aria-pressed, keeps the needs-you mark while hidden, and Show all brings it back", async () => {
+    renderLive();
+    await roomEl("Core");
+    await roomEl("Side");
+    const coreChip = chips().getByRole("button", { name: "Core" });
+    const sideChip = chips().getByRole("button", { name: "Side" });
+    expect(coreChip).toHaveAttribute("aria-pressed", "true");
+    expect(sideChip).toHaveAttribute("aria-pressed", "true");
+    expect(within(coreChip).getByTestId("project-chip-needs-you")).toBeInTheDocument();
+    expect(within(sideChip).queryByTestId("project-chip-needs-you")).toBeNull();
+    expect(chips().queryByRole("button", { name: "Show all" })).toBeNull();
+
+    fireEvent.click(coreChip);
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Room Core" })).not.toBeInTheDocument());
+    expect(chips().getByRole("button", { name: "Core" })).toHaveAttribute("aria-pressed", "false");
+    // The room is hidden, yet its needs-you mark stays on the chip.
+    expect(within(chips().getByRole("button", { name: "Core" })).getByTestId("project-chip-needs-you"))
+      .toBeInTheDocument();
+
+    const showAll = chips().getByRole("button", { name: "Show all" });
+    fireEvent.click(showAll);
+    await roomEl("Core");
+    expect(chips().getByRole("button", { name: "Core" })).toHaveAttribute("aria-pressed", "true");
+    expect(chips().queryByRole("button", { name: "Show all" })).toBeNull();
+  });
+
+  it("a hidden room stays hidden after a reload, and Show all brings every room back", async () => {
+    const first = renderLive();
+    await roomEl("Side");
+    fireEvent.click(chips().getByRole("button", { name: "Side" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Room Side" })).not.toBeInTheDocument());
+    first.unmount();
+
+    renderLive();
+    await roomEl("Core");
+    expect(screen.queryByRole("region", { name: "Room Side" })).not.toBeInTheDocument();
+    expect(chips().getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "false");
+    expect(chips().getByRole("button", { name: "Show all" })).toBeInTheDocument();
+
+    fireEvent.click(chips().getByRole("button", { name: "Show all" }));
+    await roomEl("Side");
+    expect(chips().getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("benchmark projects are not in the Show list by default and are listed once Show benchmark projects is on", async () => {
+    renderLive();
+    await roomEl("Core");
+    const select = screen.getByLabelText("Project filter");
+    expect(within(select).queryByRole("option", { name: "Bench Lab and linked" })).toBeNull();
+    expect(within(select).getByRole("option", { name: "All projects" })).toBeInTheDocument();
+
+    const toggle = screen.getByLabelText("Show benchmark projects");
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(within(select).getByRole("option", { name: "Bench Lab and linked" })).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(within(select).queryByRole("option", { name: "Bench Lab and linked" })).toBeNull();
+  });
+
+  it("with benchmark projects hidden, All projects makes no rooms request for one", async () => {
+    vi.mocked(api.liveRooms).mockImplementation(async (id?: string) => selfRooms(id ?? "core"));
+    renderLive();
+    await roomEl("Core");
+    vi.mocked(api.liveRooms).mockClear();
+
+    fireEvent.change(screen.getByLabelText("Project filter"), { target: { value: "__all__" } });
+    await waitFor(() => expect(vi.mocked(api.liveRooms).mock.calls.map((c) => c[0])).toContain("side"));
+    const asked = vi.mocked(api.liveRooms).mock.calls.map((c) => c[0]);
+    expect(asked).not.toContain("bench");
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((id) => id === "core" || id === "side")).toBe(true);
+
+    fireEvent.click(screen.getByLabelText("Show benchmark projects"));
+    await waitFor(() => expect(vi.mocked(api.liveRooms).mock.calls.map((c) => c[0])).toContain("bench"));
+    await roomEl("Bench Lab");
+  });
+
+  it("with benchmark projects hidden, a direct link to one opens its room", async () => {
+    vi.mocked(api.liveRooms).mockImplementation(async (id?: string) => selfRooms(id ?? "bench"));
+    renderLive("/p/BNCH/live");
+    await roomEl("Bench Lab");
+    expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project"))).toEqual(["bench"]);
+    expect(screen.getByLabelText("Show benchmark projects")).not.toBeChecked();
+  });
+
+  it("with benchmark projects hidden, a room linked to one shows its name as a clickable link", async () => {
+    vi.mocked(api.liveRooms).mockImplementation(async (id?: string) => {
+      if (id === "core") {
+        return {
+          served_at: "", project_id: "core",
+          rooms: [
+            room("core", "Core", board([])),
+            room("bench", "Bench Lab", board([]), "out"),
+          ],
+        };
+      }
+      return selfRooms(id ?? "core");
+    });
+    renderLive();
+    const core = await roomEl("Core");
+    expect(screen.getByLabelText("Show benchmark projects")).not.toBeChecked();
+    const link = within(core.getByTestId("room-links")).getByRole("button", { name: "BNCH" });
+    fireEvent.click(link);
+    await waitFor(() =>
+      expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project"))).toEqual(["bench"]),
+    );
+  });
+});

@@ -123,6 +123,7 @@ function setReducedMotion(on: boolean) {
 
 describe("Live rooms (GRPH-2937)", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     // Reset here, not at the end of the test that changed it: a failing test must not leak
     // its implementation into the next.
     vi.mocked(api.liveRooms).mockReset().mockImplementation(async () => rooms);
@@ -138,6 +139,7 @@ describe("Live rooms (GRPH-2937)", () => {
 
   afterEach(() => {
     delete (window as { matchMedia?: unknown }).matchMedia;
+    window.localStorage.clear();
   });
 
   it("never shows the Showing N of M agents bar on the rooms view", async () => {
@@ -461,7 +463,9 @@ describe("Live rooms (GRPH-2937)", () => {
     const list = within(await screen.findByRole("region", { name: "Alerts" }));
     expect(list.getByText("Needs a person")).toBeInTheDocument();
     expect(list.getByText("Pick a schema")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Show Side" })).toBeInTheDocument();
+    const chips = within(screen.getByTestId("project-chips"));
+    expect(chips.getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "false");
+    expect(chips.getByRole("button", { name: "Show all" })).toBeInTheDocument();
   });
 
   it("an alert outside the filter has no row; its needs-a-person ones count in the outside badge (GRPH-2940)", async () => {

@@ -37,19 +37,21 @@ function roomLinks(
   rooms: LiveRoom[],
   label: (r: LiveRoom) => string,
 ): RoomLinks {
-  const to: string[] = [];
-  const from: string[] = [];
+  const to: RoomLinks["to"] = [];
+  const from: RoomLinks["from"] = [];
+  const add = (list: RoomLinks["to"], other: LiveRoom) =>
+    list.push({ id: other.project_id, label: label(other) });
   if (room.direction === "self") {
     for (const other of rooms) {
       if (other.project_id === room.project_id) continue;
-      if (other.direction === "out" || other.direction === "both") to.push(label(other));
-      if (other.direction === "in" || other.direction === "both") from.push(label(other));
+      if (other.direction === "out" || other.direction === "both") add(to, other);
+      if (other.direction === "in" || other.direction === "both") add(from, other);
     }
   } else {
     const home = rooms.find((r) => r.direction === "self");
     if (home && home.project_id !== room.project_id) {
-      if (room.direction === "in" || room.direction === "both") to.push(label(home));
-      if (room.direction === "out" || room.direction === "both") from.push(label(home));
+      if (room.direction === "in" || room.direction === "both") add(to, home);
+      if (room.direction === "out" || room.direction === "both") add(from, home);
     }
   }
   return { to, from };
@@ -76,27 +78,16 @@ export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, 
   const moved = useMovedTickets(rooms);
   const [soloId, setSoloId] = React.useState<string | null>(null);
   const shown = rooms.filter((r) => !hidden.has(r.project_id));
-  const hiddenRooms = rooms.filter((r) => hidden.has(r.project_id));
   const solo = soloId && shown.some((r) => r.project_id === soloId) ? soloId : null;
   const visible = solo ? shown.filter((r) => r.project_id === solo) : shown;
   const label = (r: LiveRoom) => projectTags?.[r.project_id] ?? r.name;
+  // Following a link to another room opens it alone, even if it was hidden.
+  function openRoom(projectId: string) {
+    if (hidden.has(projectId)) onShow(projectId);
+    if (rooms.some((r) => r.project_id === projectId)) setSoloId(projectId);
+  }
   return (
     <div className="space-y-3">
-      {hiddenRooms.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
-          <span>Hidden:</span>
-          {hiddenRooms.map((r) => (
-            <button
-              key={r.project_id}
-              type="button"
-              onClick={() => onShow(r.project_id)}
-              className="rounded-md border border-control px-1.5 py-0.5 hover:border-control-hover hover:text-fg-2"
-            >
-              Show {r.name}
-            </button>
-          ))}
-        </div>
-      )}
       {solo && (
         <button
           type="button"
@@ -122,6 +113,7 @@ export function Rooms({ rooms, initialView, projectTags, hidden, stale, onHide, 
               moved={roomMoved}
               reduced={reduced || !!stale?.has(r.project_id)}
               onOpenAlone={() => setSoloId(r.project_id)}
+              onOpenRoom={openRoom}
               onHide={() => {
                 if (solo === r.project_id) setSoloId(null);
                 onHide(r.project_id);
