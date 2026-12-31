@@ -129,6 +129,26 @@ def test_triage_says_why_only_where_the_arbiter_is_on(client, auth, db):
     assert client.get("/api/projects/core/triage", headers=auth).json()["arbiter_not_coming"] is None
 
 
+def test_a_failed_arbiter_read_is_named_not_a_clean_null(client, auth, monkeypatch):
+    """A failed `not_coming` must not look like the arbiter being off or running.
+
+    Sabotage: drop `failed.append("arbiter")` in `triage.feed` -> this test fails.
+    """
+    client.put("/api/projects/core/arbiter", json={"on": True}, headers=auth)
+    on = client.get("/api/projects/core/triage", headers=auth).json()
+    assert on["arbiter_not_coming"]["state"] == "not_set_up"
+    assert on["failed_sources"] == []
+
+    def boom(*a, **k):
+        raise RuntimeError("watcher reports down")
+
+    monkeypatch.setattr(arbiter_status, "not_coming", boom)
+    f = client.get("/api/projects/core/triage", headers=auth).json()
+    assert "arbiter" in f["failed_sources"]
+    assert f["arbiter_not_coming"] is None
+    assert f["rows"] == on["rows"]
+
+
 def test_the_statement_count_does_not_grow_with_projects(client, auth, db):
     from app.db import engine
 
