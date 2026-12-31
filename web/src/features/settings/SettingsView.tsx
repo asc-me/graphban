@@ -58,12 +58,13 @@ const SELF_HOST_NAV: { group: string; items: { to: string; label: string; end?: 
       { to: settingsPath("deployment/sync"), label: "Cloud / Sync" },
       { to: settingsPath("deployment/https"), label: "HTTPS" },
       { to: settingsPath("deployment/gitops"), label: "Gitops" },
-      // Who recommends answers to questions that reach a person (GRPH-3435).
-      // After Gitops so HTTPS stays between Cloud / Sync and Gitops (GRPH-1636).
-      { to: settingsPath("deployment/arbiter"), label: "Arbiter" },
       // One App for the whole box, owned by the org rather than by a project or by Graphban
       // (GRPH-2631). Every drain host serving any of this box's projects acts as it.
       { to: settingsPath("deployment/github"), label: "GitHub" },
+      // Who recommends answers to questions that reach a person (GRPH-3435).
+      // After GitHub so HTTPS stays between Cloud / Sync and Gitops (GRPH-1636)
+      // and GitHub stays immediately after Gitops.
+      { to: settingsPath("deployment/arbiter"), label: "Arbiter" },
       // Installations are box-held, listed by shelf (GRPH-2848). Their own entry, not a section
       // under GitHub's repository list: that list has a row for every project on the box, and
       // the GitLab and Origin forms here are not GitHub (GRPH-3120).
