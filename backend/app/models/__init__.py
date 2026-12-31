@@ -3143,6 +3143,29 @@ class SpecReview(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class SpecFinding(Base):
+    """One finding of a security review (GRPH-3471, P165).
+
+    `summary` is what the spec section, exports and tickets say. `details` is how the problem
+    works: kept on the box, shown only to people who can write, and never placed in a
+    published or exported spec, a pull request, a ticket or a console report. `fingerprint`
+    (severity + summary) is what makes recording the same review twice file nothing new."""
+
+    __tablename__ = "spec_findings"
+    __table_args__ = (Index("ix_spec_findings_spec", "project_id", "slug"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    slug: Mapped[str] = mapped_column(String)
+    review_id: Mapped[str] = mapped_column(ForeignKey("spec_reviews.id"))
+    severity: Mapped[str] = mapped_column(String)
+    summary: Mapped[str] = mapped_column(String)
+    details: Mapped[str] = mapped_column(String, default="", server_default="")
+    fingerprint: Mapped[str] = mapped_column(String)
+    item_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class RemoteSpec(Base):
     """A spec whose home is ANOTHER deployment, as last read from the console (GRPH-1677).
 

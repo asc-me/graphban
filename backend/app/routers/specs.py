@@ -290,6 +290,7 @@ class ReviewIn(BaseModel):
     commit: str
     sound: list[str] = []
     not_checked: list[str] = []
+    findings: list[dict] = []
 
 
 @router.get("/{slug}/security-review")
@@ -297,7 +298,29 @@ def get_security_review(slug: str, project_id: str, db: Session = Depends(get_db
                         user: User = Depends(get_current_user)):
     """The spec's Security review section (GRPH-3470)."""
     authz.require_readable(db, user.id, project_id)
-    return _call(reviews_svc.security_review, db, project_id=project_id, slug=slug)
+    # Details of a finding are shown only to people who can write (GRPH-3471).
+    return _call(reviews_svc.security_review, db, project_id=project_id, slug=slug,
+                 include_details=authz.can_write(db, user.id, project_id))
+
+
+@router.get("/{slug}/security-review/findings/{finding_id}/details")
+def get_finding_details(slug: str, finding_id: str, project_id: str,
+                        db: Session = Depends(get_db),
+                        user: User = Depends(get_current_user)):
+    """The details of one finding: refused to a person who can only read."""
+    authz.require_writable(db, user.id, project_id)
+    return _call(reviews_svc.finding_details, db, project_id=project_id, slug=slug,
+                 finding_id=finding_id)
+
+
+@router.post("/{slug}/security-review/findings/{finding_id}/file")
+def file_security_finding(slug: str, finding_id: str, project_id: str,
+                          db: Session = Depends(get_db),
+                          user: User = Depends(get_current_user)):
+    """File a finding that was not filed automatically (medium and low): one action."""
+    authz.require_writable(db, user.id, project_id)
+    return _call(reviews_svc.file_finding, db, project_id=project_id, slug=slug,
+                 finding_id=finding_id)
 
 
 @router.post("/{slug}/security-review")
@@ -307,4 +330,4 @@ def record_security_review(slug: str, body: ReviewIn, db: Session = Depends(get_
     authz.require_writable(db, user.id, body.project_id)
     return _call(reviews_svc.record_review, db, project_id=body.project_id, slug=slug,
                  commit=body.commit, sound=body.sound, not_checked=body.not_checked,
-                 reviewer=f"user:{user.id}")
+                 findings=body.findings, reviewer=f"user:{user.id}")
