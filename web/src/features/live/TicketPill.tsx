@@ -83,7 +83,7 @@ export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
           <span
             data-testid="ticket-chip-bounces"
             title={`Bounced ${t.bounces} ${t.bounces === 1 ? "time" : "times"}`}
-            className="whitespace-nowrap text-st-review"
+            className="whitespace-nowrap font-mono text-st-review"
           >
             <span aria-hidden="true">↺</span>
             {t.bounces}
@@ -117,6 +117,7 @@ export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
   const multiLine = t.stage === "review";
   const classes = cn(
     "live-pill group relative inline-flex max-w-full flex-col items-center gap-0.5 border bg-surface-1 py-1",
+    t.bounces > 0 && "live-pill-bounced",
     multiLine ? "rounded-md" : "rounded-full",
     "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
     tone,

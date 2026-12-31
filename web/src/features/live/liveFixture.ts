@@ -111,7 +111,7 @@ const CORE: LiveRoom = {
   board: board(
     [
       agent("CORE-A1", "builder-1", [
-        holding("CORE-1030", "Cache the board read", "build", { prd: "CORE-P1" }),
+        holding("CORE-1030", "Cache the board read", "build", { bounces: 2, prd: "CORE-P1" }),
       ]),
       agent("CORE-A2", "builder-2", [
         holding("CORE-104", "Export the audit log", "review", { status: "review", prd: "CORE-P1" }),

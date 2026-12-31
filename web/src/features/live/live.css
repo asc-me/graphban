@@ -60,6 +60,15 @@
   row-gap: 0.125rem;
 }
 
+/* Leave room for the bounce mark beside a nine-character ID in a narrow station. */
+@container (width < 110px) {
+  .live-pill-bounced {
+    padding: 2px;
+    font-size: var(--text-micro);
+    letter-spacing: -0.02em;
+  }
+}
+
 @container (min-width: 110px) {
   .live-station-body {
     padding: 0.625rem;

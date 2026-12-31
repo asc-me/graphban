@@ -222,6 +222,10 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
 
 test("a pill with a face and a nine-character id is one line tall at 380px and full room width", async ({ page }) => {
   const measure = async () => {
+    const count = page.locator('[data-testid="room-ticket"][data-ticket="CORE-1030"]').getByTestId("ticket-chip-bounces");
+    await expect(count).toBeVisible();
+    await expect(count).toHaveText("↺2 bounces");
+    await page.evaluate(() => document.fonts.ready);
     const result = await page.evaluate(() => {
       const problems: string[] = [];
       let measured = 0;
@@ -245,8 +249,13 @@ test("a pill with a face and a nine-character id is one line tall at 380px and f
           parseFloat(cs.borderBottomWidth) +
           2;
         if (pr.height > oneLine) problems.push(`${id}: ${pr.height.toFixed(1)}px tall, one line is ${oneLine.toFixed(1)}px`);
-        if (Math.abs((ir.top + ir.bottom) / 2 - (fr.top + fr.bottom) / 2) > 2) {
+        const idCenter = (ir.top + ir.bottom) / 2;
+        if (Math.abs(idCenter - (fr.top + fr.bottom) / 2) > 2) {
           problems.push(`${id}: face and id are not on one line`);
+        }
+        const bounces = pill.querySelector('[data-testid="ticket-chip-bounces"]')?.getBoundingClientRect();
+        if (bounces && (bounces.left < ir.right || Math.abs(idCenter - (bounces.top + bounces.bottom) / 2) > 2)) {
+          problems.push(`${id}: bounce count is not beside the id`);
         }
       }
       return { problems, measured };
