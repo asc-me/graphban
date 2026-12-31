@@ -1,7 +1,11 @@
 """GRPH-3528 — a review PR whose migration number main has taken is renumbered by the drain.
 
 Sabotage: drop the `migration_turns` call in `until.run` and the drain test fails; make the
-pass renumber every clashing row and the three-PR test fails.
+pass renumber every clashing row and the three-PR test fails; let a test's name stand in
+for its message in `_clash_explains` and the mixed-run test fails.
+
+`HEADS_LOG` is what this repo's SQLite job printed for a duplicated 0359 on 2026-12-31
+(`CI=true pytest` on the three head tests), with the revision changed to the fixture's.
 """
 from __future__ import annotations
 
@@ -22,14 +26,41 @@ from tests.test_supervisor import KEY, _factory
 from tests.test_until import _clients
 
 ITEMS = ("GRPH-1", "GRPH-2", "GRPH-3")
+_ALEMBIC = ("alembic.util.exc.CommandError: Multiple head revisions are present for given "
+            "argument 'head'; please specify a specific target revision, '<branchname>@head' "
+            "to narrow to a specific head, or 'heads' for all heads")
+#: The Postgres job: every test errors while the schema is migrated.
 CLASH_LOG = (
-    "E   alembic.util.exc.CommandError: Multiple head revisions are present for 'head'\n"
-    "FAILED tests/a.py::test_a - alembic.util.exc.CommandError: Multiple head revisions\n"
-    "ERROR tests/b.py::test_b - alembic.util.exc.CommandError: Mul...\n"
-    "2 failed, 1 passed in 1.00s\n")
+    f"E   {_ALEMBIC}\n"
+    f"ERROR tests/a.py::test_a - {_ALEMBIC}\n"
+    "FAILED tests/b.py::test_b - alembic.script.revision.MultipleHeads: Multiple heads are "
+    "present for given argument 'head'; 0002, 0002\n"
+    "FAILED tests/c.py::test_c - CommandError: The script directory has multiple heads "
+    "(due to branching).Please use get_heads(), or merge the branches using alembic merge.\n"
+    "2 failed, 1 passed, 1 error in 1.00s\n")
+#: The SQLite job: only the tests that read the heads fail, and none prints Alembic's error.
+HEADS_LOG = (
+    "FAILED tests/test_stack_app_record.py::test_alembic_stays_single_head_with_0140_in_the_chain"
+    " - AssertionError: assert ['0002', '0002'] == ['0002']\n"
+    "FAILED tests/test_project_sync_outbox.py::test_alembic_head_is_the_proposal_migration"
+    " - AssertionError: assert ['0002', '0002'] == ['0002']\n"
+    "FAILED tests/test_test_setup_speed.py::test_the_script_heads_are_the_real_alembic_heads"
+    " - AssertionError: assert (('0002', '0002') == ('0002', '0002')\n"
+    "3 failed, 83 passed, 1 skipped in 11.23s\n")
+_SINGLE_HEAD = "tests/test_project_fill.py::test_revision_is_the_single_head_after_0220"
 OTHER_FAILURES = (
     "FAILED tests/c.py::test_c - AssertionError: nope\n",
     "FAILED tests/test_api.py::test_create - AssertionError: Multiple heads expected\n",
+    # A test named for the single head that fails on something else: its name explains nothing.
+    f"FAILED {_SINGLE_HEAD} - AssertionError: wrong parent\n",
+    f"FAILED {_SINGLE_HEAD} - AssertionError: assert '0219' == '0220'\n",
+    f"FAILED {_SINGLE_HEAD}\n",
+    "FAILED tests/x.py::test_MultipleHeads_is_raised - AssertionError: nope\n",
+    # Cut short, it could be the start of another message.
+    "ERROR tests/b.py::test_b - alembic.util.exc.CommandError: Mul...\n",
+    # Two heads, but not this clash's revisions.
+    "FAILED tests/x.py::test_single_head - AssertionError: assert ['0007', '0008'] == ['0008']\n",
+    "FAILED tests/x.py::test_quotes - AssertionError: assert 'Multiple head revisions are present' in ''\n",
 )
 
 
@@ -120,11 +151,13 @@ def _moved(repo: Path, before: dict[str, str]) -> list[str]:
     return sorted(b for b, sha in _heads(repo).items() if sha != before[b])
 
 
-@pytest.mark.parametrize("ci", ["pending", "red"])
-def test_one_of_three_is_renumbered_and_the_others_wait_by_name(clashing, forge, ci):
+@pytest.mark.parametrize("ci, log", [("pending", ""), ("red", CLASH_LOG), ("red", HEADS_LOG),
+                                     ("red", HEADS_LOG + CLASH_LOG)])
+def test_one_of_three_is_renumbered_and_the_others_wait_by_name(clashing, forge, ci, log):
     """Before CI has failed, or after: the first in review order, and only it."""
     repo, _ = clashing
     forge.ci = {f"gb/w-{n}": ci for n in (1, 2, 3)}
+    forge.logs = {f"gb/w-{n}": log for n in (1, 2, 3)}
     before, planner, rows = _heads(repo), _Planner(), _rows()
 
     turns = _pass(clashing, forge, rows, planner=planner)
@@ -186,11 +219,14 @@ def test_the_turn_passes_on(clashing, forge, how):
     assert _moved(repo, before) == ["gb/w-2"]
 
 
+@pytest.mark.parametrize("clash", [CLASH_LOG, HEADS_LOG])
 @pytest.mark.parametrize("tail", OTHER_FAILURES)
-def test_a_red_run_with_another_failure_is_left_to_be_sent_back(clashing, forge, monkeypatch, tail):
+def test_a_red_run_with_another_failure_is_left_to_be_sent_back(
+        clashing, forge, monkeypatch, clash, tail):
+    """The clash and one more failure: no renumber, and the ordinary send-back for red CI."""
     repo, _ = clashing
     forge.ci = {"gb/w-1": "red"}
-    forge.logs = {"gb/w-1": CLASH_LOG + tail}
+    forge.logs = {"gb/w-1": clash + tail}
     before, planner, rows = _heads(repo), _Planner(), _rows("GRPH-1")
 
     turns = _pass(clashing, forge, rows, planner=planner)
@@ -201,6 +237,110 @@ def test_a_red_run_with_another_failure_is_left_to_be_sent_back(clashing, forge,
         rows, repo, set(), planner=planner, base="origin/main")
     assert [r["id"] for r in blocked] == ["GRPH-1"]
     assert [b["id"] for b in planner.bounced()] == ["GRPH-1"]
+
+
+def test_a_red_job_that_names_no_test_and_no_alembic_error_is_not_the_clash(clashing, forge):
+    repo, _ = clashing
+    forge.ci = {"gb/w-1": "red"}
+    forge.logs = {"gb/w-1": "collected 3 items\ntests/test_x.py::test_single_head PASSED\n"
+                            "Error: Process completed with exit code 1.\n"}
+    before = _heads(repo)
+
+    turns = _pass(clashing, forge, _rows("GRPH-1"))
+
+    assert turns.held == [] and _moved(repo, before) == []
+
+
+def _merged_heads(repo: Path, branch: str) -> list[str]:
+    """The Alembic heads of `branch` merged into main, as CI would test it."""
+    from gbfleet import migration_renumber
+
+    _git(repo, "fetch", "-q", "origin")
+    tree = _git(repo, "merge-tree", "--write-tree", "origin/main", f"origin/{branch}")
+    files = migration_renumber.versions_at(repo, tree.splitlines()[0])
+    return migration_renumber.heads_of(files)
+
+
+def _main_takes_the_path(repo: Path, versions: Path, extra: str) -> None:
+    """main's 0002 is renamed to the path gb/w-1 added its own 0002 at."""
+    _git(repo, "mv", f"{_V}/0002_first.py", f"{_V}/0002_pr1.py")
+    (versions / "0002_pr1.py").write_text(_mig("0002", "0001", extra))
+    _commit(repo, "main's 0002 at the same path")
+    _push(repo, "main")
+
+
+def test_a_migration_main_also_added_at_the_same_path_is_renumbered(clashing, forge):
+    """Both sides added `0002_pr1.py` with different contents: the branch's is still its own."""
+    repo, versions = clashing
+    _main_takes_the_path(repo, versions, "# main's\n")
+    before, planner = _heads(repo), _Planner()
+
+    turns = _pass(clashing, forge, _rows("GRPH-1"), planner=planner)
+
+    assert _moved(repo, before) == ["gb/w-1"] and planner.bounced() == []
+    assert turns.poll == ["GRPH-1"]
+    names = _git(repo, "ls-tree", "-r", "--name-only", "origin/gb/w-1", "--", _V).split()
+    assert names == [f"{_V}/0001.py", f"{_V}/0003_pr1.py"]
+    assert _merged_heads(repo, "gb/w-1") == ["0003"]
+    # main's file at that path is main's own, untouched by the merge.
+    assert "# main's" in _git(repo, "show", f"origin/main:{_V}/0002_pr1.py")
+
+    # The next pass: it fits main's head and is not rewritten again.
+    again = _heads(repo)
+    turns = _pass(clashing, forge, _rows("GRPH-1"), turns=turns, planner=planner)
+    assert _moved(repo, again) == [] and turns.item == "GRPH-1"
+
+
+def test_the_same_bytes_at_the_same_path_are_one_migration(clashing, forge):
+    """main's file is byte for byte the branch's: nothing clashes, and the turn goes on."""
+    repo, versions = clashing
+    _main_takes_the_path(repo, versions, "")
+    before = _heads(repo)
+
+    turns = _pass(clashing, forge, _rows())
+
+    # gb/w-1 merges as it is, with one head. gb/w-2 is the first that clashes.
+    assert _merged_heads(repo, "gb/w-1") == ["0002"]
+    assert _moved(repo, before) == ["gb/w-2"]
+    assert [r["id"] for r in turns.held] == ["GRPH-2", "GRPH-3"]
+
+
+def test_a_same_path_file_the_merge_base_has_is_an_edit_not_an_addition():
+    from gbfleet import migration_renumber as renumber
+
+    path = f"{_V}/0002_x.py"
+    fork = {f"{_V}/0001.py": _mig("0001", None), path: _mig("0002", "0001")}
+    base = {**fork, f"{_V}/0003_y.py": _mig("0003", "0002")}
+    head = {**fork, path: _mig("0002", "0001", "# edited\n"),
+            f"{_V}/0003_z.py": _mig("0003", "0002")}
+
+    assert renumber.new_on_branch(base, head, fork) == [f"{_V}/0003_z.py"]
+    where, planned = renumber.standing(base, head, fork)
+    assert where == "clashes" and planned.refused.startswith(renumber.REFUSE_PREFIX)
+    # Without the merge-base nothing is called new that the base has: the rule before.
+    assert renumber.new_on_branch(base, {**base, path: head[path]}) == []
+
+
+def test_the_same_body_on_another_parent_is_the_bases_migration_not_a_new_one():
+    from gbfleet import migration_renumber as renumber
+
+    path = f"{_V}/0003_x.py"
+    fork = {f"{_V}/0001.py": _mig("0001", None)}
+    base = {**fork, f"{_V}/0002_y.py": _mig("0002", "0001"), path: _mig("0003", "0002")}
+    head = {**fork, path: _mig("0003", "0001")}
+
+    assert renumber.new_on_branch(base, head, fork) == []
+    assert renumber.standing(base, head, fork) == ("none", None)
+
+
+def test_a_same_path_file_with_no_number_is_left_to_the_merge_check():
+    from gbfleet import migration_renumber as renumber
+
+    fork = {f"{_V}/0001.py": _mig("0001", None)}
+    base = {**fork, f"{_V}/abc.py": _mig("abc", "0001", "# main's\n")}
+    head = {**fork, f"{_V}/abc.py": _mig("abc", "0001")}
+
+    assert renumber.standing(base, head, fork) == ("unknown", None)
 
 
 def test_a_refused_renumber_goes_back_with_its_reason(clashing, forge):

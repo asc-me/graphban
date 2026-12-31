@@ -214,10 +214,18 @@ and pushes it, whether or not CI has failed yet.
   on main that leaves the head where it is does not release it, even when the signed-off
   item is no longer in the review rows. The turn also passes on when that item is sent
   back or blocked, or its PR is closed.
-- A red run counts as the clash only when every failed job's log names Alembic's two-heads
-  diagnostic (`Multiple head revisions are present`, `MultipleHeads`, or a `single_head`
-  test) and no other test failed. An assertion that only says "Multiple heads" is another
-  failure and sends the item back as usual.
+- A red run counts as the clash only when the message of every failed test shows the two
+  heads. Two messages do: Alembic's own error (`CommandError: Multiple head revisions are
+  present`, `MultipleHeads: Multiple heads are present`, `CommandError: The script directory
+  has multiple heads`), and an assertion that lists two or more heads which are all main's
+  head or the branch's new revisions, such as `assert ['0359', '0359'] == ['0359']`. A
+  test's name decides nothing: `test_revision_is_the_single_head_after_0220` failing with
+  `wrong parent` is another failure, and so are a message cut short and an assertion that
+  only says "Multiple heads". Any other failure sends the item back as usual. A red job
+  that names no failed test has to print Alembic's error.
+- A migration file that main and the branch both added at the same path, with different
+  bodies, is the branch's own new migration and is renumbered like any other. The same
+  bytes at the same path are one migration and nothing is rewritten.
 - A branch with a live builder or reviewer is not rewritten.
 - A renumber that cannot be done (a migration that imports another, or an edit of an
   existing one) sends the item back to its builder with that reason.

@@ -10,6 +10,13 @@ way a rebase-before-merge waits.
 this module must not import ``propose`` (``propose`` imports it). A test pins the two
 together so they cannot drift.
 
+A migration file both the branch and the base added at the same path, with different
+bodies, is the branch's own new migration and is renumbered like any other (GRPH-3528).
+It is told from an edit by the merge-base, which does not have the path. A branch that
+carries an older copy of a migration the base took from it (a squash merge) reads the
+same way when the body changed since: the renumbered copy then fails the Postgres job,
+and the item goes back as for any red run.
+
 A migration that imports another migration's revision, or a branch that edits an
 existing migration, is not rewritten. The reason starts with ``REFUSE_PREFIX`` so the
 merger can hand it back to the builder unchanged. Anything else this cannot rewrite
@@ -134,20 +141,38 @@ def imports_other_revision(source: str) -> bool:
     return False
 
 
-def plan(base_files: dict[str, str], head_files: dict[str, str]) -> Plan | None:
+def new_on_branch(base_files: dict[str, str], head_files: dict[str, str],
+                  fork_files: dict[str, str] | None = None) -> list[str]:
+    """The migrations ``head_files`` adds: paths the base does not have.
+
+    With ``fork_files`` (the tree at the merge-base), a path both sides added with different
+    bodies is also the branch's own new migration (GRPH-3528). The same bytes on both sides
+    are one migration. The same body with other revision lines is the base's migration at
+    another place in the chain: an edit, like a path the merge-base already has.
+    """
+    return [p for p in head_files
+            if p not in base_files
+            or (fork_files is not None and p not in fork_files
+                and _body(head_files[p]) != _body(base_files[p]))]
+
+
+def plan(base_files: dict[str, str], head_files: dict[str, str],
+         fork_files: dict[str, str] | None = None) -> Plan | None:
     """How to chain ``head_files``' new migrations onto ``base_files``' single head.
 
     ``None`` when there is nothing to do, the base does not have exactly one head, or
     the rewrite cannot be done mechanically without one of the two named refusals.
     A ``Plan`` with ``refused`` set names the migration and starts with ``REFUSE_PREFIX``.
     A ``Plan`` with rewrites, applied onto ``base_files``, has exactly one head.
+    ``fork_files`` is the merge-base's tree; see ``new_on_branch``.
     """
     base_heads = heads_of(base_files)
     if len(base_heads) != 1:
         return None
     base_head = base_heads[0]
-    added = [p for p in head_files if p not in base_files]
-    edited = [p for p in head_files if p in base_files and head_files[p] != base_files[p]]
+    added = new_on_branch(base_files, head_files, fork_files)
+    edited = [p for p in head_files
+              if p in base_files and head_files[p] != base_files[p] and p not in added]
     if not added and not edited:
         return None
     if not _rewrite_needed(base_files, head_files, added, base_head):
@@ -159,31 +184,53 @@ def plan(base_files: dict[str, str], head_files: dict[str, str]) -> Plan | None:
     built = _build(base_files, head_files, added, base_head)
     if built is None or isinstance(built, Plan):
         return built
+    # The base's files all stay: an old path the base also has is the base's own migration.
     merged = dict(base_files)
     for rewrite in built:
-        merged.pop(rewrite.old_path, None)
         merged[rewrite.new_path] = rewrite.source
     if len(heads_of(merged)) != 1:
         return None
     return Plan(rewrites=tuple(built))
 
 
-def standing(base_files: dict[str, str], head_files: dict[str, str]) -> tuple[str, Plan | None]:
+def standing(base_files: dict[str, str], head_files: dict[str, str],
+             fork_files: dict[str, str] | None = None) -> tuple[str, Plan | None]:
     """Where a branch's new migrations stand against the base (GRPH-3528).
 
     ``("none", None)``: it adds no migration. ``("fits", None)``: they chain off the base's
     single head. ``("clashes", plan)``: ``renumber_for_merge`` would rewrite or refuse.
     ``("unknown", None)``: anything else; the single-head check at merge stands.
+    ``fork_files`` is the merge-base's tree; see ``new_on_branch``.
     """
-    added = {p: s for p, s in head_files.items() if p not in base_files}
+    added = {p: head_files[p] for p in new_on_branch(base_files, head_files, fork_files)}
     if not added:
         return "none", None
-    planned = plan(base_files, head_files)
+    planned = plan(base_files, head_files, fork_files)
     if planned is not None:
         return "clashes", planned
+    if any(p in base_files for p in added):
+        # The base's file at that path is another migration, and no rewrite was planned.
+        return "unknown", None
     if len(heads_of(base_files)) == 1 and len(heads_of({**base_files, **added})) == 1:
         return "fits", None
     return "unknown", None
+
+
+def fork_versions(repo: Path | str, base_rev: str, head_sha: str,
+                  base_files: dict[str, str], head_files: dict[str, str]) -> dict[str, str] | None:
+    """The migrations at the merge-base of ``base_rev`` and ``head_sha``, for ``new_on_branch``.
+
+    None when git cannot say, and when no path has different contents on the two sides:
+    the merge-base decides nothing then, and its tree is not read.
+    """
+    if not any(p in base_files and src != base_files[p] for p, src in head_files.items()):
+        return None
+    if not base_rev or not head_sha or not _is_repo(repo):
+        return None
+    fork = _run(repo, "merge-base", base_rev, head_sha)
+    if fork is None or fork.returncode != 0 or not (fork.stdout or "").strip():
+        return None
+    return versions_at(repo, fork.stdout.strip())
 
 
 def renumber_for_merge(repo: Path, base_rev: str, head_sha: str, branch: str) -> Attempt:
@@ -204,7 +251,8 @@ def renumber_for_merge(repo: Path, base_rev: str, head_sha: str, branch: str) ->
             return Attempt("none")
         if _deleted_migration(repo, base_rev, head_sha):
             return Attempt("none")
-        planned = plan(base_files, head_files)
+        fork_files = fork_versions(repo, base_rev, head_sha, base_files, head_files)
+        planned = plan(base_files, head_files, fork_files)
     except (OSError, subprocess.SubprocessError):
         return Attempt("none")
     if planned is None:
@@ -434,6 +482,8 @@ def _rewrite_needed(base_files: dict[str, str], head_files: dict[str, str],
     base_revs.discard(None)
     base_numbers = {int(n[0]) for p in base_files if (n := _numbered(p))}
     for path in added:
+        if path in base_files:
+            return True
         rev = _rev_of(head_files[path])
         if rev and rev in base_revs:
             return True
