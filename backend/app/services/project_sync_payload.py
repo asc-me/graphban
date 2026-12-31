@@ -317,6 +317,14 @@ class _Bulk:
                         into[(row.entity_type, row.entity_id)] = row
 
         self.holders_on = holders_allowed(db, project_id)
+        # GRPH-3442: the `triage` facts, read once for this build and only behind the
+        # `triage_facts` gate at the `full` level. Never on a digest.
+        self.triage: dict[str, dict] = {}
+        self.triage_on = triage_facts_sent(db, project_id)
+        if self.triage_on and items:
+            from app.services import triage as triage_svc
+
+            self.triage = triage_svc.sync_facts(db, project_id, items, self.events)
         self.share_details = details_shared(db, project_id)
         self.agent_hosts: tuple[str, ...] = (
             () if self.share_details else agent_hosts(db, project_id))
@@ -435,6 +443,11 @@ def _item_body(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
     body = allow(source, "item")
     if bulk.holders_on if bulk is not None else holders_allowed(db, item.project_id):
         body.update(holders(db, item, bulk))
+    if bulk is not None and bulk.triage_on and item.id in bulk.triage:
+        facts = dict(bulk.triage[item.id])
+        if "since" in facts:
+            facts["since"] = _iso(facts["since"])
+        body["triage"] = facts
     return body
 
 
@@ -446,6 +459,19 @@ def details_shared(db: Session, project_id: str | None) -> bool:
     if not project_id:
         return False
     return project_sync_lifecycle.details_may_go_out(db.get(SyncProject, project_id))
+
+
+def triage_facts_sent(db: Session, project_id: str | None) -> bool:
+    """May this project's item records carry `triage` (GRPH-3442)? The console listed and
+    stored `triage_facts`, and the project's effective level is `full`."""
+    from app.models import SyncProject
+    from app.services import project_sync_lifecycle as lifecycle
+
+    if not project_id:
+        return False
+    mapping = db.get(SyncProject, project_id)
+    return (lifecycle.effective_sync(mapping) == lifecycle.EFFECTIVE_FULL
+            and lifecycle.triage_facts_on(db, mapping))
 
 
 def agent_hosts(db: Session, project_id: str | None) -> tuple[str, ...]:

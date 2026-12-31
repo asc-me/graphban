@@ -249,6 +249,14 @@ console stored `on`). Turning sharing off closes the second at once, before any 
 stored `on` stays until a report of `off` is answered. A 422 naming `triage`, `question`,
 `asked_by`, `host`, `recommendations` or `arbiter` re-reads the choice, reports again and rebuilds.
 
+**`triage` on item records (GRPH-3442).** Behind the `triage_facts` gate at the `full` level only
+(`project_sync_payload.triage_facts_sent`), every open item carries `triage`: `work`, `holds_up`
+(`[]` only when looked for and none found), and, for a ticket the Triage page lists, `view` and
+`next_step` (left out where Triage says "Not recorded"). `since` is the time of the status change
+that put the ticket in `blocked`, else the time its question was asked, and is left out when
+neither is recorded; an edit never moves it. The facts come from `triage.sync_facts`, read once
+per `_Bulk`, so a backfill of 2,000 items reads what one of 20 does. Never on digests.
+
 ## Agent labels without their host (GRPH-3439)
 
 Unless the project's sharing setting (`share_details`, GRPH-3438) is on, every agent label

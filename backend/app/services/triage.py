@@ -751,6 +751,53 @@ def _row_order(r: dict) -> tuple:
     return (3, 0, 0, r["age_seconds"])
 
 
+def _waiting_since(item: Item, events: list):
+    """When the ticket began waiting: the time of the status change that put it in `blocked`,
+    else the time its open question was asked. None when neither is recorded. Never
+    `updated_at`: an edit of the description must not move it (GRPH-3442)."""
+    if item.status == "blocked":
+        stamps = [e.ts for e in events if (e.meta or {}).get("status") == "blocked" and e.ts]
+        if stamps:
+            return _aware(max(stamps))
+    d = item.decision or {}
+    if d.get("question") and not d.get("answer") and item.created_at is not None:
+        return _aware(item.created_at)
+    return None
+
+
+def sync_facts(db: Session, project_id: str, items: list[Item],
+               events: dict[str, list] | None = None) -> dict[str, dict]:
+    """The `triage` facts the team sync sends for each open item, keyed by item id (GRPH-3442).
+
+    `view` and `next_step` are the Triage feed's own, read from `_blocker_rows` (which uses
+    `_blocker_facts`, `_chain_end`, `_work_of` and `_affects_many`) once for the whole call. A
+    ticket Triage does not list has no `view`. No `next_step` where Triage says "Not recorded".
+    `work` and `holds_up` go for every open ticket; `holds_up` is `[]` only after looking.
+    `since` is a datetime, left out when not recorded. The number of reads does not depend on
+    how many items are passed."""
+    listed = {r["id"]: r for r in _blocker_rows(db, project_id, utcnow())}
+    open_items = [it for it in items if it.status != "done"]
+    rest = [it for it in open_items if it.key not in listed]
+    held = _blocks_many(db, rest)[0] if rest else {}
+    out: dict[str, dict] = {}
+    for it in open_items:
+        row = listed.get(it.key)
+        if row is not None:
+            facts = {"view": row["view"], "work": row["work"],
+                     "holds_up": list(row.get("holds_up") or [])}
+            if row.get("next_step") and row["next_step"] != NOT_RECORDED:
+                facts["next_step"] = row["next_step"]
+        else:
+            facts = {"work": _work_of(it),
+                     "holds_up": list((held.get(it.id) or {}).get("holds_up") or [])}
+        evs = [e for ident in {it.id, it.key} for e in (events or {}).get(ident, [])]
+        since = _waiting_since(it, evs)
+        if since is not None:
+            facts["since"] = since
+        out[it.id] = facts
+    return out
+
+
 def feed(db: Session, project_id: str, user: User | None = None) -> dict:
     """Every source's rows, merged. `user` is the viewer, read only for what they may decide."""
     now = utcnow()
