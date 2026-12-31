@@ -114,8 +114,13 @@ def authors_of(db: Session, doc: Document, rows: list[Document]) -> list[str | N
     return seen
 
 
-def evidence(db: Session, doc: Document, rows: list[Document] | None = None) -> dict:
-    """The evidence for one locked version."""
+_UNREAD = object()
+
+
+def evidence(db: Session, doc: Document, rows: list[Document] | None = None,
+             now_shape=_UNREAD) -> dict:
+    """The evidence for one locked version. `now_shape` is the Stack map's shape already
+    read for this request (None: unreadable); omitted, the map is read here."""
     rows = rows if rows is not None else documents_svc._spec_rows(db, doc.project_id, doc.slug)
     approver = (doc.approved_by or doc.accepted_by or "").strip() or None
     authors = authors_of(db, doc, rows)
@@ -156,7 +161,7 @@ def evidence(db: Session, doc: Document, rows: list[Document] | None = None) -> 
         "commit_checked_at": (doc.commit_checked_at.isoformat()
                               if doc.commit_checked_at is not None else None),
         "unreadable_lines": len(problems),
-        "currency": currency(db, doc),
+        "currency": currency(db, doc, shape=now_shape),
     }
 
 
@@ -166,7 +171,8 @@ def live_specs(db: Session, project_id: str) -> list[dict]:
         Document.project_id == project_id, Document.kind == documents_svc.SYSTEM_SPEC,
         Document.status == documents_svc.LOCKED, Document.governing.is_(True),
         Document.slug != documents_svc.STACK_SLUG).order_by(Document.slug)).all()
-    return [evidence(db, d) for d in docs]
+    shape = readable_shape(db, project_id) if docs else None
+    return [evidence(db, d, now_shape=shape) for d in docs]
 
 
 def record_commit_check(
@@ -231,7 +237,18 @@ def _diff(old: dict, new: dict) -> dict:
             "removed": sorted(ob - nb) + sorted(_edge_key(e) for e in oe - ne)}
 
 
-def currency(db: Session, doc: Document, now: datetime | None = None) -> dict:
+def readable_shape(db: Session, project_id: str) -> dict | None:
+    """The current map's shape, or None when it cannot be read. The read runs in a
+    savepoint, so a database error leaves the request's transaction usable."""
+    try:
+        with db.begin_nested():
+            return current_shape(db, project_id, require_current=True)
+    except Exception:  # noqa: BLE001 — an unreadable map is unknown, not a pass
+        return None
+
+
+def currency(db: Session, doc: Document, now: datetime | None = None, *,
+             shape=_UNREAD) -> dict:
     """Is a live version still current: `changed` (the map's shape differs from the one
     stored at the last review, listing what was added and removed), `overdue` (more than 12
     months since it), `not_comparable` (no shape then, or no readable current map now), or
@@ -242,10 +259,7 @@ def currency(db: Session, doc: Document, now: datetime | None = None) -> dict:
         reviewed = reviewed.replace(tzinfo=timezone.utc)
     out = {"status": CURRENT, "reviewed_at": reviewed.isoformat() if reviewed else None,
            "added": [], "removed": []}
-    try:
-        now_shape = current_shape(db, doc.project_id, require_current=True)
-    except Exception:  # noqa: BLE001 — an unreadable map is unknown, not a pass
-        now_shape = None
+    now_shape = readable_shape(db, doc.project_id) if shape is _UNREAD else shape
     then = doc.stack_shape if isinstance(doc.stack_shape, dict) else None
     if then is None or now_shape is None:
         out["status"] = NOT_COMPARABLE
