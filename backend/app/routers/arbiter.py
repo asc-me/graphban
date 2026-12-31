@@ -80,7 +80,8 @@ def list_wanted(key: ApiKey = Depends(_watcher), db: Session = Depends(get_db)):
 
     from app.services import arbiter_pause
 
-    return {"max_running": arbiter_config.read(db)["max_running"],
+    cfg = arbiter_config.read(db)
+    return {"max_running": cfg["max_running"], "model": cfg["model"],
             "pause": arbiter_pause.read(db),
             "wanted": arbiter_queue.wanted_in_order(db)}
 

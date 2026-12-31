@@ -498,6 +498,20 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "is never refused by it (GRPH-3427).",
          "enforced", _src("app/services/arbiter_starts.py", "start_one"), "code",
          risk="standard"),
+    Rule("arbiter.model_not_chosen", "build",
+         "No arbiter starts until the server has a model chosen",
+         "POST /api/arbiter/starts is a 409 while no arbiter model is chosen; nothing is "
+         "minted, no try is used and the reason is stored as the last failure (GRPH-3428).",
+         "enforced", _src("app/services/arbiter_starts.py", "_check_model"), "code",
+         risk="standard"),
+    Rule("arbiter.model_below_frontier", "build",
+         "The arbiter runs only on a frontier or S model",
+         "POST /api/arbiter/starts is a 409 when the stored model, or the one the start "
+         "names, is not at frontier or S in the packaged tier map; no other model is used, "
+         "nothing is minted, no try is used and the reason is stored as the last failure "
+         "(GRPH-3428).",
+         "enforced", _src("app/services/arbiter_starts.py", "_check_model"), "code",
+         risk="standard"),
     Rule("arbiter.paused", "build",
          "A machine whose arbiter model is out of quota or signed out gets no starts",
          "An arbiter start that ends out_of_quota or signed_out adds no try and pauses its "

@@ -102,7 +102,7 @@ def test_a_paused_machine_is_refused_a_start_and_costs_no_try(client, auth, wk, 
     # Another machine is not refused.
     r2 = client.post("/api/arbiter/starts", headers=wk, json={
         "question": row["question"], "question_version": row["question_version"],
-        "machine": "m2", "model": "opus"})
+        "machine": "m2", "model": "opus", "harness": "claude"})
     assert r2.status_code == 201, r2.text
 
 
