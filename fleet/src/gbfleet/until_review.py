@@ -10,6 +10,7 @@ import json
 import re
 import subprocess
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -2357,6 +2358,9 @@ class ReviewerRun:
     #: Rows of that scope nobody was reviewing when it started, each with the bounce reason
     #: the row carried then. A row another reviewer already held is not one of them.
     offered: dict[str, str] = field(default_factory=dict)
+    #: Review receipts already on each row when offered or first seen held. A previous
+    #: pass on a CI hold can still be there when the hold lifts.
+    prior_reviews: dict[str, Counter[str]] = field(default_factory=dict)
     #: Rows it was seen holding a review claim on, each with the bounce reason the row
     #: carried when first seen (None when no row was read with it).
     held: dict[str, str | None] = field(default_factory=dict)
@@ -2375,6 +2379,7 @@ def _start_reviewer_run(runs: dict[int, ReviewerRun], child, scope: str, offered
     A reviewer of the same scope that is still running overlaps it, and both are marked."""
     run = ReviewerRun(scope=scope, offered={
         str(r["id"]): str(r.get("bounce_reason") or "") for r in offered if r.get("id")})
+    run.prior_reviews = {str(r["id"]): _review_names(r) for r in offered if r.get("id")}
     for other in live:
         seen = runs.get(id(other))
         if other is child or seen is None or seen.scope != scope or _exited(other):
@@ -2393,12 +2398,12 @@ def _note_review_holds(runs: dict[int, ReviewerRun], children: list, rows: list)
     if not runs:
         return
     holders: dict[str, set[str]] = {}
-    reason_of: dict[str, str] = {}
+    by_id: dict[str, dict] = {}
     for row in rows:
         rid = str(row.get("id") or "")
         if not rid:
             continue
-        reason_of[rid] = str(row.get("bounce_reason") or "")
+        by_id[rid] = row
         holder = str(row.get("review_claimed_by") or "")
         if holder and review_held(row):
             holders.setdefault(holder, set()).add(rid)
@@ -2415,7 +2420,11 @@ def _note_review_holds(runs: dict[int, ReviewerRun], children: list, rows: list)
         for holder, ids in holders.items():
             if aid and holder == aid:
                 for rid in ids:
-                    run.held.setdefault(rid, reason_of.get(rid, run.offered.get(rid)))
+                    row = by_id.get(rid)
+                    if row is not None and rid not in run.prior_reviews:
+                        run.prior_reviews[rid] = _review_names(row)
+                    reason = str(row.get("bounce_reason") or "") if row else run.offered.get(rid)
+                    run.held.setdefault(rid, reason)
             else:
                 run.others |= ids
 
@@ -2427,10 +2436,12 @@ _SIGNED_BY = re.compile(r"^(?:signed off|self-reviewed) by (\S+) ")
 _PASSED_BY = re.compile(r"^(?:NOT YET \(([^)\s]+)\):|(\S+) requested changes\.)")
 
 
-def _review_names(details: dict, *, signed_only: bool = False) -> set[str]:
-    """Every agent the item names as a reviewer of it: `reviewed_by` and the evidence texts
-    above. `signed_only` leaves out the passes and change requests."""
-    names = {str(details.get("reviewed_by") or "")}
+def _review_names(details: dict, *, signed_only: bool = False) -> Counter[str]:
+    """Count each reviewer's appearances in `reviewed_by` and the evidence above.
+    `signed_only` counts only sign-offs."""
+    names: Counter[str] = Counter()
+    if details.get("reviewed_by"):
+        names[str(details["reviewed_by"])] += 1
     for entry in details.get("evidence") or []:
         if not isinstance(entry, dict):
             continue
@@ -2443,7 +2454,6 @@ def _review_names(details: dict, *, signed_only: bool = False) -> set[str]:
                 match = pattern.match(text)
                 if match:
                     names.update(g for g in match.groups() if g)
-    names.discard("")
     return names
 
 
@@ -2482,8 +2492,8 @@ def _reviewer_reviewed(planner: Graphban, run: ReviewerRun, agent_id: str,
     True when it did, False when it did not, None when that cannot be told. `in_review` is
     the review rows as just read, by id; an item that has left review is read by itself.
 
-    - The item names the reviewer (sign-off, pass, change request): it reviewed, wherever the
-      item is now. Another reviewer's name on an item credits nobody else.
+    - The item has a new sign-off, pass or change request naming the reviewer: it reviewed,
+      wherever the item is now. Earlier receipts and other reviewers' names give no credit.
     - A reviewer's bounce names nobody. It is this reviewer's when only it was seen holding
       the row, or when nobody was seen holding it, no other reviewer that could take the row
       ran at the same time, and nobody else's sign-off is on it. Seen held only by somebody
@@ -2501,7 +2511,8 @@ def _reviewer_reviewed(planner: Graphban, run: ReviewerRun, agent_id: str,
         if not isinstance(details, dict) or not details:
             unknown = True  # unread: nobody looked, so nothing is said either way
             continue
-        if agent_id and agent_id in _review_names(details):
+        prior = run.prior_reviews.get(item, Counter())
+        if agent_id and _review_names(details)[agent_id] > prior[agent_id]:
             return True
         if row is not None:
             continue  # still in review, and nothing on it names this reviewer
@@ -2513,7 +2524,7 @@ def _reviewer_reviewed(planner: Graphban, run: ReviewerRun, agent_id: str,
             continue
         if mine and not theirs:
             return True
-        if not mine and run.alone and not _review_names(details, signed_only=True) - {agent_id}:
+        if not mine and run.alone and not _review_names(details, signed_only=True).keys() - {agent_id}:
             # Nobody was seen with it and nobody else could have taken it. Somebody else's
             # sign-off on it would make this the return of THEIR sign-off (a merge that did
             # not land), which names no reviewer either.

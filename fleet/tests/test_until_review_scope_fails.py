@@ -480,6 +480,19 @@ def test_a_pass_names_its_reviewer_while_the_row_stays_in_review():
     assert _reviewer_reviewed(planner, run, "GRPH-A2", {"A-1": row}) is False
 
 
+def test_a_prior_ci_pass_does_not_credit_an_empty_reviewer():
+    """A CI hold lifts with its old NOT YET notes still on the row. Even if the
+    roster reports the same id, only a new pass counts for this run."""
+    reviewer = _Kid("GRPH-A1")
+    row = {**_row("A-1", P1), "evidence": [
+        {"kind": "note", "detail": "NOT YET (GRPH-A1): waiting for CI"}]}
+    run = _start_reviewer_run({}, reviewer, P1, [row], [reviewer])
+    planner = _Items({})
+    assert _reviewer_reviewed(planner, run, reviewer.agent_id, {"A-1": row}) is False
+    row["evidence"].append({"kind": "note", "detail": "NOT YET (GRPH-A1): waiting for CI"})
+    assert _reviewer_reviewed(planner, run, reviewer.agent_id, {"A-1": row}) is True
+
+
 def test_overlap_is_marked_on_both_reviewers_of_one_scope_only():
     a1, a2, b1 = _Kid("GRPH-A1"), _Kid("GRPH-A2"), _Kid("GRPH-B1")
     runs: dict[int, ReviewerRun] = {}
