@@ -911,10 +911,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "collision_clusters",
         "description": (
-            "Partition ready work into clusters that provably do not share touch-areas — the "
-            "divvy a planner allocates from. `predicted: true` means the grouping leaned on "
-            "inferred areas rather than declared ones, so treat it as lower confidence. "
-            "`framing_ready` lists the keys a planner can close as framing outside the clusters."
+            "Cluster ready work by disjoint touch-areas. `predicted: true` signals inferred areas. "
+            "`framing_ready` lists ticket keys a planner can close as framing outside the clusters."
         ),
         "inputSchema": {
             "type": "object",
