@@ -3124,7 +3124,7 @@ class SpecReview(Base):
     __table_args__ = (Index("ix_spec_reviews_spec", "project_id", "slug"),)
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
-    project_id: Mapped[str] = mapped_column(String)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
     slug: Mapped[str] = mapped_column(String)
     spec_version: Mapped[str] = mapped_column(String)
     commit: Mapped[str] = mapped_column(String)

@@ -18,7 +18,7 @@ def upgrade() -> None:
     op.create_table(
         "spec_reviews",
         sa.Column("id", sa.String(), primary_key=True),
-        sa.Column("project_id", sa.String(), nullable=False),
+        sa.Column("project_id", sa.String(), sa.ForeignKey("projects.id"), nullable=False),
         sa.Column("slug", sa.String(), nullable=False),
         sa.Column("spec_version", sa.String(), nullable=False),
         sa.Column("commit", sa.String(), nullable=False),
