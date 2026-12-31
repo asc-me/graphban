@@ -82,6 +82,9 @@ function SessionState({ session }: { session: Session }) {
     // Idle past the refresh lifetime — not signed out, and not active either.
     return <span data-state="expired" className="font-mono text-small text-muted">EXPIRED · IDLE</span>;
   }
+  if (session.state === "max_age") {
+    return <span data-state="max_age" className="font-mono text-small text-muted">ENDED · MAXIMUM AGE</span>;
+  }
   return <span data-state="active" className="font-mono text-small text-accent">✓ ACTIVE</span>;
 }
 
@@ -174,6 +177,7 @@ export function SessionsSection() {
               <th className="pr-3">Kind</th>
               <th className="pr-3">Last active</th>
               <th className="pr-3">Live keys</th>
+              <th className="pr-3">Ends</th>
               <th className="pr-3">State</th>
               <th />
             </tr>
@@ -188,6 +192,9 @@ export function SessionsSection() {
                 <td className="pr-3 font-mono text-[12px]">{s.kind}</td>
                 <td className="pr-3 text-fg-2">{relTime(s.last_activity_at) ?? "—"}</td>
                 <td className="pr-3 font-mono text-[12px]">{s.live_keys}</td>
+                <td className="pr-3 text-fg-2" data-testid="session-ends">
+                  {s.ends_at ? new Date(s.ends_at).toLocaleDateString() : "—"}
+                </td>
                 <td className="pr-3"><SessionState session={s} /></td>
                 <td className="text-right">
                   <Button

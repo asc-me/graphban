@@ -25,11 +25,13 @@ function cell(tickets: RoomTicket[], unheld?: LiveUnheld, stage = "build") {
   const { container } = render(<StageCells tickets={tickets} unheld={unheld} />);
   const el = container.querySelector<HTMLElement>(`[data-testid="stage-cell"][data-stage="${stage}"]`)!;
   const q = within(el);
+  const phraseEl = q.getByTestId("stage-phrase");
   return {
     el,
     total: q.getByTestId("stage-count").textContent,
     marks: q.queryAllByTestId("stage-mark"),
-    phrase: q.getByTestId("stage-phrase").textContent,
+    phrase: phraseEl.textContent,
+    phraseEl,
   };
 }
 
@@ -64,6 +66,30 @@ describe("Stage row", () => {
     const t = ticket(over);
     expect(ticketStatusState(t)).toBe("blocked");
     expect(cell([t]).phrase).toBe("1 blocked");
+  });
+
+  it.each([
+    ["working", ticket(), "working", "text-st-in_progress"],
+    ["in review", ticket({ status: "review" }), "in review", "text-st-review"],
+    ["unstick", ticket({ status: "blocked", blocked: true, questionState: "checking" }), "1 unstick", "text-st-unstick"],
+  ])("keeps the %s word muted, with only its mark coloured", (_name, t, word, tone) => {
+    const c = cell([t]);
+    expect(c.phrase).toBe(word);
+    expect(c.phraseEl.className).toContain("text-muted");
+    expect(c.phraseEl.className).not.toContain(tone);
+    expect(c.marks[0]!.className).toContain(tone);
+  });
+
+  it("a waiting ticket draws a hollow blue ring and the blue word queued", () => {
+    const c = cell([ticket({ status: "next" })]);
+    expect(c.phrase).toBe("queued");
+    expect(c.phraseEl.className).toContain("text-st-next");
+    const mark = c.marks[0]!;
+    expect(mark).toHaveAttribute("data-hollow", "true");
+    expect(mark.className).toContain("border-current");
+    expect(mark.className).toContain("bg-transparent");
+    expect(mark.className).not.toContain("bg-current");
+    expect(mark.className).toContain("text-st-next");
   });
 
   it("orders needs you, unstick, escalated, blocked, in review, working, queued", () => {
