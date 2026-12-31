@@ -12,6 +12,16 @@ import { BENCH_ORIGIN, BENCH_PORT, LAYOUT_ORIGIN, LAYOUT_PORT, viteCommand } fro
  * never beside it on a shared CI runner. The `list` reporter prints each test's
  * stdout, which is where the bench logs its measured numbers.
  *
+ * The layout project is capped at 4 workers (GRPH-3590). Playwright's default
+ * follows CPU count and the number of test files — 12 Chromes on the 32-core
+ * ms-s1-ubt runners — and that pushed the runner cgroup past its 3.5 GiB
+ * memory limit (`MemoryHigh=3584M`), so the job stalled reclaiming its own
+ * cache. Four workers kept the same wall time with about a third less memory.
+ *
+ * A stalled run must end inside Playwright, before CI's 480s guard kills it (GRPH-3590):
+ * `globalTimeout` reports the tests still running, and `begin-reporter.ts` names each test
+ * as it starts. A full run takes about a minute.
+ *
  * Ports and commands come from `e2e/ports.ts`: each run takes its own ports unless
  * BENCH_PORT / LAYOUT_PORT pin them, and vite runs through `node` because the shell
  * playwright spawns has no pnpm on PATH (GRPH-2179).
@@ -22,9 +32,12 @@ import { BENCH_ORIGIN, BENCH_PORT, LAYOUT_ORIGIN, LAYOUT_PORT, viteCommand } fro
 export default defineConfig({
   testMatch: "e2e/**/*.play.ts",
   timeout: 120_000,
-  reporter: "list",
+  globalTimeout: 420_000,
+  reporter: [["list"], ["./e2e/begin-reporter.ts"]],
   projects: [
-    { name: "layout", testIgnore: "e2e/canvas-bench.play.ts" },
+    // Fixed count: do not let this grow with CPU count or the number of .play.ts files.
+    // The runner's 3.5 GiB memory limit is why (GRPH-3590).
+    { name: "layout", testIgnore: "e2e/canvas-bench.play.ts", workers: 4 },
     {
       name: "canvas-bench",
       testMatch: "e2e/canvas-bench.play.ts",

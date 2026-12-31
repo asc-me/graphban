@@ -35,6 +35,7 @@ from typing import Callable, Iterable, Sequence
 
 from . import adopt as adopt_mod
 from .heartbeat import keep as keep_leases
+from .heartbeat import note_batch_holders
 from .heartbeat import note_refused
 from . import matrix as matrix_mod
 from . import worktree as wt_mod
@@ -3174,6 +3175,7 @@ def watch_tick(
     roster = _roster(client, wave.partition)
     note_requeued_offline(wave, roster)
     _remember_holdings(children, wave.partition)
+    note_batch_holders(children, client, roster)
 
     for child in children:
         if not child.running:

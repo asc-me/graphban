@@ -87,10 +87,10 @@ def test_a_default_native_unit_listens_on_loopback_only(unit_env, capsys, tmp_pa
         child = subprocess.Popen([sys.executable, "-m", "app.serve"], env=env,
                                  cwd=tmp_path, stdout=out, stderr=subprocess.STDOUT)
     try:
-        deadline = time.monotonic() + 90
+        # No wall-clock budget: how long a loaded host takes to start says nothing
+        # about the bind address. A child that exits before binding still fails here.
         while not (addresses := _listening_addresses(port)):
             assert child.poll() is None, log.read_text()[-3000:]
-            assert time.monotonic() < deadline, log.read_text()[-3000:]
             time.sleep(0.2)
         assert addresses == {"127.0.0.1"}
     finally:
