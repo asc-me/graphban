@@ -179,3 +179,23 @@ def test_quick_flag_must_be_a_bool():
             '[task.brief]\ntitle="t"\ndescription="d"\n')
     with pytest.raises(S.SuiteError, match="quick"):
         S.parse(text)
+
+
+def test_refuses_build_task_claiming_three_capabilities_and_names_it():
+    with pytest.raises(SuiteError, match=r"t1.*capabilities.*3"):
+        parse(HEAD + build_task(capabilities=["A1", "C2", "E1"]))
+    parse(HEAD + build_task(capabilities=["A1", "C2"]))
+
+
+def test_refuses_build_task_without_size_or_with_bad_size():
+    with pytest.raises(SuiteError, match=r"t1.*size_band"):
+        parse(HEAD + build_task(size_band=None))
+    with pytest.raises(SuiteError, match=r"t1.*size_band"):
+        parse(HEAD + build_task(size_band="XL"))
+
+
+def test_every_template_build_task_has_a_size_and_at_most_two_capabilities():
+    from gbfleet.bench import suite as suite_mod
+    builds = [t for t in suite_mod.load(suite_mod.template_manifest()).tasks if t.kind == "build"]
+    assert builds and all(t.size_band in ("S", "M", "L") and 1 <= len(t.capabilities) <= 2
+                          for t in builds)

@@ -1,4 +1,4 @@
-import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea } from "@/lib/types";
+import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionSetting, ContributionWrite } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -1143,6 +1143,22 @@ export const api = {
     request<{ areas: ProjectArea[] }>(`/projects/${projectId}/areas`, {
       method: "PUT",
       body: JSON.stringify({ areas }),
+    }),
+  /** GRPH-3555, P170: the project's repository contribution settings. With `repo` the reply
+   * holds that one repository's setting (no stored row reads as `own`); without it, every
+   * stored setting. */
+  contributions: (projectId: string, repo?: string) =>
+    request<{ contributions: ContributionSetting[] }>(
+      `/projects/${encodeURIComponent(projectId)}/contributions${
+        repo ? `?repo=${encodeURIComponent(repo)}` : ""
+      }`,
+    ),
+  /** GRPH-3555, P170: store one repository's contribution method. A signed-in owner or admin
+   * only; an API key is refused with `project.contribution_owner_or_admin`. */
+  setContribution: (projectId: string, body: ContributionWrite) =>
+    request<ContributionSetting>(`/projects/${encodeURIComponent(projectId)}/contributions`, {
+      method: "PUT",
+      body: JSON.stringify(body),
     }),
   gitops: (projectId: string) => request<GitopsView>(`/projects/${projectId}/gitops`),
   updateGitops: (projectId: string, body: GitopsPatch) =>

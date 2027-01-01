@@ -200,6 +200,40 @@ def test_A4_any_models_file():
     assert "A4" in hsvc.capabilities(_item(touchpoints=["backend/app/models/knowledge.py"]))
 
 
+def test_fleet_path_labelling_equals_the_server_on_the_same_file_list():
+    """gbfleet cannot import the backend, so it keeps a copy of the path rules; the two must
+    give the same labels for the same files."""
+    import sys
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from gbfleet.bench import harvest as mod
+    cases = [
+        ["web/src/features/a.tsx"], ["web/src/lib/x.ts", "web/src/components/ui/b.tsx"],
+        ["backend/app/routers/items.py", "backend/app/services/items.py"],
+        ["backend/app/services/items.py"], ["backend/app/models/item.py"],
+        ["backend/alembic/versions/0001_x.py"], ["fleet/src/gbfleet/cli.py", "docs/bench.md"],
+        [".github/workflows/ci.yml"], ["pyproject.toml"], ["web/src/x.css"],
+        ["backend/app/mcp_server.py"], ["backend/app/security/authz.py"],
+        ["backend/app/services/lease.py"], ["AGENTS.md"], ["backend/tests/test_refusal.py"],
+        ["backend/app/db_postgres.py", "backend/tests/test_sqlite.py"], ["README.txt"],
+        # Hybrid paths: each matches two layers. A first-match `_layer` drops the second leaf.
+        ["cli/tests/fixtures/ruby/lib/app/models/user.rb"],
+        ["web/src/lib/models/x.ts"],
+        ["fleet/src/gbfleet/services/x.py"],
+        ["web/src/features/routers/a.ts"],
+    ]
+    for files in cases:
+        server = [c for c in hsvc.capabilities(_item(), _shape(paths=files)) if c != "other"]
+        fleet = [c for c in mod.capabilities_for_paths(files)]
+        if not server:
+            assert fleet == ["B7"], files
+        else:
+            assert sorted(fleet) == sorted(server), files
+
+
 def test_E1_tagged_on_every_finished_attempt_and_scored_on_its_own_signal():
     assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "signed_off"})
     assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "bounced"})
@@ -220,3 +254,4 @@ def test_capabilities_of_stays_touchpoints_only():
     item = _item(touchpoints=["web/src/features/fleet/FleetView.tsx"])
     assert dsvc.capabilities_of(item) == ["B5"]
     assert "E1" not in dsvc.capabilities_of(item)
+
