@@ -24,6 +24,7 @@ from app.security.deps import get_agent_key, get_current_user
 from app.services import areas as areas_svc
 from app.services import audit_export as audit_export_svc
 from app.services import code_sync
+from app.services import contract_signing as contract_signing_svc
 from app.services import contributions as contributions_svc
 from app.services import events as events_svc
 from app.services import gitops
@@ -1003,6 +1004,87 @@ def _link_for_person(db: Session, user: User, link_id: str) -> ProjectLink:
 class ContractIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     body: str
+
+
+class SignIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    contract_hash: str
+
+
+class SendBackIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str
+
+
+def _negotiation_for_person(db: Session, user: User, link_id: str):
+    """The link's open negotiation, or the latest one; 404 when there is none."""
+    from sqlalchemy import select
+
+    from app.models import ContractNegotiation
+
+    link = _link_for_person(db, user, link_id)
+    neg = db.scalar(select(ContractNegotiation).where(
+        ContractNegotiation.link_id == link.id).order_by(
+        ContractNegotiation.created_at.desc(), ContractNegotiation.id.desc()).limit(1))
+    if neg is None:
+        raise HTTPException(404, "no negotiation on this link")
+    return link, neg
+
+
+def _signing_call(db: Session, user: User, link_id: str, action: str, fn):
+    link, neg = _negotiation_for_person(db, user, link_id)
+    try:
+        out = fn(neg.id)
+    except contract_signing_svc.NotOwner as e:
+        raise HTTPException(403, str(e)) from e
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except Validation as e:
+        raise HTTPException(409, str(e)) from e
+    for pid in (link.from_project_id, link.to_project_id):
+        events_svc.record_user(
+            db, user, action=action, target_type="project_link", target_id=link.id,
+            project_id=pid, meta={"negotiation_id": neg.id, "state": out["state"]})
+    return out
+
+
+@links_router.get("/{link_id}/negotiation")
+def get_link_negotiation(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The negotiation's clauses, state, signatures and what changed since an owner signed."""
+    _, neg = _negotiation_for_person(db, user, link_id)
+    return contract_signing_svc.read(db, neg.id)
+
+
+@links_router.post("/{link_id}/negotiation/sign")
+def sign_link_contract(
+    link_id: str,
+    body: SignIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """A signed-in owner signs the contract text they were shown (its hash)."""
+    return _signing_call(
+        db, user, link_id, "sign_contract",
+        lambda nid: contract_signing_svc.sign(
+            db, negotiation_id=nid, user_id=user.id, contract_hash_shown=body.contract_hash))
+
+
+@links_router.post("/{link_id}/negotiation/send-back")
+def send_back_link_contract(
+    link_id: str,
+    body: SendBackIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """A signed-in owner opens the negotiation again, with a note both agents get."""
+    return _signing_call(
+        db, user, link_id, "send_back_contract",
+        lambda nid: contract_signing_svc.send_back(
+            db, negotiation_id=nid, user_id=user.id, note=body.note))
 
 
 def _decide_link(db: Session, user: User, link_id: str, accept: bool):
