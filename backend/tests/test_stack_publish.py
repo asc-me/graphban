@@ -1309,3 +1309,36 @@ def test_a_dropped_category_an_unlink_and_a_new_console_stop_it_being_sent(mappe
             code_sync.set_link(mapped, cloud_url="https://other.example", api_key="k2")
         assert box_push.scan_categories_seen(mapped) == frozenset()
         assert "repository" not in pub.build_report(mapped, "core", head_sha="h1")["health"]
+
+
+def test_design_labels_are_omitted_until_advertised(db):
+    doc = pub.build_report(db, "core", head_sha="h1")
+    assert doc is not None and "design" not in doc["health"]
+
+
+def test_advertised_design_labels_send_unprotected_and_local_counts(db, monkeypatch):
+    from app.services import spec_evidence as ev
+
+    monkeypatch.setattr(ev, "labels_sent", lambda _db, _pid: {
+        "status": "measured", "labelled": 3, "unprotected": 1, "local": 1,
+        "contradicted": 0, "crossings": 3, "unlabelled": 0,
+        "stores": 0, "stores_labelled": 0,
+        "connection": "LEAK-edge-a",
+    })
+    doc = pub.build_report(db, "core", head_sha="h1",
+                           advertised=frozenset({"design_labels"}))
+    labels = doc["health"]["design"]["labels"]
+    assert labels["status"] == "measured"
+    assert labels["labelled"] == 3 and labels["unprotected"] == 1 and labels["local"] == 1
+    assert "connection" not in labels
+    assert "LEAK-edge-a" not in json.dumps(doc)
+    assert set(labels) == {"status", *ev.LABELS_SENT_COUNTS}
+
+
+def test_unmeasured_design_labels_send_status_and_no_counts(db, monkeypatch):
+    from app.services import spec_evidence as ev
+
+    monkeypatch.setattr(ev, "labels_sent", lambda _db, _pid: {"status": "no_design"})
+    doc = pub.build_report(db, "core", head_sha="h1",
+                           advertised=frozenset({"design_labels"}))
+    assert doc["health"]["design"]["labels"] == {"status": "no_design"}
