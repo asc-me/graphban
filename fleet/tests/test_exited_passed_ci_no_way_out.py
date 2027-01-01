@@ -7,6 +7,7 @@ the record and open tests fail on `post_observation`. Drop `_note_handoff_refusa
 """
 from __future__ import annotations
 
+import subprocess
 import time
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -71,12 +72,15 @@ def _opener(monkeypatch, url):
     monkeypatch.setattr(until_merge, "_open_pr_for_uncovered_head", fake)
 
 
-def _let_the_opener_run(monkeypatch, propose_impl):
-    """Stub the box and the forge. `_open_pr_for_uncovered_head` itself still runs."""
+def _let_the_opener_run(monkeypatch):
+    """Stub the box and forge lookups, leaving the opener and propose intact."""
     monkeypatch.setattr(until_merge, "_forge_remote", lambda _repo: True)
     monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
     monkeypatch.setattr(wt_mod, "gh_logged_in", lambda _repo: True)
-    monkeypatch.setattr(propose, "propose", propose_impl)
+    monkeypatch.setattr(propose, "_existing", lambda repo, branch: ("", ""))
+    monkeypatch.setattr(propose, "_existing_any", lambda *args: ({}, ""))
+    monkeypatch.setattr(propose, "_listed_checked", lambda *args: ([], ""))
+    monkeypatch.setattr(propose, "close_item_prs", MagicMock())
 
 
 def _review_writes(writes):
@@ -85,16 +89,15 @@ def _review_writes(writes):
 
 def test_passed_ci_with_no_recorded_pr_records_the_open_pr_and_moves_to_review(
         monkeypatch, git_repo):
-    def already_open(repo, branch, base, *, title, body, head="", items=(), tasks=()):
-        already_open.seen.append((branch, head))
-        return propose.Proposed(branch=branch, url=URL, skipped=True,
-                                reason="already proposed")
-
-    already_open.seen = []
-    _let_the_opener_run(monkeypatch, already_open)
+    _let_the_opener_run(monkeypatch)
+    already_open = MagicMock(return_value=(URL, ""))
+    monkeypatch.setattr(propose, "_existing", already_open)
+    create = MagicMock()
+    monkeypatch.setattr(propose, "_gh", create)
     planner, writes = _planner(_row())
     exited, _ = _settle(planner, git_repo)
-    assert already_open.seen == [("gb/x", HEAD)]
+    already_open.assert_called_once_with(git_repo, "gb/x")
+    create.assert_not_called()
     planner.post_observation.assert_called_once_with(
         item_id="GRPH-1", kind="pr_opened", branch="gb/x", url=URL)
     review = _review_writes(writes)
@@ -102,18 +105,25 @@ def test_passed_ci_with_no_recorded_pr_records_the_open_pr_and_moves_to_review(
     assert "GRPH-1" not in exited
 
 
-def test_passed_ci_with_no_open_pr_opens_one_and_moves_to_review(monkeypatch, git_repo):
+@pytest.mark.parametrize("default", ["main", "develop"])
+def test_passed_ci_with_no_open_pr_opens_one_and_moves_to_review(monkeypatch, git_repo, default):
     opened = "https://github.com/o/r/pull/88"
+    for branch in ("main", "develop"):
+        subprocess.run(["git", "update-ref", f"refs/remotes/origin/{branch}", "HEAD"],
+                       cwd=git_repo, check=True)
+    subprocess.run(["git", "symbolic-ref", "refs/remotes/origin/HEAD",
+                    f"refs/remotes/origin/{default}"], cwd=git_repo, check=True)
 
-    def open_new(repo, branch, base, *, title, body, head="", items=(), tasks=()):
-        open_new.seen.append((branch, head, tuple(items)))
-        return propose.Proposed(branch=branch, url=opened, ok=True)
+    def gh(repo, *args):
+        assert args[:2] == ("pr", "create")
+        assert args[args.index("--head") + 1] == "gb/x"
+        assert args[args.index("--base") + 1] == default
+        return subprocess.CompletedProcess(args, 0, opened, "")
 
-    open_new.seen = []
-    _let_the_opener_run(monkeypatch, open_new)
+    _let_the_opener_run(monkeypatch)
+    monkeypatch.setattr(propose, "_gh", gh)
     planner, writes = _planner(_row())
     exited, _ = _settle(planner, git_repo)
-    assert open_new.seen == [("gb/x", HEAD, ("GRPH-1",))]
     planner.post_observation.assert_called_once_with(
         item_id="GRPH-1", kind="pr_opened", branch="gb/x", url=opened)
     review = _review_writes(writes)

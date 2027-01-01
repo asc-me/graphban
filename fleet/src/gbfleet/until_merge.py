@@ -1567,9 +1567,11 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
     if wt_mod.gh_logged_in(repo) is not True:
         return False
     base = (base or "").strip()
-    if not base:
-        for ref in ("origin/HEAD", "origin/main", "main"):
-            if _ref_readable(repo, ref):
+    if not base or base == "origin/HEAD":
+        # The forge needs a branch name, even though Git can read origin/HEAD.
+        base = ""
+        for ref in (wt_mod.default_ref(repo, "origin"), "origin/main", "main"):
+            if ref and _ref_readable(repo, ref):
                 base = ref
                 break
     if not base:
