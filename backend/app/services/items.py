@@ -6006,7 +6006,12 @@ def _ready_candidates(db: Session, project_id: str | None, lease_seconds: int) -
     from app.services import collision as collision_svc
     holds = collision_svc.update_ticket_holds(db, project_id)
     if holds:
-        out = [it for it in out if not collision_svc.item_held_by_update_ticket(it, holds)]
+        repos = project_repos(db, out)
+        out = [
+            it for it in out
+            if not collision_svc.item_held_by_update_ticket(
+                it, holds, repo=item_repo(db, it, repos))
+        ]
     out.sort(key=lambda it: (-prio.score(ctx, it), it.sort_order))
     return out
 
@@ -7443,7 +7448,8 @@ def claim_item(db: Session, item_id: str, agent_id: str, lease_seconds: int = DE
         return None
     from app.services import collision as collision_svc
     holds = collision_svc.update_ticket_holds(db, it.project_id)
-    if holds and collision_svc.item_held_by_update_ticket(it, holds):
+    if holds and collision_svc.item_held_by_update_ticket(
+            it, holds, repo=item_repo(db, it)):
         return None
     # GRPH-1530. The cluster pool keeps a stale in_progress row even when a dependency
     # is still open (collision.clusters_for_project includes every claimable

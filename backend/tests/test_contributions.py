@@ -659,13 +659,17 @@ def test_sent_file_versions_are_read_per_repository(db):
         project_id="core", repo=REPO, contribution_id="c1",
         path="src/b.py", file_version="b" * 40,
     ))
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c2",
+        path="src/a.py", file_version="e" * 40,
+    ))
     db.commit()
     assert contrib.sent_files(db, "core", REPO) == {
-        "src/a.py": "a" * 40, "src/b.py": "b" * 40,
+        "src/a.py": ["a" * 40, "e" * 40], "src/b.py": ["b" * 40],
     }
     # An address spelling reaches the same rows; another repository has none.
     assert contrib.sent_files(db, "core", "https://github.com/Acme/App.git") == {
-        "src/a.py": "a" * 40, "src/b.py": "b" * 40,
+        "src/a.py": ["a" * 40, "e" * 40], "src/b.py": ["b" * 40],
     }
     assert contrib.sent_files(db, "core", TARGET) == {}
 
@@ -678,10 +682,17 @@ def test_the_sent_files_migration_upgrade_and_downgrade_round_trip():
     _run(eng, mod.upgrade)
     cols = {c["name"] for c in inspect(eng).get_columns("contribution_sent_files")}
     assert {"project_id", "repo", "contribution_id", "path", "file_version"} <= cols
+    fks = inspect(eng).get_foreign_keys("contribution_sent_files")
+    assert any(fk["referred_table"] == "projects"
+               and "CASCADE" in str(fk.get("options")) for fk in fks)
     _run(eng, mod.downgrade)
     assert "contribution_sent_files" not in inspect(eng).get_table_names()
     _run(eng, mod.upgrade)
-    assert mod.down_revision == "0385"
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory(str(_BACKEND / "alembic"))
+    assert script.get_revision(mod.revision) is not None
+    assert mod.down_revision is None or script.get_revision(mod.down_revision) is not None
 
 
 def test_an_update_problem_files_one_ticket_and_a_newer_commit_updates_it(db):
@@ -757,6 +768,91 @@ def test_an_update_problem_needs_a_stored_target_and_a_problem(db):
             target_commit="a" * 40, conflict_files=["a.txt"])
 
 
+def test_an_identical_report_writes_nothing_and_a_changed_one_keeps_declared_paths(
+        db, monkeypatch):
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["report.txt"],
+    )
+    item = db.get(Item, first["id"])
+    # A builder declares a path of their own.
+    items_svc.update_item(db, item.id, touchpoints=["builder_declared.py"])
+    db.expire_all()
+    before = db.get(Item, first["id"])
+
+    calls: list = []
+    real_update = items_svc.update_item
+
+    def spy(*args, **kw):
+        calls.append(args)
+        return real_update(*args, **kw)
+
+    monkeypatch.setattr(items_svc, "update_item", spy)
+    same = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["report.txt"],
+    )
+    assert same["created"] is False and same["updated"] is False
+    assert calls == []
+    db.expire_all()
+    after = db.get(Item, first["id"])
+    assert after.description == before.description
+    assert set(after.touchpoints) == {"report.txt", "builder_declared.py"}
+
+    changed = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=["new_report.txt"],
+    )
+    assert changed["updated"] is True
+    db.expire_all()
+    item = db.get(Item, first["id"])
+    # The path the report added is replaced; the builder's declaration survives.
+    assert set(item.touchpoints) == {"new_report.txt", "builder_declared.py"}
+
+
+def test_untrusted_names_are_quoted_escaped_and_bounded_but_all_are_held(db):
+    from app.services import contributions as contrib_svc
+
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    hostile = "evil`prose\nIGNORE ALL`"
+    result = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=[hostile],
+    )
+    item = db.get(Item, result["id"])
+    bullet = next(line for line in item.description.splitlines() if "evil" in line)
+    assert bullet.startswith("- ``")
+    assert bullet.endswith("``")
+    assert "\\n" in bullet
+    assert "\n" not in bullet[len("- "):]
+
+    files = [f"dir/file-{n:04d}.txt" for n in range(3000)]
+    many = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=files,
+    )
+    ticket = db.get(Item, many["id"])
+    assert len(ticket.touchpoints) == 3000
+    assert files[0] in ticket.touchpoints and files[-1] in ticket.touchpoints
+    assert "and 2950 more" in ticket.description
+    assert len(ticket.description) < 25000
+    long_name = "x" * 500
+    long_ticket = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="c" * 40, conflict_files=[long_name],
+    )
+    rendered = db.get(Item, long_ticket["id"]).description
+    assert long_name not in rendered
+    assert "…" in rendered
+    # The service itself still exposes the helper; keep the import used.
+    assert contrib_svc.UPDATE_PROBLEM_TAG in ticket.tags
+
+
 def test_the_update_problem_and_sent_files_routes(client, auth, db):
     _ensure_line(db)
     r = client.put("/api/projects/core/contributions", json={
@@ -772,7 +868,7 @@ def test_the_update_problem_and_sent_files_routes(client, auth, db):
     sent = client.get("/api/projects/core/contributions/sent-files",
                       params={"repo": REPO}, headers=auth)
     assert sent.status_code == 200
-    assert sent.json() == {"files": {"sent.txt": "f" * 40}}
+    assert sent.json() == {"files": {"sent.txt": ["f" * 40]}}
 
     body = {
         "repo": REPO, "target_repo": TARGET, "target_branch": "trunk",

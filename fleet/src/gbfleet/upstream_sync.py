@@ -845,22 +845,28 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
             repo, repo=origin, target_repo=str(target), target_branch=branch,
             integration_branch=integration,
         )
-        save_look(directory, look, key_branch=configured_branch)
-        log(f"watcher: {describe_look(look)}")
+        sent: dict | None = {}
+        sent_unread = False
+        if not look.failed and str(look.target_commit or "").strip():
+            go = bool(client is not None)
+            getter = getattr(client, "get_sent_files", None) if go else None
+            if callable(getter):
+                try:
+                    sent = getter(repo=origin) or {}
+                except Exception as exc:  # noqa: BLE001 — unread is not empty
+                    sent_unread = True
+                    log(f"watcher: sent file versions could not be read ({exc}); "
+                        "leaving the update for the next pass")
+                    sent = None
+        if not sent_unread:
+            save_look(directory, look, key_branch=configured_branch)
+            log(f"watcher: {describe_look(look)}")
         looks.append(look)
         if on_look is not None:
             on_look(project, setting, look)
-        if not look.failed and str(look.target_commit or "").strip():
+        if not sent_unread and sent is not None and not look.failed \
+                and str(look.target_commit or "").strip():
             try:
-                sent = {}
-                if look.conflict is not False:
-                    getter = getattr(client, "get_sent_files", None)
-                    if callable(getter):
-                        try:
-                            sent = getter(repo=origin) or {}
-                        except Exception as exc:  # noqa: BLE001 — no record is an empty record
-                            log(f"watcher: sent file versions could not be read ({exc})")
-                            sent = {}
                 outcome = clean_update(client, repo=repo, directory=directory,
                                        setting=setting, look=look, sent=sent,
                                        log=log)
@@ -912,12 +918,23 @@ def _file_versions(repo_path: Path | str, ref: str, path: str) -> set[str]:
 
 
 def _sent_matches(repo_path: Path | str, target_ref: str, path: str,
-                  sent_version: str | None) -> bool:
-    """Whether the target's version of `path` is exactly the version we sent."""
-    raw = str(sent_version or "").strip()
-    if not raw:
+                  sent_version: str | list[str] | tuple[str, ...] | None) -> bool:
+    """Whether the target's version of `path` is any version we sent for it.
+
+    A plain string is accepted for callers with one recorded version; a list carries every
+    version sent over time, so an older squashed version still matches after a newer send.
+    """
+    if sent_version is None:
         return False
-    candidates = {raw, raw.removeprefix("sha256:"), raw.removeprefix("sha1:")}
+    values = ([sent_version] if isinstance(sent_version, str)
+              else list(sent_version) if isinstance(sent_version, (list, tuple, set))
+              else [sent_version])
+    candidates: set[str] = set()
+    for value in values:
+        raw = str(value or "").strip()
+        if not raw:
+            continue
+        candidates.update({raw, raw.removeprefix("sha256:"), raw.removeprefix("sha1:")})
     return bool(candidates & _file_versions(repo_path, target_ref, path))
 
 
@@ -982,8 +999,10 @@ def _tree_keeping_ours(repo_path: Path | str, tree: str, ours_ref: str,
             pass
 
 
-def resolve_squash_conflicts(repo_path: Path | str, target_ref: str, ours_ref: str,
-                             sent: dict[str, str] | None = None) -> ConflictResolution:
+def resolve_squash_conflicts(
+    repo_path: Path | str, target_ref: str, ours_ref: str,
+    sent: dict[str, str | list[str]] | None = None,
+) -> ConflictResolution:
     """Resolve a target merge after the target squash-merged our work (GRPH-3561).
 
     `conflicts` is read with the same trial merge the noticing pass uses. For each conflicted
@@ -1231,10 +1250,11 @@ def run_update_tests(repo_path: Path | str, commit: str, command: str, *,
 
     command = str(command or "").strip()
     if not command:
-        return {"ran": False, "passed": None, "returncode": None, "detail": ""}
+        return {"ran": False, "passed": None, "returncode": None, "detail": "",
+                "output": ""}
     if not commit:
         return {"ran": False, "passed": False, "returncode": None,
-                "detail": "no update commit to test"}
+                "detail": "no update commit to test", "output": ""}
     root = tempfile.mkdtemp(prefix="gbfleet-update-test-")
     work = Path(root) / "checkout"
     added = False
@@ -1244,7 +1264,8 @@ def run_update_tests(repo_path: Path | str, commit: str, command: str, *,
         if add.returncode != 0:
             said = (add.stderr or add.stdout or "").strip()
             return {"ran": False, "passed": False, "returncode": None,
-                    "detail": f"could not check out the update commit: {said[:200]}"}
+                    "detail": f"could not check out the update commit: {said[:200]}",
+                    "output": ""}
         added = True
         try:
             done = subprocess.run(  # nosec B602 — the project's stored test command is a shell command
@@ -1254,16 +1275,17 @@ def run_update_tests(repo_path: Path | str, commit: str, command: str, *,
             )
         except subprocess.TimeoutExpired:
             return {"ran": True, "passed": False, "returncode": -1,
-                    "detail": f"timed out after {timeout:g}s"}
+                    "detail": f"timed out after {timeout:g}s", "output": ""}
         except OSError as exc:
             return {"ran": True, "passed": False, "returncode": 1,
-                    "detail": f"could not run: {type(exc).__name__}"}
+                    "detail": f"could not run: {type(exc).__name__}", "output": ""}
         output = "\n".join(part for part in (done.stdout, done.stderr) if part).strip()
         return {
             "ran": True,
             "passed": done.returncode == 0,
             "returncode": done.returncode,
             "detail": output[-2000:],
+            "output": output,
         }
     finally:
         if added:
@@ -1303,6 +1325,18 @@ def _update_body(look: TargetLook, head: str, tests_text: str,
     return "\n".join(lines) + "\n"
 
 
+def _names_a_test(found: str) -> bool:
+    """Whether an ERROR line names a test file or node rather than a setup error sentence."""
+    text = str(found or "").strip()
+    if not text or " " in text.split("::", 1)[0]:
+        return False
+    if "::" in text:
+        return True
+    head = text.split(" - ", 1)[0].strip()
+    return ("/" in head or head.endswith((".py", ".js", ".ts", ".tsx", ".rs", ".go"))
+            or head.startswith("test"))
+
+
 def parse_failing_tests(detail: str) -> list[str]:
     """Test names from a failed test command's output, in order, deduplicated.
 
@@ -1316,6 +1350,8 @@ def parse_failing_tests(detail: str) -> list[str]:
         for prefix in ("FAILED ", "ERROR "):
             if line.startswith(prefix):
                 found = line[len(prefix):].split(" - ", 1)[0].strip()
+                if prefix == "ERROR " and not _names_a_test(found):
+                    break
                 if found and found not in names:
                     names.append(found)
                 break
@@ -1359,7 +1395,7 @@ def _report_update_problem(client, *, repo: str, look: TargetLook,
 
 def clean_update(client, *, repo: Path | str, directory: Path | str,
                  setting: dict, look: TargetLook,
-                 sent: dict[str, str] | None = None,
+                 sent: dict[str, str | list[str]] | None = None,
                  test_command: str | None = None,
                  log: Callable[[str], None] = print,
                  test_timeout: float = UPDATE_TEST_TIMEOUT) -> UpdateOutcome:
@@ -1481,9 +1517,16 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                else str(test_command or "").strip())
     auto_merge = setting.get("auto_merge") is True
     try:
+        try:
+            propose_mod.ci_rollup.failing_names = []
+        except Exception:  # noqa: BLE001 — a test stub may not allow attributes
+            pass
         ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, url, for_update=True)
+        all_failing = [str(name) for name in (
+            getattr(propose_mod.ci_rollup, "failing_names", None) or []) if str(name)]
     except Exception:  # noqa: BLE001 — unreadable CI is not a pass and not "no CI"
         ci_state, ci_head, failing = "unknown", "", ""
+        all_failing = []
     same_head = bool(ci_head) and propose_mod.same_commit(ci_head, head)
     no_ci = ci_state == "no_checks" and same_head
     tests_passed: bool | None = None
@@ -1498,14 +1541,13 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             tests_passed = False
             tests_text = f"repository CI failed ({failing or 'a job'})"
             status_reason = tests_text
-            failing_problems = ([part.strip() for part in str(failing).split(",") if part.strip()]
-                                or ["repository CI"])
+            failing_problems = all_failing or ([str(failing)] if failing else ["repository CI"])
         elif ci_state == "external" and same_head:
             tests_passed = False
             tests_text = f"repository CI passed, but {failing or 'a check'} failed"
             status_reason = tests_text
-            failing_problems = ([part.strip() for part in str(failing).split(",") if part.strip()]
-                                or ["repository CI check"])
+            failing_problems = (all_failing
+                                or ([str(failing)] if failing else ["repository CI check"]))
         elif ci_state == "unknown":
             tests_text = "could not read repository CI; waiting for a successful read"
             status_reason = tests_text
@@ -1531,9 +1573,9 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             tests_passed = False
             tests_text = f"`{command}` failed (exit {result['returncode']})"
             status_reason = tests_text
-            failing_problems = parse_failing_tests(result.get("detail") or "") or [
-                f"`{command}` failed (exit {result['returncode']})"
-            ]
+            failing_problems = parse_failing_tests(
+                result.get("output") or result.get("detail") or ""
+            ) or [f"`{command}` failed (exit {result['returncode']})"]
     else:
         tests_passed = None
         tests_text = "no CI and no test command; waiting for a person"

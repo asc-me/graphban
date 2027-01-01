@@ -1950,7 +1950,20 @@ class Graphban:
             raise ObservationRefused(f"{path}: reply was not JSON")
         if not isinstance(parsed, dict) or not isinstance(parsed.get("files"), dict):
             raise ObservationRefused(f"{path}: reply has no files mapping")
-        return {str(k): str(v) for k, v in parsed["files"].items() if str(k) and str(v)}
+        out: dict[str, list[str]] = {}
+        for key, value in parsed["files"].items():
+            path_key = str(key or "")
+            if not path_key:
+                continue
+            if isinstance(value, list):
+                versions = [str(v) for v in value if str(v)]
+            elif isinstance(value, str) and value:
+                versions = [value]
+            else:
+                versions = []
+            if versions:
+                out[path_key] = versions
+        return out
 
     def post_update_problem(self, *, repo: str, target_repo: str, target_branch: str,
                             target_commit: str, conflict_files: list[str] | None = None,

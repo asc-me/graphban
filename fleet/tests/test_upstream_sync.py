@@ -2151,7 +2151,13 @@ def test_a_failing_test_command_files_one_ticket_naming_each_failing_test(
             problems.append(kw)
             return {"item": "CORE-10", "created": True}
 
-    script = ("import sys; print('FAILED tests/test_a.py::test_one - boom'); "
+    # The failing summary sits past run_update_tests' stored 2000-char detail tail, and
+    # an ERROR sentence that names no test is not a test name.
+    script = ("import sys; "
+              "[print('padding line', i) for i in range(400)]; "
+              "print('ERROR could not connect to db'); "
+              "print('ERROR tests/test_setup.py::test_fixture'); "
+              "print('FAILED tests/test_a.py::test_one - boom'); "
               "print('FAILED tests/test_b.py::test_two'); sys.exit(1)")
     command = f'"{sys.executable}" -c "{script}"'
     look = _clean_look(monkeypatch, fork, target=_target)
@@ -2161,13 +2167,66 @@ def test_a_failing_test_command_files_one_ticket_naming_each_failing_test(
     )
     assert outcome.status == upstream_sync.UPDATE_TESTS_FAILED
     assert outcome.maintenance_ticket == "CORE-10"
-    assert outcome.ticket == ("tests/test_a.py::test_one", "tests/test_b.py::test_two")
+    assert outcome.ticket == (
+        "tests/test_setup.py::test_fixture",
+        "tests/test_a.py::test_one", "tests/test_b.py::test_two")
     assert len(problems) == 1
     assert problems[0]["conflict_files"] == []
     assert problems[0]["failing_tests"] == [
+        "tests/test_setup.py::test_fixture",
         "tests/test_a.py::test_one", "tests/test_b.py::test_two"]
     assert problems[0]["target_commit"] == look.target_commit
     assert fake.merged == []
+
+
+def test_ci_rollup_keeps_its_one_name_return_and_records_every_failed_job(monkeypatch):
+    from pathlib import Path
+
+    from gbfleet import propose as propose_mod
+
+    rollup = {"headRefOid": "a" * 40, "statusCheckRollup": [
+        {"name": "Tests (linux, 3.12)", "conclusion": "FAILURE",
+         "detailsUrl": "https://github.com/acme/app/actions/runs/1/job/1"},
+        {"name": "Tests (windows, 3.12)", "conclusion": "FAILURE",
+         "detailsUrl": "https://github.com/acme/app/actions/runs/1/job/2"},
+    ]}
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(
+        propose_mod, "_pr_view",
+        lambda *a, **k: subprocess.CompletedProcess([], 0, json.dumps(rollup), ""))
+    state, head, failing = propose_mod.ci_rollup(Path("."), "gb/x", for_update=True)
+    assert state == "red" and head == "a" * 40
+    assert failing == "Tests (linux, 3.12)"
+    assert propose_mod.ci_rollup.failing_names == [
+        "Tests (linux, 3.12)", "Tests (windows, 3.12)"]
+
+
+def test_an_update_files_every_failed_ci_job_keeping_commas_in_names(monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod
+
+    fork, _target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    problems: list[dict] = []
+
+    class Client:
+        def post_update_problem(self, **kw):
+            problems.append(kw)
+            return {"item": "CORE-12", "created": True}
+
+    def red(_repo, _branch, **kw):
+        head = fake.prs[-1]["headRefOid"]
+        red.failing_names = ["Tests (linux, 3.12)", "Tests (windows, 3.12)"]
+        return "red", head, "Tests (linux, 3.12)"
+
+    monkeypatch.setattr(propose_mod, "ci_rollup", red)
+    look = _clean_look(monkeypatch, fork, target=_target)
+    outcome = upstream_sync.clean_update(
+        Client(), repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+    assert outcome.status == upstream_sync.UPDATE_TESTS_FAILED
+    assert problems[0]["failing_tests"] == [
+        "Tests (linux, 3.12)", "Tests (windows, 3.12)"]
 
 
 def _squash_conflict_repo(tmp_path):
@@ -2208,7 +2267,7 @@ def test_noticing_reads_sent_versions_before_resolving_a_squash_conflict(
 
         def get_sent_files(self, *, repo):
             sent_requests.append(repo)
-            return {"kept.txt": sent_blob} if sent_known else {}
+            return {"kept.txt": ["1" * 40, sent_blob]} if sent_known else {}
 
         def post_update_problem(self, **kw):
             problems.append(kw)
@@ -2234,6 +2293,86 @@ def test_noticing_reads_sent_versions_before_resolving_a_squash_conflict(
         assert problems[0]["conflict_files"] == ["kept.txt"]
 
 
+def test_noticing_reads_sent_versions_even_when_the_look_merges_cleanly(
+        monkeypatch, tmp_path):
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+    sent_requests: list[str] = []
+    setting = _fork_setting(test_command="exit 0")
+
+    class Client:
+        project_id = "core"
+
+        def get_contributions(self, project, *, repo=None):
+            return {"contributions": [setting]}
+
+        def get_sent_files(self, *, repo):
+            sent_requests.append(repo)
+            return {}
+
+        def call(self, tool, **kw):
+            return {"gitops": {"base_branch": {"value": "main", "source": "project"}},
+                    "test_command": "exit 0"}
+
+    looks = upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None,
+    )
+    assert len(looks) == 1 and looks[0].conflict is False
+    assert sent_requests == [REPO]
+    assert len(fake.prs) == 1 and fake.merged
+
+
+@pytest.mark.parametrize("gets_sent", [True, False])
+def test_a_failed_sent_read_files_nothing_and_retries_next_pass(
+        monkeypatch, tmp_path, gets_sent):
+    fork, target, _sent_blob = _squash_conflict_repo(tmp_path)
+    _FakeUpdatePRs(tmp_path / "origin.git").install(monkeypatch)
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+    requests: list[str] = []
+    problems: list[dict] = []
+    setting = _fork_setting(test_command="exit 0")
+
+    class Client:
+        project_id = "core"
+
+        def get_contributions(self, project, *, repo=None):
+            return {"contributions": [setting]}
+
+        def get_sent_files(self, *, repo):
+            requests.append(repo)
+            if gets_sent:
+                raise RuntimeError("server unreachable")
+            return {}
+
+        def post_update_problem(self, **kw):
+            problems.append(kw)
+            return {"item": "CORE-13", "created": True}
+
+        def call(self, tool, **kw):
+            return {"gitops": {"base_branch": {"value": "main", "source": "project"}},
+                    "test_command": "exit 0"}
+
+    client = Client()
+    for _ in range(2 if gets_sent else 1):
+        upstream_sync.notice_targets(
+            client, repo=fork, directory=tmp_path / "state", project_id="core",
+            log=lambda _line: None,
+        )
+    assert len(requests) == (2 if gets_sent else 1)
+    if gets_sent:
+        assert problems == []
+    else:
+        assert len(problems) == 1
+
+
 def test_target_moved_cycle_posts_each_look_to_the_look_report_route(monkeypatch, tmp_path):
     monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
     monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
@@ -2256,6 +2395,8 @@ def test_target_moved_cycle_posts_each_look_to_the_look_report_route(monkeypatch
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
+            if request.url.path.endswith("/contributions/sent-files"):
+                return httpx.Response(200, json={"files": {}})
             assert request.url.path == "/api/projects/core/contributions"
             return httpx.Response(200, json={"contributions": [setting]})
         try:

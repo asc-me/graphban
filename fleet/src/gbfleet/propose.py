@@ -631,6 +631,9 @@ def ci_rollup(repo: Path, branch: str, *, for_update: bool = False) -> tuple[str
     """
     ci_rollup.required_note = ""
     ci_rollup.statuses_note = ""
+    # Every failed check name from THIS read, in order (the return keeps its one-name
+    # contract for existing callers; the update watcher names all failed jobs).
+    ci_rollup.failing_names = []
     if not branch or not find():
         return "unknown", "", ""
     try:
@@ -680,6 +683,7 @@ def ci_rollup(repo: Path, branch: str, *, for_update: bool = False) -> tuple[str
             continue
         external_failed.append(name)
     if actions_failed:
+        ci_rollup.failing_names = list(actions_failed)
         return "red", head, actions_failed[0]
     required: set[str] | None = None
     if external_failed or statuses_note:
@@ -692,6 +696,7 @@ def ci_rollup(repo: Path, branch: str, *, for_update: bool = False) -> tuple[str
         else:
             required_hit = [name for name in external_failed if name in required]
             if required_hit:
+                ci_rollup.failing_names = list(required_hit)
                 return "red", head, required_hit[0]
     if statuses_note and required:
         present = {_check_name(c) for c in rollup if isinstance(c, dict)}
@@ -706,12 +711,14 @@ def ci_rollup(repo: Path, branch: str, *, for_update: bool = False) -> tuple[str
     if actions_running or (external_running and not external_failed):
         return "pending", head, ""
     if external_failed:
+        ci_rollup.failing_names = list(external_failed)
         return "external", head, ", ".join(external_failed)
     return "green", head, ""
 
 
 ci_rollup.required_note = ""
 ci_rollup.statuses_note = ""
+ci_rollup.failing_names = []
 
 
 def ci_green(repo: Path, branch: str, head: str) -> bool:
