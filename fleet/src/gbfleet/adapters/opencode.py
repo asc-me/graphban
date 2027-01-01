@@ -135,6 +135,35 @@ def project_instructions(tree: Path) -> list[str]:
     return []
 
 
+#: Providers that sell other companies' models, so the model's family says whose it is.
+RESELLERS = frozenset({"opencode", "opencode-go", "openscale", "openrouter", "github-copilot"})
+#: Model-name prefix to company. A family not listed here is not guessed.
+FAMILIES = (("deepseek", "deepseek"), ("claude", "anthropic"), ("gpt-", "openai"),
+            ("gemini", "google"), ("gemma", "google"), ("grok", "xai"), ("qwen", "alibaba"))
+#: Spellings resellers use for a company the ledger records under another.
+COMPANY_SPELLINGS = {"deepseek-ai": "deepseek", "x-ai": "xai", "qwen": "alibaba",
+                     "anthropic": "anthropic", "google": "google"}
+
+
+def company_behind(model: str) -> str:
+    """The company behind a `provider/model` name (GRPH-3689), "" without a provider.
+
+    With three parts or more the second is the company. A reseller's two-part name is
+    decided by a known model family. Anything else is the provider's own name, so an
+    unknown is never folded into another company.
+    """
+    parts = [p for p in (model or "").strip().lower().split("/") if p]
+    if len(parts) < 2:
+        return ""
+    if len(parts) > 2:
+        return COMPANY_SPELLINGS.get(parts[1], parts[1])
+    provider, name = parts
+    if provider in RESELLERS:
+        return next((company for family, company in FAMILIES if name.startswith(family)),
+                    provider)
+    return COMPANY_SPELLINGS.get(provider, provider)
+
+
 def _events(stdout: str) -> list[dict]:
     found = []
     for line in (stdout or "").splitlines():
@@ -164,6 +193,9 @@ class OpenCode(Adapter):
         handle = tempfile.NamedTemporaryFile(prefix="gbfleet-opencode-", suffix=".json", delete=False)
         handle.close()
         return Path(handle.name)
+
+    def company_of(self, model: str) -> str:
+        return company_behind(model)
 
     def model_argv(self, model: str) -> list[str]:
         return ["-m", model] if model else []

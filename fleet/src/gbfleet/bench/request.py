@@ -39,10 +39,10 @@ def pairs_of(matrix) -> list[tuple[str, str]]:
     return out
 
 
-def _vendor_of(harness: str, matrix) -> str:
+def _vendor_of(harness: str, matrix, model: str) -> str:
     from .. import matrix as matrix_mod
 
-    return matrix_mod.vendor_of(harness, matrix)
+    return matrix_mod.vendor_of(harness, matrix, model)
 
 
 def no_tuning(harness: str):
@@ -196,7 +196,7 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
     if listing_for is not None:
         report_inventory(client, matrix, listing_for=listing_for)
     known = {(p["vendor"], p["model"]) for p in request.get("pairs") or [] if p.get("tasks")}
-    cells = [(h, _vendor_of(h, matrix), m) for h, m in pairs_of(matrix)]
+    cells = [(h, _vendor_of(h, matrix, m), m) for h, m in pairs_of(matrix)]
     if not cells:
         client.bench_request_progress(
             rid, agent_id, [], failure="the tier map names no harness and model pair to run",
@@ -245,7 +245,7 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     rid = req["id"]
     vendor, model = got["pair"]["vendor"], got["pair"]["model"]
     task_id = got["task"]["task_id"]
-    harness = next((h for h, m in pairs_of(matrix) if (_vendor_of(h, matrix), m) == (vendor, model)),
+    harness = next((h for h, m in pairs_of(matrix) if (_vendor_of(h, matrix, m), m) == (vendor, model)),
                    None)
     if harness is None:
         _skip(client, rid, agent_id, vendor, model, STALE_REASON, line_id=line_id)

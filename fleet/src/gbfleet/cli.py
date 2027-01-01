@@ -18,7 +18,8 @@ from pathlib import Path
 
 from . import __version__
 from . import adopt as adopt_mod
-from .adapters import ADAPTERS, AdapterError, Tuning, checked_tuning, reports_tokens, resolve
+from .adapters import (ADAPTERS, AdapterError, Tuning, checked_tuning, model_company, reports_tokens,
+                       resolve)
 from .client import (ALLOWED_TOOLS, Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
 from . import doctor
@@ -3423,7 +3424,10 @@ def _bench_run(args: argparse.Namespace) -> int:
     def start(tree, code, task, scratch, review_skip=()):
         # The scratch client carries the scratch project's key; the source key cannot
         # register a child there (it is scoped to the source project).
-        declare = {"vendor": vendor, "model": model, "tier": "cheap"}
+        # `vendor` is the harness here; one that fronts several companies declares the
+        # model's (GRPH-3689), the same as a normal spawn.
+        declare = {"vendor": model_company(vendor, model) or vendor, "model": model,
+                   "tier": "cheap"}
         if task.kind == "review":
             # A review-only seat: the child gets the review instruction (claim_review, then
             # sign_off or bounce), never the build one (GRPH-1874 bounce).
