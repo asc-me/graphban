@@ -282,6 +282,15 @@ def spec_match(project_id: str, db: Session = Depends(get_db),
     return evidence_svc.match(db, project_id)
 
 
+@router.get("/labels")
+def spec_labels(project_id: str, db: Session = Depends(get_db),
+                who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Boundary crossings and stores on the live architecture diagrams, and how many carry
+    security labels (GRPH-3461). Reports only."""
+    _require_access(db, who, project_id, write=False)
+    return evidence_svc.labels(db, project_id)
+
+
 @router.get("/stack-ids")
 def spec_stack_ids(project_id: str, db: Session = Depends(get_db),
                    who: User | ApiKey = Depends(get_user_or_agent_key)):
