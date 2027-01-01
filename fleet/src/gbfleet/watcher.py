@@ -2852,7 +2852,8 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                  note: Callable[[str, str], None] = lambda item, why: None,
                  seat_key: SeatKeyMint | None = None,
                  start_bound: Callable[[str, str, str], object] | None = None,
-                 now: Callable[[], float] = time.time) -> list[str]:
+                 now: Callable[[], float] = time.time,
+                 dry_run: bool = False) -> list[str]:
     """One poll. Mints one review-only seat and starts one child for the longest-waiting
     review item nothing else owns; returns the item ids started.
 
@@ -2872,7 +2873,11 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
     another harness do not hold it back. Where no such key can be had, the plain seat is used
     only if nothing refused is within its reach.
 
-    A row skipped for the same reason for over an hour says in its log line how long."""
+    A row skipped for the same reason for over an hour says in its log line how long.
+
+    GRPH-3654. `dry_run` reads and logs only: it names the item it would review and the kind
+    of seat, and mints no seat or key, starts nothing and writes nothing on disk or the
+    server."""
     from .outside_container import ALLOW_FLAG, is_outside
 
     rows = view.reviews()
@@ -2880,7 +2885,8 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
     waits = SkipAges(directory, [str(r["id"]) for r in rows], now())
 
     def done(started: list[str]) -> list[str]:
-        waits.save(started)
+        if not dry_run:
+            waits.save(started)
         log(f"watcher: review-ready cycle read {len(rows)} review item"
             f"{'' if len(rows) == 1 else 's'}, skipped {skipped}, started {len(started)}")
         return started
@@ -2924,7 +2930,7 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                 f"{waits.note(iid, 'running')}")
         elif (left := idle_backoff_left(directory, iid, row)):
             found = ("left the item unchanged (nothing claimed, signed off or bounced)"
-                     if _say_unchanged(directory, iid) else "finished")
+                     if not dry_run and _say_unchanged(directory, iid) else "finished")
             log(f"watcher: {iid} skipped: its last reviewer exited 0 and {found}; backing off "
                 f"{left:.0f}s or until the item changes{waits.note(iid, 'idle')}")
         elif (left := launch_failed_recently(directory, iid)):
@@ -2952,7 +2958,8 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
         elif is_outside(row) and (why := outside_gate(row)):
             log(f"watcher: {iid} skipped: no outside reviewer started: {why}"
                 f"{waits.note(iid, 'outside_gate')}")
-            note_outside_refusal(directory, iid, why, note, log)
+            if not dry_run:
+                note_outside_refusal(directory, iid, why, note, log)
             unsafe.append((row, "an outside item that cannot be started here"))
         elif same_harness(adapter, model, row.get("builder_vendor") or "",
                           row.get("builder_model") or ""):
@@ -2997,6 +3004,16 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                 f"claim {other['id']} ({why}){cannot}{waits.note(iid, 'exposed')}")
             skipped += 1
             continue
+        if dry_run:
+            if contained:
+                kind = ("an outside reviewer in a container, on a review-only seat scoped to "
+                        f"{seat_label(row)}, with a key limited to this item")
+            elif bound:
+                kind = "a review-only seat and a key limited to this item"
+            else:
+                kind = f"a review-only seat scoped to {seat_label(row)}"
+            log(f"watcher: {iid} would be reviewed (dry run: nothing minted or started): {kind}")
+            return done([])
         if (stop := gate()):
             log(f"watcher: {iid} waiting: {stop}")
             return done([])
@@ -3294,8 +3311,12 @@ class SeatKeyMint:
     """
 
     #: HTTP answers that will be the same for the next seat: the route is not there (404,
-    #: 405) or this credential may not mint (403). A 422 is about one seat or one item.
+    #: 405) or this credential may not mint (403). A 422 is about one seat or one item, except
+    #: the one that says the asking credential has no owner (`NO_OWNER`).
     PERMANENT = (403, 404, 405)
+
+    #: GRPH-3654. Part of the server's `MINT_NO_OWNER`: the same answer for every seat.
+    NO_OWNER = "credential has no owner"
 
     def __init__(self, client: Graphban, minter: "Minter", *, project: str = "") -> None:
         self.client, self.minter, self.project = client, minter, project
@@ -3313,11 +3334,16 @@ class SeatKeyMint:
                 wave=self.wave(row),
                 project_id=str(row.get("project_id") or self.project or ""))
         except ObservationRefused as exc:
-            if isinstance(exc, ReviewSeatKeyUnsupported) or exc.status in self.PERMANENT:
+            unowned = exc.status == 422 and self.NO_OWNER in f"{exc.body} {exc}"
+            if (unowned or isinstance(exc, ReviewSeatKeyUnsupported)
+                    or exc.status in self.PERMANENT):
+                why = ("the watcher's key has no owner, so the server will not mint a "
+                       "Graphban key limited to one review seat; run `gban login`, mint the "
+                       "watcher a key from that session and restart it" if unowned else
+                       "this server would not mint a Graphban key limited to one review seat")
                 self.cannot = (
-                    "this server would not mint a Graphban key limited to one review seat "
-                    f"({str(exc)[:300]}); until the watcher is restarted against a server "
-                    "and a key that can, no outside reviewer starts (the watcher's own key "
+                    f"{why} ({str(exc)[:300]}); until the watcher is restarted against a "
+                    "server and a key that can, no outside reviewer starts (the watcher's own key "
                     "can mint seats and is never handed to the container), and a task with "
                     "no PRD or line is reviewed only while nothing else is held back")
             raise

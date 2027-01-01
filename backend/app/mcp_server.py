@@ -3976,6 +3976,23 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                                  "your proof as `test` or `sabotage` receipts and let an "
                                  "adapter attest the result",
                         )
+                    # GRPH-P168: recording that checks passed follows the same key rule as
+                    # reviewing. A person / all-in-one caller stays outside it.
+                    if (_item_row is not None and not _solo
+                            and fleet_svc.review_key_rule(db, _item_row.project_id)
+                            == fleet_svc.REVIEW_KEY_ENFORCE):
+                        attest_key = (_author_row.api_key_id if _author_row is not None
+                                      else getattr(key, "id", None))
+                        if fleet_svc.key_rule_blocks(db, attest_key, _item_row):
+                            raise authz.Forbidden(
+                                fleet_svc.REVIEW_KEY_REFUSAL,
+                                hint="attest from a review key that did not do the build",
+                            )
+                        if fleet_svc.author_key_unknown(db, _item_row) is not None:
+                            raise authz.Forbidden(
+                                fleet_svc.AUTHOR_KEY_NOT_RECORDED,
+                                hint="the item kept no author key, so this is not a different key",
+                            )
     readable = authz.key_readable_ids(db, key)
     allowed = authz.key_writable_ids(db, key) if writes else readable
     requested = args.get("project_id")

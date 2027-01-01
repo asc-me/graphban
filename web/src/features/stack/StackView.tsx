@@ -1,4 +1,4 @@
-import { Download, ListChecks, Printer } from "lucide-react";
+import { ChevronDown, Download, ListChecks, Printer } from "lucide-react";
 import * as React from "react";
 import { Link, useLocation } from "react-router-dom";
 
@@ -287,7 +287,7 @@ export function StackView() {
         viewName="Stack"
         purpose="Derived architecture of what runs, where, and what each piece depends on — deployables and externals, not modules."
         action={
-          <div className="flex items-center gap-2 print:hidden">
+          <div className="flex flex-wrap items-center gap-2 print:hidden">
             {map?.collapsible && (
               <button
                 type="button"
@@ -334,15 +334,7 @@ export function StackView() {
               />
               Code health overlay
             </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 rounded-[8px] border border-control bg-surface-2 px-2.5 py-1.5 text-[12px] text-fg-2 transition-colors hover:border-control-hover"
-            >
-              <Printer size={14} />
-              Print / PDF
-            </button>
-            <StackExportButtons projectId={activeId} />
+            <StackExportMenu projectId={activeId} />
           </div>
         }
       />
@@ -429,11 +421,13 @@ function saveExport(text: string, name: string, type: string) {
   URL.revokeObjectURL(url);
 }
 
-/** Download the current map as Markdown or JSON (GRPH-3277). */
-function StackExportButtons({ projectId }: { projectId: string }) {
+/** One Export button: Markdown and JSON downloads (GRPH-3277) and Print / PDF, in a menu. */
+function StackExportMenu({ projectId }: { projectId: string }) {
   const [busy, setBusy] = React.useState<"markdown" | "json" | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const [open, setOpen] = React.useState(false);
   const onDownload = async (format: "markdown" | "json") => {
+    setOpen(false);
     setBusy(format);
     setError(null);
     try {
@@ -447,28 +441,66 @@ function StackExportButtons({ projectId }: { projectId: string }) {
       setBusy(null);
     }
   };
+  const itemCls =
+    "flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-[12px] text-fg-2 hover:bg-hover disabled:opacity-50";
   return (
     <>
-      <button
-        type="button"
-        data-testid="stack-export-markdown"
-        disabled={busy !== null}
-        onClick={() => void onDownload("markdown")}
-        className="inline-flex items-center gap-1.5 rounded-[8px] border border-control bg-surface-2 px-2.5 py-1.5 text-[12px] text-fg-2 transition-colors hover:border-control-hover"
-      >
-        <Download size={14} />
-        {busy === "markdown" ? "Exporting…" : "Export Markdown"}
-      </button>
-      <button
-        type="button"
-        data-testid="stack-export-json"
-        disabled={busy !== null}
-        onClick={() => void onDownload("json")}
-        className="inline-flex items-center gap-1.5 rounded-[8px] border border-control bg-surface-2 px-2.5 py-1.5 text-[12px] text-fg-2 transition-colors hover:border-control-hover"
-      >
-        <Download size={14} />
-        {busy === "json" ? "Exporting…" : "Export JSON"}
-      </button>
+      <div className="relative">
+        <button
+          type="button"
+          data-testid="stack-export-menu"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          disabled={busy !== null}
+          onClick={() => setOpen((v) => !v)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setOpen(false);
+          }}
+          className="inline-flex items-center gap-1.5 rounded-[8px] border border-control bg-surface-2 px-2.5 py-1.5 text-[12px] text-fg-2 transition-colors hover:border-control-hover"
+        >
+          <Download size={14} />
+          {busy ? "Exporting…" : "Export"}
+          <ChevronDown size={12} />
+        </button>
+        {open && (
+          <div
+            role="menu"
+            className="absolute right-0 z-30 mt-1 w-40 overflow-hidden rounded-[8px] border border-control bg-surface-2 shadow-lg"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="stack-export-markdown"
+              className={itemCls}
+              onClick={() => void onDownload("markdown")}
+            >
+              Markdown
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="stack-export-json"
+              className={itemCls}
+              onClick={() => void onDownload("json")}
+            >
+              JSON
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="stack-export-print"
+              className={itemCls}
+              onClick={() => {
+                setOpen(false);
+                window.print();
+              }}
+            >
+              <Printer size={14} />
+              Print / PDF
+            </button>
+          </div>
+        )}
+      </div>
       {error && (
         <span className="text-[12px] text-amber-200" data-testid="stack-export-error">
           {error}
@@ -480,6 +512,8 @@ function StackExportButtons({ projectId }: { projectId: string }) {
 
 function IdentityStrip({ data }: { data: StackTopology }) {
   const id = data.identity;
+  const { active } = useProjectCtx();
+  const tag = active?.tag || data.project_id;
   return (
     <div
       className="mb-3 flex flex-wrap gap-x-4 gap-y-1 rounded-[10px] border border-line bg-surface-2/60 px-3 py-2 font-mono text-small text-muted"
@@ -491,7 +525,7 @@ function IdentityStrip({ data }: { data: StackTopology }) {
       <span>db {id.db_engine || "unknown"}</span>
       <span>MCP {id.mcp_tools} tools</span>
       <span className="text-fg-2">
-        project <span className="text-accent">{data.project_id}</span>
+        project <span className="text-accent">{tag}</span>
       </span>
     </div>
   );
@@ -1038,7 +1072,7 @@ function NodeBox({
       data-kind={node.kind}
       style={{ width: box.w, height: box.h }}
       className={cn(
-        "flex flex-col overflow-hidden rounded-[10px] border p-2.5 text-left transition-[opacity,border-color]",
+        "flex flex-col overflow-hidden rounded-[10px] border p-2 text-left transition-[opacity,border-color]",
         "bg-surface-2 hover:border-control-hover",
         unresolved && "border-dashed",
         selected || hostLit
@@ -1134,7 +1168,7 @@ function NodeBox({
             </div>
           )}
 
-          <div className="mt-auto pt-1.5 font-mono text-[10px] text-muted-2">
+          <div className="mt-auto pt-1 font-mono text-[10px] leading-tight text-muted-2">
             {edgeCount} connection{edgeCount === 1 ? "" : "s"}
           </div>
         </>
@@ -1146,13 +1180,13 @@ function NodeBox({
           data-testid={`stack-health-footer-${node.id}`}
           data-worst={roll.worst_severity || ""}
           className={cn(
-            "-mx-2.5 -mb-2.5 mt-auto flex items-center gap-1.5 border-t border-line px-2.5 py-1 font-mono text-meta",
+            "-mx-2 -mb-2 mt-auto flex items-center gap-1.5 whitespace-nowrap border-t border-line px-2 py-1 font-mono text-meta",
             hStyle.band,
           )}
         >
           <span className="tracking-[0.06em] text-muted-2">CODE</span>
           <span className={cn("h-2 w-2 flex-none rounded-[2px] border-[1.5px]", hStyle.square)} />
-          <span className={cn("font-semibold tracking-[0.04em]", hStyle.text)}>{roll.label}</span>
+          <span className={cn("flex-none font-semibold tracking-[0.04em]", hStyle.text)}>{roll.label}</span>
           {roll.severity_badges.map((b) => {
             const sev = sevMeta(b.severity);
             return (
@@ -1165,7 +1199,7 @@ function NodeBox({
               </span>
             );
           })}
-          <span className="ml-auto truncate text-muted-2">{roll.meta}</span>
+          <span className="ml-auto truncate text-muted-2" title={roll.meta}>{roll.meta}</span>
         </div>
       )}
     </button>
@@ -1277,7 +1311,7 @@ function CanvasLegend({
   const seen = Array.from(new Set(nodes.map((n) => n.liveness)));
   return (
     <div
-      className="pointer-events-none absolute bottom-3 left-4 flex flex-wrap items-center gap-3 rounded-[10px] border border-line bg-surface-2/90 px-3 py-2 text-small text-muted print:static print:mt-3"
+      className="pointer-events-none absolute bottom-16 left-4 right-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[10px] sm:bottom-3 sm:right-auto sm:max-w-[calc(100%-16rem)] border border-line bg-surface-2/90 px-3 py-2 text-small text-muted print:static print:mt-3"
       data-testid="stack-legend"
     >
       <span className="font-mono uppercase tracking-[0.06em] text-muted-2">Liveness</span>

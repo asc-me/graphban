@@ -183,6 +183,24 @@ run `sudo systemctl daemon-reload`. The new limit applies to the running service
 restart. That day all three runners were free within a minute. Check `MemAvailable` first, as
 the budget above says, and change the table and the drop-in here to match.
 
+## Git lock files left by a cancelled checkout
+
+A job cancelled during a full-history checkout can stop git while it is creating refs, and the
+runner keeps its clone. On 2027-01-01 `ms-s1-ubt-ci-1` was left with 2,309
+`.git/refs/remotes/origin/**/*.lock` files and no ref beside any of them (GRPH-3656). Such a
+runner looks healthy: jobs that fetch one commit pass. Every `fetch-depth: 0` checkout fails,
+with one `fetching ref refs/remotes/origin/... failed: reference already exists` line for each
+lock. Checkout's retries then stop at `--unshallow on a complete repository does not make
+sense`.
+
+Every self-hosted job with `fetch-depth: 0` therefore runs **Remove git lock files a
+cancelled checkout left** before its checkout. It removes `*.lock` files under `.git/refs` in
+that job's own clone, and its log says how many. A runner runs one job at a time, so no live
+git process should own one then; the step checks, and if git is still running in the clone it
+warns and removes nothing. `backend/tests/test_ci_workflow.py` fails when a job lacks the step.
+The script is repeated in each job because there is no checkout to read it from yet: change
+every copy together.
+
 ## The small backend check
 
 `scripts/scan_ci.py --backend-plan --base <sha> --head <sha>` prints the backend test files
