@@ -104,9 +104,7 @@ function SessionEnds({ session }: { session: Session }) {
       {soon ? (
         <span className="mt-1 block max-w-xs text-[12px] text-danger">
           <strong>Needs attention: ends within {ENDING_SOON_DAYS} days.</strong> Sign in again and run{" "}
-          <code className="font-mono">gban setup</code> on that machine for a new key.{" "}
-          <code className="font-mono">gban setup</code> keeps a key that still works, so sign out this
-          session first (its keys stop at once).
+          <code className="font-mono">gban setup</code> on that machine for a new key.
         </span>
       ) : null}
     </>

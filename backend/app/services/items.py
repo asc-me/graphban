@@ -5096,7 +5096,8 @@ def get_backlog(db: Session, limit: int = 20, project_id: str | None = None) -> 
 def bounce_fields(item) -> dict:
     """What a bounce left on this item, for whoever reads it next (GRPH-378/379).
 
-    Two facts, with different lifetimes and different readers:
+    Two facts, with different lifetimes and different readers. `bounced_by` (GRPH-3544) lasts
+    with the reason:
 
     `bounce_reason` lasts. It is what the AUTHOR must act on, and they read it after they have
     reclaimed the item — by which point the pin may well have lapsed — so tying it to the
@@ -5119,6 +5120,9 @@ def bounce_fields(item) -> dict:
         from app.services.rules import bounce_risk_class
         out["bounce_kind"] = kind
         out["bounce_risk"] = bounce_risk_class(kind)
+    # GRPH-3544. Lasts like the reason: it survives the author's re-claim.
+    if getattr(item, "bounced_by", None):
+        out["bounced_by"] = dict(item.bounced_by)
     from app.services import fleet as fleet_svc
     holder = fleet_svc.bounce_pin_holder(item)
     if holder:
