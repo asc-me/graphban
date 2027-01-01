@@ -79,10 +79,24 @@ the work waiting on it, never moves a claim, and never overrules or loosens a ru
 exactly as before.
 
 **Turning it on.** One setting for the whole server (off by default; only a server admin changes it, `PUT /api/settings/arbiter`) covers every project on **Follow**, which new projects are. A project can instead be **On** or **Off** whatever the server setting is. A signed-in project admin (the
-owner or an admin) chooses it with the **Arbiter** switch at the top of this page. Only they
+owner or an admin) chooses it with the **Arbiter** switch at the top of this page: **Follow server**, **On** or **Off**, the same setting as on **Settings › This box › Arbiter**. Only they
 see the switch. An API key cannot turn it on or off: that call is refused by
 `project.arbiter_person_only`. A recommendation is made only while a `gbfleet until --on
 ruling-wanted --project <id>` watcher is running for the project ([fleet.md](fleet.md)).
+
+**The Arbiter page** (Settings › This box › Arbiter, `settings/deployment/arbiter`) reads
+`GET /api/settings/arbiter` and `/status`. It shows the arbiter's state (Off, Not set up on a
+machine yet, Running, Hasn't checked in since, Paused), and for a server admin the server switch
+(which asks first, naming the projects and the model), the model, the machines (Revoke key takes
+two presses) and the setup steps (the key is shown once and is never in the command), how often
+people agree, and the last failure. Anyone else sees the rows of their own projects.
+
+**No recommendation coming.** On a question still waiting for one, the arbiter's box says it is
+looking into it, or "No recommendation is coming yet" with the reason (not set up on a machine,
+not checking in, out of quota until a time), or that the arbiter is off for the project. Every
+one ends with "You can answer now".
+
+**Why no recommendation is coming.** While the arbiter is on for the project but no machine can make one, the feed (`GET /api/projects/{id}/triage`) carries `arbiter_not_coming`: `{state, text, resume_at}` with `state` `not_set_up` (no machine has reported), `not_checking_in` (none has checked in for three of its own intervals) or `paused` (the model is out of quota or signed out; `resume_at` is when it tries again). It is `null` while the arbiter is off for the project or a machine is running, and it never names a machine. A failed read of that field is named in `failed_sources` as `arbiter` — `null` with an empty `failed_sources` is not a failed read. The Arbiter page reads the full picture at `GET /api/settings/arbiter/status` ([api-reference.md](api-reference.md)).
 
 **What it does.** When the answering child finds no session, PRD, memory or earlier decision
 that settles a question, the question is handed to you, and you are alerted at that moment as

@@ -20,7 +20,7 @@ export interface ItemCreateBody extends Partial<ItemDetail> {
   blocks?: string;
 }
 
-export type ItemKind = "feature" | "fix" | "chore" | "";
+export type ItemKind = "feature" | "fix" | "performance" | "chore" | "";
 /**
  * Where an item's work lands (GRPH-832). `repo` changes files in a worktree; `deploy` acts on
  * a running system and is refused to every spawned agent, on every path. Only a signed-in
@@ -335,7 +335,8 @@ export interface Machine {
 }
 
 /** GET /api/auth/sessions — one sign-in (GRPH-P137 Sessions). `state` is `active`,
- *  `revoked` (signed out) or `expired` (idle past the refresh lifetime); `last_activity_at`
+ *  `revoked` (signed out) `expired` (idle past the refresh lifetime) or `max_age` (a browser sign-in past its
+ *  maximum age; `ends_at` is its end date, null for a CLI one); `last_activity_at`
  *  includes activity by any live key the session owns, `live_keys` counts them. */
 export interface Session {
   id: string;
@@ -349,7 +350,9 @@ export interface Session {
   revoked: boolean;
   revoked_at: string | null;
   live_keys: number;
-  state: "active" | "revoked" | "expired";
+  state: "active" | "revoked" | "expired" | "max_age";
+  /** When a browser sign-in ends however active it is; null for a CLI one. */
+  ends_at?: string | null;
   /** The caller's own sign-in — the session this browser tab is using. */
   current: boolean;
 }
@@ -1655,6 +1658,78 @@ export interface TriageFeed {
   failed_sources: string[];
   /** Rows in Response Needed only; Checking context is not waiting on a person (GRPH-P75 D1). */
   waiting_on_person?: number;
+  /** GRPH-3433: why no recommendation is coming while the arbiter is on for the project; null when one is, or it is off. */
+  arbiter_not_coming?: ArbiterNotComing | null;
+}
+
+/** GRPH-3433: the watcher is not set up, has not checked in, or is paused. Never names a machine. */
+export interface ArbiterNotComing {
+  state: "not_set_up" | "not_checking_in" | "paused";
+  text: string;
+  resume_at: string | null;
+}
+
+export type ArbiterWatcherState = "not_set_up" | "running" | "not_checking_in" | "paused";
+export type ArbiterMode = "follow" | "on" | "off";
+
+/** GET /api/settings/arbiter (GRPH-3424). */
+export interface ArbiterSetting {
+  on: boolean;
+  model: string;
+  max_running: number;
+  choices: { model: string; harness: string; name: string; tier: string }[];
+  last_failure: string;
+  can_change: boolean;
+  pause?: unknown;
+}
+
+export interface ArbiterMachine {
+  machine: string;
+  model: string;
+  last_checked_at: string;
+  check_every_seconds: number;
+  state: "running" | "not_checking_in" | "paused";
+  paused_reason: string | null;
+  resume_at: string | null;
+}
+
+export interface ArbiterAgreement {
+  recommendations: number;
+  accepted: number;
+  answered_differently: number;
+  passed_on: number;
+  agreement: number | null;
+}
+
+export interface ArbiterProjectRow {
+  id: string;
+  name: string;
+  setting: ArbiterMode;
+  on: boolean;
+  has_preamble: boolean;
+  waiting: number;
+  own_watcher: boolean;
+  agreement: ArbiterAgreement;
+}
+
+/** GET /api/settings/arbiter/status (GRPH-3433). `machines`, `server` and `last_failure` are null for a non-admin. */
+export interface ArbiterStatus {
+  state: ArbiterWatcherState;
+  projects: ArbiterProjectRow[];
+  machines: ArbiterMachine[] | null;
+  server: (Pick<ArbiterSetting, "on" | "model" | "max_running"> & { agreement: ArbiterAgreement; resume_at: string | null }) | null;
+  last_failure: { what: string; do: string } | null;
+}
+
+/** GET /api/settings/arbiter/keys (GRPH-3426): never a plaintext. */
+export interface ArbiterKeyRow {
+  id: string;
+  name: string;
+  prefix: string;
+  created_at: string;
+  last_used: string | null;
+  revoked: boolean;
+  watchers: { machine: string; model: string; check_every_seconds: number; last_checked_at: string }[];
 }
 
 export interface TriageRow {
@@ -2626,6 +2701,30 @@ export type RoadmapFlag =
   | { kind: "follow_up_of"; parent: RoadmapRef }
   | { kind: "waiting_on"; prds: (RoadmapRef & { items: string[] })[] };
 
+export interface RoadmapPullRequest {
+  task: string;
+  title: string;
+  /** The item kind: feature, fix or chore. */
+  type: string;
+  /** released, unreleased ("merged, not released"), unknown (no merge commit on record),
+   * or merged when the project has recorded no release. */
+  state: "released" | "unreleased" | "unknown" | "merged";
+  release: string | null;
+  /** Absent on a public reply unless the repository is known to be public. */
+  number?: string;
+  url?: string;
+}
+
+export interface RoadmapDelivery {
+  tasks: number;
+  done: number;
+  /** null when the project has recorded no release: say nothing about releases. */
+  released: number | null;
+  latest_release: string | null;
+  has_releases: boolean;
+  pull_requests: RoadmapPullRequest[];
+}
+
 export interface RoadmapCard {
   id: string;
   title: string;
@@ -2642,6 +2741,7 @@ export interface RoadmapCard {
   /** "all tasks done, ready to close" when every item of an unclosed PRD is done. */
   note: string | null;
   flags: RoadmapFlag[];
+  delivery?: RoadmapDelivery;
 }
 
 export interface RoadmapLane {
@@ -5054,7 +5154,7 @@ export type FoundBugMode = "fix_in_build" | "file_ticket";
 /** One row of the bell's panel (GRPH-1527). */
 export interface AlertRow {
   id: string;
-  kind: "response_needed" | "drain_drained" | "drain_stalled" | "drain_stuck" | "watcher_cap" | "watcher_refused" | "watcher_notice";
+  kind: "response_needed" | "drain_drained" | "drain_stalled" | "drain_waiting" | "drain_stuck" | "watcher_cap" | "watcher_refused" | "watcher_notice";
   /** The project the wait lives in — the Triage row is there. */
   project: string;
   /** The project's tag, for the meta line. */

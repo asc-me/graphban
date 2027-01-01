@@ -18,6 +18,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -61,6 +62,38 @@ def limit_malloc_arenas() -> None:
         ctypes.CDLL(None).mallopt(_M_ARENA_MAX, MALLOC_ARENAS)
     except (OSError, AttributeError):
         pass
+
+
+#: How often each API worker hands freed memory back to the kernel (GRPH-3627).
+MALLOC_TRIM_SECONDS = 10.0
+_trimmer: threading.Thread | None = None
+
+
+def start_malloc_trim(interval: float = MALLOC_TRIM_SECONDS) -> threading.Thread | None:
+    """Call glibc's `malloc_trim` every `interval` seconds in this process.
+
+    A large board read allocates hundreds of MB and frees nearly all of it, and glibc keeps
+    what it freed: capping arenas does not make it give that back. Under `worker_load.py
+    --board-reads` a worker held 939 MB with 69 MB in use, and one trim left 379 MB.
+
+    Started by the app's lifespan, so once in every worker. None where there is no
+    `malloc_trim` (not glibc)."""
+    global _trimmer
+    if _trimmer is not None and _trimmer.is_alive():
+        return _trimmer
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except (OSError, AttributeError, TypeError):
+        return None
+
+    def run() -> None:
+        pause = threading.Event()
+        while not pause.wait(interval):
+            trim(0)  # ctypes releases the GIL for the call
+
+    _trimmer = threading.Thread(target=run, name="graphban-malloc-trim", daemon=True)
+    _trimmer.start()
+    return _trimmer
 
 
 def _rss_mb(pid: int) -> int | None:
@@ -129,12 +162,10 @@ def main() -> None:
     explain_replacements()
     uvicorn.run(
         "app.main:app",
-        # HARDCODED, and it must stay that way. `web/nginx.conf.template` sets `ipv6=off`
-        # on its resolver *because* this bind is IPv4-only, and says in as many words that
-        # whoever changes the bind changes that in the same commit. An env override here
-        # would let the two drift with no commit to notice — an AAAA answer would point
-        # nginx at an address nothing listens on.
-        host="0.0.0.0",  # noqa: S104 — a container binds all interfaces  # nosec B104
+        # The native units set HOST from `--bind`, loopback by default (GRPH-3577). A
+        # container sets no HOST and has to listen on every interface: Caddy and the
+        # published port reach the API from outside its network namespace.
+        host=os.environ.get("HOST") or "0.0.0.0",  # noqa: S104  # nosec B104
         port=int(os.environ.get("PORT", "8000")),
         log_config=None,
         workers=effective_workers(),

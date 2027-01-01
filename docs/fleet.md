@@ -20,6 +20,43 @@ It has two tabs: **Fleet management** and **Harness config**.
 - **Ready work**: non-colliding work and why anything held back is waiting.
 - Prompt snippets and install steps for an all-in-one agent or planner, and supervisor setup.
 
+### Labels on the pull request (GRPH-3487)
+
+When gbfleet opens a pull request, on the `gh` route and on the REST route, it labels it from
+the tasks it carries: `type: fix`, the PRD id (described with the PRD's title, shortened to
+GitHub's 100-character limit) and `area: web`, one label per distinct value. A fact the task
+does not record adds no label. A missing label is created once; an existing one is reused.
+A task with `severity: security` gets these labels and nothing that says it is a security fix:
+not in a label, label description, title, body, branch name or comment.
+
+Labels never hold up work. If GitHub refuses one or the call allowance is spent, the pull
+request still opens and the drain log prints `labels missing: <names> (<reason>)`. A task
+the drain cannot read, or a client that may not call `get_item_details`, is named in that
+same log line. Creating a label that another drain just created is treated as success.
+
+Labels then follow the task (GRPH-3488). About once a minute the drain compares the labels
+each open pull request has with the labels its tasks want. The pass also runs while the drain is
+idle, with nothing to build. It reads the tasks from Graphban and reads nothing from GitHub: the
+pull requests and their labels come from the open listing the drain last read to propose or
+merge, which is kept on the host and shared by its drains. A pass where nothing differs makes no
+GitHub call. Only a pull request that differs costs one: the old `type: x`, `area: x` or PRD
+label of this project is removed and the new one added. The drain remembers what it put on, so
+the same change is not sent again before the listing is next read. Because the pass does not read
+the listing itself, a pull request a person just opened, or a label changed by hand, is seen
+after the drain's next read of the open listing (its next propose or merge), not within the
+minute.
+
+Labels of any other form are never touched, and a label changed by hand does not change the
+task. A pull request a person opened is labelled the same way when its `Items:` line, title or
+body names a task of this project; one that names none, or another project's, is left alone. On a
+pull request that names tasks of two projects, another project's PRD label is never touched, and
+`type: x` and `area: x` labels are added but not removed, because the other project's drain may
+keep its own there. A named task of this project that cannot be read leaves the pull request's
+current labels in place; a word that only looks like a task id (`UTF-8`) or another project's id
+does not. A label GitHub refused is tried again on the next pass, and each pass's log line names
+it and why. A label failure never delays proposing, reviewing or merging. Pull requests merged
+before this shipped are not labelled.
+
 ### Which key supervises a wave
 
 A supervisor (`gbfleet up` / `until`) records each child's base, lease and PR on
@@ -307,6 +344,54 @@ record that cannot be read at start exits
 The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`, `priority`,
 `max_seats`), `drain_reads` and `drain_spend` (see Spend above).
 
+### Grouped full-run trial (GRPH-3612)
+
+The trial is off until a person turns it on for one drain with `GB_GROUP_TRIAL=1` (also
+`true`, `on`, `yes`). Each `--prd`, `--line` and `--drain` cycle may then try one group of
+signed-off open pull requests: dispatch `.github/workflows/group-trial.yml` with the base
+sha and the member heads. That workflow merges them on the runner and calls `ci.yml`, so
+the same suites run as on a pull request, with no attestation step. Nothing in the trial
+runs a test suite on the drain host. The trial never merges, approves, or records
+`suite_green`. A required job waiting for a runner, an unread queued-job or idle-runner
+count, a group already tested at this base and these heads, or the trial left off, skips
+it. If required work starts waiting while a trial run is in flight, the drain cancels that
+run and records it. A fault or a hang in the trial is logged and the drain continues.
+
+One trial run costs the same runner time as one full CI run of this repository: the
+backend SQLite and Postgres shards, the frontend, fleet, CLI, and Windows jobs. A failing
+group pays that again for each split member it isolates, up to the trial's run budget.
+The drain waits up to 90 minutes for that run, which covers a normal full CI of 51 to 57
+minutes plus queueing. After the run completes it reads the jobs once: queue time is
+each job's `started_at` minus `created_at` (mean and maximum), and runner minutes are
+the sum of job durations. A run's own `startedAt` equals its `createdAt`, so those
+fields are not used.
+Spare runners only: the drain counts queued jobs (including jobs still queued inside an
+in-progress run, and excluding the trial's own run while it is in flight) and idle online
+runners labelled `graphban-ci`. It starts a trial only when at least 12 such runners are
+idle, and starts nothing when either count cannot be read. A group that is cancelled,
+timed out, or unread is tried at most twice for the same base and heads, then reported as
+given up.
+GitHub calls: the queue and runner reads happen only after a group is ready to start. One
+spare-runner read is up to 2 run lists, 16 job lists, and 2 runner lists. While a trial
+runs, the drain views that run once a minute and re-reads the queue every two minutes.
+
+The signed-off read is `search_items` with `fields=full`. That row has no `pr` and no
+`head_commit`: the pull request comes from the item's evidence, and the signed-off head
+is the commit of the newest `fleet.sign_off` attestation whose `independent_review`
+predicate passed. A later CI attestation is not that head. A push after sign-off, where
+`origin/<branch>` is no longer that commit, is left out.
+
+Results persist in the drain state directory as `group-trial.json` (or
+`<repo-key>.group-trial.json` under the default state root). The file holds `results`,
+`tested` (each base and head set already run), `attempts` and `given_up` (sets that did
+not finish), `ungrouped` (ready PRs that could not be
+grouped, with the reason), `dropped` (signed-off tasks in scope that were left out, with
+the reason per task), `truncated` (the signed-off read had more rows than one page),
+`main_moved`, `cycles`, and `report` (`group_sizes`, machine time, split time, failure
+rate, shared-file groups apart from the rest). When every signed-off task in scope is
+dropped, `dropped` is what shows why no group formed. Read that file after a run; a
+restart does not clear it.
+
 **A server restart is waited out (GRPH-3024).** A refused or dropped connection, a name that
 does not resolve, or an HTTP 502, 503 or 504 is read as a server that is restarting. A standing
 watcher (`until --on <event>`), and a `--drain`, `--line` or `--prd` run with no live child,
@@ -538,6 +623,14 @@ second host that is the unit you just installed.
 
 ### The arbiter (`--on ruling-wanted`, GRPH-P153)
 
+*Pause (GRPH-3429).* A start that ends `out_of_quota` or `signed_out` uses no try and leaves the
+question wanted. It pauses that machine: no starts (409 `arbiter.paused`) until the reset time
+the child reported, or 30 minutes; then one start is allowed, and the machine pauses again if
+it fails the same way. The arbiter as a whole is paused only when every machine that checked in
+recently is paused; then one alert goes to the server's admins, cleared when a start succeeds.
+Read it at `GET /api/arbiter/pause`. A child that already recommended is recorded as
+`recommended` even if the watcher later reports `out_of_quota` or `signed_out` (GRPH-3432).
+
 `gbfleet until --on ruling-wanted --project <id>` starts one arbiter child for each question in
 the project that has already been handed to a person and carries no recommendation for its
 current version. The child follows the `graphban-arbiter` skill and calls `recommend_ruling`
@@ -570,7 +663,12 @@ once: it only recommends, and the person decides on the Triage page
   whole-server watcher: no `--repo`, and refused with a reason beside `--project`, `--model`,
   `--adapter VENDOR:MODEL`, `--request`, `--tier` or any `--on` but `ruling-wanted`. Each cycle
   (`arbiter_server.cycle`) it records the children that ended (`reap_arbiters`, so a restarted
-  watcher still records the ones it had running), reports itself with
+  watcher still records the ones it had running; a child that ended by itself on its harness's
+  own final error record saying the model is out of quota or signed out is recorded
+  `out_of_quota` or `signed_out`, with the reset time when the harness gave one, so the server
+  pauses and no try is used — GRPH-3432; a child that already recommended is recorded as
+  `recommended` even if a quota or signed-out message follows; a normal result that merely
+  quotes such words is `exited`, and only the kind and the reset time are sent), reports itself with
   `PUT /api/arbiter/watcher` (machine, model, interval), reads `GET /api/arbiter/wanted`, and
   asks `POST /api/arbiter/starts` for each question in the order given, stopping when the server
   says the limit is reached. The model is the server's; the start returns the seat and the
@@ -608,6 +706,12 @@ once: it only recommends, and the person decides on the Triage page
 - The review-seat key of `--on review-ready --allow-outside-review` is a worker key: the
   review child signs off, so it carries `gate`. That watcher needs a key with the `gate` scope;
   a read and write key is refused by `keys.fleet_mint_within_asking_key`.
+- `--on review-ready` also gives a task with no PRD and no line a reviewer on such a key, bound
+  to that one task (GRPH-3626). It can claim, sign off and bounce nothing else, so tasks left
+  to a drain or to another harness do not hold it back. A watcher whose key cannot mint one
+  (no `gate` scope) starts that reviewer only while nothing else in review is held back.
+- A task the watcher skips for the same reason for more than an hour says in its log line how
+  long it has waited.
 - The child reads the project's preamble first, from `get_context` (GRPH-3156): what the app is
   for, as a limit and never as a source. When its recommendation goes against it, it says so
   with `purpose_conflict`; the server records the preamble version in force.
@@ -774,3 +878,7 @@ and macOS, and handed to CreateProcess as is on Windows. For
 pipes or redirects, ask for the shell yourself: `--on-notify "sh -c 'jq .outcome >> ~/drains.log'"`.
 
 Fleet shows only what is running: live agents, and running drains in the Wave tab, each linking to its report on the Runs page. Counts read "online now" and "seen this week"; there is no lifetime agent total.
+
+## A review runs on a different key than the build (GRPH-P168)
+
+The project setting `review_key_rule` is `advise` (default) or `enforce`. At `enforce`, a reviewer on the same API key as any author of the item, or on the renewed form of that key, is refused at `claim_review` and at `sign_off`; two seats on one key no longer make it independent. The refusal names the rule and says to get a review key (a drain mints one per reviewer). At `advise` nothing is refused that is accepted today.

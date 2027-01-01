@@ -109,7 +109,61 @@ STATUSES = ["backlog", "next", "in_progress", "review", "done", "blocked"]
 FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype (AL-68)
 #: What kind of change an item is (GRPH-1358). Empty string = not recorded, which is a third
 #: answer and not a synonym for any of these: an old row must not read as "not a feature".
-KINDS = ["feature", "fix", "chore"]
+KINDS = ["feature", "fix", "performance", "chore"]
+
+
+#: Tests switch this off for the files that predate the check (tests/conftest.py). A test
+#: marked `kind_gate` runs with it on, as production does.
+_KIND_GATE = True
+
+
+class MissingKind(ValueError):
+    """An untyped task was sent to `next` (GRPH-3485). A `ValueError`, so every surface
+    that reports one reports this; its own class so a caller that only passes a short
+    code on (the triage console report) can send the sentence instead."""
+
+
+def missing_kind_message() -> str:
+    return ("a task needs a type before it moves to next: set kind to one of "
+            f"{', '.join(KINDS)}")
+
+
+def check_kind_for_next(status: str, kind: str | None) -> None:
+    """A new task needs a type to be in `next` (GRPH-3485). Empty is never guessed."""
+    if _KIND_GATE and status == "next" and not kind:
+        raise MissingKind(missing_kind_message())
+
+
+#: Statuses a task has not started from. A move from one of these to `next` is the move the
+#: type rule reads; a return from `in_progress` or `review` (a release, a bounce) is not.
+NOT_STARTED_STATUSES = ("backlog", "blocked")
+
+
+def held_for_kind(item: Item, kind: str | None = None) -> bool:
+    """Whether `item` may not move to `next` yet: it has not started, it has no type, and it
+    was not past `backlog` when the rule shipped (`Item.kind_exempt`). `kind` is the type the
+    same write sets, when it sets one."""
+    kind = item.kind if kind is None else kind
+    return bool(_KIND_GATE and item.status in NOT_STARTED_STATUSES and not kind
+                and not item.kind_exempt)
+
+
+def next_or_held(item: Item) -> str:
+    """The status a release writes in place of `next` when nobody is there to name a type:
+    `backlog` for a task `held_for_kind`, else `next`. Call it BEFORE writing the status."""
+    return "backlog" if held_for_kind(item) else "next"
+
+
+def held_note() -> dict:
+    """The evidence note a release leaves on a task it put in `backlog` for want of a type."""
+    return {"kind": "note",
+            "detail": f"left in backlog, not next: {missing_kind_message()}"}
+
+
+def backlog_if_untyped(status: str, kind: str | None) -> str:
+    """For an internal path that files a task and may not know its type: leave an
+    untyped task in `backlog` rather than fail the `next` check (GRPH-3485)."""
+    return "backlog" if status == "next" and not kind else status
 
 #: Who may not add or remove `backport: stable` (GRPH-2622). A person, a planner,
 #: and an all-in-one caller may. The progress column is a different write: the
@@ -203,6 +257,8 @@ def normalize_backport(value) -> dict:
     }
 
 
+# GRPH-3485. `performance` is treated like `feature` here: only a `fix` carries a line, and
+# a performance task filed through a link names a PRD. It is not a chore.
 def check_line(line_id: str | None, prd_id: str | None, kind: str | None, *,
                allow_chore: bool = False) -> None:
     """A line item is a `fix` and has no PRD (GRPH-1681). Empty `kind` is not a fix.
@@ -229,7 +285,8 @@ def _place_through_link(db: Session, *, project_id: str, kind: str | None,
     """Where an item filed through a project link lands (GRPH-2577).
 
     An open approved PRD of this project wins. A fix or a chore with no PRD lands
-    on this project's maintenance line. A feature with no PRD is refused. Both a
+    on this project's maintenance line. A feature with no PRD is refused, and so is
+    a `performance` task (GRPH-3485): it is planned work, like a feature. Both a
     PRD and a line is refused. A PRD that is missing, in another project, or not
     `approved` is refused by name — it does not fall through onto the line.
     """
@@ -1071,6 +1128,7 @@ def create_item(
     explicit_kind = kind is not None
     kind = _default_kind(tags) if kind is None else kind
     _check_kind(kind)
+    check_kind_for_next(status, kind)
     severity = severity or ""
     _check_severity(severity, kind)
     if db.get(Project, project_id) is None:
@@ -3611,16 +3669,33 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
     return _close_resolved(db, item, resolution, defer)
 
 
-def _last_build_outcome(evidence) -> str:
-    """The outcome of the newest `gbfleet: build outcome: <x>` note, else ''."""
+def _outcome_branch(detail: str) -> str:
+    """The branch a build-outcome note names: its first backticked token, else ''.
+
+    `_build_outcome_receipt` puts the branch there for every outcome. A later
+    backticked token is a short sha, not another branch."""
+    found = re.search(r"`([^`\s]+)`", detail)
+    return found.group(1) if found else ""
+
+
+def _last_build_outcome(evidence, branch: str | None = None) -> str:
+    """The outcome of the newest `gbfleet: build outcome: <x>` note, else ''.
+
+    Pass `branch` to keep only the notes that name it. A `nothing` recorded for an
+    older branch does not say the branch the item holds now is empty (GRPH-3548).
+    """
     from app.services.fleet import BUILD_OUTCOME_MARKER
+    want = (branch or "").strip()
     out = ""
     for e in (evidence or []):
         if not isinstance(e, dict):
             continue
         detail = str(e.get("detail") or "").strip()
-        if detail.startswith(BUILD_OUTCOME_MARKER):
-            out = (detail[len(BUILD_OUTCOME_MARKER):].split() or [""])[0].strip(":;,.")
+        if not detail.startswith(BUILD_OUTCOME_MARKER):
+            continue
+        if want and _outcome_branch(detail) != want:
+            continue
+        out = (detail[len(BUILD_OUTCOME_MARKER):].split() or [""])[0].strip(":;,.")
     return out
 
 
@@ -4044,6 +4119,13 @@ def lock_review_row(db: Session, item: Item) -> None:
     db.refresh(item, with_for_update=True)
 
 
+def _bug_inputs(item: Item) -> str:
+    """What a review verdict reads off a bug (`harness.on_bug_updated`, GRPH-3575)."""
+    return json.dumps([item.status, sorted(map(str, item.touchpoints or [])),
+                       sorted(map(str, item.tags or [])), item.resolution],
+                      sort_keys=True, default=str)
+
+
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
                 *, closed_by_owner: bool = False, actor_role: str | None = None,
                 **fields) -> Item | None:
@@ -4066,6 +4148,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         raise ValueError(f"invalid fidelity: {fields['fidelity']}")
     if fields.get("kind") is not None:
         _check_kind(fields["kind"])
+    if fields.get("status") == "next" and held_for_kind(item, fields.get("kind")):
+        # GRPH-3485. A task that has not started (`backlog`, or `blocked` on the way there)
+        # is held to this. One returning from in_progress or review is never refused, and
+        # neither is one that was past backlog when the rule shipped (`kind_exempt`).
+        raise MissingKind(missing_kind_message())
     if fields.get("effort") is not None:
         effort_update = int(fields["effort"])
         if effort_update < 0:
@@ -4077,6 +4164,7 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         fields = {**fields, "head_commit": None}
     prev_status = item.status
     prev_prd_id = item.prd_id
+    prev_bug_inputs = _bug_inputs(item)
     # GRPH-2622. Adding or removing the mark is a person's or a planner's act.
     # Raised before any write, so a refused call leaves the row as it was. The
     # progress object is not this check: the merger writes that as a worker.
@@ -4649,7 +4737,10 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     if item.status != prev_status:
         from app.services import documents as documents_svc
         documents_svc.on_item_status(db, item, prev_status)
-    if any(isinstance(t, str) and t.strip().lower() == "bug" for t in (item.tags or [])):
+    # GRPH-3575. A note or a CI receipt changes nothing a verdict reads. A change of work
+    # classification calls the harness from `prds.classify_work`.
+    if _bug_inputs(item) != prev_bug_inputs and any(
+            isinstance(t, str) and t.strip().lower() == "bug" for t in (item.tags or [])):
         from app.services import harness as harness_svc
         harness_svc.on_bug_updated(db, item)
         db.commit()
@@ -5005,7 +5096,8 @@ def get_backlog(db: Session, limit: int = 20, project_id: str | None = None) -> 
 def bounce_fields(item) -> dict:
     """What a bounce left on this item, for whoever reads it next (GRPH-378/379).
 
-    Two facts, with different lifetimes and different readers:
+    Two facts, with different lifetimes and different readers. `bounced_by` (GRPH-3544) lasts
+    with the reason:
 
     `bounce_reason` lasts. It is what the AUTHOR must act on, and they read it after they have
     reclaimed the item — by which point the pin may well have lapsed — so tying it to the
@@ -5028,6 +5120,9 @@ def bounce_fields(item) -> dict:
         from app.services.rules import bounce_risk_class
         out["bounce_kind"] = kind
         out["bounce_risk"] = bounce_risk_class(kind)
+    # GRPH-3544. Lasts like the reason: it survives the author's re-claim.
+    if getattr(item, "bounced_by", None):
+        out["bounced_by"] = dict(item.bounced_by)
     from app.services import fleet as fleet_svc
     holder = fleet_svc.bounce_pin_holder(item)
     if holder:
@@ -6391,6 +6486,11 @@ def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[lis
         return [], False
     if not shared or not dependent.branch or blocker.branch:
         return [], True
+    # A branch whose newest recorded build outcome for THAT branch is `nothing` holds no
+    # file; one with work, or with no outcome recorded for it, still does (GRPH-3548).
+    # A `nothing` for an older branch is not an outcome for the branch held now.
+    if _last_build_outcome(dependent.evidence, dependent.branch) == "nothing":
+        return [], True
     # A touchpoint names a file, a directory (`dir/`) or a symbol (`file::name`), and the code
     # map holds files and symbols (GRPH-2973). A directory is on the base when anything under
     # it is; a symbol when its file is. An exact `IN` read reported every directory missing.
@@ -6660,7 +6760,15 @@ def clear_satisfied_blocker(db: Session, item: Item, *, commit: bool = True) -> 
     }])
     item.blocker = ""
     if item.status == "blocked":
-        item.status = "in_progress" if _hold_live(item) else "next"
+        if _hold_live(item):
+            item.status = "in_progress"
+        else:
+            # GRPH-3485. Nobody is here to name a type, so a new task with none goes to
+            # backlog and says why. Its type is not guessed.
+            landing = next_or_held(item)
+            if landing != "next":
+                item.evidence = append_evidence(item.evidence, [held_note()])
+            item.status = landing
     if commit:
         db.commit()
         db.refresh(item)
@@ -6802,12 +6910,49 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
     return fields, ""
 
 
+def release_dependency_only_block(db: Session, item: Item) -> bool:
+    """Release a `blocked` item that only its dependency links were holding (GRPH-3552).
+
+    An empty blocker leaves `clear_satisfied_blocker` nothing to clear, so such a row stayed
+    `blocked` with nothing blocking it. Links of every reason count, including hand-made ones.
+    It needs at least one link and every linked item on the base: a row with no link, a typed
+    wait, or a dependency that is missing, closed without delivering or not yet merged stays.
+    """
+    if item.status != "blocked" or (item.blocker or "").strip():
+        return False
+    from app.services.waits import wait_tags_on
+    if wait_tags_on(item):
+        return False
+    dep_ids = dict.fromkeys(db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.a == item.id)).all())
+    deps = [db.get(Item, dep_id) for dep_id in dep_ids]
+    if not deps or not all(dep is not None and _on_base(dep) for dep in deps):
+        return False
+    item.evidence = append_evidence(item.evidence, [{
+        "kind": "note",
+        "detail": f"unblocked: every dependency done ({', '.join(d.key for d in deps)})",
+    }])
+    if _hold_live(item):
+        item.status = "in_progress"
+    else:
+        # GRPH-3485. As in `clear_satisfied_blocker`: nobody is here to name a type, so a
+        # new task with none goes to backlog and says why. Its type is not guessed.
+        landing = next_or_held(item)
+        if landing != "next":
+            item.evidence = append_evidence(item.evidence, [held_note()])
+        item.status = landing
+    db.commit()
+    db.refresh(item)
+    return True
+
+
 def release_when_named_blockers_done(db: Session, finished: Item) -> list[str]:
     """After `finished` reaches `done`, clear blockers that named only done items.
 
     Covers a dependency link and a blocker text that mentions the key. A person,
     a decision, a typed wait, and a blocking-fix filing are left to their own
-    rules (GRPH-1530, GRPH-1772).
+    rules (GRPH-1530, GRPH-1772). A `blocked` dependent with no blocker text is
+    released once all its dependencies are on the base (GRPH-3552).
     """
     if finished.status != "done":
         return []
@@ -6825,7 +6970,7 @@ def release_when_named_blockers_done(db: Session, finished: Item) -> list[str]:
         item = db.get(Item, dep_id)
         if item is None:
             continue
-        if clear_satisfied_blocker(db, item):
+        if clear_satisfied_blocker(db, item) or release_dependency_only_block(db, item):
             released.append(item.id)
     return released
 

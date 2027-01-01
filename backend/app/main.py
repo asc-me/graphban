@@ -53,6 +53,9 @@ from app.routers import (
     usage,
 )
 
+from app import event_setup  # noqa: E402  (GRPH-3596)
+event_setup.setup()
+
 
 logger = logging.getLogger("graphban.main")
 
@@ -71,6 +74,9 @@ async def lifespan(app: FastAPI):
     from app.security.startup import check_security
 
     configure_logging()  # structured logs + request-id stamping (AL-56)
+    from app import serve
+
+    serve.start_malloc_trim()  # this worker hands freed memory back to the kernel (GRPH-3627)
     check_security()  # refuse/warn on a weak JWT secret before serving (AL-44)
     from app.services import upstream as _upstream
 
@@ -927,6 +933,8 @@ from app.routers import me_alerts as me_alerts_routes  # noqa: E402
 app.include_router(me_alerts_routes.router, prefix=API)
 from app.routers import https as https_routes  # noqa: E402
 app.include_router(https_routes.router, prefix=API)
+from app.routers import releases as releases_routes  # noqa: E402
+app.include_router(releases_routes.router, prefix=API)
 # OAuth discovery for the MCP endpoint (GRPH-3068, P148): the RFC 9728 / RFC 8414 documents
 # live under the root `/.well-known/`, so this router has no /api prefix.
 from app.routers import oauth as oauth_routes  # noqa: E402

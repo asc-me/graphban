@@ -35,10 +35,11 @@ class ServerArbiterView:
         return None
 
     def record(self, *, wait: str, model: str, ended: str, detail: str,
-               question_version: str = "", harness: str = "", seat: str = "") -> dict:
+               question_version: str = "", harness: str = "", seat: str = "",
+               reset_at: str = "") -> dict:
         return self.client.post_arbiter_server_try(
             wait=wait, model=model, harness=harness, ended=ended, detail=detail,
-            question_version=question_version, seat=seat)
+            question_version=question_version, seat=seat, reset_at=reset_at)
 
 
 def _stop_rule(exc: ObservationRefused) -> str:
@@ -59,7 +60,8 @@ def cycle(client: Graphban, view: ServerArbiterView, *, directory: Path, server:
     command_for = command_for or (lambda lane, b: watcher_mod.answer_command(
         lane, b, event=watcher_mod.RULING_WANTED))
     directory.mkdir(parents=True, exist_ok=True)
-    for wait in watcher_mod.reap_arbiters(view, directory, now=now, kill=kill, log=log):
+    for wait in watcher_mod.reap_arbiters(view, directory, now=now, kill=kill,
+                                         log=log, read_exit=True):
         (directory / f"arbiter-{wait}{watcher_mod.ATTEMPT}").unlink(missing_ok=True)
     try:
         client.put_arbiter_watcher(machine=machine, model=last_model, check_every_seconds=every)

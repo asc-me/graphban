@@ -4,29 +4,54 @@ import { Link, useLocation, useSearchParams } from "react-router-dom";
 
 import { LiveBoardSkeleton, PlannerEmpty, PlannerError } from "@/components/planner/PlannerStates";
 import { BotThemePanel } from "@/components/kit/BotThemePanel";
-import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { useReducedMotion } from "@/components/kit/shapes";
 import { useConfig, useFleet, useLive, useLiveFeed, useLiveProjectFeed, useLiveRooms, useLiveRoomsAll, useMyAlerts } from "@/lib/queries";
-import { projectPath } from "@/lib/routes";
+import { projectPath, tagFromPath } from "@/lib/routes";
 import type { AlertRow, LiveBoard, LiveRoom } from "@/lib/types";
 
 import { AgentBoard } from "./AgentBoard";
 import { CensusChips } from "./CensusChips";
 import { KpiRow } from "./KpiRow";
 import { ALL_PROJECTS, LiveFilter } from "./LiveFilter";
+import { LiveLegend } from "./LiveLegend";
 import { LiveStreamPanel } from "./LiveStream";
 import { PlannerDesk } from "./PlannerDesk";
 import { PlannerStrip } from "./PlannerStrip";
 import { PresenceStrip } from "./PresenceStrip";
-import { RoleCounts } from "./RoleCounts";
-import { Rooms } from "./Rooms";
-import { SidePanel } from "./SidePanel";
+import { ProjectChips } from "./ProjectChips";
+import type { RoomsView } from "./Room";
+import { Rooms, type RoomReveal } from "./Rooms";
+import { SidePanel, useSideTab } from "./SidePanel";
 import { TicketLanes } from "./TicketLanes";
+import { WhoIsOn } from "./WhoIsOn";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
 import { formatCount } from "@/lib/format";
 
 const MISSED_POLLS_LIMIT = 3;
+
+/** Hidden rooms are remembered in the browser (GRPH-3525). Storage can throw (private mode). */
+const HIDDEN_ROOMS_KEY = "gb_live_hidden_rooms";
+
+function loadHiddenRooms(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(HIDDEN_ROOMS_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((id): id is string => typeof id === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveHiddenRooms(hidden: Set<string>): void {
+  try {
+    window.localStorage.setItem(HIDDEN_ROOMS_KEY, JSON.stringify([...hidden]));
+  } catch {
+    // Storage disabled: hiding still works for this visit.
+  }
+}
 
 type PollQuery = { dataUpdatedAt: number; errorUpdatedAt: number; isFetching: boolean };
 
@@ -75,19 +100,20 @@ function useMissedPolls(projectIds: string[], queries: PollQuery[]) {
   };
 }
 
-type LiveViewMode = "stage" | "prd" | "agents";
+type LiveViewMode = "rooms" | "agents";
 
 const VIEWS: { id: LiveViewMode; label: string }[] = [
-  { id: "stage", label: "Rooms by stage" },
-  { id: "prd", label: "Rooms by PRD" },
+  { id: "rooms", label: "Rooms" },
   { id: "agents", label: "Agent board" },
 ];
 
 /**
  * Observe Live. GRPH-2937 (PRD GRPH-P144 "Live rooms"): each project in the filter is a room
- * of seven stages, with a planner strip above and the rooms' alerts beside, in two views (by
- * stage, by PRD). The third view is the agent board of PRD-47 S11 — presence strip, planner
- * desk, ticket lanes, per-agent board and stream — kept as it is.
+ * of seven stages, with a planner strip above and the rooms' alerts beside. GRPH-3518 gives
+ * each room its own By stage / PRDs and maintenance choice, so the page keeps two views:
+ * Rooms and the agent board of PRD-47 S11 — presence strip, planner desk, ticket lanes,
+ * per-agent board and stream — kept as it is. An old `view=prd` link opens Rooms with every
+ * room set to PRDs and maintenance.
  */
 export function LiveView() {
   const { activeId, active, projects } = useProjectCtx();
@@ -96,11 +122,41 @@ export function LiveView() {
   const [params, setParams] = useSearchParams();
   const user = params.get("user");
   const viewParam = params.get("view");
-  const view: LiveViewMode = viewParam === "prd" || viewParam === "agents" ? viewParam : "stage";
+  const view: LiveViewMode = viewParam === "agents" ? "agents" : "rooms";
+  const initialRoomView: RoomsView = viewParam === "prd" ? "prd" : "stage";
+  const projectTags = React.useMemo(
+    () => Object.fromEntries(projects.map((p) => [p.id, p.tag])),
+    [projects],
+  );
   const reduced = useReducedMotion();
   const [filter, setFilter] = React.useState<string | null>(null);
   const filterId = filter ?? activeId ?? "";
-  const [hidden, setHidden] = React.useState<Set<string>>(() => new Set());
+  const [hidden, setHidden] = React.useState<Set<string>>(loadHiddenRooms);
+  React.useEffect(() => saveHiddenRooms(hidden), [hidden]);
+  // Opening a room alone is temporary. Only explicit hides survive a reload.
+  const [soloId, setSoloId] = React.useState<string | null>(null);
+  // Only a direct benchmark link overrides saved visibility. Open it once on arrival
+  // so the chip can still hide the room afterwards.
+  const routedId = tagFromPath(pathname) && active?.is_benchmark ? active.id : null;
+  const openedRoute = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!routedId || openedRoute.current === routedId) return;
+    openedRoute.current = routedId;
+    setHidden((h) => {
+      if (!h.has(routedId)) return h;
+      const n = new Set(h);
+      n.delete(routedId);
+      return n;
+    });
+  }, [routedId]);
+  // Benchmark projects are left out of the Show list and "All projects" until asked for
+  // (GRPH-3525). A direct link to one still reads its room: that is the single-project path.
+  const [showBenchmark, setShowBenchmark] = React.useState(false);
+  const allProjects = React.useMemo(
+    () => projects.filter((p) => showBenchmark || !p.is_benchmark),
+    [projects, showBenchmark],
+  );
+  const allProjectIds = React.useMemo(() => allProjects.map((p) => p.id), [allProjects]);
   // Pause stops every poll this page owns: the board, the fleet, the rooms, the alerts and
   // the feeds. The shell's sidebar badge and bell observe two of the same reads with their
   // own interval; that is theirs, so what Live draws while paused is a snapshot.
@@ -116,26 +172,61 @@ export function LiveView() {
   const allMode = filterId === ALL_PROJECTS;
   const roomsOne = useLiveRooms(view !== "agents" && !allMode ? filterId : undefined, paused);
   const roomsAll = useLiveRoomsAll(
-    projects.map((p) => p.id),
+    allProjectIds,
     view !== "agents" && allMode,
     paused,
   );
-  const rooms: LiveRoom[] = allMode
-    ? roomsAll.flatMap((q) => q.data?.rooms.filter((r) => r.direction === "self") ?? [])
+  // Each read describes links relative to its own project. Keep those links for the
+  // headers even when All projects draws only the self room from each read.
+  const roomReads = new Map<string, LiveRoom[]>();
+  if (allMode) {
+    for (const { data } of roomsAll) {
+      if (data) roomReads.set(data.project_id, data.rooms);
+    }
+  }
+  const rooms = allMode
+    ? [...roomReads.values()].flatMap((read) => read.filter((r) => r.direction === "self"))
     : roomsOne.data?.rooms ?? [];
+  const shownRooms = rooms.filter((r) => !hidden.has(r.project_id));
+  const solo = shownRooms.some((r) => r.project_id === soloId) ? soloId : null;
+  const visibleRooms = solo ? shownRooms.filter((r) => r.project_id === solo) : shownRooms;
+
+  function hideRoom(id: string) {
+    setSoloId(null);
+    setHidden((h) => new Set(h).add(id));
+  }
+
+  function unhideRoom(id: string) {
+    setHidden((h) => {
+      if (!h.has(id)) return h;
+      const next = new Set(h);
+      next.delete(id);
+      return next;
+    });
+  }
+
+  function toggleRoom(id: string) {
+    if (visibleRooms.some((r) => r.project_id === id)) {
+      hideRoom(id);
+    } else {
+      setSoloId(null);
+      unhideRoom(id);
+    }
+  }
+
   // Pending, not only fetching: before the project resolves the read has not started, and an
   // empty room list then would read as "no rooms" rather than "not loaded yet".
   const roomsLoading = allMode ? roomsAll.some((q) => q.isPending) && rooms.length === 0 : roomsOne.isPending;
   // "All projects": a project whose read failed has no room, so it is named rather than
   // dropped. `roomsAll` is index-aligned with `projects`.
-  const failedProjects = allMode ? projects.filter((_, i) => roomsAll[i]?.isError && !roomsAll[i]?.data) : [];
+  const failedProjects = allMode ? allProjects.filter((_, i) => roomsAll[i]?.isError && !roomsAll[i]?.data) : [];
   const roomsError = allMode
-    ? projects.length > 0 && failedProjects.length === projects.length && rooms.length === 0
+    ? allProjects.length > 0 && failedProjects.length === allProjects.length && rooms.length === 0
     : roomsOne.isError && !roomsOne.data;
   // The page keeps the last good read (GRPH-2939): a failed poll keeps `data`, so a project
   // that has a read is not "failed"; only a project with nothing to show is named.
   const queries = allMode ? roomsAll : [roomsOne];
-  const pollIds = allMode ? projects.map((p) => p.id) : [filterId];
+  const pollIds = allMode ? allProjectIds : [filterId];
   const { staleIds, lastRead } = useMissedPolls(pollIds, queries);
   // One project's read draws every room in single-project mode (its linked rooms included);
   // in "All projects" each room is its own project's read.
@@ -183,7 +274,25 @@ export function LiveView() {
   const streamProject = allMode ? activeId : filterId;
   const { data: roomsFeed } = useLiveProjectFeed(streamProject || undefined, intervalMs, !paused && view !== "agents");
   const [ticket, setTicket] = React.useState<string | null>(null);
+  const { tab, selectTab } = useSideTab();
+  function showTicketStream(ticketId: string) {
+    setTicket(ticketId);
+    selectTab("stream");
+  }
+
+  const [reveal, setReveal] = React.useState<RoomReveal | null>(null);
+  const revealSeq = React.useRef(0);
+  function showRoom(projectId: string, ticketId: string) {
+    unhideRoom(projectId);
+    revealSeq.current += 1;
+    setReveal({ projectId, ticket: ticketId, nonce: revealSeq.current });
+  }
   const filterLabel = allMode ? null : `${projects.find((p) => p.id === filterId)?.name ?? filterId} and linked`;
+  function selectProject(id: string) {
+    setFilter(id);
+    setSoloId(null);
+    setTicket(null);
+  }
 
   const feed = focusId ? focusFeed : projectFeed;
   const lanes = React.useMemo(
@@ -207,41 +316,36 @@ export function LiveView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PlaceHeader
-        viewName="Live"
-        purpose="Who is on this project right now, what they hold, and whether a PR was recorded."
-        action={
-          <div className="flex items-center gap-3">
-            {board && (
-              <span className="font-mono text-small text-muted" data-testid="live-online">
-                {board.online_agents} online
-              </span>
-            )}
-            {board ? (
-              <RoleCounts byRole={board.online_by_role ?? {}} roles={board.roles ?? []} />
-            ) : (
-              <div className="h-5 w-24 animate-pulse rounded-md bg-surface-3" aria-hidden />
-            )}
+      <header
+        data-testid="place-header"
+        className="flex-none border-b border-line px-5 py-4"
+      >
+        {/* Show and the buttons sit beside the title, as they did before the legend.
+            Leaving them on the legend's row adds a wrap and pushes the side panel down. */}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="min-w-[18rem] flex-1">
+            <div className="flex items-baseline gap-2.5">
+              <h1 className="text-title font-semibold text-fg">Live</h1>
+              {active?.tag && (
+                <span className="font-mono text-small text-muted" data-testid="place-header-tag">
+                  {active.tag}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-body text-muted">
+              Who is on this project right now, what they hold, and whether a PR was recorded.
+            </p>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {view !== "agents" && (
               <LiveFilter
                 value={filterId}
                 projects={projects}
-                onChange={(v) => {
-                  setFilter(v);
-                  setHidden(new Set());
-                  setTicket(null);
-                }}
+                onChange={selectProject}
+                showBenchmark={showBenchmark}
+                onShowBenchmarkChange={setShowBenchmark}
               />
             )}
-            <button
-              type="button"
-              onClick={togglePause}
-              className="rounded-lg border border-control px-2.5 py-1 text-[12px] text-muted hover:border-control-hover hover:text-fg-2"
-            >
-              {paused ? "Resume" : "Pause"}
-              {/* Under reduced motion nothing travels; the control says so. */}
-              {reduced && <span className="ml-1.5 text-faint">Motion is off</span>}
-            </button>
             <button
               type="button"
               aria-expanded={themeOpen}
@@ -251,12 +355,33 @@ export function LiveView() {
             >
               Bot theme
             </button>
+            <button
+              type="button"
+              onClick={togglePause}
+              className="rounded-lg border border-control px-2.5 py-1 text-[12px] text-muted hover:border-control-hover hover:text-fg-2"
+            >
+              {paused ? "Resume" : "Pause"}
+              {/* Under reduced motion nothing travels; the control says so. */}
+              {reduced && <span className="ml-1.5 text-faint">Motion is off</span>}
+            </button>
             <Link to={fleetTo} className="text-body text-muted hover:text-fg-2">
               Fleet
             </Link>
           </div>
-        }
-      />
+        </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1">
+          {board ? (
+            <WhoIsOn users={board.users} onlineAgents={board.online_agents} />
+          ) : (
+            <div className="h-5 w-40 animate-pulse rounded-md bg-surface-3" aria-hidden />
+          )}
+          {/* A min width of 0 lets the legend sit in the leftover beside who-is-on.
+              At 420px that leftover holds only the word Legend, so the marks drop
+              onto the next row. 16rem keeps the control beside a mark, and the
+              legend wraps onto its own row when the line is narrower than that. */}
+          <LiveLegend className="min-w-[16rem] flex-1" />
+        </div>
+      </header>
 
       {themeOpen && (
         <div id="live-bot-theme" className="flex-none border-b border-line px-5 py-3">
@@ -282,7 +407,7 @@ export function LiveView() {
             aria-selected={view === v.id}
             onClick={() => {
               const next = new URLSearchParams(params);
-              if (v.id === "stage") next.delete("view");
+              if (v.id === "rooms") next.delete("view");
               else next.set("view", v.id);
               setParams(next, { replace: true });
             }}
@@ -316,6 +441,16 @@ export function LiveView() {
             />
           ) : (
             <div className="space-y-4 p-5">
+              <ProjectChips
+                rooms={rooms}
+                visibleRooms={visibleRooms}
+                hidden={hidden}
+                onToggle={toggleRoom}
+                onShowAll={() => {
+                  setHidden(new Set());
+                  setSoloId(null);
+                }}
+              />
               {failedProjects.length > 0 && (
                 <div
                   role="status"
@@ -340,21 +475,27 @@ export function LiveView() {
               )}
               <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
                 <div className="min-w-0 space-y-4">
-                  <PlannerStrip rooms={rooms.filter((r) => !hidden.has(r.project_id))} />
+                  <PlannerStrip
+                    rooms={shownRooms}
+                    feed={roomsFeed}
+                    fleet={fleet}
+                    servedAt={roomsFeed?.served_at ?? ""}
+                  />
                   <Rooms
                     rooms={rooms}
-                    view={view}
+                    roomReads={roomReads}
+                    onSelectProject={selectProject}
+                    initialView={initialRoomView}
+                    projectTags={projectTags}
                     stale={staleRooms}
                     hidden={hidden}
-                    onHide={(id) => setHidden((h) => new Set(h).add(id))}
-                    onShow={(id) =>
-                      setHidden((h) => {
-                        const n = new Set(h);
-                        n.delete(id);
-                        return n;
-                      })
-                    }
-                    onTicket={setTicket}
+                    visibleRooms={visibleRooms}
+                    solo={solo}
+                    onSoloChange={setSoloId}
+                    onHide={hideRoom}
+                    onShow={unhideRoom}
+                    onTicket={showTicketStream}
+                    reveal={reveal}
                   />
                 </div>
                 <SidePanel
@@ -365,9 +506,11 @@ export function LiveView() {
                   trackerTo={trackerTo}
                   filterLabel={filterLabel}
                   projectId={allMode ? undefined : filterId}
+                  tab={tab}
+                  selectTab={selectTab}
                   ticket={ticket}
-                  onTicket={setTicket}
                   onClearTicket={() => setTicket(null)}
+                  onShowRoom={showRoom}
                 />
               </div>
             </div>

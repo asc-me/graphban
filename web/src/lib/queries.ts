@@ -13,6 +13,9 @@ export const keys = {
   setup: (projectId: string) => ["setup", projectId] as const,
   waitingOnYou: (projectId: string) => ["waiting-on-you", projectId] as const,
   arbiter: (projectId: string) => ["arbiter", projectId] as const,
+  arbiterSetting: ["arbiter-setting"] as const,
+  arbiterStatus: ["arbiter-status"] as const,
+  arbiterKeys: ["arbiter-keys"] as const,
   rulingsSummary: (projectId: string) => ["rulings-summary", projectId] as const,
   config: ["config"] as const,
   projects: ["projects"] as const,
@@ -743,6 +746,24 @@ export function usePutLinkContract(projectId: string, linkId: string) {
       qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
       qc.invalidateQueries({ queryKey: ["project-links", projectId] });
     },
+  });
+}
+
+/** The Stack ids a diagram box can be linked to (GRPH-3460). Idle without a project. */
+export function useSpecStackIds(projectId?: string) {
+  return useQuery({
+    queryKey: ["spec-stack-ids", projectId ?? ""] as const,
+    queryFn: () => api.specStackIds(projectId!),
+    enabled: !!projectId,
+  });
+}
+
+/** Does the live design match the Stack map (GRPH-3460). */
+export function useSpecMatch(projectId?: string) {
+  return useQuery({
+    queryKey: ["spec-match", projectId ?? ""] as const,
+    queryFn: () => api.specMatch(projectId!),
+    enabled: !!projectId,
   });
 }
 
@@ -1817,6 +1838,64 @@ export function useSetArbiter(projectId: string) {
   return useMutation({
     mutationFn: (on: boolean) => api.setArbiter(projectId, on),
     onSuccess: (state) => qc.setQueryData(keys.arbiter(projectId), state),
+  });
+}
+
+/** GRPH-3424: follow the server, or set the project's own on or off (owner or admin). Also refreshes the Arbiter page. */
+export function useSetArbiterMode(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (mode: "follow" | "on" | "off") => api.setArbiterMode(projectId, mode),
+    onSuccess: (state) => {
+      qc.setQueryData(keys.arbiter(projectId), state);
+      void qc.invalidateQueries({ queryKey: keys.arbiterStatus });
+      void qc.invalidateQueries({ queryKey: ["triage-feed", projectId] });
+    },
+  });
+}
+
+/** GRPH-3424: the server's arbiter setting. */
+export function useArbiterSetting() {
+  return useQuery({ queryKey: keys.arbiterSetting, queryFn: () => api.arbiterSetting() });
+}
+
+/** GRPH-3433: what the Arbiter page shows. Re-read every 15 s while the page is open. */
+export function useArbiterStatus() {
+  return useQuery({ queryKey: keys.arbiterStatus, queryFn: () => api.arbiterStatus(), refetchInterval: 15_000 });
+}
+
+/** GRPH-3426: the watcher keys; `enabled` false for a person who is not a server admin. */
+export function useArbiterKeys(enabled: boolean, refetchMs: number | false = false) {
+  return useQuery({ queryKey: keys.arbiterKeys, queryFn: () => api.arbiterKeys(), enabled, refetchInterval: refetchMs });
+}
+
+export function useChangeArbiterSetting() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (patch: { on?: boolean; model?: string; max_running?: number }) => api.setArbiterSetting(patch),
+    onSuccess: (state) => {
+      qc.setQueryData(keys.arbiterSetting, state);
+      void qc.invalidateQueries({ queryKey: keys.arbiterStatus });
+    },
+  });
+}
+
+export function useMakeArbiterKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.makeArbiterKey(),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: keys.arbiterKeys }),
+  });
+}
+
+export function useRevokeArbiterKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (keyId: string) => api.revokeArbiterKey(keyId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.arbiterKeys });
+      void qc.invalidateQueries({ queryKey: keys.arbiterStatus });
+    },
   });
 }
 

@@ -15,13 +15,16 @@ import datetime as dt
 import json
 import os
 import pathlib
+import pty
 import re
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 
 import pytest
 
@@ -187,14 +190,20 @@ class FakeGH:
                 return subprocess.CompletedProcess(args, 1, "", "not found")
             return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
         if args[:2] == ["release", "create"]:
+            notes = args[args.index("--notes") + 1] if "--notes" in args else ""
             self.releases[args[2]] = {
                 "tagName": args[2],
                 "isDraft": "--draft" in args or "--draft=true" in args,
                 "isPrerelease": "--prerelease" in args and "--prerelease=false" not in args,
-                "assets": [{"name": pathlib.Path(args[3]).name}]}
+                "assets": [{"name": pathlib.Path(args[3]).name}],
+                "body": notes}
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[:2] == ["release", "upload"] and args[2] in self.releases:
             self.releases[args[2]]["assets"].append({"name": pathlib.Path(args[3]).name})
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ["release", "edit"] and args[2] in self.releases:
+            if "--notes" in args:
+                self.releases[args[2]]["body"] = args[args.index("--notes") + 1]
             return subprocess.CompletedProcess(args, 0, "", "")
         return subprocess.CompletedProcess(args, 1, "", "unexpected")
 
@@ -402,26 +411,42 @@ def history(tmp_path: pathlib.Path) -> pathlib.Path:
     return src
 
 
-KINDS = {"GRPH-1344": "feature", "GRPH-1345": "fix"}
+def _tasks(table, unfinished=()):
+    def tasks(ids):
+        return {i: dict(table.get(i, {})) for i in ids}, set(unfinished)
+    return tasks
 
 
-def test_THE_CALL_since_lines_are_tagged_and_highlights_lead(tmp_path, capsys):
+TABLE = {
+    "GRPH-1344": {"kind": "feature", "prd_id": "GRPH-P9", "area": "ui"},
+    "GRPH-1345": {"kind": "fix"},
+}
+
+
+def _since(body, prev=VER):
+    return body[body.index(f"**Since {prev}**"):].split("\n\n")[0].splitlines()[1:]
+
+
+def test_THE_CALL_since_is_grouped_by_prd_then_type(tmp_path, capsys):
     src = history(tmp_path)
-    asked: list[list[str]] = []
+    asked = []
 
-    def kinds(ids):
+    def tasks(ids):
         asked.append(list(ids))
-        return {i: KINDS.get(i, "") for i in ids}
+        return _tasks(TABLE)(ids)
 
-    body, prev, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", kinds=kinds)
+    body, prev, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=tasks,
+                                      prds=lambda ids: {"GRPH-P9": "Attached boxes"})
     assert prev == VER
     assert asked == [["GRPH-1344", "GRPH-1345"]]
-    since = body[body.index(f"**Since {VER}**"):].split("\n\n")[0].splitlines()[1:]
-    assert since == [
+    assert _since(body) == [
+        "**PRD GRPH-P9: Attached boxes** (completes this PRD's tasks)",
+        "- #1347 [feature] [ui] Attached box fetches its own notes (GRPH-1344)",
+        "**Fixes**",
+        "- #1348 Fix the summary pill (GRPH-1345)",
+        "**Other changes**",
         "- #1359 [fleet 0.18.12] Bump graphban-fleet",
         "- #1360 [cli 0.9.0] Ship gban",
-        "- #1347 [feature] Attached box fetches its own notes (GRPH-1344)",
-        "- #1348 Fix the summary pill (GRPH-1345)",
         "- #1361 cli: pin click",
     ]
     hl = body[body.index("**Highlights**"):body.index(f"**Since {VER}**")]
@@ -429,38 +454,167 @@ def test_THE_CALL_since_lines_are_tagged_and_highlights_lead(tmp_path, capsys):
         "**Highlights**",
         "* fleet 0.18.12 released (#1359)",
         "* cli 0.9.0 released (#1360)",
-        "* Feature: #1347 Attached box fetches its own notes (GRPH-1344)",
+        "* PRD GRPH-P9: Attached boxes (completes this PRD's tasks)",
     ]
-    # Highlights are not `- ` lines, so "N changes" on any panel still counts five.
-    assert sum(1 for line in body.splitlines() if line.startswith("- ")) == 5
-    assert "could not classify" not in capsys.readouterr().err
+    assert "could not read" not in capsys.readouterr().err
 
 
-def test_no_highlights_block_when_nothing_is_a_release_or_feature(tmp_path):
+def test_a_prd_with_unfinished_tasks_says_it_adds_and_an_untyped_task_has_no_type_tag(tmp_path):
+    src = history(tmp_path)
+    table = {"GRPH-1344": {"prd_id": "GRPH-P9"}, "GRPH-1345": {"kind": "performance"}}
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234",
+                                   tasks=_tasks(table, {"GRPH-P9"}), prds=lambda ids: {})
+    lines = _since(body)
+    assert lines[0] == "**PRD GRPH-P9: GRPH-P9** (adds to this PRD's tasks)"
+    assert lines[1] == "- #1347 Attached box fetches its own notes (GRPH-1344)"
+    assert "**Performance**" in lines
+    assert "- #1348 Fix the summary pill (GRPH-1345)" in lines
+
+
+def test_a_pull_request_with_two_tasks_is_listed_under_each(tmp_path):
     src = make_repo(tmp_path)
     _git(src, "tag", "-a", VER, "-m", VER)
-    _land(src, "Fix the summary pill (GRPH-1345) (#1348)", {"b.txt": "b\n"})
+    _land(src, "Both (GRPH-1344, GRPH-1345) (#1400)", {"b.txt": "b\n"})
     body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234",
-                                   kinds=lambda ids: {i: "fix" for i in ids})
-    assert "**Highlights**" not in body
-    assert "- #1348 Fix the summary pill (GRPH-1345)" in body
+                                   tasks=_tasks(TABLE), prds=lambda ids: {"GRPH-P9": "T"})
+    lines = _since(body)
+    assert lines.count("- #1400 [feature] [ui] Both (GRPH-1344, GRPH-1345)") == 1
+    assert lines.index("**Fixes**") == lines.index("- #1400 Both (GRPH-1344, GRPH-1345)") - 1
 
 
-def test_unreadable_kinds_still_produce_notes_and_the_command_says_why(tmp_path, capsys):
+def test_a_fix_and_a_chore_in_one_pull_request_each_reach_their_heading(tmp_path):
+    src = make_repo(tmp_path)
+    _git(src, "tag", "-a", VER, "-m", VER)
+    _land(src, "Both kinds (GRPH-1, GRPH-2) (#1403)", {"b.txt": "b\n"})
+    table = {"GRPH-1": {"kind": "fix"}, "GRPH-2": {"kind": "chore"}}
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234",
+                                   tasks=_tasks(table), prds=lambda ids: {})
+    lines = _since(body)
+    fixes_at, other_at = lines.index("**Fixes**"), lines.index("**Other changes**")
+    line = "- #1403 Both kinds (GRPH-1, GRPH-2)"
+    assert line in lines[fixes_at:other_at]
+    assert line in lines[other_at:]
+
+
+def test_a_change_with_no_task_or_an_unknown_task_is_kept_untagged(tmp_path):
+    src = make_repo(tmp_path)
+    _git(src, "tag", "-a", VER, "-m", VER)
+    _land(src, "Unknown (GRPH-7777) (#1401)", {"b.txt": "b\n"})
+    _land(src, "No task (#1402)", {"c.txt": "c\n"})
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234",
+                                   tasks=_tasks({}), prds=lambda ids: {})
+    assert _since(body) == ["**Other changes**", "- #1401 Unknown (GRPH-7777)",
+                            "- #1402 No task"]
+
+
+def test_unreadable_tasks_publish_a_plain_list_and_the_command_says_why(tmp_path, capsys):
     src = history(tmp_path)
 
     def down(ids):
         raise rel.KindsUnreadable("http://box:8080 unreachable for GRPH-1344: refused")
 
-    body, _, changes = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", kinds=down)
+    body, _, changes = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=down)
     err = capsys.readouterr().err
-    assert "could not classify features" in err
+    assert "could not read the tasks" in err
     assert "http://box:8080 unreachable for GRPH-1344: refused" in err
     assert changes is not None and len(changes) == 5
-    assert "[feature]" not in body
-    # Package releases come from git, not the server, so they are still marked.
-    assert "- #1359 [fleet 0.18.12] Bump graphban-fleet" in body
+    assert _since(body)[0] == "- #1359 [fleet 0.18.12] Bump graphban-fleet"
+    assert "**PRD" not in body and "**Other changes**" not in body
     assert "**Highlights**" in body
+
+
+SEC = {"GRPH-1345": {"kind": "fix", "security": True}}
+
+
+def test_security_fixes_are_listed_only_when_the_publisher_says_so(tmp_path):
+    src = history(tmp_path)
+    asked = []
+
+    def yes(items):
+        asked.append(items)
+        return True
+
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=_tasks(SEC),
+                                   prds=lambda i: {}, security=yes)
+    assert asked == [[("GRPH-1345", "Fix the summary pill (GRPH-1345)")]]
+    assert "**Security**\n- #1348 Fix the summary pill (GRPH-1345)" in body
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=_tasks(SEC),
+                                   prds=lambda i: {}, security=lambda items: False)
+    assert "**Security**" not in body and "**Fixes**\n- #1348" in body
+
+
+def test_no_one_to_ask_leaves_security_out_and_names_no_fix(tmp_path, capsys):
+    src = history(tmp_path)
+    body, _, _ = rel.collect_notes(src, "2026.10.4", "HEAD", "abc1234", tasks=_tasks(SEC),
+                                   prds=lambda i: {}, security=lambda items: None)
+    err = capsys.readouterr().err
+    assert "**Security**" not in body and "ecurity" not in body.replace("security", "")
+    assert "were not listed as security" in err
+    assert "GRPH-1345" not in err and "summary pill" not in err
+    assert "- #1348 Fix the summary pill (GRPH-1345)" in body
+
+
+def test_ask_security_has_no_answer_without_a_terminal(monkeypatch):
+    monkeypatch.setattr(rel.sys.stdin, "isatty", lambda: False, raising=False)
+    assert rel.ask_security([("GRPH-1", "t")]) is None
+
+
+def _ask_security_redirected_stdout(answer: str) -> tuple[bytes, bytes, int]:
+    """stdin and stderr on a pty, stdout captured — the `notes "$(…)"` case."""
+    master, slave = pty.openpty()
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(REPO / 'scripts')!r})\n"
+        "import graphban_release as rel\n"
+        "ok = rel.ask_security([('GRPH-1', 'secret title')])\n"
+        "raise SystemExit(0 if ok is True else 1 if ok is False else 2)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=slave, stdout=subprocess.PIPE, stderr=slave,
+    )
+    os.close(slave)
+    seen = b""
+    deadline = time.time() + 5
+    try:
+        while b"[y/N]" not in seen and time.time() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seen += chunk
+        os.write(master, answer.encode())
+        stdout, _ = proc.communicate(timeout=5)
+        while True:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if not ready:
+                break
+            try:
+                chunk = os.read(master, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seen += chunk
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        os.close(master)
+    return stdout, seen, proc.returncode
+
+
+@pytest.mark.parametrize("answer,code", [("n\n", 1), ("y\n", 0)])
+def test_ask_security_prompt_stays_off_stdout_when_stdout_is_redirected(answer, code):
+    stdout, tty, got = _ask_security_redirected_stdout(answer)
+    assert stdout == b""
+    assert b"[y/N]" in tty
+    assert got == code
 
 
 def test_the_notes_command_names_a_missing_server_config(tmp_path, capsys, monkeypatch):
@@ -471,7 +625,7 @@ def test_the_notes_command_names_a_missing_server_config(tmp_path, capsys, monke
     assert rel.cmd_notes(src, "2026.10.4", ref="HEAD", fetch=False) == 0
     out = capsys.readouterr()
     assert "**Since 2026.10.3**" in out.out
-    assert "could not classify features — no Graphban URL" in out.err
+    assert "could not read the tasks — no Graphban URL" in out.err
 
 
 def _mcp_ok(item: str, **fields) -> dict:
@@ -1980,6 +2134,7 @@ def test_THE_CALL_cli_bump_writes_an_rc_to_pyproject_and_the_lock_and_the_tag_ag
     out = capsys.readouterr().out
     assert out.startswith("graphban-cli 0.8.45rc1")
     assert "git tag cli-v0.8.45rc1" in out
+    assert "python3 scripts/graphban_release.py record cli-v0.8.45rc1" in out
     assert 'version = "0.8.45rc1"' in (repo / "cli/pyproject.toml").read_text()
     lock = (repo / "cli/uv.lock").read_text()
     assert 'name = "graphban-cli"\nversion = "0.8.45rc1"' in lock
@@ -2130,6 +2285,7 @@ def test_THE_CALL_fleet_bump_prints_tagging_the_reviewed_bump_head(tmp_path, cap
     assert "not the merge commit" in out
     assert "git tag fleet-v0.18.2rc1 <bump-head-sha>" in out
     assert "Promotion is the final tag fleet-v0.18.2 on that same commit." in out
+    assert "python3 scripts/graphban_release.py record fleet-v0.18.2rc1" in out
 
 
 def test_tag_step_of_a_final_cut_names_no_promotion():
@@ -2163,3 +2319,637 @@ def test_the_package_runbook_says_a_downgrade_commits_then_removes_a_running_chi
     assert "without salvaging its work" not in flat
     assert "A downgrade with no child running is safe" in flat
     assert "Drain first, then downgrade" in flat
+
+
+# ---- GRPH-3489: a published release is recorded with Graphban --------------------------
+
+def _fake_git(commits_out="c1\nc2\n", rc=0):
+    def run(repo, *args, check=True):
+        if args and args[0] == "rev-list":
+            return subprocess.CompletedProcess(args, rc, commits_out, "boom")
+        return subprocess.CompletedProcess(args, 0, "", "")
+    return run
+
+
+def test_record_published_sends_the_release_commits(capsys):
+    sent = {}
+
+    def record(version, sha, commits, *, published_at):
+        sent.update(version=version, sha=sha, commits=commits, at=published_at)
+        return None
+
+    rel.record_published(REPO, "2026.10.4", "f" * 40, git_run=_fake_git(), record=record)
+    assert sent["commits"] == ["c1", "c2"] and sent["sha"] == "f" * 40
+    assert "recorded 2026.10.4" in capsys.readouterr().out
+
+
+def test_a_failed_record_warns_and_says_how_to_rerun_without_raising(capsys):
+    rel.record_published(REPO, "2026.10.4", "f" * 40, git_run=_fake_git(),
+                         record=lambda *a, **k: "Graphban answered HTTP 500")
+    err = capsys.readouterr().err
+    assert "is published, but Graphban did not record it: Graphban answered HTTP 500" in err
+    assert "graphban_release.py record 2026.10.4" in err
+
+
+def test_a_git_failure_listing_commits_is_also_only_a_warning(capsys):
+    rel.record_published(REPO, "2026.10.4", "f" * 40, git_run=_fake_git(rc=1),
+                         record=lambda *a, **k: None)
+    assert "did not record it" in capsys.readouterr().err
+
+
+def test_record_call_without_a_server_returns_a_reason_not_an_exception():
+    why = rel.record_release_call("1", "a" * 40, [], published_at="2026-01-01T00:00:00Z",
+                                  config=lambda: ("", ""))
+    assert why and "URL" in why
+
+
+def _record_repo(tmp_path: pathlib.Path) -> pathlib.Path:
+    repo = tmp_path / "record"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "rel@test")
+    _git(repo, "config", "user.name", "rel")
+    _git(repo, "config", "commit.gpgsign", "false")
+    return repo
+
+
+def _record_commit(repo: pathlib.Path, name: str) -> str:
+    (repo / name).write_text(name, encoding="utf-8")
+    _git(repo, "add", name)
+    _git(repo, "commit", "-q", "-m", name)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _capture_record():
+    sent = {}
+
+    def record(version, sha, commits, *, published_at):
+        sent.update(version=version, sha=sha, commits=list(commits), at=published_at)
+        return None
+
+    return sent, record
+
+
+def test_cmd_record_of_a_box_tag_sends_only_that_release_range(tmp_path, capsys):
+    repo = _record_repo(tmp_path)
+    first = _record_commit(repo, "a")
+    _git(repo, "tag", "2026.12.1")
+    mid = _record_commit(repo, "b")
+    tip = _record_commit(repo, "c")
+    _git(repo, "tag", "2026.12.2")
+    sent, record = _capture_record()
+    assert rel.cmd_record(repo, "2026.12.2", record=record) == 0
+    assert sent["commits"] == [tip, mid]
+    assert first not in sent["commits"]
+    assert sent["sha"] == tip
+    assert "recorded 2026.12.2" in capsys.readouterr().out
+
+
+def test_cmd_record_of_a_fleet_tag_on_the_bump_head_sends_only_that_range(tmp_path, capsys):
+    """Fleet tags sit on the bump PR head, not on main's squash (GRPH-2667)."""
+    repo = _record_repo(tmp_path)
+    root = _record_commit(repo, "root")
+    base = _record_commit(repo, "base")
+    _git(repo, "checkout", "-q", "-b", "bump1")
+    bump1 = _record_commit(repo, "bump1")
+    _git(repo, "tag", "fleet-v0.1.0rc1")
+    _git(repo, "checkout", "-q", "main")
+    squash = _record_commit(repo, "squash1")
+    landed = _record_commit(repo, "landed")
+    _git(repo, "tag", "2026.12.9")  # a box tag between fleet cuts is not the previous fleet tag
+    _git(repo, "checkout", "-q", "-b", "bump2")
+    bump2 = _record_commit(repo, "bump2")
+    _git(repo, "tag", "fleet-v0.1.0rc2")
+    want = _git(repo, "rev-list", f"{bump1}..{bump2}").splitlines()
+    whole = _git(repo, "rev-list", bump2).splitlines()
+    sent, record = _capture_record()
+    assert rel.cmd_record(repo, "fleet-v0.1.0rc2", record=record) == 0
+    assert sent["commits"] == want
+    assert sent["sha"] == bump2
+    assert root not in sent["commits"] and base not in sent["commits"]
+    assert bump1 not in sent["commits"]
+    assert squash in sent["commits"] and landed in sent["commits"] and bump2 in sent["commits"]
+    assert len(sent["commits"]) < len(whole)
+    assert "recorded fleet-v0.1.0rc2" in capsys.readouterr().out
+
+
+def test_cmd_record_of_a_cli_tag_sends_only_that_release_range(tmp_path, capsys):
+    repo = _record_repo(tmp_path)
+    first = _record_commit(repo, "a")
+    _git(repo, "tag", "cli-v0.1.0")
+    mid = _record_commit(repo, "b")
+    tip = _record_commit(repo, "c")
+    _git(repo, "tag", "cli-v0.1.1")
+    _git(repo, "tag", "fleet-v0.1.0")  # another family is not the previous CLI tag
+    sent, record = _capture_record()
+    assert rel.cmd_record(repo, "cli-v0.1.1", record=record) == 0
+    assert sent["commits"] == [tip, mid]
+    assert first not in sent["commits"]
+    assert sent["sha"] == tip
+    assert "recorded cli-v0.1.1" in capsys.readouterr().out
+
+
+def test_cmd_record_refuses_a_tag_of_no_known_family(tmp_path, capsys):
+    repo = _record_repo(tmp_path)
+    _record_commit(repo, "a")
+    _git(repo, "tag", "nightly")
+    sent, record = _capture_record()
+    assert rel.cmd_record(repo, "nightly", record=record) != 0
+    assert sent == {}
+    err = capsys.readouterr().err
+    assert "not a box, fleet or CLI release tag" in err
+
+
+def test_the_package_runbook_says_fleet_and_cli_recording_is_manual():
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    assert "this step is manual" in text
+    assert "python3 scripts/graphban_release.py record cli-v0.2.0rc1" in text
+    assert "python3 scripts/graphban_release.py record fleet-v0.3.1rc1" in text
+    assert "cannot reach the Graphban server" in text
+
+
+# ---- GRPH-3613: a release needs a full CI pass ------------------------------------------
+
+def _rows(**overrides):
+    """A green check-run set for every required suite; `overrides` maps label -> rows."""
+    names = {
+        "backend tests (SQLite)": [f"Backend tests (SQLite) ({i}/3)" for i in (1, 2, 3)],
+        "backend tests (Postgres)": [f"Backend tests (Postgres + pgvector) ({i}/4)"
+                                     for i in (1, 2, 3, 4)],
+        "web tests and build": ["Frontend tests + typecheck + build"],
+        "CLI tests": ["CLI tests"],
+        "fleet tests": ["Fleet supervisor tests"],
+        "Windows fleet tests": [f"Fleet tests (Windows) ({i}/3)" for i in (1, 2, 3)],
+        "Windows CLI tests": ["CLI tests (Windows)"],
+    }
+    rows = [{"name": "CI", "status": "completed", "conclusion": "success"}]
+    for label, ns in names.items():
+        if label in overrides:
+            rows += overrides[label]
+        else:
+            rows += [{"name": n, "status": "completed", "conclusion": "success"} for n in ns]
+    return rows
+
+
+def _fake_runs(by_sha):
+    def gh(args):
+        sha = args[2].split("/commits/")[1].split("/")[0]
+        if sha not in by_sha:
+            return subprocess.CompletedProcess(args, 1, "", "nope")
+        return subprocess.CompletedProcess(args, 0, json.dumps(by_sha[sha]), "")
+    return gh
+
+
+def test_a_full_green_run_has_nothing_missing():
+    assert rel._suite_problems(_rows(), {}) == []
+
+
+def test_missing_failed_and_skipped_suites_are_each_named():
+    rows = _rows(**{
+        "CLI tests": [],
+        "fleet tests": [{"name": "Fleet supervisor tests", "status": "completed",
+                         "conclusion": "failure"}],
+        "web tests and build": [{"name": "Frontend tests + typecheck + build",
+                                 "status": "completed", "conclusion": "skipped"}],
+        "backend tests (Postgres)": [  # one shard never reported
+            {"name": f"Backend tests (Postgres + pgvector) ({i}/4)", "status": "completed",
+             "conclusion": "success"} for i in (1, 2, 3)],
+    })
+    got = "\n".join(rel._suite_problems(rows, {}))
+    assert "CLI tests: did not run" in got
+    assert "fleet tests: failure" in got
+    assert "web tests and build: skipped, and no earlier pass is named" in got
+    assert "backend tests (Postgres): only 3 of 4 shards reported" in got
+
+
+def test_a_missing_last_shard_is_not_a_full_pass_even_when_three_reported():
+    rows = _rows(**{
+        "Windows fleet tests": [
+            {"name": f"Fleet tests (Windows) ({i}/4)", "status": "completed",
+             "conclusion": "success"} for i in (1, 2, 3)],
+    })
+    got = "\n".join(rel._suite_problems(rows, {}))
+    assert "Windows fleet tests: only 3 of 4 shards reported" in got
+
+
+def test_a_skipped_sharded_job_with_the_unexpanded_name_is_skipped():
+    rows = _rows(**{
+        "Windows fleet tests": [{
+            "name": "Fleet tests (Windows) (${{ matrix.shard }}/3)",
+            "status": "completed", "conclusion": "skipped"}],
+    })
+    got = "\n".join(rel._suite_problems(rows, {}))
+    assert "Windows fleet tests: skipped, and no earlier pass is named" in got
+    assert "did not run" not in got
+
+
+def test_required_suites_match_ci_yml_job_names_and_shard_counts():
+    text = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs = rel.ci_job_shards(text)
+    for label, pattern, expected in rel.REQUIRED_SUITES:
+        matched = []
+        for name, shards in jobs.items():
+            sample = name.replace("${{ matrix.shard }}", "1")
+            if re.fullmatch(pattern, sample) or re.fullmatch(pattern, name):
+                matched.append((name, shards))
+        assert matched, f"{label}: no ci.yml job matches {pattern}"
+        assert all(shards == expected for _n, shards in matched), (
+            f"{label}: REQUIRED_SUITES expects {expected} shards, ci.yml has {matched}")
+
+
+def test_change_filters_are_read_from_ci_yml():
+    text = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    filters = rel.ci_change_filters(text)
+    assert "backend/**" in filters["backend"]
+    assert "web/**" in filters["frontend"]
+    assert "cli/**" in filters["cli"]
+    assert "fleet/**" in filters["fleet"]
+    assert rel.path_in_filter("cli/src/gban/cli.py", filters["cli"])
+    assert not rel.path_in_filter("web/src/App.tsx", filters["cli"])
+
+
+def test_every_required_suite_has_globs_in_the_real_ci_yml():
+    """A renamed or re-shaped `changes` filter fails here, not at the next release."""
+    text = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    filters = rel.ci_change_filters(text)
+    assert {label for label, _p, _n in rel.REQUIRED_SUITES} == set(rel.SUITE_CHANGE_FILTER)
+    for label, area in rel.SUITE_CHANGE_FILTER.items():
+        assert filters.get(area), f"{label}: ci.yml has no readable {area!r} filter"
+        assert rel.filter_unreadable(label, filters) is None
+
+
+_CI_FILTERS = """\
+jobs:
+  changes:
+    steps:
+      - uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            backend:
+              - 'backend/**'
+            frontend:
+              - 'web/**'
+%s
+            fleet:
+              - 'fleet/**'
+  next:
+    name: Next job
+"""
+
+
+@pytest.mark.parametrize("cli_filter", [
+    "            gban:\n              - 'cli/**'",             # renamed
+    "            cli:",                                        # no globs
+    "            cli: ['cli/**']",                             # a form the parser skips
+    "            cli:\n              - cli/**",                # unquoted entry
+    "            cli:\n              - 'cli/**'\n              - '!cli/docs/**'",  # negation
+    "            cli:\n              - 'cli/**'\n              - added: 'x/**'",
+], ids=["renamed", "empty", "flow-list", "unquoted", "negated", "change-type"])
+def test_a_filter_that_cannot_be_read_has_no_globs_and_says_so(cli_filter):
+    filters = rel.ci_change_filters(_CI_FILTERS % cli_filter)
+    assert not filters.get("cli")
+    assert filters["backend"] == ["backend/**"] and filters["fleet"] == ["fleet/**"]
+    why = rel.filter_unreadable("CLI tests", filters)
+    assert "'cli' change filter could not be read" in why
+    assert rel.filter_unreadable("fleet tests", filters) is None
+
+
+def test_re_indented_filters_are_still_read():
+    text = _CI_FILTERS % "            cli:\n              - \"cli/**\"  # why"
+    shifted = "\n".join(("    " + line) if line.startswith("        ") else line
+                        for line in text.splitlines())
+    assert rel.ci_change_filters(shifted) == rel.ci_change_filters(text)
+    assert rel.ci_change_filters(shifted)["cli"] == ["cli/**"]
+    assert rel.ci_change_filters("jobs: {}\n") == {}
+
+
+def test_no_globs_is_a_change_not_an_unchanged_area(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    assert rel.area_change(src, older, older, []) is not None
+    assert rel.area_change(src, older, older, ["cli/**"]) is None
+
+
+def test_a_skipped_suite_counts_only_with_a_named_green_earlier_pass():
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = _rows(**{"CLI tests": skipped})
+    assert rel._suite_problems(rows, {"CLI tests": _rows()}) == []
+    red = [{"name": "CLI tests", "status": "completed", "conclusion": "failure"}]
+    assert rel._suite_problems(rows, {"CLI tests": _rows(**{"CLI tests": red})})
+
+
+def test_parse_prior_passes_refuses_an_unknown_suite():
+    assert rel.parse_prior_passes(["CLI tests=abc"]) == {"CLI tests": "abc"}
+    with pytest.raises(ValueError):
+        rel.parse_prior_passes(["CLI test=abc"])
+
+
+def test_check_runs_reads_paginated_output():
+    page = json.dumps([{"name": "a"}]) + "\n" + json.dumps([{"name": "b"}])
+    gh = lambda args: subprocess.CompletedProcess(args, 0, page, "")  # noqa: E731
+    assert [r["name"] for r in rel.check_runs("abc", gh_run=gh)] == ["a", "b"]
+
+
+def _stampable(src):
+    """Give the test repo a lock that carries the graphban-api version, as the real one does."""
+    lock = src / "backend/uv.lock"
+    lock.write_text('[[package]]\nname = "graphban-api"\nversion = "' + VER + '"\n')
+    _git(src, "add", "-A")
+    _git(src, "commit", "-q", "-m", "lock")
+
+
+def test_a_version_stamp_commit_is_accepted_on_the_pass_of_the_commit_below(tmp_path):
+    src = make_repo(tmp_path)
+    _stampable(src)
+    below = _git(src, "rev-parse", "HEAD").strip()
+    rel.stamp(src, "2099.01.1")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-q", "-m", "Stamp product version 2099.01.1")
+    stamp_sha = _git(src, "rev-parse", "HEAD").strip()
+    assert rel.is_stamp_commit(src, stamp_sha)
+    counted, missing = rel.check_full_pass(src, stamp_sha,
+                                           gh_run=_fake_runs({below: _rows()}))
+    assert (counted, missing) == (below, [])
+
+
+def test_a_stamp_commit_that_also_changes_something_is_not_a_stamp(tmp_path):
+    src = make_repo(tmp_path)
+    _stampable(src)
+    rel.stamp(src, "2099.01.1")
+    (src / "extra.txt").write_text("x")
+    _git(src, "add", "-A")
+    _git(src, "commit", "-q", "-m", "Stamp and more")
+    sha = _git(src, "rev-parse", "HEAD").strip()
+    assert not rel.is_stamp_commit(src, sha)
+    _counted, missing = rel.check_full_pass(src, sha, gh_run=_fake_runs({sha: []}))
+    assert missing  # the commit itself has no run
+
+
+def _full_pass(missing, counted="c" * 40):
+    def check(repo, sha, **kw):
+        return counted, list(missing)
+    return check
+
+
+def test_publish_is_refused_and_lists_what_is_missing(tmp_path, capsys):
+    src = make_repo(tmp_path)
+    rc, packed, gh = publish(src, tmp_path, scan=_never,
+                             full_pass=_full_pass(["CLI tests: did not run"]))
+    err = capsys.readouterr().err
+    assert rc != 0 and not gh.created() and packed == []
+    assert "CLI tests: did not run" in err
+
+
+def test_publish_with_a_full_pass_proceeds(tmp_path):
+    src = make_repo(tmp_path)
+    rc, _packed, gh = publish(src, tmp_path, scan=_never, full_pass=_full_pass([]))
+    assert rc == 0 and gh.created()
+
+
+def test_an_override_needs_a_person_and_a_reason(tmp_path, capsys):
+    src = make_repo(tmp_path)
+    for kw in ({"override_reason": "urgent"}, {"override_by": "alex"}):
+        rc, _p, gh = publish(src, tmp_path, scan=_never,
+                             full_pass=_full_pass(["CLI tests: did not run"]), **kw)
+        assert rc != 0 and not gh.created()
+    assert "needs both" in capsys.readouterr().err
+
+
+def test_an_override_publishes_and_the_release_shows_both(tmp_path):
+    src = make_repo(tmp_path)
+    rc, _p, gh = publish(src, tmp_path, scan=_never,
+                         full_pass=_full_pass(["CLI tests: did not run"]),
+                         override_by="alex", override_reason="hotfix for the outage")
+    assert rc == 0
+    create = next(c for c in gh.calls if c[:2] == ["release", "create"])
+    notes = create[create.index("--notes") + 1]
+    assert "overridden by alex: hotfix for the outage" in notes
+
+
+def _commit_file(repo, rel_path, text, message):
+    path = repo / rel_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD").strip()
+
+
+def test_prior_pass_refuses_a_commit_that_is_not_an_ancestor(tmp_path):
+    src = make_repo(tmp_path)
+    counted = _git(src, "rev-parse", "HEAD").strip()
+    _git(src, "checkout", "-q", "--orphan", "other")
+    other = _commit_file(src, "orphan.txt", "x\n", "orphan")
+    _git(src, "checkout", "-q", "main")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {counted: _rows(**{"CLI tests": skipped}), other: _rows()}
+    _counted, missing = rel.check_full_pass(
+        src, counted, prior_passes={"CLI tests": other}, gh_run=_fake_runs(rows))
+    got = "\n".join(missing)
+    assert "not an ancestor" in got
+    assert other[:12] in got
+
+
+def test_prior_pass_refuses_when_a_file_in_the_suite_area_changed(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "cli/src/gban/cli.py", "print(1)\n", "cli change")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    _counted, missing = rel.check_full_pass(
+        src, newer, prior_passes={"CLI tests": older}, gh_run=_fake_runs(rows))
+    got = "\n".join(missing)
+    assert older[:12] in got
+    assert "cli/src/gban/cli.py" in got
+
+
+def test_prior_pass_refuses_a_suite_that_did_not_run(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "notes.txt", "n\n", "unrelated")
+    rows = {newer: _rows(**{"CLI tests": []}), older: _rows()}
+    _counted, missing = rel.check_full_pass(
+        src, newer, prior_passes={"CLI tests": older}, gh_run=_fake_runs(rows))
+    got = "\n".join(missing)
+    assert "did not run as skipped" in got
+    assert "CLI tests: did not run" in got
+
+
+def test_a_valid_prior_pass_covers_a_skipped_suite(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "web/src/App.tsx", "export {}\n", "web only")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    counted, missing = rel.check_full_pass(
+        src, newer, prior_passes={"CLI tests": older}, gh_run=_fake_runs(rows))
+    assert (counted, missing) == (newer, [])
+
+
+def test_a_skipped_suite_refusal_names_the_newest_qualifying_prior_pass(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "web/src/App.tsx", "export {}\n", "web only")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    _counted, missing = rel.check_full_pass(src, newer, gh_run=_fake_runs(rows))
+    got = "\n".join(missing)
+    assert f"--prior-pass 'CLI tests={older}'" in got
+
+
+def _unreadable_cli_filter(monkeypatch):
+    real = rel.ci_change_filters
+    monkeypatch.setattr(rel, "ci_change_filters",
+                        lambda text: {k: v for k, v in real(text).items() if k != "cli"})
+
+
+def test_a_named_pass_is_refused_when_the_change_filter_cannot_be_read(tmp_path, monkeypatch):
+    """The same commits as test_a_valid_prior_pass_covers_a_skipped_suite, which passes."""
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "cli/src/gban/cli.py", "print(1)\n", "cli change")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    _unreadable_cli_filter(monkeypatch)
+    _counted, missing = rel.check_full_pass(
+        src, newer, prior_passes={"CLI tests": older}, gh_run=_fake_runs(rows))
+    assert missing == [f"CLI tests: named pass {older[:12]} refused because the 'cli' "
+                       "change filter could not be read from .github/workflows/ci.yml, "
+                       "so no earlier pass can be checked"]
+
+
+def test_no_prior_pass_is_suggested_when_the_change_filter_cannot_be_read(
+        tmp_path, monkeypatch):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "web/src/App.tsx", "export {}\n", "web only")
+    skipped = [{"name": "CLI tests", "status": "completed", "conclusion": "skipped"}]
+    rows = {newer: _rows(**{"CLI tests": skipped}), older: _rows()}
+    _unreadable_cli_filter(monkeypatch)
+    assert rel.newest_prior_pass(src, newer, "CLI tests", filters={},
+                                 gh_run=_fake_runs(rows)) is None
+    _counted, missing = rel.check_full_pass(src, newer, gh_run=_fake_runs(rows))
+    assert len(missing) == 1 and "--prior-pass" not in missing[0]
+    assert missing[0].startswith("CLI tests: skipped, and the 'cli' change filter could "
+                                 "not be read")
+
+
+def test_a_skipped_suite_is_one_line_of_the_refusal(tmp_path):
+    src = make_repo(tmp_path)
+    older = _git(src, "rev-parse", "HEAD").strip()
+    newer = _commit_file(src, "docs/note.md", "n\n", "docs only")
+    skip = lambda name: [{"name": name, "status": "completed",  # noqa: E731
+                          "conclusion": "skipped"}]
+    red = [{"name": "Frontend tests + typecheck + build", "status": "completed",
+            "conclusion": "failure"}]
+    rows = {
+        newer: _rows(**{"CLI tests": skip("CLI tests"),
+                        "web tests and build": skip("Frontend tests + typecheck + build")}),
+        older: _rows(**{"web tests and build": red}),
+    }
+    _counted, missing = rel.check_full_pass(src, newer, gh_run=_fake_runs(rows))
+    assert missing == [
+        "web tests and build: skipped, and no earlier commit qualifies as a prior pass",
+        f"CLI tests: skipped, try --prior-pass 'CLI tests={older}'",
+    ]
+    # A named pass that is refused is still one line: why, then the pass to name instead.
+    _counted, missing = rel.check_full_pass(
+        src, newer, gh_run=_fake_runs(rows),
+        prior_passes={"web tests and build": older, "CLI tests": "nosuchcommit"})
+    assert missing == [
+        f"web tests and build: named pass {older[:12]} did not pass this suite in full, "
+        "and no earlier commit qualifies as a prior pass",
+        "CLI tests: named pass 'nosuchcommit' is not a commit in this repository, "
+        f"try --prior-pass 'CLI tests={older}'",
+    ]
+
+
+@pytest.mark.parametrize("view", [
+    subprocess.CompletedProcess([], 1, "", "HTTP 502"),
+    subprocess.CompletedProcess([], 0, "not json", ""),
+    subprocess.CompletedProcess([], 0, "[]", ""),
+    subprocess.CompletedProcess([], 0, json.dumps({"body": None}), ""),
+], ids=["failed", "not-json", "not-an-object", "no-body"])
+def test_an_unread_release_body_is_refused_and_nothing_is_uploaded_or_edited(
+        tmp_path, capsys, view):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+
+    class NoBody(FakeGH):
+        def __call__(self, args):
+            if args[:2] == ["release", "view"] and args[-1] == "body":
+                self.calls.append(list(args))
+                return view
+            return super().__call__(args)
+
+    gh = NoBody()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": True,
+                        "assets": [], "body": "Hand-edited notes stay.\n"}
+    for kw in ({"full_pass": _full_pass(["CLI tests: did not run"]),
+                "override_by": "alex", "override_reason": "hotfix for the outage"},
+               {"full_pass": _full_pass([]), "prior_passes": {"CLI tests": "abc123"}}):
+        gh.calls.clear()
+        rc, packed, gh = publish(src, tmp_path, gh=gh, scan=_never, **kw)
+        err = capsys.readouterr().err
+        assert rc != 0 and packed == []
+        assert f"could not read the current notes of release {VER}" in err
+        assert not [c for c in gh.calls if c[:2] in (["release", "edit"],
+                                                     ["release", "upload"])]
+    assert gh.releases[VER]["body"] == "Hand-edited notes stay.\n"
+    assert gh.releases[VER]["assets"] == []
+
+
+def test_a_release_with_empty_notes_still_gets_the_override_line(tmp_path):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    gh = FakeGH()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": True,
+                        "assets": [], "body": ""}
+    rc, _p, gh = publish(src, tmp_path, gh=gh, scan=_never,
+                         full_pass=_full_pass(["CLI tests: did not run"]),
+                         override_by="alex", override_reason="hotfix for the outage")
+    assert rc == 0
+    assert gh.releases[VER]["body"] == ("Full CI pass overridden by alex: hotfix for "
+                                        "the outage\n")
+
+
+def test_an_override_on_an_existing_release_appends_to_the_current_notes(tmp_path):
+    src = make_repo(tmp_path, {RULE: False})
+    _git(src, "tag", VER)
+    _git(src, "push", "-q", "origin", VER)
+    gh = FakeGH()
+    gh.releases[VER] = {"tagName": VER, "isDraft": False, "isPrerelease": True,
+                        "assets": [], "body": "Hand-edited notes stay.\n"}
+    rc, _p, gh = publish(src, tmp_path, gh=gh, scan=_never,
+                         full_pass=_full_pass(["CLI tests: did not run"]),
+                         override_by="alex", override_reason="hotfix for the outage")
+    assert rc == 0
+    edit = next(c for c in gh.calls if c[:2] == ["release", "edit"])
+    notes = edit[edit.index("--notes") + 1]
+    assert notes.startswith("Hand-edited notes stay.")
+    assert "overridden by alex: hotfix for the outage" in notes
+    assert notes.count("overridden by alex: hotfix for the outage") == 1
+
+
+def test_named_prior_passes_are_printed_and_written_into_the_notes(tmp_path, capsys):
+    src = make_repo(tmp_path)
+    rc, _p, gh = publish(src, tmp_path, scan=_never, full_pass=_full_pass([]),
+                         prior_passes={"CLI tests": "abc123"})
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "prior pass: CLI tests=abc123" in out
+    create = next(c for c in gh.calls if c[:2] == ["release", "create"])
+    notes = create[create.index("--notes") + 1]
+    assert "CLI tests=abc123" in notes
+
+
+def test_main_always_wires_the_full_pass_check(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(rel, "cmd_publish", lambda *a, **k: seen.update(k) or 0)
+    assert rel.main(["publish", "--no-fetch", "--prior-pass", "CLI tests=abc",
+                     "--override-by", "a", "--override-reason", "r"]) == 0
+    assert seen["full_pass"] is rel.check_full_pass
+    assert seen["prior_passes"] == {"CLI tests": "abc"}
+    assert (seen["override_by"], seen["override_reason"]) == ("a", "r")

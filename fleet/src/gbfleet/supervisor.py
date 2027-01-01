@@ -35,6 +35,7 @@ from typing import Callable, Iterable, Sequence
 
 from . import adopt as adopt_mod
 from .heartbeat import keep as keep_leases
+from .heartbeat import note_batch_holders
 from .heartbeat import note_refused
 from . import matrix as matrix_mod
 from . import worktree as wt_mod
@@ -1199,7 +1200,8 @@ def up(
         try:
             refill()
             _wait_out(wave, children, limits, client, poll=poll, sleep=sleep, debug=debug,
-                      persist=persist, merger=merger, base_branch=base, refill=refill)
+                      persist=persist, merger=merger, base_branch=base, refill=refill,
+                      repo=repo)
         except ToolFailed as exc:
             # GRPH-1669. `fleet_status` (registration wait or watch tick) answered with an
             # error. Stop with one FAILED line, and stop the children too: falling through to
@@ -2759,6 +2761,28 @@ def _parked_on_person(row: dict) -> bool:
     return bool(_PERSON_OR_DECISION.search(str(row.get("blocker") or "")))
 
 
+#: The server's refusal of a task with no type on its way to `next` (GRPH-3485): the words of
+#: `backend/app/services/items.py::missing_kind_message`. `backend/tests/test_item_kind.py`
+#: runs this pass against the server, so a reworded refusal fails there.
+NEEDS_A_TYPE = "needs a type before it moves to next"
+
+
+def _clear_blocker(client: Graphban, fields: dict) -> None:
+    """Send one blocker-clearing `update_item`.
+
+    A blocked task that leaves for `next` needs a type, and the server refuses a new one that
+    has none (GRPH-3485). This pass cannot name a type and must not stop on that task every
+    time it runs: the same write is sent again with `backlog`, so the stale blocker still
+    clears and the type is left for a person. Any other refusal is raised as before.
+    """
+    try:
+        client.call("update_item", **fields)
+    except ToolFailed as exc:
+        if fields.get("status") != "next" or NEEDS_A_TYPE not in str(exc):
+            raise
+        client.call("update_item", **{**fields, "status": "backlog"})
+
+
 def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[str]:
     """Clear blockers whose named items are done and on the base. Report is the caller's.
 
@@ -2856,7 +2880,7 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
                 # GRPH-3202. The blocker read above is the pass's shared listing; a person
                 # may have replaced it since. It is cleared only while it is still that one.
                 continue
-            client.call("update_item", **fields)
+            _clear_blocker(client, fields)
             cleared.append(item_id)
             observe.emit(
                 "blocker_cleared", item=item_id,
@@ -3037,7 +3061,7 @@ def _absorb_wait(client: Graphban, row: dict, status: str, item_id: str, *,
 def _finish_waits(client: Graphban, sentences: list[str], other: list[str],
                   writes: list[dict]) -> tuple[list[str], list[str]]:
     for fields in writes:
-        client.call("update_item", **fields)
+        _clear_blocker(client, fields)
     return sentences, other
 
 
@@ -3132,6 +3156,7 @@ def watch_tick(
     persist: Callable[[], None] | None = None,
     base_branch: str = "",
     scope_prd: str | None = None,
+    repo: Path | None = None,
 ) -> None:
     """One pass of the watch loop: keep the lease, then wall-clock, output, disowned.
 
@@ -3152,6 +3177,7 @@ def watch_tick(
     roster = _roster(client, wave.partition)
     note_requeued_offline(wave, roster)
     _remember_holdings(children, wave.partition)
+    note_batch_holders(children, client, roster)
 
     for child in children:
         if not child.running:
@@ -3203,6 +3229,7 @@ def watch_tick(
     # that exits during this tick is still the reap's.
     _propose_on_push(wave, children, client, base_branch=base_branch)
     _report_exits(children, client, wave)
+    _keep_pr_labels(children, client, repo=repo)
     # GRPH-1530. Each drain pass, not a separate command: a blocker that names
     # only done items is cleared here, and one that names a person or a decision
     # is left. A client that cannot write skips the read.
@@ -3212,6 +3239,63 @@ def watch_tick(
         observe.emit("blocker_clear_failed", detail=str(exc))
     if persist is not None:
         persist()
+
+
+#: GRPH-3488. Seconds between label passes. A pass reads each named task from Graphban once.
+LABEL_PASS_S = 60.0
+#: Seconds one pass may spend on Graphban reads and GitHub writes. watch_tick also stops
+#: overrunning children, so a slow server must not hold that up.
+LABEL_PASS_BUDGET_S = 5.0
+_label_pass_at: float | None = None
+_label_state: dict = {}
+
+
+def _keep_pr_labels(children: Sequence[Child], client: Graphban | None,
+                    repo: Path | None = None) -> None:
+    """Make the labels on each open pull request follow its tasks (GRPH-3488).
+
+    Once per `LABEL_PASS_S`. It does not read GitHub: it works from the open listing the
+    drain last read to propose or merge (`propose.open_prs_stored`), and calls GitHub only
+    for a pull request whose labels differ from its tasks. A pass where nothing differs
+    makes no GitHub call at all. So a pull request is seen here after the drain's next
+    read of the open listing, not before. Reported in the drain log, never fatal: nothing
+    here can delay proposing, reviewing or merging.
+
+    `repo` is the drain's `--repo`. With no children the old fallback was `Path.cwd()`, which
+    may not be the repository.
+    """
+    global _label_pass_at
+    if client is None:
+        return
+    now = time.monotonic()
+    incomplete = _label_state.get("done") is False
+    if (not incomplete and _label_pass_at is not None
+            and now - _label_pass_at < LABEL_PASS_S):
+        return
+    if not incomplete:
+        for key in ("cache", "cursor", "done"):  # `applied` and `prefixes` outlive a pass
+            _label_state.pop(key, None)
+    _label_pass_at = now
+    try:
+        from . import pr_labels
+        from .state import repo_root
+
+        if repo is None:
+            repo = _repo_of(children[0]) if children else repo_root(Path.cwd())
+        if propose_mod.on_gitlab(repo):
+            return
+        rows, _label_state["version"] = propose_mod.open_prs_stored(repo)
+        if not rows:
+            _label_state["done"] = True
+            _label_state["cursor"] = 0
+            return
+        project = str(getattr(client, "project_id", "") or "")
+        deadline = now + LABEL_PASS_BUDGET_S
+        for line in pr_labels.reconcile(lambda *a: propose_mod._gh(repo, *a), client, rows,
+                                        project, state=_label_state, deadline=deadline):
+            print(f"gbfleet: {line}", flush=True)
+    except Exception as exc:  # noqa: BLE001 — a label is never worth a stopped drain
+        print(f"gbfleet: labels not checked ({exc})", flush=True)
 
 
 def _release_held_items(wave: Wave, child: Child, client: Graphban | None,
@@ -3726,6 +3810,8 @@ def _merge_behind(wave: Wave, repo: Path, branch: str, base: str, items: list[st
             "each item is replayed onto it"
         )
         return
+    if _keep_green_head(wave, client, repo, branch, behind, ref, shared, items):
+        return
     refusal = (f"{behind} commit(s) behind {ref}; missed commits also change "
                f"{_shown(shared)}")
     generator, patterns = _regen_config(client)
@@ -3754,6 +3840,40 @@ def _merge_behind(wave: Wave, repo: Path, branch: str, base: str, items: list[st
         # the reviewer will read. Without it that head is known to nobody but git.
         _observe(wave, client, item_id, "trunk merge not recorded",
                  kind="merged_trunk", branch=branch, reason=note, commit=merged.sha or None)
+
+
+def _keep_green_head(wave: Wave, client: Graphban | None, repo: Path, branch: str,
+                     behind: int, ref: str, shared: list, items: list[str]) -> bool:
+    """Leave a head CI already passed where it is (GRPH-3582). True when it was kept.
+
+    A merge commit here moves the head, the `suite_green` on it is lost and every check runs
+    again. The merge is not dropped, only moved: the note is recorded on the item, and the
+    merge step reads it and updates the branch before merging (`propose.kept_green`). So a
+    head is kept only when that note landed. False, and the trunk is merged in as before,
+    for a head with no passing `suite_green`, any conflict (generated files included), or a
+    ledger that cannot be read or written.
+    """
+    if client is None or not items:
+        return False
+    item_id = items[0]
+    try:
+        head = _branch_head(repo, branch)
+        details = client.call("get_item_details", id=item_id)
+        if not head or not isinstance(details, dict) or not any(
+                propose_mod.same_commit(head, c) for c in propose_mod.green_commits(details)):
+            return False
+        if wt_mod.conflicted_paths(repo, ref, branch) != []:
+            return False
+        note = (f"{behind} behind {ref}, shares {_shown(shared)}, merges clean; "
+                f"{propose_mod.KEPT_GREEN} {head[:12]} so its suite_green stands. The merge "
+                "step updates the branch and waits for CI before merging")
+        client.post_observation(item_id=item_id, kind="merged_trunk", branch=branch,
+                                reason=note)
+    except Exception as exc:  # noqa: BLE001 — unread or unrecorded: merge as before
+        _note_once(wave, f"{branch}: green head not kept ({exc})")
+        return False
+    wave.behind_clean[branch] = note
+    return True
 
 
 def _send_back_conflicted(wave: Wave, client: Graphban | None, items: list[str],
@@ -5704,9 +5824,18 @@ def _open_pr(wave: Wave, repo: Path, branch: str, items: list[str], base: str, s
         pieces = _note_block_pieces(wave, client, repo, branch, item_id)
         if pieces:
             body = body.rstrip() + f"\n\nBlock pieces and their commits: {pieces}\n"
+    from . import pr_labels
+    tasks, read_note = pr_labels.tasks_for(client, items)
     got = propose_mod.propose(repo, branch, base, title=title, body=body,
-                              head=_branch_head(repo, branch) or "", items=items)
+                              head=_branch_head(repo, branch) or "", items=items,
+                              tasks=tasks)
+    note = "; ".join(n for n in (got.labels_note, read_note) if n)
+    if note:
+        got = replace(got, labels_note=note)
     wave.proposed[branch] = got
+    if got.labels_note:
+        # GRPH-3487: reported, never fatal. The PR is open; a person can add the labels.
+        print(f"gbfleet: {branch}: {got.url} {got.labels_note}", flush=True)
     if got.reason and not got.url:
         # Reported, never fatal: the work is committed and pushed by now, and a PR nobody
         # could open is a thing for a person to finish rather than a broken wave.
@@ -7021,6 +7150,7 @@ class Merger:
             # IS the branch.
             branch=str(item.get("branch") or ""),
             hold=lambda: self._box_hold(item),
+            keep_current=propose_mod.kept_green(item),
         )
         if not got.ok and (got.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
             # GRPH-2588: one drain notice naming the missing credential, not only a
@@ -7891,6 +8021,7 @@ def _wait_out(
     merger: "Merger | None" = None,
     base_branch: str = "",
     refill: Callable[[], bool] | None = None,
+    repo: Path | None = None,
 ) -> None:
     """Wait for children to exit on their own, stopping any that overrun or outlive their claim.
 
@@ -7922,7 +8053,7 @@ def _wait_out(
             if wave.lock is not None:
                 wave.lock.touch()
             watch_tick(wave, children, limits, client, debug=debug, persist=persist,
-                       base_branch=base_branch)
+                       base_branch=base_branch, repo=repo)
             if merger is not None:
                 merger.tick(wave)
             # A child may have exited inside that tick. Take the free slot now,
@@ -7935,6 +8066,9 @@ def _wait_out(
         # Nothing is running. Reap before the next refill, and do not watch_tick.
         if not any(child.running for child in children):
             _reap_all(wave, children, client=client, base_branch=base_branch)
+            # GRPH-3488. A finished pull request sits here, with nothing to build. Labels
+            # still follow the task; this is not `watch_tick`, which would steal the reap.
+            _keep_pr_labels(children, client, repo=repo)
         if refill is None or not refill():
             break
 

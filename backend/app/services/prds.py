@@ -128,9 +128,9 @@ def create_prd(
         note = "Initial draft."
     # A linked box takes the id from the console allocator. Unlinked, the id is minted
     # and never rewritten (GRPH-2537). `number` still renders the key.
-    from app.services import spec_ids
+    from app.services import spec_id_claims
 
-    prd_id, number, provisional = spec_ids.allocate_for_create(db, project_id)
+    prd_id, number, provisional = spec_id_claims.allocate_for_create(db, project_id)
     prd = Prd(id=prd_id, number=number, project_id=project_id, title=title, status="draft",
               version="v0.1", body=content, linked=[], created_by=created_by,
               spec_id_provisional=provisional,
@@ -3112,6 +3112,7 @@ def classify_work(db: Session, item: Item, *, force: bool = False) -> "WorkClass
     if row is None:
         row = WorkClassification(item_id=item.id, prd_id=item.prd_id)
         db.add(row)
+    was_unrelated = row.outcome == UNRELATED
     row.prd_id = item.prd_id
     row.outcome = outcome
     row.reasoning = reasoning
@@ -3124,6 +3125,11 @@ def classify_work(db: Session, item: Item, *, force: bool = False) -> "WorkClass
     row.needs_review = (outcome == UNRELATED and confidence < _UNRELATED_FLAG_MIN) or \
                        outcome == UNDECIDABLE
     db.commit()
+    if was_unrelated != (outcome == UNRELATED):
+        # GRPH-3575. A bug ruled unrelated withdraws the misses it wrote, and back.
+        from app.services import harness as harness_svc
+        harness_svc.on_bug_updated(db, item)
+        db.commit()
     db.refresh(row)
     return row
 
@@ -8495,13 +8501,18 @@ def _one_per_package(paths, among=None) -> list[str]:
     return sorted({f"{p}/__init__.py" if f"{p}/__init__.py" in files else p for p in have})
 
 
-def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
+def names_singular(table: str) -> str:
+    return table[:-1] if table.endswith("s") else table
+
+
+def _table_model_file(described: list[tuple[str, str]], table: str, edges=None) -> str:
     """The model file that defines `table`'s model, or "" when the graph cannot say.
 
     A model file whose entry names the table (`projects`) or its singular (`project`) is
-    it. Otherwise the models package's own module (`models/__init__.py`, `models.py`),
-    when there is exactly one: a model kept in a sibling module (`models/drain.py`) is one
-    whose entry says so.
+    it. When no entry names the table, the file whose `owns` edge defines the class
+    (`Knowledge` for `knowledges`, `ProjectLink` for `project_links`) is it: the class
+    name is matched case-insensitively against `_edge_symbols`. Otherwise the models
+    package's own module (`models/__init__.py`, `models.py`), when there is exactly one.
     """
     models = _one_per_package(p for p, _e in described if _is_model_path(p))
     names = {table, table[:-1] if table.endswith("s") else table}
@@ -8511,6 +8522,17 @@ def _table_model_file(described: list[tuple[str, str]], table: str) -> str:
     if len(naming) == 1:
         return naming[0]
     if naming:
+        return ""
+    # GRPH-3597. The code map's entry text is the map saying where the table is. When it
+    # does not, the file that defines the class is the `owns` edge, not that entry.
+    cls = "".join(w.capitalize() for w in names_singular(table).split("_")).lower()
+    defining = _one_per_package(
+        (file for file, name in _edge_symbols(edges)
+         if _is_model_path(file) and "." not in name and name.lower() == cls),
+        among=models)
+    if len(defining) == 1:
+        return defining[0]
+    if defining:
         return ""
     package = [p for p in models
                if p.rsplit("/", 1)[-1] == "__init__.py" or _node_stem(p) == "models"]
@@ -8727,7 +8749,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                                     "for this model file names it")
                         continue
                     tables = _migration_tables(described, low)
-                    homes = {t: _table_model_file(described, t) for t in tables}
+                    homes = {t: _table_model_file(described, t, edges) for t in tables}
                     if len(tables) == 1 and all(homes.values()):
                         # GRPH-2514. A file-only graph: no member node and no model entry
                         # names the field, but a migration's entry says which table holds
@@ -12812,9 +12834,11 @@ def _inherited_note(paths: list[str]) -> str:
 
 #: A piece's own file list: `Files: a.py, b/`, bold or bulleted too (GRPH-2268).
 _FILES_LINE = re.compile(
-    r"^(?:[-*+]\s+)?(?:\*\*|__)?Files(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.+)$", re.IGNORECASE)
-#: A path token: a directory (`a/b/`), a nested file, or a bare filename with an extension.
-_FILES_PATH = re.compile(r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$")
+    r"^(?:[-*+]\s+)?(?:\*\*|__)?Files(?:\*\*|__)?\s*:\s*(?:(?:\*\*|__)(?=\s))?\s*(.+)$", re.IGNORECASE)
+#: A path token: a directory (`a/b/`), a nested file, a bare filename with an extension, or
+#: a root dotfile (`.gitignore`, `.gbagent.toml`) (GRPH-3592).
+_FILES_PATH = re.compile(
+    r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$|^\.[A-Za-z][\w.\-]*$")
 
 
 #: A backend test module. `decompose_rules.py` is a module the section is adding;
@@ -12879,7 +12903,12 @@ def piece_files(text: str) -> list[str]:
             words = entry.strip().split()
             if not words:
                 continue
-            word = words[0].strip("`*_\"'()").rstrip(".:")
+            # The full stop can sit outside the backticks (`x.py`.), so it goes with them.
+            # A leading dot is part of the name.
+            word = words[0].lstrip("`*\"'(").rstrip("`*\"'().:")
+            # `_x_` is emphasis; the underscores of `__init__.py` are the name.
+            while len(word) > 1 and word[0] == word[-1] == "_":
+                word = word[1:-1].strip("`*\"'")
             if word and _FILES_PATH.match(word) and word not in out:
                 out.append(word)
     return out
@@ -12891,7 +12920,8 @@ _TOUCHES_LINE = re.compile(
     re.IGNORECASE)
 #: A `Touches:` entry: a path as `_FILES_PATH` reads it, or a glob over one
 #: (`backend/alembic/versions/*`).
-_TOUCHES_PATH = re.compile(r"^(?:[\w.\-*]+/)+[\w.\-*]*$|^[\w\-*][\w.\-*]*\.[\w*]+$")
+_TOUCHES_PATH = re.compile(
+    r"^(?:[\w.\-*]+/)+[\w.\-*]*$|^[\w\-*][\w.\-*]*\.[\w*]+$|^\.[A-Za-z][\w.\-*]*$")
 
 
 def section_touches(text: str) -> list[str]:

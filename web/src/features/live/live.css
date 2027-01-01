@@ -1,15 +1,255 @@
-/* Live rooms (GRPH-2937). A ticket that changed stage between two polls travels into its new
-   stage over --duration-travel. Under reduced motion the token is 0ms and the class is not
-   applied at all: travel becomes a cut. */
+/* Live rooms (GRPH-2937, GRPH-3520). A ticket that changed stage between two polls travels
+   along the walkway over --duration-travel, once, and rings when it lands. Stations animates
+   the move from the previous station to the new one along the walkway waypoints; the class
+   keeps its duration from the same token and lifts the token slightly while it moves. The
+   ring is visual only (aria-hidden): no sound and no screen-reader announcement. Under
+   reduced motion the token is 0ms, the classes are dropped and the media query stops every
+   one. */
 @keyframes liveTravel {
-  from { opacity: 0; transform: translateX(-1.5rem); }
-  to { opacity: 1; transform: none; }
+  from { opacity: 0.75; }
+  to { opacity: 1; }
 }
 
 .live-travel {
   animation: liveTravel var(--duration-travel) var(--ease-out) both;
 }
 
+@keyframes liveLandRing {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-st-in_progress) 65%, transparent); }
+  100% { box-shadow: 0 0 0 11px transparent; }
+}
+
+.live-ring {
+  display: block;
+  border-radius: inherit;
+  animation: liveLandRing 800ms var(--ease-out) var(--duration-travel) both;
+}
+
+/* Room cards (GRPH-3518): at least 380px wide, as many per row as fit, one per row on a
+   narrow window. auto-fit lets a room opened alone still span the whole row. */
+.live-rooms-grid {
+  display: grid;
+  gap: 1rem;
+  align-items: start;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+}
+
+/* Stations (GRPH-3519): a faint grid behind the seven stations, the station's moving bar,
+   and a pill's state word hidden until hover or keyboard focus (always in the DOM). */
+.live-floor-grid {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--color-line-2) 38%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--color-line-2) 38%, transparent) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+@keyframes liveStationBar {
+  0% { transform: translateX(-12px); opacity: 0.35; }
+  50% { opacity: 1; }
+  100% { transform: translateX(12px); opacity: 0.35; }
+}
+
+.live-station-bar {
+  animation: liveStationBar 1.6s ease-in-out infinite;
+}
+
+/* The walkway is a conveyor: its dashes run along the path from In toward Done. */
+@keyframes liveWalkway {
+  to { stroke-dashoffset: -8; }
+}
+
+.live-walkway {
+  animation: liveWalkway 0.9s linear infinite;
+}
+
+/* Stations are narrow at a 380px room card: tighten padding and pill type until the station
+   has room for the roomier design sizes. */
+.live-station {
+  container-type: inline-size;
+}
+
+.live-station-body {
+  padding: 0;
+}
+
+.live-pill {
+  padding-left: 2.5px;
+  padding-right: 2.5px;
+  font-size: 10px;
+  line-height: 1.25;
+}
+
+.live-pill-main {
+  column-gap: 1px;
+  row-gap: 0.125rem;
+}
+
+/* GRPH-3621. In a 76.5px station, a full cap cuts into the bounce count's text
+   box. On Linux with WenQuanYi Zen Hei Mono, the 11px-tall digit starts 2.69px
+   below the top of the 18px pill and ends 3px from the right edge. Its top
+   corner falls 0.71px outside the inner border. The 4px radius keeps the count
+   inside while leaving room for a nine-character ID on the same line. */
+@container (width < 110px) {
+  .live-pill.live-pill-bounced {
+    padding: 2px;
+    font-size: var(--text-micro);
+    letter-spacing: -0.02em;
+    border-radius: 4px;
+  }
+}
+
+@container (min-width: 110px) {
+  .live-station-body {
+    padding: 0.625rem;
+  }
+
+  .live-pill {
+    padding-left: 0.25rem;
+    padding-right: 0.25rem;
+    font-size: 12px;
+  }
+
+  /* Wide stations have room for 6px before the round end. */
+  .live-pill-bounced {
+    padding-right: 0.375rem;
+  }
+
+  .live-pill-main {
+    column-gap: 0.25rem;
+  }
+}
+
+.live-stopped,
+.live-stopped * {
+  animation: none;
+}
+
+/* PRD lanes (GRPH-3521): stages are the columns and each lane is a row of station pills.
+   The cells never let a pill spill into the neighbouring stage at a 380px room. The lanes sit
+   on the station grid; each lane has a dashed belt under its title and each stage column has
+   a faint dashed line in the gutter, so no line crosses a pill's text. */
+.live-lane {
+  border-top: 1px solid var(--color-line-2);
+}
+
+.live-lane-belt {
+  height: 2px;
+  border-top: 2px dashed var(--color-line-3);
+}
+
+.live-lane-col-line {
+  display: block;
+  width: 0;
+  height: 100%;
+  min-height: 100%;
+  border-left: 1px dashed color-mix(in srgb, var(--color-line-2) 75%, transparent);
+}
+
+.live-lane-stage {
+  container-type: inline-size;
+}
+
+.live-lane-stage .live-pill {
+  padding-left: 0.5px;
+  padding-right: 0.5px;
+  font-size: var(--text-micro);
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.live-lane-stage .live-pill-main {
+  column-gap: 1px;
+  row-gap: 0;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+/* A nowrap id's range rects are the whole glyph run, wider than the cell, so they cross
+   the next column's dashed line. text-overflow:ellipsis does not shrink those rects
+   (Chromium still reports the full run). Wrapping does: each line's rect stays in the cell.
+   The pill's title and accessible name still carry the full id. */
+.live-lane-stage [data-testid="ticket-chip-id"] {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.live-lane-stage [data-testid="agent-face"] {
+  width: 8px;
+  height: 8px;
+  flex: none;
+}
+
+.live-lane-stage [data-testid="ticket-pill-waiting"] {
+  width: 8px;
+  height: 8px;
+}
+
+.live-pill-state {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.live-pill:hover .live-pill-state,
+.live-pill:focus .live-pill-state,
+.live-pill:focus-within .live-pill-state {
+  top: -1.75rem;
+  left: 0;
+  z-index: 20;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0.125rem 0.375rem;
+  overflow: visible;
+  clip: auto;
+  border-radius: 0.375rem;
+  border: 1px solid var(--color-line-2);
+  background: var(--color-surface-3);
+  color: var(--color-fg);
+}
+
+/* Side panel height (GRPH-3619). Below lg it follows the rooms and is never taller than the
+   window: keep the old fixed rule, with alerts scrolling inside. At lg it sits beside the
+   rooms, and SidePanel sets --live-side-panel-height to the space really left below its top
+   edge. */
+.live-side-panel {
+  height: calc(100vh - 10rem);
+}
+
+@media (min-width: 64rem) {
+  .live-side-panel {
+    height: var(--live-side-panel-height, calc(100vh - 10rem));
+  }
+}
+
+/* Alert cards (GRPH-3523): the ticket an alert's "Show room" names is marked for a moment. */
+@keyframes liveTicketMark {
+  0% { box-shadow: 0 0 0 0 var(--color-accent); }
+  25% { box-shadow: 0 0 0 3px var(--color-accent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.live-ticket-marked {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  animation: liveTicketMark 2s ease-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-travel { animation: none; }
+  .live-ring { animation: none; }
+  .live-walkway { animation: none; }
+  .live-station-bar { animation: none; }
+  .live-ticket-marked { animation: none; }
 }

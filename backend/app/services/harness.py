@@ -325,7 +325,7 @@ def capabilities(item, diff_shape: dict | None = None, outcome=None) -> list[str
     tests_touched = any(_is_test_path(p) for p in (added + modified + deleted))
     if files_renamed >= 1 and not tests_touched:
         add("A3")
-    if any("alembic/versions" in p or p.endswith("models/__init__.py") or "models/__init__" in p
+    if any("alembic/versions" in p or "/models/" in f"/{p}/" or "models/__init__" in p
            for p in paths):
         add("A4")
     if net_lines is not None and net_lines < 0 and files_deleted >= 1:
@@ -3497,27 +3497,33 @@ def _on_bug_event(db: Session, bug) -> None:
 
     if not _is_bug_item(bug):
         return
-    checks = db.scalars(select(HarnessReviewCheck).where(
-        HarnessReviewCheck.project_id == bug.project_id,
-        HarnessReviewCheck.verdict == "signed_off",
-        HarnessReviewCheck.kind != "false_bounce")).all()
+    filed_at = _aware(getattr(bug, "created_at", None))
+    if filed_at is None:
+        return
+    filed_at = filed_at.astimezone(timezone.utc)
+    # One query for the checks that can match (the verdict falls in the window before the
+    # bug was filed) and their items' touchpoints: one read per check grew with every
+    # sign-off (GRPH-3575).
+    rows = db.execute(
+        select(HarnessReviewCheck, Item.touchpoints)
+        .join(Item, Item.id == HarnessReviewCheck.item_id)
+        .where(
+            HarnessReviewCheck.project_id == bug.project_id,
+            HarnessReviewCheck.verdict == "signed_off",
+            HarnessReviewCheck.kind != "false_bounce",
+            HarnessReviewCheck.verdict_at >= filed_at - timedelta(days=REVIEW_WINDOW_DAYS),
+            HarnessReviewCheck.verdict_at <= filed_at,
+            Item.id != bug.id)).all()
+    if not rows:
+        return
     classification = db.scalar(select(WorkClassification).where(
         WorkClassification.item_id == bug.id))
     unrelated = classification is not None and classification.outcome == "unrelated"
-    for check in checks:
-        item = db.get(Item, check.item_id) if check.item_id else None
-        if item is None or item.id == bug.id:
-            continue
-        if not _touch_overlap(item.touchpoints, bug.touchpoints):
-            continue
-        verdict_at = _aware(check.verdict_at)
-        filed_at = _aware(getattr(bug, "created_at", None))
-        if verdict_at is None or filed_at is None:
-            continue
-        delta = filed_at - verdict_at
-        if delta < timedelta(0) or delta > timedelta(days=REVIEW_WINDOW_DAYS):
+    for check, touchpoints in rows:
+        if not _touch_overlap(touchpoints, bug.touchpoints):
             continue
         # Withdrawal recomputes within 90 days of the verdict (criterion 30).
+        verdict_at = _aware(check.verdict_at)
         if (_now() - verdict_at) > timedelta(days=WITHDRAWAL_DAYS) and check.kind == "miss":
             continue
         check.contradicted_by = bug.id

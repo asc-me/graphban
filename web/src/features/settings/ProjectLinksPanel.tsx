@@ -67,7 +67,7 @@ function removalText(link: ProjectLinkView): string {
   if (link.consent === "requested") return "waiting";
   if (link.consent === "declined") return "declined";
   if (link.filing && link.filing !== "open") return "removed";
-  if (link.filing === "open") return "live";
+  if (link.filing === "open") return link.made_before_owners_asked ? "live — made before owners were asked" : "live";
   return "removal not recorded";
 }
 
@@ -265,6 +265,7 @@ export function ProjectLinksPanel() {
                     >
                       Accept
                     </Button>
+                    {link.consent === "requested" && (
                     <Button
                       type="button"
                       size="sm"
@@ -274,6 +275,7 @@ export function ProjectLinksPanel() {
                     >
                       Decline
                     </Button>
+                    )}
                   </div>
                 )}
                 {answer.isError && link.can_answer && (

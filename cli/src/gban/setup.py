@@ -45,6 +45,7 @@ import time
 import tomllib
 import urllib.parse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from gban import adopt, config, doctor as doctor_mod, gitignore, harness as harness_mod, machine as machine_mod
@@ -733,6 +734,61 @@ def _key_ownership(listed: list[dict] | None, key: str) -> str:
     return "unknown"
 
 
+#: A browser sign-in this close to its end date takes its keys with it soon enough to replace
+#: them now (GRPH-3587). The Settings Sessions list warns at the same distance.
+ENDING_SOON_DAYS = 14
+
+
+def _owner_session_ids(listed: list[dict] | None, key: str) -> set[str]:
+    """The sign-ins whose end stops `key`: the owner of each live session-owned row that
+    carries its prefix. A person- or org-owned key outlives every sign-in."""
+    out: set[str] = set()
+    for row in listed or []:
+        if str(row.get("prefix") or "") != key[:10] or row.get("revoked"):
+            continue
+        if row.get("owner_kind") in ("session", None):
+            sid = row.get("owner_id") or row.get("session_id")
+            if sid:
+                out.add(str(sid))
+    return out
+
+
+def _ending_sign_in(client: Client, listed: list[dict] | None, key: str,
+                    now: float | None = None) -> tuple[str, str]:
+    """Whether `key` stops soon with a sign-in that is not this one.
+
+    `("ending", date)` when another browser sign-in owns it and ends within
+    `ENDING_SOON_DAYS`, `("unknown", why)` when its sign-in cannot be read, else `("", "")`.
+    A new mint belongs to the current sign-in, so the current one is never a reason to mint.
+    """
+    owners = _owner_session_ids(listed, key)
+    if not owners:
+        return "", ""
+    try:
+        sessions = client.call("GET", "/api/auth/sessions")
+    except (Unreachable, Refused) as exc:
+        return "unknown", str(exc)
+    if not isinstance(sessions, list):
+        return "unknown", "the server did not return a list of sign-ins"
+    rows = {str(r.get("id")): r for r in sessions if isinstance(r, dict)}
+    limit = (time.time() if now is None else now) + ENDING_SOON_DAYS * 86400
+    for sid in sorted(owners):
+        row = rows.get(sid)
+        if row is None:
+            return "unknown", f"the server does not list sign-in {sid}"
+        if row.get("current") or row.get("kind") != "browser" or not row.get("ends_at"):
+            continue
+        try:
+            end = datetime.fromisoformat(str(row["ends_at"]))
+        except ValueError:
+            return "unknown", f"sign-in {sid} has an unreadable end date"
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        if end.timestamp() < limit:
+            return "ending", end.date().isoformat()
+    return "", ""
+
+
 def existing_key(path: Path, scope: str, repo: Path) -> str:
     """The key already configured here, if any. Idempotence rests on this: a second run that
     re-minted would leave a live orphan credential behind on every invocation."""
@@ -963,6 +1019,7 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     key, reused, minted_id = "", False, None
     lacked: list[str] = []
     unowned = False
+    ending = ""
     listed = _list_api_keys(client) if seen else None
     for candidate in seen:
         checks = verify(url, candidate, project)
@@ -979,10 +1036,27 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
             if _key_ownership(listed, candidate) != "owned":
                 unowned = True
                 continue
+            # GRPH-3587: a key still working today may stop with an older browser sign-in,
+            # however recently the person signed in again.
+            state, detail = _ending_sign_in(client, listed, candidate)
+            if state == "ending":
+                ending = detail
+                continue
+            if state == "unknown":
+                lines.append(_line(
+                    "config", UNKNOWN, "credential",
+                    "the configured credential is kept, but whether its sign-in ends soon "
+                    f"could not be checked: {detail}"))
             key, reused = candidate, True
             break
     if seen and not reused:
-        if lacked:
+        if ending:
+            lines.append(_line(
+                "config", UNKNOWN, "credential",
+                f"the configured credential belongs to an earlier browser sign-in that ends on "
+                f"{ending}, so a key owned by this sign-in is being minted; reload any drain "
+                "still on the old key"))
+        elif lacked:
             lines.append(_line(
                 "config", UNKNOWN, "credential",
                 f"the configured credential works but lacks {_tier_phrase(lacked)}, "

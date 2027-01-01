@@ -82,7 +82,33 @@ function SessionState({ session }: { session: Session }) {
     // Idle past the refresh lifetime — not signed out, and not active either.
     return <span data-state="expired" className="font-mono text-small text-muted">EXPIRED · IDLE</span>;
   }
+  if (session.state === "max_age") {
+    return <span data-state="max_age" className="font-mono text-small text-muted">ENDED · MAXIMUM AGE</span>;
+  }
   return <span data-state="active" className="font-mono text-small text-accent">✓ ACTIVE</span>;
+}
+
+/** A browser sign-in this close to its end date is marked for attention (GRPH-3584). */
+export const ENDING_SOON_DAYS = 14;
+
+/** The Ends cell. A browser sign-in that owns live keys says they end with it (GRPH-3498). */
+function SessionEnds({ session }: { session: Session }) {
+  if (!session.ends_at) return <>—</>;
+  const date = new Date(session.ends_at).toLocaleDateString();
+  const n = session.live_keys;
+  if (session.kind !== "browser" || session.state !== "active" || n === 0) return <>{date}</>;
+  const soon = Date.parse(session.ends_at) - Date.now() < ENDING_SOON_DAYS * 86400_000;
+  return (
+    <>
+      {n} {n === 1 ? "key ends" : "keys end"} with it on {date}
+      {soon ? (
+        <span className="mt-1 block max-w-xs text-[12px] text-danger">
+          <strong>Needs attention: ends within {ENDING_SOON_DAYS} days.</strong> Sign in again and run{" "}
+          <code className="font-mono">gban setup</code> on that machine for a new key.
+        </span>
+      ) : null}
+    </>
+  );
 }
 
 /** How many keys signing out a session revokes: every UNREVOKED key it owns, expired
@@ -174,6 +200,7 @@ export function SessionsSection() {
               <th className="pr-3">Kind</th>
               <th className="pr-3">Last active</th>
               <th className="pr-3">Live keys</th>
+              <th className="pr-3">Ends</th>
               <th className="pr-3">State</th>
               <th />
             </tr>
@@ -188,6 +215,9 @@ export function SessionsSection() {
                 <td className="pr-3 font-mono text-[12px]">{s.kind}</td>
                 <td className="pr-3 text-fg-2">{relTime(s.last_activity_at) ?? "—"}</td>
                 <td className="pr-3 font-mono text-[12px]">{s.live_keys}</td>
+                <td className="pr-3 text-fg-2" data-testid="session-ends">
+                  <SessionEnds session={s} />
+                </td>
                 <td className="pr-3"><SessionState session={s} /></td>
                 <td className="text-right">
                   <Button

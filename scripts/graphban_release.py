@@ -60,7 +60,9 @@ same `X.Y.Z` are not a major bump. The gban Homebrew formula lives in
 `release-cli.yml` does not edit that tap.
 
 The notes tag each change (GRPH-1359): `[fleet X]` / `[cli X]` when its commit moved that
-package's `version =` line, `[feature]` when its GRPH item has `kind == "feature"`. Kinds and
+package's `version =` line. The Since list is grouped by task (GRPH-3490; format in
+docs/releasing.md): a heading per PRD, then Fixes, Performance, Other changes, Security.
+Kinds, PRDs and
 the items-done rule read the ledger over MCP (`POST /api/mcp` with `X-API-Key`), not
 `GET /api/items/{id}` — that route accepts only a user JWT, so an agent key is refused there
 (GRPH-2603). Status is a lean `search_items` (id, title, status). The partial mark is a
@@ -73,13 +75,14 @@ limit covers the project and whose timeout is 60s, not from a page of 100 and no
 `get_item_details` per item. A read that times out once is retried; a read that keeps
 failing still refuses. The server is the one gban already uses: `GRAPHBAN_URL` or `url` in
 `~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
-`~/.graphban/supervisor.json` (a `gb_sk_…` key). Unreadable kinds still publish; the command
-says it could not classify features, and why. A refused key on the items-done rule does not
+`~/.graphban/supervisor.json` (a `gb_sk_…` key). Unreadable tasks still publish, as a plain
+list; the command says it could not read the tasks, and why. A refused key on the items-done rule does not
 publish, and the message says the key was refused.
 """
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import getpass
 import json
@@ -727,6 +730,51 @@ def server_kinds(ids: list[str], *, config=server_config, timeout: float = 10) -
             for item in wanted}
 
 
+def server_tasks(ids: list[str], *, config=server_config, timeout: float = 10
+                 ) -> tuple[dict[str, dict], set[str]]:
+    """({item_id: {kind, prd_id, area, security}}, prds_with_unfinished_tasks).
+
+    One `fields=full` read, as `server_kinds` makes (same timeout and cap rules). An id the
+    ledger does not contain gets an empty record: the ledger answered, the task is unknown.
+    `prds_with_unfinished_tasks` is every PRD that still has a task not `done`, so a PRD
+    absent from it is one this release completes. Raises KindsUnreadable.
+    """
+    wanted = list(dict.fromkeys(ids))
+    if not wanted:
+        return {}, set()
+    rows = _search_pages(config=config, timeout=max(float(timeout), _FULL_READ_TIMEOUT),
+                         fields="full", need=("id", "kind"))
+    by_id = {str(row.get("id") or ""): row for row in rows}
+    if _stopped_at_cap(rows) and any(item not in by_id for item in wanted):
+        raise KindsUnreadable(
+            f"search_items stopped at {_LEDGER_LIMIT} rows, so a missing id is not "
+            "known to be absent")
+    unfinished = {str(r.get("prd_id") or "") for r in rows
+                  if r.get("prd_id") and str(r.get("status") or "") != "done"}
+    facts: dict[str, dict] = {}
+    for item in wanted:
+        row = by_id.get(item)
+        facts[item] = {} if row is None else {
+            "kind": str(row.get("kind") or ""),
+            "prd_id": str(row.get("prd_id") or ""),
+            "area": str(row.get("area") or ""),
+            "security": str(row.get("severity") or "") == "security",
+        }
+    return facts, unfinished
+
+
+def server_prd_titles(prd_ids: list[str], *, config=server_config, timeout: float = 30
+                      ) -> dict[str, str]:
+    """{prd_id: title} from `get_prd`. A PRD the server does not know is left out."""
+    out: dict[str, str] = {}
+    for prd in dict.fromkeys(prd_ids):
+        got = _mcp_call("get_prd", {"prd_id": prd}, config=config, timeout=timeout,
+                        missing="absent")
+        if isinstance(got, dict) and got.get("title"):
+            out[prd] = str(got["title"])
+    return out
+
+
 def server_item_states(ids: list[str], *, config=server_config,
                        timeout: float = 10) -> dict[str, tuple[str, bool]]:
     """{item_id: (status, partial)} from two lean MCP `search_items` calls.
@@ -901,55 +949,140 @@ def release_lock(repo: pathlib.Path, mine: str, *, git_run=None) -> None:
 
 
 def tag_changes(repo: pathlib.Path, landings: list[tuple[str, str, str]], *,
-                git_run=None, kinds=server_kinds) -> tuple[list[tuple[str, str, str]], str | None]:
-    """([(pr, title, tag)], why_features_unread). tag is "" for an ordinary change.
-
-    `why` is None when every feature mark is known. Otherwise the notes carry the package
-    tags only, and `why` is what the command prints — never a silent absence of `[feature]`.
-    """
-    wanted = list(dict.fromkeys(i for _s, _p, t in landings for i in item_ids(t)))
-    known: dict[str, str] = {}
-    why: str | None = None
-    if wanted:
-        try:
-            known = kinds(wanted)
-        except KindsUnreadable as e:
-            why = str(e)
+                git_run=None) -> list[tuple[str, str, str]]:
+    """[(pr, title, tag)]. tag is the package releases a landing cut, "" for none."""
     out: list[tuple[str, str, str]] = []
     for sha, pr, title in landings:
         marks = [f"{name} {ver}" for name, ver in package_releases(repo, sha, git_run=git_run)]
-        if any(known.get(i) == "feature" for i in item_ids(title)):
-            marks.append("feature")
         out.append((pr, title, "] [".join(marks)))
-    return out, why
+    return out
 
 
-def highlights_section(changes) -> str:
-    """The `**Highlights**` block: package releases, then features. "" when there are none.
+@dataclasses.dataclass
+class TaskFacts:
+    """What the server says about the tasks a release carries, read once.
+
+    `tasks` is {item_id: {kind, prd_id, area, security}} (an empty record = unknown task),
+    `prd_titles` is {prd_id: title}, `unfinished` the PRDs with a task not yet done.
+    """
+    tasks: dict[str, dict]
+    prd_titles: dict[str, str]
+    unfinished: set[str]
+
+
+def read_task_facts(changes: list[tuple[str, str, str]], *, tasks=server_tasks,
+                    prds=server_prd_titles) -> TaskFacts:
+    """Read the tasks named in `changes`. Raises KindsUnreadable."""
+    wanted = list(dict.fromkeys(i for _p, t, _g in changes for i in item_ids(t)))
+    known, unfinished = tasks(wanted) if wanted else ({}, set())
+    prd_ids = sorted({str(f.get("prd_id")) for f in known.values() if f.get("prd_id")})
+    return TaskFacts(known, prds(prd_ids) if prd_ids else {}, set(unfinished))
+
+
+def _line(change: tuple, *extra: str) -> str:
+    pr, title = change[0], change[1]
+    tag = change[2] if len(change) > 2 else ""
+    marks = ([f"[{tag}]"] if tag else []) + [f"[{x}]" for x in extra if x]
+    head = " ".join(x for x in (f"#{pr}" if pr else "", *marks) if x)
+    return f"- {head} {title}" if head else f"- {title}"
+
+
+def prd_heading(prd: str, title: str, completes: bool) -> str:
+    verb = "completes this PRD's tasks" if completes else "adds to this PRD's tasks"
+    return f"**PRD {prd}: {title}** ({verb})"
+
+
+def highlights_section(changes, facts: TaskFacts | None = None) -> str:
+    """The `**Highlights**` block: package releases, then PRDs. "" when there are none.
 
     `* ` bullets, not `- `: the panel counts a release's changes by its `- ` lines, and a box
-    still running the previous panel would count each highlight a second time.
+    still running the previous panel would count each highlight a second time. A PRD is named
+    once however many of its pull requests are in the cut.
     """
     releases: list[str] = []
-    features: list[str] = []
     for change in changes or []:
         if len(change) < 3 or not change[2]:
             continue
         pr, title, tag = change[0], change[1], change[2]
-        ref = f"#{pr} " if pr else ""
+        ref = f"#{pr}" if pr else title
         for mark in tag.split("] ["):
-            if mark == "feature":
-                features.append(f"* Feature: {ref}{title}")
-            else:
-                name, _, ver = mark.partition(" ")
-                releases.append(f"* {name} {ver} released ({ref.strip() or title})")
-    if not releases and not features:
+            name, _, ver = mark.partition(" ")
+            releases.append(f"* {name} {ver} released ({ref})")
+    prds: list[str] = []
+    if facts is not None:
+        for prd in _prd_order(changes, facts):
+            verb = ("completes this PRD's tasks" if prd not in facts.unfinished
+                    else "adds to this PRD's tasks")
+            prds.append(f"* PRD {prd}: {facts.prd_titles.get(prd, prd)} ({verb})")
+    if not releases and not prds:
         return ""
-    return "\n".join(["**Highlights**", *releases, *features]) + "\n"
+    return "\n".join(["**Highlights**", *releases, *prds]) + "\n"
 
 
-def changes_section(previous: str | None, changes: list[tuple] | None) -> str:
-    """The "Since" list. A change is (pr, title) or (pr, title, tag); a tag follows the PR."""
+def _prd_order(changes, facts: TaskFacts) -> list[str]:
+    seen: list[str] = []
+    for change in changes or []:
+        for item in item_ids(change[1]):
+            prd = (facts.tasks.get(item) or {}).get("prd_id") or ""
+            if prd and prd not in seen:
+                seen.append(prd)
+    return seen
+
+
+def grouped_lines(changes: list[tuple], facts: TaskFacts, *, list_security: bool) -> list[str]:
+    """The Since body grouped by PRD, then Fixes, Performance, Other changes, Security.
+
+    Each task is placed by its own facts, so a pull request with several tasks appears under
+    each task's heading. Area never decides the group. A change with no task, or a task the
+    server did not know, is in Other changes: nothing is dropped and no tag is guessed.
+    """
+    prds: dict[str, list[str]] = {}
+    fixes: list[str] = []
+    perf: list[str] = []
+    other: list[str] = []
+    sec: list[str] = []
+
+    def put(bucket: list[str], line: str) -> None:
+        if line not in bucket:
+            bucket.append(line)
+
+    for change in changes:
+        ids = item_ids(change[1])
+        if not ids:
+            put(other, _line(change))
+            continue
+        for item in ids:
+            f = facts.tasks.get(item) or {}
+            kind, area = f.get("kind") or "", f.get("area") or ""
+            if f.get("security") and list_security:
+                put(sec, _line(change, area))
+            elif f.get("prd_id"):
+                put(prds.setdefault(f["prd_id"], []), _line(change, kind, area))
+            elif kind == "fix":
+                put(fixes, _line(change, area))
+            elif kind == "performance":
+                put(perf, _line(change, area))
+            else:
+                # feature, chore, untyped, or an id the server does not know
+                put(other, _line(change))
+    out: list[str] = []
+    for prd in _prd_order(changes, facts):
+        if prd in prds:
+            out += [prd_heading(prd, facts.prd_titles.get(prd, prd), prd not in facts.unfinished),
+                    *prds[prd]]
+    for name, bucket in (("Fixes", fixes), ("Performance", perf),
+                         ("Other changes", other), ("Security", sec)):
+        if bucket:
+            out += [f"**{name}**", *bucket]
+    return out
+
+
+def changes_section(previous: str | None, changes: list[tuple] | None,
+                    facts: TaskFacts | None = None, *, list_security: bool = False) -> str:
+    """The "Since" list. A change is (pr, title) or (pr, title, tag); a tag follows the PR.
+
+    With `facts` the list is grouped (`grouped_lines`); without, it is the plain list.
+    """
     if previous is None:
         return (
             "**Since last release**\n"
@@ -967,21 +1100,42 @@ def changes_section(previous: str | None, changes: list[tuple] | None) -> str:
             f"Nothing landed on first-parent between `{previous}` and this cut.\n"
         )
     lines = [f"**Since {previous}**"]
-    for change in changes:
-        pr, title = change[0], change[1]
-        tag = change[2] if len(change) > 2 else ""
-        head = " ".join(x for x in (f"#{pr}" if pr else "", f"[{tag}]" if tag else "") if x)
-        lines.append(f"- {head} {title}" if head else f"- {title}")
-    highlights = highlights_section(changes)
+    if facts is None:
+        lines += [_line(c) for c in changes]
+    else:
+        lines += grouped_lines(changes, facts, list_security=list_security)
+    highlights = highlights_section(changes, facts)
     return (highlights + "\n" if highlights else "") + "\n".join(lines) + "\n"
 
 
+def ask_security(items: list[tuple[str, str]]) -> bool | None:
+    """Ask the person publishing whether to list `items` as security fixes.
+
+    None when nobody can be asked (no terminal on both stdin and stderr). The names go to
+    that terminal only, never to a log. The prompt is written to stderr: `input(prompt)`
+    writes the prompt to stdout, and `notes` is captured with stdout redirected.
+    """
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return None
+    print("release: this release carries security fixes:", file=sys.stderr)
+    for item, title in items:
+        print(f"  {item} {title}", file=sys.stderr)
+    try:
+        print("List them under Security in the public notes? [y/N] ", end="",
+              file=sys.stderr, flush=True)
+        answer = input()
+    except EOFError:
+        return None
+    return answer.strip().lower() in ("y", "yes")
+
+
 def notes_for(version: str, sha: str, *, previous: str | None = None,
-              changes: list[tuple[str, str]] | None = None) -> str:
+              changes: list[tuple[str, str]] | None = None,
+              facts: TaskFacts | None = None, list_security: bool = False) -> str:
     return (
         f"CalVer cut of Graphban (`YYYY.MM.N`). `/health` reports this as "
         f"`version`; `git_sha` is the exact build (`{sha}`).\n\n"
-        f"{changes_section(previous, changes)}\n"
+        f"{changes_section(previous, changes, facts, list_security=list_security)}\n"
         f"**Artifact**\n"
         f"`{asset_name(version)}` is backend + Alembic, prebuilt `web/dist`, "
         f"`GIT_SHA`, no `.env`. GitHub's source zip is not this tree.\n\n"
@@ -996,7 +1150,8 @@ def notes_for(version: str, sha: str, *, previous: str | None = None,
 
 
 def collect_notes(repo: pathlib.Path, version: str, until: str, sha_short: str, *,
-                  git_run=None, kinds=server_kinds,
+                  git_run=None, tasks=server_tasks, prds=server_prd_titles,
+                  security=ask_security,
                   ) -> tuple[str, str | None, list[tuple] | None]:
     """Notes body plus the previous tag / change list used to build it.
 
@@ -1022,10 +1177,28 @@ def collect_notes(repo: pathlib.Path, version: str, until: str, sha_short: str, 
     landings = list_landings(repo, prev, until, git_run=run)
     changes: list[tuple] | None = None
     if landings is not None:
-        changes, why = tag_changes(repo, landings, git_run=run, kinds=kinds)
-        if why:
-            print(f"release: could not classify features — {why}. The notes carry no "
-                  "[feature] marks; fleet/cli releases are still tagged.", file=sys.stderr)
+        changes = tag_changes(repo, landings, git_run=run)
+        facts: TaskFacts | None = None
+        try:
+            facts = read_task_facts(changes, tasks=tasks, prds=prds)
+        except KindsUnreadable as e:
+            print(f"release: could not read the tasks — {e}. The notes are a plain list "
+                  "with no PRD groups; fleet/cli releases are still tagged.", file=sys.stderr)
+        list_security = False
+        if facts is not None:
+            marked = [(i, t) for _p, t, _g in changes for i in item_ids(t)
+                      if (facts.tasks.get(i) or {}).get("security")]
+            marked = list(dict.fromkeys(marked))
+            if marked:
+                answer = security(marked)
+                list_security = bool(answer)
+                if answer is None:
+                    print("release: security fixes were not listed as security — nobody "
+                          "was there to ask. They appear as ordinary changes.",
+                          file=sys.stderr)
+        body = notes_for(version, sha_short, previous=prev, changes=changes, facts=facts,
+                         list_security=list_security)
+        return body, prev, changes
     body = notes_for(version, sha_short, previous=prev, changes=changes)
     return body, prev, changes
 
@@ -1152,6 +1325,467 @@ def _not_beta(version: str, channel: str) -> str:
             "on Stable")
 
 
+#: GRPH-3613. The suites a release commit needs green: (label, check-run name regex, runs
+#: expected). A sharded matrix leg is one check run each, so a shard that never reported is
+#: as missing as a suite that did not run. The names are the `name:` of the jobs in ci.yml.
+#: The expected count is what that file's matrix lists; the live check reads N from the
+#: reported "(i/N)" names so a missing last shard cannot hide behind a stale constant.
+REQUIRED_SUITES: tuple[tuple[str, str, int], ...] = (
+    ("backend tests (SQLite)",
+     r"Backend tests \(SQLite\) \((?:\d+|\$\{\{ matrix\.shard \}\})/\d+\)", 3),
+    ("backend tests (Postgres)",
+     r"Backend tests \(Postgres \+ pgvector\) \((?:\d+|\$\{\{ matrix\.shard \}\})/\d+\)", 4),
+    ("web tests and build", r"Frontend tests \+ typecheck \+ build", 1),
+    ("CLI tests", r"CLI tests", 1),
+    ("fleet tests", r"Fleet supervisor tests", 1),
+    ("Windows fleet tests",
+     r"Fleet tests \(Windows\) \((?:\d+|\$\{\{ matrix\.shard \}\})/\d+\)", 3),
+    ("Windows CLI tests", r"CLI tests \(Windows\)", 1),
+)
+FULL_PASS_STAMP_DEPTH = 5
+CI_WORKFLOW = pathlib.Path(".github/workflows/ci.yml")
+#: Which `changes` filter gates each required suite. Windows jobs use the same filter as
+#: their Linux twins (`fleet` / `cli`); the globs themselves are read from ci.yml.
+SUITE_CHANGE_FILTER: dict[str, str] = {
+    "backend tests (SQLite)": "backend",
+    "backend tests (Postgres)": "backend",
+    "web tests and build": "frontend",
+    "CLI tests": "cli",
+    "fleet tests": "fleet",
+    "Windows fleet tests": "fleet",
+    "Windows CLI tests": "cli",
+}
+_SHARD_NAME = re.compile(r"\((\d+)/(\d+)\)$")
+_FILTER_KEY = re.compile(r"([A-Za-z0-9_-]+):(.*)")
+_FILTER_ITEM = re.compile(r"""- (['"])(.+?)\1\s*(?:#.*)?""")
+#: Glob syntax `_glob_re` does not translate. A filter that uses any of it is not read at
+#: all, because reading it wrong would call a changed area unchanged.
+_GLOB_UNREAD = frozenset("!{}[]()|")
+_JOB_NAME = re.compile(r"^    name: (.+)$")
+_JOB_SHARDS = re.compile(r"^\s+shard: \[([0-9, ]+)\]\s*$")
+
+
+def check_runs(sha: str, *, gh_run=None) -> list[dict]:
+    """Every check run on `sha` as {name, status, conclusion}; RuntimeError when unreadable."""
+    proc = (gh_run or gh)(["api", "--paginate",
+                           f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs?per_page=100",
+                           "--jq", "[.check_runs[] | {name, status, conclusion}]"])
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh could not read the check runs on {sha[:12]}")
+    rows: list = []
+    # --paginate prints one JSON array per page.
+    dec = json.JSONDecoder()
+    text, i = (proc.stdout or "").strip(), 0
+    while i < len(text):
+        try:
+            page, end = dec.raw_decode(text, i)
+        except ValueError:
+            raise RuntimeError(f"gh returned unreadable check runs for {sha[:12]}") from None
+        if not isinstance(page, list):
+            raise RuntimeError(f"gh returned unreadable check runs for {sha[:12]}")
+        rows += page
+        i = end
+        while i < len(text) and text[i].isspace():
+            i += 1
+    return rows
+
+
+def is_stamp_commit(repo: pathlib.Path, sha: str, *, git_run=None) -> bool:
+    """True when `sha` differs from its parent only by the version stamp `stamp()` writes."""
+    run = git_run or git
+    parent = run(repo, "rev-parse", "--verify", f"{sha}^", check=False)
+    if parent.returncode != 0 or not (parent.stdout or "").strip():
+        return False
+    base = parent.stdout.strip()
+    names = run(repo, "diff", "--name-only", base, sha, check=False)
+    if names.returncode != 0:
+        return False
+    changed = {n for n in (names.stdout or "").split() if n}
+    if not changed or changed != {p.as_posix() for p in STAMP_PATHS}:
+        return False
+    version = read_stamped_at(repo, sha, git_run=run)
+    if not version:
+        return False
+    for rel_path in STAMP_PATHS:
+        old = run(repo, "show", f"{base}:{rel_path.as_posix()}", check=False)
+        now = run(repo, "show", f"{sha}:{rel_path.as_posix()}", check=False)
+        if old.returncode != 0 or now.returncode != 0:
+            return False
+        if _text_after_stamp(rel_path, old.stdout, version) != now.stdout:
+            return False
+    return True
+
+
+def full_pass_commit(repo: pathlib.Path, sha: str, *, git_run=None) -> str:
+    """The commit whose full CI run counts for `sha`: `sha`, or what it stamps over."""
+    run = git_run or git
+    for _ in range(FULL_PASS_STAMP_DEPTH):
+        if not is_stamp_commit(repo, sha, git_run=run):
+            break
+        sha = run(repo, "rev-parse", f"{sha}^").stdout.strip()
+    return sha
+
+
+def _glob_re(pattern: str) -> re.Pattern:
+    """A picomatch-style glob as a regex: `*` stays in one segment, `**` crosses them."""
+    i, out = 0, ["^"]
+    while i < len(pattern):
+        if pattern[i:i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern[i:i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def ci_change_filters(text: str) -> dict[str, list[str]]:
+    """The `changes` job's paths-filter globs, keyed by filter name. Parsed from ci.yml
+    so a prior-pass area check cannot drift from a second list.
+
+    A filter this cannot read in full maps to an empty list: an entry that is not a quoted
+    glob, or a glob `_glob_re` does not translate. Callers refuse an empty or absent
+    filter (`filter_unreadable`); they never treat it as "nothing changed".
+    """
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip() == "filters: |"), None)
+    if start is None:
+        return {}
+    outer = len(lines[start]) - len(lines[start].lstrip(" "))
+    filters: dict[str, list[str]] = {}
+    unread: set[str] = set()
+    base: int | None = None
+    current: str | None = None
+    for line in lines[start + 1:]:
+        entry = line.strip()
+        if not entry:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= outer:
+            break
+        if entry.startswith("#"):
+            continue
+        if base is None:
+            base = indent
+        if indent <= base:
+            key = _FILTER_KEY.fullmatch(entry)
+            current = key.group(1) if key else None
+            if key:
+                filters[current] = []
+                if key.group(2).strip():  # `cli: [...]` or an anchor: not a plain list
+                    unread.add(current)
+            continue
+        if current is None:
+            continue
+        item = _FILTER_ITEM.fullmatch(entry)
+        if item and not (_GLOB_UNREAD & set(item.group(2))):
+            filters[current].append(item.group(2))
+        else:
+            unread.add(current)
+    for name in unread:
+        filters[name] = []
+    return filters
+
+
+def filter_unreadable(label: str, filters: dict[str, list[str]]) -> str | None:
+    """Why `label`'s area cannot be compared between two commits, or None when it can."""
+    area = SUITE_CHANGE_FILTER.get(label)
+    if area and filters.get(area):
+        return None
+    return (f"the {area!r} change filter could not be read from {CI_WORKFLOW.as_posix()}, "
+            "so no earlier pass can be checked")
+
+
+def ci_job_shards(text: str) -> dict[str, int]:
+    """Job `name:` -> shard count (1 when the job is not a matrix)."""
+    jobs: dict[str, int] = {}
+    name: str | None = None
+    shards = 1
+    for line in text.splitlines():
+        named = _JOB_NAME.match(line)
+        if named:
+            if name is not None:
+                jobs[name] = shards
+            name, shards = named.group(1), 1
+            continue
+        found = _JOB_SHARDS.match(line)
+        if found and name is not None:
+            shards = len([p for p in found.group(1).split(",") if p.strip()])
+    if name is not None:
+        jobs[name] = shards
+    return jobs
+
+
+def read_ci_workflow(repo: pathlib.Path, sha: str, *, git_run=None) -> str:
+    """ci.yml at `sha`, or the checkout's copy when that commit does not carry it."""
+    run = git_run or git
+    shown = run(repo, "show", f"{sha}:{CI_WORKFLOW.as_posix()}", check=False)
+    if shown.returncode == 0 and (shown.stdout or "").strip():
+        return shown.stdout
+    here = repo / CI_WORKFLOW
+    if here.is_file():
+        return here.read_text(encoding="utf-8")
+    fallback = pathlib.Path(__file__).resolve().parents[1] / CI_WORKFLOW
+    return fallback.read_text(encoding="utf-8")
+
+
+def path_in_filter(path: str, globs: list[str]) -> bool:
+    return any(_glob_re(g).match(path) for g in globs)
+
+
+def area_change(repo: pathlib.Path, older: str, newer: str, globs: list[str], *,
+                git_run=None) -> str | None:
+    """The first file in `globs` that differs between `older` and `newer`, or None.
+    No globs is not "nothing changed": it is reported as a change, so it refuses."""
+    if not globs:
+        return "(no change filter to compare with)"
+    run = git_run or git
+    diff = run(repo, "diff", "--name-only", older, newer, check=False)
+    if diff.returncode != 0:
+        return "(diff unreadable)"
+    for name in (diff.stdout or "").splitlines():
+        if name and path_in_filter(name, globs):
+            return name
+    return None
+
+
+def _suite_rows(rows: list[dict], pattern: str) -> list[dict]:
+    return [r for r in rows if re.fullmatch(pattern, r.get("name") or "")]
+
+
+def _suite_green(rows: list[dict], pattern: str) -> bool:
+    """True when every shard 1..N reported success, N read from the '(i/N)' names."""
+    mine = _suite_rows(rows, pattern)
+    if not mine:
+        return False
+    expanded = []
+    for row in mine:
+        hit = _SHARD_NAME.search(row.get("name") or "")
+        if hit:
+            expanded.append((int(hit.group(1)), int(hit.group(2)),
+                             row.get("conclusion") or row.get("status") or "unknown"))
+    if not expanded:
+        return all((r.get("conclusion") or "") == "success" for r in mine)
+    totals = {n for _i, n, _c in expanded}
+    if len(totals) != 1:
+        return False
+    n = totals.pop()
+    by_shard: dict[int, list[str]] = {}
+    for i, _n, conclusion in expanded:
+        by_shard.setdefault(i, []).append(conclusion)
+    return set(by_shard) == set(range(1, n + 1)) and all(
+        "success" in conclusions for conclusions in by_shard.values())
+
+
+def _suite_skipped(rows: list[dict], pattern: str) -> bool:
+    mine = _suite_rows(rows, pattern)
+    if not mine:
+        return False
+    results = [(r.get("conclusion") or r.get("status") or "unknown") for r in mine]
+    return all(c == "skipped" for c in results)
+
+
+def _suite_problems(rows: list[dict], prior: dict[str, list[dict]],
+                    skipped_lines: dict[str, str] | None = None) -> list[str]:
+    """What keeps `rows` from being a full pass, one line per suite. `prior` maps a suite
+    label to the rows of the named earlier pass that covers it (already validated by the
+    caller). A named pass covers a suite only when this run skipped it. `skipped_lines`
+    replaces the line for a skipped suite that nothing covers."""
+    problems: list[str] = []
+    for label, pattern, _expected in REQUIRED_SUITES:
+        mine = _suite_rows(rows, pattern)
+        results = [(r.get("conclusion") or r.get("status") or "unknown") for r in mine]
+        if _suite_green(rows, pattern):
+            continue
+        failed = [c for c in results if c not in ("success", "skipped")]
+        if failed:
+            problems.append(f"{label}: {', '.join(sorted(set(failed)))}")
+            continue
+        skipped = _suite_skipped(rows, pattern)
+        if skipped and label in prior and _suite_green(prior[label], pattern):
+            continue
+        if skipped:
+            problems.append((skipped_lines or {}).get(label)
+                            or f"{label}: skipped, and no earlier pass is named for it")
+            continue
+        expanded = [_SHARD_NAME.search(r.get("name") or "") for r in mine]
+        shards = [m for m in expanded if m]
+        if shards:
+            n = max(int(m.group(2)) for m in shards)
+            seen = {int(m.group(1)) for m in shards}
+            problems.append(f"{label}: only {len(seen)} of {n} shards reported")
+        elif mine and all(c == "success" for c in results):
+            problems.append(f"{label}: only {len(mine)} of the reported shards succeeded")
+        else:
+            problems.append(f"{label}: did not run")
+    return problems
+
+
+def _resolve_commit(repo: pathlib.Path, named: str, *, git_run=None) -> str | None:
+    run = git_run or git
+    got = run(repo, "rev-parse", "--verify", f"{named}^{{commit}}", check=False)
+    if got.returncode != 0 or not (got.stdout or "").strip():
+        return None
+    return got.stdout.strip()
+
+
+def _is_ancestor(repo: pathlib.Path, older: str, newer: str, *, git_run=None) -> bool:
+    run = git_run or git
+    if older == newer:
+        return False
+    got = run(repo, "merge-base", "--is-ancestor", older, newer, check=False)
+    return got.returncode == 0
+
+
+def prior_pass_refusal(repo: pathlib.Path, counted: str, label: str, named: str, *,
+                       rows: list[dict], filters: dict[str, list[str]],
+                       git_run=None) -> str | None:
+    """Why `named` cannot cover `label` on `counted`, or None when it may."""
+    pattern = next(p for lab, p, _n in REQUIRED_SUITES if lab == label)
+    if not _suite_skipped(rows, pattern):
+        if _suite_green(rows, pattern):
+            return None
+        return (f"{label}: named pass {named[:12]} refused because the suite did not "
+                "run as skipped")
+    resolved = _resolve_commit(repo, named, git_run=git_run)
+    if resolved is None:
+        return f"{label}: named pass {named!r} is not a commit in this repository"
+    if not _is_ancestor(repo, resolved, counted, git_run=git_run):
+        return (f"{label}: named pass {resolved[:12]} is not an ancestor of "
+                f"{counted[:12]}")
+    unreadable = filter_unreadable(label, filters)
+    if unreadable:
+        return f"{label}: named pass {resolved[:12]} refused because {unreadable}"
+    globs = filters[SUITE_CHANGE_FILTER[label]]
+    changed = area_change(repo, resolved, counted, globs, git_run=git_run)
+    if changed:
+        return (f"{label}: named pass {resolved[:12]} is not usable: {changed} changed")
+    return None
+
+
+def newest_prior_pass(repo: pathlib.Path, counted: str, label: str, *,
+                      filters: dict[str, list[str]], git_run=None, gh_run=None) -> str | None:
+    """The newest ancestor of `counted` that qualifies as a prior pass for `label`.
+    None when the suite's change filter cannot be read: nothing can qualify then."""
+    run = git_run or git
+    pattern = next(p for lab, p, _n in REQUIRED_SUITES if lab == label)
+    if filter_unreadable(label, filters):
+        return None
+    globs = filters[SUITE_CHANGE_FILTER[label]]
+    listed = run(repo, "rev-list", "--first-parent", counted, check=False)
+    if listed.returncode != 0:
+        return None
+    for sha in (listed.stdout or "").split()[1:]:
+        if area_change(repo, sha, counted, globs, git_run=run):
+            return None
+        try:
+            prior_rows = check_runs(sha, gh_run=gh_run)
+        except RuntimeError:
+            continue
+        if _suite_green(prior_rows, pattern):
+            return sha
+    return None
+
+
+def check_full_pass(repo: pathlib.Path, sha: str, *, prior_passes: dict[str, str] | None = None,
+                    git_run=None, gh_run=None) -> tuple[str, list[str]]:
+    """(the commit whose run counts, what is missing). Nothing missing is a full pass.
+
+    `prior_passes` names an earlier commit per suite label: a suite skipped here (nothing
+    changed) counts only when that commit is an ancestor, nothing in the suite's area
+    changed, and that commit's run of it was green.
+    """
+    counted = full_pass_commit(repo, sha, git_run=git_run)
+    rows = check_runs(counted, gh_run=gh_run)
+    workflow = read_ci_workflow(repo, counted, git_run=git_run)
+    filters = ci_change_filters(workflow)
+    patterns = {label: pattern for label, pattern, _n in REQUIRED_SUITES}
+    prior: dict[str, list[dict]] = {}
+    refused: dict[str, str] = {}
+    for label, prior_sha in (prior_passes or {}).items():
+        if _suite_green(rows, patterns[label]):
+            continue
+        why = prior_pass_refusal(repo, counted, label, prior_sha, rows=rows,
+                                 filters=filters, git_run=git_run)
+        if why:
+            refused[label] = why
+            continue
+        resolved = _resolve_commit(repo, prior_sha, git_run=git_run) or prior_sha
+        named_rows = check_runs(resolved, gh_run=gh_run)
+        if _suite_green(named_rows, patterns[label]):
+            prior[label] = named_rows
+        else:
+            refused[label] = (f"{label}: named pass {resolved[:12]} did not pass "
+                              "this suite in full")
+    # One line per skipped suite nothing covers: why, and the pass to name if one exists.
+    skipped_lines: dict[str, str] = {}
+    for label, pattern, _n in REQUIRED_SUITES:
+        if label in prior or not _suite_skipped(rows, pattern):
+            continue
+        said = refused.get(label) or f"{label}: skipped"
+        unreadable = filter_unreadable(label, filters)
+        if unreadable:
+            skipped_lines[label] = said if label in refused else f"{said}, and {unreadable}"
+            continue
+        found = newest_prior_pass(repo, counted, label, filters=filters,
+                                  git_run=git_run, gh_run=gh_run)
+        if found:
+            skipped_lines[label] = f"{said}, try --prior-pass '{label}={found}'"
+        else:
+            skipped_lines[label] = f"{said}, and no earlier commit qualifies as a prior pass"
+    problems = [why for label, why in refused.items() if label not in skipped_lines]
+    problems += _suite_problems(rows, prior, skipped_lines)
+    gate = [r for r in rows if (r.get("name") or "").lower() == CI_CHECK_NAME.lower()]
+    if not gate or gate[0].get("conclusion") != "success":
+        problems.append(f"the {CI_CHECK_NAME!r} gate is not green")
+    return counted, problems
+
+
+def prior_pass_note(prior_passes: dict[str, str]) -> str:
+    lines = ["Full CI pass relied on earlier runs:"]
+    for label, sha in sorted(prior_passes.items()):
+        lines.append(f"- {label}={sha}")
+    return "\n".join(lines)
+
+
+def parse_prior_passes(raw: list[str]) -> dict[str, str]:
+    """`--prior-pass 'CLI tests=<sha>'` entries; ValueError names a bad one. A label that is
+    not a required suite is refused, so a typo cannot silently excuse nothing."""
+    known = {label for label, _p, _n in REQUIRED_SUITES}
+    out: dict[str, str] = {}
+    for item in raw or []:
+        label, _, named = item.rpartition("=")
+        if label not in known or not named.strip():
+            raise ValueError(f"--prior-pass {item!r}: want '<suite>=<commit>', suite one of "
+                             + ", ".join(sorted(known)))
+        out[label] = named.strip()
+    return out
+
+
+def release_body(version: str, *, gh_run) -> str | None:
+    """The notes GitHub holds for release `version`. None when gh cannot say; an empty
+    string is a release that has no notes."""
+    view = gh_run(["release", "view", version, "--json", "body"])
+    data = _gh_json(view) if view.returncode == 0 else None
+    if not isinstance(data, dict) or not isinstance(data.get("body"), str):
+        return None
+    return data["body"]
+
+
+def override_note(by: str, reason: str) -> str:
+    return f"Full CI pass overridden by {by.strip()}: {reason.strip()}"
+
+
 def cmd_next(repo: pathlib.Path, *, today: dt.date, git_run=None) -> int:
     current = read_stamped(repo)
     nxt = next_calver(current, today, existing_tags(repo, git_run=git_run))
@@ -1211,12 +1845,135 @@ def cmd_notes(repo: pathlib.Path, version: str | None, *,
     return 0
 
 
+def release_tag_family(version: str) -> str | None:
+    """`box`, `fleet`, or `cli` for a Graphban release tag. None: not one of those."""
+    raw = (version or "").strip()
+    if parse_box_version(raw) is not None:
+        return "box"
+    parsed = parse_package_tag(raw)
+    return parsed[0] if parsed else None
+
+
+def previous_release_tag(repo: pathlib.Path, version: str, *, git_run=None) -> str | None:
+    """Highest tag of the same family strictly before `version`. None: first of that family.
+
+    A fleet or CLI tag is not a box version, so `previous_tag` would see no predecessor
+    and the range would become the whole history (GRPH-3489). Unknown families raise
+    rather than sending every commit.
+    """
+    family = release_tag_family(version)
+    if family is None:
+        raise RuntimeError(
+            f"{version} is not a box, fleet or CLI release tag — not recording")
+    if family == "box":
+        run = git_run or git
+        return previous_tag(version, existing_tags(
+            repo, git_run=run, include_patches=named_patch(version)))
+    return previous_package_tag(repo, version, git_run=git_run)
+
+
+def release_commits(repo: pathlib.Path, version: str, sha: str, *, git_run=None) -> list[str]:
+    """The commit ids in this release: everything reachable from `sha` that the previous
+    tag of the same family does not reach (all of it for the first). Raises RuntimeError
+    when git cannot say, or when `version` is not a box, fleet or CLI tag."""
+    run = git_run or git
+    prev = previous_release_tag(repo, version, git_run=run)
+    spec = sha if prev is None else f"refs/tags/{prev}..{sha}"
+    got = run(repo, "rev-list", spec, check=False)
+    if got.returncode != 0:
+        raise RuntimeError(f"git rev-list {spec} failed: {(got.stderr or got.stdout).strip()}")
+    return [c.strip() for c in (got.stdout or "").splitlines() if c.strip()]
+
+
+def record_release_call(version: str, sha: str, commits: list[str], *, published_at: str,
+                        config=server_config, timeout: float = 30) -> str | None:
+    """Tell Graphban this release is published (GRPH-3489).
+
+    `POST /api/projects/{project}/releases` with the agent key. Returns None when recorded,
+    else a one-line reason. Never raises: a release that is published stays published.
+    """
+    try:
+        url, key = config()
+        project = _gban_project()
+        if not url:
+            return "no Graphban URL (set GRAPHBAN_URL or `gban login`)"
+        if not key:
+            return no_key_reason()
+        if not project:
+            return "no project (set GRAPHBAN_PROJECT or `gban setup`)"
+        base = url[:-4] if url.endswith("/api") else url
+        body = json.dumps({"version": version, "tag": version, "commit": sha,
+                           "published_at": published_at, "commits": commits}).encode()
+        req = urllib.request.Request(
+            f"{base}/api/projects/{project}/releases", data=body, method="POST",
+            headers={"X-API-Key": key, "Content-Type": "application/json",
+                     "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout):
+            return None
+    except urllib.error.HTTPError as e:
+        return f"Graphban answered HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001 - recording must never fail the publish
+        return str(e)[:200] or type(e).__name__
+
+
+def record_published(repo: pathlib.Path, version: str, sha: str, *, git_run=None,
+                     record=None, now=None) -> None:
+    """Record a release that has just been published; say so, and how to rerun, if it fails."""
+    published_at = (now or (lambda: dt.datetime.now(dt.timezone.utc)))().isoformat()
+    try:
+        commits = release_commits(repo, version, sha, git_run=git_run)
+        why = (record or record_release_call)(version, sha, commits, published_at=published_at)
+    except Exception as e:  # noqa: BLE001
+        why = str(e)
+    if why is None:
+        print(f"recorded {version} with Graphban")
+        return
+    print(f"WARNING: {version} is published, but Graphban did not record it: {why}",
+          file=sys.stderr)
+    print(f"  record it later: python3 scripts/graphban_release.py record {version}",
+          file=sys.stderr)
+
+
+def record_step(tag: str) -> str:
+    """The manual Graphban record after a fleet or CLI tag is published."""
+    return (f"Record it with Graphban (manual — the PyPI workflow has no Graphban key): "
+            f"python3 scripts/graphban_release.py record {tag}")
+
+
+def cmd_record(repo: pathlib.Path, version: str, *, git_run=None, record=None) -> int:
+    """Record an already published release (the rerun of a failed record)."""
+    run = git_run or git
+    if release_tag_family(version) is None:
+        return _fail(f"{version} is not a box, fleet or CLI release tag — not recording")
+    got = run(repo, "rev-parse", "--verify", f"refs/tags/{version}^{{commit}}", check=False)
+    if got.returncode != 0:
+        return _fail(f"no tag {version} here — git fetch --tags, then rerun")
+    sha = got.stdout.strip()
+    when = run(repo, "log", "-1", "--format=%cI", sha, check=False)
+    published = (when.stdout or "").strip() or dt.datetime.now(dt.timezone.utc).isoformat()
+    try:
+        commits = release_commits(repo, version, sha, git_run=run)
+    except RuntimeError as e:
+        return _fail(str(e))
+    why = (record or record_release_call)(version, sha, commits, published_at=published)
+    if why:
+        return _fail(f"Graphban did not record {version}: {why}")
+    print(f"recorded {version} with Graphban")
+    return 0
+
+
 def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 ref: str, out: pathlib.Path, fetch: bool, api_only: bool,
                 dry_run: bool, git_run=None, pack=pack_release, gh_run=gh,
                 scan=scan_release_tree, items=server_item_states,
-                lock_now=time.time) -> int:
-    """Tag + pack + GitHub Release. Does not merge and does not apply."""
+                lock_now=time.time, record=None, full_pass=None,
+                prior_passes: dict[str, str] | None = None,
+                override_reason: str = "", override_by: str = "") -> int:
+    """Tag + pack + GitHub Release. Does not merge and does not apply.
+
+    `full_pass` is the GRPH-3613 check (`check_full_pass`); `main` always passes it. None
+    skips it, for callers that test the other rules.
+    """
     run = git_run or git
     if fetch:
         branch = ref.split("/", 1)[1] if ref.startswith("origin/") else "main"
@@ -1278,7 +2035,9 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
         return _publish_ruled(repo, version, ref=ref, sha=sha, short=short, want=want,
                               tarball=tarball, out=out, existing=existing, rules=rules,
                               where=where, api_only=api_only, dry_run=dry_run, run=run,
-                              pack=pack, gh_run=gh_run, scan=scan, items=items)
+                              pack=pack, gh_run=gh_run, scan=scan, items=items,
+                              record=record, full_pass=full_pass, prior_passes=prior_passes,
+                              override_reason=override_reason, override_by=override_by)
     finally:
         if mine:
             release_lock(repo, mine, git_run=run)
@@ -1287,7 +2046,9 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
 def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, short: str,
                    want: str, tarball: pathlib.Path, out: pathlib.Path, existing,
                    rules: dict[str, bool], where: str, api_only: bool, dry_run: bool,
-                   run, pack, gh_run, scan, items) -> int:
+                   run, pack, gh_run, scan, items, record=None, full_pass=None,
+                   prior_passes: dict[str, str] | None = None,
+                   override_reason: str = "", override_by: str = "") -> int:
     """`cmd_publish` under the release lock: the remaining rules, then pack and release.
 
     The tag check runs here, not before the lock, so two sessions cannot both see the tag
@@ -1351,7 +2112,39 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
         if channel != "beta":
             return _fail(_not_beta(version, channel))
 
+    # GRPH-3613: before notes, pack and `gh release create`, so a refusal leaves nothing.
+    override_line = ""
+    if full_pass is not None:
+        if bool(override_reason.strip()) != bool(override_by.strip()):
+            return _fail("a full-pass override needs both --override-by (a person) and "
+                         "--override-reason")
+        try:
+            counted, missing = full_pass(repo, sha, prior_passes=prior_passes,
+                                         git_run=run, gh_run=gh_run)
+        except RuntimeError as e:
+            missing, counted = [f"could not read CI ({e})"], sha
+        if not missing:
+            via = "" if counted == sha else f" (the version stamp over {counted[:12]})"
+            print(f"full CI pass: {short}{via}")
+            for label, named in sorted((prior_passes or {}).items()):
+                print(f"  prior pass: {label}={named}")
+        elif override_reason.strip():
+            override_line = override_note(override_by, override_reason)
+            print(f"full CI pass: missing — {'; '.join(missing)}")
+            print(override_line)
+        else:
+            outcome = "publish would refuse" if dry_run else "not publishing"
+            return _fail(f"{short} has no full CI pass on {counted[:12]}: "
+                         + "; ".join(missing)
+                         + f" — {outcome}. Name an earlier pass for a skipped suite with "
+                         "--prior-pass '<suite>=<commit>', or an owner may pass "
+                         "--override-by <name> --override-reason <why>")
+
     notes, _prev, _changes = collect_notes(repo, version, sha, short, git_run=run)
+    if prior_passes and full_pass is not None and not override_line:
+        notes = notes.rstrip() + "\n\n" + prior_pass_note(prior_passes) + "\n"
+    if override_line:
+        notes = notes.rstrip() + "\n\n" + override_line + "\n"
 
     if dry_run:
         print(f"would pack {ref} ({short}) as {want}")
@@ -1364,6 +2157,24 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
         print()
         print(notes.rstrip())
         return 0
+
+    # Lines to add to the notes of a release that already exists. Its notes are read
+    # before anything is uploaded: `gh release edit --notes` replaces the whole body, so
+    # an unread body would be erased by the one new line.
+    extra = []
+    if prior_passes and full_pass is not None and not override_line:
+        extra.append(prior_pass_note(prior_passes))
+    if override_line:
+        extra.append(override_line)
+    current = ""
+    if isinstance(existing, dict) and extra:
+        read = release_body(version, gh_run=gh_run)
+        if read is None:
+            return _fail(f"could not read the current notes of release {version} "
+                         "(`gh release view --json body` failed or returned no body). "
+                         "Adding the full-pass line would replace them, so nothing was "
+                         "uploaded or edited — rerun when gh can read the release")
+        current = read
 
     out.mkdir(parents=True, exist_ok=True)
     rc = pack(sha, out, api_only=api_only)
@@ -1380,6 +2191,15 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
             return _fail("gh release upload failed: "
                          + (up.stderr or up.stdout).strip())
         print(f"uploaded {want} onto existing {version}")
+        appended = current.rstrip()
+        for line in extra:
+            if line not in current:
+                appended = (appended + "\n\n" + line).strip()
+        if appended != current.rstrip():
+            edit = gh_run(["release", "edit", version, "--notes", appended + "\n"])
+            if edit.returncode != 0:
+                return _fail("gh release edit failed (the full-pass line was not "
+                             "recorded): " + (edit.stderr or edit.stdout).strip())
     else:
         created = gh_run([
             "release", "create", version, str(tarball),
@@ -1394,6 +2214,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
                          + (created.stderr or created.stdout).strip())
         print(f"published {version} at {short} as a Beta pre-release")
 
+    # Published from here: a record that fails must not undo or fail it (GRPH-3489).
+    record_published(repo, version, sha, git_run=run, record=record)
     check = gh_run(["release", "view", version,
                     "--json", "tagName,assets,isDraft,isPrerelease"])
     body = _gh_json(check) if check.returncode == 0 else None
@@ -2150,7 +2972,8 @@ def tag_step(version: str) -> str:
             f"head commit), not the merge commit: git tag fleet-v{version} <bump-head-sha> "
             f"&& git push origin fleet-v{version}. The merge commit also carries whatever "
             f"backend change merged after the CalVer stamp, which check-fleet-tag refuses; "
-            f"the bump head is what passed review.{promo}")
+            f"the bump head is what passed review.{promo} "
+            f"{record_step(f'fleet-v{version}')}")
 
 
 def cmd_fleet_bump(repo: pathlib.Path, version: str, *, ref: str, git_run=None) -> int:
@@ -2209,6 +3032,7 @@ def cmd_cli_bump(repo: pathlib.Path, version: str) -> int:
     print()
     print(f"Commit, open a PR, merge to main, then: git tag cli-v{version} && "
           f"git push origin cli-v{version}")
+    print(record_step(f"cli-v{version}"))
     return 0
 
 
@@ -3826,6 +4650,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("next", help="print the next YYYY.MM.N")
 
+    p_record = sub.add_parser(
+        "record", help="record a published box, fleet or CLI release with Graphban")
+    p_record.add_argument("version")
+
     p_patch = sub.add_parser(
         "patch",
         help="next patch of origin/stable: box YYYY.MM.N.P, or fleet/cli X.Y.Z.postN")
@@ -3923,6 +4751,13 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("--api-only", action="store_true",
                        help="pass through to the packer (tests / API-only cut)")
     p_pub.add_argument("--dry-run", action="store_true")
+    p_pub.add_argument("--prior-pass", action="append", default=[], metavar="SUITE=COMMIT",
+                       help="a suite skipped on this commit counts only with the earlier "
+                            "commit whose green run of it is named here")
+    p_pub.add_argument("--override-by", default="",
+                       help="the person overriding a missing full CI pass")
+    p_pub.add_argument("--override-reason", default="",
+                       help="why; recorded in the release notes")
 
     p_promote = sub.add_parser(
         "promote",
@@ -3976,12 +4811,18 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_v1_ready(repo, ref=args.ref, fetch=not args.no_fetch, now=time.time(),
                             named_logs=args.drain_log or None, line=args.line,
                             project=args.project)
+    if args.cmd == "record":
+        return cmd_record(repo, args.version)
     if args.cmd == "notes":
         return cmd_notes(
             repo, args.version or None,
             ref=args.ref, fetch=not args.no_fetch,
         )
     if args.cmd == "publish":
+        try:
+            prior = parse_prior_passes(args.prior_pass)
+        except ValueError as e:
+            return _fail(str(e))
         return cmd_publish(
             repo, args.version or None,
             ref=args.ref,
@@ -3989,6 +4830,10 @@ def main(argv: list[str] | None = None) -> int:
             fetch=not args.no_fetch,
             api_only=args.api_only,
             dry_run=args.dry_run,
+            full_pass=check_full_pass,
+            prior_passes=prior,
+            override_reason=args.override_reason,
+            override_by=args.override_by,
         )
     if args.cmd == "promote":
         return cmd_promote_many(repo, args.version, override=args.override,

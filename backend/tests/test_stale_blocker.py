@@ -492,3 +492,98 @@ def test_a_blocker_that_would_close_a_cycle_adds_no_link(client, auth):
         db.refresh(a)
         assert b.key in a.blocker
         assert _dep(db, a, b) is None
+
+
+# ---- blocked on dependency links alone (GRPH-3552) ---------------------------------------
+
+
+def _blocked_on(db, project, *deps, reasons=("see also", ""), **fields):
+    """A `blocked` row with no blocker text, held by hand-made dependency links."""
+    waiting = _item(db, project, "links only", status="blocked", **fields)
+    from app.services import links as links_svc
+    for dep, reason in zip(deps, reasons):
+        links_svc.create_link(
+            db, a=waiting.id, b=dep.id, type_="dependency",
+            project_id=project, reason=reason)
+    return waiting
+
+
+def test_an_empty_blocker_releases_when_the_last_dependency_lands(client, auth):
+    project = _project(client, auth, "Stall 3552")
+    with SessionLocal() as db:
+        first = _item(db, project, "first")
+        second = _item(db, project, "second")
+        waiting = _blocked_on(db, project, first, second)
+        attest.complete(db, first.id)
+        db.refresh(waiting)
+        assert waiting.status == "blocked"
+        attest.complete(db, second.id)
+        db.refresh(waiting)
+        assert waiting.status == "next"
+        assert any(
+            e.get("detail") == f"unblocked: every dependency done ({first.key}, {second.key})"
+            for e in (waiting.evidence or [])
+        )
+
+
+def test_an_empty_blocker_waits_for_an_open_pr_to_land(client, auth):
+    project = _project(client, auth, "Stall 3552 pr")
+    with SessionLocal() as db:
+        dep = _open_pr(db, project, "open pr")
+        other = _item(db, project, "no pr")
+        waiting = _blocked_on(db, project, dep, other)
+        fleet_svc.sign_off(db, item_id=dep.id, agent_id="reviewer-1", commit=HEAD)
+        attest.complete(db, other.id)
+        db.refresh(waiting)
+        assert waiting.status == "blocked"
+        items_svc.update_item(db, dep.id, evidence=[{
+            "kind": "url", "url": PR_URL, "commit": MERGE,
+            "detail": f"merged by gbfleet: squash of #2574 landed as {MERGE[:12]}"}])
+        db.refresh(waiting)
+        assert waiting.status == "next"
+
+
+@pytest.mark.parametrize("kind", ["superseded", "duplicate"])
+def test_an_empty_blocker_stays_when_a_dependency_closed_without_delivering(
+        client, auth, kind):
+    project = _project(client, auth, f"Stall 3552 {kind}")
+    with SessionLocal() as db:
+        closed = _item(db, project, "closed")
+        replacement = _item(db, project, "replacement")
+        attest.complete(db, replacement.id)
+        other = _item(db, project, "delivered")
+        waiting = _blocked_on(db, project, closed, other)
+        items_svc.resolve_item(
+            db, closed.id, kind=kind, of=replacement.key, reason="replaced", actor="owner")
+        attest.complete(db, other.id)
+        db.refresh(closed)
+        db.refresh(waiting)
+        assert closed.status == "done"
+        assert waiting.status == "blocked"
+
+
+def test_an_empty_blocker_with_no_dependency_link_stays(client, auth):
+    """Only a mention or a link reaches the release, so call it directly."""
+    project = _project(client, auth, "Stall 3552 none")
+    with SessionLocal() as db:
+        waiting = _item(db, project, "nothing linked", status="blocked")
+        assert items_svc.release_dependency_only_block(db, waiting) is False
+        assert waiting.status == "blocked"
+
+
+@pytest.mark.parametrize("fields", [
+    {"tags": ["wait:decision"]},
+    {"blocker": "needs a person to approve it"},
+    {"blocker": "planner decision: which option"},
+])
+def test_links_do_not_release_a_typed_wait_or_a_named_person(client, auth, fields):
+    project = _project(client, auth, "Stall 3552 human")
+    with SessionLocal() as db:
+        dep = _item(db, project, "dep")
+        waiting = _blocked_on(db, project, dep, tags=fields.get("tags"))
+        if "blocker" in fields:
+            waiting.blocker = fields["blocker"]
+            db.commit()
+        attest.complete(db, dep.id)
+        db.refresh(waiting)
+        assert waiting.status == "blocked"

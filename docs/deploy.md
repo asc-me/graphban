@@ -91,6 +91,22 @@ the backend image against a disposable Postgres. Measured 2026-12-31 (3,500 tick
 600-760 MB and two were replaced (17 requests lost); with `app.serve` capping arenas at 2 they
 levelled off at 380-450 MB and none was.
 
+Capping arenas does not make glibc give back what it freed. A large board read allocates
+hundreds of MB and frees nearly all of it, so each worker also calls `malloc_trim` every 10
+seconds (GRPH-3627). Measured 2027-01-01 with `--items 9000 --workers 2 --concurrency 4
+--board-reads 6 --duration 150` (9,000 tickets):
+
+| per worker | without the trim | with it |
+| --- | --- | --- |
+| peak | 806 and 961 MB | 692 and 917 MB |
+| after the load ends | 730 and 939 MB | 347 and 376 MB |
+
+Without it the 939 MB worker had 69 MB in use and 578 MB free but not returned; one
+`malloc_trim` left it at 379 MB. No request was lost and no worker replaced in either run.
+
+Plan for about **350-400 MB per worker at rest**, and up to about 900 MB for the moment a
+worker is answering whole-board reads of that size. The trim does not lower that peak.
+
 ### Rate limits and `TRUSTED_HOPS` (GRPH-439, GRPH-553)
 
 The compose stack puts **Caddy in front of uvicorn** — the same topology as the hosted

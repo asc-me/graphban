@@ -41,6 +41,12 @@ class Settings(BaseSettings):
         return v
 
     jwt_secret: str = DEFAULT_JWT_SECRET
+    # The address the compose file publishes the ports on, passed to the API because a
+    # container cannot see how its ports are published. A loopback address (127.0.0.1 or ::1;
+    # compose cannot publish on a name such as localhost) means only this machine reaches the server; anything else, or unset, means
+    # others can. It is the operator's statement: a proxy on this machine can still expose a
+    # loopback server (GRPH-3499).
+    bind_address: str = ""
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 30
     refresh_token_days: int = 14
@@ -56,6 +62,25 @@ class Settings(BaseSettings):
         if v not in (12, 24):
             raise ValueError("AGENT_KEY_IDLE_HOURS accepts 12 or 24")
         return v
+
+    # A browser sign-in ends this many days after it started, however active it is
+    # (GRPH-P167). Checked at refresh, so an access token already issued works up to
+    # `access_token_minutes` more. `gban` sign-ins are not on it.
+    browser_session_max_days: int = 90
+
+    @field_validator("browser_session_max_days", mode="before")
+    @classmethod
+    def _browser_session_max_days(cls, v):
+        msg = "BROWSER_SESSION_MAX_DAYS accepts a whole number of days from 1 to 365"
+        try:
+            if isinstance(v, bool) or (isinstance(v, float) and v != int(v)):
+                raise ValueError
+            n = v if isinstance(v, int) else int(str(v).strip())
+        except (ValueError, TypeError):
+            raise ValueError(msg) from None
+        if not 1 <= n <= 365:
+            raise ValueError(msg)
+        return n
 
     # How long after a PR is linked an item must wait before it can be completed
     # (GRPH-567, PRD-26 §PR cooldown). Long enough that CI has had time to run, so an
@@ -585,6 +610,13 @@ class Settings(BaseSettings):
         """The secret without the spaces or quotes an env file can leave around it. For the
         checks only: tokens are still signed with `jwt_secret` exactly as given."""
         return self.jwt_secret.strip().strip("\"'").strip()
+
+    @property
+    def reachable_from_other_machines(self) -> bool:
+        """False only when the operator says the server is published on a loopback address.
+        Unset, `0.0.0.0` or any network address counts as reachable (GRPH-3499)."""
+        value = self.bind_address.strip().strip("\"'").strip().strip("[]").lower()
+        return value not in ("127.0.0.1", "::1")
 
     @property
     def jwt_secret_is_published(self) -> bool:

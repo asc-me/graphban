@@ -226,6 +226,11 @@ class Project(Base):
     # what it holds hashes differently. Empty = never reported, which the console reads as
     # unavailable, so the first protocol 2 sync always reports.
     spec_held_digest: Mapped[str] = mapped_column(String, default="", server_default="")
+    # GRPH-P168 "The rule": does a review need a different API key than the build? `advise`
+    # (default, and every existing project) refuses nothing that was accepted before; `enforce`
+    # refuses a reviewer on the same key (or its renewed form) as any author of the item.
+    review_key_rule: Mapped[str] = mapped_column(
+        String, default="advise", server_default="advise", nullable=False)
     # The arbiter (GRPH-P153 "Starting the arbiter", GRPH-3110): may a `ruling-wanted` watcher
     # start an agent that recommends an answer to a question already handed to a person? Off
     # until a signed-in project owner or admin turns it on; an API key cannot
@@ -875,6 +880,11 @@ class Item(Base):
     #: "not a feature": rows that predate the column stay empty, because guessing would put a
     #: confident wrong answer in the release notes. Values: `services/items.py:KINDS`.
     kind: Mapped[str] = mapped_column(String, default="", server_default="")
+    #: True on a task that was past `backlog` when the "type before `next`" rule shipped
+    #: (GRPH-3485, migration `0365`): it may be in `next` with no type. Never set on a task
+    #: filed after that, so a new task with no type is held to the rule from `blocked` too.
+    kind_exempt: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
     effort: Mapped[int] = mapped_column(Integer, default=0)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     blocker: Mapped[str] = mapped_column(String, default="")
@@ -952,6 +962,11 @@ class Item(Base):
     # standard). NULL when the reviewer named none, and NULL stays unknown: the review gate rows
     # leave such a bounce out rather than guess its class from the reason text.
     bounce_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Who sent this item back the last time (GRPH-3544): `{"kind": "reviewer" | "program",
+    # "agent": <agent id or null>}`. A reviewer's bounce names its agent; a delivery bounce or
+    # a server return (red CI, conflict, gone branch) is `program`. NULL means never returned,
+    # or returned before this column existed: unknown, not "nobody".
+    bounced_by: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # Spec traceability (feature D): the PRD + section this item implements.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # The project's maintenance line this item belongs to (GRPH-1681). Holds the line's
@@ -5813,6 +5828,12 @@ class Document(Base):
     # infrastructure and external ids and connections with protocol, never liveness, labels
     # or provenance. Null: no shape was stored (locked before this, or the map was unreadable).
     stack_shape: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # "Still correct at this commit" (GRPH-3459): a person's review of the live version with no
+    # new version. Who (`user:<id>`), when, and the commit; the shape above is replaced by the
+    # current one. Empty / null: never reviewed since it went live.
+    reviewed_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewed_commit: Mapped[str] = mapped_column(String, default="", server_default="")
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -6243,6 +6264,11 @@ class ProjectLink(Base):
         """Gives reach: not removed and agreed to (or from before agreement was recorded)."""
         return self.removed_at is None and (self.consent or "live") == "live"
 
+    @property
+    def made_before_owners_asked(self) -> bool:
+        """Live with no recorded agreement: made before owners were asked (GRPH-3497)."""
+        return (self.consent or "live") == "live" and self.agreed_at is None
+
     __table_args__ = (
         UniqueConstraint("from_project_id", "to_project_id", name="uq_project_link_direction"),
         CheckConstraint("from_project_id != to_project_id", name="ck_project_link_not_self"),
@@ -6351,6 +6377,25 @@ class ArbiterWatcherReport(Base):
     last_checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class ArbiterPause(Base):
+    """A machine the arbiter's model is out of quota or signed out on (GRPH-3429, P163): one row
+    per machine. The machine gets no starts until `resume_at`; the row stays until a start there
+    succeeds, so a retry that fails the same way pauses it again."""
+
+    __tablename__ = "arbiter_pauses"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    machine: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    reason: Mapped[str] = mapped_column(String, nullable=False)  # out_of_quota | signed_out
+    model: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    paused_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                nullable=False)
+    resume_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reset_known: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
+                                              server_default=false())
+
+
 class ArbiterStart(Base):
     """One arbiter start on one question version (GRPH-3425, P163).
 
@@ -6378,6 +6423,31 @@ class ArbiterStart(Base):
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ending: Mapped[str | None] = mapped_column(String, nullable=True)
     open_slot: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+
+
+class Release(Base):
+    """One published release of a project (GRPH-3489, P166).
+
+    "Released" means published, not that an install runs it. `commits` is the list of commit
+    ids in the release, as the caller sent them; a task is in the release when its merge
+    commit is one of them (or is the release's own tagged `commit`). (project, version) is
+    unique, so recording the same version again never makes a second release."""
+
+    __tablename__ = "releases"
+    __table_args__ = (UniqueConstraint("project_id", "version", name="uq_release_version"),)
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    version: Mapped[str] = mapped_column(String, nullable=False)
+    tag: Mapped[str] = mapped_column(String, nullable=False)
+    commit: Mapped[str] = mapped_column(String, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    commits: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    recorded_by: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                  nullable=False)
 
 
 class InstallationCatalog(Base):

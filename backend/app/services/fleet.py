@@ -1046,7 +1046,7 @@ def list_agents(db: Session, project_id: str | None = None, *,
                 held.setdefault(it.claimed_by, []).append((it, "build"))
             if it.review_claimed_by in mine:
                 held.setdefault(it.review_claimed_by, []).append((it, "review"))
-    assigned = _assigned_for(db, agents)
+    assigned, delegations = _assigned_for(db, agents)
     out = []
     for a in agents:
         state = ("offline" if a.api_key_id in dead_keys
@@ -1089,6 +1089,12 @@ def list_agents(db: Session, project_id: str | None = None, *,
             # Safe to emit. It is the seat's ROW id, never its code — the code is hashed
             # and `list_enrolments` deliberately returns no fragment of it.
             "enrolment_id": a.enrolment_id,
+            # The seat's delegation, so a supervisor can tell THIS child's batch
+            # registrations from another seat that redeemed on the same worktree
+            # (GRPH-3576). None is "no seat, or a seat with no delegation", which is
+            # a different claim from the key being absent — an older server omits it.
+            # Read off the seat `_assigned_for` already loaded. Not a new query.
+            "delegation_id": delegations.get(a.id),
             "dismissed": a.dismissed_at is not None,
             # Derived (GRPH-814): silent for longer than a seat can live, so it cannot return.
             "retired": retired(a),
@@ -1272,8 +1278,12 @@ def roster_view(payload: dict, view: str) -> dict:
             "retired": retired_n}
 
 
-def _assigned_for(db: Session, agents: list[Agent]) -> dict[str, dict]:
-    """`{agent_id: {item, state, reason, held_by}}` for every agent on a bound seat.
+def _assigned_for(db: Session, agents: list[Agent]) -> tuple[dict[str, dict], dict[str, str | None]]:
+    """`({agent_id: {item, state, reason, held_by}}, {agent_id: delegation_id})`.
+
+    The second map is the seat's `delegation_id`, including None when the bound seat
+    names none. Agents with no bound seat are absent from it. `list_agents` emits that
+    as `delegation_id` on the row (GRPH-3576).
 
     Two queries per `_batches` slice of the roster (GRPH-1668), plus one holder lookup
     when a taken row still names a claimant (ghost versus a live hold). `claimed` when
@@ -1284,19 +1294,21 @@ def _assigned_for(db: Session, agents: list[Agent]) -> dict[str, dict]:
     """
     seat_ids = [a.enrolment_id for a in agents if a.enrolment_id]
     if not seat_ids:
-        return {}
+        return {}, {}
     seats = {s.id: s for batch in _batches(seat_ids) for s in db.scalars(select(Enrolment).where(
         Enrolment.id.in_(batch), Enrolment.item_id.isnot(None))).all()}
     if not seats:
-        return {}
+        return {}, {}
     items = {i.id: i for batch in _batches(sorted({s.item_id for s in seats.values()}))
              for i in db.scalars(select(Item).where(Item.id.in_(batch))).all()}
     now = datetime.now(timezone.utc)
     out: dict[str, dict] = {}
+    delegations: dict[str, str | None] = {}
     for a in agents:
         seat = seats.get(a.enrolment_id) if a.enrolment_id else None
         if seat is None:
             continue
+        delegations[a.id] = seat.delegation_id or None
         item = items.get(seat.item_id)
         if item is None:
             out[a.id] = {"item": seat.item_id, "state": "taken", "reason": "missing",
@@ -1311,7 +1323,7 @@ def _assigned_for(db: Session, agents: list[Agent]) -> dict[str, dict]:
                 reason, held_by = refused
             out[a.id] = {"item": item.key, "state": "taken", "reason": reason,
                          "held_by": held_by}
-    return out
+    return out, delegations
 
 
 def dismiss_agent(db: Session, *, agent_id: str, undo: bool = False) -> Agent:
@@ -2361,6 +2373,10 @@ def _release_to_open(db: Session, item: Item, status: str = "next") -> str:
     blocker waits on an open item or a typed wait the row goes `blocked` instead; otherwise
     the blocker clears and its text is kept as a note. Mutates without committing.
     """
+    if status == "next":
+        # GRPH-3485. A held row that never started (`backlog` or `blocked` with a holder) and
+        # has no type is not put in `next` by a release. A row leaving in_progress is.
+        status = items_svc.next_or_held(item)
     current = (item.blocker or "").strip()
     if not current:
         item.status = status
@@ -2672,9 +2688,80 @@ def is_author(item: Item, agent_id: str | None) -> bool:
     return bool(agent_id) and agent_id in item_authors(item)
 
 
+REVIEW_KEY_ADVISE = "advise"
+REVIEW_KEY_ENFORCE = "enforce"
+REVIEW_KEY_RULE_LEVELS = (REVIEW_KEY_ADVISE, REVIEW_KEY_ENFORCE)
+
+#: What a refusal under the rule says (GRPH-P168 "A refusal names the rule").
+REVIEW_KEY_REFUSAL = (
+    "a review must run on a different API key than the build (this project's review-key "
+    "rule is at enforce). Get a review key: a drain mints one per reviewer, or ask the "
+    "project owner for a key that did not do the build")
+
+
+def review_key_rule(db: Session, project_id: str | None) -> str:
+    """The project's review-key level. No stored value, or an unknown one, is `advise`:
+    nothing is refused that was accepted before."""
+    from app.models import Project
+
+    project = db.get(Project, project_id) if project_id else None
+    level = getattr(project, "review_key_rule", None)
+    return level if level in REVIEW_KEY_RULE_LEVELS else REVIEW_KEY_ADVISE
+
+
+def key_lineage(db: Session, key_id: str | None) -> set[str]:
+    """`key_id` and every key it was renewed into or from (`successor_id`, both directions)."""
+    from app.models import ApiKey
+
+    if not key_id:
+        return set()
+    seen: set[str] = set()
+    todo = [key_id]
+    while todo:
+        kid = todo.pop()
+        if kid in seen:
+            continue
+        seen.add(kid)
+        key = db.get(ApiKey, kid)
+        if key is not None and key.successor_id:
+            todo.append(key.successor_id)
+        todo.extend(db.scalars(select(ApiKey.id).where(ApiKey.successor_id == kid)).all())
+    return seen
+
+
+def _author_key_ids(db: Session, author: str) -> set[str]:
+    if is_credential(author):
+        return credential_key_ids(db, author)
+    agent = db.get(Agent, author)
+    return {agent.api_key_id} if agent is not None and agent.api_key_id else set()
+
+
+def key_rule_blocks(db: Session, key_id: str | None, item: Item) -> bool:
+    """True when `enforce` refuses this key because it shares an author's key (or a renewal)."""
+    return (review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE
+            and shares_author_key(db, key_id, item) is not None)
+
+
+def shares_author_key(db: Session, key_id: str | None, item: Item) -> str | None:
+    """The first author of `item` whose key is `key_id` or its renewed form, else None."""
+    if not key_id:
+        return None
+    mine = key_lineage(db, key_id)
+    for author in item_authors(item):
+        if any(key_lineage(db, k) & mine for k in _author_key_ids(db, author)):
+            return author
+    return None
+
+
 def dependent_author(db: Session, reviewer: Agent, item: Item) -> str | None:
     """The first author of `item` this reviewer is NOT independent of; None when it is
-    independent of all of them. `independent_of_built_by`, asked once per author."""
+    independent of all of them. `independent_of_built_by`, asked once per author.
+
+    At `enforce` (GRPH-P168) a reviewer on the same key as an author is not independent,
+    whatever seats either holds, and a renewed key counts as the same key."""
+    if review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE:
+        if (same := shares_author_key(db, reviewer.api_key_id, item)) is not None:
+            return same
     for author in item_authors(item):
         if author == reviewer.id or not independent_of_built_by(db, reviewer, author):
             return author
@@ -2732,6 +2819,9 @@ def _dependent_author(db: Session, item: Item, agent_id: str, *, api_key=None) -
     key_id = getattr(api_key, "id", None)
     if not key_id:
         return None
+    if review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE:
+        if (same := shares_author_key(db, key_id, item)) is not None:
+            return same
     for name in item_authors(item):
         # A `key:` author (GRPH-848): the bare caller usually IS that string and was caught
         # above, but a renamed key stamps a different name for the same credential, so the
@@ -3230,6 +3320,10 @@ def review_withholding(db: Session, it: Item, *, agent_id: str, me: Agent | None
     # credential that sent the item without claiming it (GRPH-848). Same rule `sign_off`
     # applies, so a reviewer is never leased an item it will then be refused.
     if me is not None and (dep := dependent_author(db, me, it)):
+        # At enforce the key rule is the refusal: seats and declarations no longer
+        # make a reviewer independent, so the old remedies would be wrong advice.
+        if key_rule_blocks(db, me.api_key_id, it):
+            return WITHHELD_NOT_INDEPENDENT, REVIEW_KEY_REFUSAL
         whose = "its builder" if dep == it.built_by else "a requester of its review,"
         return WITHHELD_NOT_INDEPENDENT, (
             f"you are not independent of {whose} {dep}: "
@@ -3396,13 +3490,18 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
         return None
 
     my_vendor = ((me.capabilities or {}).get("vendor") if me else None)
-    if isinstance(my_vendor, str) and my_vendor.strip():
+    # One candidate or none has nothing to prefer between, so no author is read.
+    if len(candidates) > 1 and isinstance(my_vendor, str) and my_vendor.strip():
         # Same folding as the receipt (GRPH-1120). Preferring a `grok` reviewer
         # for an `xai` author would hand same-model review out as the cross-vendor
         # case this sort exists to find.
         mine = canonical_vendor(my_vendor)
         authors = {}
-        for author in db.scalars(select(Agent)).all():
+        # GRPH-3574: only these candidates' authors. The table grows with every child a
+        # drain starts, and reading all of it cost seconds on every claim.
+        built_by = {it.built_by for it in candidates if it.built_by}
+        for author in (a for ids in _batches(sorted(built_by))
+                       for a in db.scalars(select(Agent).where(Agent.id.in_(ids)))):
             declared = (author.capabilities or {}).get("vendor")
             authors[author.id] = (canonical_vendor(declared)
                                   if isinstance(declared, str) and declared.strip()
@@ -4758,6 +4857,7 @@ def reopen_on_red(db: Session, item: Item, arrived: list,
                                 if author else None)
     item.bounce_reason = reason
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = _by_program()
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason,
         "url": run if str(run).startswith("http") else ""}])
@@ -4854,6 +4954,7 @@ def _apply_ci_green_return(item: Item, passing: dict, *, copy_receipt: bool) -> 
     item.status = "review"
     item.bounce_reason = ""
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = None
     item.bounce_pinned_to = None
     item.bounce_pinned_until = None
     item.review_claimed_by = None
@@ -5032,6 +5133,7 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
                                 if author else None)
     item.bounce_reason = reason
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = _by_program()
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason, "url": run if run.startswith("http") else ""}])
     from app.services.delegation import FAILURE_DELIVERY
@@ -5396,6 +5498,14 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # check above: a single gate keyed on a query is one refactor away from being keyed on
     # something weaker, and the failure would be silent.
     if not indep and not danger:
+        me = db.get(Agent, agent_id)
+        reviewer_key = (me.api_key_id if me is not None
+                        else getattr(api_key, "id", None))
+        # Part 4: a key-rule refusal names the rule and how to get a review key.
+        # Seats and declarations no longer make a reviewer independent at enforce,
+        # so those remedies stay on the advise path only.
+        if key_rule_blocks(db, reviewer_key, item):
+            raise SelfReview(REVIEW_KEY_REFUSAL)
         if is_credential(agent_id):
             # The unidentified caller. Named separately because the fix is different: there is
             # no instance to distinguish and no seat to redeem — the caller has to say who it
@@ -5862,6 +5972,10 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     item.claimed_at = None
     db.commit()
     db.refresh(item)
+    # GRPH-3575. A bug reaching `done` confirms its misses, and a later evidence-only save
+    # no longer re-reads them.
+    harness_svc.on_bug_updated(db, item)
+    db.commit()
     # GRPH-1772. This path writes `done` itself, so `update_item`'s release does not run.
     from app.services.waits import release_when_blocking_fix_done
     release_when_blocking_fix_done(db, item)
@@ -6153,6 +6267,10 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     # supervisor are not a reviewer, and a kind left over from an earlier review would read
     # back as their return's class.
     item.bounce_kind = kind
+    # GRPH-3544. A delivery bounce and a failed merge of a `done` item come from the
+    # supervisor, not from somebody who read the work.
+    item.bounced_by = (_by_program(agent_id) if unmerged or failure_class != FAILURE_WORK
+                       else {"kind": BOUNCED_BY_REVIEWER, "agent": agent_id})
     if items_svc.is_outside(item) and not unmerged:
         # GRPH-3050. Back to the requester, never to a builder (`_is_claimable`). The count
         # and the head that was sent back are what `ci_pull` reads: a push past that head
@@ -6182,6 +6300,10 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     from app.services import observations as observations_svc
     observations_svc.on_bounce(db, item)
     if unmerged:
+        # GRPH-3575. A bug leaving `done` puts its misses back to unconfirmed.
+        from app.services import harness as harness_svc
+        harness_svc.on_bug_updated(db, item)
+        db.commit()
         # GRPH-3268. A done item leaving `done` flags the live versions its PRD produced.
         from app.services import documents as documents_svc
         documents_svc.on_item_status(db, item, "done")
@@ -9500,6 +9622,18 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
     )
 
 
+#: `item.bounced_by["kind"]` (GRPH-3544). A reader tells a reviewer's verdict from a program's
+#: return by this, never by the wording of `bounce_reason`.
+BOUNCED_BY_REVIEWER = "reviewer"
+BOUNCED_BY_PROGRAM = "program"
+
+
+def _by_program(agent_id: str | None = None) -> dict:
+    """`bounced_by` for a return no reviewer decided. `agent_id` is the supervisor that
+    called `bounce`, or None when the server moved the row itself."""
+    return {"kind": BOUNCED_BY_PROGRAM, "agent": agent_id}
+
+
 def _send_back_behind(db: Session, item: Item, *, branch: str, reason: str) -> None:
     """Return an item whose branch conflicts with the trunk to `next` (GRPH-1236).
 
@@ -9526,6 +9660,7 @@ def _send_back_behind(db: Session, item: Item, *, branch: str, reason: str) -> N
     item.branch = branch or item.branch
     item.bounce_reason = reason
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = _by_program()
 
 
 #: The directive kind `_hold_undeclared` queues on the builder (GRPH-1591).
@@ -9562,6 +9697,7 @@ def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str,
     item.branch = branch or item.branch
     item.bounce_reason = reason
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = _by_program()
     who = item.claimed_by or item.built_by
     agent = db.get(Agent, who) if who else None
     if agent is None:
@@ -9789,8 +9925,14 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         # GRPH-2609. Union only. The declared file touchpoint stays: this records what
         # the diff changed, and it does not shrink the reservation (that is a later item).
         # An empty reason is refused in the receipt, before this write.
-        item.touchpoints = items_svc.union_touchpoints(
-            item.touchpoints, _changed_symbol_paths(reason))
+        widened = items_svc.union_touchpoints(item.touchpoints, _changed_symbol_paths(reason))
+        grew = list(widened or []) != list(item.touchpoints or [])
+        item.touchpoints = widened
+        if grew:
+            # GRPH-3585. A save of the bug skips the verdict update unless its own inputs
+            # changed, so widening them here updates the verdicts itself (bugs only).
+            from app.services import harness as harness_svc
+            harness_svc.on_bug_updated(db, item)
         from app.services import areas as areas_svc
         areas_svc.refresh_item(db, item)  # GRPH-3486: new touchpoints can change a suggestion
     if kind == "moved":

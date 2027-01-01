@@ -1762,10 +1762,15 @@ def _record_refusal(view: ArbiterView, directory: Path, wait: str, version: str,
 def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float] = time.time,
                   limit: int = ARBITER_LIMIT,
                   kill: Callable[[int, str | None], None] = stop_arbiter,
-                  log: Callable[[str], None] = print) -> list[str]:
+                  log: Callable[[str], None] = print,
+                  read_exit: bool = False) -> list[str]:
     """Stop every arbiter child past `limit`, and record each one that has ended on its
     question: `timed_out` when this watcher stopped it, else `exited` (the server reads whether
-    it recommended). A record that did not land is kept and posted next cycle; one the server
+    it recommended). With `read_exit` (the whole-server watcher, GRPH-3432) a child that ended by
+    itself on its harness's own error saying the model is out of quota or signed out is recorded
+    `out_of_quota` or `signed_out` instead, with the reset time if the harness gave one. The
+    server still reads whether the child recommended: a ruling on that version is stored as
+    `recommended` even if this ending was a pause. A record that did not land is kept and posted next cycle; one the server
     refused (4xx) is dropped with a log line. Returns the questions recorded.
 
     A live pid whose start token is missing or not the recorded one is not our child: it is
@@ -1797,12 +1802,24 @@ def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float
         stopped = bool(rec.get("stopped"))
         detail = (f"stopped at its {limit // 60} min time limit" if stopped
                   else "the child exited")
+        ended, extra = "timed_out" if stopped else "exited", {}
+        if read_exit and not stopped:
+            from .arbiter_exit import classify
+
+            kind, reset_at = classify(directory / f"arbiter-{wait}.out",
+                                      str(rec.get("harness") or ""))
+            if kind:
+                ended = kind
+                detail = "the model is " + ("out of quota" if kind == "out_of_quota"
+                                            else "signed out")
+                if reset_at:
+                    extra["reset_at"] = reset_at
         try:
             got = view.record(wait=wait, model=str(rec.get("model") or ""),
                               harness=str(rec.get("harness") or ""),
-                              ended="timed_out" if stopped else "exited", detail=detail,
+                              ended=ended, detail=detail,
                               question_version=str(rec.get("question_version") or ""),
-                              seat=str(rec.get("seat") or ""))
+                              seat=str(rec.get("seat") or ""), **extra)
         except ObservationRefused as exc:
             if exc.status is not None and 400 <= exc.status < 500:
                 log(f"watcher: {wait}'s arbiter try was refused by the server and dropped: {exc}")
@@ -1813,7 +1830,7 @@ def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float
         else:
             tried = got.get("try") or {}
             log(f"watcher: {wait}'s arbiter try {tried.get('n', rec.get('n', '?'))} ended: "
-                f"{tried.get('ended', 'timed_out' if stopped else 'exited')}")
+                f"{tried.get('ended', ended)}")
             left = got.get("left_to_person") or {}
             if left.get("reason"):
                 log(f"watcher: {wait}: {left['reason']}")
@@ -2832,7 +2849,10 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                  allow_outside: bool = False,
                  outside_gate: Callable[[dict], str] = lambda row: "",
                  start_outside: Callable[[dict, str], object] | None = None,
-                 note: Callable[[str, str], None] = lambda item, why: None) -> list[str]:
+                 note: Callable[[str, str], None] = lambda item, why: None,
+                 seat_key: SeatKeyMint | None = None,
+                 start_bound: Callable[[str, str, str], object] | None = None,
+                 now: Callable[[], float] = time.time) -> list[str]:
     """One poll. Mints one review-only seat and starts one child for the longest-waiting
     review item nothing else owns; returns the item ids started.
 
@@ -2844,13 +2864,23 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
     and one started with it starts it only through `start_outside` — in a container — and only
     when `outside_gate` names no reason not to (no container runtime, a token that expires
     before the time limit); that reason is written on the item once (`note`). An ordinary
-    seat never reaches an outside item: one is treated as refused for every other row's seat."""
+    seat never reaches an outside item: one is treated as refused for every other row's seat.
+
+    GRPH-3626. A row with no PRD and no line has no scope to narrow its seat by, so its
+    reviewer is started with a key bound to the seat and the item (`seat_key`, `start_bound`):
+    the server lets it claim, sign off and bounce that item only, and rows left to a drain or
+    another harness do not hold it back. Where no such key can be had, the plain seat is used
+    only if nothing refused is within its reach.
+
+    A row skipped for the same reason for over an hour says in its log line how long."""
     from .outside_container import ALLOW_FLAG, is_outside
 
     rows = view.reviews()
     skipped = 0
+    waits = SkipAges(directory, [str(r["id"]) for r in rows], now())
 
     def done(started: list[str]) -> list[str]:
+        waits.save(started)
         log(f"watcher: review-ready cycle read {len(rows)} review item"
             f"{'' if len(rows) == 1 else 's'}, skipped {skipped}, started {len(started)}")
         return started
@@ -2864,7 +2894,7 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
     for row in rows:
         iid = row["id"]
         if _held(row):
-            log(f"watcher: {iid} skipped: a reviewer holds it")
+            log(f"watcher: {iid} skipped: a reviewer holds it{waits.note(iid, 'held')}")
         elif review_hold(row)[0]:
             kind, why = review_hold(row)
             # GRPH-2423. The server withholds every held row from `claim_review`, so none gets
@@ -2874,55 +2904,61 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                        "rerun": "its CI jobs were only killed; waiting on the drain's one rerun",
                        "stale": "its hold names an old head; waiting on the server to release it",
                        }.get(kind, "waiting on a person")
-            log(f"watcher: {iid} skipped: {waiting}: {why[:200]}")
+            log(f"watcher: {iid} skipped: {waiting}: {why[:200]}"
+                f"{waits.note(iid, f'hold-{kind}')}")
         elif pr_unlinked(row):
             # GRPH-2738. The server withholds this row from `claim_review` (pr_unlinked), so a
             # seat minted for it comes back empty. Skip it like the other server-side holds;
             # it is not `unsafe` — the server enforces the rule on the child itself.
             log(f"watcher: {iid} skipped: its branch has no linked PR (pr_unlinked); "
-                "claim_review withholds it until a PR url is recorded")
+                f"claim_review withholds it until a PR url is recorded"
+                f"{waits.note(iid, 'pr_unlinked')}")
         elif row.get("review_publish_pending"):
             # GRPH-3411. The server withholds this row from `claim_review` (publish_pending)
             # until its supervisor reports the push; a seat minted for it comes back empty.
             log(f"watcher: {iid} skipped: its supervisor has not reported the branch "
-                "published (publish_pending); claim_review withholds it until then")
+                "published (publish_pending); claim_review withholds it until then"
+                f"{waits.note(iid, 'publish_pending')}")
         elif drain_running(directory, f"review-{iid}"):
-            log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
+            log(f"watcher: {iid} skipped: this watcher's reviewer is already running"
+                f"{waits.note(iid, 'running')}")
         elif (left := idle_backoff_left(directory, iid, row)):
             found = ("left the item unchanged (nothing claimed, signed off or bounced)"
                      if _say_unchanged(directory, iid) else "finished")
             log(f"watcher: {iid} skipped: its last reviewer exited 0 and {found}; backing off "
-                f"{left:.0f}s or until the item changes")
+                f"{left:.0f}s or until the item changes{waits.note(iid, 'idle')}")
         elif (left := launch_failed_recently(directory, iid)):
             log(f"watcher: {iid} skipped: its last reviewer failed to launch; next try in "
-                f"{left:.0f}s")
+                f"{left:.0f}s{waits.note(iid, 'launch_failed')}")
         elif (row.get("prd_id") or row.get("line_id")) and UNREAD_DRAIN in scopes:
             # GRPH-2398. A live drain's record could not be read, so whether this PRD or
             # line is one of its scopes is unknown. Unknown is not "uncovered".
             log(f"watcher: {iid} skipped: a live drain's record could not be read, so "
-                f"{row.get('prd_id') or row.get('line_id')} may be one of its scopes")
+                f"{row.get('prd_id') or row.get('line_id')} may be one of its scopes"
+                f"{waits.note(iid, 'unread_drain')}")
             unsafe.append((row, "a live drain's scopes could not be read"))
         elif row.get("prd_id") and row["prd_id"] in scopes:
             log(f"watcher: {iid} skipped: PRD {row['prd_id']} has a live drain, which starts "
-                "its own reviewers")
+                f"its own reviewers{waits.note(iid, 'prd_drain')}")
             unsafe.append((row, f"PRD {row['prd_id']} has a live drain"))
         elif row.get("line_id") and LINE_SCOPE in scopes:
             log(f"watcher: {iid} skipped: line {row['line_id']} has a live drain, which "
-                "starts its own reviewers")
+                f"starts its own reviewers{waits.note(iid, 'line_drain')}")
             unsafe.append((row, f"line {row['line_id']} has a live drain"))
         elif is_outside(row) and not (allow_outside and start_outside is not None):
             log(f"watcher: {iid} skipped: an outside item (code built somewhere else), and this "
-                f"watcher was not started with {ALLOW_FLAG}")
+                f"watcher was not started with {ALLOW_FLAG}{waits.note(iid, 'outside_flag')}")
             unsafe.append((row, f"an outside item; this watcher has no {ALLOW_FLAG}"))
         elif is_outside(row) and (why := outside_gate(row)):
-            log(f"watcher: {iid} skipped: no outside reviewer started: {why}")
+            log(f"watcher: {iid} skipped: no outside reviewer started: {why}"
+                f"{waits.note(iid, 'outside_gate')}")
             note_outside_refusal(directory, iid, why, note, log)
             unsafe.append((row, "an outside item that cannot be started here"))
         elif same_harness(adapter, model, row.get("builder_vendor") or "",
                           row.get("builder_model") or ""):
             log(f"watcher: {iid} skipped: built by {row.get('builder_vendor')}:"
                 f"{row.get('builder_model') or '-'}, this watcher's own adapter and model "
-                f"({adapter}:{model or '-'})")
+                f"({adapter}:{model or '-'}){waits.note(iid, 'own_harness')}")
             unsafe.append((row, "built by this watcher's own adapter and model"))
         else:
             if (why := harness_undecided(adapter, model, row.get("builder_vendor") or "",
@@ -2942,30 +2978,95 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
         return done([])
     outside = [r for r in candidates if is_outside(r)]
     for row in candidates:
+        iid = row["id"]
+        contained = is_outside(row) and start_outside is not None
         # An ordinary seat runs on this host: it must never be able to claim outside code.
         guard = unsafe if is_outside(row) else unsafe + [
             (r, "an outside item, reviewed only in its container") for r in outside]
         reach = exposure(row, guard)
-        if reach:
+        # GRPH-3626. A key bound to this one item reaches nothing else, whatever is refused.
+        # An outside reviewer's container always holds one.
+        unscoped = not seat_scope(row)
+        bound = (unscoped and not contained and seat_key is not None
+                 and start_bound is not None and not seat_key.cannot)
+        if reach and not bound and not (unscoped and contained):
             other, why = reach[0]
-            log(f"watcher: {row['id']} skipped: a seat for {seat_label(row)} could also "
-                f"claim {other['id']} ({why})")
+            cannot = (f"; no key limited to this item: {seat_key.cannot}"
+                      if unscoped and seat_key is not None and seat_key.cannot else "")
+            log(f"watcher: {iid} skipped: a seat for {seat_label(row)} could also "
+                f"claim {other['id']} ({why}){cannot}{waits.note(iid, 'exposed')}")
             skipped += 1
             continue
         if (stop := gate()):
-            log(f"watcher: {row['id']} waiting: {stop}")
+            log(f"watcher: {iid} waiting: {stop}")
             return done([])
         code = mint(row)
-        if is_outside(row) and start_outside is not None:
+        key = ""
+        if bound:
+            try:
+                key = seat_key(row, code, label=f"review of {iid}")
+            except ObservationRefused as exc:
+                said = seat_key.cannot or str(exc)[:300]
+                if reach:
+                    log(f"watcher: {iid} skipped: no key limited to this item could be "
+                        f"minted ({said}), and a seat for the whole project could also claim "
+                        f"{reach[0][0]['id']} ({reach[0][1]}){waits.note(iid, 'no_key')}")
+                    skipped += 1
+                    continue
+                log(f"watcher: {iid}: no key limited to this item could be minted ({said}); "
+                    "nothing else in review is held back, so its seat runs without one")
+        if contained:
             start_outside(row, code)
-            log(f"watcher: {row['id']} started an outside reviewer in a container, on a "
+            log(f"watcher: {iid} started an outside reviewer in a container, on a "
                 f"review-only seat scoped to {seat_label(row)}")
+        elif key:
+            mark_seen(directory, iid, row)
+            start_bound(iid, code, key)
+            log(f"watcher: {iid} started a review-only child on a key limited to this item")
         else:
-            mark_seen(directory, row["id"], row)
-            start(row["id"], code)
-            log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
-        return done([row["id"]])
+            mark_seen(directory, iid, row)
+            start(iid, code)
+            log(f"watcher: {iid} started a review-only child scoped to {seat_label(row)}")
+        return done([iid])
     return done([])
+
+
+#: GRPH-3626. How long a row is skipped for one reason before its log line says how long.
+LONG_SKIP_SEC = 3600
+
+
+class SkipAges:
+    """Since when each review row has been skipped for its current reason, kept on disk so a
+    service restart does not reset it. A row that left review, or was started, is forgotten."""
+
+    def __init__(self, directory: Path, ids: list[str], now: float) -> None:
+        self.path, self.now = directory / "review-skips.json", now
+        try:
+            got = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            got = {}
+        self.since = {k: v for k, v in got.items() if k in ids and isinstance(v, list)
+                      and len(v) == 2} if isinstance(got, dict) else {}
+
+    def note(self, item: str, reason: str) -> str:
+        """The words to end `item`'s skip line with: "" until the reason is an hour old."""
+        was = self.since.get(item)
+        if not was or was[0] != reason:
+            was = self.since[item] = [reason, self.now]
+        waited = self.now - was[1]
+        if waited <= LONG_SKIP_SEC:
+            return ""
+        hours, minutes = divmod(int(waited // 60), 60)
+        return f" (skipped for this reason for {hours}h {minutes:02d}m)"
+
+    def save(self, started: list[str]) -> None:
+        for item in started:
+            self.since.pop(item, None)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self.since))
+        except OSError:
+            pass  # only the log's wording depends on it
 
 
 def note_outside_refusal(directory: Path, item: str, why: str,
@@ -3204,9 +3305,10 @@ class SeatKeyMint:
     def wave(row: dict) -> str:
         return f"{wave_tag(REVIEW_READY)}{row['id']}"
 
-    def __call__(self, row: dict, code: str) -> str:
+    def __call__(self, row: dict, code: str, *, label: str = "") -> str:
         try:
             return self.client.mint_review_seat_key(
+                label=label,
                 seat=self.minter.seat_ids.get(code, ""), item=str(row["id"]),
                 wave=self.wave(row),
                 project_id=str(row.get("project_id") or self.project or ""))
@@ -3214,9 +3316,10 @@ class SeatKeyMint:
             if isinstance(exc, ReviewSeatKeyUnsupported) or exc.status in self.PERMANENT:
                 self.cannot = (
                     "this server would not mint a Graphban key limited to one review seat "
-                    f"({str(exc)[:300]}); the watcher's own key can mint seats and is never "
-                    "handed to the container, so no outside reviewer starts until the "
-                    "watcher is restarted against a server and a key that can")
+                    f"({str(exc)[:300]}); until the watcher is restarted against a server "
+                    "and a key that can, no outside reviewer starts (the watcher's own key "
+                    "can mint seats and is never handed to the container), and a task with "
+                    "no PRD or line is reviewed only while nothing else is held back")
             raise
 
     def gate(self, row: dict) -> str:
@@ -3484,9 +3587,22 @@ def note_exit(directory: Path, item: str, returncode: int, ran_for: float,
             pass
 
 
-def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> subprocess.Popen:
-    """`gbfleet up` with the minted seat in a 0600 file (a code is a credential, never argv)."""
+def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str,
+                   *, key: str = "") -> subprocess.Popen:
+    """`gbfleet up` with the minted seat in a 0600 file (a code is a credential, never argv).
+
+    `key` (GRPH-3626) is the key bound to that seat and `item`; `up` and its child then hold
+    it in place of the watcher's own. It travels in the environment, never on argv."""
     import os
+
+    from .outside_container import KEY_ENV
+    from .seat import LAUNCH_RECORDED_ENV
+
+    env = child_environment()
+    if key:
+        env[KEY_ENV] = key
+        # The bound key is not the seat's minter: the watcher records the launch itself.
+        env[LAUNCH_RECORDED_ENV] = "1"
     directory.mkdir(parents=True, exist_ok=True)
     seats = directory / f"review-{item}.seats"
     fd = os.open(seats, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -3495,8 +3611,7 @@ def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> s
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
            "up", *args_, "--seats-file", str(seats), "--wave", f"review-{item}",
            "--max-workers", "1"]
-    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
-                 env=child_environment())
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL, env=env)
     (directory / f"review-{item}.pid").write_text(str(proc.pid))
     return proc
 
@@ -3609,7 +3724,10 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                   allow_outside: bool = False,
                   outside_gate: Callable[[dict], str] = lambda row: "",
                   start_outside: Callable[[dict, str], object] | None = None,
-                  note: Callable[[str, str], None] = lambda item, why: None) -> None:
+                  note: Callable[[str, str], None] = lambda item, why: None,
+                  seat_key: SeatKeyMint | None = None,
+                  start_bound: Callable[[str, str, str], subprocess.Popen] | None = None
+                  ) -> None:
     """As `watch`: stay alive while a reviewer this process started runs.
 
     GRPH-2359. With `--merge` the caller passes `merge_note` (hand an item to the merger) and
@@ -3630,12 +3748,17 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
     sleep = sleep or time.sleep
     children: list[tuple[str, float, subprocess.Popen]] = []
 
-    def begin(item: str, code: str) -> None:
-        proc = start(item, code)
+    def track(item: str, proc: subprocess.Popen) -> None:
         children.append((item, time.monotonic(), proc))
         if merge_note is not None:
             record_merge(directory, item)
         announce("started", item)
+
+    def begin(item: str, code: str) -> None:
+        track(item, start(item, code))
+
+    def begin_bound(item: str, code: str, key: str) -> None:
+        track(item, start_bound(item, code, key))
 
     def begin_outside(row: dict, code: str) -> None:
         proc = start_outside(row, code)
@@ -3651,6 +3774,8 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                     view, adapter=adapter, model=model, directory=directory, mint=mint,
                     busy=busy, log=log, gate=gate, start=begin,
                     allow_outside=allow_outside, outside_gate=outside_gate, note=note,
+                    seat_key=seat_key,
+                    start_bound=begin_bound if start_bound is not None else None,
                     start_outside=begin_outside if start_outside is not None else None)):
                 continue
         running = []

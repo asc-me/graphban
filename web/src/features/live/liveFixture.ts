@@ -111,21 +111,24 @@ const CORE: LiveRoom = {
   board: board(
     [
       agent("CORE-A1", "builder-1", [
-        holding("CORE-103", "Cache the board read", "build", { prd: "CORE-P1" }),
-      ], {
+        holding("CORE-1030", "Cache the board read", "build", { bounces: 2, prd: "CORE-P1" }),
+      ]),
+      agent("CORE-A2", "builder-2", [
+        holding("CORE-104", "Export the audit log", "review", { status: "review", prd: "CORE-P1" }),
+      ], { model: "sonnet" }),
+      agent("CORE-PLN", "planner-1", [], {
+        role: "planner",
+        last_call: { tool: "delegate", target: "CORE-102", at: SERVED_AT, ok: true },
         delegations: {
           open: 1, claimed: 0, finished: 0, expired: 0, closed: 0, oldest_open_seconds: 120,
           rows: [{
             id: "d1", item: "CORE-102", state: "open", lane: "backend", requested_tier: "cheap",
-            declared_tier: null, declared_model: null, mismatch: false, delegated_by: "CORE-A1",
+            declared_tier: null, declared_model: null, mismatch: false, delegated_by: "CORE-PLN",
             agent_id: null, linked_by: null, outcome: null, closed_reason: null, closed_by: null,
             note: "", created_at: SERVED_AT, claimed_at: null, age_seconds: 120,
           }],
         },
       }),
-      agent("CORE-A2", "builder-2", [
-        holding("CORE-104", "Export the audit log", "review", { status: "review", prd: "CORE-P1" }),
-      ], { model: "sonnet" }),
       // The rooms read sends a `done` ticket only while an agent still holds it: `unheld`
       // never lists one (GRPH-3539).
       agent("CORE-A3", "builder-6", [
@@ -134,8 +137,8 @@ const CORE: LiveRoom = {
           pr: { state: "recorded", url: "https://github.com/example/core/pull/105" },
         }),
         holding("CORE-106", "Fix the stale presence dot", "learn", {
-          status: "done", kind: "fix", prd: "CORE-P3",
-          phase: "unknown", phase_basis: "no signal matched (status done)",
+          status: "in_progress", kind: "fix", prd: "CORE-P3",
+          phase: "building", phase_basis: "claim",
         }),
       ]),
     ],
@@ -143,7 +146,7 @@ const CORE: LiveRoom = {
     {
       held: [{
         drain: "drain-1", prd_id: "CORE-P1", reported: true, posted_at: SERVED_AT,
-        items: [{ item: "CORE-102", kind: "collision", detail: "held: shares files with CORE-103" }],
+        items: [{ item: "CORE-102", kind: "collision", detail: "held: shares files with CORE-1030" }],
       }],
     },
   ),
@@ -151,6 +154,12 @@ const CORE: LiveRoom = {
     unheldTicket("CORE-101", "Spec the retention window", "spec", "next", { prd: "CORE-P2" }),
     unheldTicket("CORE-102", "Page the item list", "plan", "next", { prd: "CORE-P1" }),
   ]),
+  prds: [
+    { key: "CORE-P1", title: "Cache the board read", done: 1, total: 4, last_activity_at: "2026-12-31T11:59:00Z" },
+    { key: "CORE-P3", title: "Fix the stale presence dot", done: 0, total: 1, last_activity_at: "2026-12-31T11:58:00Z" },
+    { key: "CORE-P2", title: "Spec the retention window", done: 0, total: 1, last_activity_at: "2026-12-31T11:57:00Z" },
+  ],
+  maintenance: null,
 };
 
 const WEB: LiveRoom = {
@@ -167,12 +176,17 @@ const WEB: LiveRoom = {
       agent("WEB-A2", "unstick-1", [
         holding("WEB-202", "Repair the flaky layout check", "build", {
           status: "blocked", blocked: true, question_state: "checking", kind: "fix",
+          line: "WEB-L1",
         }),
       ], { model: "sonnet" }),
     ],
     1,
   ),
   unheld: unheld([]),
+  prds: [
+    { key: "WEB-P1", title: "Pick the sign-in provider", done: 1, total: 2, last_activity_at: "2026-12-31T11:55:00Z" },
+  ],
+  maintenance: { done: 0, total: 1, last_activity_at: "2026-12-31T11:54:00Z" },
 };
 
 const OPS: LiveRoom = {
@@ -191,6 +205,10 @@ const OPS: LiveRoom = {
     0,
   ),
   unheld: unheld([]),
+  prds: [
+    { key: "OPS-P1", title: "Alert on a stuck drain", done: 1, total: 3, last_activity_at: "2026-12-31T11:50:00Z" },
+  ],
+  maintenance: null,
 };
 
 export const LIVE_FIXTURE_ROOMS: LiveRooms = {
@@ -200,13 +218,39 @@ export const LIVE_FIXTURE_ROOMS: LiveRooms = {
 };
 
 const ALERTS: AlertsFeed = {
-  unread: 1,
-  alerts: [{
-    id: "al1", kind: "response_needed", project: "web", project_tag: "WEB",
-    title: "Which sign-in provider should the console use?", impact: "blocks",
-    question: "Which sign-in provider should the console use?", body: "", wait: "WEB-W1",
-    ticket: "WEB-201", prd: "WEB-P1", asked_by: "builder-3", created_at: SERVED_AT, read: false,
-  }],
+  unread: 3,
+  alerts: [
+    {
+      id: "al1", kind: "response_needed", project: "web", project_tag: "WEB",
+      title: "Which sign-in provider should the console use?", impact: "blocks",
+      question: "Which sign-in provider should the console use?",
+      body: "build.choice · builder-3 could not clear it: the choice is yours",
+      wait: "WEB-W1", ticket: "WEB-201", prd: "WEB-P1", asked_by: "builder-3",
+      stage: "build", recommendation: null, created_at: SERVED_AT, read: false,
+    },
+    {
+      id: "al2", kind: "response_needed", project: "core", project_tag: "CORE",
+      title: "Keep the 30-day retention window?", impact: "question",
+      question: "Keep the 30-day retention window?",
+      body: "spec.choice · spec-1 raised it: only a person can decide",
+      wait: "CORE-W1", ticket: "CORE-101", prd: "CORE-P2", asked_by: "spec-1",
+      stage: "spec",
+      recommendation: {
+        text: "Keep 30 days and document the exception.",
+        reason: "The spec already sets the window.",
+        source: "asker",
+      },
+      created_at: SERVED_AT, read: false,
+    },
+    {
+      id: "al3", kind: "response_needed", project: "ops", project_tag: "OPS",
+      title: "Rotate the runner images now?", impact: "question",
+      question: "Rotate the runner images now?",
+      body: "build.choice · builder-4 raised it: the choice is yours",
+      wait: "OPS-W1", ticket: "OPS-301", prd: null, asked_by: "builder-4",
+      stage: "build", recommendation: null, created_at: SERVED_AT, read: false,
+    },
+  ],
 };
 
 const FEED: LiveFeed = {
@@ -215,12 +259,16 @@ const FEED: LiveFeed = {
   state: "ok",
   rows: [
     {
+      id: 3, at: "2026-12-31T11:59:45Z", source: "observed", tool: "delegate", target: "CORE-102",
+      ok: true, write: true, agent_id: "CORE-PLN", agent_label: "planner-1",
+    },
+    {
       id: 2, at: "2026-12-31T11:59:30Z", source: "observed", tool: "update_item", target: "CORE-104",
       ok: true, write: true, agent_id: "CORE-A2", agent_label: "builder-2",
     },
     {
       id: 1, at: "2026-12-31T11:58:00Z", source: "observed", tool: "get_item_details",
-      target: "CORE-103", ok: true, write: false, agent_id: "CORE-A1", agent_label: "builder-1",
+      target: "CORE-1030", ok: true, write: false, agent_id: "CORE-A1", agent_label: "builder-1",
     },
   ],
 };

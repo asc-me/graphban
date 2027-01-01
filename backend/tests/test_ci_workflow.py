@@ -54,7 +54,10 @@ def _eval(expr: str, event: dict) -> str:
         m = re.fullmatch(r"(.+?)\s*==\s*(.+)", tok)
         if m:
             return value(m.group(1)) == value(m.group(2))
-        if re.fullmatch(r"github\.[\w.]+", tok):
+        m = re.fullmatch(r"(.+?)\s*!=\s*(.+)", tok)
+        if m:
+            return value(m.group(1)) != value(m.group(2))
+        if re.fullmatch(r"(?:github|inputs)\.[\w.]+", tok):
             return event[tok]
         raise AssertionError(f"unsupported expression term: {tok!r}")
 
@@ -62,7 +65,7 @@ def _eval(expr: str, event: dict) -> str:
         # `cond && A || B` — the only ternary GitHub expressions have.
         m = re.fullmatch(r"(.+?)\s*&&\s*(.+?)\s*\|\|\s*(.+)", body.strip())
         if m:
-            return value(m.group(2)) if value(m.group(1)) else value(m.group(3))
+            return value(m.group(2)) if value(m.group(1)) else run(m.group(3))
         return value(body)
 
     out = []
@@ -82,6 +85,8 @@ def _pr(head_ref: str, sha: str) -> dict:
         "github.head_ref": head_ref,
         "github.ref": "refs/pull/1/merge",
         "github.sha": sha,
+        "inputs.trial": False,
+        "inputs.checkout_sha": "",
     }
 
 
@@ -91,6 +96,20 @@ def _push(branch: str, sha: str) -> dict:
         "github.head_ref": "",
         "github.ref": f"refs/heads/{branch}",
         "github.sha": sha,
+        "inputs.trial": False,
+        "inputs.checkout_sha": "",
+    }
+
+
+def _trial(checkout_sha: str) -> dict:
+    """A group-trial.yml dispatch: the called ci.yml sees the caller's github.*."""
+    return {
+        "github.event_name": "workflow_dispatch",
+        "github.head_ref": "",
+        "github.ref": "refs/heads/main",
+        "github.sha": "dispatch",
+        "inputs.trial": True,
+        "inputs.checkout_sha": checkout_sha,
     }
 
 
@@ -106,8 +125,7 @@ def test_newer_push_to_a_pr_branch_cancels_the_older_run(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", FILES)
-@pytest.mark.parametrize("branch", ["main", "stable"])
-def test_trunk_pushes_are_never_cancelled_or_replaced(name: str, branch: str) -> None:
+def test_stable_pushes_are_never_cancelled_or_replaced(name: str, branch: str = "stable") -> None:
     conc = _concurrency(name)
     assert _eval(str(conc["cancel-in-progress"]), _push(branch, "bbb")) == "false"
     first = _eval(conc["group"], _push(branch, "aaa"))
@@ -122,3 +140,41 @@ def test_the_two_workflows_do_not_share_groups() -> None:
     a = _eval(_concurrency("ci.yml")["group"], _pr("b", "s"))
     b = _eval(_concurrency("stale-base.yml")["group"], _pr("b", "s"))
     assert a != b, "CI and Base freshness would cancel each other"
+
+
+def test_main_pushes_replace_a_waiting_run_but_never_cancel_a_running_one() -> None:
+    """GRPH-3551: one group for main, and no cancel, so GitHub drops only the PENDING run."""
+    conc = _concurrency("ci.yml")
+    assert _eval(str(conc["cancel-in-progress"]), _push("main", "bbb")) == "false"
+    assert _eval(conc["group"], _push("main", "aaa")) == _eval(conc["group"], _push("main", "bbb"))
+    assert _eval(conc["group"], _push("main", "aaa")) != _eval(conc["group"], _push("stable", "aaa"))
+    assert _eval(conc["group"], _push("main", "aaa")) != _eval(conc["group"], _pr("main", "aaa"))
+
+
+def test_a_trial_does_not_share_main_or_another_trial() -> None:
+    """github.* in a called workflow is the caller's, so a trial on main would otherwise
+    land in ci-main and two trials would cancel each other or a main push."""
+    conc = _concurrency("ci.yml")
+    one = _eval(conc["group"], _trial("aaa111"))
+    two = _eval(conc["group"], _trial("bbb222"))
+    main = _eval(conc["group"], _push("main", "aaa111"))
+    pr = _eval(conc["group"], _pr("gb/line-x-11", "aaa111"))
+    assert one != two
+    assert one != main and two != main
+    assert one != pr
+    assert _eval(str(conc["cancel-in-progress"]), _trial("aaa111")) == "false"
+    # Pull request and main groups stay what they were when inputs.trial is false.
+    assert _eval(conc["group"], _pr("gb/line-x-11", "aaa")) == "ci-pr-gb/line-x-11"
+    assert _eval(conc["group"], _push("main", "aaa")) == "ci-ci-main"
+
+
+def test_base_freshness_still_runs_every_main_push() -> None:
+    conc = _concurrency("stale-base.yml")
+    assert _eval(conc["group"], _push("main", "aaa")) != _eval(conc["group"], _push("main", "bbb"))
+
+
+def test_the_changes_job_compares_a_push_with_the_last_passing_commit() -> None:
+    text = (WORKFLOWS / "ci.yml").read_text()
+    assert "scripts/ci_push_base.py" in text
+    assert "github.event.before" not in text.replace("BEFORE_SHA: ${{ github.event.before }}", "")
+    assert "--covers" in text

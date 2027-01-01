@@ -11,6 +11,19 @@ git tag fleet-v0.3.1rc1 <bump-head> && git push origin fleet-v0.3.1rc1  # publis
 git tag fleet-v0.3.1    <bump-head> && git push origin fleet-v0.3.1     # same commit: publishes 0.3.1
 ```
 
+After the tag is on origin, record the release with Graphban. The fleet and CLI
+workflows publish to PyPI and cannot reach the Graphban server (they have no
+Graphban key; adding one is a person's decision), so **this step is manual**:
+
+```bash
+python3 scripts/graphban_release.py record cli-v0.2.0rc1
+python3 scripts/graphban_release.py record fleet-v0.3.1rc1
+```
+
+`fleet-bump` and `cli-bump` print that command. `record` takes the previous tag of
+the same family (box, fleet, or CLI) and refuses a tag of no known family.
+A later `record` uses the tagged commit's date as `published_at`.
+
 A Beta cut is the tag `cli-vX.Y.ZrcN` or `fleet-vX.Y.ZrcN`, and pyproject carries that
 rc version. Bump to the rc with the script, never by hand (GRPH-2663):
 
@@ -87,6 +100,66 @@ release is not approving the other.
 The refusal is not fussiness. A version number on PyPI **can never be reused**: a wrong one
 published once is published forever, and the only remedy is another number. Everything the
 workflow does before uploading exists to make that impossible.
+
+## A release needs a full CI pass (GRPH-3613)
+
+`publish` refuses a CalVer cut unless CI passed in full on the commit it packs, or on the commit
+below it when this one differs only by the version stamp (the four files `stamp` writes, nothing
+else). Required, from the commit's check runs: every Backend SQLite shard (3) and Postgres shard
+(4), the web tests + build, the CLI tests, the fleet supervisor tests, the Windows fleet shards (3)
+and Windows CLI tests, and the `CI` gate. A suite that is missing, failed or skipped makes the
+refusal list it by name. This runs under `--dry-run` too, before anything is tagged.
+
+CI skips an area when nothing in it changed. A skipped suite counts only if you name an earlier
+commit whose green run of it covers it. That commit must be an ancestor of the commit whose run
+counts, and no file in that suite's area (the `changes` filters in `.github/workflows/ci.yml`)
+may have changed between the two. A named pass is refused for a suite that did not run unless
+GitHub reported the job as skipped. It is also refused when that suite's filter cannot be read
+from `ci.yml` (renamed, empty, or written in a form the script does not parse): an area that
+cannot be compared is not treated as unchanged. The refusal has one entry for each skipped suite,
+with a ready `--prior-pass` argument for the newest earlier commit that qualifies, or a statement
+that none does:
+
+```bash
+python3 scripts/graphban_release.py publish --prior-pass 'CLI tests=<commit>' --prior-pass 'Windows CLI tests=<commit>'
+```
+
+The suite is one of the labels printed in the refusal. Named passes are printed and written into
+the release notes. To publish without a full pass, an owner passes `--override-by <name>
+--override-reason "<why>"`. Both are required; the release notes end with
+`Full CI pass overridden by <name>: <why>`. Uploading onto an existing release appends that
+line to the notes already on GitHub. Those notes are read first; if `gh` cannot read them,
+`publish` stops before uploading anything, because editing would replace them with the one line.
+
+## Recording a release with Graphban
+
+`publish` records each box release it publishes (GRPH-3489): after the GitHub Release exists it sends
+the version, tag, commit, publish time and the commits in the release (`git rev-list <previous
+tag>..<tag>`) to Graphban. Fleet and CLI releases are published by pushing `fleet-v*` / `cli-v*`
+tags; those workflows cannot reach Graphban, so recording them is the manual `record` step above.
+The previous tag is the previous tag of the same family. A tag of no known family is refused
+rather than recorded as the whole history. "Released" means published; it does not mean an install
+runs it. A task is in a release when its merge commit is in that list. A merged task with no merge
+commit on record reads `unknown`, never unreleased or released by a guess.
+
+If recording fails the release stays published. The command prints a warning and
+`python3 scripts/graphban_release.py record <version>` to run it again; repeating a record for the
+same version never makes a second release. A later `record` uses the tagged commit's date as
+`published_at`.
+
+Another project's release tool uses the same call. The caller sends the commit list, so a private
+repository or a Graphban server with no access to it still records correctly:
+
+```bash
+curl -X POST "$GRAPHBAN_URL/api/projects/$PROJECT_ID/releases" \
+  -H "X-API-Key: $GRAPHBAN_API_KEY" -H "Content-Type: application/json" \
+  -d "{\"version\": \"1.4.0\", \"tag\": \"v1.4.0\", \"commit\": \"$(git rev-parse v1.4.0^{commit})\",
+       \"published_at\": \"$(date -u +%FT%TZ)\",
+       \"commits\": $(git rev-list v1.3.0..v1.4.0 | jq -R . | jq -s .)}"
+```
+
+The key needs the `write` scope on that project. Read the result with
+`GET /api/projects/$PROJECT_ID/releases/1.4.0` and `GET /api/projects/$PROJECT_ID/release-tasks`.
 
 ## Roll out a new gbfleet: one canary host first
 
@@ -229,3 +302,43 @@ sections in this order.
 Beta tag. The bump is a commit of `Formula/gban.rb` in
 [`asc-me/homebrew-tap`](https://github.com/asc-me/homebrew-tap), after that Stable publish.
 A Beta publish leaves the tap where it is.
+
+## Release notes format (GRPH-3490)
+
+`graphban_release.py notes` and `publish` build the CalVer release body from the **tasks**
+(`GRPH-n` in each landing's title), not from GitHub labels. The Updates page reads this
+format. Under `**Since <previous>**`, in this order, each block present only when it has lines:
+
+```
+**Highlights**
+* fleet 0.18.12 released (#1359)
+* PRD GRPH-P9: Attached boxes (completes this PRD's tasks)
+
+**Since 2026.10.3**
+**PRD GRPH-P9: Attached boxes** (completes this PRD's tasks)
+- #1347 [feature] [ui] Attached box fetches its own notes (GRPH-1344)
+**Fixes**
+- #1348 Fix the summary pill (GRPH-1345)
+**Performance**
+**Other changes**
+- #1359 [fleet 0.18.12] Bump graphban-fleet
+**Security**
+```
+
+- **PRD heading**: one per PRD, with its title, then its changes whatever their type. The
+  parenthesis is `completes this PRD's tasks` when no task of the PRD is left unfinished, else
+  `adds to this PRD's tasks`. A task with a PRD and no type has no type tag.
+- **Fixes**, **Performance**: tasks with no PRD, by type. **Other changes**: every other
+  change with no PRD (features, chores, unknown type, no task, or a task the server does not
+  know). Nothing is dropped and no tag is guessed.
+- A change line is `- #<pr> [<package>] [<type>] [<area>] <title>`; tags are omitted when
+  unknown. Area never decides the group. A pull request with several tasks is listed under
+  each task's own heading.
+- **Highlights** are `* ` lines: package releases (`fleet`, `cli`) and one line per PRD, not
+  one per pull request.
+- If the tasks cannot be read the notes publish as the plain `- ` list, and the command
+  prints `could not read the tasks — <why>` on stderr.
+- **Security**: the command asks the person publishing, on the terminal, whether to list the
+  tasks marked `severity: security` under `**Security**`. Anything but yes, or no terminal to
+  ask (CI), leaves the heading out; those fixes then appear as ordinary changes, unmarked,
+  and the command says on stderr that they were not listed, without naming them.

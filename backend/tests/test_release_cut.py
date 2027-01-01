@@ -23,6 +23,22 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 VER, NEXT = "2026.09.4", "2026.09.5"
 
 
+@pytest.fixture(autouse=True)
+def isolated_graphban_home(tmp_path, monkeypatch):
+    """Keep `server_config` off this machine's `~/.graphban`.
+
+    A box that has run `gban setup` has a real URL and key. `publish` then
+    records the cut against that server, and the suite's resolver refuses the
+    live host (GRPH-2387). CI has no such home, so the same tests stay green
+    there. Tests that mean to stub the record pass `record=` themselves.
+    """
+    home = tmp_path / "graphban-home"
+    home.mkdir()
+    monkeypatch.setenv("GRAPHBAN_HOME", str(home))
+    for var in ("GRAPHBAN_URL", "GRAPHBAN_API_KEY", "GRAPHBAN_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _git(repo: pathlib.Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
@@ -246,11 +262,18 @@ def test_THE_CALL_publish_packs_the_ref_not_cwd_and_attaches_the_tarball(tmp_pat
         return 0
 
     gh = FakeGH()
+    recorded: list[tuple[str, str]] = []
+
+    def record(version, commit, commits, *, published_at):
+        recorded.append((version, commit))
+        return None
+
     rc = rel.cmd_publish(
         src, None, ref="origin/main", out=out, fetch=False, api_only=False,
-        dry_run=False, pack=pack, gh_run=gh,
+        dry_run=False, pack=pack, gh_run=gh, record=record,
     )
     assert rc == 0
+    assert recorded == [(VER, sha)]
     assert seen, "pack was not called"
     assert seen[0][0] == sha
     assert seen[0][0] != "HEAD"

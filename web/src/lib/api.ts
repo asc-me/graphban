@@ -1,4 +1,4 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea } from "@/lib/types";
+import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -230,6 +230,8 @@ export interface ArbiterTry {
 export interface ArbiterState {
   project_id: string;
   on: boolean;
+  /** GRPH-3424: follow the server, or this project's own on or off. Absent on an older server. */
+  mode?: "follow" | "on" | "off";
   /** Only a signed-in project owner or admin may turn it on or off. */
   can_change: boolean;
   /** GRPH-3200: "Look up industry standards" — the arbiter may web-search. Off by default; absent on an older server. */
@@ -407,15 +409,38 @@ export function refusalRule(e: unknown): string | null {
   }
 }
 
+const SIGNIN_ENDED_KEY = "al_signin_ended";
+
+/** Why the last browser sign-in ended, and the page the person was on (GRPH-P167). Set when
+ *  a refresh is refused for maximum age; read once by the sign-in page. */
+export function takeSignInEnded(): { reason: "max_age"; path: string } | null {
+  const raw = sessionStorage.getItem(SIGNIN_ENDED_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+export function clearSignInEnded() {
+  sessionStorage.removeItem(SIGNIN_ENDED_KEY);
+}
+
 async function refresh(): Promise<boolean> {
   const rt = getRefreshToken();
   if (!rt) return false;
   const res = await fetch("/api/auth/refresh", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ refresh_token: rt }),
+    body: JSON.stringify({ refresh_token: rt, client: "browser" }),
   });
   if (!res.ok) {
+    if (res.status === 401 && (await res.clone().text().catch(() => "")).includes("session max_age")) {
+      sessionStorage.setItem(
+        SIGNIN_ENDED_KEY,
+        JSON.stringify({ reason: "max_age", path: window.location.pathname + window.location.search }),
+      );
+    }
     setRefreshToken(null);
     accessToken = null;
     return false;
@@ -540,6 +565,8 @@ export interface ProjectLink {
   /** `live`, `requested` (waiting for the linked project's owner) or `declined` (GRPH-3496). */
   consent?: "live" | "requested" | "declined";
   agreed_by_user_id?: string | null;
+  /** Live with no recorded agreement: made before owners were asked (GRPH-3497). */
+  made_before_owners_asked?: boolean;
 }
 
 /** GET /projects/{id}/links adds which end this project is. */
@@ -1625,6 +1652,12 @@ export const api = {
   specSecurityReview: (projectId: string, slug: string) =>
     request<SpecSecurityReview>(
       `/specs/${encodeURIComponent(slug)}/security-review?project_id=${encodeURIComponent(projectId)}`),
+  /** The Stack ids a box can be linked to with `%% stack <box>: <id>` (GRPH-3460). */
+  specStackIds: (projectId: string) =>
+    request<{ ids: SpecStackId[] }>(`/specs/stack-ids?project_id=${encodeURIComponent(projectId)}`),
+  /** Does the live design match the recorded Stack map (GRPH-3460). Counts only when `measured`. */
+  specMatch: (projectId: string) =>
+    request<SpecMatch>(`/specs/match?project_id=${encodeURIComponent(projectId)}`),
   // The Spec reader (GRPH-1319). Writes go to the services that own each record.
   specPrd: (projectId: string, id: string) =>
     request<SpecPrdFacts>(`/specs/prds/${id}?project_id=${encodeURIComponent(projectId)}`),
@@ -2216,6 +2249,27 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ on }),
     }),
+  /** GRPH-3424: follow the server, or set this project's own on or off. */
+  setArbiterMode: (id: string, mode: "follow" | "on" | "off") =>
+    request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`, {
+      method: "PUT",
+      body: JSON.stringify({ mode }),
+    }),
+  /** GRPH-3424: the server's arbiter setting. */
+  arbiterSetting: () => request<ArbiterSetting>("/settings/arbiter"),
+  /** Server admin, signed in: change the server's switch, model or concurrency. */
+  setArbiterSetting: (patch: { on?: boolean; model?: string; max_running?: number }) =>
+    request<ArbiterSetting>("/settings/arbiter", { method: "PUT", body: JSON.stringify(patch) }),
+  /** GRPH-3433: what the Arbiter page shows. */
+  arbiterStatus: () => request<ArbiterStatus>("/settings/arbiter/status"),
+  /** GRPH-3426: the watcher keys and what each machine reported. Server admin. */
+  arbiterKeys: () => request<ArbiterKeyRow[]>("/settings/arbiter/keys"),
+  /** Makes a watcher key; `plaintext` is in this reply and nowhere else. */
+  makeArbiterKey: () =>
+    request<ArbiterKeyRow & { plaintext: string }>("/settings/arbiter/keys", { method: "POST", body: JSON.stringify({}) }),
+  /** Revoke one machine's key (the route that revokes arbiter watcher keys). */
+  revokeArbiterKey: (keyId: string) =>
+    request<void>(`/settings/arbiter/keys/${encodeURIComponent(keyId)}`, { method: "DELETE" }),
   /** GRPH-3200: turn "Look up industry standards" on or off. Owner or admin, signed in; an API key is refused. */
   setArbiterStandards: (id: string, standards: boolean) =>
     request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`, {
@@ -2905,6 +2959,23 @@ export interface SpecSecurityFinding {
   accepted_reason: string | null;
   accepted_until: string | null;
   details?: string;
+}
+
+export interface SpecStackId { id: string; label: string; kind: string | null; link: string }
+
+export interface SpecMatch {
+  status: "measured" | "no_map" | "map_stale" | "incomplete";
+  reason?: string;
+  components?: {
+    matched: string[]; recorded_not_drawn: string[]; drawn_not_recorded: string[];
+    unlinked: string[]; unresolved: string[];
+  };
+  connections?: {
+    matched: string[]; recorded_not_drawn: string[]; drawn_not_recorded: string[];
+    unlinked: number; protocol_differences: { connection: string; drawn: string; recorded: string }[];
+  };
+  exceptions?: { off_map: { box: string; reason: string }[]; undrawn: { id: string; reason: string; in_map: boolean }[] };
+  counts?: Record<string, number>;
 }
 
 export type SpecSecurityReview =

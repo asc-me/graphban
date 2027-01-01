@@ -177,6 +177,10 @@ def refresh(body: RefreshIn, db: Session = Depends(get_db)):
         except sessions_svc.SessionDead as exc:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, f"session {exc.reason}") from None
         sessions_svc.touch(db, ses)
+    elif body.client == "browser":
+        # GRPH-P167: a browser sign-in from before sessions existed has no start date, so no
+        # maximum age can be counted. It is refused once and the person signs in again.
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session unknown")
     # A token minted before sessions existed carries no sid and keeps refreshing on `tv`
     # alone: upgrading the box must not sign out every CLI already in the field.
     return _pair(user, sid)
@@ -198,7 +202,8 @@ def my_sessions(user: User = Depends(get_current_user), db: Session = Depends(ge
                 authorization: str | None = Header(default=None)):
     """The caller's sign-ins (GRPH-P137 Sessions): machine, kind, last activity (including
     activity by any live key the session owns), live-key count, and state — `active`,
-    `revoked` or `expired` (idle past the refresh lifetime). `current` marks the caller's
+    `revoked`, `expired` (idle past the refresh lifetime) or `max_age` (a browser sign-in past
+    `BROWSER_SESSION_MAX_DAYS`; `ends_at` is its end date, null for `gban`). `current` marks the caller's
     own sign-in. Newest first."""
     return sessions_svc.list_for(db, user, current_sid=_token_sid(authorization))
 

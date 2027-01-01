@@ -68,6 +68,9 @@ os.environ["BCRYPT_ROUNDS"] = "4"
 # so it runs with the check off. test_signup_email_domains turns it back on to prove the
 # default blocks.
 os.environ["ALLOW_PLACEHOLDER_EMAILS"] = "true"
+# The suite boots the app on Postgres with the published default secret; only this machine
+# reaches a test run, which is what lets a published secret start (GRPH-3499).
+os.environ["BIND_ADDRESS"] = "127.0.0.1"
 
 
 def _database_per_worker() -> None:
@@ -190,6 +193,8 @@ from tests import schema_probe
 def pytest_configure(config):
     from tests import noresolver
 
+    from app import event_setup
+    event_setup.setup()  # GRPH-3596: tests are an entry point
     noresolver.install()
     # The controller mints the directory; xdist workers inherit it through the environment
     # when execnet spawns them. `setdefault` is what makes the worker keep the inherited
@@ -203,6 +208,7 @@ def pytest_configure(config):
         "markers", "pure: skip the per-test snapshot and refuse database connections")
     config.addinivalue_line(
         "markers", "sign_off_gate: run `review.sign_off_before_done` as production does (on)")
+    _kind_gate_marker(config)
     config.addinivalue_line(
         "markers", "outside_review_switch: run `review.outside_review` as production does (off)")
     config.addinivalue_line(
@@ -210,11 +216,57 @@ def pytest_configure(config):
                    "for the linked project's owner, GRPH-3496)")
 
 
+def _kind_gate_marker(config):
+    config.addinivalue_line(
+        "markers", "kind_gate: run the GRPH-3485 check (a type before `next`) as production does")
+
+
+#: GRPH-3485. Test files of the internal paths that create a task or promote one to `next`.
+#: Every test in them runs with the check ON, so a path that starts failing on it fails
+#: here. A fixture in one of these files that puts a task in `next` gives it a type. A new
+#: internal path's test file belongs on this list.
+KIND_GATE_FILES = frozenset({
+    "test_assistant_approval.py",       # the in-app assistant's update_item / create_item
+    "test_assistant_tools.py",
+    "test_bench_key_limits.py",         # bench.open_run
+    "test_bench_runs.py",
+    "test_decompose.py",                # decompose_prd, splits, walk items
+    "test_decompose_blocks.py",
+    "test_decompose_prd.py",
+    "test_decompose_split_dependencies.py",
+    "test_decompose_walk_clauses.py",
+    "test_delegation.py",               # the S attempt cap's wait
+    "test_dropped_scope_promotion.py",  # prds.promote_dropped
+    "test_evals.py",                    # eval fixtures
+    "test_gitops.py",                   # gitops.file_migration_plan
+    "test_item_kind.py",
+    "test_line_intake.py",              # a bug request accepted onto the line
+    "test_link_oversight.py",           # suggestions.file_suggestion
+    "test_outside_review.py",           # outside_review.file
+    "test_phase5.py",                   # the GitHub issue webhook, the platform issue route
+    "test_prd_link_delivery.py",
+    "test_prd_links.py",
+    "test_project_link_specs.py",       # project_links' proposed contract change
+    "test_project_sync_proposals.py",   # console proposals: create and edit
+    "test_request_triage_actions.py",   # requests.accept_request
+    "test_runs_api.py",
+    "test_shard_refresh_item.py",       # the shard-weight filing
+    "test_spec_review_details.py",      # spec_reviews' security fix
+    "test_spec_reviews.py",
+    "test_triage_console_wire.py",      # triage accept, routed requests
+    "test_triage_decisions.py",
+    "test_triage_moves.py",
+})
+
+
 def pytest_collection_modifyitems(config, items):
-    """CI sharding: keep only this shard's files (see tests/sharding.py). A no-op unless
-    `GRAPHBAN_TEST_SHARD` is set."""
+    """Mark the `KIND_GATE_FILES` tests, then CI sharding: keep only this shard's files (see
+    tests/sharding.py), a no-op unless `GRAPHBAN_TEST_SHARD` is set."""
     from tests import sharding
 
+    for it in items:
+        if it.path.name in KIND_GATE_FILES:
+            it.add_marker(pytest.mark.kind_gate)
     kept, dropped = sharding.select(items, sharding.env_value())
     if dropped:
         config.hook.pytest_deselected(items=dropped)
@@ -312,11 +364,22 @@ def _no_name_resolution():
 
 
 @pytest.fixture(autouse=True)
+def _kind_gate_off(request, monkeypatch):
+    # GRPH-3485: production refuses an untyped new task in `next`. The existing suite files
+    # many `next` tasks as bare fixtures that no type would change; a test marked
+    # `kind_gate` runs the check, and so does every test in a `KIND_GATE_FILES` file.
+    if request.node.get_closest_marker("kind_gate") is None:
+        from app.services import items as items_svc
+        monkeypatch.setattr(items_svc, "_KIND_GATE", False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _reset_rate_limit():
     # The spam limiter keeps in-process state; clear it so tests don't leak counts.
-    from app.services import spam
+    from app.services import ratelimit
 
-    spam._hits.clear()
+    ratelimit._hits.clear()
     yield
 
 

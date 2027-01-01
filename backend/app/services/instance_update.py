@@ -40,6 +40,7 @@ import time
 import httpx
 
 from app.config import settings
+from app.security.startup import published_secret_refusal
 from app.version import __version__
 
 logger = logging.getLogger("graphban.instance_update")
@@ -72,6 +73,8 @@ NATIVE_ROOT = "/opt/graphban"
 COMPOSE_LOG = "/run/graphban-apply/deploy.log"
 NATIVE_LOG = "upgrade.log"
 _HELPER_TIMEOUT = 3.0
+# apply answers after the helper's git status/fetch/checkout; a loaded box took ~9s (GRPH-3569).
+_APPLY_TIMEOUT = 120.0
 _DOWNLOAD_TIMEOUT = 60.0
 
 NOTE_PLACEHOLDER = (
@@ -697,6 +700,15 @@ def apply(tag: str, *, check_fn=None, send=None, native_start=None,
     latest = (payload.get("latest") or {}).get("tag") or ""
     if (tag or "").strip() != latest:
         return {"ok": False, "status": 409, "error": "tag is not the advertised cut"}
+    refusal = published_secret_refusal()
+    if refusal:
+        # BEFORE anything is replaced: the new version would not start on this secret, and
+        # the running one stays up (GRPH-3500). Same check as the startup refusal.
+        return {"ok": False, "status": 409,
+                "error": f"The update was not started, and the running version is untouched: "
+                         f"the new version would refuse to start. {refusal} Changing the "
+                         f"secret signs everyone out; API keys keep working and stored "
+                         f"provider keys stay readable."}
     via = (payload.get("via") or "").strip()
     if via not in ("compose", "native"):
         # Empty via is unknown, not compose. Defaulting here would start deploy.sh
@@ -708,8 +720,11 @@ def apply(tag: str, *, check_fn=None, send=None, native_start=None,
         asset = (payload.get("latest") or {}).get("asset") or ""
         got = starter(latest, asset)
     else:
-        send_fn = send if send is not None else talk
-        got = send_fn({"op": "apply", "tag": latest})
+        msg = {"op": "apply", "tag": latest}
+        if send is not None:
+            got = send(msg)
+        else:
+            got = talk(msg, timeout=_APPLY_TIMEOUT)
     if not got.get("ok"):
         return {"ok": False, "status": 502, "error": got.get("error") or "apply refused"}
     return {"ok": True, "status": 202, "started": True, "tag": latest,
