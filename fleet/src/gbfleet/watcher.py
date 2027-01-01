@@ -1979,11 +1979,19 @@ SPEC_REVIEW_GRAPHBAN_TOOLS = (
 SPEC_REVIEW_PROMPT = (
     "You are the security reviewer for the system spec {slug}, version {version}. Register "
     "with register_agent using the enrolment code in the file {seat_file}: it is a seat minted "
-    "for this one review, so read it and never print it. Read the spec with get_document, read "
-    "the code it cites, and judge whether its security claims are true. Then call "
-    "record_spec_review once for {slug}: what you found, what you checked and found sound, and "
-    "what you did not check. You only record a review; never approve the spec, accept a risk "
-    "or change anything. Then exit.")
+    "for this one review, so read it and never print it. Follow graphban-spec-review. Read the "
+    "spec with get_document and the code it cites. "
+    "(1) Is the design secure? Consider each attacker: someone with no account, a member of "
+    "another organization, a read-only member, the holder of a stolen key or session, a "
+    "misbehaving agent with a narrow key, and a linked project. Name what the spec leaves out "
+    "as well as what it gets wrong. "
+    "(2) Does the spec agree with the project's own rules? Check it against the "
+    "harness and custom rules that apply and the controls the project chose. "
+    "(3) For a spec being accepted as built, check each statement against the code. "
+    "(4) After an edit, read only sections_read plus every finding still open. "
+    "Then call record_spec_review once for {slug}: what you found, what you checked and found "
+    "sound, and what you did not check. You only record a review; never approve the spec, "
+    "accept a risk or change anything. Then exit.")
 
 
 class SpecReviewView(Protocol):
