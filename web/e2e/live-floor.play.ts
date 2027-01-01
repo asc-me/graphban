@@ -437,7 +437,16 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
               [tr.left, tr.bottom],
             ] as const) {
               if (!insideRounded(x, y, left, top, right, bottom, radii)) {
-                problems.push(`${id}: "${text}" crosses the pill outline`);
+                const chip = pill.querySelector('[data-testid="ticket-chip-bounces"]')?.getBoundingClientRect();
+                const station = pill.closest('[data-testid="station"]')?.getBoundingClientRect().width ?? 0;
+                const box = (b: DOMRect) =>
+                  `${b.width.toFixed(2)}x${b.height.toFixed(2)} fromRight=${(r.right - b.right).toFixed(2)} fromTop=${(b.top - r.top).toFixed(2)}`;
+                problems.push(
+                  `${id}: "${text}" crosses the pill outline` +
+                  ` pill=${r.width.toFixed(2)}x${r.height.toFixed(2)} pad=${cs.paddingTop}/${cs.paddingRight}` +
+                  ` radius=${cs.borderTopRightRadius} station=${station.toFixed(1)}` +
+                  ` chip=${chip ? box(chip) : "none"} text=${box(tr)} font=${getComputedStyle(parent).fontFamily}`,
+                );
                 break;
               }
             }
@@ -458,6 +467,47 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
     els.map((el) => el.getBoundingClientRect().width),
   );
   expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
+  await page.evaluate(() => document.fonts.ready);
+
+  // GRPH-3621 failed with the original fixture, which loaded only index.css.
+  // Use the same system stacks even when the app's web fonts are available.
+  const fallback = await page.addStyleTag({
+    content: ":root { --font-sans: system-ui, sans-serif; --font-mono: ui-monospace, monospace; }",
+  });
+  await expect(page.getByTestId("ticket-chip-bounces").first()).toHaveCSS("font-family", "ui-monospace, monospace");
+  await measure();
+  await fallback.evaluate((style) => style.remove());
+  await measure();
+
+  // Check a taller text box even on machines with a short system font. Raise the
+  // ascent of the loaded Plex face on the bounce chips and verify the change.
+  const plexHeight = await page.evaluate(() => {
+    const chip = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
+    const node = [...(chip?.childNodes ?? [])].find((n) => (n.nodeValue ?? "").trim() === "2");
+    const range = document.createRange();
+    range.selectNodeContents(node!);
+    return [...range.getClientRects()].find((b) => b.height > 0)?.height ?? 0;
+  });
+  const tall = await page.evaluate(async () => {
+    const names = performance.getEntriesByType("resource").map((e) => e.name);
+    const srcUrl = names.find((n) => n.includes("ibm-plex-mono-latin-400-normal") && n.includes(".woff2"));
+    if (!srcUrl) return { loaded: false, height: 0, files: names.filter((n) => n.includes("woff")).slice(0, 6) };
+    const style = document.createElement("style");
+    style.textContent = `@font-face{font-family:"Tall Fallback";src:url("${srcUrl}") format("woff2");font-weight:400;font-style:normal;font-display:block;ascent-override:110%;descent-override:35%;line-gap-override:0%;}`;
+    document.head.appendChild(style);
+    for (const el of document.querySelectorAll<HTMLElement>('[data-testid="ticket-chip-bounces"]')) {
+      el.style.fontFamily = '"Tall Fallback", ui-monospace, monospace';
+    }
+    await document.fonts.load('400 8.5px "Tall Fallback"');
+    const chip = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
+    const node = [...(chip?.childNodes ?? [])].find((n) => (n.nodeValue ?? "").trim() === "2");
+    const range = document.createRange();
+    range.selectNodeContents(node!);
+    const height = [...range.getClientRects()].find((b) => b.height > 0)?.height ?? 0;
+    return { loaded: document.fonts.check('400 8.5px "Tall Fallback"'), height };
+  });
+  expect(tall.loaded, JSON.stringify(tall)).toBe(true);
+  expect(tall.height, `taller face did not grow the "2" (plex ${plexHeight}, tall ${tall.height})`).toBeGreaterThan(plexHeight);
   await measure();
 
   await page.setViewportSize({ width: 1568, height: 900 });
@@ -466,6 +516,7 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
   await first.waitFor({ timeout: 120_000 });
   await first.getByRole("button", { name: "Core Platform", exact: true }).click();
   await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await page.evaluate(() => document.fonts.ready);
   await measure();
 });
 
