@@ -5,16 +5,16 @@ whether it failed, commits behind, whether a trial merge conflicts and how many 
 conflict, the target commit and a short fixed failure phrase. Nullable until a watcher
 reports; cleared when the method, target or target branch changes. Reversible.
 
-Revision ID: 0383
-Revises: 0382
+Revision ID: 0384
+Revises: 0383
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0383"
-down_revision: Union[str, None] = "0382"
+revision: str = "0384"
+down_revision: Union[str, None] = "0383"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

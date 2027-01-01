@@ -627,4 +627,4 @@ def test_the_last_look_migration_upgrade_and_downgrade_round_trip():
     _run(eng, mod.downgrade)
     cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
     assert "last_look" not in cols
-    assert mod.down_revision == "0382"
+    assert mod.down_revision == "0383"
