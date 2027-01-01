@@ -360,3 +360,28 @@ def test_adopt_drops_no_spec_candidate_without_posting(repo, monkeypatch, capsys
     assert cli.main(["bench", "adopt", cid, "--repo", str(repo), "--server", "http://x",
                      "--project", "p"]) == 1
     assert fake.sent is None and "no_spec" in capsys.readouterr().out
+
+
+def test_web_features_merge_is_labelled_b5_not_b7():
+    assert H.capabilities_for_paths(
+        ["web/src/features/a.tsx", "web/src/features/a.test.tsx"]) == ["B5"]
+    c = _cand(touchpoints=["web/src/features/a.tsx"])
+    assert H.to_task(c, spec={"description": "d", "acceptance": []})["capabilities"] == ["B5"]
+    assert H.to_task(c, "B7", {"description": "d", "acceptance": []})["capabilities"] == ["B7"]
+
+
+def test_hybrid_path_keeps_every_matching_layer_leaf():
+    """A path that matches two layers keeps both leaves. Sabotage: decide B leaves from
+    `_layer`, which returns only the first match, and the second leaf disappears."""
+    assert H.capabilities_for_paths(
+        ["cli/tests/fixtures/ruby/lib/app/models/user.rb"]) == ["A4", "B4", "B7"]
+    assert H.capabilities_for_paths(["web/src/lib/models/x.ts"]) == ["A4", "B4", "B5"]
+    assert H.capabilities_for_paths(["fleet/src/gbfleet/services/x.py"]) == ["B3", "B7"]
+    assert H.capabilities_for_paths(["web/src/features/routers/a.ts"]) == ["B1", "B5"]
+
+
+def test_size_band_follows_file_count():
+    def band(n):
+        c = _cand(touchpoints=[f"f{i}.py" for i in range(n)])
+        return H.to_task(c, spec={"description": "d", "acceptance": []})["size_band"]
+    assert [band(1), band(2), band(4), band(5)] == ["S", "M", "M", "L"]

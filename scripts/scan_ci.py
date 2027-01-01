@@ -254,6 +254,8 @@ FLEET_READERS = {
     "fleet/src/gbagent/*.py": _SOURCE,
     # Additional direct readers. A path takes the union of every matching row.
     "fleet/src/gbfleet/block.py": ("blocks",),
+    # `harness_capabilities`: harvest's path labelling against the server's (GRPH-3697).
+    "fleet/src/gbfleet/bench/harvest.py": ("harness_capabilities",),
     "fleet/src/gbfleet/until.py": ("runs", "runs_lifecycle"),
     # `outside_review`: the watcher's seat and seat-key mint against the real server (GRPH-3053).
     # `rulings`: the ruling-wanted watcher's whole start against the real server (GRPH-3110).

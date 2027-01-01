@@ -25,6 +25,10 @@ CAPABILITY_LEAVES: tuple[str, ...] = (
 )
 
 KINDS = ("build", "review")
+#: D1: a build task claims only the skill it tests, one main capability, two at most.
+MAX_BUILD_CAPABILITIES = 2
+#: D2: S is one file, M is 2 to 4 files, L is 5 or more.
+SIZE_BANDS = ("S", "M", "L")
 EXPECTS = ("bounce", "sign_off")
 _SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
@@ -104,6 +108,10 @@ def _task(row: dict, index: int) -> Task:
     for cap in caps:
         if cap not in CAPABILITY_LEAVES:
             raise _fail(tid, "capabilities", f"names {cap!r}, which is not a PRD-41 leaf")
+    if kind == "build" and len(caps) > MAX_BUILD_CAPABILITIES:
+        raise _fail(tid, "capabilities",
+                    f"claims {len(caps)} capabilities; a build task claims at most "
+                    f"{MAX_BUILD_CAPABILITIES}")
     brief = row.get("brief")
     if not isinstance(brief, dict):
         raise _fail(tid, "brief", "is required (title, description, acceptance)")
@@ -136,13 +144,16 @@ def _task(row: dict, index: int) -> Task:
         if expect not in EXPECTS:
             raise _fail(tid, "expect", f"must be one of {', '.join(EXPECTS)}, not {expect!r}")
         ref = _str(row, tid, "ref")
+    size_band = _str(row, tid, "size_band", required=kind == "build")
+    if kind == "build" and size_band not in SIZE_BANDS:
+        raise _fail(tid, "size_band", f"must be one of {', '.join(SIZE_BANDS)}, not {size_band!r}")
     quick = row.get("quick", False)
     if not isinstance(quick, bool):
         raise _fail(tid, "quick", "must be true or false")
     return Task(
         quick=quick, id=tid, kind=kind, base_sha=base_sha, title=title, description=description,
         acceptance=acceptance, touchpoints=_strs(row, tid, "touchpoints"),
-        capabilities=caps, size_band=_str(row, tid, "size_band"), check=check,
+        capabilities=caps, size_band=size_band, check=check,
         reference=reference, expect=expect, ref=ref, literal=literal,
     )
 

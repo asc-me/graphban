@@ -48,7 +48,8 @@ def test_fixture_root_ignores_bytecode(repo):
 
 def test_h5_and_c1_ignore_committed_bytecode(repo, tmp_path):
     branch = _child(repo, tmp_path)
-    task = _task()
+    import dataclasses
+    task = dataclasses.replace(_task(), capabilities=("H5", "C1"))
     leaves = run_mod.leaf_verdicts(task, repo, branch, "check_green")
     assert leaves["H5"]["verdict"] == "pass", leaves["H5"]
     assert leaves["C1"]["verdict"] == "pass", leaves["C1"]
