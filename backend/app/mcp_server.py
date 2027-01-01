@@ -1043,14 +1043,15 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "bench",
         "description": (
-            "PLANNER ONLY. open_run: scratch project + seats. post_result: no telemetry. "
-            "*_tasks need expected_version."
+            "PLANNER ONLY. open_run: scratch project + seats. "
+            "*_tasks need expected_version. *_study: unscored; get_study takes body.id."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["open_run", "post_result", "get_suite",
-                                                      "adopt_tasks", "remove_tasks"]},
+                                                      "adopt_tasks", "remove_tasks", "add_study",
+                                                      "get_study", "list_studies"]},
                 "body": {"type": "object"},
             },
             "required": ["action", "body"],
@@ -1059,9 +1060,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "retire_wave",
         "description": (
-            "PLANNER ONLY. Revoke the seats YOU minted and release what agents on them hold. Does "
-            "NOT stop any process — `agents_still_running` names the ones still building against "
-            "dead seats."
+            "PLANNER ONLY. Revoke the seats YOU minted; their holds release. Does "
+            "NOT stop processes; `agents_still_running` names them."
         ),
         "inputSchema": {
             "type": "object",
@@ -4302,6 +4302,12 @@ def tool_get_context(call: ToolCall) -> Any:
         # with repo null; an unreported or unreadable target carries `target_state`.
         "contribution": contributions_svc.for_agent(db, pid, project_repo),
         "contributions": stored,
+        # GRPH-3562, P170. The command a project with no CI declared (Project.no_ci,
+        # GRPH-3052), so the target-moved watcher can run it for a clean update. None
+        # when the project has CI or no command is stored. Reply-only, like
+        # `release_channel`: declaring it on the output schema puts the manifest over
+        # its ceiling, and every key would pay for a field only that watcher reads.
+        "test_command": rule_toggles_svc.no_ci_command(db, pid) if pid else None,
         # GRPH-1681. Null = the line has not been created, NOT "no bugs".
         "maintenance_line": lines_svc.context_field(db, pid),
         # GRPH-P104 S3. Unread PRD-link requests and thread messages for this project's
@@ -6091,10 +6097,17 @@ def tool_bench(call: ToolCall) -> Any:
             return bench_svc.adopt_tasks(db, project_id=pid, body=args.get("body") or {})
         if args.get("action") == "remove_tasks":
             return bench_svc.remove_tasks(db, project_id=pid, body=args.get("body") or {})
+        if args.get("action") == "add_study":
+            return bench_svc.add_study(db, project_id=pid, body=args.get("body") or {})
+        if args.get("action") == "get_study":
+            return bench_svc.get_study(db, pid, str((args.get("body") or {}).get("id") or ""))
+        if args.get("action") == "list_studies":
+            return {"studies": bench_svc.list_studies(db, pid)}
     except bench_svc.AttemptRefused as e:
         raise errors.Validation(str(e))
     raise errors.Validation(
-        "action must be open_run, post_result, get_suite, adopt_tasks or remove_tasks")
+        "action must be open_run, post_result, get_suite, adopt_tasks, remove_tasks, "
+        "add_study, get_study or list_studies")
 
 
 def tool_retire_wave(call: ToolCall) -> Any:

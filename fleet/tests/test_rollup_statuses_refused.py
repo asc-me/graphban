@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import subprocess
 
+import pytest
+
 from gbfleet import github_pulls
 
 
@@ -23,6 +25,19 @@ def _run_factory(status_answer):
 def _roll(answer, tmp_path):
     github_pulls._reuse.clear()
     return github_pulls._rollup(tmp_path, "abc", _run_factory(answer), 5.0)
+
+
+@pytest.mark.parametrize("bad_endpoint", ["check-runs", "status"])
+def test_missing_rest_lists_do_not_look_like_an_empty_rollup(tmp_path, bad_endpoint):
+    def run(repo, *args, timeout):
+        endpoint = args[-1].split("?")[0].rsplit("/", 1)[-1]
+        name = "check_runs" if endpoint == "check-runs" else "statuses"
+        data = {} if endpoint == bad_endpoint else {name: []}
+        return subprocess.CompletedProcess([], 0, json.dumps(data), "")
+
+    github_pulls.clear()
+    checks, error, _ = github_pulls._rollup(tmp_path, "abc", run, 5.0)
+    assert checks is None and error.returncode != 0
 
 
 def test_a_refused_status_read_keeps_the_check_runs(tmp_path):
