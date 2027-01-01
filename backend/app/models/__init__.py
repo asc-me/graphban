@@ -6365,7 +6365,7 @@ class ProjectArea(Base):
 class RepoContribution(Base):
     """The contribution method of one project repository (GRPH-3554, P170).
 
-    One row per `(project_id, repo)`, where `repo` is normalized like `Project.repo_url`.
+    One row per `(project_id, repo)`. The setting key drops every trailing `.git` suffix.
     No row reads as `own`: the repository builds, opens PRs and merges as before. Written
     only by `services/contributions`."""
 

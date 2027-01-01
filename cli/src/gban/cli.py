@@ -1379,7 +1379,7 @@ def _adopt_add_repo_target(client, repo: Path, project: str) -> dict | None:
     lists it, or when another project does (adding it to P too would make the remote resolve
     to two projects, which every resolver refuses). The plan names the repository; `--apply`
     appends it; `--undo` removes it again."""
-    remotes = setup_mod.git_remotes(repo, for_matching=True)
+    remotes = setup_mod.git_remotes(repo)
     if not remotes:
         return None
     try:

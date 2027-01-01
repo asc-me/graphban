@@ -129,38 +129,6 @@ def db(_clean_database):
         s.close()
 
 
-@pytest.mark.parametrize("raw, expected", [
-    ("github.com/acme/app.git", "github.com/acme/app"),
-    ("github.com/acme/app.git.git", "github.com/acme/app.git"),
-])
-def test_project_remote_write_resolves_checkout_and_pins_drain(client, auth, db, tmp_path, raw, expected):
-    """GRPH-3554: the checkout name matches a different project. The remote must win."""
-    import subprocess
-
-    from gbfleet.mcp import resolve_project
-
-    from app.models import Project
-    from app.services import contributions, drains, projects
-
-    for name, remote in [("intended", raw), ("app", "github.com/other/app")]:
-        pid = client.post("/api/projects", json={"name": name}, headers=auth).json()["id"]
-        projects.set_repo_url(db.get(Project, pid), remote)
-        db.commit()
-
-    checkout = tmp_path / "app"
-    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-    subprocess.run(["git", "remote", "add", "origin", f"https://{raw}"], cwd=checkout, check=True)
-    key = client.post("/api/api-keys", json={"name": "checkout"}, headers=auth).json()["plaintext"]
-    gb = Graphban(base_url="http://testserver", api_key=key, transport=_Bridge(client, []),
-                  allowed={"list_projects", "get_context"})
-    try:
-        assert resolve_project(gb, checkout) == ("intended", f"matched the git remote {expected!r}")
-    finally:
-        gb.close()
-    assert drains.ensure(db, "intended", "main").repo == expected
-    assert contributions.read(db, "intended", expected)["method"] == "own"
-
-
 def _project(client, auth):
     proj = client.post("/api/projects", json={"name": "Observations"}, headers=auth).json()["id"]
     hand = client.post("/api/api-keys", json={"name": "hand", "project_id": proj},

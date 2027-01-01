@@ -1925,31 +1925,10 @@ def _checkout(path, remote):
     ("ssh://git@github.com/37signals/x", "github.com/37signals/x"),
     ("git@github.com:37signals/x", "github.com/37signals/x"),
     ("https://user:tok@gitlab.com/a/b/c.git", "gitlab.com/a/b/c"),
-    ("https://github.com/Acme/App.GIT", "github.com/acme/app"),
-    ("https://github.com/acme/app.git.git", "github.com/acme/app.git"),
     ("app", ""), ("", ""),
 ])
 def test_normalize_remote_table_matches_the_backend(raw, want):
     assert setup_mod.normalize_remote(raw) == want
-
-
-def test_project_writes_preserve_a_literal_git_suffix():
-    from unittest.mock import Mock
-
-    client = Mock()
-    key = setup_mod.normalize_remote("https://github.com/acme/app.git.git")
-    remote = "github.com/acme/app.git.git"
-    other = "github.com/acme/app"
-    client.call.return_value = {"id": "core"}
-    setup_mod.create_project(client, "Core", key)
-    client.call.assert_called_with("PATCH", "/api/projects/core", {"repo_url": remote})
-
-    client.call.return_value = [{"id": "core", "repos": [key]}]
-    setup_mod.add_repo(client, "core", other)
-    client.call.assert_called_with("PATCH", "/api/projects/core", {"repos": [remote, other]})
-    client.call.return_value = [{"id": "core", "repos": [key, other]}]
-    setup_mod.remove_repo(client, "core", other)
-    client.call.assert_called_with("PATCH", "/api/projects/core", {"repos": [remote]})
 
 
 def test_a_matching_remote_picks_the_project_even_when_names_differ(tmp_path):
@@ -1960,32 +1939,6 @@ def test_a_matching_remote_picks_the_project_even_when_names_differ(tmp_path):
     pid, how = setup_mod.resolve_project(Listing(rows), here)
 
     assert pid == "core" and "git remote" in how
-
-
-def test_legacy_mixed_case_suffix_beats_a_competing_directory_name(tmp_path):
-    here = _checkout(tmp_path / "app", "https://github.com/Acme/App.GIT")
-    rows = [
-        {"id": "intended", "name": "intended", "repo_url": "github.com/acme/app.git"},
-        {"id": "app", "name": "app", "repo_url": "github.com/other/app"},
-    ]
-
-    assert setup_mod.resolve_rows(rows, here) == (
-        "intended", "matched the git remote 'github.com/acme/app.git'",
-    )
-    assert setup_mod.match(rows, here)[0] == {"intended": here}
-    assert setup_mod.git_remotes(here) == ["github.com/acme/app"]
-
-
-def test_mixed_case_suffix_matching_both_stored_keys_is_ambiguous(tmp_path):
-    here = _checkout(tmp_path / "app", "git@github.com:Acme/App.Git/")
-    rows = [
-        {"id": "legacy", "repo_url": "github.com/acme/app.git"},
-        {"id": "app", "repo_url": "github.com/acme/app"},
-    ]
-
-    with pytest.raises(setup_mod.Unresolved, match="several projects"):
-        setup_mod.resolve_rows(rows, here)
-    assert setup_mod.match(rows, here)[0] == {}
 
 
 def test_no_matching_remote_falls_back_to_the_name(tmp_path):

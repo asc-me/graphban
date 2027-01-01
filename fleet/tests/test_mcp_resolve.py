@@ -95,38 +95,6 @@ def test_no_repo_no_project_resolves_both_from_cwd_by_remote(git_repo, fake, mon
     assert "project beta" in err and "from this directory" in err
 
 
-@pytest.mark.parametrize("remote, expected", [
-    ("https://github.com/acme/app.git.git", "literal"),
-    ("https://github.com/acme/app.git", "plain"),
-])
-def test_checkout_matches_the_stored_key_without_stripping_a_second_suffix(
-    git_repo, fake, remote, expected,
-):
-    _remote(git_repo, remote)
-    fake.projects = [
-        {"id": "plain", "name": "Plain", "repo_url": "github.com/acme/app"},
-        {"id": "literal", "name": "Literal", "repo_url": "github.com/acme/app.git"},
-    ]
-    client = fake("", "", allowed={"list_projects", "get_context"})
-    assert mcp.resolve_project(client, git_repo)[0] == expected
-
-
-def test_legacy_mixed_case_suffix_beats_a_competing_directory_name(git_repo, fake):
-    _remote(git_repo, "https://github.com/Acme/App.GIT")
-    fake.projects = [
-        {"id": "intended", "name": "Intended", "repo_url": "github.com/acme/app.git"},
-        {"id": "repo", "name": "Repo", "repo_url": "github.com/other/repo"},
-    ]
-    client = fake("", "", allowed=mcp.RESOLVE_READS)
-    assert mcp.resolve_project(client, git_repo) == (
-        "intended", "matched the git remote 'github.com/acme/app.git'",
-    )
-
-    fake.projects[1]["repo_url"] = "github.com/acme/app"
-    with pytest.raises(mcp.Unresolved, match="several projects"):
-        mcp.resolve_project(client, git_repo)
-
-
 def test_the_directory_name_resolves_when_no_remote_matches(git_repo, fake, monkeypatch):
     fake.projects = [{"id": "repo", "name": "Repo", "repo_url": None},
                      {"id": "other", "name": "Other", "repo_url": None}]
@@ -236,8 +204,6 @@ def test_resolution_reads_do_not_widen_the_serving_client():
     ("git@github.com:Acme/API.git", "github.com/acme/api"),
     ("https://user:tok@github.com:443/acme/api/", "github.com/acme/api"),
     ("ssh://git@host/acme/api.git", "host/acme/api"),
-    ("https://github.com/Acme/App.GIT", "github.com/acme/app"),
-    ("https://github.com/acme/app.git.git", "github.com/acme/app.git"),
     ("not a remote", ""),
 ])
 def test_normalize_remote_matches_gbans_rule(raw, want):

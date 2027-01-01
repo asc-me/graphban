@@ -11,6 +11,7 @@ Each project repository has one method:
 A repository with no `RepoContribution` row is `own`, so a project that never sets one
 behaves exactly as before. This module is the only writer of those rows.
 """
+# area: core
 from __future__ import annotations
 
 import uuid
@@ -28,18 +29,17 @@ DEFAULT_METHOD = "own"
 TARGETED_METHODS = ("fork", "follow")
 
 
-def _normalize(raw, *, field: str) -> str | None:
+def _key(raw: str, *, field: str = "repository") -> str:
+    """Use the same key for a remote and a stored project address, including App.GIT."""
     try:
-        return normalize_repo_url(raw, accept_key=True)
+        key = normalize_repo_url(raw)
     except ValueError as exc:
         raise Validation(f"{field}: {exc}") from exc
-
-
-def _repo(raw, *, field: str = "repository") -> str:
-    repo = _normalize(raw, field=field)
-    if not repo:
+    if not key:
         raise Validation(f"a contribution setting needs a {field}")
-    return repo
+    while key.endswith(".git"):
+        key = key.removesuffix(".git")
+    return key
 
 
 def _paths(raw) -> list[str]:
@@ -61,17 +61,11 @@ def _branch(raw) -> str | None:
 
 
 def row_for(db: Session, project_id: str, repo: str) -> RepoContribution | None:
-    """The stored row for one repository, or None when the repository has no setting.
-
-    `repo` is the stored key. Callers normalize the user's spelling once and pass that
-    key through. Normalizing again strips a repository whose name ends in `.git`
-    (`https://github.com/acme/app.git.git` stores as `github.com/acme/app.git`) and the
-    read or the update hits `github.com/acme/app` instead.
-    """
+    """The stored row for one repository, or None when the repository has no setting."""
     return db.scalar(
         select(RepoContribution).where(
             RepoContribution.project_id == project_id,
-            RepoContribution.repo == repo,
+            RepoContribution.repo == _key(repo),
         )
     )
 
@@ -79,7 +73,7 @@ def row_for(db: Session, project_id: str, repo: str) -> RepoContribution | None:
 def view(repo: str, row: RepoContribution | None = None) -> dict:
     """The public shape of a setting. A missing row is `own`."""
     return {
-        "repo": repo,
+        "repo": _key(repo),
         "method": row.method if row is not None else DEFAULT_METHOD,
         "target_repo": row.target_repo if row is not None else None,
         "target_branch": row.target_branch if row is not None else None,
@@ -90,8 +84,7 @@ def view(repo: str, row: RepoContribution | None = None) -> dict:
 
 def read(db: Session, project_id: str, repo: str) -> dict:
     """Read one repository's setting; no row reads as `own`."""
-    normalized = _repo(repo)
-    return view(normalized, row_for(db, project_id, normalized))
+    return view(repo, row_for(db, project_id, repo))
 
 
 def list_for_project(db: Session, project_id: str) -> list[dict]:
@@ -128,20 +121,17 @@ def set_contribution(
         raise Validation(
             f"unknown contribution method {raw_method!r}; methods are {', '.join(METHODS)}"
         )
-    normalized_repo = _repo(repo)
-    normalized_target = _normalize(target_repo, field="target repository")
+    normalized_repo = _key(repo)
+    normalized_target = (
+        _key(target_repo, field="target repository") if target_repo and target_repo.strip() else None
+    )
 
     if cleaned_method in TARGETED_METHODS:
         if not normalized_target:
             raise Validation(
                 f"method {cleaned_method!r} needs a target repository"
             )
-        # A bare name ending in .git can be a stored key or a remote. Compare
-        # the original inputs under both readings so we only strip one suffix.
-        if (
-            normalized_target == normalized_repo
-            or normalize_repo_url(target_repo) == normalize_repo_url(repo)
-        ):
+        if normalized_target == normalized_repo:
             raise Validation(
                 f"method {cleaned_method!r} refuses a target that is the repository itself: "
                 f"{normalized_repo}"
@@ -170,9 +160,8 @@ def set_contribution(
 
 def clear(db: Session, project_id: str, repo: str) -> dict:
     """Remove a repository's row so it reads as `own` again."""
-    normalized = _repo(repo)
-    row = row_for(db, project_id, normalized)
+    row = row_for(db, project_id, repo)
     if row is not None:
         db.delete(row)
         db.flush()
-    return view(normalized)
+    return view(repo)

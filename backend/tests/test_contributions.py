@@ -10,9 +10,8 @@ Sabotage:
 (b) drop the self-target check for `fork` -> the self-target test fails.
 (c) make `read` return the stored row's method regardless of absence (or raise on no row)
     -> the no-row-is-own test fails.
-(d) normalize a stored key in read, set_contribution, clear or row_for -> the
-    once-normalized key test catches a read, update or deletion of the other row.
-(e) strip `.git` case-sensitively in `normalize_repo_url` -> the `.GIT` self-target cases fail.
+(d) skip the trailing suffix loop in _key -> the address round trips and self-target
+    checks fail for stored project keys, uppercase suffixes and repeated suffixes.
 """
 from __future__ import annotations
 
@@ -27,13 +26,23 @@ from sqlalchemy import create_engine, inspect, text
 from app.errors import Validation
 from app.models import Project
 from app.services import contributions as contrib
-from app.services import projects
 
 _BACKEND = pathlib.Path(__file__).parents[1]
 
 REPO = "github.com/acme/app"
 TARGET = "github.com/upstream/project"
 METHODS = ("own", "fork", "follow", "shared")
+ADDRESSES = (
+    REPO,
+    "https://github.com/acme/app",
+    "git@github.com:Acme/App",
+    "GITHUB.COM/ACME/APP",
+    "github.com/acme/app/",
+    "github.com/acme/app.git",
+    "https://github.com/Acme/App.GIT",
+    "git@github.com:acme/app.git.git",
+    "https://github.com/Acme/App.GIT.git.GIT/",
+)
 
 
 @pytest.fixture()
@@ -102,79 +111,49 @@ def test_fork_accepts_a_target_github_does_not_list_as_parent(db):
 
 
 @pytest.mark.parametrize("method", ["fork", "follow"])
-@pytest.mark.parametrize("repo_raw,target_raw", [
-    (REPO, "github.com/acme/app.git"),
-    ("github.com/acme/app.git", REPO),
-    ("https://github.com/Acme/App.git", "git@github.com:acme/app"),
-    # `.GIT` is the same repository. A case-sensitive suffix strip, done before
-    # lowercasing, leaves it as `github.com/acme/app.git` and the self-target passes.
-    ("https://github.com/Acme/App.GIT", "git@github.com:acme/app"),
-    ("https://github.com/Acme/App.git", "git@github.com:Acme/App.GIT"),
-])
-def test_fork_refuses_a_target_that_is_the_repository_itself(db, repo_raw, target_raw, method):
-    with pytest.raises(Validation) as exc:
-        contrib.set_contribution(
-            db, "core", repo_raw, method=method, target_repo=target_raw,
-        )
-    assert "itself" in str(exc.value)
-    assert contrib.read(db, "core", repo_raw)["method"] == "own"
+@pytest.mark.parametrize("address", ADDRESSES)
+def test_fork_refuses_a_target_that_is_the_repository_itself(db, address, method):
+    for repo, target in [(REPO, address), (address, REPO)]:
+        with pytest.raises(Validation, match="itself"):
+            contrib.set_contribution(db, "core", repo, method=method, target_repo=target)
+    assert contrib.list_for_project(db, "core") == []
 
 
-def test_normalized_key_is_used_once(db):
-    """The project names two distinct repositories, app.git and app."""
-    raw = "https://github.com/acme/app.git.git"
-    other = "https://github.com/acme/app.git"
-    project = db.get(Project, "core")
-    projects.set_repos(project, [raw, other])
+@pytest.mark.parametrize("address", ADDRESSES)
+def test_one_setting_across_address_spellings(db, address):
+    saved = contrib.set_contribution(db, "core", address, method="fork", target_repo=TARGET)
     db.commit()
-    stored = project.repo_url
-    assert stored == "github.com/acme/app.git"
-    assert project.repos == [stored, REPO]
+    assert saved["repo"] == REPO
+    assert contrib.read(db, "core", REPO) == saved
+    assert contrib.row_for(db, "core", address).repo == REPO
 
-    saved = contrib.set_contribution(
-        db, "core", raw, method="fork", target_repo=TARGET, target_branch="trunk",
-    )
-    other_saved = contrib.set_contribution(
-        db, "core", other, method="follow", target_repo=TARGET, target_branch="trunk",
-    )
+    updated = contrib.set_contribution(db, "core", REPO, method="shared", target_repo=address)
     db.commit()
-    db.expire_all()
-    assert saved["repo"] == stored
-    assert saved["method"] == "fork"
-    assert other_saved["repo"] == REPO
-    assert other_saved["method"] == "follow"
-    assert contrib.read(db, "core", raw) == saved
-    assert contrib.read(db, "core", project.repo_url) == saved
-    assert contrib.read(db, "core", project.repos[1]) == other_saved
-    with pytest.raises(Validation, match="itself"):
-        contrib.set_contribution(db, "core", project.repo_url, method="fork", target_repo=raw)
-    with pytest.raises(Validation, match="itself"):
-        contrib.set_contribution(db, "core", raw, method="fork", target_repo=project.repo_url)
+    assert updated["target_repo"] == REPO
+    assert contrib.read(db, "core", address) == updated
+    assert contrib.list_for_project(db, "core") == [updated]
 
-    updated = contrib.set_contribution(
-        db, "core", project.repo_url, method="shared", target_branch="integration",
-    )
+    cleared = contrib.clear(db, "core", address)
     db.commit()
-    db.expire_all()
-    assert updated["repo"] == stored
-    assert updated["method"] == "shared"
-    assert updated["target_repo"] == stored
-    assert contrib.read(db, "core", raw) == updated
-    assert contrib.list_for_project(db, "core") == [other_saved, updated]
-
-    cleared = contrib.clear(db, "core", project.repo_url)
-    db.commit()
-    db.expire_all()
-    assert cleared["repo"] == stored
     assert cleared["method"] == "own"
-    assert contrib.read(db, "core", project.repo_url) == cleared
-    assert contrib.list_for_project(db, "core") == [other_saved]
+    assert contrib.read(db, "core", REPO) == cleared
+    assert contrib.list_for_project(db, "core") == []
+
+
+def test_existing_project_key_finds_the_contribution_setting(db):
+    # The project stored this key for https://github.com/Acme/App.GIT.
+    project = db.get(Project, "core")
+    project.repo_url = "github.com/acme/app.git"
+    db.commit()
+    saved = contrib.set_contribution(db, "core", REPO, method="follow", target_repo=TARGET)
+    assert contrib.read(db, "core", project.repo_url) == saved
+    assert project.repo_url == "github.com/acme/app.git"
 
 
 def test_fork_normalizes_target_and_repo(db):
     saved = contrib.set_contribution(
         db, "core", "https://github.com/Acme/App.git", method="fork",
-        target_repo="git@github.com:Upstream/Project.git",
+        target_repo="git@github.com:Upstream/Project.GIT.git/",
     )
     assert saved["repo"] == REPO
     assert saved["target_repo"] == TARGET

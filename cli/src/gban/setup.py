@@ -1976,7 +1976,7 @@ def match(projects: list[dict], here: Path) -> tuple[dict, list[dict]]:
     anybody notices quickly.
     """
     repos = [p for p in candidates(here) if is_repo(p)]
-    remotes = {r: git_remotes(r, for_matching=True) for r in repos}
+    remotes = {r: git_remotes(r) for r in repos}
     by_project, notes = {}, []
     claimed: dict[Path, list[str]] = {}
     by_remote: set[str] = set()      # projects decided by remote, matched or refused
@@ -2024,7 +2024,7 @@ def match(projects: list[dict], here: Path) -> tuple[dict, list[dict]]:
 
 
 def normalize_remote(raw: str) -> str:
-    """`host/owner/name`, lowercased, stripping one trailing `.git` from the remote. The same rule as
+    """`host/owner/name`, lowercased, no scheme, credentials, port or `.git`. The same rule as
     backend/app/services/projects.py:normalize_repo_url (a separate distribution cannot import
     it); tests on both sides pin the same table. "" when it does not look like a remote."""
     value = (raw or "").strip()
@@ -2033,9 +2033,7 @@ def normalize_remote(raw: str) -> str:
     if not m or any(ch.isspace() for ch in value):
         return ""
     path = m.group(3).strip("/")
-    # One trailing ".git", any case. A case-sensitive check runs before lowercasing, so
-    # ".GIT" would stay. Stripping again would turn a repository named "app.git" into "app".
-    path = path[:-4] if path.lower().endswith(".git") else path
+    path = path[:-4] if path.endswith(".git") else path
     return f"{m.group(1) or m.group(2)}/{path}".lower() if "/" in path else ""
 
 
@@ -2049,13 +2047,9 @@ def in_checkout(here: Path) -> bool:
     return got.returncode == 0 and got.stdout.strip() == "true"
 
 
-def git_remotes(here: Path, *, for_matching: bool = False) -> list[str]:
+def git_remotes(here: Path) -> list[str]:
     """Normalized URLs of every remote of the checkout at `here`, `origin` first. [] when it is
-    not a checkout or git is absent — which is "no signal", and falls through to the name match.
-
-    Older projects stripped only lowercase .git before lowercasing the remote. For matching,
-    include that old key too so a conflict reaches the existing multiple-project refusal.
-    The canonical key comes first for adoption, and only canonical keys are stored."""
+    not a checkout or git is absent — which is "no signal", and falls through to the name match."""
     try:
         names_out = subprocess.run(["git", "-C", str(here), "remote"], capture_output=True,
                                    text=True, timeout=10)
@@ -2065,16 +2059,9 @@ def git_remotes(here: Path, *, for_matching: bool = False) -> list[str]:
         for name in sorted(names_out.stdout.split(), key=lambda n: n != "origin"):
             got = subprocess.run(["git", "-C", str(here), "remote", "get-url", name],
                                  capture_output=True, text=True, timeout=10)
-            raw = got.stdout.strip().rstrip("/") if got.returncode == 0 else ""
-            norm = normalize_remote(raw)
-            if not norm:
-                continue
-            if norm not in out:
+            norm = normalize_remote(got.stdout) if got.returncode == 0 else ""
+            if norm and norm not in out:
                 out.append(norm)
-            if for_matching and raw.lower().endswith(".git") and not raw.endswith(".git"):
-                legacy = norm + ".git"
-                if legacy not in out:
-                    out.append(legacy)
         return out
     except (OSError, subprocess.SubprocessError):
         return []
@@ -2109,12 +2096,6 @@ def project_id_for(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32] or "project"
 
 
-def _remote_for_write(key: str) -> str:
-    """Project writes take remotes. A key ending in .git needs the transport suffix
-    back so the server strips that suffix and keeps the repository's full name."""
-    return key + ".git" if key.endswith(".git") else key
-
-
 def create_project(client, name: str, repo_url: str | None = None) -> str:
     """Create the project `gban adopt` planned, and return its id (GRPH-2435).
 
@@ -2144,7 +2125,7 @@ def create_project(client, name: str, repo_url: str | None = None) -> str:
             f"named this one {pid!r}); no other name is tried — name the project to adopt "
             f"onto with --project{kept}")
     if repo_url:
-        client.call("PATCH", f"/api/projects/{pid}", {"repo_url": _remote_for_write(repo_url)})
+        client.call("PATCH", f"/api/projects/{pid}", {"repo_url": repo_url})
     return pid
 
 
@@ -2160,7 +2141,7 @@ def archived_match(client, here: Path) -> tuple[str, str] | None:
                 if isinstance(p, dict) and p.get("archived_at")]
     if not projects:
         return None
-    remotes = git_remotes(here, for_matching=True)
+    remotes = git_remotes(here)
     by_remote = [p for p in projects if _remote_hit(p, remotes)]
     if len(by_remote) == 1:
         return (str(by_remote[0].get("id") or ""),
@@ -2190,8 +2171,7 @@ def add_repo(client, project: str, repo_url: str) -> bool:
     if repo_url in repos:
         return False
     adopt.note_repo_added(project, repo_url)
-    client.call("PATCH", f"/api/projects/{project}",
-                {"repos": [_remote_for_write(r) for r in repos + [repo_url]]})
+    client.call("PATCH", f"/api/projects/{project}", {"repos": repos + [repo_url]})
     return True
 
 
@@ -2201,7 +2181,7 @@ def remove_repo(client, project: str, repo_url: str) -> bool:
     if repo_url not in repos:
         return False
     client.call("PATCH", f"/api/projects/{project}",
-                {"repos": [_remote_for_write(r) for r in repos if r != repo_url]})
+                {"repos": [r for r in repos if r != repo_url]})
     return True
 
 
@@ -2298,7 +2278,7 @@ def match_directory(rows, here: Path, stored: str = "") -> tuple[str, str]:
     a key gets its rows over MCP and is held to the same rule (GRPH-2892)."""
     projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
     # The git remote is the stronger signal: a directory can be renamed, a remote names the repo.
-    remotes = git_remotes(here, for_matching=True)
+    remotes = git_remotes(here)
     # Any of a project's repositories (GRPH-2689): `web` and `api` checkouts both resolve to it.
     by_remote = [p for p in projects if _remote_hit(p, remotes)]
     if len(by_remote) == 1:

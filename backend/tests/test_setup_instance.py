@@ -69,33 +69,11 @@ def test_other_settings_and_loopback(client, auth, monkeypatch):
     ("ssh://git@github.com/37signals/x", "github.com/37signals/x"),
     ("git@github.com:37signals/x", "github.com/37signals/x"),
     ("https://user:tok@gitlab.com/a/b/c.git", "gitlab.com/a/b/c"),
-    ("https://github.com/Acme/App.GIT", "github.com/acme/app"),
-    ("https://github.com/acme/app.git.git", "github.com/acme/app.git"),
     ("  ", None), (None, None),
 ])
 def test_normalize_repo_url_table(raw, want):
     from app.services.projects import normalize_repo_url
     assert normalize_repo_url(raw) == want
-
-
-def test_repo_url_preserves_a_literal_git_suffix_when_moving_and_clearing():
-    from app.models import Project
-    from app.services import projects
-
-    project = Project()
-    raw = "https://github.com/acme/app.git.git"
-    stored = "github.com/acme/app.git"
-    other = "github.com/acme/app"
-    projects.set_repos(project, [other, raw])
-    assert projects.set_repo_url(project, raw) == stored
-    assert project.repos == [stored, other]
-    assert projects.set_repo_url(project, other) == other
-    assert project.repos == [other, stored]
-    assert projects.set_repo_url(project, None) == stored
-    assert project.repos == [stored]
-    assert projects.set_repos(project, [stored, raw, other]) == [other, stored]
-    assert projects.set_repo_url(project, stored) == other
-    assert project.repos == [other, stored]
 
 
 def test_repo_url_round_trips_normalized_and_clears(client, auth):

@@ -1123,27 +1123,22 @@ def slug(text: str) -> str:
     return "-".join(part for part in "".join(out).split("-") if part)
 
 
-def normalize_remote(raw: str, *, accept_key: bool = False) -> str:
-    """Normalize a remote like the backend and gban. A stored key can itself end in .git."""
+def normalize_remote(raw: str) -> str:
+    """`host/owner/name`, lowercased, no scheme, credentials, port or `.git`; "" when it does
+    not look like a remote. The same rule as backend `normalize_repo_url` and `gban`'s copy."""
     value = (raw or "").strip()
     m = re.match(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d*)?|(?:[^@/]*@)?([^/:]+):?)/?(.+)$",
                  value, re.IGNORECASE)
     if not m or any(ch.isspace() for ch in value):
         return ""
-    host = m.group(1) or m.group(2)
     path = m.group(3).strip("/")
-    # One trailing ".git", any case — the same rule as normalize_repo_url. A case-sensitive
-    # check runs before lowercasing, so ".GIT" would stay.
-    is_key = accept_key and value == f"{host}/{path}".lower()
-    if not is_key and path.lower().endswith(".git"):
-        path = path[:-4]
-    return f"{host}/{path}".lower() if "/" in path else ""
+    path = path[:-4] if path.endswith(".git") else path
+    return f"{m.group(1) or m.group(2)}/{path}".lower() if "/" in path else ""
 
 
 def git_remotes(here: Path) -> list[str]:
-    """Keys to match against project repositories, `origin` first, as in gban.setup.
-    Older projects stripped only lowercase .git before lowercasing the remote. Include
-    that old key too so a conflict reaches the existing multiple-project refusal."""
+    """Normalized URLs of every remote of the checkout at `here`, `origin` first. [] when
+    there is none — "no signal", which falls through to the name match."""
     try:
         listed = subprocess.run(["git", "-C", str(here), "remote"], capture_output=True,
                                 text=True, timeout=10)
@@ -1153,16 +1148,9 @@ def git_remotes(here: Path) -> list[str]:
         for name in sorted(listed.stdout.split(), key=lambda n: n != "origin"):
             got = subprocess.run(["git", "-C", str(here), "remote", "get-url", name],
                                  capture_output=True, text=True, timeout=10)
-            raw = got.stdout.strip().rstrip("/") if got.returncode == 0 else ""
-            norm = normalize_remote(raw)
-            if not norm:
-                continue
-            if norm not in out:
+            norm = normalize_remote(got.stdout) if got.returncode == 0 else ""
+            if norm and norm not in out:
                 out.append(norm)
-            if raw.lower().endswith(".git") and not raw.endswith(".git"):
-                legacy = norm + ".git"
-                if legacy not in out:
-                    out.append(legacy)
         return out
     except (OSError, subprocess.SubprocessError):
         return []
@@ -1200,7 +1188,7 @@ def resolve_project(client, root: Path) -> tuple[str, str]:
                 # verdict on the whole resolution and the caller refuses on it.
                 silent.append((pid, str(exc)))
             else:
-                url = normalize_remote(str((ctx or {}).get("repo_url") or ""), accept_key=True)
+                url = normalize_remote(str((ctx or {}).get("repo_url") or ""))
                 if url and url in remotes:
                     by_remote.append((pid, url))
         if silent and len(by_remote) < 2:

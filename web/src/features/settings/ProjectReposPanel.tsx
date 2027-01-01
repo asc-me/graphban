@@ -25,11 +25,7 @@ export function ProjectReposPanel() {
   if (!active) return null;
   const repos = projectRepos(active);
 
-  function save(kept: string[], added?: string) {
-    // Project writes take remotes. Restore the suffix on stored keys like app.git
-    // so the server keeps the full name when it strips the transport suffix.
-    const next = kept.map((key) => key.endsWith(".git") ? key + ".git" : key);
-    if (added) next.push(added);
+  function save(next: string[]) {
     update.mutate({ id: active!.id, body: { repos: next } }, { onSuccess: () => setDraft("") });
   }
 
@@ -68,7 +64,7 @@ export function ProjectReposPanel() {
         onSubmit={(e) => {
           e.preventDefault();
           const value = draft.trim();
-          if (value) save(repos, value);
+          if (value) save([...repos, value]);
         }}
       >
         <Input
