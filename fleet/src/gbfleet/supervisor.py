@@ -712,6 +712,18 @@ def _remember_holdings(children: Sequence[Child], partition: Partition) -> None:
             seen += [i for i in items if i not in seen]
 
 
+def _claim_rows(client: Graphban) -> dict:
+    """Every item's row as `item_status` reads it. `claims` asks for those columns only: as
+    full rows this sent every item's evidence, and was the costliest read on the server
+    (GRPH-3628). A server without the argument refuses it by name and is asked as before."""
+    try:
+        return client.call("search_items", fields="full", claims=True, limit=10_000)
+    except ToolFailed as exc:
+        if exc.code != "validation" or "claims" not in str(exc):
+            raise
+    return client.call("search_items", fields="full", limit=10_000)
+
+
 def item_status(client: Graphban) -> dict[str, dict]:
     """id -> {status, claimed_by, claimed_at} for `choose_resume`. Empty if this client may not read items.
 
@@ -724,7 +736,7 @@ def item_status(client: Graphban) -> dict[str, dict]:
     for resume even though `claimed_by` is still set.
     """
     try:
-        payload = client.call("search_items", fields="full", limit=10_000)
+        payload = _claim_rows(client)
     except (NotPermitted, ToolFailed, ServerUnreachable):
         return {}
     rows = payload.get("results") if isinstance(payload, dict) else None

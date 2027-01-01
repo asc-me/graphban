@@ -873,6 +873,11 @@ class Graphban:
                     self.reads.own_write(str(arguments["id"]), own, structured)
                 if tool == item_cache_mod.DETAILS:
                     cache.store(arguments, structured)
+                elif tool == item_cache_mod.LIST and arguments.get("claims") \
+                        and "version" not in (structured.get("fields") or []):
+                    # GRPH-3628. A claims row carries no version and not the whole item:
+                    # it neither vouches nor takes a vouching away, and settles nothing.
+                    pass
                 elif tool == item_cache_mod.LIST:
                     cache.listed(structured, began)
                     if not shared_listing:
