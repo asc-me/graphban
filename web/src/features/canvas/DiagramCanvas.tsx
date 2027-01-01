@@ -52,6 +52,7 @@ import {
   DATA_CLASSES,
   LINK_AUTH,
   LINK_TRANSIT,
+  infraStoreBoxes,
   linkLabelOf,
   linkLabelText,
   readSecurityLabels,
@@ -490,6 +491,7 @@ export function DiagramCanvas({
   header,
   onSource,
   locked,
+  infraIds,
 }: {
   source: string;
   compareWith?: string;
@@ -499,6 +501,9 @@ export function DiagramCanvas({
   onSource?: (next: string) => void;
   /** A locked version or the Stack map: no editing controls, and a write is refused. */
   locked?: boolean;
+  /** Ids of the infrastructure entries of the project's Stack map: a box whose `%% stack`
+   *  line names one by its bare id is a store. */
+  infraIds?: ReadonlySet<string>;
 }) {
   const editable = Boolean(onSource) && !locked;
   // The one place a canvas edit becomes a write. A locked surface refuses it outright.
@@ -511,6 +516,7 @@ export function DiagramCanvas({
   };
   const diagram = React.useMemo(() => readCanvasDiagram(source), [source]);
   const labels = React.useMemo(() => readSecurityLabels(source), [source]);
+  const infraStores = React.useMemo(() => infraStoreBoxes(source, infraIds), [source, infraIds]);
   const other = React.useMemo(
     () => (compareWith === undefined ? null : readCanvasDiagram(compareWith)),
     [compareWith],
@@ -966,7 +972,8 @@ export function DiagramCanvas({
           <ul aria-label="Connections">
             {(scene.connections.filter((edge) => edge.from === selected || edge.to === selected)).map(
               (edge, i) => {
-                const marked = linkLabelOf(labels, edge.from, edge.to);
+                const opposite = scene.connections.some((o) => o.from === edge.to && o.to === edge.from);
+                const marked = linkLabelOf(labels, edge.from, edge.to, opposite);
                 const words = linkLabelText(marked);
                 return (
                 <li key={`${edge.from}->${edge.to}-${i}`}>
@@ -984,7 +991,7 @@ export function DiagramCanvas({
                           commit(setLinkLabel(source, edge.from, edge.to, {
                             auth,
                             transit: marked?.transit,
-                          }));
+                          }, opposite));
                         }}
                         className="rounded border border-control bg-surface px-1 py-0.5 text-fg"
                       >
@@ -1002,7 +1009,7 @@ export function DiagramCanvas({
                           commit(setLinkLabel(source, edge.from, edge.to, {
                             auth: marked?.auth,
                             transit,
-                          }));
+                          }, opposite));
                         }}
                         className="rounded border border-control bg-surface px-1 py-0.5 text-fg"
                       >
@@ -1030,7 +1037,7 @@ export function DiagramCanvas({
             </label>
           ) : null}
           {editable && diagram.boxes[selected]
-            && (diagram.boxes[selected]!.shape === "cylinder" || labels.data[selected]) ? (
+            && (diagram.boxes[selected]!.shape === "cylinder" || labels.data[selected] || infraStores.has(selected)) ? (
             <fieldset data-testid="canvas-data-classes" className="mt-2 flex flex-wrap gap-2">
               <legend className="text-muted">Data classes</legend>
               {DATA_CLASSES.map((name) => {
@@ -1329,7 +1336,8 @@ export function DiagramCanvas({
           </g>
           <g data-canvas-labels="">
             {drawnConnections.map(({ edge, i, faded, onStep, labelBox, ground }) => {
-              const marked = linkLabelOf(labels, edge.from, edge.to);
+              const opposite = scene.connections.some((o) => o.from === edge.to && o.to === edge.from);
+              const marked = linkLabelOf(labels, edge.from, edge.to, opposite);
               const words = linkLabelText(marked);
               return (
               <g
@@ -1444,7 +1452,7 @@ export function DiagramCanvas({
                   data-lane={closedGroup && box.lane ? box.id : undefined}
                   data-boundary={closedGroup && labels.boundaries.has(box.id) ? "true" : undefined}
                   data-data-classes={
-                    box.kind === "box" && (labels.data[box.id] || shape === "cylinder")
+                    box.kind === "box" && (labels.data[box.id] || shape === "cylinder" || infraStores.has(box.id))
                       ? (labels.data[box.id] ?? []).join(",")
                       : undefined
                   }

@@ -93,7 +93,10 @@
   50% { opacity: 1; }
 }
 
-.triage-blink { animation: triageBlink 4s linear infinite; }
+/* The bot blinks by closing its eyes; the shape stays put. */
+.triage-blink [data-testid="agent-face-eyes"] {
+  transform-box: fill-box; transform-origin: center; animation: triageBlink 4s linear infinite;
+}
 .triage-hop { animation: triageHop 5s ease-out infinite; }
 .triage-bob { animation: triageBob 1.2s ease-in-out infinite; }
 .triage-jump { animation: triageJump 320ms ease-out both; }
@@ -104,6 +107,6 @@
 .triage-caret { animation: triageShimmer 0.8s steps(1) infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .triage-blink, .triage-hop, .triage-bob, .triage-jump, .triage-run, .triage-jump-run,
+  .triage-blink [data-testid="agent-face-eyes"], .triage-hop, .triage-bob, .triage-jump, .triage-run, .triage-jump-run,
   .triage-shimmer, .triage-dot, .triage-caret { animation: none; }
 }

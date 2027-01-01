@@ -967,6 +967,11 @@ class Item(Base):
     # a server return (red CI, conflict, gone branch) is `program`. NULL means never returned,
     # or returned before this column existed: unknown, not "nobody".
     bounced_by: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    # The API key each author registered on (GRPH-P168 / GRPH-3501): `{author: key_id or null}`.
+    # Kept on the item so the review-key check still works after the key is renewed or revoked,
+    # or the agent row is gone. NULL means nobody recorded a key: never read that as a
+    # different key. A recorded `null` value is the same third answer for that author.
+    author_keys: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # Spec traceability (feature D): the PRD + section this item implements.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # The project's maintenance line this item belongs to (GRPH-1681). Holds the line's

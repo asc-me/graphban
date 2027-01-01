@@ -7,12 +7,12 @@ import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
-import type { ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageRuling } from "@/lib/types";
+import type { TriageWork, ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageRuling } from "@/lib/types";
 
 import { DrainNote } from "./DrainNote";
-import { TriageBot, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
+import { TriageBot, workFace, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
 
-import { acceptableRuling, askerAnswer, askerDiffers, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
+import { acceptableRuling, askerAgrees, askerAnswer, askerDiffers, sameModel, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
 
 /** `c` in the queue asks the open question's answer box to show itself. */
 export const OPEN_ANSWER_EVENT = "triage-open-answer";
@@ -21,7 +21,7 @@ const OPEN_QUESTION =
   "The agent asked an open question, so there are no options. Type the answer it should work from.";
 
 function AnswerOptions({
-  options, onAction, onText, recommendedOption, askerOption,
+  options, onAction, onText, recommendedOption, askerOption, bothRecommend,
 }: {
   options: TriageAction[];
   onAction: (a: TriageAction) => void;
@@ -30,22 +30,18 @@ function AnswerOptions({
   recommendedOption?: string;
   /** The asking agent's option, marked with text (GRPH-3345). */
   askerOption?: string;
+  /** The one option both recommend, marked once. */
+  bothRecommend?: string;
 }) {
   const noOptions = options.length === 0;
-  const [open, setOpen] = useState(noOptions);
   const [text, setText] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
-  const focusNext = useRef(false);
-  const show = open || noOptions;
   useEffect(() => {
-    const on = () => { focusNext.current = true; setOpen(true); ref.current?.focus(); };
+    const on = () => ref.current?.focus();
     window.addEventListener(OPEN_ANSWER_EVENT, on);
     return () => window.removeEventListener(OPEN_ANSWER_EVENT, on);
   }, []);
-  useEffect(() => {
-    if (show && focusNext.current) { focusNext.current = false; ref.current?.focus(); }
-  }, [show]);
   const send = () => {
     if (!text.trim()) { setErr(EMPTY_ANSWER); return; }
     setErr(null);
@@ -61,12 +57,17 @@ function AnswerOptions({
     >
       {a.key && <kbd className="rounded bg-surface-3 px-1 font-mono text-micro text-muted">{a.key.toUpperCase()}</kbd>}
       <span className="min-w-0 flex-1 break-words text-left">{a.label}</span>
-      {recommendedOption && a.label === recommendedOption && (
+      {bothRecommend && a.label === bothRecommend && (
+        <span data-testid="both-option" className="shrink-0 rounded border border-purple/40 px-1.5 py-px font-mono text-micro text-purple">
+          Both recommend this
+        </span>
+      )}
+      {!bothRecommend && recommendedOption && a.label === recommendedOption && (
         <span data-testid="recommended-option" className="shrink-0 rounded border border-purple/40 px-1.5 py-px font-mono text-micro text-purple">
           Arbiter's answer
         </span>
       )}
-      {askerOption && a.label === askerOption && (
+      {!bothRecommend && askerOption && a.label === askerOption && (
         <span data-testid="asker-option" className="shrink-0 rounded border border-accent/40 px-1.5 py-px font-mono text-micro text-accent">
           Asking agent's answer
         </span>
@@ -75,6 +76,7 @@ function AnswerOptions({
   );
   return (
     <div className="mt-4" data-testid="answer-options">
+      {!noOptions && <div className="mb-1.5 text-small text-muted">Or choose for yourself</div>}
       {keyed.length > 0 && <div className="flex flex-col gap-1.5">{keyed.map(btn)}</div>}
       {more.length > 0 && (
         <>
@@ -84,43 +86,29 @@ function AnswerOptions({
           <div className="flex flex-col gap-1.5">{more.map(btn)}</div>
         </>
       )}
-      {!noOptions && !show && (
-        <button onClick={() => { focusNext.current = true; setOpen(true); }}
-          className="mt-3 text-small text-muted underline hover:text-fg">
-          Answer in your own words
-        </button>
-      )}
-      {show && (
-        <div className="mt-3">
-          <label className="font-mono text-micro uppercase tracking-[0.07em] text-faint-2" htmlFor="triage-answer">
-            Your answer
-          </label>
-          <textarea
-            id="triage-answer"
-            ref={ref}
-            data-triage-answer
-            value={text}
-            rows={3}
-            placeholder={noOptions ? OPEN_QUESTION : undefined}
-            onChange={(e) => { setText(e.target.value); setErr(null); }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") { e.preventDefault(); e.currentTarget.blur(); }
-              else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
-            }}
-            className="mt-1 w-full rounded-md border border-control bg-surface px-2 py-1.5 text-small text-fg"
-          />
-          {err && <div role="alert" className="mt-1 text-small text-st-blocked">{err}</div>}
-          <div className="mt-1.5 flex items-center gap-3">
-            <button onClick={send} className="h-7 rounded-md bg-accent px-3 text-small font-semibold text-bg">Send</button>
-            {!noOptions && (
-              <button onClick={() => { setOpen(false); setErr(null); }}
-                className="text-small text-muted underline hover:text-fg">
-                Back to options
-              </button>
-            )}
-          </div>
+      <div className="mt-3">
+        <label className="font-mono text-micro uppercase tracking-[0.07em] text-faint-2" htmlFor="triage-answer">
+          Your own answer
+        </label>
+        <textarea
+          id="triage-answer"
+          ref={ref}
+          data-triage-answer
+          value={text}
+          rows={3}
+          placeholder={noOptions ? OPEN_QUESTION : undefined}
+          onChange={(e) => { setText(e.target.value); setErr(null); }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") { e.preventDefault(); e.currentTarget.blur(); }
+            else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+          }}
+          className="mt-1 w-full rounded-md border border-control bg-surface px-2 py-1.5 text-small text-fg"
+        />
+        {err && <div role="alert" className="mt-1 text-small text-st-blocked">{err}</div>}
+        <div className="mt-1.5">
+          <button onClick={send} className="h-7 rounded-md bg-accent px-3 text-small font-semibold text-bg">Send my answer</button>
         </div>
-      )}
+      </div>
     </div>
   );
 }
@@ -220,7 +208,7 @@ function AskedBy({ row, leaving }: { row: TriageFeedRow; leaving?: LeaveMode }) 
     return (
       <span className="flex flex-wrap items-center gap-1.5" data-face-vendor={faceVendor(agent.harness, agent.vendor)}>
         <TriageBot hop move={askerMove(leaving)}>
-          <ThemedAgentFace size={14} vendor={faceVendor(agent.harness, agent.vendor)} model={agent.model} name={agent.id} />
+          <ThemedAgentFace size={14} vendor={faceVendor(agent.harness, agent.vendor)} model={agent.model} name={agent.id} eyes {...workFace(row.work)} />
         </TriageBot>
         <span className="break-words">{agent.id} · {modelInHarness(agent.model, agent.harness, agent.vendor)}</span>
       </span>
@@ -357,10 +345,29 @@ export function TriageDetail({
   const answerText = rec ? (rec.option || rec.text || "") : "";
   const played = usePlayout(rec ? `${answerText}\n${rec.reason ?? ""}` : "", watched);
   const playing = !!rec && !played.done;
+  const agrees = !playing && askerAgrees(row);
   useEffect(() => {
     onPlaying?.(playing ? row.id : null);
   }, [playing, row.id, onPlaying]);
   const working = decision?.arbiter_working;
+  const unanswered = !!decision && !decision.rulings?.length && !decision.arbiter_left_to_person;
+  const coming = !!working || (arbiterOff === false && !arbiterNotComing);
+  // The line above the cards. It compares only a shown, finished answer, so a held-back one says nothing.
+  let comparison = "";
+  let shared = false;
+  if (unanswered && coming) {
+    comparison = "The arbiter hasn't answered yet. You can answer now without waiting.";
+  } else if (rec && !playing && askerAnswer(row)) {
+    const same = sameModel(row);
+    if (askerDiffers(row)) {
+      comparison = `They recommend different answers${same ? " even though they used the same model" : ""}.`;
+    } else if (same !== null) {
+      shared = same;
+      comparison = same
+        ? "Both used the same model, so they may share the same blind spots."
+        : "Two different models reached the same answer.";
+    }
+  }
   // One announcement per change: the status, then the finished answer, never the typing.
   let announce = "";
   if (watched) {
@@ -434,22 +441,27 @@ export function TriageDetail({
               An agent is still checking the PRD, published memory and earlier decisions. You can answer now. If you do, the agent stops checking.
             </p>
           )}
-          {row.decision.issue && (
-            <p data-testid="issue" className="mt-1.5 break-words text-body text-fg-2">{row.decision.issue}</p>
+          {/* A watched ticket keeps the line's room, so nothing below moves when its sentence changes. */}
+          {(comparison || watched) && (
+            <p data-testid="comparison-line"
+              className={`mt-3 text-small ${shared ? "text-st-review" : "text-fg-2"} ${watched && coming ? "min-h-10" : ""}`}>
+              {comparison}
+            </p>
           )}
-          <AskerCard row={row} askerAction={askerAction} onAction={onAction} collapseAgree={combinedAgree}
-            holdHeight={watched} leaving={leaving} />
-          {!row.decision.rulings?.length && !row.decision.arbiter_left_to_person && !row.decision.arbiter_working && arbiterOff !== undefined && (
-            <ArbiterWaitBox notComing={arbiterNotComing ?? null} off={arbiterOff} />
+          {unanswered && !working && arbiterOff !== undefined && (
+            <ArbiterWaitBox notComing={arbiterNotComing ?? null} off={arbiterOff} holdHeight={watched} />
           )}
           <Recommendation decision={row.decision} acceptAction={playing ? undefined : acceptAction} onAction={onAction}
             agreedWith={combinedAgree ? row.decision.asker_recommendation : undefined}
             holdHeight={watched} typed={playing ? played.shown : undefined} leaving={leaving}
-            asker={combinedAgree ? row.agent : undefined} />
+            asker={combinedAgree ? row.agent : undefined} compared={!!rec && !!askerAnswer(row)} work={row.work} />
+          <AskerCard row={row} askerAction={askerAction} onAction={onAction} collapseAgree={combinedAgree}
+            agrees={agrees} leaving={leaving} />
           <div key={`live-${row.id}`} aria-live="polite" className="sr-only" data-testid="arbiter-live">{announce}</div>
           {onAnswerText && (
             <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} recommendedOption={playing ? undefined : rec?.option}
-              askerOption={row.decision.asker_recommendation?.option} />
+              askerOption={row.decision.asker_recommendation?.option}
+              bothRecommend={agrees ? rec?.option : undefined} />
           )}
         </>
       )}
@@ -597,18 +609,68 @@ export const OUTCOME_COPY: Record<string, string> = {
   passed_on: "The answer was passed on from a session.",
 };
 
-/** One recommendation as the person reads it: the answer, why, what would change it, each source. */
-function RulingCard({ r }: { r: TriageRuling }) {
+/** What would change the answer, and the sources, behind one control. */
+function Basis({ r }: { r: TriageRuling }) {
   const { pathname } = useLocation();
   const tag = tagFromPath(pathname);
+  const [open, setOpen] = useState(false);
+  if (!r.would_change && !r.sources?.length) return null;
+  return (
+    <div className="mt-1 text-small">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
+        className="text-muted underline hover:text-fg">
+        What it's based on
+      </button>
+      {open && (
+        <>
+          {r.would_change && <p className="mt-1 text-muted">What would change it: {r.would_change}</p>}
+          {!!r.sources?.length && (
+            <ul className="mt-1 space-y-0.5">
+              {r.sources.map((s, i) => {
+                const href = s.ref ? sourceHref(s.kind, s.ref, tag) : null;
+                return (
+                  <li key={`${s.kind}-${s.ref ?? i}`} data-testid="ruling-source" className="text-muted">
+                    {s.kind}{" "}
+                    {href ? <Link to={href} className="text-purple underline">{s.ref}</Link> : s.ref}
+                    {s.quote ? ` — "${s.quote}"` : ""}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** One bot of the combined card: whose reason this is, and its model. */
+function Voice({ who, model, bot }: { who: string; model?: string; bot?: ReactNode }) {
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-micro text-faint-2">
+      {bot}
+      <span>{who} · {recorded(model) || "model not recorded"}</span>
+    </div>
+  );
+}
+
+/** One recommendation as the person reads it: the answer, why, and what it is based on. With
+ *  `agreed`, the asking agent gave the same answer: it is said once, with each one's reason. */
+function RulingCard({ r, agreed, arbiterBot, askerBot, askerModel }: {
+  r: TriageRuling;
+  agreed?: { reason: string };
+  arbiterBot?: ReactNode;
+  askerBot?: ReactNode;
+  askerModel?: string;
+}) {
   if (r.kind === "decline") {
-    return <p data-testid="ruling-decline" className="mt-1 text-small text-muted">An agent left this to you: {r.reason}</p>;
+    return <p data-testid="ruling-decline" className="mt-1 text-small text-muted">{r.reason}</p>;
   }
   return (
     <div data-testid="ruling" className="mt-1">
       <div className="text-body text-fg">{r.option || r.text}</div>
+      {agreed && <Voice who="The arbiter" model={r.model} bot={arbiterBot} />}
       <p className="mt-1 text-small text-fg-2">{r.reason}</p>
-      {r.would_change && <p className="mt-1 text-small text-muted">What would change it: {r.would_change}</p>}
       {r.nothing_recorded && <p className="mt-1 text-small text-muted">{r.nothing_recorded}</p>}
       {r.purpose_conflict && (
         <p data-testid="ruling-purpose-conflict" className="mt-1 text-small text-fg-2">
@@ -644,24 +706,17 @@ function RulingCard({ r }: { r: TriageRuling }) {
           {r.no_standard_found || "No clear standard found."}
         </p>
       )}
-      {!!r.sources?.length && (
-        <ul className="mt-1 space-y-0.5 text-small">
-          {r.sources.map((s, i) => {
-            const href = s.ref ? sourceHref(s.kind, s.ref, tag) : null;
-            return (
-              <li key={`${s.kind}-${s.ref ?? i}`} data-testid="ruling-source" className="text-muted">
-                {s.kind}{" "}
-                {href ? <Link to={href} className="text-purple underline">{s.ref}</Link> : s.ref}
-                {s.quote ? ` — "${s.quote}"` : ""}
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <Basis r={r} />
       <div className="mt-1 font-mono text-micro text-faint-2" data-testid="ruling-maker">
         Made by an agent ({modelInHarness(r.model, r.harness, r.vendor)}). You decide.
         {r.outcome && <> {OUTCOME_COPY[r.outcome] ?? r.outcome}</>}
       </div>
+      {agreed && (
+        <div data-testid="asker-agrees">
+          <Voice who="The agent that asked" model={askerModel} bot={askerBot} />
+          <p className="mt-1 text-small text-fg-2">{agreed.reason}</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -669,21 +724,20 @@ function RulingCard({ r }: { r: TriageRuling }) {
 /** The arbiter's own section above the options (GRPH-3343, was GRPH-3111): the answer, why, what
  *  would change it, its sources and its own Accept — or that one exists and is held back, or the
  *  arbiter declined / left it to the person. The full RulingCard content stays reachable. */
-function AskerCard({ row, askerAction, onAction, collapseAgree, holdHeight, leaving }: {
+function AskerCard({ row, askerAction, onAction, collapseAgree, agrees, leaving }: {
   row: TriageFeedRow;
   askerAction?: TriageAction;
   onAction: (a: TriageAction) => void;
   /** Ticket opened with the two already agreeing: the arbiter's card carries the asker's reason. */
   collapseAgree: boolean;
-  /** The arbiter may still arrive: room is kept for what that adds, so nothing below moves. */
-  holdHeight?: boolean;
+  /** The arbiter's finished answer is the same as this one. */
+  agrees: boolean;
   leaving?: LeaveMode;
 }) {
   if (row.kind !== "blocker") return null;
   const rec = row.decision?.asker_recommendation;
   const answer = askerAnswer(row);
   if (!rec || !answer) return null;
-  const differs = askerDiffers(row);
   // Combined card only when the ticket opened already agreeing. Agreement that arrives
   // while it is open keeps this card and drops only the asker's Accept (GRPH-3345).
   if (collapseAgree) return null;
@@ -692,29 +746,29 @@ function AskerCard({ row, askerAction, onAction, collapseAgree, holdHeight, leav
       <div className="flex items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-accent">
         {row.agent && recorded(row.agent.model) && (
           <TriageBot hop move={askerMove(leaving)}>
-            <ThemedAgentFace size={12} vendor={faceVendor(row.agent.harness, row.agent.vendor)} model={row.agent.model} />
+            <ThemedAgentFace size={12} vendor={faceVendor(row.agent.harness, row.agent.vendor)} model={row.agent.model} eyes {...workFace(row.work)} />
           </TriageBot>
         )}
-        The asking agent recommends
+        The agent that asked recommends
       </div>
       <div className="mt-1 text-body text-fg">{answer}</div>
       <p className="mt-1 text-small text-fg-2">{rec.reason}</p>
-      <div className={holdHeight ? "min-h-[5.5rem]" : undefined}>
-      {differs && (
-        <p data-testid="recommendations-differ" className="mt-1 text-small text-st-blocked">
-          The arbiter and the asking agent recommend different answers.
-        </p>
-      )}
-      {differs && askerAction && (
-        <button
-          onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
-          onClick={() => onAction(askerAction)}
-          className="mt-2 flex min-h-8 items-center gap-2 rounded-md border border-accent bg-accent px-3 py-1 text-small font-semibold text-bg"
-        >
-          <kbd className="rounded bg-black/15 px-1 font-mono text-micro">{askerAction.key.toUpperCase()}</kbd>
-          {askerAction.label}
-        </button>
-      )}
+      {/* One height for the button or its replacement, so nothing below moves. */}
+      <div className="min-h-[2.75rem]">
+        {agrees ? (
+          <p data-testid="same-answer" className="mt-2 text-small text-muted">
+            Same answer as the arbiter. Accepting it above accepts both.
+          </p>
+        ) : askerAction && (
+          <button
+            onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
+            onClick={() => onAction(askerAction)}
+            className="mt-2 flex min-h-8 items-center gap-2 rounded-md border border-accent bg-accent px-3 py-1 text-small font-semibold text-bg"
+          >
+            <kbd className="rounded bg-black/15 px-1 font-mono text-micro">{askerAction.key.toUpperCase()}</kbd>
+            {askerAction.label}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -724,7 +778,12 @@ const timeAt = (iso: string | null | undefined) =>
   iso ? new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
 
 /** What the arbiter's box says on a question still waiting for a recommendation (GRPH-3435). */
-export function ArbiterWaitBox({ notComing, off }: { notComing: ArbiterNotComing | null; off: boolean }) {
+export function ArbiterWaitBox({ notComing, off, holdHeight }: {
+  notComing: ArbiterNotComing | null;
+  off: boolean;
+  /** The ticket was opened waiting: a coming answer gets the height its card will keep. */
+  holdHeight?: boolean;
+}) {
   let title: string, text: string;
   if (off) {
     title = "The arbiter is off for this project"; text = "You can answer now.";
@@ -736,20 +795,21 @@ export function ArbiterWaitBox({ notComing, off }: { notComing: ArbiterNotComing
         : "The arbiter hasn't checked in lately.";
     text = `${reason} You can answer now.`;
   } else {
-    title = "The arbiter is looking into this"; text = "You can answer now without waiting.";
+    title = "The arbiter is looking into this"; text = "";
   }
   const looking = !off && !notComing;
   return (
     <div data-testid="arbiter-wait" data-kind={off ? "off" : notComing ? "none-coming" : "looking"} aria-live="polite"
-      className="mt-3 rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5">
+      className={`mt-3 rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5 ${holdHeight && looking ? "h-64" : ""}`}>
       <div className="font-mono text-micro uppercase tracking-[0.07em] text-purple">{title}</div>
-      <p className="mt-1 text-small text-fg-2">{text}</p>
+      {text && <p className="mt-1 text-small text-fg-2">{text}</p>}
       {looking && <div aria-hidden data-testid="arbiter-wait-line" className="triage-shimmer mt-2 h-1 w-40 rounded bg-purple/40" />}
     </div>
   );
 }
 
-function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeight, typed, leaving, asker }: {
+function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeight, typed, leaving, asker, compared, work }: {
+  work?: TriageWork;
   decision: NonNullable<TriageBlockerRow["decision"]>;
   /** The asking agent's recommendation when it names the same answer as the arbiter's (GRPH-3345). */
   agreedWith?: { reason: string };
@@ -761,6 +821,8 @@ function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeig
   typed?: string;
   leaving?: LeaveMode;
   asker?: TriageFeedRow["agent"];
+  /** The line above the cards compares the two, so the card doesn't repeat the model. */
+  compared?: boolean;
 }) {
   const rulings = decision.rulings ?? [];
   const tries = decision.arbiter_tries ?? [];
@@ -777,6 +839,21 @@ function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeig
   const arbiterVendor = arbiter ? faceVendor(arbiter.harness, "vendor" in arbiter ? arbiter.vendor : "") : "";
   const busyWord = !working || rulings.length ? "" : working.phase === "writing" ? "The arbiter is writing" : "The arbiter is looking";
   const [typedAnswer = "", ...typedReason] = (typed ?? "").split("\n");
+  const leftToPerson = !recommends && (shown.some((r) => r.kind === "decline")
+    || (!rulings.length && !!decision.arbiter_left_to_person));
+  const combined = !!agreedWith && recommends;
+  const arbiterBot = arbiterModel ? (
+    <TriageBot hop bob={!!busyWord && working?.phase === "looking"} move={arbiterMove(leaving)}>
+      <ThemedAgentFace size={12} vendor={arbiterVendor} model={arbiterModel} eyes {...workFace(work)} />
+    </TriageBot>
+  ) : undefined;
+  const askerBot = asker && recorded(asker.model) ? (
+    <TriageBot hop move={askerMove(leaving)}>
+      <ThemedAgentFace size={12} vendor={faceVendor(asker.harness, asker.vendor)} model={asker.model} eyes {...workFace(work)} />
+    </TriageBot>
+  ) : undefined;
+  const heading = busyWord || (combined ? "The arbiter and the agent that asked agree"
+    : recommends ? "The arbiter recommends" : leftToPerson ? "The arbiter left this to you" : "The arbiter");
   return (
     <div data-testid="recommendation"
       className={`mt-3 flex flex-col break-words rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5 ${holdHeight ? "h-64" : ""}`}>
@@ -784,17 +861,8 @@ function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeig
         className="flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-purple"
         data-face-vendor={arbiterModel ? arbiterVendor : ""}
       >
-        {arbiterModel && (
-          <TriageBot hop bob={!!busyWord && working?.phase === "looking"} move={arbiterMove(leaving)}>
-            <ThemedAgentFace size={12} vendor={arbiterVendor} model={arbiterModel} />
-          </TriageBot>
-        )}
-        {asker && recorded(asker.model) && (
-          <TriageBot hop move={askerMove(leaving)}>
-            <ThemedAgentFace size={12} vendor={faceVendor(asker.harness, asker.vendor)} model={asker.model} />
-          </TriageBot>
-        )}
-        <span data-testid="arbiter-heading">{busyWord || (recommends ? "The arbiter recommends" : "The arbiter")}</span>
+        {!combined && arbiterBot}
+        <span data-testid="arbiter-heading">{heading}</span>
         {busyWord && working?.phase === "writing" && (
           <span aria-hidden data-testid="writing-dots">
             {[0, 1, 2].map((i) => <span key={i} className="triage-dot" style={{ animationDelay: `${i * 0.2}s` }}>.</span>)}
@@ -815,18 +883,14 @@ function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeig
           </div>
         ) : rulings.map((r) => r.hidden ? (
           <p key={r.id} data-testid="ruling-hidden" className="mt-1 text-small text-fg-2">
-            An agent has recommended an answer. Give yours first; the recommendation is shown after you answer.
+            The arbiter has an answer. Give yours first.
           </p>
-        ) : <RulingCard key={r.id} r={r} />)}
+        ) : <RulingCard key={r.id} r={r} agreed={combined ? agreedWith : undefined}
+          arbiterBot={arbiterBot} askerBot={askerBot} askerModel={asker?.model} />)}
         {!rulings.length && decision.arbiter_left_to_person && (
           <p data-testid="left-to-person" className="mt-1 text-small text-muted">{decision.arbiter_left_to_person.reason}</p>
         )}
-        {agreedWith && typed === undefined && (
-          <p data-testid="asker-agrees" className="mt-1 text-small text-fg-2">
-            The asking agent agrees: {agreedWith.reason}
-          </p>
-        )}
-        {same && (
+        {same && !compared && (
           <p data-testid="same-model" className="mt-1 text-small text-st-blocked">
             The arbiter and the agent that asked used the same model ({same.model}), so they may share blind spots.
           </p>
@@ -842,7 +906,10 @@ function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeig
           className="mt-2 flex min-h-8 shrink-0 items-center gap-2 self-start rounded-md border border-accent bg-accent px-3 py-1 text-small font-semibold text-bg"
         >
           <kbd className="rounded bg-black/15 px-1 font-mono text-micro">{acceptAction.key.toUpperCase()}</kbd>
-          {acceptAction.label}
+          {combined && acceptAction.alias && (
+            <kbd className="rounded bg-black/15 px-1 font-mono text-micro">{acceptAction.alias.toUpperCase()}</kbd>
+          )}
+          {combined ? "Accept this answer" : acceptAction.label}
         </button>
       )}
     </div>
@@ -953,7 +1020,7 @@ function AnsweredCard({ row }: { row: TriageAnsweredRow }) {
             </>
           )}
         </div>
-        {!!row.rulings?.length && <Recommendation decision={{ question: row.question, options: [], rulings: row.rulings }} />}
+        {!!row.rulings?.length && <Recommendation decision={{ question: row.question, options: [], rulings: row.rulings }} work={row.work} />}
       </div>
       {isAgent && (
         <div data-testid="agent-quote" className="mt-3 rounded-lg border border-purple/30 bg-purple/[0.07] px-3 py-2.5">

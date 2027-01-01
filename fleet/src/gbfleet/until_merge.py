@@ -27,7 +27,7 @@ from . import watcher as watcher_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
 from .client import moved as listed_row_moved
 from .state import repo_key, repo_root, state_root
-from .supervisor import Wave
+from .supervisor import Wave, ci_wait
 
 def verified_merges_path(repo: Path | str, state: Path | str | None = None) -> Path:
     """Where GRPH-1645's merge receipts persist between `until` processes.
@@ -325,11 +325,82 @@ def _already_in_base(details: dict, repo: Path | None, base: str) -> bool:
     return bool(_in_base_reason(details, repo, base))
 
 
+def _ci_end(row: dict, repo: Path, branch: str) -> tuple[str, str]:
+    """`(head, why)` when this row's CI wait is red or past its limit, else `("", "")`.
+
+    The same sentences `_settle_exited` writes for a child that is still `in_progress`.
+    A pass is not an ending: the drain moves that item to review.
+    """
+    from . import propose
+    from .heartbeat import _same_commit
+
+    wait = ci_wait(row)
+    if not wait:
+        return "", ""
+    holder = str(row.get("claimed_by") or "")
+    if holder not in ("", wait["holder"]):
+        return "", ""
+    tip = _tip(repo, branch)
+    over = time.time() >= wait["until"]
+    red = next((c for c in propose.red_commits(row)
+                if _same_commit(wait["head"], c)), "")
+    green = bool(tip) and any(_same_commit(tip, c) for c in propose.green_commits(row))
+    if red:
+        return wait["head"], (
+            f"CI red: suite_green failed at {red[:12]}: {_failing_jobs(row, red)}")
+    if over and not green:
+        return wait["head"], (
+            f"waiting on CI at {wait['head'][:12]} passed its limit with no verdict")
+    return "", ""
+
+
+def _ci_end_recorded(row: dict, why: str) -> bool:
+    """Whether `why` is already on the row, so a second settle does not write it again.
+
+    The timeout needle is `passed its limit`. The wait note itself says `waiting on CI`,
+    and matching that would treat the open note as the ending.
+    """
+    needle = "passed its limit" if "passed its limit" in why else why.rsplit(": ", 1)[-1]
+    if not needle:
+        return False
+    if needle in str(row.get("bounce_reason") or ""):
+        return True
+    for ev in row.get("evidence") or []:
+        if isinstance(ev, dict) and needle in str(ev.get("detail") or ""):
+            return True
+    return False
+
+
+def _note_swept_ci_end(planner: Graphban, item: str, row: dict, why: str,
+                       agent_id: str) -> bool:
+    """Record `why` on a row the sweep already took out of `in_progress`.
+
+    A holder who is still on the row is released, which writes the handback and
+    `bounce_reason`. Once the sweep has cleared the claim, `release_item` is not the
+    holder's, so the note is what the next builder reads. True when a write landed.
+    """
+    holder = str(row.get("claimed_by") or "")
+    if holder and _offer_again(planner, item, holder, why):
+        return True
+    args: dict = {"id": item, "evidence": [{"kind": "note", "detail": f"gbfleet: {why}"}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("ci_wait_release_refused", item=item,
+                     detail=f"{item}: naming the CI wait after the sweep was refused: {exc}")
+        return False
+    return True
+
+
 def _settle_exited(planner: Graphban, exited: dict[str, dict], wave: Wave, repo: Path,
                    agent_id: str) -> tuple[list[str], bool]:
     """GRPH-1919. `(wait lines, CI still running)` for items an exited child left in_progress.
 
-    - Not `in_progress` any more: the child (or a person) moved it on. Forgotten.
+    - Not `in_progress` any more: a `next` or `backlog` row whose CI wait ended red or past
+      its limit gets that reason, when the sweep did not already record it. Review, done,
+      or any other move is forgotten.
     - Its branch was not proposed (the touchpoint gate, a mixed branch, ...): a wait that
       names the item under the gate's reason. The cycle is not `idle`.
     - An open PR whose head carries a passing `suite_green`: moved to `review` with a note
@@ -352,16 +423,51 @@ def _settle_exited(planner: Graphban, exited: dict[str, dict], wave: Wave, repo:
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             watchdog_mod.current.retry("get_item_details(exited)", exc)
             continue
-        if not isinstance(row, dict) or row.get("status") != "in_progress":
+        if not isinstance(row, dict):
             exited.pop(item, None)
             continue
         branch = str(row.get("branch") or "").strip() or seen["branch"]
+        # GRPH-3581. `fleet_status` can sweep the lapsed claim to `next` before this loop
+        # runs. Dropping every row that is no longer in_progress there threw away the red
+        # job and the timeout. A review or done row was moved on purpose and stays forgotten.
+        if row.get("status") != "in_progress":
+            head, why = ("", "")
+            if row.get("status") in ("next", "backlog"):
+                head, why = _ci_end(row, repo, branch)
+            if why and not _ci_end_recorded(row, why) and _note_swept_ci_end(
+                    planner, item, row, why, agent_id):
+                observe.emit("ci_wait_over", item=item, commit=head,
+                             detail=f"{item}: {why}; offered again")
+                lines.append(f"{item}: {why}; offered again")
+            exited.pop(item, None)
+            continue
         gate = wave.unproposed.get(branch) or wave.unproposed.get(seen["branch"])
         if gate:
             lines.append(f"{item}: in_progress after its child {seen['child']} exited; "
                          f"{branch} not proposed — {gate}")
             continue
         url = _linked_pr(row)
+        wait = ci_wait(row)
+        holder = str(row.get("claimed_by") or "")
+        if wait and holder not in ("", wait["holder"]):
+            wait = None  # claimed again since: that builder's own run, not this wait
+        if wait:
+            tip = _tip(repo, branch)
+            over = time.time() >= wait["until"]
+            green = tip and any(_same_commit(tip, c) for c in propose.green_commits(row))
+            ended_head, why = _ci_end(row, repo, branch)
+            if why:
+                if _offer_again(planner, item, holder, why):
+                    exited.pop(item, None)
+                    observe.emit("ci_wait_over", item=item, commit=ended_head,
+                                 detail=f"{item}: {why}; offered again")
+                    lines.append(f"{item}: {why}; offered again")
+                    continue
+            if not (green and url):
+                pending = pending or not over
+                lines.append(f"{item}: in_progress after its child {seen['child']} exited; "
+                             f"waits on CI at {wait['head'][:12]}")
+                continue
         if not url:
             exited.pop(item, None)
             observe.emit("exited_in_progress", item=item,
@@ -386,6 +492,63 @@ def _settle_exited(planner: Graphban, exited: dict[str, dict], wave: Wave, repo:
         lines.append(f"{item}: in_progress after its child {seen['child']} exited; waits on "
                      f"suite_green at {head[:12] or 'an unread head'} ({url})")
     return lines, pending
+
+
+def _failing_jobs(row: dict, commit: str) -> str:
+    """What the failed `suite_green` at `commit` says failed, newest first."""
+    for ev in reversed(row.get("evidence") or []):
+        if not isinstance(ev, dict) or str(ev.get("commit") or "") != commit:
+            continue
+        for p in ev.get("predicates") or []:
+            if isinstance(p, dict) and p.get("name") == "suite_green" and not p.get("passed"):
+                return str(p.get("detail") or ev.get("detail") or "no job named")
+    return "no job named"
+
+
+def _offer_again(planner: Graphban, item: str, holder: str, why: str) -> bool:
+    """Release an item whose CI wait is over. True when it is back in the queue."""
+    if not holder:
+        return True
+    try:
+        planner.call("release_item", id=item, agent_id=holder, reason=f"gbfleet: {why}")
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("ci_wait_release_refused", item=item,
+                     detail=f"{item}: release after its CI wait was refused: {exc}")
+        return False
+    return True
+
+
+def _adopt_ci_waits(planner: Graphban, exited: dict[str, dict], *, prd: str | None = None,
+                    line: str | None = None, drain=None) -> None:
+    """GRPH-3581. After a restart, pick the CI waits up from the ledger.
+
+    One listing carries the evidence, so no item is read by name to find them: a scoped run
+    must not name another scope's items (GRPH-2615).
+    """
+    args: dict = {"status": "in_progress", "fields": "full", "limit": 10_000}
+    # A single-scope run may have joined a wider record. Only --drain reads the union,
+    # including [] for an empty record. Omitting scopes would search the whole project.
+    if prd or line:
+        drain = None
+    if prd:
+        args["prd_id"] = prd
+    elif drain is not None:
+        args["scopes"] = _drain_scopes(drain)
+    try:
+        got = planner.call("search_items", **args)
+    except (NotPermitted, ToolFailed, ServerUnreachable):
+        return
+    for row in (got.get("results") or []) if isinstance(got, dict) else []:
+        if drain is not None and not drain.owns(row):
+            continue
+        if line and row.get("line_id") != line:
+            continue
+        wait = ci_wait(row) if row.get("status") == "in_progress" else None
+        # Only the claim the note names. A builder who took the item since is at work, and
+        # adopting its row would hand an old green head to review under it.
+        if wait and str(row.get("claimed_by") or "") == wait["holder"]:
+            exited.setdefault(str(row["id"]), {"child": "from an earlier run",
+                                               "branch": str(row.get("branch") or "")})
 
 
 _REFUSED_AT_DONE = "refused at `done` ("

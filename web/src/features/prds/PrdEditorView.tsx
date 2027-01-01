@@ -76,6 +76,13 @@ export function PrdEditorView() {
   // The list's request dots open the editor on `?tab=requests`.
   const [params] = useSearchParams();
   const [rightTab, setRightTab] = React.useState<RightTab>(params.get("tab") === "requests" ? "requests" : "preview");
+  // Below `md` one pane shows at a time (GRPH-3651). Both stay mounted, so switching
+  // keeps the unsaved text; "view" is the right pane, whichever tab it holds.
+  const [phonePane, setPhonePane] = React.useState<"source" | "view">("view");
+  const showTab = (tab: RightTab) => {
+    setRightTab(tab);
+    setPhonePane("view");
+  };
   // A search hit or a `@prd:` citation names a heading in the address (GRPH-3000).
   useOpenAtHeading(rightTab === "preview" && body !== "");
   const { data: linkedReqs = [] } = usePrdRequests(id);
@@ -108,6 +115,8 @@ export function PrdEditorView() {
   const dirty = title !== prd.title || body !== prd.body;
   const closed = prd.status === "closed";
   const diagramLocked = prd.status === "approved" ? { prdId: id } : undefined;
+  // The parser that guards the lock also says whether there is a diagram to talk about.
+  const hasDiagram = diagramFenceSignature(body) !== "";
   const linkedIds = linkedItemIds(prd.id, prd.linked, projectItems);
 
   const refresh = () => {
@@ -165,7 +174,7 @@ export function PrdEditorView() {
     try {
       const { text } = await api.prdAi(id, command);
       setBody((b) => `${b.trimEnd()}\n\n${text.trim()}\n`);
-      setRightTab("preview");
+      showTab("preview");
     } finally {
       setAiBusy(null);
     }
@@ -173,7 +182,9 @@ export function PrdEditorView() {
 
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    // On a phone the bars above the body take most of the screen, so the page scrolls and
+    // the body keeps a height of its own (GRPH-3651).
+    <div className="flex h-full min-h-0 flex-col max-md:overflow-y-auto">
       {/* Header */}
       <ReaderHeader kind="PRD">
         <span className="font-mono text-small text-faint">{prd.id}</span>
@@ -181,7 +192,8 @@ export function PrdEditorView() {
           value={title}
           readOnly={closed}
           onChange={(e) => setTitle(e.target.value)}
-          className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold outline-none"
+          aria-label="PRD title"
+          className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold outline-none max-md:order-last max-md:basis-full"
         />
         <StatusMenu status={prd.status} onChange={setStatus} complete={!!grill?.complete} />
         <span className="rounded-md bg-surface-4 px-2 py-1 font-mono text-[10px] text-muted-2">{prd.version}</span>
@@ -203,7 +215,7 @@ export function PrdEditorView() {
       <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
       <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />
       {closed && <SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} />}
-      {diagramLocked && <RebaselineAction prdId={id} onDone={refresh} />}
+      {diagramLocked && <RebaselineAction prdId={id} hasDiagram={hasDiagram} onDone={refresh} />}
       <RenumberNotice
         notices={renumbers}
         busy={dismissRenumber.isPending}
@@ -225,7 +237,7 @@ export function PrdEditorView() {
       )}
 
       {/* Toolbar */}
-      <div className="flex flex-none items-center gap-2 border-b border-line px-5 py-2">
+      <div className="flex flex-none items-center gap-2 border-b border-line px-5 py-2 max-md:flex-wrap">
         <span className="mr-1 font-mono text-[10px] uppercase tracking-wide text-faint">AI</span>
         {AI_COMMANDS.map((c) => (
           <button
@@ -240,7 +252,7 @@ export function PrdEditorView() {
           </button>
         ))}
         <button
-          onClick={() => setRightTab("grill")}
+          onClick={() => showTab("grill")}
           data-testid="prd-grill"
           // The server refuses a grill on a closed PRD, so the button says so (GRPH-2210).
           disabled={closed}
@@ -249,16 +261,16 @@ export function PrdEditorView() {
         >
           Grill
         </button>
-        <div className="ml-auto flex items-center gap-2">
-          <LinkedButton itemCount={linkedIds.length} requestCount={linkedReqs.length} requestVotes={linkedReqs.reduce((n, r) => n + r.votes, 0)} onClick={() => setRightTab("requests")} />
-          <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-surface-2 p-0.5" data-testid="prd-editor-tabs">
-            <TabBtn id="preview" active={rightTab === "preview"} onClick={() => setRightTab("preview")} label="Preview" />
-            <TabBtn id="requests" active={rightTab === "requests"} onClick={() => setRightTab("requests")} label="Linked" />
-            <TabBtn id="assistant" active={rightTab === "assistant"} onClick={() => setRightTab("assistant")} label="Assistant" />
-            <TabBtn id="grill" active={rightTab === "grill"} onClick={() => setRightTab("grill")} label="Grill" />
-            <TabBtn id="coverage" active={rightTab === "coverage"} onClick={() => setRightTab("coverage")} label="Coverage" />
-            <TabBtn id="acceptance" active={rightTab === "acceptance"} onClick={() => setRightTab("acceptance")} label="Acceptance" />
-            <TabBtn id="history" active={rightTab === "history"} onClick={() => setRightTab("history")} label="History" />
+        <div className="ml-auto flex items-center gap-2 max-md:ml-0 max-md:w-full max-md:flex-col max-md:items-start">
+          <LinkedButton itemCount={linkedIds.length} requestCount={linkedReqs.length} requestVotes={linkedReqs.reduce((n, r) => n + r.votes, 0)} onClick={() => showTab("requests")} />
+          <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-surface-2 p-0.5 max-md:w-full max-md:overflow-x-auto" data-testid="prd-editor-tabs">
+            <TabBtn id="preview" active={rightTab === "preview"} onClick={() => showTab("preview")} label="Preview" />
+            <TabBtn id="requests" active={rightTab === "requests"} onClick={() => showTab("requests")} label="Linked" />
+            <TabBtn id="assistant" active={rightTab === "assistant"} onClick={() => showTab("assistant")} label="Assistant" />
+            <TabBtn id="grill" active={rightTab === "grill"} onClick={() => showTab("grill")} label="Grill" />
+            <TabBtn id="coverage" active={rightTab === "coverage"} onClick={() => showTab("coverage")} label="Coverage" />
+            <TabBtn id="acceptance" active={rightTab === "acceptance"} onClick={() => showTab("acceptance")} label="Acceptance" />
+            <TabBtn id="history" active={rightTab === "history"} onClick={() => showTab("history")} label="History" />
           </div>
         </div>
       </div>
@@ -266,10 +278,15 @@ export function PrdEditorView() {
       <NoModelBanner className="mx-5 mt-2 flex-none" />
 
       {/* Body: editor | right pane. A diagram fence can open as its own text beside a preview. */}
+      <div className="flex min-h-0 flex-1 flex-col max-md:h-[75vh] max-md:flex-none">
       <DiagramTextSlot body={body} onBody={setBody} readOnly={closed} diagramLocked={diagramLocked} projectId={prd.project_id}>
-      <div className="grid min-h-0 flex-1 grid-cols-2">
-        <div className="flex min-h-0 flex-col">
-        {diagramLocked && <DiagramBaselineRefusal prdId={id} />}
+      <div className="flex flex-none gap-1 border-b border-line px-5 py-1.5 md:hidden" role="group" aria-label="Pane" data-testid="prd-pane-switch">
+        <PaneBtn label="Source" active={phonePane === "source"} onClick={() => setPhonePane("source")} />
+        <PaneBtn label="Preview" active={phonePane === "view" && rightTab === "preview"} onClick={() => showTab("preview")} />
+      </div>
+      <div className="grid min-h-0 flex-1 grid-cols-2 max-md:grid-cols-1">
+        <div className={cn("flex min-h-0 flex-col", phonePane !== "source" && "max-md:hidden")} data-testid="prd-source-pane">
+        {diagramLocked && hasDiagram && <DiagramBaselineRefusal prdId={id} className="px-5" />}
         <textarea
           value={body}
           readOnly={closed}
@@ -282,12 +299,12 @@ export function PrdEditorView() {
           }}
           spellCheck={false}
           className={cn(
-            "min-h-0 flex-1 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none",
+            "min-h-0 flex-1 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none max-md:border-r-0",
             closed && "cursor-default text-muted",
           )}
         />
         </div>
-        <div className="min-h-0 overflow-y-auto p-5">
+        <div className={cn("min-h-0 overflow-y-auto p-5", phonePane !== "view" && "max-md:hidden")} data-testid="prd-view-pane">
           {rightTab === "preview" ? (
             <Markdown source={body} onChange={closed ? undefined : setBody} diagramLocked={diagramLocked} />
           ) : rightTab === "requests" ? (
@@ -330,12 +347,27 @@ export function PrdEditorView() {
         </div>
       </div>
       </DiagramTextSlot>
+      </div>
     </div>
   );
 }
 
+/** One half of the phone's Source / Preview switch. */
+function PaneBtn({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      className={cn("rounded-md px-3 py-1 text-[11.5px]", active ? "bg-surface-4 text-fg" : "text-muted")}
+    >
+      {label}
+    </button>
+  );
+}
+
 /** The rebaseline action an approved diagram links to. The baseline stays until the grill earns a new one. */
-function RebaselineAction({ prdId, onDone }: { prdId: string; onDone: () => void }) {
+function RebaselineAction({ prdId, hasDiagram, onDone }: { prdId: string; hasDiagram: boolean; onDone: () => void }) {
   const [reasonType, setReasonType] = React.useState("correction");
   const [reason, setReason] = React.useState("");
   const [err, setErr] = React.useState("");
@@ -363,7 +395,9 @@ function RebaselineAction({ prdId, onDone }: { prdId: string; onDone: () => void
       onSubmit={submit}
       className="flex flex-none flex-wrap items-center gap-2 border-b border-line px-5 py-2 text-small text-muted"
     >
-      <span className="text-fg-2">Request a rebaseline to change a diagram in this approved PRD.</span>
+      <span className="text-fg-2">
+        Request a rebaseline to change {hasDiagram ? "a diagram in " : ""}this approved PRD.
+      </span>
       <select
         aria-label="Rebaseline reason type"
         value={reasonType}
@@ -537,7 +571,7 @@ function TabBtn({ id, active, onClick, label }: { id: RightTab; active: boolean;
       data-testid="prd-editor-tab"
       data-tab={id}
       className={cn(
-        "rounded-md px-2 py-1 text-[11.5px] transition-colors",
+        "flex-none rounded-md px-2 py-1 text-[11.5px] transition-colors",
         active ? "bg-surface-4 text-fg" : "text-muted hover:text-fg-2",
       )}
     >

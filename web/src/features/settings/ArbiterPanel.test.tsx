@@ -250,6 +250,13 @@ describe("reduced motion", () => {
     expect(animatedIn(bot)).toContain("triage-bob");
   });
 
+  it("the Arbiter page bot is drawn with eyes (GRPH-3641)", async () => {
+    mockReducedMotion(false);
+    renderPanel();
+    const bot = await screen.findByTestId("arbiter-bot");
+    expect(within(bot).getByTestId("agent-face-eyes")).toBeInTheDocument();
+  });
+
   it("the bot is still while running with reduced motion", async () => {
     mockReducedMotion(true);
     renderPanel();

@@ -1,6 +1,6 @@
 """GRPH-2637: a child that pushed past a judged head keeps its claim until CI reports.
 
-Sabotage: make `_exit_to_review` return empty whenever `ci_green` is false. The waiting
+Sabotage: make `_exit_to_review` return empty whenever the rollup is not green. The waiting
 test then sees the item released. Drop `seed_awaits_own_ci` from the spawn loop and a
 second child is started for a head CI has not reported on; this file's predicate test
 still fails if `seed_awaits_own_ci` stops reading the row.
@@ -33,7 +33,8 @@ def _tree():
 def _patch(monkeypatch, *, commits=True, green=False):
     monkeypatch.setattr(sup.wt_mod, "commits_beyond_base", lambda *a: commits)
     monkeypatch.setattr(sup, "_branch_head", lambda *a: HEAD)
-    monkeypatch.setattr(sup.propose_mod, "ci_green", lambda *a: green)
+    state = "green" if green else "unknown"
+    monkeypatch.setattr(sup.propose_mod, "ci_rollup", lambda *a: (state, HEAD, ""))
 
 
 def _client(row):

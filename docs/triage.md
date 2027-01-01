@@ -91,10 +91,23 @@ machine yet, Running, Hasn't checked in since, Paused), and for a server admin t
 two presses) and the setup steps (the key is shown once and is never in the command), how often
 people agree, and the last failure. Anyone else sees the rows of their own projects.
 
+**On a question.** Under "What moves it forward" are, in order: one line comparing the two
+recommendations, the arbiter's card, the card of the agent that asked, "Or choose for yourself"
+with the options, and "Your own answer" with **Send my answer**. The arbiter's card has
+**Accept** (`R`); the asking agent's has its own (`T`) unless the arbiter shows the same answer,
+including while the arbiter is off, looking, has declined or is held back. **What it's based
+on** opens what would change the answer and the sources; a conflict with the app's purpose
+always shows. The line says that the two differ (and when they used the same model), that two
+different models reached the same answer, or that both used the same model and may share the
+same blind spots. It says nothing about models when one is not recorded. A ticket opened when
+they already agree shows one card with one Accept (`R` or `T`), and the option is marked "Both
+recommend this". If agreement arrives while the ticket is open, both cards stay and the asking
+agent's Accept is replaced by "Same answer as the arbiter. Accepting it above accepts both."
+
 **No recommendation coming.** On a question still waiting for one, the arbiter's box says it is
 looking into it, or "No recommendation is coming yet" with the reason (not set up on a machine,
 not checking in, out of quota until a time), or that the arbiter is off for the project. Every
-one ends with "You can answer now".
+one says you can answer now; while it is looking, the line above the box says it.
 
 **Why no recommendation is coming.** While the arbiter is on for the project but no machine can make one, the feed (`GET /api/projects/{id}/triage`) carries `arbiter_not_coming`: `{state, text, resume_at}` with `state` `not_set_up` (no machine has reported), `not_checking_in` (none has checked in for three of its own intervals) or `paused` (the model is out of quota or signed out; `resume_at` is when it tries again). It is `null` while the arbiter is off for the project or a machine is running, and it never names a machine. A failed read of that field is named in `failed_sources` as `arbiter` — `null` with an empty `failed_sources` is not a failed read. The Arbiter page reads the full picture at `GET /api/settings/arbiter/status` ([api-reference.md](api-reference.md)).
 

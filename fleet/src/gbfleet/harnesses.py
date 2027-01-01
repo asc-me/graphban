@@ -76,6 +76,11 @@ ROSTER: tuple[Entry, ...] = (
         "grok login",
     ),
     Entry(
+        "opencode", "opencode", "OpenCode", "OpenCode",
+        "curl -fsSL https://opencode.ai/install | bash",
+        "opencode auth login",
+    ),
+    Entry(
         "qwen-code", "qwen", "Qwen Code", "Alibaba",
         "curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash",
         "run `qwen`, then `/auth`",
