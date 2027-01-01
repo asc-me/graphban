@@ -270,3 +270,15 @@ describe("a board note's drag survives a save and reload (GRPH-3256)", () => {
     }
   });
 });
+
+describe("GRPH-3460 stack links", () => {
+  it("adds a %% stack line for a chosen box and id, and nothing by name", async () => {
+    const { addStackLink, boxIds } = await import("@/lib/diagram-edit");
+    const text = "%% type: architecture\nflowchart LR\n  web[Web] --> api[API]\n";
+    expect(boxIds(text)).toEqual(["web", "api"]);
+    const once = addStackLink(text, "web", "web/");
+    expect(once.endsWith("%% stack web: web/")).toBe(true);
+    expect(addStackLink(once, "web", "api/").match(/%% stack web:/g)).toHaveLength(1);
+    expect(text).not.toContain("%% stack");
+  });
+});

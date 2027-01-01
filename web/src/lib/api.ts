@@ -1652,6 +1652,12 @@ export const api = {
   specSecurityReview: (projectId: string, slug: string) =>
     request<SpecSecurityReview>(
       `/specs/${encodeURIComponent(slug)}/security-review?project_id=${encodeURIComponent(projectId)}`),
+  /** The Stack ids a box can be linked to with `%% stack <box>: <id>` (GRPH-3460). */
+  specStackIds: (projectId: string) =>
+    request<{ ids: SpecStackId[] }>(`/specs/stack-ids?project_id=${encodeURIComponent(projectId)}`),
+  /** Does the live design match the recorded Stack map (GRPH-3460). Counts only when `measured`. */
+  specMatch: (projectId: string) =>
+    request<SpecMatch>(`/specs/match?project_id=${encodeURIComponent(projectId)}`),
   // The Spec reader (GRPH-1319). Writes go to the services that own each record.
   specPrd: (projectId: string, id: string) =>
     request<SpecPrdFacts>(`/specs/prds/${id}?project_id=${encodeURIComponent(projectId)}`),
@@ -2953,6 +2959,23 @@ export interface SpecSecurityFinding {
   accepted_reason: string | null;
   accepted_until: string | null;
   details?: string;
+}
+
+export interface SpecStackId { id: string; label: string; kind: string | null; link: string }
+
+export interface SpecMatch {
+  status: "measured" | "no_map" | "map_stale" | "incomplete";
+  reason?: string;
+  components?: {
+    matched: string[]; recorded_not_drawn: string[]; drawn_not_recorded: string[];
+    unlinked: string[]; unresolved: string[];
+  };
+  connections?: {
+    matched: string[]; recorded_not_drawn: string[]; drawn_not_recorded: string[];
+    unlinked: number; protocol_differences: { connection: string; drawn: string; recorded: string }[];
+  };
+  exceptions?: { off_map: { box: string; reason: string }[]; undrawn: { id: string; reason: string; in_map: boolean }[] };
+  counts?: Record<string, number>;
 }
 
 export type SpecSecurityReview =
