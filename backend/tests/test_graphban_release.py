@@ -970,6 +970,7 @@ def test_a_read_that_keeps_timing_out_refuses_with_the_reason(
     monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
     src = make_repo(tmp_path)
     _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    tags_before = _git(src, "ls-remote", "--tags", "origin")
     rc, _packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
                               items=rel.server_item_states)
     err = capsys.readouterr().err
@@ -978,6 +979,47 @@ def test_a_read_that_keeps_timing_out_refuses_with_the_reason(
     assert "timed out" in err
     assert "could not be read" in err
     assert rel.RULE_ITEMS_DONE in err and "not publishing" in err
+    assert f"waited {rel._FULL_READ_TIMEOUT:g}s on each of {rel._READ_ATTEMPTS} tries" in err
+    assert "tagged nothing" in err and "running it again is safe" in err
+    assert _git(src, "ls-remote", "--tags", "origin") == tags_before
+
+
+def _slow_ledger(monkeypatch, answers: dict, *, seconds: float):
+    """`_install_ledger`, answering only a caller that waits `seconds` (simulated clock)."""
+    seen = _install_ledger(monkeypatch, answers)
+    answer = rel.urllib.request.urlopen
+
+    def slow_open(req, timeout=0):
+        if timeout < seconds:
+            raise TimeoutError("timed out")
+        return answer(req, timeout=timeout)
+
+    monkeypatch.setattr(rel.urllib.request, "urlopen", slow_open)
+    return seen
+
+
+@pytest.mark.parametrize("answer,refusal", [
+    (_mcp_ok("GRPH-9", status="done"), None),
+    (_mcp_ok("GRPH-9", status="review"), "GRPH-9 is review, not done"),
+    (_mcp_ok("GRPH-9", status="done", tags=["partial"]), "GRPH-9 is marked partial"),
+])
+def test_a_server_that_takes_15s_still_answers_the_items_done_check(
+        tmp_path, capsys, monkeypatch, answer, refusal):
+    """GRPH-3690: a busy server takes more than 10s to list statuses."""
+    src = make_repo(tmp_path)
+    _tag_prev_and_land(src, "GRPH-9: a change (#9)")
+    monkeypatch.setenv("GRAPHBAN_URL", "http://box:8080")
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_test")
+    _slow_ledger(monkeypatch, {"GRPH-9": answer}, seconds=15)
+    rc, _packed, gh = publish(src, tmp_path, scan=lambda *_: (True, "ok"),
+                              items=rel.server_item_states)
+    err = capsys.readouterr().err
+    assert "could not be read" not in err
+    if refusal is None:
+        assert rc == 0 and gh.created()
+    else:
+        assert rc == 1 and not gh.created()
+        assert refusal in err
 
 
 def test_a_lean_status_page_still_reads_the_partial_mark(tmp_path, capsys, monkeypatch):
