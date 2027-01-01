@@ -36,7 +36,7 @@ vi.mock("@/features/prds/GrillPanel", () => ({ GrillPanel: () => null }));
 vi.mock("@/features/prds/ApprovalEval", () => ({ ApprovalEval: () => null }));
 
 const { SpecsLibraryView } = await import("@/features/prds/SpecsLibraryView");
-const { PrdEditorView } = await import("@/features/prds/PrdEditorView");
+const { PrdView } = await import("@/features/prds/PrdView");
 
 const H = (c: string) => `sha256:${c.repeat(8)}`;
 
@@ -178,7 +178,7 @@ function show(opts: { staleTime?: number; reader?: boolean } = {}) {
             <Route path="/prds/preamble" element={<div>preamble reader</div>} />
             <Route path="/prds/constraints/:setId" element={<ScreenProbe />} />
             <Route path="/prds/new" element={<div>new prd</div>} />
-            <Route path="/prds/:id" element={opts.reader ? <PrdEditorView /> : <div>prd reader</div>} />
+            <Route path="/prds/:id" element={opts.reader ? <PrdView /> : <div>prd reader</div>} />
             <Route path="/prds" element={<SpecsLibraryView />} />
           </Routes>
         </ProjectProvider>
@@ -391,6 +391,7 @@ describe("Specs library", () => {
       };
     });
 
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", project_name: "Core", accent: "", role: "member", access: "write" }]);
     const user = userEvent.setup();
     show({ staleTime: 15_000, reader: true });
     const row = await screen.findByTestId("spec-row-prd-GRPH-P9");
@@ -400,6 +401,8 @@ describe("Specs library", () => {
     await user.click(row);
     await user.click(screen.getByTestId("spec-open"));
     await screen.findByTestId("approved-line");
+    // An approved PRD opens in Read; the text is edited in Edit.
+    await user.click(await screen.findByTestId("prd-view-edit"));
     await user.type(document.querySelector("textarea")!, " More.");
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(mocks.updatePrd).toHaveBeenCalled());
