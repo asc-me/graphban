@@ -215,7 +215,7 @@ const HEADER_TEXT =
 
 function Allows({ tag }: { tag: string }) {
   const col = "space-y-1 p-3 text-[12px] text-fg-2";
-  const head = "text-[11px] font-medium uppercase tracking-wide text-faint";
+  const head = "text-small font-medium uppercase tracking-wide text-faint";
   return (
     <div
       className="mb-4 grid grid-cols-1 divide-y divide-line-2 rounded-[11px] border border-line-2 bg-surface-2 sm:grid-cols-3 sm:divide-x sm:divide-y-0"
@@ -302,9 +302,9 @@ export function ProjectLinksPanel() {
               />
               <span className="font-medium text-fg">{otherProject?.name ?? other}</span>
               {otherProject && (
-                <span className="rounded border border-line-2 px-1.5 text-[11px] text-muted">{otherProject.tag}</span>
+                <span className="rounded border border-line-2 px-1.5 text-small text-muted">{otherProject.tag}</span>
               )}
-              <span className="font-mono text-[11px] text-faint">{pair(link, otherId)}</span>
+              <span className="font-mono text-small text-faint">{pair(link, otherId)}</span>
               <span className="sr-only">{direction}</span>
             </div>
             <div className="mt-0.5 text-[12px] text-faint">
