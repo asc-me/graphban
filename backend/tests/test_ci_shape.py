@@ -2858,3 +2858,70 @@ def test_a_request_is_not_made_once_the_limit_is_near(monkeypatch):
     assert hits == ["/one"], "a request was sent with only 2,000 left"
     assert second[0] is None and "not asked: GitHub's request limit" in second[1]
     assert (fleet_shadow.BUDGET.remaining, fleet_shadow.BUDGET.limit) == (2000, 5000)
+
+
+# The failed receipt that run 53092871810 posted for d94b1753537b on 2027-01-01, as the item
+# recorded it. A newer push had cancelled that run: GitHub's conclusion for it is `cancelled`.
+_SUPERSEDED_RECEIPT = {
+    "kind": "attestation", "adapter": "github-actions",
+    "commit": "d94b1753537b0e7a4743d1440c5ae4fe1c344a6a",
+    "run_ref": "https://github.com/o/r/actions/runs/53092871810/attempts/1",
+    "recorded_at": "2027-01-01T06:04:19.647255+00:00",
+    "predicates": [{"name": "suite_green", "passed": False, "detail": (
+        "CI failed on gb/branch at d94b1753537b — failing jobs: backend-postgres, "
+        "backend-sqlite-ratchet, cli-tests, fleet; timed out: CLI tests timed out in step "
+        "'Run .venv/bin/python -m pytest -q -n auto' after 0.5 min — killed by its "
+        "timeout-minutes, or a cancel, not a test failure — the stack-dump watchdog did not "
+        "fire (its job log was read and has no dump); Fleet supervisor tests timed out in "
+        "step 'Run .venv/bin/python -m pytest -q -n auto --durations=25' after 3.1 min — "
+        "killed by its timeout-minutes, or a cancel, not a test failure — the stack-dump "
+        "watchdog did not fire (its job log was read and has no dump); Backend tests "
+        "(Postgres + pgvector) (1/4) timed out in step 'pytest (this shard)' after 1.8 min — "
+        "killed by its timeout-minutes, or a cancel, not a test failure — the stack-dump "
+        "watchdog did not fire (its job log was read and has no dump); Backend tests "
+        "(Postgres + pgvector) (4/4) timed out in step 'pytest (this shard)' after 2.5 min — "
+        "killed by its timeout-minutes, or a cancel, not a test failure — the stack-dump "
+        "watchdog did not fire (its job log was read and has no dump); Backend every-tool "
+        "ratchet (SQLite shards merged) timed out after 2.0 min — killed by its "
+        "timeout-minutes, or a cancel, not a test failure — its job log could not be read "
+        "(`gh api` exited 1: gh: HTTP 404), so whether the stack-dump watchdog fired is not "
+        "known")}]}
+
+
+def test_the_receipt_of_a_run_that_a_newer_push_cancelled_is_not_a_host_fault(monkeypatch):
+    """Recorded data, not a made-up case. Run 53092871810 was cancelled by a newer push, its
+    `CI` job still ran, and it posted this failed receipt. At d94b17535 the replay called
+    the head a host fault, "stopped by its time limit". The receipt names no limit. Unread,
+    the head is incomplete. Once GitHub says the run was cancelled, it is not a head at all.
+    """
+    data = {"results": [{"id": "GRPH-3611", "evidence": [_SUPERSEDED_RECEIPT]}]}
+    heads, stats = fleet_shadow.heads_from_records(data)
+    assert stats["heads"] == 1 and len(heads) == 1
+    head = heads[0]
+    assert (head["run_id"], head["run_attempt"]) == (53092871810, 1)
+    assert [j["conclusion"] for j in head["jobs"]] == ["cancelled"] * len(head["jobs"])
+    assert len(head["jobs"]) >= 2, "the two stopped Postgres shards are backend test jobs"
+
+    def plan_for(head):
+        return _SMALL_PLAN, ""
+
+    unread = fleet_shadow.replay_heads([dict(head)], plan_for=plan_for)
+    assert [row["class"] for row in unread["heads"]] == ["incomplete"], unread["heads"][0]["why"]
+    assert "time limit" not in unread["heads"][0]["why"].split("so a failing test")[0]
+    assert head["time_limit_proved"] is False, "`or a cancel` proves no time limit"
+
+    monkeypatch.setattr(fleet_shadow, "BUDGET", fleet_shadow.Budget())
+    jobs = [_backend_job("cancelled", minutes=2, job_id=164412060239),
+            _backend_job("cancelled", minutes=3, job_id=164412060256),
+            _backend_job("success", job_id=164412060245)]
+    monkeypatch.setattr(fleet_shadow, "run_jobs",
+                        lambda repo, rid, token, attempt=None: (jobs, ""))
+    monkeypatch.setattr(fleet_shadow, "run_conclusion",
+                        lambda repo, rid, token, attempt=None: ("cancelled", ""))
+    monkeypatch.setattr(fleet_shadow, "_fetch_log", lambda url, token: pytest.fail(
+        "no log of a superseded run is asked for"))
+    assert fleet_shadow.read_recorded_logs(head, "o/r", "tok") == ""
+    assert head["superseded"] is True
+    replay = fleet_shadow.replay_heads([head], plan_for=plan_for)
+    assert replay["heads"] == [] and replay["superseded_runs_left_out"] == 1
+    assert replay["counts"]["heads"] == 0 and replay["counts"]["totals_add_up"] is True
