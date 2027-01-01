@@ -1,6 +1,6 @@
 """Re-band stored attempts now that description length no longer counts (GRPH-3688).
 
-Revision ID: 0373
+Revision ID: 0374
 Revises: 0373
 
 `harness.size_band` used to call a ticket L at 2,400 description characters. It now reads

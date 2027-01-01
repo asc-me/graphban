@@ -203,7 +203,7 @@ async def lifespan(app: FastAPI):
         logger.warning("flow stage retention pass failed; expired rows stay until the next "
                        "boot", exc_info=True)
 
-    # GRPH-3688: migration 0373 moved attempts between size bands; rebuild those weeks now.
+    # GRPH-3688: migration 0374 moved attempts between size bands; rebuild those weeks now.
     try:
         from app.services import harness as harness_svc
 

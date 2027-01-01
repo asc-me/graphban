@@ -629,8 +629,8 @@ def test_the_reband_migration_rebuilds_bands_tags_and_rollups(client, key, db):
     hsvc.roll(db, project_id)
     db.commit()
 
-    path = Path(__file__).parents[1] / "alembic/versions/0373_size_band_from_touchpoints.py"
-    spec = importlib.util.spec_from_file_location("m0373", path)
+    path = Path(__file__).parents[1] / "alembic/versions/0374_size_band_from_touchpoints.py"
+    spec = importlib.util.spec_from_file_location("m0374", path)
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)
     assert migration.backfill(db.connection()) >= 1
