@@ -233,3 +233,13 @@ Two `%%` lines in an `architecture` diagram tie it to the project's Stack map. `
 ## Security labels in a design (GRPH-3461)
 
 Three more `%%` lines label an `architecture` diagram. `%% boundary edge` marks the existing group `edge` as a trust boundary. `%% data db: personal, credentials` says what a store holds (`public`, `internal`, `personal`, `credentials`, `payment`). `%% link browser > api: auth=session, transit=tls` labels a connection (`auth`: `none`, `session`, `token`, `key`, `mtls`, `sso`; `transit`: `tls`, `ssh`, `local`, `none`). A connection crosses a boundary when exactly one end is inside it; it is labelled when it has both values, and `none` is an answer. `transit=tls` on a connection the Stack map records as plain HTTP is contradicted; a map with no protocol is not compared. A store is a box with a `data` line, a database-shaped box, or a box linked to an infrastructure component. A bad line is reported with its line number and never refuses the save. `GET /api/specs/labels` reports the counts.
+
+## Rules with a check (GRPH-3462)
+
+A bullet in a spec's `## Rules` section may end with one `[check: ...]`:
+`stack only <a>, … > <b>` (nothing else connects to `b` in the Stack map), `stack no <a> > <b>`,
+`rule <id>` (on and at enforce; observe is `failing`, "at observe, not enforced") and
+`scan <category>` (clean at the current commit). Each rule of a live spec is `passing`,
+`failing`, `stale` (source behind head, missing or never run) or `unchecked` (no check, or one
+that cannot be read). A missing source is never passing. `spec_evidence.rule_checks` reads what
+the box holds, runs nothing and reports only.

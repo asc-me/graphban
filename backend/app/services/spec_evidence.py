@@ -19,6 +19,7 @@ box never probes anything.
 # area: core
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -566,3 +567,113 @@ def labels(db: Session, project_id: str) -> dict:
             "stores_labelled": sum(s["labelled"] for s in stores),
         },
     }
+
+
+# GRPH-3462 (GRPH-P160 S5): a bullet in a spec's Rules section may end with one check.
+PASSING, FAILING, STALE, UNCHECKED = "passing", "failing", "stale", "unchecked"
+RULE_CHECK_STATUSES = (PASSING, FAILING, STALE, UNCHECKED)
+_CHECK_TAIL = re.compile(r"\[check:([^\]]*)\]\s*$")
+_BULLET = re.compile(r"^\s*[-*]\s+(.*\S)\s*$")
+
+
+def _rule_bullets(body: str) -> list[tuple[str, str | None]]:
+    """`(rule text, check text or None)` for each bullet of the `## Rules` section."""
+    out = []
+    for heading, text in documents_svc.extract_exact(body):
+        if heading.strip().casefold() != "rules":
+            continue
+        for line in text.splitlines():
+            m = _BULLET.match(line)
+            if not m:
+                continue
+            bullet = m.group(1)
+            t = _CHECK_TAIL.search(bullet)
+            out.append((bullet[:t.start()].strip() if t else bullet, t.group(1).strip() if t else None))
+    return out
+
+
+def _result(status: str, reason: str = "") -> dict:
+    return {"status": status, "reason": reason}
+
+
+def _check_stack(kind: str, arg: str, map_state) -> dict:
+    state, nodes, edges = map_state
+    if state != MEASURED:
+        return _result(STALE, "the Stack map is missing or behind the project's head")
+    left, sep, right = arg.partition(">")
+    names = [n.strip() for n in left.split(",") if n.strip()]
+    target = right.strip()
+    if not sep or not names or not target or ">" in right:
+        return _result(UNCHECKED, "the check could not be read")
+    tid = resolve_stack_id(target, nodes)
+    ids = [resolve_stack_id(n, nodes) for n in names]
+    if tid is None or any(i is None for i in ids):
+        return _result(UNCHECKED, "a name in the check is not in the Stack map")
+    neighbours = {(e["from"] if e["to"] == tid else e["to"]) for pair, e in edges.items() if tid in pair}
+    if kind == "only":
+        extra = sorted(neighbours - set(ids))
+    else:
+        extra = sorted(neighbours & set(ids))
+    if extra:
+        return _result(FAILING, ("also connected: " if kind == "only" else "connected: ") + ", ".join(extra))
+    return _result(PASSING)
+
+
+def _check_rule(db: Session, project_id: str, rule_id: str) -> dict:
+    from app.services import rules as rules_svc
+
+    level = rules_svc.levels_in_force(db, project_id).get(rule_id)
+    if level == "enforce":
+        return _result(PASSING)
+    if level == "observe":
+        return _result(FAILING, "at observe, not enforced")
+    return _result(FAILING, "the rule is not on for this project")
+
+
+def _check_scan(db: Session, project_id: str, category: str) -> dict:
+    from app.services import scans as scans_svc
+    from app.services import stack as stack_svc
+
+    head = stack_svc.project_head_sha(db, project_id) or ""
+    rows = [s for s in scans_svc._current_scans(db, project_id) if s.category == category]
+    if not head or not rows:
+        return _result(STALE, "the scan has never run, or the head is not known")
+    found = scans_svc._findings_by_scan(db, [s.id for s in rows])
+    states = [scans_svc._scan_state(s, found.get(s.id, []), head)["state"] for s in rows]
+    if "has_findings" in states:
+        return _result(FAILING, "the scan has findings")
+    if all(s == "clean_at_sha" for s in states):
+        return _result(PASSING)
+    return _result(STALE, "the scan is behind the head, or did not complete")
+
+
+def rule_checks(db: Session, project_id: str) -> dict:
+    """Each rule of each live spec with its check's result (GRPH-3462). Reads what the box
+    holds; runs no command and calls no network. A rule is never passing because its
+    source is missing. Reports only."""
+    docs = db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == documents_svc.SYSTEM_SPEC,
+        Document.status == documents_svc.LOCKED, Document.governing.is_(True),
+        Document.slug != documents_svc.STACK_SLUG).order_by(Document.slug)).all()
+    map_state = None
+    rules = []
+    for doc in docs:
+        for text, check in _rule_bullets(documents_svc.body_text(doc) or ""):
+            if check is None:
+                res = _result(UNCHECKED, "no check")
+            else:
+                parts = check.split(None, 2)
+                kind = parts[0] if parts else ""
+                if kind == "stack" and len(parts) == 3 and parts[1] in ("only", "no"):
+                    if map_state is None:
+                        map_state = _app_map(db, project_id)
+                    res = _check_stack(parts[1], parts[2], map_state)
+                elif kind == "rule" and len(parts) == 2:
+                    res = _check_rule(db, project_id, parts[1])
+                elif kind == "scan" and len(parts) == 2:
+                    res = _check_scan(db, project_id, parts[1])
+                else:
+                    res = _result(UNCHECKED, "the check could not be read")
+            rules.append({"spec": doc.slug, "rule": text, "check": check, **res})
+    counts = {s: sum(r["status"] == s for r in rules) for s in RULE_CHECK_STATUSES}
+    return {"rules": rules, "counts": {"rules": len(rules), **counts}}
