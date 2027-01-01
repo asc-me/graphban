@@ -9,15 +9,28 @@ here raises or stops the pull request from opening.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 import subprocess
 import time
-from collections.abc import Callable, Iterable
+import uuid
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 #: GitHub refuses a label description longer than this.
 DESCRIPTION_LIMIT = 100
 _COLOR = "ededed"
+#: GRPH-3692. `off`, `0`, `false` or `no` turns labels off for a drain.
+SETTING = "GBFLEET_PR_LABELS"
+#: Seconds a pull request waits after its labels fail; doubled each time, up to the most.
+FIRST_WAIT_S = 300.0
+MAX_WAIT_S = 3600.0
+#: The clock the drains of one machine compare. Tests replace this.
+_wall = time.time
 
 Run = Callable[..., subprocess.CompletedProcess]
 
@@ -26,6 +39,10 @@ Run = Callable[..., subprocess.CompletedProcess]
 class Label:
     name: str
     description: str = ""
+
+
+def enabled() -> bool:
+    return os.environ.get(SETTING, "").strip().lower() not in ("off", "0", "false", "no")
 
 
 def _text(value: object) -> str:
@@ -305,6 +322,9 @@ def reconcile(run: Run, client: object, rows: Iterable[dict], project: str = "",
                        if entry.get("version") == version}
     held.setdefault("prefixes", set())
     listing = list(rows)
+    open_numbers = {row.get("number") for row in listing if isinstance(row, dict)}
+    held["waits"] = {number: wait for number, wait in (held.get("waits") or {}).items()
+                     if number in open_numbers}
     start = int(held.get("cursor") or 0)
     if start < 0 or start >= len(listing):
         start = 0
@@ -330,6 +350,78 @@ def reconcile(run: Run, client: object, rows: Iterable[dict], project: str = "",
     if finished:
         held["cache"] = {}
     return notes
+
+
+def root() -> Path:
+    """Where the drains of one machine share label passes. Tests replace this."""
+    from .client import gban_home
+
+    return gban_home() / "pr-labels"
+
+
+def _read_shared(path: Path) -> dict:
+    """The stored pass, or {} when it is missing or damaged."""
+    try:
+        got = json.loads(path.read_text(encoding="utf-8"))
+        return {"owner": str(got["owner"]), "at": float(got["at"]),
+                "applied": {int(n): {"version": e["version"], "seen": list(e["seen"]),
+                                     "now": list(e["now"])}
+                            for n, e in got["applied"].items()},
+                "waits": {int(n): {"sig": str(w["sig"]), "until": float(w["until"]),
+                                   "delay": float(w["delay"])}
+                          for n, w in got["waits"].items()},
+                "prefixes": {str(x) for x in got["prefixes"]}}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+@contextmanager
+def shared(repository: str, state: dict, lease_s: float) -> Iterator[bool]:
+    """One drain of this machine does the label pass for a repository (GRPH-3692).
+
+    `repository` names what is shared: the remote, the server and the project. Yields False
+    when another drain is doing the pass, or did one less than `lease_s` seconds ago: this
+    one then reads and writes nothing. Otherwise `state` gets what the last pass left, and
+    what this pass leaves is stored. A store that cannot be used yields True: the drain
+    works alone.
+    """
+    from .hostos import AlreadyLocked, lock_exclusive
+
+    owner = state.setdefault("owner", uuid.uuid4().hex)
+    path = root() / (hashlib.sha256(repository.encode("utf-8")).hexdigest()[:32] + ".json")
+    fd = -1
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        lock_exclusive(fd)
+    except AlreadyLocked:
+        os.close(fd)
+        yield False
+        return
+    except OSError:
+        if fd >= 0:
+            os.close(fd)
+        yield True
+        return
+    try:
+        got = _read_shared(path)
+        if got and got["owner"] != owner and 0 <= _wall() - got["at"] < lease_s:
+            yield False
+            return
+        if got:
+            state.update(applied=got["applied"], waits=got["waits"], prefixes=got["prefixes"])
+        try:
+            yield True
+        finally:
+            try:
+                path.write_text(json.dumps({
+                    "owner": owner, "at": _wall(), "applied": state.get("applied") or {},
+                    "waits": state.get("waits") or {},
+                    "prefixes": sorted(state.get("prefixes") or ())}), encoding="utf-8")
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
 
 
 def _prd_titles_for(client: object, labels: list[Label], cache: dict) -> list[Label]:
@@ -413,7 +505,18 @@ def _one(run: Run, client: object, row: dict, project: str, *,
     if missing:
         problems.append("labels missing: " + ", ".join(missing) + " (task could not be read)")
     if not add and not drop:
+        if not missing:
+            held["waits"].pop(number, None)
         return "; ".join(problems)
+    # GRPH-3692. After a failure these labels wait. A changed task or a new push changes
+    # `sig`, and is tried at once.
+    sig = json.dumps([str(row.get("headRefOid") or ""), sorted(names)])
+    wait = held["waits"].get(number)
+    if wait and wait["sig"] != sig:
+        wait = None
+    if wait and _wall() < wait["until"]:
+        return "; ".join(problems)
+    unread_count = len(problems)
     if add:
         add = _prd_titles_for(client, add, cache)
     gone: list[str] = []
@@ -430,6 +533,14 @@ def _one(run: Run, client: object, row: dict, project: str, *,
             problems.append(said)
     except (OSError, subprocess.SubprocessError) as exc:
         problems.append(f"labels not changed (gh could not run: {exc})")
+    failures = problems[unread_count:]
+    # A spent allowance is already held back by the rate gate, which calls nothing until
+    # the reset; a wait here would only delay the label past it.
+    if failures and not all("rate limit" in f.lower() for f in failures):
+        delay = min(wait["delay"] * 2, MAX_WAIT_S) if wait else FIRST_WAIT_S
+        held["waits"][number] = {"sig": sig, "until": _wall() + delay, "delay": delay}
+    else:
+        held["waits"].pop(number, None)
     if gone or on:
         held["applied"][number] = {
             "version": held.get("version", ""), "seen": sorted(listed),
