@@ -674,7 +674,29 @@ def _drop_worker_database() -> None:
     drop_if_ours(url, worker)
 
 
-def _drop_schema() -> None:
+# Tables dropped per transaction. One `drop_all` held every table's locks (and those of its
+# indexes, toast tables and foreign keys) until a single commit: 191 tables is well past
+# 64 x max_connections shared lock slots once four xdist workers do it together
+# (GRPH-3633, "out of shared memory"). Small batches cap one worker's peak.
+_DROP_BATCH = 10
+
+
+def _drop_tables_in_batches(engine, tables, batch: int = _DROP_BATCH) -> int:
+    """Drop `tables` (children before parents) `batch` per transaction; returns the
+    number of transactions used."""
+    from sqlalchemy.schema import DropTable
+
+    ordered = list(reversed(list(tables)))
+    n = 0
+    for i in range(0, len(ordered), batch):
+        with engine.begin() as conn:
+            for t in ordered[i:i + batch]:
+                conn.execute(DropTable(t, if_exists=True))
+        n += 1
+    return n
+
+
+def _drop_schema(*, teardown: bool = False) -> None:
     from sqlalchemy import text
 
     from app.db import Base, engine
@@ -686,12 +708,17 @@ def _drop_schema() -> None:
         engine.dispose()
         with _admin_engine().begin() as conn:
             _terminate_backends(conn, engine.url.database)
-    Base.metadata.drop_all(engine)
-    if not _is_sqlite():
+        if teardown and os.environ.get("PYTEST_XDIST_WORKER"):
+            # `_drop_worker_database` drops this whole database straight after; dropping
+            # each table first only spent shared lock slots (GRPH-3633).
+            return
+        _drop_tables_in_batches(engine, Base.metadata.sorted_tables)
         # alembic_version isn't in Base.metadata; drop it too or a later `upgrade head`
         # would think the (now-dropped) schema is still current.
         with engine.begin() as conn:
             conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+        return
+    Base.metadata.drop_all(engine)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -707,7 +734,7 @@ def _schema():
     _drop_schema()  # a previous run may have died mid-test
     _build_templates()
     yield
-    _drop_schema()
+    _drop_schema(teardown=True)
     _drop_templates()
     _drop_worker_database()
 
