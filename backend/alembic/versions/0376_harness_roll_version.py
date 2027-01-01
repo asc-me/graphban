@@ -6,7 +6,7 @@ Only E1 stores protocol passes. Signed-off counts always mean ticket sign-offs.
 Harness page does not mix the old E1 meaning (failures only, ~0%) with the new
 one (every finished attempt). Reversible.
 
-Revision ID: 0375
+Revision ID: 0376
 Revises: 0375
 """
 from typing import Sequence, Union
