@@ -179,6 +179,7 @@ NOT_DRIVEN_HERE = {"login", "doctor", "fleet", "setup", "swamp", "stack", "code"
                    "clean",  # clean: git and gh only, no server call — test_clean.py drives it
                    "mcp",  # mcp: stdio proxy, test_mcp.py drives it
                    "adopt",  # adopt: setup inside a manifest — test_adopt.py drives it
+                   "contribution",  # test_contribution.py drives show and set
                    "prd"}  # prd export: one baseline GET — test_prd_export.py drives it
 
 
