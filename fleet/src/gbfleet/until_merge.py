@@ -1539,6 +1539,22 @@ def _unpushed_tip_past(repo: Path | None, branch: str, head: str,
     return _recorded_head_past(repo, row, head) if row else ""
 
 
+def _review_head_to_publish(repo: Path, branch: str, head: str, row: dict, base: str) -> str:
+    """A force push can leave local rework beside the PR head, not past it (GRPH-3623).
+
+    Keep the ancestry rule for charging CI verdicts. For publication, also check a
+    divergent local branch with work beyond its base. The remote check and ordinary
+    push in _push_review_head decide whether it is already published or refused.
+    """
+    newer = _unpushed_tip_past(repo, branch, head, row)
+    if newer or not head or not branch or not base:
+        return newer
+    tip = _tip(repo, f"refs/heads/{branch}")
+    if not tip or _same_tip(tip, head) or wt_mod.is_ancestor(repo, tip, head):
+        return ""
+    return tip if wt_mod.commits_beyond_base(repo, branch, base) else ""
+
+
 def _compared_heads(repo: Path | None, branch: str, row: dict) -> str:
     """What a red head was compared with, for the note that charges it (GRPH-3199)."""
     tip = _tip(repo, branch) if repo is not None else ""
@@ -2102,7 +2118,7 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                     "statuses_unread", item=item, commit=head,
                     detail=f"{item}: {statuses_note}")
         # GRPH-3623. A head under review that is not on the remote has no CI to wait for.
-        newer = _unpushed_tip_past(repo, branch, head, row)
+        newer = _review_head_to_publish(repo, branch, head, row, base)
         if newer and (why := _push_review_head(repo, branch, base, item, newer)):
             key = ("review_head_unpushed", item, newer)
             if key not in logged:

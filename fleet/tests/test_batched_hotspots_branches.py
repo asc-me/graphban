@@ -896,31 +896,59 @@ def test_a_diverged_later_branch_is_not_forced_and_the_item_says_why(
 def test_the_drain_pushes_or_names_an_unpushed_review_head(
     git_repo: Path, tmp_path: Path, monkeypatch, diverged: bool,
 ):
-    """The head GitHub names is behind the branch under review. Sabotage: drop the
+    """GitHub names the old build or a force-pushed sibling. Sabotage: drop the
     `_push_review_head` call and the drain only logs that it waits for CI."""
     from gbfleet import observe, until_merge
 
-    bare, _tree, nxt, _child, _ledger = _mate_with_a_pr(git_repo, tmp_path, running=True)
+    bare, _tree, nxt, _child, ledger = _mate_with_a_pr(git_repo, tmp_path, running=True)
     old = _remote_sha(bare, nxt)
     rework = _git(git_repo, "rev-parse", nxt)
     if diverged:
         theirs = _git(git_repo, "commit-tree", "-p", "main", "-m", "other", "main^{tree}")
         _git(git_repo, "push", "-q", "-f", "origin", f"{theirs}:refs/heads/{nxt}")
-    events: list[str] = []
-    monkeypatch.setattr(observe, "emit", lambda event, **_kw: events.append(event))
-    monkeypatch.setattr(until_merge, "ci_verdict", lambda _r, _b: ("pending", old, ""))
+    events: dict[str, dict] = {}
+    monkeypatch.setattr(observe, "emit", lambda event, **kw: events.update({event: kw}))
+    monkeypatch.setattr(
+        until_merge, "ci_verdict", lambda _r, _b: ("pending", theirs if diverged else old, "")
+    )
     monkeypatch.setattr(until_merge, "_release_if_ci_will_not_run", lambda *_a, **_k: False)
     rows = [{"id": "GRPH-2", "branch": nxt, "evidence": []}]
 
-    until_merge._ci_attested(rows, git_repo, set(), base="origin/main")
+    until_merge._ci_attested(rows, git_repo, set(), base="origin/main", planner=ledger)
 
     if diverged:
         assert _remote_sha(bare, nxt) == theirs
-        assert "review_head_unpushed" in events
+        assert events["review_head_unpushed"]["commit"] == rework
         assert "review_waits_on_ci" not in events
+        (note,) = ledger.posts
+        assert (note["item_id"], note["branch"], note["kind"]) == ("GRPH-2", nxt, "unpushed")
+        assert "push refused" in note["reason"]
     else:
         assert _remote_sha(bare, nxt) == rework
         assert "review_head_pushed" in events
+
+
+def test_a_remote_ahead_of_the_local_batch_branch_waits_for_its_own_ci(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """A stale clone has no rework to publish. Sabotage: drop the reverse ancestry
+    check and the drain needlessly asks the remote about the local tip."""
+    from gbfleet import observe, until_merge, worktree
+
+    bare, _tree, nxt, _child, _ledger = _mate_with_a_pr(git_repo, tmp_path, running=True)
+    ahead = _git(git_repo, "commit-tree", "-p", nxt, "-m", "pushed elsewhere", "main^{tree}")
+    _git(git_repo, "push", "-q", "origin", f"{ahead}:refs/heads/{nxt}")
+    events: dict[str, dict] = {}
+    monkeypatch.setattr(observe, "emit", lambda event, **kw: events.update({event: kw}))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda _r, _b: ("pending", ahead, ""))
+    monkeypatch.setattr(until_merge, "_release_if_ci_will_not_run", lambda *_a, **_k: False)
+    monkeypatch.setattr(worktree, "remote_name", lambda *_a: pytest.fail("no push needed"))
+
+    until_merge._ci_attested([{"id": "GRPH-2", "branch": nxt}], git_repo, set(), base="origin/main")
+
+    assert _remote_sha(bare, nxt) == ahead
+    assert events["review_waits_on_ci"]["commit"] == ahead
+    assert "review_head_unpushed" not in events
 
 
 def test_a_failed_remote_lookup_names_the_newer_head(
