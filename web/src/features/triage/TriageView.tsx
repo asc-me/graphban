@@ -1,4 +1,3 @@
-import { QUESTION_LABEL } from "@/features/tracker/QuestionStateBadge";
 import { useQueryClient } from "@tanstack/react-query";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Info } from "lucide-react";
@@ -102,16 +101,16 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
   const mode = q.data.mode ?? (on ? "on" : "off");
   const std = !!q.data.standards;
   return (
-    <span className="flex items-center gap-2" data-testid="arbiter-switch">
+    <span className="flex max-w-full flex-wrap items-center gap-2" data-testid="arbiter-switch">
       {/* GRPH-3424: the same three-way setting as the Arbiter page. */}
       <span role="group" aria-label="Arbiter recommends answers to questions handed to a person"
         title="While on, an agent recommends an answer to each question handed to a person. The person still decides."
-        className="flex items-center gap-1">
+        className="flex max-w-full flex-wrap items-center gap-1">
         <span className="text-[12px] text-fg-2">Arbiter: <strong data-testid="arbiter-now">{on ? "on" : "off"}</strong></span>
         {(["follow", "on", "off"] as const).map((m) => (
           <button key={m} type="button" aria-pressed={mode === m} disabled={set.isPending}
             onClick={() => set.mutate(m)}
-            className={`h-7 rounded-[6px] border px-2 text-[12px] ${mode === m ? "border-fg bg-surface-3" : "border-control bg-surface-2"} text-fg-2 hover:text-fg disabled:opacity-60`}>
+            className={`h-auto min-h-7 max-w-full whitespace-normal break-words rounded-[6px] border px-2 py-0.5 text-left text-[12px] ${mode === m ? "border-fg bg-surface-3" : "border-control bg-surface-2"} text-fg-2 hover:text-fg disabled:opacity-60`}>
             {m === "follow" ? "Follow server" : m === "on" ? "On" : "Off"}
           </button>
         ))}
@@ -126,7 +125,7 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
         data-testid="arbiter-standards-switch"
         disabled={setStd.isPending}
         onClick={() => setStd.mutate(!std)}
-        className="h-7 rounded-[6px] border border-control bg-surface-2 px-2 text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
+        className="h-auto min-h-7 max-w-full whitespace-normal break-words rounded-[6px] border border-control bg-surface-2 px-2 py-0.5 text-left text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
       >
         Look up industry standards: <strong>{std ? "on" : "off"}</strong>
       </button>
@@ -145,11 +144,28 @@ function tagOf(r: TriageFeedRow): { word: string; text: string; edge: string } {
   return { word: kindWord(r), text: kindText(r), edge: r.kind === "blocker" && r.nobody_alerted ? "bg-st-blocked" : "" };
 }
 
-function metaOf(r: TriageFeedRow): ReactNode {
-  if (r.kind === "blocker" && r.blocks)
-    return `blocks ${r.blocks.id}${r.blocks_more ? ` +${r.blocks_more}` : ""} · ${r.owner ?? "unclaimed"}`;
-  if (r.kind === "blocker")
-    return `${r.owner ?? "unclaimed"} · ${r.question_state ? QUESTION_LABEL[r.question_state] : r.decision ? "needs a decision" : r.waiting_on ? `waiting on ${r.waiting_on.id}` : "blocked"}`;
+/** A meta fragment the server's rank_reason already states. "blocks GRPH-1353" restates
+ *  "blocks 1 ticket" (triage.py); "needs a decision" restates "a question for you". */
+function repeatsRank(part: string, rank: string | undefined): boolean {
+  if (!rank) return false;
+  const reason = rank.trim().toLowerCase();
+  const fact = part.trim().toLowerCase();
+  if (fact === reason) return true;
+  if (/^blocks \d+ tickets?$/.test(reason) && fact.startsWith("blocks ")) return true;
+  return reason === "a question for you" && fact === "needs a decision";
+}
+
+/** The last line of a row, facts said once: what the row is, then its own particulars. */
+function metaOf(r: TriageFeedRow, step: string): ReactNode {
+  if (r.kind === "blocker") {
+    // The next step names the end of the chain. Keep the immediate dependency if it differs.
+    // Compare the whole ticket key before the optional ", which is also blocked" suffix.
+    let state = r.question_state ? null : r.decision ? "needs a decision" : r.waiting_on ? `waiting on ${r.waiting_on.id}` : null;
+    if (state?.toLowerCase() === step.split(",", 1)[0]) state = null;
+    const claim = r.agent?.model ? null : (r.owner ?? "unclaimed");
+    const blocks = r.blocks ? `blocks ${r.blocks.id}${r.blocks_more ? ` +${r.blocks_more}` : ""}` : null;
+    return [blocks, claim, state].filter((p): p is string => !!p && !repeatsRank(p, r.rank_reason)).join(" · ");
+  }
   if (r.kind === "collision") return `${r.members.length} items · ${r.risk}`;
   if (r.kind === "answered") {
     const copy = answeredMetaCopy(r.by, r.answered_by);
@@ -470,7 +486,7 @@ export function TriageView() {
       <PlaceHeader
         viewName="Triage"
         purpose={
-          <span className="flex items-center gap-2.5">
+          <span className="flex min-w-0 flex-wrap items-center gap-2.5">
             Decide what's waiting on you: blockers, bugs, requests, collisions.
             <button
               type="button"
@@ -497,7 +513,7 @@ export function TriageView() {
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-4 border-b border-line px-6 py-2.5 text-muted">
+      <div className="flex max-w-full flex-wrap items-center gap-4 border-b border-line px-6 py-2.5 text-muted">
         <span className="flex items-baseline gap-2">
           <span className="text-[22px] font-semibold leading-none text-fg">{loading || failedRead ? "—" : waitingCount}</span>
           <span className="text-small">waiting</span>
@@ -518,7 +534,7 @@ export function TriageView() {
         </div>
         <span className="flex-1" />
         {projectId && <ArbiterSwitch projectId={projectId} />}
-        <span className="flex items-center gap-1.5 font-mono text-meta text-faint-2">
+        <span className="flex max-w-full flex-wrap items-center gap-1.5 font-mono text-meta text-faint-2">
           <Kbd>J</Kbd><Kbd>K</Kbd> move · <Kbd>1–4</Kbd> views · <Kbd>A…H</Kbd> answer · <Kbd>C</Kbd> type an answer · <Kbd>⌫</Kbd> undo
         </span>
       </div>
@@ -567,7 +583,7 @@ export function TriageView() {
         </div>
       )}
 
-      <div className="flex gap-1.5 px-6 pt-3" role="tablist" aria-label="Triage views"
+      <div className="flex max-w-full flex-wrap gap-1.5 px-6 pt-3" role="tablist" aria-label="Triage views"
         onKeyDown={(e) => {
           const focused = (e.target as HTMLElement).id.replace("triage-tab-", "");
           const i = VIEWS.findIndex((x) => x.id === focused);
@@ -607,14 +623,14 @@ export function TriageView() {
 
       {/* The list filters (the approved design): search, Kind, Work, Waiting, recommendation.
           "Clear filters" shows only while one is on. */}
-      <div className="flex flex-wrap items-center gap-2 px-6 pt-2 text-small text-muted">
+      <div className="flex max-w-full flex-wrap items-center gap-2 px-6 pt-2 text-small text-muted">
         <input
           type="search"
           aria-label="Search the queue"
           placeholder="Search id, title, text…"
           value={filters.text}
           onChange={(e) => setFilters((f) => ({ ...f, text: e.target.value }))}
-          className="h-7 w-52 rounded-md border border-control bg-surface px-2 text-small text-fg placeholder:text-faint-2"
+          className="h-7 w-52 max-w-full rounded-md border border-control bg-surface px-2 text-small text-fg placeholder:text-faint-2"
         />
         <label className="flex items-center gap-1">
           Kind
@@ -697,16 +713,21 @@ export function TriageView() {
               shown.map((r, i) => {
                 const on = r.id === sel?.id;
                 const tag = tagOf(r);
+                const nextStep = leaving[r.id]?.ok ? "Answered" : (r.next_step ?? "Not recorded");
+                const step = nextStep.trim().toLowerCase();
+                const rank = r.rank_reason?.trim().toLowerCase() === step ? null : r.rank_reason;
+                const meta = metaOf(r, step);
                 // Needs you is grouped (the approved design); the server orders the rows, the
                 // page names each group at its first row.
                 const header = tab === "needs_you" && (i === 0 || shown[i - 1].group !== r.group)
                   ? NEEDS_YOU_GROUP_LABEL[r.group ?? "other"] : null;
+                const groupCount = header ? shown.filter((x) => x.group === r.group).length : 0;
                 return (
                   <Fragment key={r.id}>
                     {header && (
                       <div role="presentation" data-testid="needs-you-group"
                         className="px-3 pb-1 pt-2 font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
-                        {header}
+                        {header} · {groupCount}
                       </div>
                     )}
                     <div
@@ -721,25 +742,31 @@ export function TriageView() {
                         <span className={`min-w-0 flex-1 text-body leading-snug ${on ? "text-fg" : "text-fg-2"}`}>{rowTitle(r)}</span>
                         <span className="shrink-0 font-mono text-meta text-faint-2">{formatAge(r.age_seconds)}</span>
                       </div>
-                      <div className="mt-1 pl-[18px] font-mono text-meta text-faint-2">
-                        <span className={tag.text}>{tag.word}</span> · {r.id} · {metaOf(r)}
+                      {/* The approved design's four lines: title and age (above); next step;
+                          bot, type of work and PRD; id and why it is ranked here. Each is one
+                          line of text, so it wraps as text and not as columns. */}
+                      <div className="mt-0.5 pl-[18px] text-small text-fg-2" data-testid="row-next-step">
+                        {leaving[r.id]?.ok ? <span className="text-st-done">{nextStep}</span> : nextStep}
+                      </div>
+                      <div className="mt-0.5 pl-[18px] font-mono text-meta text-faint-2" data-testid="row-work">
+                        {r.agent?.model && (
+                          <span className="mr-1.5 inline-block align-middle">
+                            <TriageBot hop={on} move={askerMove(leaving[r.id]?.mode)}>
+                              <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} eyes {...workFace(r.work)} />
+                            </TriageBot>
+                          </span>
+                        )}
+                        {WORK_WORD[r.work ?? ""] ?? "Not recorded"}
+                        {r.prd ? ` · ${r.prd.title ? `${r.prd.id} — ${r.prd.title}` : r.prd.id}` : ""}
+                        {r.outpost ? ` · ${r.outpost}` : ""}
+                      </div>
+                      <div className="mt-0.5 pl-[18px] font-mono text-meta text-faint-2" data-testid="row-meta">
+                        {tag.word.toLowerCase() !== step && <><span className={tag.text}>{tag.word}</span> · </>}
+                        {r.id}
+                        {rank ? ` · ${rank}` : ""}
+                        {meta ? <> · {meta}</> : null}
                         {r.kind === "blocker" && r.nobody_alerted && <span className="text-st-blocked"> · nobody alerted</span>}
                         {r.kind === "blocker" && r.also_questions?.length ? " · + a question" : ""}
-                      </div>
-                      {/* The next step in words, then the bot, type of work, PRD, rank reason
-                          and outpost (the approved design's row). */}
-                      <div className="mt-0.5 pl-[18px] text-small text-fg-2" data-testid="row-next-step">
-                        {leaving[r.id]?.ok ? <span className="text-st-done">Answered</span> : (r.next_step ?? "Not recorded")}
-                      </div>
-                      <div className="mt-0.5 flex items-center gap-1.5 pl-[18px] font-mono text-meta text-faint-2">
-                        {r.agent?.model && (
-                          <TriageBot hop={on} move={askerMove(leaving[r.id]?.mode)}>
-                            <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} eyes {...workFace(r.work)} />
-                          </TriageBot>
-                        )}
-                        <span>{WORK_WORD[r.work ?? ""] ?? "Not recorded"}{r.prd ? ` · ${r.prd.id}` : ""}</span>
-                        {r.rank_reason && <span>· {r.rank_reason}</span>}
-                        {r.outpost && <span>· {r.outpost}</span>}
                       </div>
                     </div>
                   </Fragment>
@@ -756,7 +783,7 @@ export function TriageView() {
             {decisionPending ? (
               <p data-testid="decision-refresh" className="px-4 py-5 text-small text-muted">Reading this question…</p>
             ) : (
-              <TriageDetail row={sel} actions={actions} onAction={trigger}
+              <TriageDetail row={sel} view={tab} actions={actions} onAction={trigger}
                 arbiterNotComing={feedQ.data?.arbiter_not_coming ?? null} arbiterOff={arbiterQ.data ? !arbiterQ.data.on : undefined}
                 leaving={leaving[sel.id]?.mode} onPlaying={setPlaying}
                 onAnswerText={(t) => void run(answerTextAction(sel, t))}

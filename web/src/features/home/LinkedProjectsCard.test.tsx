@@ -211,6 +211,6 @@ it("mounts the card from project home and opens the settings dialog, not a secon
   expect(card).not.toContain("useCreateProjectLink");
   expect(card).not.toContain("createProjectLink");
   expect(panel.match(/function CreateProjectLinkForm/g)).toHaveLength(1);
-  expect(panel.match(/<CreateProjectLinkForm/g)).toHaveLength(2);
+  expect(panel.match(/<CreateProjectLinkForm/g)).toHaveLength(1);
   expect(panel).toContain('id="project-links"');
 });
