@@ -759,6 +759,38 @@ export function useSpecStackIds(projectId?: string) {
   });
 }
 
+/** A live spec's Evidence tab (GRPH-3464). `retry: false`: a failed load says so, never zeros. */
+export function useSpecDesignEvidence(projectId: string, slug: string, enabled = true) {
+  return useQuery({
+    queryKey: ["spec-design-evidence", projectId, slug] as const,
+    queryFn: () => api.specDesignEvidence(projectId, slug),
+    enabled: enabled && !!projectId && !!slug,
+    retry: false,
+  });
+}
+
+/** The Specs page's Design evidence summary (GRPH-3464). */
+export function useSpecDesignSummary(projectId?: string) {
+  return useQuery({
+    queryKey: ["spec-design-summary", projectId ?? ""] as const,
+    queryFn: () => api.specDesignSummary(projectId!),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+/** "Still correct": a person records it against a commit. Makes no version. */
+export function useSpecReview(projectId: string, slug: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (commit: string) => api.specReview(projectId, slug, commit),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["spec-design-evidence", projectId, slug] });
+      qc.invalidateQueries({ queryKey: ["spec-design-summary", projectId] });
+    },
+  });
+}
+
 /** Does the live design match the Stack map (GRPH-3460). */
 export function useSpecMatch(projectId?: string) {
   return useQuery({

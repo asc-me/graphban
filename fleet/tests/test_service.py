@@ -189,7 +189,7 @@ def test_the_settings_page_watcher_command_dry_runs(git_repo: Path, tmp_path: Pa
                                                      monkeypatch, capsys):
     """The settings page shows this, run from the checkout:
 
-        gban fleet service install --name target-moved -- --repo . \\
+        gban fleet service install --name target-moved-<id> -- --repo . \\
             --server <origin> --project <id> --on target-moved
 
     `gban` resolves `--repo .` before forwarding. As written, with `.` still in the
@@ -210,7 +210,7 @@ def test_the_settings_page_watcher_command_dry_runs(git_repo: Path, tmp_path: Pa
         "--repo", ".", "--server", "http://localhost:8080",
         "--project", "core", "--on", "target-moved",
     ]
-    refused = main(["service", "install", "--dry-run", "--name", "target-moved", "--",
+    refused = main(["service", "install", "--dry-run", "--name", "target-moved-core", "--",
                     *displayed])
     err = capsys.readouterr().err
     assert refused == 2
@@ -219,7 +219,7 @@ def test_the_settings_page_watcher_command_dry_runs(git_repo: Path, tmp_path: Pa
 
     checkout = str(Path(".").resolve())
     forwarded = ["--repo", checkout, *displayed[2:]]
-    code = main(["service", "install", "--dry-run", "--name", "target-moved", "--",
+    code = main(["service", "install", "--dry-run", "--name", "target-moved-core", "--",
                  *forwarded])
     out = capsys.readouterr()
     assert code == 0, out.err
@@ -234,6 +234,34 @@ def test_a_repo_that_is_not_a_git_repository_is_refused(tmp_path: Path):
     plain.mkdir()
     with pytest.raises(Refused, match="git repository"):
         service.make_plan(["--repo", str(plain)], kind="systemd", binary=BINARY)
+
+
+def test_the_watcher_command_for_a_second_project_dry_runs(git_repo: Path, tmp_path: Path,
+                                                            monkeypatch, capsys):
+    """With `target-moved-core` installed, the settings page's command for another project
+    (`target-moved-<id>`) is not refused as already installed; the same project's name is.
+
+    Sabotage: give both projects the name `target-moved` and the second exits 2.
+    """
+    monkeypatch.chdir(git_repo)
+    monkeypatch.setattr(service, "_this_gbfleet", lambda: BINARY)
+    monkeypatch.setattr(service, "host", lambda: service.Host("systemd"))
+    monkeypatch.setattr(service, "unit_path_for",
+                        lambda name, kind: tmp_path / f"{name}.{kind}")
+    checkout = str(Path(".").resolve())
+    (tmp_path / "target-moved-core.systemd").write_text(
+        f"ExecStart={BINARY} until --repo {checkout} --server http://localhost:8080 "
+        "--project core --on target-moved\n")
+
+    def run(project: str, name: str) -> int:
+        return main(["service", "install", "--dry-run", "--name", name, "--",
+                     "--repo", checkout, "--server", "http://localhost:8080",
+                     "--project", project, "--on", "target-moved"])
+
+    assert run("other-2", "target-moved-other-2") == 0, capsys.readouterr().err
+    capsys.readouterr()
+    assert run("other-2", "target-moved-core") == 2
+    assert "already installed" in capsys.readouterr().err
 
 
 def test_a_repo_that_does_not_exist_is_refused(tmp_path: Path):

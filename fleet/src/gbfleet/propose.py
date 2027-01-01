@@ -1872,6 +1872,9 @@ class Merged:
     #: GRPH-2511: the PR is MERGED, at a head the sign-off does not cover. Final, and the
     #: Merger writes it on the item once (`uncovered_merge`) so no later pass asks again.
     uncovered: bool = False
+    #: GRPH-3727: undeclared files the project's `build.generated_files` rule let through
+    #: this merge (the hold applies the same rule). Named in the merge receipt too.
+    generated: tuple[str, ...] = ()
 
     @property
     def final(self) -> bool:
@@ -2615,7 +2618,8 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
           branch: str = "",
           hold: MergeHold | None = None,
           keep_current: bool = False,
-          update: bool = False) -> Merged:
+          update: bool = False,
+          client=None) -> Merged:
     """Finish one item's merge, or say exactly which precondition stopped it.
 
     `reviewed` is the commit the sign-off attestation names; `green` is every commit CI has
@@ -2660,10 +2664,12 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
 
     `covering` is the touchpoints of every OTHER item on this branch that is signed off at the
     reviewed commit (GRPH-1408). A PR's changed files must all sit inside `paths` plus
-    `covering`; a file in neither is work nobody reviewed under this sign-off, and the merge is
+    `covering`, or be a generated file the project's `build.generated_files` rule allows
+    (GRPH-3727); a file in neither is work nobody reviewed under this sign-off, and the merge is
     refused naming it. Empty `paths` declares nothing to compare against, so it does not gate.
     It may be a zero-argument callable: it is then called only when some changed file lies
-    outside `paths`, so the common merge does not pay for the lookup.
+    outside `paths`, so the common merge does not pay for the lookup. `client` reads that rule
+    the same way the PR-time hold does; without one the built-in generated list applies.
 
     `local_full` is True only when the project's `build.test_scope` is `agent_full` AND the item
     carries full local receipts on both engines (`full_local_receipts`) — the caller decides
@@ -2702,7 +2708,14 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
                  release=release, method=method, scans=scans, siblings=tuple(siblings or ()),
                  covering=covering if callable(covering) else tuple(covering or ()),
                  local_full=local_full, red=frozenset(red), branch=branch, hold=hold,
-                 keep_current=keep_current)
+                 keep_current=keep_current, client=client)
+    generated: tuple[str, ...] = ()
+    for entry in got.checked:
+        if entry.startswith(GENERATED_ALLOWED_PREFIX):
+            generated = tuple(p for p in entry[len(GENERATED_ALLOWED_PREFIX):].split(", ") if p)
+            break
+    if generated:
+        got = replace(got, generated=generated)
     if got.ok and siblings:
         got = replace(got, closed=_close_superseded(repo, got, siblings))
     return replace(got, release=release_phrase(release))
@@ -2827,7 +2840,7 @@ def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed:
                  method: str = "squash", covering=(), local_full: bool = False,
                  red: frozenset[str] = frozenset(),
                  checked: list[str], miss: Merged | None = None, hold=None,
-                 keep_current: bool = False) -> Merged:
+                 keep_current: bool = False, client=None) -> Merged:
     """Merge the item's sibling PR at `reviewed` in place of the selected `pr`, or hold
     naming every PR checked (`miss` instead, when given). The recursion gets no siblings,
     so it cannot loop (GRPH-1219)."""
@@ -2844,7 +2857,7 @@ def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed:
     got = _merge(repo, item_id, sibling, reviewed=reviewed, green=green, paths=paths,
                  covering=covering, local_full=local_full, red=red,
                  release=release, scans=scans, method=method, hold=hold,
-                 keep_current=keep_current)
+                 keep_current=keep_current, client=client)
     # The selected PR is the one we are leaving. Say so whether its head moved or it is
     # simply closed: a closed PR at the reviewed commit still yields to the open sibling.
     why = (f"sibling={sibling} (selected {_pr_ref(pr, selector)} head {head[:12] or '?'}"
@@ -2853,39 +2866,56 @@ def _via_sibling(repo: Path, item_id: str, selector: str, pr: dict, *, reviewed:
     return replace(got, checked=tuple(checked) + (why,) + got.checked)
 
 
-def _outside_files(repo: Path, selector: str, paths, covering) -> tuple[list[str], str]:
-    """`(files, error)`: the PR's changed files covered by neither `paths` nor `covering`.
+#: GRPH-3727. The `checked` entry naming undeclared files the project's generated-file rule
+#: lets through a merge. The same rule the PR-time hold applies (`supervisor.split_generated`).
+GENERATED_ALLOWED_PREFIX = "generated-files-allowed: "
 
-    No declared `paths` means nothing to compare against: `([], "")`, as `touchpoints.undeclared`.
-    A diff that cannot be read is an error, not a pass."""
+
+def _outside_files(repo: Path, selector: str, paths, covering,
+                   client=None) -> tuple[list[str], str, list[str]]:
+    """`(files, error, generated)`: the PR's changed files covered by neither `paths` nor
+    `covering`, minus the generated files the project's rule lets through.
+
+    No declared `paths` means nothing to compare against: `([], "", [])`, as
+    `touchpoints.undeclared`. A diff that cannot be read is an error, not a pass.
+    `generated` names the allowed files, and the held `files` excludes them so a refusal
+    names only the files still outside every declaration."""
     from . import touchpoints as tp_mod
 
     if not (paths or []):
-        return [], ""
+        return [], "", []
     if on_gitlab(repo):
         # GRPH-2862. The merge request's own diff, every page of it; a listing GitLab cut
         # short is an error there too.
         from . import gitlab_remote
         files, why = gitlab_remote.changed_files(repo, selector)
         if why:
-            return [], why
+            return [], why, []
     else:
         try:
             done = _gh(repo, "pr", "diff", selector, "--name-only")
         except (OSError, subprocess.SubprocessError) as exc:
-            return [], f"could not read the PR's changed files: {exc}"
+            return [], f"could not read the PR's changed files: {exc}", []
         if done.returncode != 0:
             tail = (done.stderr or done.stdout or "").strip().splitlines()
             return [], ("could not read the PR's changed files: "
-                        f"{tail[-1][:200] if tail else done.returncode}")
+                        f"{tail[-1][:200] if tail else done.returncode}"), []
         files = [f.strip() for f in (done.stdout or "").splitlines() if f.strip()]
     own = [p for p in paths if isinstance(p, str) and p.strip()]
     outside = tp_mod.undeclared(files, own)
     if not outside:
-        return [], ""
+        return [], "", []
     others = covering() if callable(covering) else covering
     declared = own + [p for p in (others or []) if isinstance(p, str) and p.strip()]
-    return tp_mod.undeclared(outside, declared), ""
+    outside = tp_mod.undeclared(outside, declared)
+    if not outside:
+        return [], "", []
+    # GRPH-3727. Apply the same generated-file rule the PR-time hold applies, read from the
+    # same client and by the same function, so the hold cannot let a file through that the
+    # merge then refuses (or the reverse).
+    from .supervisor import split_generated
+    kept, generated, _would = split_generated(outside, client)
+    return kept, "", generated
 
 
 def _commit_here(repo: Path, sha: str) -> bool:
@@ -2944,7 +2974,7 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
            paths, release: str, scans, siblings: tuple[str, ...] = (),
            method: str = "squash", covering=(), local_full: bool = False,
            red: frozenset[str] = frozenset(), branch: str = "", hold=None,
-           keep_current: bool = False) -> Merged:
+           keep_current: bool = False, client=None) -> Merged:
     checked: list[str] = []
     from . import gitlab_remote
     lab = on_gitlab(repo)
@@ -3040,7 +3070,7 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                                paths=paths, release=release, scans=scans, method=method,
                                siblings=siblings, covering=covering, checked=checked,
                                local_full=local_full, red=red, hold=hold,
-                  keep_current=keep_current)
+                  keep_current=keep_current, client=client)
             if got.ok or got.pending:
                 return got
             return replace(got, rereview=False, skipped=True, ok=False, reason=uncovered,
@@ -3060,7 +3090,7 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                                 paths=paths, release=release, scans=scans, method=method,
                                 siblings=siblings, covering=covering, checked=checked, miss=not_open,
                                 local_full=local_full, red=red, hold=hold,
-                  keep_current=keep_current)
+                  keep_current=keep_current, client=client)
         return not_open
     checked.append("open")
     if pr.get("isCrossRepository"):
@@ -3100,7 +3130,7 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         kw = dict(reviewed=reviewed, green=green, paths=paths, release=release,
                   scans=scans, method=method, covering=covering, checked=checked,
                   local_full=local_full, red=red, hold=hold,
-                  keep_current=keep_current)
+                  keep_current=keep_current, client=client)
         known = tuple(siblings)
         sibling_hold = (_via_sibling(repo, item_id, selector, pr, siblings=known, **kw)
                         if known else None)
@@ -3182,10 +3212,17 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # GRPH-1408. The sign-off vouches for THIS item's files. A PR that also carries another
     # item's unreviewed work (#1388 landed GRPH-1359 under GRPH-1399's sign-off) is not
     # covered by it. Read from the forge's own diff, which is against the base's merge-base.
-    outside, why_out = _outside_files(repo, selector, paths, covering)
+    outside, why_out, generated_files = _outside_files(repo, selector, paths, covering,
+                                                       client=client)
     if why_out:
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=why_out)
+    if generated_files:
+        # GRPH-3727: name the files the generated-file rule let through, in the merge record.
+        checked.append(GENERATED_ALLOWED_PREFIX + ", ".join(generated_files))
+        from . import observe
+        observe.emit("generated_files_allowed", branch=branch or selector,
+                     detail=", ".join(generated_files))
     if outside:
         shown = ", ".join(outside[:8]) + (f" (+{len(outside) - 8} more)" if len(outside) > 8 else "")
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),

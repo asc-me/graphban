@@ -273,6 +273,27 @@ def spec_evidence(project_id: str, db: Session = Depends(get_db),
     return {"specs": evidence_svc.live_specs(db, project_id)}
 
 
+@router.get("/design-summary")
+def spec_design_summary(project_id: str, db: Session = Depends(get_db),
+                        who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """The counts the console is sent (GRPH-3463) and each live spec's things to do
+    (GRPH-3464). Reports only; reading writes nothing."""
+    _require_access(db, who, project_id, write=False)
+    return evidence_svc.design_summary(db, project_id)
+
+
+@router.get("/{slug}/evidence")
+def spec_design_evidence(slug: str, project_id: str, db: Session = Depends(get_db),
+                         who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """The Evidence tab of a live spec (GRPH-3464): approval, currency, match, labels and
+    rules with every gap by name, and the list of things to do. 404 without a live spec."""
+    _require_access(db, who, project_id, write=False)
+    got = evidence_svc.design_evidence(db, project_id, slug)
+    if got is None:
+        raise HTTPException(404, "no live spec with that slug")
+    return got
+
+
 @router.get("/match")
 def spec_match(project_id: str, db: Session = Depends(get_db),
                who: User | ApiKey = Depends(get_user_or_agent_key)):

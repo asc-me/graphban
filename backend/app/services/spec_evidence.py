@@ -540,6 +540,7 @@ def labels(db: Session, project_id: str) -> dict:
             lab = d.links.get((c.source, c.target)) or d.links.get((c.target, c.source)) or {}
             labelled = "auth" in lab and "transit" in lab
             transit = lab.get("transit")
+            auth = lab.get("auth")
             # GRPH-3547: `none` and `local` still count as labelled; they are named apart
             # so a declared-unprotected or on-machine crossing is not read as protection.
             unprotected = labelled and transit == "none"
@@ -553,7 +554,8 @@ def labels(db: Session, project_id: str) -> dict:
                 contradicted = proto in _PLAIN
             crossings.append({"connection": f"{slug}:{c.source} > {c.target}",
                               "labelled": labelled, "contradicted": contradicted,
-                              "transit": transit, "unprotected": unprotected, "local": local})
+                              "auth": auth, "transit": transit,
+                              "unprotected": unprotected, "local": local})
         for bid in d.boxes:
             is_store = bid in d.data or bid in d.db_boxes
             if not is_store and bid in d.stack_links:
@@ -685,6 +687,18 @@ def _check_scan(db: Session, project_id: str, category: str) -> dict:
     return _result(STALE, "the scan has never run, is behind the head, or did not complete")
 
 
+def _rule_level(db: Session, project_id: str, check: str | None) -> str:
+    """What this check does on the box (GRPH-3464): `enforce` or `observe` only for a
+    `rule` check, at the project rule's real level; every other check `report`s only."""
+    parts = (check or "").split(None, 2)
+    if len(parts) != 2 or parts[0] != "rule":
+        return "report"
+    from app.services import rules as rules_svc
+
+    level = rules_svc.levels_in_force(db, project_id).get(parts[1])
+    return level if level in ("enforce", "observe") else "report"
+
+
 def rule_checks(db: Session, project_id: str) -> dict:
     """Each rule of each live spec with its check's result (GRPH-3462). Reads what the box
     holds; runs no command and calls no network. A rule is never passing because its
@@ -712,7 +726,8 @@ def rule_checks(db: Session, project_id: str) -> dict:
                     res = _check_scan(db, project_id, parts[1])
                 else:
                     res = _result(UNCHECKED, "the check could not be read")
-            rules.append({"spec": doc.slug, "rule": text, "check": check, **res})
+            rules.append({"spec": doc.slug, "rule": text, "check": check,
+                          "level": _rule_level(db, project_id, check), **res})
     counts = {s: sum(r["status"] == s for r in rules) for s in RULE_CHECK_STATUSES}
     return {"rules": rules, "counts": {"rules": len(rules), **counts}}
 
@@ -771,3 +786,167 @@ def design_sent(db: Session, project_id: str, wanted) -> dict:
             out[key] = {"status": MEASURED,
                         "counts": {k: int(counts[k]) for k in RULES_SENT_COUNTS}}
     return out
+
+
+def _n(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def _label_action(bad: int, missing: int) -> str:
+    """Plain words for the labels to-do: no '(s)', and no zero part."""
+    parts: list[str] = []
+    if bad:
+        parts.append(f"Correct {_n(bad, 'security label', 'security labels')}")
+    if missing:
+        add = f"add {_n(missing, 'security label', 'security labels')}"
+        parts.append(add if parts else add[0].upper() + add[1:])
+    return " and ".join(parts)
+
+
+def _security_review_state(db: Session, project_id: str, slug: str) -> dict:
+    """Needed / reviewed / turned off, from the existing review and setting reads."""
+    from app.services import spec_reviews as reviews
+
+    setting = reviews.review_setting(db, project_id=project_id, slug=slug)
+    review = reviews.security_review(db, project_id=project_id, slug=slug, include_details=False)
+    matched = list((setting.get("proposal") or {}).get("matched") or [])
+    required = bool(setting.get("required"))
+    turned_off = (not required) and setting.get("source") == "person"
+    reviewed = review.get("status") == "Reviewed"
+    stale = reviewed and review.get("spec_version") != review.get("current_version")
+    done = reviewed and not stale
+    if turned_off:
+        status = "turned_off"
+    elif not required:
+        status = "not_required"
+    elif done:
+        status = "reviewed"
+    else:
+        status = "needed"
+    return {
+        "status": status, "required": required, "needed": status == "needed",
+        "matched": matched, "reason": setting.get("reason") or "",
+        "set_by": setting.get("set_by"), "set_at": setting.get("set_at"),
+        "source": setting.get("source"), "review": review,
+    }
+
+
+def _rules_for(rul: dict, slug: str) -> dict:
+    rules = [r for r in rul["rules"] if r["spec"] == slug]
+    return {"rules": rules, "counts": {"rules": len(rules),
+            **{k: sum(r["status"] == k for r in rules) for k in RULE_CHECK_STATUSES}}}
+
+
+# GRPH-3464 (GRPH-P160 S7): everything the Evidence tab shows for one live spec.
+def _todo(approval: dict, cur: dict, mat: dict, lab: dict, rul: dict,
+          sec: dict | None = None) -> list[dict]:
+    """The things to do, one action each. An unknown result is a thing to do, never a pass.
+    `who` says whether an agent can do it or a person is needed; `blocking` is always False
+    because these checks report and never refuse (GRPH-P160 D2)."""
+    out: list[dict] = []
+
+    def add(key, act, why, who="agent"):
+        if key in ("update_map", "still_correct") and any(t["key"] == key for t in out):
+            return
+        out.append({"key": key, "action": act, "why": why, "who": who, "blocking": False})
+
+    st = approval["status"]
+    if st == UNREADABLE:
+        n = approval["unreadable_lines"]
+        add("fix_line", f"Fix {_n(n, 'unreadable diagram line', 'unreadable diagram lines')}",
+            "A line can't be read, so approval, labels and the match can't be judged.")
+    elif st == UNKNOWN:
+        add("accept_version", "Accept a new version, so the approver is recorded",
+            "Nobody is recorded as approving this version.", "person")
+    elif st == BY_AUTHOR:
+        add("independent_approval", "Ask another member to accept the next version",
+            "The person who wrote this version also approved it.", "person")
+    elif st == COMMIT_UNVERIFIED:
+        add("settle_commit", "Settle the approved commit",
+            approval.get("commit_reason") or "The approved commit could not be confirmed.", "person")
+    cs = cur["status"]
+    if cs == CHANGED:
+        add("still_correct", "Say whether the design is still right",
+            "The system changed since the last review.", "person")
+    elif cs == OVERDUE:
+        add("still_correct", "Say whether the design is still right",
+            "The last review was more than 12 months ago.", "person")
+    elif cs == NOT_COMPARABLE:
+        add("update_map", "Update the Stack map",
+            cur.get("reason") or "There is no readable, current Stack map.")
+    if mat["status"] in (NO_MAP, MAP_STALE):
+        add("update_map", "Set up or update the Stack map", mat.get("reason", ""))
+    elif mat["status"] == INCOMPLETE:
+        pass  # the unreadable line is already listed
+    elif mat["status"] == MEASURED:
+        c = mat["counts"]
+        parts = c["components_recorded_not_drawn"] + c["components_drawn_not_recorded"] + c["components_unlinked"] + c["components_unresolved"]
+        conns = c["connections_recorded_not_drawn"] + c["connections_drawn_not_recorded"] + mat["connections"]["unlinked"]
+        if parts or conns:
+            add("settle_match", f"Settle {parts} parts and {conns} connections",
+                "The design and the system don't match. Draw, link or excuse each one.")
+    if lab["status"] == MEASURED:
+        c = lab["counts"]
+        missing = c["crossings_unlabelled"] + (c["stores"] - c["stores_labelled"])
+        if c["crossings_contradicted"] or missing:
+            add("fix_labels", _label_action(c["crossings_contradicted"], missing),
+                "A label disagrees with the system or is missing.")
+    for r in rul["rules"]:
+        if r["status"] == PASSING:
+            continue
+        name = r["rule"]
+        if r["check"] and r["check"].startswith("rule ") and r["status"] == FAILING:
+            add("change_rule_level", f"Change the level of “{name}” to enforce", r["reason"], "person")
+        elif r["status"] == UNCHECKED:
+            add("add_check", f"Add a check to “{name}” or leave it as a statement", r["reason"] or "no check")
+        elif r["status"] == STALE:
+            add("run_scan", f"Bring the check of “{name}” up to date", r["reason"])
+        else:
+            add("fix_rule", f"Fix the failing rule “{name}”", r["reason"])
+    if sec and sec.get("needed"):
+        why = ("Needed because " + ", ".join(sec.get("matched") or []) + "."
+               if sec.get("matched") else "This spec needs a security review.")
+        add("security_review", "Get the security review done", why)
+    return out
+
+
+def design_evidence(db: Session, project_id: str, slug: str, *,
+                    mat: dict | None = None, lab: dict | None = None,
+                    rules: dict | None = None) -> dict | None:
+    """The Evidence tab for the live version of `slug`, or None when it has no live spec.
+    Reads only; writes nothing. `mat`, `lab` and `rules` are the project-wide results when
+    the caller already computed them (the Specs page summary)."""
+    doc = db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == documents_svc.SYSTEM_SPEC,
+        Document.status == documents_svc.LOCKED, Document.governing.is_(True),
+        Document.slug == slug)).first()
+    if doc is None or slug == documents_svc.STACK_SLUG:
+        return None
+    from app.services import stack as stack_svc
+
+    ap = evidence(db, doc)
+    mat = match(db, project_id) if mat is None else mat
+    lab = labels(db, project_id) if lab is None else lab
+    rul = _rules_for(rule_checks(db, project_id) if rules is None else rules, slug)
+    sec = _security_review_state(db, project_id, slug)
+    todo = _todo(ap, ap["currency"], mat, lab, rul, sec)
+    head = stack_svc.project_head_sha(db, project_id)
+    return {"slug": slug, "spec_version": ap["spec_version"], "approval": ap,
+            "currency": ap["currency"], "match": mat, "labels": lab, "rules": rul,
+            "security_review": sec, "project_head_sha": head or "",
+            "todo": todo, "todo_count": len(todo), "blocking": False,
+            "levels": {"approval": "report", "currency": "report", "match": "report",
+                       "labels": "report", "security_review": "report"}}
+
+
+def design_summary(db: Session, project_id: str) -> dict:
+    """The counts the console is sent, and each live spec's number of things to do.
+    Match, labels and rules are computed once for the project, then reused per spec."""
+    sent = design_sent(db, project_id, list(DESIGN_CAPABILITIES))
+    mat, lab, rul = match(db, project_id), labels(db, project_id), rule_checks(db, project_id)
+    specs = []
+    for s in live_specs(db, project_id):
+        ev = design_evidence(db, project_id, s["slug"], mat=mat, lab=lab, rules=rul)
+        specs.append({"slug": s["slug"], "todo_count": ev["todo_count"] if ev else 0,
+                      "blocking": False})
+    return {"sent": sent, "specs": specs}

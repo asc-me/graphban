@@ -18,7 +18,7 @@ import type {
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { api } from "@/lib/api";
-import { keys, useSpecLibrary, useSyncStorage } from "@/lib/queries";
+import { keys, useSpecDesignSummary, useSpecLibrary, useSyncStorage } from "@/lib/queries";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { HOW_IT_WORKS, THINKING, newDiagramBody, slugOf } from "./diagramTypes";
@@ -28,6 +28,7 @@ import { PRD_STATUS_ORDER, prdStatusMeta } from "./meta";
 import { HashChip, PREAMBLE_PURPOSE, PROMPT_WORD, useCanWriteProject } from "./SpecReaderView";
 import { PublicationPanel } from "./PublicationPanel";
 import { SpecSearch } from "./SpecSearch";
+import { DesignSummary } from "./SpecEvidence";
 import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
 
 /**
@@ -466,6 +467,9 @@ function LibraryBody({
  *  under their own heading, narrowed by a row of type filters with a count each. */
 function DiagramsPanel({ data, q, canWrite }: { data: SpecLibrary; q: string; canWrite: boolean }) {
   const [type, setType] = React.useState("all");
+  const { activeId } = useProjectCtx();
+  const summary = useSpecDesignSummary(activeId);
+  const todo = new Map((summary.data?.specs ?? []).map((x) => [x.slug, x]));
   const allSpecs = data.specs ?? [];
   const allIdeas = data.ideas ?? [];
   const typeOf = (t?: string) => t || "freeform";
@@ -494,6 +498,7 @@ function DiagramsPanel({ data, q, canWrite }: { data: SpecLibrary; q: string; ca
   return (
     <div className="space-y-5 p-4" data-testid="diagrams-tab">
       {canWrite && <NewDiagram />}
+      {(data.specs ?? []).some((d) => d.live) && <DesignSummary query={summary} />}
       <div className="space-y-1.5" role="group" aria-label="Filter diagrams by type">
         <div className="flex flex-wrap items-center gap-1.5">
           {chip("all")}
@@ -513,7 +518,7 @@ function DiagramsPanel({ data, q, canWrite }: { data: SpecLibrary; q: string; ca
           <ul className="space-y-1.5">
             {specs.map((d) => (
               <li key={d.slug}>
-                <SpecRow doc={d} />
+                <SpecRow doc={d} todo={d.live ? todo.get(d.slug) : undefined} />
               </li>
             ))}
           </ul>
@@ -536,7 +541,7 @@ function DiagramsPanel({ data, q, canWrite }: { data: SpecLibrary; q: string; ca
 }
 
 /** A system spec: its live version, and any newer approved or draft version beside it. */
-function SpecRow({ doc }: { doc: SpecLibrarySpec }) {
+function SpecRow({ doc, todo }: { doc: SpecLibrarySpec; todo?: { todo_count: number; blocking: boolean } }) {
   const open = doc.live?.id ?? doc.newer[0]?.id;
   const body = (
     <>
@@ -546,6 +551,12 @@ function SpecRow({ doc }: { doc: SpecLibrarySpec }) {
       <span className="font-mono text-[10.5px] text-muted">
         {doc.live ? `Live v${doc.live.spec_version}` : "Not live yet"}
       </span>
+      {todo && (
+        <span className="text-small text-muted" data-testid={`spec-todo-${doc.slug}`}>
+          {todo.todo_count === 0 ? "Nothing to do" : todo.todo_count === 1 ? "1 thing to do" : `${todo.todo_count} things to do`}
+          {todo.blocking ? ", some blocking" : ""}
+        </span>
+      )}
       {doc.newer.map((n) => (
         <span key={n.id} className="font-mono text-[10.5px] text-muted-2">
           {n.status === "approved" ? "Approved" : "Draft"} v{n.spec_version}
