@@ -568,6 +568,32 @@ def change_actions(db: Session, link: ProjectLink, *, user_id: str, direction: s
 
 
 def list_touching(db: Session, project_id: str, user_id: str | None = None) -> list[dict]:
+    """Links this project is an end of, including ones that were removed.
+
+    `direction` is `out` when it is the source. `filing` is `open` or the gone
+    sentence — never omitted, so a removed link cannot be read as a live one
+    and an empty list cannot be read as "we removed one". An empty list means
+    this project has no link rows; the caller has already found the project.
+    """
+    rows = db.scalars(
+        select(ProjectLink)
+        .where(or_(
+            ProjectLink.from_project_id == project_id,
+            ProjectLink.to_project_id == project_id,
+        ))
+        .order_by(ProjectLink.id)
+    ).all()
+    out = []
+    for row in rows:
+        item = as_dict(row)
+        item["direction"] = "out" if row.from_project_id == project_id else "in"
+        if user_id is not None:
+            item["actions"] = action_state(db, row, user_id)
+        out.append(item)
+    return out
+
+
+def list_merged(db: Session, project_id: str, user_id: str | None = None) -> list[dict]:
     """One entry for each other project this project is linked with, including
     links that were removed (GRPH-3667).
 

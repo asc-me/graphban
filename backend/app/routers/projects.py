@@ -284,7 +284,7 @@ def list_project_links(
     authz.require_readable(db, user.id, project_id)
     if db.get(Project, project_id) is None:
         raise HTTPException(404, "project not found")
-    rows = project_links_svc.list_touching(db, project_id, user_id=user.id)
+    rows = project_links_svc.list_merged(db, project_id, user_id=user.id)
     # Only the signed-in owner of the linked project answers a request (GRPH-3496).
     owner = authz.project_role(db, user.id, project_id) == "owner"
     for row in rows:

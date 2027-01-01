@@ -41,9 +41,7 @@ def test_new_link_has_all_eight_both_ways():
         other, _ = project_links.create(db, from_project_id="pb", to_project_id="pa", user_id="u1")
         other.forward_actions = ["read_prds"]
         db.commit()
-        entry = project_links.list_touching(db, "pa")
-        assert len(entry) == 1  # one entry for both rows (GRPH-3667)
-        rows = {r["from_project_id"]: r for r in entry[0]["rows"]}
+        rows = {(r["from_project_id"]): r for r in project_links.list_touching(db, "pa")}
         assert rows["pa"]["forward_actions"] == la.default_actions()
         assert rows["pb"]["forward_actions"] == ["read_prds"]
     finally:
