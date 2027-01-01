@@ -1604,6 +1604,76 @@ def test_a_restarted_watcher_continues_with_the_open_update_pr(monkeypatch, tmp_
     assert len(fake.edits) == 2
 
 
+@pytest.mark.parametrize("newer", [199, 200, 1000])
+def test_restart_with_many_newer_open_prs(monkeypatch, tmp_path, newer):
+    """A restart must find the original update or stop before pushing a second branch."""
+    from gbfleet import github_budget, propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    real_read = propose_mod.open_prs_read
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    fake.ci = ("pending", "", "")
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=_clean_look(monkeypatch, fork, target), test_command=None, log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_TESTS
+    update = fake.prs[0]
+    repo = {"full_name": "acme/app"}
+    pulls = [
+        {"number": n, "head": {"ref": f"work-{n}", "repo": repo},
+         "base": {"ref": "main", "repo": repo}}
+        for n in range(2, newer + 2)
+    ]
+    pulls.append({
+        "number": update["number"], "html_url": update["url"],
+        "head": {"ref": first.branch, "sha": first.head, "repo": repo},
+        "base": {"ref": "main", "repo": repo},
+    })
+    pages = []
+
+    def gh(_repo, *args, timeout):
+        page = int(args[-1].split("&page=")[1].split("&")[0])
+        pages.append(page)
+        if f'If-None-Match: "p{page}"' in args:
+            return subprocess.CompletedProcess(args, 1, "HTTP/2 304 Not Modified\n\n", "")
+        end = page * 100
+        headers = f'HTTP/2 200 OK\nETag: "p{page}"\n'
+        if end < len(pulls):
+            headers += 'Link: <next>; rel="next"\n'
+        body = json.dumps(pulls[end - 100:end])
+        return subprocess.CompletedProcess(args, 0, headers + "\n" + body, "")
+
+    monkeypatch.setattr(propose_mod, "open_prs_read", real_read)
+    monkeypatch.setattr(propose_mod, "_gh", gh)
+    # A drain has already cached its bounded view of this repository.
+    assert len(real_read(fork, limit=200)[0]) == 200
+    pages.clear()
+    _commit_file(target, "target-only.txt", "three\n", "target three")
+    look = _clean_look(monkeypatch, fork, target)
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command=None, log=lambda _line: None,
+    )
+
+    assert len(fake.prs) == len(fake.proposed) == 1
+    assert fake.merged == []
+    if newer == 1000:
+        assert pages == list(range(1, github_budget.MAX_PAGES + 1))
+        assert second.status == upstream_sync.UPDATE_FAILED
+        assert "incomplete" in second.reason
+        branches = _git(origin, "branch", "--format=%(refname:short)").splitlines()
+        assert branches == [first.branch, "main"]
+        assert _git(origin, "rev-parse", first.branch) == first.head
+    else:
+        assert pages == list(range(1, newer // 100 + 2))
+        assert second.status == upstream_sync.UPDATE_WAITING_TESTS
+        assert second.branch == first.branch
+        assert _git(origin, "rev-parse", first.branch) == second.head
+        parents = _git(fork, "rev-list", "--parents", "-n", "1", second.head).split()[1:]
+        assert set(parents) == {first.head, look.target_commit}
+
+
 def test_a_clean_update_pr_takes_a_new_target_commit_and_does_not_merge_on_the_old_result(
         monkeypatch, tmp_path):
     fork, target, origin = _update_repos(tmp_path)

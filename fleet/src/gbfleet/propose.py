@@ -1123,13 +1123,12 @@ _OPEN_PR_FIELDS = (
 )
 
 
-def open_prs_read(repo: Path) -> tuple[list[dict] | None, str]:
+def open_prs_read(repo: Path, *, limit: int | None = None) -> tuple[list[dict] | None, str]:
     """`(rows, why unread)`.
 
-    `rows` is None when the listing was not read. That is not "no pulls". `open_prs`
-    collapses None to [] for a caller that only narrows what it shows, and a caller
-    that would open a PR because the list is empty has to use this instead: a failed
-    read and an empty repository are the same list there (GRPH-3562).
+    By default the watcher needs every open PR. A failed or incomplete read returns
+    None so a missing update on the first pages cannot trigger a second PR (GRPH-3562).
+    Only callers that can work with a partial view should supply a limit.
     """
     try:
         from . import github_budget
@@ -1137,7 +1136,7 @@ def open_prs_read(repo: Path) -> tuple[list[dict] | None, str]:
         def _run(argv, timeout=120.0):
             return _gh(repo, *argv[1:], timeout=timeout)
 
-        rows, line = github_budget.listing(repo, "open", _OPEN_PR_FIELDS, 200, run=_run)
+        rows, line = github_budget.listing(repo, "open", _OPEN_PR_FIELDS, limit, run=_run)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return None, f"the open PR listing could not be read: {exc}"[:200]
     if rows is None:
@@ -1146,8 +1145,8 @@ def open_prs_read(repo: Path) -> tuple[list[dict] | None, str]:
 
 
 def open_prs(repo: Path) -> list[dict]:
-    """Every open PR with what is needed to tell whose it is, or [] when it cannot be read."""
-    rows, _why = open_prs_read(repo)
+    """The 200 most recently updated open PRs, or [] when the listing cannot be read."""
+    rows, _why = open_prs_read(repo, limit=200)
     return rows or []
 
 
