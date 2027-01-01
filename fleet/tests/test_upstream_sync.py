@@ -667,9 +667,16 @@ def test_a_non_ascii_conflict_stays_kept_when_git_bytes_would_be_read_as_cp1252(
     tree_id = "deadbeef"
     merge_z = f"{tree_id}\0".encode() + raw + b"\0"
     listed = f"100644 blob {blob}\t".encode() + raw + b"\0"
-    # A Windows checkout path is `D:/...`. The colon is the drive, not a rev-parse spec.
-    repo = tmp_path / "D:" / "a" / "_temp"
-    repo.mkdir(parents=True)
+    # A Windows checkout path is `D:/a/_temp/...`. The colon is the drive, not a
+    # rev-parse spec. POSIX temps have no colon, so add a `D:` component there.
+    # On Windows, joining `D:` is not a directory name: the same drive drops it
+    # and a different drive replaces the whole path.
+    if ":" in str(tmp_path):
+        repo = tmp_path
+    else:
+        repo = tmp_path / "D:" / "a" / "_temp"
+        repo.mkdir(parents=True)
+    assert ":" in str(repo)
 
     def run(argv, **kw):
         args = list(argv)
