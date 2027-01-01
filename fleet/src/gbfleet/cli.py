@@ -1384,6 +1384,17 @@ def _watch_all_projects(args, api_key: str) -> int:
         client.close()
 
 
+def _branch_counts_directory() -> Path:
+    """Where every watcher caches target branch counts (GRPH-3717).
+
+    Not `state_dir`: that directory is one per watcher event, and the six-hour limit
+    is per target. The GitHub login is shared, so the refresh is too.
+    """
+    from . import upstream_sync
+
+    return upstream_sync.branch_counts_cache_dir()
+
+
 def _watch(args, api_key: str) -> int:
     """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
 
@@ -1554,7 +1565,8 @@ def _watch(args, api_key: str) -> int:
             paused=paused, announce=announce,
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
                                                            every=every),
-            targets=lambda: watcher_mod.report_target_reads(client, repo=args.repo),
+            targets=lambda: watcher_mod.report_target_reads(
+                client, repo=args.repo, directory=_branch_counts_directory()),
             unopted=bool(getattr(args, "include_unopted", False)),
             record=record if args.on == watcher_mod.PRD_APPROVED else None,
             outage=_restart_wait(client))
@@ -1705,7 +1717,8 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=start_reviewer, seat_key=seat_key, start_bound=start_bound,
-            targets=lambda: watcher_mod.report_target_reads(client, repo=args.repo),
+            targets=lambda: watcher_mod.report_target_reads(
+                client, repo=args.repo, directory=_branch_counts_directory()),
             paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks,
             **outside)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:

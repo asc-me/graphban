@@ -6571,6 +6571,14 @@ class RepoContribution(Base):
     #: When the watcher last read the target. The login itself is never stored.
     target_checked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
+    #: Whether the watcher's read said the local login can open a PR on the target
+    #: (GRPH-3717): True, False or None when it could not be told. Never derived from
+    #: target_state. Cleared when the target changes and by a report that omits it.
+    target_can_open_pr: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    #: Target branches with merged-PR counts in the last 30 days, busiest first, at most 20
+    #: (GRPH-3717). Empty until a watcher reports; cleared when the target changes.
+    branches: Mapped[list] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]")
 
 
 class ArbiterWatcherReport(Base):
