@@ -2326,9 +2326,9 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     """Read this checkout's contribution target with the local GitHub login and report it
     to the server with the time (GRPH-3556, P170).
 
-    The request carries only the repository, readable/unreadable and the time; the login
-    stays on this machine. A repository with no target reports nothing. Returns the saved
-    contribution setting, or None when there was nothing to report.
+    The request names the target `read_target` was given, plus readable/unreadable and the
+    time; the login stays on this machine. A repository with no target reports nothing.
+    Returns the saved contribution setting, or None when there was nothing to report.
     """
     from . import upstream_sync
 
@@ -2349,8 +2349,8 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
         return None
     reading = upstream_sync.read_target(target, repo_path=repo)
     saved = client.post_target_report(
-        project_id=project, repo=setting["repo"], readable=reading.readable,
-        checked_at=reading.checked_at,
+        project_id=project, repo=setting["repo"], target_repo=target,
+        readable=reading.readable, checked_at=reading.checked_at,
     )
     state = saved.get("target_state") or ("readable" if reading.readable else "unreadable")
     log(f"watcher: target {target} for {setting['repo']} is {state} "

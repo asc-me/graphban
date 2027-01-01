@@ -177,7 +177,8 @@ ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
 
 #: A repository's contribution setting and the watcher's target-read report (GRPH-3556, P170).
 #: The project id is part of the path, so `_post` admits the report by its shape, like the
-#: arbiter's /tries route. The report carries only the outcome and the time, never the login.
+#: arbiter's /tries route. The report names the target it read, the outcome and the time,
+#: never the login.
 CONTRIBUTIONS_PATH = "/api/projects/{project}/contributions"
 CONTRIBUTION_TARGET_REPORT_PATH = CONTRIBUTIONS_PATH + "/target-report"
 _CONTRIBUTION_TARGET_REPORT_RE = re.compile(
@@ -1739,15 +1740,15 @@ class Graphban:
             raise ObservationRefused(f"{path}: reply was not an object")
         return parsed
 
-    def post_target_report(self, *, repo: str, readable: bool, checked_at: str,
-                           project_id: str = "", timeout: float = 10.0) -> dict:
-        """Report whether the local GitHub login could read a repository's target and when
-        (GRPH-3556, P170). The body carries no login. Raises ObservationRefused when it did
-        not land."""
+    def post_target_report(self, *, repo: str, target_repo: str, readable: bool,
+                           checked_at: str, project_id: str = "", timeout: float = 10.0) -> dict:
+        """Report whether the local GitHub login could read `target_repo` and when
+        (GRPH-3556, P170). The body names that target and carries no login. Raises
+        ObservationRefused when it did not land."""
         project = project_id or self.project_id
         path = CONTRIBUTION_TARGET_REPORT_PATH.format(project=project)
-        got = self._post(path, {"repo": repo, "readable": bool(readable),
-                                "checked_at": checked_at},
+        got = self._post(path, {"repo": repo, "target_repo": target_repo,
+                                "readable": bool(readable), "checked_at": checked_at},
                          timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{path}: empty reply")

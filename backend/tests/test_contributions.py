@@ -12,6 +12,8 @@ Sabotage:
     -> the no-row-is-own test fails.
 (d) skip the trailing suffix loop in _key -> the address round trips and self-target
     checks fail for stored project keys, uppercase suffixes and repeated suffixes.
+(e) drop the reported-target comparison in `record_target_report` -> a report about the
+    previous target is stored against the new one.
 """
 from __future__ import annotations
 
@@ -230,12 +232,14 @@ def test_a_target_report_records_state_and_time_without_a_login(db):
 
     contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
     at = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
-    saved = contrib.record_target_report(db, "core", REPO, readable=False, checked_at=at)
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=False, checked_at=at)
     assert saved["target_state"] == "unreadable"
     assert saved["target_checked_at"] == at.isoformat()
     # A later readable read replaces both the state and its time.
     later = datetime(2027, 1, 1, 12, 30, tzinfo=timezone.utc)
-    saved = contrib.record_target_report(db, "core", REPO, readable=True, checked_at=later)
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True, checked_at=later)
     assert saved["target_state"] == "readable"
     assert saved["target_checked_at"] == later.isoformat()
     assert set(saved) == {"repo", "method", "target_repo", "target_branch", "auto_merge",
@@ -244,7 +248,7 @@ def test_a_target_report_records_state_and_time_without_a_login(db):
 
 def test_a_changed_target_forgets_the_old_read(db):
     contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
-    contrib.record_target_report(db, "core", REPO, readable=True)
+    contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=True)
     saved = contrib.set_contribution(
         db, "core", REPO, method="fork", target_repo="github.com/other/project")
     assert saved["target_state"] == "unknown"
@@ -253,12 +257,43 @@ def test_a_changed_target_forgets_the_old_read(db):
 
 def test_a_target_report_needs_a_stored_target(db):
     with pytest.raises(Validation):
-        contrib.record_target_report(db, "core", REPO, readable=False)
+        contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=False)
     contrib.set_contribution(db, "core", REPO, method="own")
     with pytest.raises(Validation):
-        contrib.record_target_report(db, "core", REPO, readable=False)
+        contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=False)
     with pytest.raises(Validation):
-        contrib.record_target_report(db, "core", REPO + "/missing", readable=False)
+        contrib.record_target_report(
+            db, "core", REPO + "/missing", target_repo=TARGET, readable=False)
+
+
+def test_a_report_about_the_previous_target_is_refused(db):
+    """A late report about target A must not mark target B, which nobody has read."""
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo="github.com/other/place")
+    assert saved["target_state"] == "unknown"
+    assert saved["target_checked_at"] is None
+    with pytest.raises(Validation) as raised:
+        contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=True)
+    assert TARGET in str(raised.value)
+    assert "github.com/other/place" in str(raised.value)
+    again = contrib.read(db, "core", REPO)
+    assert again["target_state"] == "unknown"
+    assert again["target_checked_at"] is None
+    assert again["target_repo"] == "github.com/other/place"
+
+
+def test_a_report_spelled_with_git_or_ssh_matches_the_stored_target(db):
+    from datetime import datetime, timezone
+
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    at = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    for spelling in (TARGET + ".git", "git@github.com:upstream/project"):
+        saved = contrib.record_target_report(
+            db, "core", REPO, target_repo=spelling, readable=True, checked_at=at)
+        assert saved["target_state"] == "readable"
+        assert saved["target_repo"] == TARGET
+        assert saved["target_checked_at"] == at.isoformat()
 
 
 def test_target_state_migration_upgrade_and_downgrade_round_trip():

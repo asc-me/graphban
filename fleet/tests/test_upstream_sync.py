@@ -8,6 +8,7 @@ Sabotage:
 (a) make `read_target` return readable=True on a failed `gh` call -> the refused-login test fails.
 (b) send the `gh` environment/token in the report body -> the no-login test fails.
 (c) drop the `targets()` call from `watch` -> the wiring test fails.
+(d) post a target other than the one `read_target` was given -> the posted-body test fails.
 """
 from __future__ import annotations
 
@@ -82,7 +83,8 @@ def test_a_refused_login_reports_unreadable_and_never_sends_the_login(monkeypatc
         assert request.method == "POST"
         assert request.url.path == "/api/projects/core/contributions/target-report"
         body = json.loads(request.content)
-        assert body == {"repo": REPO, "readable": False, "checked_at": NOW.isoformat()}
+        assert body == {"repo": REPO, "target_repo": TARGET, "readable": False,
+                        "checked_at": NOW.isoformat()}
         return httpx.Response(200, json={**setting, "target_state": "unreadable",
                                          "target_checked_at": NOW.isoformat()})
 
@@ -124,7 +126,40 @@ def test_a_readable_login_reports_readable(monkeypatch, tmp_path):
                       transport=httpx.MockTransport(handle))
     saved = watcher.report_target_reads(client, repo=tmp_path)
     assert saved is not None and saved["target_state"] == "readable"
-    assert posted == {"repo": REPO, "readable": True, "checked_at": NOW.isoformat()}
+    assert posted == {"repo": REPO, "target_repo": TARGET, "readable": True,
+                      "checked_at": NOW.isoformat()}
+
+
+def test_the_posted_body_names_the_target_read_target_was_given(monkeypatch, tmp_path):
+    """The report names the target handed to `read_target`, not a target read later."""
+    given: dict[str, str] = {}
+
+    def read(target_repo, **kw):
+        given["target"] = target_repo
+        return upstream_sync.TargetReading(True, NOW.isoformat(), "read")
+
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda repo: REPO)
+    monkeypatch.setattr(upstream_sync, "read_target", read)
+    posted: dict = {}
+    setting = {
+        "repo": REPO, "method": "fork", "target_repo": TARGET, "target_branch": "trunk",
+        "auto_merge": False, "never_sent_paths": [],
+        "target_state": "unknown", "target_checked_at": None,
+    }
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"contributions": [setting]})
+        posted.update(json.loads(request.content))
+        return httpx.Response(200, json={**setting, "target_state": "readable",
+                                         "target_checked_at": NOW.isoformat()})
+
+    client = Graphban("http://graphban.invalid", "gbk_watcher", project_id="core",
+                      transport=httpx.MockTransport(handle))
+    saved = watcher.report_target_reads(client, repo=tmp_path)
+    assert saved is not None
+    assert given["target"] == TARGET
+    assert posted["target_repo"] == given["target"]
 
 
 def test_watch_runs_the_target_report_each_cycle(tmp_path):

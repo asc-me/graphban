@@ -4,16 +4,16 @@ Adds `repo_contributions.target_state` (unknown | readable | unreadable) and
 `repo_contributions.target_checked_at`, written by the watcher's read report with the time
 the target was read. The GitHub login itself is never stored. Reversible.
 
-Revision ID: 0374
-Revises: 0373
+Revision ID: 0375
+Revises: 0374
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0374"
-down_revision: Union[str, None] = "0373"
+revision: str = "0375"
+down_revision: Union[str, None] = "0374"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

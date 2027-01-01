@@ -870,10 +870,15 @@ def set_contribution(
 
 
 class ContributionTargetReport(BaseModel):
-    """What the watcher read of a target, and when. Never the GitHub login."""
+    """What the watcher read of a target, and when. Never the GitHub login.
+
+    `target_repo` is the target that read happened against. A report about a different
+    target than the one now stored is refused, so a late report cannot mark the new target.
+    """
 
     model_config = ConfigDict(extra="forbid")
     repo: str
+    target_repo: str
     readable: bool
     checked_at: datetime | None = None
 
@@ -888,8 +893,10 @@ def report_contribution_target(
     """A watcher reports whether it could read a repository's target (GRPH-3556, P170).
 
     The target is read on the watcher's machine with that person's GitHub login; the request
-    carries only the outcome and its time, never the login. An API key with write reach for
-    the project may report, as may a signed-in writer. The reply is the stored setting.
+    carries the target that was read, the outcome and its time, never the login. A report
+    whose target is not the one now stored is 422 and leaves the stored state and time.
+    An API key with write reach for the project may report, as may a signed-in writer.
+    The reply is the stored setting.
     """
     if isinstance(who, User):
         authz.require_writable(db, who.id, project_id)
@@ -897,7 +904,8 @@ def report_contribution_target(
         raise HTTPException(404, "project not found")
     try:
         saved = contributions_svc.record_target_report(
-            db, project_id, body.repo, readable=body.readable, checked_at=body.checked_at,
+            db, project_id, body.repo, target_repo=body.target_repo,
+            readable=body.readable, checked_at=body.checked_at,
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e

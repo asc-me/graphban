@@ -183,13 +183,16 @@ def record_target_report(
     project_id: str,
     repo: str,
     *,
+    target_repo: str,
     readable: bool,
     checked_at: datetime | None = None,
 ) -> dict:
     """Store what a watcher read of this repository's target, and when it read it.
 
-    The report carries only the outcome and the time: the person's GitHub login stays on
-    the watcher's machine and is never stored or passed here. A repository without a stored
+    `target_repo` is the target the watcher actually read. It is normalized with `_key` and
+    must be the stored target: a report about a target the row no longer names is refused,
+    and the stored state and time stay as they were. The person's GitHub login stays on the
+    watcher's machine and is never stored or passed here. A repository without a stored
     target cannot be reported and is refused rather than silently creating a setting.
     """
     normalized_repo = _key(repo)
@@ -202,6 +205,11 @@ def record_target_report(
     if not row.target_repo:
         raise Validation(
             f"contribution method {row.method!r} has no target to read for {normalized_repo}"
+        )
+    reported = _key(target_repo, field="target repository")
+    if reported != row.target_repo:
+        raise Validation(
+            f"this report read {reported}, and the stored target is {row.target_repo}"
         )
     at = _aware(checked_at or utcnow()).astimezone(timezone.utc)
     row.target_state = TARGET_READABLE if readable else TARGET_UNREADABLE
