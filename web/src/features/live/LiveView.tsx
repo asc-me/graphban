@@ -375,7 +375,11 @@ export function LiveView() {
           ) : (
             <div className="h-5 w-40 animate-pulse rounded-md bg-surface-3" aria-hidden />
           )}
-          <LiveLegend className="min-w-0 flex-1" />
+          {/* A min width of 0 lets the legend sit in the leftover beside who-is-on.
+              At 420px that leftover holds only the word Legend, so the marks drop
+              onto the next row. 16rem keeps the control beside a mark, and the
+              legend wraps onto its own row when the line is narrower than that. */}
+          <LiveLegend className="min-w-[16rem] flex-1" />
         </div>
       </header>
 

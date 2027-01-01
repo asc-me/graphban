@@ -1622,11 +1622,17 @@ test("legend waiting and bounce marks match the room, and no mark overlaps its w
       ];
       const range = document.createRange();
       let text: { left: number; top: number; right: number; bottom: number } | null = null;
+      const words: string[] = [];
       const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
       let node: Node | null;
       while ((node = walker.nextNode())) {
         const value = node.nodeValue?.trim() ?? "";
         if (!value || node.parentElement?.closest(".sr-only")) continue;
+        // A bounce mark is the glyph and the count. Those characters sit inside the mark,
+        // so measuring them as the words reports the mark overlapping itself. The words
+        // are the label beside the mark, such as "bounced back".
+        if (marks.some((mark) => mark.contains(node))) continue;
+        words.push(value);
         range.selectNodeContents(node);
         for (const rect of range.getClientRects()) {
           if (rect.width <= 0 || rect.height <= 0) continue;
@@ -1643,6 +1649,9 @@ test("legend waiting and bounce marks match the room, and no mark overlaps its w
       if (!text || marks.length === 0) {
         problems.push(`${item.getAttribute("data-testid")}: no mark or no words`);
         continue;
+      }
+      if (item.getAttribute("data-testid") === "legend-bounced" && !words.join(" ").includes("bounced back")) {
+        problems.push(`legend-bounced words are "${words.join(" ")}"`);
       }
       for (const mark of marks) {
         const box = mark.getBoundingClientRect();
