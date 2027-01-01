@@ -98,7 +98,8 @@ ruling-wanted --project <id>` watcher is running for the project ([fleet.md](fle
 
 **The Arbiter page** (Settings › This box › Arbiter, `settings/deployment/arbiter`) reads
 `GET /api/settings/arbiter` and `/status`. It shows the arbiter's state (Off, Not set up on a
-machine yet, Running, Hasn't checked in since, Paused), and for a server admin the server switch
+machine yet, Running, Hasn't checked in since, Paused). For a server admin, Running says how many
+questions are being looked into now and how many are still waiting. That admin also gets the server switch
 (which asks first, naming the projects and the model), the model, the machines (Revoke key takes
 two presses) and the setup steps (the key is shown once and is never in the command), how often
 people agree, and the last failure. Anyone else sees the rows of their own projects.
@@ -121,7 +122,7 @@ looking into it, or "No recommendation is coming yet" with the reason (not set u
 not checking in, out of quota until a time), or that the arbiter is off for the project. Every
 one says you can answer now; while it is looking, the line above the box says it.
 
-**Why no recommendation is coming.** While the arbiter is on for the project but no machine can make one, the feed (`GET /api/projects/{id}/triage`) carries `arbiter_not_coming`: `{state, text, resume_at}` with `state` `not_set_up` (no machine has reported), `not_checking_in` (none has checked in for three of its own intervals) or `paused` (the model is out of quota or signed out; `resume_at` is when it tries again). It is `null` while the arbiter is off for the project or a machine is running, and it never names a machine. A failed read of that field is named in `failed_sources` as `arbiter` — `null` with an empty `failed_sources` is not a failed read. The Arbiter page reads the full picture at `GET /api/settings/arbiter/status` ([api-reference.md](api-reference.md)).
+**Why no recommendation is coming.** While the arbiter is on for the project but no machine can make one, the feed (`GET /api/projects/{id}/triage`) carries `arbiter_not_coming`: `{state, text, resume_at, last_checked_at}` (`last_checked_at` is the newest check-in of any machine, set only when `not_checking_in`) with `state` `not_set_up` (no machine has reported), `not_checking_in` (none has checked in for three of its own intervals) or `paused` (the model is out of quota or signed out; `resume_at` is when it tries again). It is `null` while the arbiter is off for the project or a machine is running, and it never names a machine. A failed read of that field is named in `failed_sources` as `arbiter` — `null` with an empty `failed_sources` is not a failed read. The Arbiter page reads the full picture at `GET /api/settings/arbiter/status` ([api-reference.md](api-reference.md)).
 
 **What it does.** When the answering child finds no session, PRD, memory or earlier decision
 that settles a question, the question is handed to you, and you are alerted at that moment as

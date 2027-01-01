@@ -1299,6 +1299,17 @@ describe("Triage project-link request row (GRPH-3496)", () => {
       expect(box).toHaveTextContent("The arbiter isn't set up on a machine.");
       expect(box).toHaveTextContent("You can answer now.");
     });
+    it("gives the time the arbiter last checked in, without naming a machine", async () => {
+      m.arbiter.mockResolvedValue(arbiterState({ on: true }));
+      m.projectTriage.mockResolvedValue({
+        ...feed([waiting()]),
+        arbiter_not_coming: { state: "not_checking_in", text: "x", resume_at: null,
+          last_checked_at: "2026-12-31T15:12:00Z" },
+      });
+      renderTriage();
+      const at = new Date("2026-12-31T15:12:00Z").toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      expect(await screen.findByTestId("arbiter-wait")).toHaveTextContent(`The arbiter hasn't checked in since ${at}.`);
+    });
     it("says it is looking into it when a recommendation is coming", async () => {
       m.arbiter.mockResolvedValue(arbiterState({ on: true }));
       m.projectTriage.mockResolvedValue(feed([waiting()]));
