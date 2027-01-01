@@ -1,0 +1,30 @@
+"""harness_rollups.roll_version: recompute E1 after protocol-compliance scoring changed.
+
+Existing rows default to 1. A fresh roll writes `harness.ROLL_VERSION` (2).
+`_roll_if_stale_on` re-rolls any week whose stored version is behind, so the
+Harness page does not mix the old E1 meaning (failures only, ~0%) with the new
+one (every finished attempt). Reversible.
+
+Revision ID: 0372
+Revises: 0371
+"""
+from typing import Sequence, Union
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "0372"
+down_revision: Union[str, None] = "0371"
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    with op.batch_alter_table("harness_rollups") as batch:
+        batch.add_column(sa.Column("roll_version", sa.Integer(), nullable=False,
+                                   server_default="1"))
+
+
+def downgrade() -> None:
+    with op.batch_alter_table("harness_rollups") as batch:
+        batch.drop_column("roll_version")

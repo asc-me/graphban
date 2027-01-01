@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from types import SimpleNamespace
 
-from app.models import Agent, AttemptTelemetry, Delegation, Enrolment, Item
+from app.models import Agent, AttemptTelemetry, Delegation, Enrolment, HarnessRollup, Item
 from app.services import delegation as dsvc
 from app.services import harness as hsvc
 from app.services import items as items_svc
@@ -93,6 +93,10 @@ def _bounce(client, key, item, child, reason, label="rev"):
     reviewer = _agent(client, key, f"reviewer-{label}", capabilities={"instance": f"rev-{label}"})
     _ok(_mcp(client, key, "bounce", {"id": item, "agent_id": reviewer, "reason": reason}))
     return reviewer
+
+
+def _release(client, key, item, child):
+    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
 
 
 def _held(db, item_id, child):
@@ -620,11 +624,14 @@ def test_measured_counts_only_the_window_and_carries_the_band(client, key, db):
     item, did, child = _linked(client, key, db, planner, "recent", vendor="gbagent",
                                model="qwen3.6")
     _sign_off(client, key, item, child)
-    cells = [c for c in dsvc.measured(db, None) if c["capability"] != "E1"]
-    assert len(cells) == 1 and cells[0]["quality"]["n"] == 1
-    assert cells[0]["bands"] == {"S": {"value": 1.0, "n": 1}}
-    assert cells[0]["layer"] == "project"
-    assert "capability" in cells[0]
+    cells = dsvc.measured(db, None)
+    other = [c for c in cells if c["capability"] != "E1"]
+    e1 = [c for c in cells if c["capability"] == "E1"]
+    assert len(other) == 1 and other[0]["quality"]["n"] == 1
+    assert other[0]["bands"] == {"S": {"value": 1.0, "n": 1}}
+    assert other[0]["layer"] == "project"
+    assert "capability" in other[0]
+    assert len(e1) == 1 and e1[0]["quality"] == {"value": 1.0, "n": 1}
 
     row = db.get(Delegation, did)
     row.finished_at = datetime.now(timezone.utc) - timedelta(days=hsvc.WINDOW_DAYS + 1)
@@ -645,16 +652,20 @@ def test_the_bands_split_a_cell_without_splitting_its_key(client, key, db):
                                   model="qwen3.6", touchpoints=big)
     _bounce(client, key, large, child2, "wrong", label="big")
 
-    cells = [c for c in dsvc.measured(db, None) if c["capability"] != "E1"]
+    cells = dsvc.measured(db, None)
+    other = [c for c in cells if c["capability"] != "E1"]
+    e1 = [c for c in cells if c["capability"] == "E1"]
     # Two size bands, possibly two capabilities (H4 on the L item). Quality is per
     # capability; the S item and the L item must not be silently pooled into one
     # number that hides the split.
-    assert cells
+    assert other
     bands = {}
-    for cell in cells:
+    for cell in other:
         for name, b in cell["bands"].items():
             bands[name] = bands.get(name, 0) + b["n"]
     assert bands.get("S") == 1 and bands.get("L") == 1
+    # E1 counts both finished attempts; the bounce still followed the protocol.
+    assert len(e1) == 1 and e1[0]["quality"] == {"value": 1.0, "n": 2}
 
 
 def test_setup_and_test_seconds_are_stored_and_an_older_gbfleet_reads_not_measured(
@@ -671,3 +682,125 @@ def test_setup_and_test_seconds_are_stored_and_an_older_gbfleet_reads_not_measur
     # A later post that says nothing does not clear them.
     kept = _post(client, key, {"delegation_id": did, "wall_seconds": 11})
     assert kept["setup_seconds"] == 12.5
+
+
+def _finish_ten(client, key, db, planner):
+    """Five signed-off, three bounced, two released — the acceptance fixture."""
+    endings = (["signed_off"] * 5) + (["bounced"] * 3) + (["released"] * 2)
+    for i, ending in enumerate(endings):
+        item, did, child = _linked(client, key, db, planner, f"e1-{i}",
+                                   vendor="gbagent", model="qwen3.6")
+        if ending == "signed_off":
+            _sign_off(client, key, item, child, label=f"e1-{i}")
+        elif ending == "bounced":
+            _bounce(client, key, item, child, "did not run the tests", label=f"e1-{i}")
+        else:
+            _release(client, key, item, child)
+        row = db.get(Delegation, did)
+        db.refresh(row)
+        assert row.outcome == ending, (i, row.outcome)
+    return endings
+
+
+def _e1_measured(rows):
+    hits = [c for c in rows if c.get("capability") == "E1" and c.get("layer") == "project"]
+    assert len(hits) == 1, rows
+    return hits[0]
+
+
+def _e1_report_leaf(report):
+    """The Harness grid nests E1 under family E; the leaf is the cell the page draws."""
+    hits = []
+    for cell in report["cells"]:
+        if cell["key"]["capability"] == "E1":
+            hits.append(cell)
+        for leaf in cell.get("leaves") or []:
+            if leaf["key"]["capability"] == "E1":
+                hits.append(leaf)
+    assert len(hits) == 1, [c["key"] for c in report["cells"]]
+    return hits[0]
+
+
+def test_ten_attempts_two_released_read_E1_n10_at_80_percent(client, key, db, proj):
+    """Acceptance: ten finished attempts, two released → E1 n=10 and 80% on both surfaces.
+
+    Sabotage: score E1 on ticket sign-off and the rate falls to 50%; tag E1 only on
+    released attempts and n falls to 2.
+    """
+    planner = _agent(client, key, "planner")
+    _finish_ten(client, key, db, planner)
+
+    measured = _e1_measured(dsvc.measured(db, proj))
+    assert measured["quality"] == {"value": 0.8, "n": 10}
+
+    status = _ok(_mcp(client, key, "fleet_status", {"project_id": proj}))
+    fleet_e1 = _e1_measured(status["measured"])
+    assert fleet_e1["quality"] == {"value": 0.8, "n": 10}
+
+    hsvc.roll(db, proj)
+    db.commit()
+    rolled = db.scalar(select(HarnessRollup).where(HarnessRollup.capability == "E1"))
+    assert rolled is not None
+    assert rolled.finished == 10 and rolled.signed_off == 8
+
+    report = hsvc.report(db, proj)
+    e1_leaf = _e1_report_leaf(report)
+    assert e1_leaf["finished"] == 10 and e1_leaf["rate"] == 0.8
+
+    other = [c for c in dsvc.measured(db, proj)
+             if c.get("capability") == "other" and c.get("layer") == "project"]
+    assert len(other) == 1
+    # Non-E1 cells keep ticket scoring: five signed-off of ten.
+    assert other[0]["quality"] == {"value": 0.5, "n": 10}
+    other_report = [c for c in report["cells"] if c["key"]["capability"] == "other"]
+    assert len(other_report) == 1
+    assert other_report[0]["finished"] == 10 and other_report[0]["rate"] == 0.5
+    assert other_report[0]["signed_off"] == 5
+
+
+def test_a_bounced_protocol_pass_and_a_tool_error_fail_E1(client, key, db, proj):
+    """A bounce with a branch and no tool errors passes E1; tool errors fail it."""
+    planner = _agent(client, key, "planner")
+    item, did, child = _linked(client, key, db, planner, "bounce-ok",
+                               vendor="gbagent", model="qwen3.6")
+    _bounce(client, key, item, child, "wrong shape", label="bounce-ok")
+    tel = _telemetry(db, did)
+    assert tel is not None and tel.outcome == "bounced"
+    tel.tool_errors = 0
+    db.commit()
+    dsvc.forget_measured_cache()
+    assert _e1_measured(dsvc.measured(db, proj))["quality"] == {"value": 1.0, "n": 1}
+
+    item2, did2, child2 = _linked(client, key, db, planner, "signed-err",
+                                  vendor="gbagent", model="qwen3.6")
+    _sign_off(client, key, item2, child2, label="signed-err")
+    tel2 = _telemetry(db, did2)
+    tel2.tool_errors = 2
+    db.commit()
+    dsvc.forget_measured_cache()
+    assert _e1_measured(dsvc.measured(db, proj))["quality"] == {"value": 0.5, "n": 2}
+
+
+def test_rollups_written_before_E1_rescoring_are_recomputed(client, key, db, proj):
+    """Old E1 cells counted failures only. A fresh rolled_at must not keep that meaning."""
+    planner = _agent(client, key, "planner")
+    _finish_ten(client, key, db, planner)
+    hsvc.roll(db, proj)
+    db.commit()
+
+    e1 = db.scalar(select(HarnessRollup).where(HarnessRollup.capability == "E1"))
+    assert e1 is not None
+    # Pre-change meaning: only the two released attempts, none signed off.
+    e1.finished = 2
+    e1.signed_off = 0
+    e1.bounced = 0
+    e1.roll_version = 1
+    db.commit()
+
+    report = hsvc.report(db, proj)
+    e1_leaf = _e1_report_leaf(report)
+    assert e1_leaf["finished"] == 10 and e1_leaf["rate"] == 0.8
+    db.expire_all()
+    again = db.scalar(select(HarnessRollup).where(HarnessRollup.capability == "E1"))
+    assert again.roll_version == hsvc.ROLL_VERSION
+    assert again.finished == 10 and again.signed_off == 8

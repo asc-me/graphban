@@ -174,7 +174,8 @@ def test_open_and_closed_delegations_do_not_count_only_finished_ones(db, api, pr
     assert _cell(rows, "gbagent", "q", "other")["quality"]["n"] == 1
     # The unfinished rows have no agent, so counting them would surface as an `undeclared`
     # cell rather than inflate this one — the sabotage this first version missed.
-    assert len(rows) == 1, f"an unfinished delegation was counted: {rows}"
+    assert {r["capability"] for r in rows} == {"other", "E1"}, (
+        f"an unfinished delegation was counted: {rows}")
 
 
 def test_fleet_status_carries_measured_and_an_empty_ledger_is_an_empty_list_not_an_absence(client, key, proj, db, api):
@@ -190,7 +191,8 @@ def test_measured_is_scoped_to_the_project(db, api, proj, client, auth):
     _finished(db, api, proj, vendor="gbagent", model="q", lane="backend", tier="cheap", outcome="signed_off", minutes=5)
     _finished(db, api, other, vendor="claude", model="opus", lane="backend", tier="frontier", outcome="signed_off", minutes=5)
     rows = dsvc.measured(db, proj)
-    assert [r["vendor"] for r in rows] == ["gbagent"]
+    assert {r["vendor"] for r in rows} == {"gbagent"}
+    assert {r["capability"] for r in rows} == {"other", "E1"}
 
 
 def test_a_declared_vendor_with_no_model_is_that_vendors_default_cell_not_undeclared(db, api, proj):

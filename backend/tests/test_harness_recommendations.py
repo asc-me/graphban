@@ -142,12 +142,16 @@ def test_r1_fires_on_an_unverified_row_that_is_good_enough_and_drafts_its_eviden
     planner = _agent(client, key, "planner")
     _ten_good(client, key, db, planner)
     cards = _by_rule(_cards(client, auth, proj), "R1")
-    assert len(cards) == 1, cards
-    card = cards[0]
+    # E1 is on every finished attempt, so family E also crosses the promote floor.
+    assert {c["key"].rsplit(":", 1)[-1] for c in cards} == {"other/S", "E/S"}, cards
+    card = next(c for c in cards if c["key"].endswith(":other/S"))
     assert card["draft"]["status"] == "verified"
     assert card["draft"]["target"] == "gbagent:qwen3.6"
     assert "10/10" in card["draft"]["evidence_line"] or "10 of 10" in card["detail"]
     assert card["thresholds"] == {"min_finished": 10, "min_rate": 0.8}
+    e1 = next(c for c in cards if c["key"].endswith(":E/S"))
+    assert e1["draft"]["target"] == "gbagent:qwen3.6"
+    assert "10/10" in e1["draft"]["evidence_line"]
 
 
 def test_r1_does_not_fire_at_nine_finished_or_at_a_rate_just_under(client, key, db, proj, auth):
@@ -214,10 +218,11 @@ def test_r1_can_fire_on_a_harness_that_is_only_ever_spawned_explicitly(
                  resolution=named)
 
     cards = _by_rule(_cards(client, auth, proj), "R1")
-    assert len(cards) == 1, cards
-    assert cards[0]["draft"]["target"] == "qwen-code:"
+    assert {c["key"].rsplit(":", 1)[-1] for c in cards} == {"other/S", "E/S"}, cards
+    card = next(c for c in cards if c["key"].endswith(":other/S"))
+    assert card["draft"]["target"] == "qwen-code:"
     # And its replay says the honest thing: one candidate, so nothing to re-rank.
-    assert cards[0]["replay"]["changed"] == 0
+    assert card["replay"]["changed"] == 0
 
 
 # ---- 9: R2, R3, R4 -----------------------------------------------------------------------------
@@ -390,8 +395,10 @@ def test_dismiss_hides_a_card_until_its_evidence_moves(client, key, db, proj, au
     """11. Sabotage: key the mark on the rule alone and the card never comes back."""
     planner = _agent(client, key, "planner")
     _ten_good(client, key, db, planner)
-    card = _by_rule(_cards(client, auth, proj), "R1")[0]
-    _mark(client, auth, proj, card, "dismiss")
+    cards = _by_rule(_cards(client, auth, proj), "R1")
+    card = next(c for c in cards if c["key"].endswith(":other/S"))
+    for open_card in cards:
+        _mark(client, auth, proj, open_card, "dismiss")
     assert _by_rule(_cards(client, auth, proj), "R1") == []
 
     # More evidence, same rule, same target: a NEW card, because the numbers moved.
@@ -400,10 +407,10 @@ def test_dismiss_hides_a_card_until_its_evidence_moves(client, key, db, proj, au
                  resolution=_resolution("gbagent:qwen3.6",
                                         statuses={"gbagent:qwen3.6": "unverified"}))
     again = _by_rule(_cards(client, auth, proj), "R1")
-    assert len(again) == 1
-    assert again[0]["evidence_hash"] != card["evidence_hash"]
-    assert again[0]["previously"]["state"] == "dismissed"
-    assert again[0]["previously"]["evidence_changed"] is True
+    other_again = next(c for c in again if c["key"].endswith(":other/S"))
+    assert other_again["evidence_hash"] != card["evidence_hash"]
+    assert other_again["previously"]["state"] == "dismissed"
+    assert other_again["previously"]["evidence_changed"] is True
 
 
 def test_the_evidence_hash_covers_the_numbers_and_not_just_the_proposal(
@@ -450,8 +457,9 @@ def test_the_card_a_person_accepted_returns_when_its_evidence_reverses(
     must be told the numbers moved."""
     planner = _agent(client, key, "planner")
     _ten_good(client, key, db, planner)
-    card = _by_rule(_cards(client, auth, proj), "R1")[0]
-    _mark(client, auth, proj, card, "accept")
+    cards = _by_rule(_cards(client, auth, proj), "R1")
+    for card in cards:
+        _mark(client, auth, proj, card, "accept")
     assert _by_rule(_cards(client, auth, proj), "R1") == []
 
     for i in range(6):
@@ -481,16 +489,17 @@ def test_a_cell_crossing_the_floor_drafts_one_candidate_and_only_once(
         _attempt(client, key, db, planner, f"x{i}")
     _cards(client, auth, proj)
     shards = _shards(db)
-    assert len(shards) == 1
-    assert shards[0].status == "candidate"
-    assert "signed off 5/5" in shards[0].text
+    # `other` and E1 both cross the floor on the same five attempts.
+    assert len(shards) == 2
+    assert all(s.status == "candidate" for s in shards)
+    assert any("signed off 5/5" in s.text for s in shards)
     assert db.scalars(select(HarnessLessonMark)).all()
 
     # Reading again drafts nothing; nor does more evidence in the same cell.
     _cards(client, auth, proj)
     _attempt(client, key, db, planner, "x5")
     _cards(client, auth, proj)
-    assert len(_shards(db)) == 1
+    assert len(_shards(db)) == 2
 
 
 def test_a_new_binary_version_inherits_the_mark(client, key, db, proj, auth):
@@ -499,11 +508,11 @@ def test_a_new_binary_version_inherits_the_mark(client, key, db, proj, auth):
     for i in range(5):
         _attempt(client, key, db, planner, f"v1_{i}", version="1.0.0")
     _cards(client, auth, proj)
-    assert len(_shards(db)) == 1
+    assert len(_shards(db)) == 2
     for i in range(5):
         _attempt(client, key, db, planner, f"v2_{i}", version="2.0.0")
     _cards(client, auth, proj)
-    assert len(_shards(db)) == 1
+    assert len(_shards(db)) == 2
 
 
 def test_a_thin_cell_drafts_nothing(client, key, db, proj, auth):

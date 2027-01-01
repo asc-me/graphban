@@ -4363,6 +4363,10 @@ class HarnessRollup(Base):
     turns_reported: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     budget_hits: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     rolled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    #: GRPH-3686. Existing rows default to 1; `harness.ROLL_VERSION` is what a fresh
+    #: roll writes. A week behind that version is re-rolled even when `rolled_at` is
+    #: newer than the telemetry, so old E1 cells (failures only) cannot survive.
+    roll_version: Mapped[int] = mapped_column(Integer, default=2, server_default="1")
 
 
 class PlatformRollup(Base):
