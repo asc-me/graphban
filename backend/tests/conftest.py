@@ -210,6 +210,9 @@ def pytest_configure(config):
         "markers", "sign_off_gate: run `review.sign_off_before_done` as production does (on)")
     _kind_gate_marker(config)
     config.addinivalue_line(
+        "markers", "project_guard: checks a list of all routes, columns, tools, locks, docs, "
+                   "migrations or generated files; the small backend check always selects it")
+    config.addinivalue_line(
         "markers", "outside_review_switch: run `review.outside_review` as production does (off)")
     config.addinivalue_line(
         "markers", "link_consent: ask for a project link as production does (a request waits "
@@ -220,6 +223,49 @@ def _kind_gate_marker(config):
     config.addinivalue_line(
         "markers", "kind_gate: run the GRPH-3485 check (a type before `next`) as production does")
 
+
+# Project-wide guards: tests that walk ALL routes, columns, tools, locks, docs, migrations or
+# generated files. A diff can break one without touching anything the test imports, so the
+# small backend check (scripts/scan_ci.py `backend_plan`) always selects them (GRPH-P172). A new
+# test matching `scan_ci.GUARD_SHAPE` and missing here fails
+# `test_every_project_wide_test_carries_the_guard_marker`. That test reads the list of every
+# test file, so its own file, test_scan_ci.py, is on this list too. Keep this a plain literal:
+# scan_ci reads it without importing.
+PROJECT_GUARD_FILES = frozenset({
+    "test_acceptance_mcp_surface.py", "test_agent_calls.py",
+    "test_an_unreadable_revision_is_not_a_bounce.py", "test_api.py",
+    "test_authority_gates.py", "test_bootstrap.py", "test_bound_only_seat.py",
+    "test_box_settings_admin.py", "test_ci_pull.py", "test_ci_shape.py",
+    "test_clustering_symbols.py", "test_code_graph_analysis.py", "test_code_map_bounded.py",
+    "test_collision_shared_files.py", "test_compose_settings.py",
+    "test_configuration_doc.py", "test_console_link.py", "test_decision_waits.py",
+    "test_decompose_files_line.py", "test_decompose_prd.py",
+    "test_decompose_requires_approved.py", "test_decompose_touchpoints.py",
+    "test_derived_status.py", "test_docs_completeness.py", "test_docs_sync.py",
+    "test_documents.py", "test_documents_reference.py", "test_fleet_adversarial_gate.py",
+    "test_fleet_bounce.py", "test_fleet_enrolment.py", "test_fleet_presence.py",
+    "test_fleet_roster.py", "test_fleet_spawn_independence.py", "test_flow_tool.py",
+    "test_get_prd.py", "test_gitops.py", "test_graphban_release.py",
+    "test_grill_goes_nowhere.py", "test_health_collation.py", "test_host_install.py",
+    "test_import_sources.py", "test_infra_identity.py", "test_item_kind.py",
+    "test_key_route_reach.py", "test_lean_projection.py", "test_linear_adapter.py",
+    "test_live.py", "test_llm_meter.py", "test_lock_constraints.py", "test_mcp_annotations.py",
+    "test_mcp_contract_snapshot.py", "test_mcp_errors.py", "test_mcp_footprint.py",
+    "test_mcp_role_manifest.py", "test_origin_app.py", "test_phase4.py", "test_playbooks.py",
+    "test_prd_coverage.py", "test_prd_key_own_wave.py", "test_prd_key_routes.py",
+    "test_prd_sync.py", "test_presence_no_write_path.py", "test_project_delete.py",
+    "test_project_link_consent.py", "test_project_link_reach.py",
+    "test_project_sync_outbox.py", "test_question_subjects.py", "test_refusals.py",
+    "test_release_channels.py", "test_release_cut.py", "test_review_only_seat.py",
+    "test_rule_pack.py", "test_rule_toggles.py", "test_rules_import_buckets.py",
+    "test_scan_ci.py", "test_scans.py", "test_schema_teardown.py",
+    "test_signup_email_domains.py",
+    "test_spec_alignment.py",
+    "test_spec_guidance.py", "test_stack_app_record.py", "test_stack_publish.py",
+    "test_stack_topology.py", "test_stamp_only.py", "test_subagent_fleet.py",
+    "test_tier_savings.py", "test_tool_tiers.py", "test_upstream.py",
+    "test_user_preferences.py", "test_wait_autolink.py",
+})
 
 #: GRPH-3485. Test files of the internal paths that create a task or promote one to `next`.
 #: Every test in them runs with the check ON, so a path that starts failing on it fails
@@ -267,6 +313,8 @@ def pytest_collection_modifyitems(config, items):
     for it in items:
         if it.path.name in KIND_GATE_FILES:
             it.add_marker(pytest.mark.kind_gate)
+        if it.path.name in PROJECT_GUARD_FILES:
+            it.add_marker(pytest.mark.project_guard)
     kept, dropped = sharding.select(items, sharding.env_value())
     if dropped:
         config.hook.pytest_deselected(items=dropped)
