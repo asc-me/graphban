@@ -1,3 +1,7 @@
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { expect } from "@playwright/test";
 
 import { COMPILE } from "./compile-wait";
@@ -8,10 +12,25 @@ import { LAYOUT_ORIGIN } from "./ports";
  * GRPH-3650: in Settings → Machines the tier, state and action cells of every installed row start
  * at the same x, and on a phone no row is wider than the page and every Test is on screen.
  * Measured in a real browser: jsdom has no layout.
+ *
+ * The shots are written under `docs/design/grph-3650/`, which is committed. `web/test-results/`
+ * is gitignored, so a shot only there never reaches the pull request.
  */
 test.describe.configure({ timeout: 180_000 });
 
 const ROWS = ["claude", "grok", "codex", "agy"];
+const SHOTS = resolve(dirname(fileURLToPath(import.meta.url)), "../../docs/design/grph-3650");
+
+async function shot(page: import("@playwright/test").Page, name: string, width: number) {
+  mkdirSync(SHOTS, { recursive: true });
+  const path = resolve(SHOTS, name);
+  rmSync(path, { force: true });
+  await page.screenshot({ path, fullPage: true });
+  // The acceptance clause is the committed file, not a gitignored test-results copy.
+  const bytes = readFileSync(path);
+  expect(bytes.subarray(0, 4).toString("hex"), name).toBe("89504e47");
+  expect(bytes.readUInt32BE(16), `${name} width`).toBe(width);
+}
 
 async function open(page: import("@playwright/test").Page, width: number) {
   await page.setViewportSize({ width, height: 900 });
@@ -38,7 +57,7 @@ test("at 1216px tier, state and action start at the same x in every installed ro
       expect(Math.abs(l[col] - first[col]), `${name} ${col}`).toBeLessThanOrEqual(2);
     }
   }
-  await page.screenshot({ path: "test-results/machines-1216.png", fullPage: true });
+  await shot(page, "panel-1216.png", 1216);
 });
 
 test("at 390px no row is wider than the page and every Test is on screen", async ({ page }) => {
@@ -52,5 +71,5 @@ test("at 390px no row is wider than the page and every Test is on screen", async
     expect(box.right, `${name} Test`).toBeLessThanOrEqual(390);
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
-  await page.screenshot({ path: "test-results/machines-390.png", fullPage: true });
+  await shot(page, "panel-390.png", 390);
 });
