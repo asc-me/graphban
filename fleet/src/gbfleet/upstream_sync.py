@@ -1295,7 +1295,7 @@ def _update_body(look: TargetLook, head: str, tests_text: str,
 
 
 def _merge_integration_into_head(
-        repo_path: Path, *, head: str, integration_ref: str, integration_head: str,
+        repo_path: Path, *, head: str, integration_head: str,
         integration_branch: str, look: TargetLook, target_commit: str, branch: str,
         url: str) -> tuple[str, UpdateOutcome | None]:
     """Merge our integration commit into an open update head. Does not push.
@@ -1303,7 +1303,9 @@ def _merge_integration_into_head(
     Returns ``(new_head, None)`` when the two-parent merge commit was written, or
     ``("", outcome)`` when our branch conflicts or the merge could not be written.
     """
-    conflicts = _conflicted_paths(repo_path, head, integration_ref)
+    # A concurrent look can fetch a new tip between any two Git calls. The
+    # conflict check, tree and second parent must all use the same commit.
+    conflicts = _conflicted_paths(repo_path, head, integration_head)
     if conflicts is None:
         return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, url=url,
@@ -1314,7 +1316,7 @@ def _merge_integration_into_head(
             url=url, ticket=tuple(conflicts),
             reason="our branch conflicts with the update in " + ", ".join(conflicts),
         )
-    code, integration_tree = _merge_tree(repo_path, head, integration_ref)
+    code, integration_tree = _merge_tree(repo_path, head, integration_head)
     if code not in (0, 1) or not integration_tree:
         return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, url=url,
@@ -1324,7 +1326,7 @@ def _merge_integration_into_head(
         f"{look.target_repo} {look.target_branch} ({target_commit[:12]})"
     )
     integrated = commit_merge(
-        repo_path, integration_tree, head, integration_ref, integration_message)
+        repo_path, integration_tree, head, integration_head, integration_message)
     if not integrated:
         return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, url=url,
@@ -1380,7 +1382,7 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit, reason=unread)
     url = ""
     branch = ""
-    base_ref = integration_ref
+    base_ref = integration_head
     previous_head = ""
     if existing:
         branch = str(existing.get("headRefName") or "").strip()
@@ -1423,6 +1425,15 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                                  branch=branch, url=url,
                                  reason="the update merge commit could not be written")
 
+    def integration_moved() -> UpdateOutcome | None:
+        if _commit(repo_path, integration_ref) == integration_head:
+            return None
+        return UpdateOutcome(
+            status=UPDATE_WAITING_TESTS, target_commit=target_commit, branch=branch,
+            head=head, url=url, test_command=command,
+            reason=f"integration branch {integration_branch} moved; retry on the next look",
+        )
+
     # An open update PR can fall behind our integration branch after it was opened. Where
     # the repository has no CI and the project stores a test command, merge our current
     # branch into the update head before that command runs, so the combination that lands
@@ -1440,13 +1451,15 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             early_state, early_head = "unknown", ""
         if early_state == "no_checks" and propose_mod.same_commit(early_head, previous_head):
             integrated, blocked = _merge_integration_into_head(
-                repo_path, head=head, integration_ref=integration_ref,
+                repo_path, head=head,
                 integration_head=integration_head, integration_branch=integration_branch,
                 look=look, target_commit=target_commit, branch=branch, url=url,
             )
             if blocked is not None:
                 return blocked
             head = integrated
+            if moved := integration_moved():
+                return moved
 
     # Publish the branch when it is new or its head moved.
     if not existing or head != previous_head:
@@ -1525,7 +1538,7 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                 status_reason = tests_text
             else:
                 integrated, blocked = _merge_integration_into_head(
-                    repo_path, head=head, integration_ref=integration_ref,
+                    repo_path, head=head,
                     integration_head=integration_head,
                     integration_branch=integration_branch, look=look,
                     target_commit=target_commit, branch=branch, url=url,
@@ -1533,6 +1546,8 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                 if blocked is not None:
                     return blocked
                 head = integrated
+                if moved := integration_moved():
+                    return moved
                 pushed, push_detail = _push_update_branch(repo_path, head, branch)
                 if not pushed:
                     return UpdateOutcome(
@@ -1541,6 +1556,8 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                         reason=f"update branch was not pushed: {push_detail}",
                     )
         if _is_ancestor(repo_path, integration_head, head) is True:
+            if moved := integration_moved():
+                return moved
             result = run_update_tests(repo_path, head, command, timeout=test_timeout)
             if not result["ran"]:
                 tests_passed = None
@@ -1600,6 +1617,8 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         not no_ci or _is_ancestor(repo_path, integration_head, head) is True
     )
     if tests_passed is True and auto_merge and local_has_our_branch:
+        if no_ci and (moved := integration_moved()):
+            return moved
         merged = propose_mod.merge_update(
             repo_path, url, branch=branch, base=integration_branch, head=head,
             item_id=repo_key or branch,

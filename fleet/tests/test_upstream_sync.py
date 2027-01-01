@@ -1796,6 +1796,73 @@ def test_no_ci_clean_update_merges_our_moved_branch_into_the_open_update_pr(
     assert len(fake.prs) == 1
 
 
+@pytest.mark.parametrize("move_at", ["tree", "tree_after_unknown", "before_tests", "tests"])
+def test_no_ci_clean_update_stops_when_integration_ref_moves(monkeypatch, tmp_path, move_at):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    rollup = _no_ci_at_remote(fake)
+    monkeypatch.setattr(propose_mod, "ci_rollup", rollup)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=_clean_look(monkeypatch, fork, target),
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_PERSON
+    _commit_file(fork, "fork-only.txt", "ours later\n", "our later work")
+    _git(fork, "push", "-q", "origin", "main")
+    main_now = _git(fork, "rev-parse", "HEAD")
+    look = _clean_look(monkeypatch, fork, target)
+
+    def move_after(action):
+        def wrapped(*args, **kwargs):
+            result = action(*args, **kwargs)
+            _commit_file(fork, "late.txt", "late\n", "work during the update")
+            _git(fork, "push", "-q", "origin", "main")
+            _clean_look(monkeypatch, fork, target)
+            return result
+        return wrapped
+
+    marker = tmp_path / "tested"
+    with monkeypatch.context() as race:
+        if move_at == "tree_after_unknown":
+            race.setattr(propose_mod, "ci_rollup", _first_rollup_then(("unknown", "", ""), rollup))
+        if move_at == "before_tests":
+            race.setattr(propose_mod, "ci_rollup",
+                         _first_rollup_then(rollup(fork, first.url), move_after(rollup)))
+        elif move_at == "tests":
+            race.setattr(upstream_sync, "run_update_tests", move_after(upstream_sync.run_update_tests))
+        else:
+            race.setattr(upstream_sync, "_merge_tree", move_after(upstream_sync._merge_tree))
+        second = upstream_sync.clean_update(
+            None, repo=fork, directory=tmp_path / "state",
+            setting=_fork_setting(auto_merge=True), look=look,
+            test_command=f'touch "{marker}"', log=lambda _line: None,
+        )
+    latest = _git(fork, "rev-parse", "refs/gbfleet/integration/main")
+    assert latest != main_now
+    assert _git(fork, "rev-parse", f"{second.head}^2") == main_now
+    remote_head = _git(origin, "rev-parse", f"refs/heads/{first.branch}")
+    assert marker.exists() == (move_at == "tests")
+    if move_at in ("tree", "tree_after_unknown"):
+        assert remote_head == first.head
+    else:
+        assert remote_head == second.head
+    assert not fake.merged
+    assert second.status == upstream_sync.UPDATE_WAITING_TESTS
+    assert "moved" in second.reason
+
+    # A fresh look can now include the late commit and test its contents.
+    retry = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=_clean_look(monkeypatch, fork, target),
+        test_command="test -f late.txt", log=lambda _line: None,
+    )
+    assert retry.status == upstream_sync.UPDATE_MERGED
+    assert _git(fork, "rev-parse", f"{retry.head}^2") == latest
+
+
 def test_no_ci_clean_update_our_branch_conflict_names_files_and_does_not_merge(
         monkeypatch, tmp_path):
     from gbfleet import propose as propose_mod
