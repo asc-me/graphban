@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.models import HarnessReviewCheck, Item
+from app.models import Agent, Delegation, HarnessReviewCheck, Item
 
 
 @pytest.fixture()
@@ -39,12 +39,25 @@ def _item(client, auth, db, proj, title, *, status="done", pr=None, description=
 _n = [0]
 
 
-def _check(db, proj, iid, verdict, commit, minutes):
+def _check(db, proj, iid, verdict, commit, minutes, *, reviewer_model="opus",
+           delegation_id=None):
     _n[0] += 1
     db.add(HarnessReviewCheck(
-        id=f"hrc_pair_{_n[0]}", project_id=proj, delegation_id=f"d_pair_{_n[0]}", item_id=iid,
-        reviewer_agent_id="r", verdict=verdict, kind="confirmed", head_commit=commit,
+        id=f"hrc_pair_{_n[0]}", project_id=proj,
+        delegation_id=delegation_id or f"d_pair_{_n[0]}", item_id=iid,
+        reviewer_agent_id="r", reviewer_model=reviewer_model, verdict=verdict,
+        kind="confirmed", head_commit=commit,
         verdict_at=T0 + timedelta(minutes=minutes)))
+    db.commit()
+
+
+def _delegation(db, proj, iid, did, *, failure_class=None, bounce_reason=""):
+    if db.get(Agent, "a_pair") is None:
+        db.add(Agent(id="a_pair", project_id=proj, number=1, label="planner"))
+        db.commit()
+    db.add(Delegation(id=did, project_id=proj, item_id=iid, delegated_by="a_pair",
+                      lane="backend", requested_tier="cheap", outcome="bounced",
+                      failure_class=failure_class, bounce_reason=bounce_reason))
     db.commit()
 
 
@@ -92,6 +105,28 @@ def test_newest_sign_off_and_newest_first_with_limit(client, auth, proj, db):
     got = _pairs(client, auth, proj)
     assert [(p["sent_back"], p["signed_off"]) for p in got] == [("b1", "b2"), ("a1", "a3")]
     assert [p["title"] for p in _pairs(client, auth, proj, limit=1)] == ["b"]
+
+
+def test_a_red_ci_or_undeclared_bounce_is_not_a_pair(client, auth, proj, db):
+    delivery = _item(client, auth, db, proj, "red CI delivery")
+    _delegation(db, proj, delivery, "d_delivery", failure_class="delivery",
+                bounce_reason="gbfleet CI red: tests failed")
+    _check(db, proj, delivery, "bounced", "d1", 1, delegation_id="d_delivery")
+    _check(db, proj, delivery, "signed_off", "d2", 2)
+    older = _item(client, auth, db, proj, "older undeclared")
+    _check(db, proj, older, "bounced", "e1", 1, reviewer_model="undeclared")
+    _check(db, proj, older, "signed_off", "e2", 2)
+    prefix = _item(client, auth, db, proj, "red CI prefix")
+    _delegation(db, proj, prefix, "d_prefix", bounce_reason="gbfleet CI red: backend")
+    _check(db, proj, prefix, "bounced", "f1", 1, delegation_id="d_prefix")
+    _check(db, proj, prefix, "signed_off", "f2", 2)
+    kept = _item(client, auth, db, proj, "reviewer bounce")
+    _delegation(db, proj, kept, "d_work", failure_class="work",
+                bounce_reason="the test does not cover the empty list")
+    _check(db, proj, kept, "bounced", "g1", 1, delegation_id="d_work")
+    _check(db, proj, kept, "signed_off", "g2", 2)
+    got = _pairs(client, auth, proj)
+    assert [(p["item"], p["sent_back"], p["signed_off"]) for p in got] == [(kept, "g1", "g2")]
 
 
 def test_a_key_without_access_cannot_read_the_pairs(client, auth, proj, db):

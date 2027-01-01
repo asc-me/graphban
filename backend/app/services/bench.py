@@ -1347,20 +1347,39 @@ def _pr_number(item) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _reviewer_sendback(row, *, ci_red_prefix: str) -> bool:
+    """True when this bounced `harness_review_checks` row is a reviewer's send-back.
+
+    Red CI, a conflict and a delivery fault DO write a bounced row. Leave one out when its
+    delegation says `delivery`, or when the attempt's reason starts with the red-CI prefix.
+    Older rows have neither a class nor a reason: keep one only when the reviewer declared a
+    model (`reviewer_model` set and not `undeclared`)."""
+    klass = row.failure_class or ""
+    reason = row.bounce_reason or ""
+    if klass == "delivery" or reason.startswith(ci_red_prefix):
+        return False
+    if not klass and not reason:
+        model = (row.reviewer_model or "").strip()
+        return bool(model) and model != "undeclared"
+    return True
+
+
 def sendback_pairs(db: Session, project_id: str, *, limit: int = PAIRS_LIMIT_DEFAULT) -> list[dict]:
     """Pairs of a commit a reviewer sent back and the commit of the newest later sign-off of
-    the same done ticket, newest send-back first. Read from `harness_review_checks`: a bounce
-    no reviewer made (red CI, a conflict, a delivery fault) has no row there, so is no pair.
-    A sign-off at the same commit is no fix, so it is not a pair."""
-    from app.models import HarnessReviewCheck, Item
+    the same done ticket, newest send-back first. Read from `harness_review_checks`. A bounce
+    no reviewer made (red CI, a conflict, a delivery fault) is stored there too, so those
+    rows are left out. A sign-off at the same commit is no fix, so it is not a pair."""
+    from app.models import Delegation, HarnessReviewCheck, Item
     from app.services import fleet as fleet_svc
 
     limit = max(1, min(int(limit), PAIRS_LIMIT_MAX))
     rows = db.execute(
         select(HarnessReviewCheck.item_id, HarnessReviewCheck.verdict,
                HarnessReviewCheck.head_commit, HarnessReviewCheck.verdict_at,
-               HarnessReviewCheck.checked_at)
+               HarnessReviewCheck.checked_at, HarnessReviewCheck.reviewer_model,
+               Delegation.failure_class, Delegation.bounce_reason)
         .join(Item, Item.id == HarnessReviewCheck.item_id)
+        .outerjoin(Delegation, Delegation.id == HarnessReviewCheck.delegation_id)
         .where(HarnessReviewCheck.project_id == project_id, Item.status == "done",
                HarnessReviewCheck.head_commit.is_not(None), HarnessReviewCheck.head_commit != "",
                HarnessReviewCheck.verdict.in_(("bounced", "signed_off")))
@@ -1374,6 +1393,9 @@ def sendback_pairs(db: Session, project_id: str, *, limit: int = PAIRS_LIMIT_DEF
 
     by_item: dict[str, list] = {}
     for r in rows:
+        if r.verdict == "bounced" and not _reviewer_sendback(
+                r, ci_red_prefix=fleet_svc.CI_RED_BOUNCE_PREFIX):
+            continue
         by_item.setdefault(r.item_id, []).append(r)
     found: list[tuple] = []
     for item_id, checks in by_item.items():

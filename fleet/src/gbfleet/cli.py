@@ -3341,7 +3341,8 @@ def _bench_harvest_reviews(args: argparse.Namespace) -> int:
         print(f"{t['id']}: expect={t['expect']} ref={t['ref'][:10]} {t['title']}")
     for d in dropped:
         print(f"dropped {d.merge_sha[:10]}: {d.reason}" + (f" ({d.detail})" if d.detail else ""))
-    print(f"{len(tasks) // 2} pair(s) kept ({len(tasks)} tasks), {len(dropped)} dropped; "
+    kept = sum(1 for t in tasks if t.get("expect") == "bounce")
+    print(f"{kept} pair(s) kept ({len(tasks)} tasks), {len(dropped)} dropped; "
           f"nothing was sent to the server ({out}).")
     return 0
 
@@ -3371,14 +3372,31 @@ def _bench_harvest(args: argparse.Namespace) -> int:
 
 
 def _load_review_tasks(repo: Path) -> dict[str, dict]:
-    """The review tasks `bench harvest --reviews` saved, by id; empty when there are none."""
+    """The review tasks `bench harvest --reviews` saved, by id; empty when there are none.
+    A shared sign-off saved twice (an older harvest) is one task belonging to every pair."""
+    from .bench.review import pair_keys
+
     path = repo / ".gbfleet" / "bench-review-tasks.json"
     try:
         rows = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return {str(r["id"]): r for r in rows if isinstance(r, dict) and r.get("id")} \
-        if isinstance(rows, list) else {}
+    if not isinstance(rows, list):
+        return {}
+    out: dict[str, dict] = {}
+    for r in rows:
+        if not (isinstance(r, dict) and r.get("id")):
+            continue
+        rid = str(r["id"])
+        if rid not in out:
+            held = dict(r)
+            held["pairs"] = pair_keys(held)
+            out[rid] = held
+            continue
+        for key in pair_keys(r):
+            if key not in out[rid]["pairs"]:
+                out[rid]["pairs"].append(key)
+    return out
 
 
 def _bench_adopt(args: argparse.Namespace) -> int:
@@ -3397,11 +3415,15 @@ def _bench_adopt(args: argparse.Namespace) -> int:
         return 1
     # A review task is adopted with the other task of its pair: the sent-back one counts for
     # F1, the signed-off one for F2, and one alone would score half of what was found.
+    # A signed-off commit shared by several send-backs belongs to every one of those pairs.
+    from .bench.review import pair_keys
+
     review_ids: list[str] = []
     for i in args.ids:
         if i in cands or i in review_ids:
             continue
-        mates = [t for t, row in reviews.items() if row.get("pair") and row.get("pair") == reviews[i].get("pair")]
+        mine = set(pair_keys(reviews[i]))
+        mates = [t for t, row in reviews.items() if mine and mine.intersection(pair_keys(row))]
         for m in mates or [i]:
             if m not in review_ids:
                 review_ids.append(m)
@@ -3430,7 +3452,7 @@ def _bench_adopt(args: argparse.Namespace) -> int:
             continue
         tasks.append(harvest_mod.to_task(cands[i], args.capability, spec))
     for i in review_ids:
-        tasks.append({k: v for k, v in reviews[i].items() if k != "pair"})
+        tasks.append({k: v for k, v in reviews[i].items() if k not in ("pair", "pairs")})
     if not tasks:
         print("gbfleet bench adopt: nothing to adopt; every candidate had no_spec or too many "
               "capabilities", file=sys.stderr)

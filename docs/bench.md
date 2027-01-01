@@ -142,7 +142,10 @@ commit message), and their ids are built from the ref, so nothing says which is 
 **Finding the pairs.** With no file, `gbfleet bench harvest --reviews --server URL --project ID`
 reads the pairs from the server (`GET /api/bench/sendback-pairs`): a commit a reviewer sent back
 and the commit of the newest later sign-off of the same done ticket, when the two differ. A
-send-back no reviewer made (red CI, a conflict, a delivery fault) is not a pair. `--limit` caps
+send-back no reviewer made (red CI, a conflict, a delivery fault) is not a pair: a bounced row
+whose delegation says `delivery`, or whose reason starts with `gbfleet CI red:`, is left out.
+An older bounced row with neither a class nor a reason is kept only when its reviewer declared
+a model (`reviewer_model` set and not `undeclared`). `--limit` caps
 how many are tried. With a file it works as before. A commit the clone lacks is fetched from the
 pull request's own ref (`refs/pull/N/head`), else by its sha, into `refs/gbfleet-bench/fetched/`;
 your branches and working tree are not changed. One that still cannot be read is dropped as
@@ -150,12 +153,15 @@ your branches and working tree are not changed. One that still cannot be read is
 
 **The task's words.** Both tasks carry the ticket's title, description and acceptance, the same
 in both. The ticket id, the pull request number, the send-back reason and the fix's message are
-not in them.
+not in them. Only ids with a ticket prefix this project uses count as ticket ids: `UTF-8`,
+`SHA-256`, `ISO-8601` and `RFC-3339` stay. Line breaks, lists and code blocks stay as written.
 
 **Adding them to the suite.** `gbfleet bench adopt IDS` takes these review task ids as well as
 build candidates, and posts them to the repo suite. Naming one adds both tasks of the pair, and
-the output says so. The sent-back task counts for F1, the signed-off task for F2. Adopting again
-replaces the same ids, so no duplicates. Before a run, `bench run` fetches a suite task's
+the output says so. The sent-back task counts for F1, the signed-off task for F2. A ticket sent
+back more than once shares one signed-off commit: that commit is one task in the saved file, and
+it belongs to every one of those pairs, so adopting either sent-back task also adds it. Adopting
+again replaces the same ids, so no duplicates. Before a run, `bench run` fetches a suite task's
 `base_sha` and `ref` when the clone lacks them; when they cannot be fetched the outcome is
 `harness_error`, never a wrong answer by the model.
 

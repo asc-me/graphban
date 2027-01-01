@@ -130,7 +130,7 @@ def propose_review_tasks(repo: Path, candidates: list[Candidate], mutations: dic
         }
         tasks.append({**base, "id": f"{c.id}-defect", "expect": "bounce", "ref": sha})
         tasks.append({**base, "id": f"{c.id}-clean", "expect": "sign_off", "ref": c.merge_sha})
-    return tasks, dropped
+    return _unique_review_tasks(tasks), dropped
 
 
 # --- review tasks from our own send-backs (GRPH-3704) ----------------------------------------
@@ -190,14 +190,25 @@ def ensure_task_commits(repo: Path, task: Task) -> str | None:
     return None
 
 
+def _ticket_prefix(item: str) -> str:
+    """The prefix of a rendered ticket id (`GRPH-77` → `GRPH`), else empty."""
+    import re
+
+    m = re.fullmatch(r"([A-Z][A-Z0-9]{0,15})-\d+", item or "")
+    return m.group(1) if m else ""
+
+
 def scrub_words(text: str, *, item: str = "", pr_number: int | None = None) -> str:
-    """`text` without the ticket's id (stored or rendered, `ABC-123`) or its pull request
-    number, so a reviewer cannot look the answer up from the task's words."""
+    """`text` without the ticket's id or its pull request number, so a reviewer cannot look
+    the answer up from the task's words. Only ids with this ticket's prefix count as ticket
+    ids: `UTF-8`, `SHA-256`, `ISO-8601` and `RFC-3339` stay. Line breaks stay as written."""
     import re
 
     if item:
         text = text.replace(item, "")
-    text = re.sub(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b", "", text)
+    prefix = _ticket_prefix(item)
+    if prefix:
+        text = re.sub(rf"\b{re.escape(prefix)}-\d+\b", "", text)
     if pr_number:
         text = re.sub(rf"(?:pull/|pulls/|merge_requests/|#|\bPR\s*#?\s*|\bpull request\s*#?\s*){int(pr_number)}\b",
                       "", text, flags=re.I)
@@ -240,8 +251,9 @@ def _spec_words(pair: dict, title: str) -> tuple[str, list[str]]:
     spec = harvest_mod.spec_from_item({"description": str(pair.get("description") or "")})
     description = spec["description"] if spec else ""
     acceptance = [str(a) for a in (pair.get("acceptance") or spec and spec["acceptance"] or [])]
-    clean = lambda t: " ".join(scrub_words(t, item=item, pr_number=pr).split())  # noqa: E731
-    return clean(description) if description.strip() else title, [c for c in map(clean, acceptance) if c]
+    clean = lambda t: scrub_words(t, item=item, pr_number=pr)  # noqa: E731
+    words = clean(description) if description.strip() else title
+    return words, [c for c in (clean(a) for a in acceptance) if c.strip()]
 
 
 def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.RUNS,
@@ -315,7 +327,37 @@ def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.
                 "check": {"command": cmd, "tests": files},
                 "id": f"r-{ref[:10]}", "expect": expect, "ref": ref,
             })
-    return tasks, dropped
+    return _unique_review_tasks(tasks), dropped
+
+
+def pair_keys(row: dict) -> list[str]:
+    """Every pair this saved task belongs to. A shared sign-off lists each send-back's pair."""
+    keys: list[str] = []
+    for raw in [row.get("pair"), *(row.get("pairs") or [])]:
+        key = str(raw) if raw else ""
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def _unique_review_tasks(tasks: list[dict]) -> list[dict]:
+    """One saved task per id. A ticket sent back more than once shares one signed-off commit,
+    so that commit is one task belonging to every pair."""
+    by_id: dict[str, dict] = {}
+    order: list[str] = []
+    for task in tasks:
+        tid = str(task["id"])
+        if tid not in by_id:
+            row = dict(task)
+            row["pairs"] = pair_keys(row)
+            by_id[tid] = row
+            order.append(tid)
+            continue
+        held = by_id[tid]
+        for key in pair_keys(task):
+            if key not in held["pairs"]:
+                held["pairs"].append(key)
+    return [by_id[i] for i in order]
 
 
 # --- a review task on a live run (GRPH-1874) -------------------------------------------------

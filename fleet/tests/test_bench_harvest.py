@@ -556,7 +556,7 @@ SPEC = "Make mod.ok true.\n\n## Acceptance\n- ok returns True\n- a test covers i
 
 
 def _pair(bad, fixed, **over):
-    return {"sent_back": bad, "signed_off": fixed, "item": "it_123", "title": "Fix GRPH-77 mod (PR #9)",
+    return {"sent_back": bad, "signed_off": fixed, "item": "GRPH-77", "title": "Fix GRPH-77 mod (PR #9)",
             "description": "Make mod.ok true (GRPH-77, see #9).\n\n## Acceptance\n- ok returns True\n"
                            "- a test covers it\n", "pr_number": 9, **over}
 
@@ -570,9 +570,36 @@ def test_both_tasks_of_a_pair_carry_the_same_ticket_words_and_no_way_to_look_it_
         assert a[key] == b[key]
     assert a["acceptance"] == ["ok returns True", "a test covers it"]
     assert "Make mod.ok true" in a["description"] and a["title"].startswith("Fix")
-    blob = json.dumps([{k: v for k, v in t.items() if k != "pair"} for t in tasks])
-    for leak in ("GRPH-77", "it_123", "#9", "fix mod with a test"):
+    blob = json.dumps([{k: v for k, v in t.items() if k not in ("pair", "pairs")} for t in tasks])
+    for leak in ("GRPH-77", "#9", "fix mod with a test"):
         assert leak not in blob
+
+
+WORDS = (
+    "Keep UTF-8 and SHA-256, and ISO-8601 with RFC-3339.\n"
+    "\n"
+    "- first item\n"
+    "- second item\n"
+    "\n"
+    "```\n"
+    "x = 1\n"
+    "```\n"
+    "\n"
+    "## Acceptance\n"
+    "- ok returns True\n"
+)
+
+
+def test_a_description_keeps_utf8_lists_and_code_blocks_with_their_line_breaks(tmp_path):
+    R, r, base, bad, fixed, *_ = _sendback_repo(tmp_path)
+    tasks, _ = R.harvest_sendbacks(r, [_pair(bad, fixed, description=WORDS)], commands=CMDS)
+    a, b = tasks
+    assert a["description"] == b["description"]
+    for token in ("UTF-8", "SHA-256", "ISO-8601", "RFC-3339", "- first item", "- second item",
+                  "```", "x = 1"):
+        assert token in a["description"]
+    assert "\n- first item\n- second item\n" in a["description"]
+    assert "```\nx = 1\n```" in a["description"]
 
 
 def test_a_commit_only_on_the_pull_requests_ref_is_fetched_and_the_clone_is_left_alone(tmp_path):
@@ -657,8 +684,50 @@ def test_adopting_one_review_task_adopts_both_and_again_posts_the_same_ids(tmp_p
     assert "together" in capsys.readouterr().out
     for got in sent:
         assert [(t["expect"], t["capabilities"]) for t in got] == [("bounce", ["F1"]), ("sign_off", ["F2"])]
-        assert all("pair" not in t for t in got)
+        assert all("pair" not in t and "pairs" not in t for t in got)
     assert [t["id"] for t in sent[0]] == [t["id"] for t in sent[1]]
+
+
+def test_two_sendbacks_sharing_one_sign_off_save_unique_ids_and_adopt_either(
+        tmp_path, monkeypatch, capsys):
+    from gbfleet.bench import review as R
+
+    r = tmp_path / "twice"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    _commit(r, {"README": "x"}, "base")
+    git(r, "checkout", "-q", "-b", "work")
+    bad1 = _commit(r, {"mod.py": "def ok():\n    return False\n"}, "add mod")
+    bad2 = _commit(r, {"mod.py": "def ok():\n    return False  # still wrong\n"}, "still wrong")
+    fixed = _commit(r, {"mod.py": "def ok():\n    return True\n",
+                        "tests/test_mod.py": "import mod\n\n\ndef test_it():\n    assert mod.ok()\n"},
+                    "fix")
+    tasks, dropped = R.harvest_sendbacks(
+        r, [_pair(bad1, fixed), _pair(bad2, fixed)], commands=CMDS)
+    assert not dropped
+    ids = [t["id"] for t in tasks]
+    assert len(ids) == len(set(ids)) == 3
+    signed = next(t for t in tasks if t["expect"] == "sign_off")
+    assert set(signed["pairs"]) == {f"{bad1[:10]}-{fixed[:10]}", f"{bad2[:10]}-{fixed[:10]}"}
+    (r / ".gbfleet").mkdir()
+    (r / ".gbfleet" / "bench-review-tasks.json").write_text(json.dumps(tasks))
+    sent = []
+
+    class Fake(AdoptFake):
+        def adopt_suite(self, *, expected_version, tasks):
+            sent.append(tasks)
+            return {"version": expected_version + 1}
+
+    monkeypatch.setattr(cli, "Graphban", Fake)
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    bounce_ids = [t["id"] for t in tasks if t["expect"] == "bounce"]
+    for bid in bounce_ids:
+        sent.clear()
+        argv = ["bench", "adopt", bid, "--repo", str(r), "--server", "http://x", "--project", "p"]
+        assert cli.main(argv) == 0
+        assert "together" in capsys.readouterr().out
+        got_ids = [t["id"] for t in sent[0]]
+        assert bid in got_ids and signed["id"] in got_ids
 
 
 def test_a_suite_review_task_whose_commits_cannot_be_fetched_is_harness_error(tmp_path):
