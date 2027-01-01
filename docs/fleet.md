@@ -673,6 +673,10 @@ gbfleet service install --name target-moved -- \
     --project <id> --on target-moved
 ```
 
+When that trial merge is clean, the same watcher opens one pull request in this repository, on a branch named `gbfleet/target-update-` plus the target commit. Before editing or merging it, the watcher checks the head repository, branch and commit and the full integration branch name. New settings that track a target default to merging clean updates after tests pass. To leave them for a person, clear **Clean updates merge by themselves** in Settings or pass `--no-auto-merge` to `gban contribution set`. Existing settings keep their saved choice.
+
+The watcher uses a merge commit only after this repository's CI has passed on that commit. Where the repository has no CI, it runs the project's stored test command after verifying that the current PR head has no checks. If it cannot read CI, it leaves the PR open until it can verify the result. With no checks and no command, the PR waits for a person. The command runs the target's new code as the watcher's user, in a temporary checkout of the update commit, and it does not receive the watcher's server keys or GitHub or GitLab tokens.
+
 ### The spec reviewer (`--on spec-review`, GRPH-P165)
 
 `gbfleet until --on spec-review --project <id>` starts one reviewer child for each system spec

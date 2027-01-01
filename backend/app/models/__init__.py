@@ -4270,6 +4270,37 @@ class BenchBaseline(Base):
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class BenchStudy(Base):
+    """A study somebody else ran, kept as its own kind of record (GRPH-P175 D6).
+
+    Shown beside the scores, never added to them: nothing reads this table into a grid rate,
+    a baseline or which model the matrix chooses. `runs_per_job` is required, never a zero.
+    """
+
+    __tablename__ = "bench_studies"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    vendor: Mapped[str] = mapped_column(String(32))
+    model: Mapped[str] = mapped_column(String(64))
+    harness: Mapped[str] = mapped_column(String(64))
+    provider: Mapped[str] = mapped_column(String(64))
+    #: The date the study ran, as `YYYY-MM-DD`.
+    studied_on: Mapped[str] = mapped_column(String(10))
+    run_by: Mapped[str] = mapped_column(String(128))
+    url: Mapped[str] = mapped_column(String(512))
+    runs_per_job: Mapped[int] = mapped_column(Integer)
+    #: Whether another model ran the same jobs.
+    other_model_ran_same: Mapped[bool] = mapped_column(Boolean, default=False,
+                                                       server_default=false(), nullable=False)
+    #: `[{role, capability, text, numbers}]`; `capability` is a leaf, a family or `none`.
+    findings: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: The bench run that measured the same thing; the study stays readable.
+    replaced_by_run_id: Mapped[str | None] = mapped_column(ForeignKey("bench_runs.id"),
+                                                           nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class BenchVendorTerms(Base):
     """A person's record that a vendor's terms allow publishing its bench rows (GRPH-P135
     "Publish snapshot", GRPH-2651), with a link to those terms. One per project and vendor
@@ -5969,6 +6000,13 @@ class ProjectLink(Base):
     #: fixes. New links are false. Cleared when a person changes the lists.
     back_fixes_only: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False)
+    #: Whether the two sides' agents agree a contract for this link (GRPH-3667).
+    agree_contract: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=true(), nullable=False)
+    #: Actions the other owner turned off when answering a request, per direction,
+    #: so the asker can be told (GRPH-3667). Empty when nothing was trimmed.
+    turned_off_forward: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    turned_off_back: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
 
     @property
     def is_live(self) -> bool:
