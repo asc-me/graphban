@@ -419,7 +419,7 @@ function HarnessMark({ title, name }: { title: string; name: string }) {
     <span
       aria-hidden
       data-testid={`harness-icon-${name}`}
-      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-surface-3 font-mono text-[12px] text-fg"
+      className="inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-md bg-surface-3 font-mono text-[12px] text-fg"
     >
       {letter}
     </span>
@@ -432,6 +432,30 @@ interface LiveNote {
   reply: string;
   testedAt: string | null;
 }
+
+/** The four states an installed harness reads as. Each has its own colour and always its word. */
+type RowState = "available" | "not_signed_in" | "error" | "not_tested";
+
+function rowState(h: MachineHarness): RowState {
+  return h.test_state === "available" || h.test_state === "not_signed_in" || h.test_state === "error"
+    ? h.test_state
+    : "not_tested";
+}
+
+const STATE_COLOUR: Record<RowState, { text: string; dot: string }> = {
+  available: { text: "text-st-done", dot: "bg-st-done" },
+  not_signed_in: { text: "text-st-review", dot: "bg-st-review" },
+  error: { text: "text-st-blocked", dot: "bg-st-blocked" },
+  not_tested: { text: "text-faint", dot: "bg-faint" },
+};
+
+/**
+ * One grid for every installed row, so tier, state and action start at the same x in each.
+ * Under md a row is two lines: name with state at the right, then tier with Test at the right.
+ */
+const ROW_GRID =
+  "grid items-center gap-x-3 gap-y-1 grid-cols-[30px_minmax(0,1fr)_auto] "
+  + "md:grid-cols-[30px_minmax(0,1.4fr)_minmax(0,1.2fr)_minmax(0,1fr)_9rem]";
 
 function HarnessRow({
   h, cells, read, bridge, busy, elapsed, notice, shownReply, shownAt, onTest,
@@ -448,91 +472,132 @@ function HarnessRow({
   shownAt: string | null | undefined;
   onTest: () => void;
 }) {
-  const installed = isInstalledHarness(h);
   const title = harnessTitle(h);
-  const stale = installed && h.freshness === "not_tested_recently";
+  const stale = h.freshness === "not_tested_recently";
   const tiers = read === "ready" ? tiersListedFor(h.name, cells) : "";
   const when = shownAt ? relTime(shownAt) : null;
-  const failedTest = installed && (h.test_state === "error" || h.test_state === "not_signed_in");
+  const state = rowState(h);
+  const failedTest = h.test_state === "error" || h.test_state === "not_signed_in";
   const failureDetail = failedTest && !notice ? (h.detail ?? "").trim() : "";
   const lastGood = failedTest && h.last_available_at ? relTime(h.last_available_at) : null;
+  const attention = state === "not_signed_in" && tiers !== "";
+  const tested = relTime(h.tested_at ?? "");
   return (
     <li
       data-testid={`harness-${h.name}`}
-      data-installed={installed ? "true" : "false"}
+      data-installed="true"
       data-freshness={h.freshness ?? ""}
-      data-bridge={installed ? (bridge ? "up" : "down") : ""}
-      className={`flex flex-wrap items-center gap-2 py-1.5 ${stale ? "text-muted" : ""}`}
+      data-bridge={bridge ? "up" : "down"}
+      data-attention={attention ? "true" : "false"}
+      className={`rounded-md border px-3 py-2 ${attention ? "border-st-review/60" : "border-line"} ${stale ? "text-muted" : ""}`}
     >
-      <HarnessMark title={title} name={h.name} />
-      <span className="font-medium text-fg">{title}</span>
-      {h.vendor ? <span className="text-fg-2">{h.vendor}</span> : null}
-      <span className="font-mono text-[12px] text-fg-2">{h.version || "—"}</span>
-      <span className="font-mono text-small uppercase tracking-wide text-muted">{harnessStateLabel(h)}</span>
-      {read === "ready" ? (
-        <span data-testid={`served-tier-${h.name}`} className="font-mono text-[12px] text-fg-2">
-          {tiers || "serves no tier on this project"}
-        </span>
-      ) : null}
-      {installed && bridge ? (
-        <>
-          <Button type="button" variant="outline" size="sm" aria-label={`Test ${h.name}`} disabled={busy} onClick={() => { void onTest(); }}>
-            Test
-          </Button>
-          {busy ? (
-            <span data-testid={`testing-${h.name}`} className="font-mono text-[12px] text-muted">
-              Testing… {elapsed}s
-            </span>
+      <div className={ROW_GRID}>
+        <span className="max-md:col-start-1 max-md:row-start-1"><HarnessMark title={title} name={h.name} /></span>
+        <div className="min-w-0 max-md:col-start-2 max-md:row-start-1">
+          <div className="truncate text-[13px]">
+            <span className="font-medium text-fg">{title}</span>
+            {h.vendor ? <span className="ml-1.5 text-fg-2">{h.vendor}</span> : null}
+          </div>
+          <div className="truncate font-mono text-[11px] text-fg-2">{h.name} · {h.version || "—"}</div>
+        </div>
+        {read === "ready" ? (
+          <span
+            data-testid={`served-tier-${h.name}`}
+            className="min-w-0 break-words font-mono text-[12px] text-fg-2 max-md:col-start-2 max-md:row-start-2"
+          >
+            {tiers || "serves no tier on this project"}
+          </span>
+        ) : <span className="max-md:hidden" />}
+        <div className="min-w-0 max-md:col-start-3 max-md:row-start-1 max-md:justify-self-end">
+          <div
+            data-testid={`harness-state-${h.name}`}
+            data-state={state}
+            className={`flex items-center gap-1.5 font-mono text-small uppercase tracking-wide ${STATE_COLOUR[state].text}`}
+          >
+            <span aria-hidden className={`inline-block h-2 w-2 shrink-0 rounded-full ${STATE_COLOUR[state].dot}`} />
+            <span>{harnessStateLabel(h)}</span>
+          </div>
+          {tested ? <div className="text-[11px] text-muted">tested {tested}</div> : null}
+        </div>
+        {bridge ? (
+          <div className="flex items-center gap-2 md:justify-end max-md:col-start-3 max-md:row-start-2 max-md:justify-self-end">
+            {busy ? (
+              <span data-testid={`testing-${h.name}`} className="whitespace-nowrap font-mono text-[12px] text-muted">
+                Testing… {elapsed}s
+              </span>
+            ) : null}
+            <Button type="button" variant="outline" size="sm" aria-label={`Test ${h.name}`} disabled={busy} onClick={() => { void onTest(); }}>
+              Test
+            </Button>
+          </div>
+        ) : (
+          <code
+            data-testid={`test-command-${h.name}`}
+            className="min-w-0 break-all font-mono text-[12px] text-fg-2 max-md:col-span-2 max-md:col-start-2 max-md:row-start-3"
+          >
+            gban harness test {h.name}
+          </code>
+        )}
+      </div>
+      {shownReply || notice || failureDetail || lastGood || (h.test_state === "not_signed_in" && h.sign_in) ? (
+        <div className="mt-2 space-y-1 text-[12px] md:pl-[42px]">
+          {notice ? (
+            <div role="alert" data-testid={`test-error-${h.name}`} className="rounded-md border border-st-blocked/40 px-2 py-1 text-danger">
+              {notice}
+            </div>
           ) : null}
-        </>
-      ) : installed ? (
-        <code data-testid={`test-command-${h.name}`} className="font-mono text-[12px] text-fg-2">
-          gban harness test {h.name}
-        </code>
-      ) : h.install ? (
-        <code className="font-mono text-[12px] text-fg-2">{h.install}</code>
-      ) : (
-        <span className="text-[12px] text-muted">No install command in this report.</span>
-      )}
-      {shownReply || when ? (
-        <span data-testid={`test-result-${h.name}`} className="basis-full pl-9 text-[12px] text-fg-2">
-          {shownReply ? <span>{shownReply}</span> : null}
-          {when ? <span> tested {when}</span> : null}
-        </span>
-      ) : null}
-      {notice ? (
-        <span role="alert" data-testid={`test-error-${h.name}`} className="basis-full pl-9 text-[12px] text-danger">
-          {notice}
-        </span>
-      ) : null}
-      {failureDetail ? (
-        <span data-testid={`test-detail-${h.name}`} className="basis-full pl-9 text-[12px] text-danger">
-          Last report said: {failureDetail}
-        </span>
-      ) : null}
-      {lastGood ? (
-        <span data-testid={`last-available-${h.name}`} className="basis-full pl-9 text-[12px] text-muted">
-          last available {lastGood}
-        </span>
-      ) : null}
-      {installed && h.test_state === "not_signed_in" && h.sign_in ? (
-        <span className="basis-full pl-9 text-[12px] text-muted">
-          Sign in with <code className="font-mono text-fg-2">{h.sign_in}</code>
-        </span>
+          {failureDetail ? (
+            <div data-testid={`test-detail-${h.name}`} className="rounded-md border border-st-blocked/40 px-2 py-1 text-danger">
+              Last report said: {failureDetail}
+            </div>
+          ) : null}
+          {lastGood ? (
+            <div data-testid={`last-available-${h.name}`} className="text-muted">last available {lastGood}</div>
+          ) : null}
+          {shownReply ? (
+            <div data-testid={`test-result-${h.name}`} className="text-fg-2">
+              {shownReply ? <span>{shownReply}</span> : null}
+              {when ? <span> tested {when}</span> : null}
+            </div>
+          ) : null}
+          {h.test_state === "not_signed_in" && h.sign_in ? (
+            <div className="text-muted">
+              Sign in with <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-fg-2">{h.sign_in}</code>
+            </div>
+          ) : null}
+        </div>
       ) : null}
     </li>
   );
 }
 
+/** A harness that is not installed: icon, name, vendor and how to install it. Nothing else. */
+function MissingRow({ h }: { h: MachineHarness }) {
+  const title = harnessTitle(h);
+  return (
+    <li
+      data-testid={`harness-${h.name}`}
+      data-installed="false"
+      className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5 text-muted"
+    >
+      <HarnessMark title={title} name={h.name} />
+      <span className="text-[13px] text-fg-2">{title}</span>
+      {h.vendor ? <span className="text-[12px]">{h.vendor}</span> : null}
+      {h.install ? (
+        <code className="min-w-0 break-all font-mono text-[12px] text-fg-2">{h.install}</code>
+      ) : (
+        <span className="text-[12px]">No install command in this report.</span>
+      )}
+    </li>
+  );
+}
+
 function MachineHarnesses({
-  machine, cells, read, onRescan, rescanning, rescanned, bridge, pending, live, now, onTest,
+  machine, cells, read, bridge, pending, live, now, onTest,
 }: {
   machine: Machine;
   cells: TierFact[];
   read: TierRead;
-  onRescan: () => void;
-  rescanning: boolean;
-  rescanned: boolean;
   bridge: boolean;
   pending: Record<string, number>;
   live: Record<string, LiveNote>;
@@ -540,14 +605,12 @@ function MachineHarnesses({
   onTest: (name: string) => void;
 }) {
   const rows = machine.harness_states;
-  const name = machine.label || machine.machine_id;
   if (!rows) {
     return (
       <div className="mt-3 border-t border-line pt-3" data-testid="machine-harnesses">
         <p className="text-[13px] text-muted" data-testid="harnesses-unknown">
           This report did not include a harness list.
         </p>
-        <Rescan name={name} onRescan={onRescan} rescanning={rescanning} rescanned={rescanned} />
       </div>
     );
   }
@@ -559,9 +622,16 @@ function MachineHarnesses({
   return (
     <div className="mt-3 border-t border-line pt-3" data-testid="machine-harnesses">
       {warnings.length > 0 ? (
-        <ul className="mb-2 space-y-1" data-testid="tier-warnings">
+        <ul
+          className="mb-3 space-y-1 rounded-md border border-st-review/60 px-3 py-2"
+          data-testid="tier-warnings"
+        >
           {warnings.map((w) => (
-            <li key={w.tier} role="status" data-testid="tier-warning" className="text-[13px] text-danger">
+            <li key={w.tier} role="status" data-testid="tier-warning" className="flex items-center gap-2 text-[13px] text-st-review">
+              <svg aria-hidden viewBox="0 0 16 16" className="h-4 w-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M8 2 15 14H1L8 2Z" />
+                <path d="M8 6.5v3.5M8 12v.01" />
+              </svg>
               {warningText(w)}
             </li>
           ))}
@@ -582,7 +652,7 @@ function MachineHarnesses({
       {installed.length === 0 ? (
         <p className="py-1 text-[13px] text-muted">None installed.</p>
       ) : (
-        <ul data-testid="harnesses-installed">
+        <ul className="mt-1 space-y-2" data-testid="harnesses-installed">
           {installed.map((h) => {
             const key = `${machine.id}:${h.name}`;
             const started = pending[key];
@@ -614,43 +684,29 @@ function MachineHarnesses({
         ) : (
           <ul>
             {missing.map((h) => (
-              <HarnessRow
-                key={h.name}
-                h={h}
-                cells={cells}
-                read={read}
-                bridge={false}
-                busy={false}
-                elapsed={0}
-                notice=""
-                shownReply={h.reply || ""}
-                shownAt={h.tested_at}
-                onTest={() => {}}
-              />
+              <MissingRow key={h.name} h={h} />
             ))}
           </ul>
         )}
       </details>
-      <Rescan name={name} onRescan={onRescan} rescanning={rescanning} rescanned={rescanned} />
     </div>
   );
 }
 
-function Rescan({
-  name, onRescan, rescanning, rescanned,
-}: { name: string; onRescan: () => void; rescanning: boolean; rescanned: boolean }) {
+function RescanButton({
+  name, onRescan, rescanning,
+}: { name: string; onRescan: () => void; rescanning: boolean }) {
   return (
-    <div className="mt-2">
-      <Button type="button" variant="ghost" size="sm" aria-label={`Rescan ${name}`} disabled={rescanning} onClick={onRescan}>
-        Rescan
-      </Button>
-      {rescanned ? (
-        <p className="mt-1 text-[13px] text-muted" data-testid="rescan-note">
-          Refreshed the stored report. Run <code className="font-mono text-fg-2">{RESCAN_COMMAND}</code> on this machine for a new scan.
-        </p>
-      ) : null}
-    </div>
+    <Button type="button" variant="outline" size="sm" aria-label={`Rescan ${name}`} disabled={rescanning} onClick={onRescan}>
+      Rescan
+    </Button>
   );
+}
+
+/** A tab's dot and the card's own warning agree: amber when a tier cannot be served here or the report is old. */
+function needsAttention(m: Machine, cells: TierFact[], read: TierRead): boolean {
+  if (isStale(m)) return true;
+  return read === "ready" && !!m.harness_states && tierGaps(m.harness_states, cells).some((g) => g.kind === "unserved");
 }
 
 export function MachinesPanel() {
@@ -664,6 +720,7 @@ export function MachinesPanel() {
   const [pending, setPending] = useState<Record<string, number>>({});
   const [live, setLive] = useState<Record<string, LiveNote>>({});
   const [now, setNow] = useState(() => Date.now());
+  const [selected, setSelected] = useState<string | null>(null);
 
   useEffect(() => {
     if (Object.keys(pending).length === 0) return;
@@ -706,6 +763,10 @@ export function MachinesPanel() {
     }
   }
   const rows = (q.data ?? []).filter(hasReported);
+  // One machine at a time. A chosen machine that is gone falls back to the first.
+  const m = rows.find((r) => r.id === selected) ?? rows[0];
+  const stale = m ? isStale(m) : false;
+  const name = m ? m.label || m.machine_id : "";
   const read: TierRead = !activeId
     ? "no-project"
     : tierMap.isError
@@ -732,12 +793,12 @@ export function MachinesPanel() {
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div>
           <h2 className="text-lead font-semibold">Machines</h2>
-          <p className="mt-0.5 text-[13px] text-muted">
-            Computers that ran <code>gban setup</code> or <code>gban doctor</code> and reported. A clean report
-            is what turns “Connect your agent” ✓.
+          <p className="mt-0.5 max-w-prose text-[13px] text-muted">
+            Every agent CLI fleet can drive, on each machine that runs gban. The tier column is what a
+            drain on this project starts on that machine.
           </p>
         </div>
-        <Link to={tierHref} className="text-[13px] text-muted underline">Tier map</Link>
+        <Link to={tierHref} className="text-[13px] text-accent">Edit the tier map →</Link>
       </div>
       {q.isError ? (
         <p role="alert" data-testid="machines-load-error" className="text-[13px] text-danger">Could not load machines: {errorDetail(q.error, "request failed")}</p>
@@ -755,60 +816,103 @@ export function MachinesPanel() {
       ) : (
         <div className="space-y-3">
           <TierMapNote read={read} />
-          {rows.map((m) => {
-            const stale = isStale(m);
-            const name = m.label || m.machine_id;
-            return (
-              <article key={m.id} className="rounded-md border border-line px-4 py-3" data-testid="machine-row">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <h3 className="text-lead font-semibold">{name}</h3>
-                    <p className="mt-0.5 text-[13px] text-fg-2">
-                      <span>{m.os || "—"}</span>
-                      <span className="px-1.5 text-faint">·</span>
-                      <span className="font-mono text-[12px]">gban {m.gban_version || "—"}</span>
-                      <span className="px-1.5 text-faint">·</span>
-                      <span className="font-mono text-[12px]">gbfleet {m.gbfleet_version || "—"}</span>
-                      <span className="px-1.5 text-faint">·</span>
-                      <span>
-                        {stale ? `last seen ${lastSeenDate(m.last_reported_at)}` : relTime(m.last_reported_at) ?? "—"}
-                      </span>
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <MachineState machine={m} staleSince={stale ? m.last_reported_at : null} />
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={remove.isPending}
-                      aria-label={`Remove ${name}`}
-                      onClick={() => remove.mutate(m.id)}
-                    >
-                      Remove
-                    </Button>
-                  </div>
-                </div>
-                {m.bridge_reachable !== true ? (
-                  <p data-testid="bridge-down" className="mt-2 text-[13px] text-muted">
-                    The harness bridge isn&apos;t running on this machine, so Test runs there, not from here. Run the command on a row, or start the bridge with <code className="font-mono text-fg-2">gban harness install</code>.
-                  </p>
-                ) : null}
-                <MachineHarnesses
-                  machine={m}
-                  cells={cells}
-                  read={read}
-                  rescanning={rescanning === m.id}
-                  rescanned={!!rescanned[m.id]}
-                  onRescan={() => { void rescan(m.id); }}
-                  bridge={m.bridge_reachable === true}
-                  pending={pending}
-                  live={live}
-                  now={now}
-                  onTest={(name) => { void runTest(m.id, name); }}
-                />
-              </article>
-            );
-          })}
+          {rows.length > 1 ? (
+            <div role="tablist" aria-label="Machines" className="flex flex-wrap gap-1 border-b border-line" data-testid="machine-tabs">
+              {rows.map((t, i) => {
+                const selected = t.id === m.id;
+                const attention = needsAttention(t, cells, read);
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    id={`machine-tab-${t.id}`}
+                    aria-selected={selected}
+                    aria-controls="machine-card"
+                    tabIndex={selected ? 0 : -1}
+                    data-testid={`machine-tab-${t.id}`}
+                    data-attention={attention ? "true" : "false"}
+                    onClick={() => setSelected(t.id)}
+                    onKeyDown={(e) => {
+                      const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+                      if (!step) return;
+                      e.preventDefault();
+                      const next = rows[(i + step + rows.length) % rows.length];
+                      setSelected(next.id);
+                      document.getElementById(`machine-tab-${next.id}`)?.focus();
+                    }}
+                    className={`-mb-px flex items-center gap-2 border-b-2 px-3 py-1.5 text-[13px] ${
+                      selected ? "border-accent text-fg" : "border-transparent text-muted"
+                    }`}
+                  >
+                    <span
+                      aria-hidden
+                      data-testid={`machine-tab-dot-${t.id}`}
+                      className={`inline-block h-2 w-2 rounded-full ${attention ? "bg-st-review" : "bg-st-done"}`}
+                    />
+                    <span>{t.label || t.machine_id}</span>
+                    <span className="font-mono text-[11px] text-faint">{t.os || "—"}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+          <article
+            key={m.id}
+            id="machine-card"
+            role={rows.length > 1 ? "tabpanel" : undefined}
+            aria-labelledby={rows.length > 1 ? `machine-tab-${m.id}` : undefined}
+            className="rounded-md border border-line px-4 py-3"
+            data-testid="machine-row"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-lead font-semibold">{name}</h3>
+                <p className="mt-0.5 font-mono text-[12px] text-fg-2">
+                  <span>gban {m.gban_version || "—"}</span>
+                  <span className="px-1.5 text-faint">·</span>
+                  <span>gbfleet {m.gbfleet_version || "—"}</span>
+                  <span className="px-1.5 text-faint">·</span>
+                  <span>{stale ? `last seen ${lastSeenDate(m.last_reported_at)}` : `reported ${relTime(m.last_reported_at) ?? "—"}`}</span>
+                  <span className="px-1.5 text-faint">·</span>
+                  <span data-testid="bridge-state">{m.bridge_reachable === true ? "bridge running" : "bridge not running"}</span>
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <MachineState machine={m} staleSince={stale ? m.last_reported_at : null} />
+                <RescanButton name={name} onRescan={() => { void rescan(m.id); }} rescanning={rescanning === m.id} />
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={remove.isPending}
+                  aria-label={`Remove ${name}`}
+                  onClick={() => remove.mutate(m.id)}
+                >
+                  Remove
+                </Button>
+              </div>
+            </div>
+            {rescanned[m.id] ? (
+              <p className="mt-1 text-[13px] text-muted" data-testid="rescan-note">
+                Refreshed the stored report. Run <code className="font-mono text-fg-2">{RESCAN_COMMAND}</code> on this machine for a new scan.
+              </p>
+            ) : null}
+            {m.bridge_reachable !== true ? (
+              <p data-testid="bridge-down" className="mt-2 text-[13px] text-muted">
+                The harness bridge isn&apos;t running on this machine, so Test runs there, not from here. Run the command on a row, or start the bridge with <code className="font-mono text-fg-2">gban harness install</code>.
+              </p>
+            ) : null}
+            <MachineHarnesses
+              machine={m}
+              cells={cells}
+              read={read}
+              bridge={m.bridge_reachable === true}
+              pending={pending}
+              live={live}
+              now={now}
+              onTest={(hname) => { void runTest(m.id, hname); }}
+            />
+          </article>
         </div>
       )}
       {remove.isError ? (
