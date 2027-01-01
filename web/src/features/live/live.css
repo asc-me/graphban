@@ -119,6 +119,20 @@
   color: var(--color-fg);
 }
 
+/* Side panel height (GRPH-3619). Below lg it follows the rooms and is never taller than the
+   window: keep the old fixed rule, with alerts scrolling inside. At lg it sits beside the
+   rooms, and SidePanel sets --live-side-panel-height to the space really left below its top
+   edge. */
+.live-side-panel {
+  height: calc(100vh - 10rem);
+}
+
+@media (min-width: 64rem) {
+  .live-side-panel {
+    height: var(--live-side-panel-height, calc(100vh - 10rem));
+  }
+}
+
 /* Alert cards (GRPH-3523): the ticket an alert's "Show room" names is marked for a moment. */
 @keyframes liveTicketMark {
   0% { box-shadow: 0 0 0 0 var(--color-accent); }

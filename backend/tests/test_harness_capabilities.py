@@ -184,3 +184,7 @@ def test_F_reviewer_role():
     assert "F3" in hsvc.capabilities(
         _item(), None, {"role": "reviewer", "outcome": "bounced", "bounce_category": "quality"})
     assert "F1" not in hsvc.capabilities(_item(), None, {"outcome": "signed_off"})
+
+
+def test_A4_any_models_file():
+    assert "A4" in hsvc.capabilities(_item(touchpoints=["backend/app/models/knowledge.py"]))
