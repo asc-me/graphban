@@ -183,6 +183,37 @@ run `sudo systemctl daemon-reload`. The new limit applies to the running service
 restart. That day all three runners were free within a minute. Check `MemAvailable` first, as
 the budget above says, and change the table and the drop-in here to match.
 
+## The small backend check
+
+`scripts/scan_ci.py --backend-plan --base <sha> --head <sha>` prints the backend test files
+a diff selects, as JSON (GRPH-P172, GRPH-3610). It only prints the list. It runs no test, and
+every PR that touches the backend still runs the full suite.
+
+The list holds:
+
+- every project-wide guard, always. These are the test files named in `PROJECT_GUARD_FILES`
+  in `backend/tests/conftest.py`;
+- the test files the diff changes;
+- the test files that directly import a changed file under `backend/app/`. A file that more
+  than 60 test files import adds none of them, and `left_out` names it;
+- the migration tests, when the diff touches `backend/alembic/`. These are the test files
+  that run alembic or read a migration file.
+
+Each test file carries its reasons and runs on both SQLite and Postgres. No change selects the
+full suite. A change to dependencies, shared test setup, the selection or a CI workflow gets
+the same list, and `full_run_in_group` says that the small check says little about it. Its
+full run is the one on the group.
+
+A new test that checks a list of all routes, tables, tools, locks, docs, migrations or
+generated files must be added to `PROJECT_GUARD_FILES`. `backend/tests/test_scan_ci.py` fails
+until it is.
+
+`scripts/scan_ci.py --backend-history --history-ref origin/main --history-limit 150` replays
+the list on recent commits and counts test files, not test time. On the 150 commits up to
+`b1c6f8fdd`, 112 touched the backend. The median list was 98 of 857 test files and the largest
+was 212. 90 of those are guards. `test_scan_ci.py` is one of them, because it holds the check
+for a guard that is missing from the list.
+
 ## A ledger box behind NAT
 
 This repository's own CI can post `suite_green` to `127.0.0.1` because the runner and the

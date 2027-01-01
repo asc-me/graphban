@@ -3455,6 +3455,79 @@ def awaiting_own_ci(row: dict | None) -> bool:
     return False
 
 
+#: GRPH-3581. The note that says an exited child's item waits on CI. The server reads it too
+#: (`items.ci_wait_open`), so it survives a drain restart and the offline requeue.
+CI_WAIT_MARKER = "gbfleet: waiting on CI for head "
+#: How long a head CI never reports holds its item before the drain offers it again.
+CI_WAIT_LIMIT_S = 2 * 60 * 60
+_CI_WAIT_RE = re.compile(
+    re.escape(CI_WAIT_MARKER) + r"([0-9a-f]{7,40}) until (\d+), held by (\S+?)[;.]")
+
+
+def ci_wait(row: dict | None) -> dict | None:
+    """The newest CI-wait note on `row` as `{head, until, holder}`, or None.
+
+    `head` is the newest push named after that note (the supervisor may merge main into the
+    branch), else the head the note names.
+    """
+    if not isinstance(row, dict):
+        return None
+    found: dict | None = None
+    bases: list[str] = []
+    for e in row.get("evidence") or []:
+        if not isinstance(e, dict):
+            continue
+        detail = str(e.get("detail") or "")
+        if _CUT_MARKER in detail:
+            sha = _SHA_RE.search(detail.split(_CUT_MARKER, 1)[1])
+            if sha:
+                bases.append(sha.group(1))
+        got = _CI_WAIT_RE.search(detail)
+        if got:
+            found = {"head": got.group(1), "until": int(got.group(2)), "holder": got.group(3)}
+        elif found is not None:
+            for sha in _pushed_heads([e]):
+                if not any(propose_mod.same_commit(sha, base) for base in bases):
+                    found["head"] = sha
+    return found
+
+
+def _wait_for_ci(client: Graphban, child: Child, item_id: str, head: str, *,
+                 pending: bool = False) -> bool:
+    """Keep `item_id` for CI instead of releasing it. False when nothing says CI will answer.
+
+    Pending checks identify a first run. With no checks visible, only a migration or
+    prior CI evidence warrants a wait.
+    """
+    try:
+        row = client.call("get_item_details", id=item_id)
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return False
+    if (not isinstance(row, dict) or row.get("status") != "in_progress"
+            or row.get("claimed_by") != child.agent_id):
+        return False
+    # A verdict can land between reading the checks (or a review refusal) and this read.
+    # Write the same note in either order so the drain settles green and names red jobs.
+    migration = any(_MIGRATION_TOUCHPOINT in (t or "") for t in row.get("touchpoints") or [])
+    seen_ci = any(
+        isinstance(e, dict) and e.get("kind") == "attestation"
+        and any(isinstance(p, dict) and p.get("name") in ("suite_green", "ci_in_progress")
+                for p in e.get("predicates") or [])
+        for e in row.get("evidence") or [])
+    if not (pending or migration or seen_ci):
+        return False
+    detail = (f"{CI_WAIT_MARKER}{head} until {int(time.time()) + CI_WAIT_LIMIT_S}, held by "
+              f"{child.agent_id}; its child exited before CI answered, so no second child "
+              "is started while the run is out (GRPH-3581)")
+    try:
+        client.call("update_item", id=item_id, evidence=[{"kind": "note", "detail": detail}])
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return False
+    observe.emit("ci_wait", item=item_id, commit=head,
+                 detail=f"{item_id}: waiting on CI at {head[:12]}")
+    return True
+
+
 def _kept_for_own_ci(client: Graphban, child: Child) -> set[str]:
     """Held items whose evidence says the builder is waiting on its own push.
 
@@ -3475,15 +3548,14 @@ def _kept_for_own_ci(client: Graphban, child: Child) -> set[str]:
 
 
 def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
-                    client: Graphban | None) -> set[str]:
+                    client: Graphban | None, *, salvaged: bool = False) -> set[str]:
     """Move a finished child's items to review when its branch is committed and CI-green (GRPH-1391).
 
     A child that ran out of wall clock rerunning the full suites exited with a complete build
     and the item `in_progress`; releasing it sent the item back to `next` to be rebuilt. The
     green CI run on the pushed head (it carries the Postgres shards) is the receipt instead.
-    Returns the items moved, or the items kept in progress while CI has not reported on a
-    push past a head it already judged (GRPH-2637). Red at the new head, no evidence, no
-    commits, or no `update_item` leaves the item to the release as before. Never fatal.
+    Returns the items moved or kept in progress while the ledger awaits CI. GitHub checks
+    can be green before the ledger receives suite_green (GRPH-3581). Never fatal.
     """
     moved: set[str] = set()
     if not client or not child.held_items or not child.agent_id:
@@ -3495,14 +3567,24 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
         if not wt_mod.commits_beyond_base(repo, child.branch, child.base):
             return moved
         head = _branch_head(repo, child.branch)
-        green = propose_mod.ci_green(repo, child.branch, head)
+        if not head:
+            return moved
+        state, at, _ = propose_mod.ci_rollup(repo, child.branch)
     except Exception as exc:  # noqa: BLE001 — unreadable CI is "not green", never fatal
         _note_once(wave, f"{child.branch}: CI state unreadable ({exc})")
         return moved
-    if not green:
+    if state != "green" or at != head:
         # The call. Returning empty here releases a builder that is waiting on CI
         # for the head it just pushed, and the drain starts another child.
-        return _kept_for_own_ci(client, child)
+        kept = _kept_for_own_ci(client, child)
+        # GRPH-3581. A salvaged tree is unfinished work and is rebuilt, not waited on.
+        for item_id in child.held_items:
+            if (not salvaged and _lease_holder(client, item_id) == child.agent_id
+                    and not block_unfinished(client, repo, child.branch, item_id)
+                    and _wait_for_ci(client, child, item_id, head,
+                                     pending=state == "pending" and at == head)):
+                kept.add(item_id)
+        return kept
     for item_id in child.held_items:
         if _lease_holder(client, item_id) != child.agent_id:
             continue
@@ -3520,6 +3602,11 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
                                    f"pushed and CI green at {head[:12]}; moved to review"}])
             moved.add(item_id)
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            if (not salvaged and isinstance(exc, ToolFailed)
+                    and "build.engine_evidence" in str(exc) and "waiting for CI" in str(exc)
+                    and _wait_for_ci(client, child, item_id, head)):
+                moved.add(item_id)
+                continue
             wave.failures.append(f"{child.branch}: move {item_id} to review failed ({exc})")
     return moved
 
@@ -3636,7 +3723,9 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
         # and a fresh spawn cuts from main, losing the work just salvaged. mcp/`up` pass
         # SPAWN_READS (includes release_item); until passes the planner client.
         _release_held_items(wave, child, client,
-                            skip=_exit_to_review(wave, child, tree, client))
+                            skip=_exit_to_review(
+                                wave, child, tree, client,
+                                salvaged=bool(reaped.salvage and reaped.salvage.committed)))
         # Measured AFTER the salvage, deliberately, exactly as `_reap_all` does: measuring
         # first would miss the work that was most at risk of being lost.
         try:

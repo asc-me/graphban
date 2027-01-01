@@ -178,7 +178,7 @@ def test_a_path_holding_two_binaries_lists_every_roster_harness(home, monkeypatc
     monkeypatch.setattr("gban.machine.probe",
                         lambda name: probed.append(name) or {"state": "available", "detail": ""})
     got = {h["name"]: h for h in machine._harnesses()}
-    assert len(got) == 8
+    assert len(got) == 9
     assert set(got) == {name for name, _binary, _offered in machine.HARNESSES}
     assert got["claude"]["installed"] is True and got["claude"]["version"] == "2.1.0"
     assert got["claude"]["state"] == "available" and got["claude"]["detail"] == ""
@@ -216,7 +216,7 @@ def test_a_path_with_no_harness_reports_each_one_not_installed(home, monkeypatch
     monkeypatch.setattr("gban.machine.shutil.which", lambda b: None)
     monkeypatch.setattr("gban.machine._gbfleet_version", lambda: "")
     got = machine._harnesses()
-    assert len(got) == 8
+    assert len(got) == 9
     assert all(h["installed"] is False and h["state"] == "not_installed" for h in got)
     body = machine.payload("graphban", [])
     assert [h["name"] for h in body["harnesses"]] == [h["name"] for h in got]
@@ -253,7 +253,7 @@ def test_a_binary_the_roster_does_not_name_is_not_reported(home, monkeypatch):
     monkeypatch.setattr("gban.machine._binary_version", lambda exe: "1")
     monkeypatch.setattr("gban.machine.probe", lambda name: {"state": "available", "detail": ""})
     names = [h["name"] for h in machine._harnesses()]
-    assert names.count("claude") == 1 and "made-up-agent" not in names and len(names) == 8
+    assert names.count("claude") == 1 and "made-up-agent" not in names and len(names) == 9
 
 
 def test_a_gbfleet_that_does_not_answer_is_not_reported_as_missing(home, monkeypatch):
@@ -264,7 +264,7 @@ def test_a_gbfleet_that_does_not_answer_is_not_reported_as_missing(home, monkeyp
     meta = machine.roster()
     assert meta["note"] == ("list from gban 0.8.45rc4 — gbfleet is installed but "
                             "`gbfleet harnesses --json` did not answer")
-    assert len(machine._harnesses()) == 8
+    assert len(machine._harnesses()) == 9
 
 
 def test_gbfleet_not_on_path_is_not_executed(monkeypatch):

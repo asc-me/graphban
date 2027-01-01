@@ -87,9 +87,9 @@ function StateBox({ box }: { box: Box }) {
       className={`flex items-start gap-3 rounded-[10px] border px-4 py-3 ${TONE[box.tone]}`}>
       <span className={box.running ? "" : "opacity-50"} data-testid="arbiter-bot" data-still={!box.running || reduced}>
         {box.running && !reduced ? (
-          <TriageBot hop bob><ThemedAgentFace size={28} vendor="anthropic" model="opus" /></TriageBot>
+          <TriageBot hop bob><ThemedAgentFace size={28} vendor="anthropic" model="opus" eyes /></TriageBot>
         ) : (
-          <ThemedAgentFace size={28} vendor="anthropic" model="opus" />
+          <ThemedAgentFace size={28} vendor="anthropic" model="opus" eyes />
         )}
       </span>
       <div className="min-w-0" aria-live="polite">

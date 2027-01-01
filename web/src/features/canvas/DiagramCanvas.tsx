@@ -52,6 +52,7 @@ import {
   DATA_CLASSES,
   LINK_AUTH,
   LINK_TRANSIT,
+  infraStoreBoxes,
   linkLabelOf,
   linkLabelText,
   readSecurityLabels,
@@ -511,6 +512,7 @@ export function DiagramCanvas({
   };
   const diagram = React.useMemo(() => readCanvasDiagram(source), [source]);
   const labels = React.useMemo(() => readSecurityLabels(source), [source]);
+  const infraStores = React.useMemo(() => infraStoreBoxes(source), [source]);
   const other = React.useMemo(
     () => (compareWith === undefined ? null : readCanvasDiagram(compareWith)),
     [compareWith],
@@ -1030,7 +1032,7 @@ export function DiagramCanvas({
             </label>
           ) : null}
           {editable && diagram.boxes[selected]
-            && (diagram.boxes[selected]!.shape === "cylinder" || labels.data[selected]) ? (
+            && (diagram.boxes[selected]!.shape === "cylinder" || labels.data[selected] || infraStores.has(selected)) ? (
             <fieldset data-testid="canvas-data-classes" className="mt-2 flex flex-wrap gap-2">
               <legend className="text-muted">Data classes</legend>
               {DATA_CLASSES.map((name) => {
@@ -1444,7 +1446,7 @@ export function DiagramCanvas({
                   data-lane={closedGroup && box.lane ? box.id : undefined}
                   data-boundary={closedGroup && labels.boundaries.has(box.id) ? "true" : undefined}
                   data-data-classes={
-                    box.kind === "box" && (labels.data[box.id] || shape === "cylinder")
+                    box.kind === "box" && (labels.data[box.id] || shape === "cylinder" || infraStores.has(box.id))
                       ? (labels.data[box.id] ?? []).join(",")
                       : undefined
                   }

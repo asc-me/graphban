@@ -320,7 +320,8 @@ def test_a_half_reworked_block_with_green_ci_is_not_moved_to_review_at_exit(
     child, _bare, _head, tree = pushed
     child.agent_id = "GRPH-A1"
     ledger.details = {**DESCRIBED, "claimed_by": "GRPH-A1"}
-    monkeypatch.setattr(propose_mod, "ci_green", lambda *a: True)
+    monkeypatch.setattr(propose_mod, "ci_rollup",
+                        lambda repo, branch: ("green", sup._branch_head(repo, branch), ""))
     _finish(tree.path, "P1", "P2", "P3")
     reopen(tree.path, ITEM, with_bounce(BLOCK, _bounced("Pieces: P2")))
     _finish(tree.path, *last)
@@ -333,7 +334,8 @@ def test_a_block_whose_parent_kept_a_piece_still_moves_to_review(
     child, _bare, _head, tree = pushed
     child.agent_id = "GRPH-A1"
     ledger.details = {**DESCRIBED, "claimed_by": "GRPH-A1"}
-    monkeypatch.setattr(propose_mod, "ci_green", lambda *a: True)
+    monkeypatch.setattr(propose_mod, "ci_rollup",
+                        lambda repo, branch: ("green", sup._branch_head(repo, branch), ""))
     meant = replace(BLOCK, pieces=tuple(replace(p, owner="subagent", check="test t.py")
                                         for p in BLOCK.pieces))
     pieces_mod.write(tree.path, ITEM, meant, (("cheap", "fake", "small", ""),))

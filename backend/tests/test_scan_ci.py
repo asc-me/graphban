@@ -849,3 +849,341 @@ def test_a_bare_body_mention_gets_no_scans_clean(repo, fakes, foreign_ledger, mo
     assert rc == 0
     assert [a["id"] for a in _receipts(calls)] == ["GRPH-1110"]
     assert "GRPH-1536: only mentioned in the PR body" in capsys.readouterr().out
+
+
+# ---- the small backend check (GRPH-3610, GRPH-P172 "Choose the affected tests") ---------
+
+_GIT = ("-c", "user.name=t", "-c", "user.email=t@t")
+_SVC = "backend/app/services/"
+_TESTS = "backend/tests/"
+
+
+def _git_repo(tmp_path):
+    """A small backend tree in a real git repository. Returns its first commit.
+
+    `central.py` is imported by 61 test files and `edge.py` by exactly 60.
+    """
+    def g(*a):
+        return subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True,
+                              text=True).stdout.strip()
+    files = {
+        "backend/app/__init__.py": "",
+        _SVC + "__init__.py": "",
+        _SVC + "items.py": "from app.services import util\n",
+        _SVC + "util.py": "X = 1\n",
+        _SVC + "orphan.py": "def _private(): return 1\n",
+        _SVC + "central.py": "C = 1\n",
+        _SVC + "edge.py": "E = 1\n",
+        _TESTS + "conftest.py": 'PROJECT_GUARD_FILES = frozenset({"test_guard.py"})\n',
+        _TESTS + "test_guard.py": "def test_g(): pass\n",
+        _TESTS + "test_items.py": "from app.services import items\n",
+        _TESTS + "test_util.py": "def test_u():\n    from app.services.util import X\n",
+        _TESTS + "test_migrate.py": "from alembic import command\n",
+        _TESTS + "test_other.py": "def test_o(): pass\n",
+    }
+    for i in range(61):
+        files[f"{_TESTS}test_c{i:02d}.py"] = "import app.services.central\n"
+    for i in range(60):
+        files[f"{_TESTS}test_e{i:02d}.py"] = "from app.services.edge import E\n"
+    for rel, text in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    g("init", "-q")
+    g(*_GIT, "add", "-A")
+    g(*_GIT, "commit", "-qm", "init")
+    return g("rev-parse", "HEAD")
+
+
+def _commit(repo, changes, message="change"):
+    """Commit `changes` (path -> text, or None to delete). Returns the new commit."""
+    def g(*a):
+        return subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True,
+                              text=True).stdout.strip()
+    for rel, text in changes.items():
+        p = repo / rel
+        if text is None:
+            p.unlink()
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+    g(*_GIT, "add", "-A")
+    g(*_GIT, "commit", "-qm", message)
+    return g("rev-parse", "HEAD")
+
+
+def _by_path(plan):
+    return {t["path"]: t for t in plan["tests"]}
+
+
+def test_a_change_to_one_service_selects_every_guard_and_its_direct_importers(tmp_path):
+    """Acceptance: every guard and the tests that directly import that service, on both
+    engines, with a reason for each."""
+    _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, [_SVC + "items.py"])
+    by = _by_path(plan)
+    assert set(by) == {_TESTS + "test_guard.py", _TESTS + "test_items.py"}
+    assert by[_TESTS + "test_items.py"]["reasons"] == [f"imports {_SVC}items.py directly"]
+    assert by[_TESTS + "test_guard.py"]["reasons"] == ["project-wide guard, always selected"]
+    assert plan["engines"] == ["sqlite", "postgres"]
+    assert all(t["engines"] == ["sqlite", "postgres"] and t["reasons"] for t in plan["tests"])
+    assert plan["reasons"] == [f"{t['path']}: {'; '.join(t['reasons'])}" for t in plan["tests"]]
+    assert plan["left_out"] == [] and plan["full_run_in_group"] == []
+
+
+def test_a_test_that_reaches_a_file_only_through_another_module_is_not_selected(tmp_path):
+    """Direct imports only: test_items imports items, which imports util."""
+    _git_repo(tmp_path)
+    by = _by_path(scan_ci.backend_plan(tmp_path, [_SVC + "util.py"]))
+    assert _TESTS + "test_util.py" in by          # a lazy import inside a function counts
+    assert _TESTS + "test_items.py" not in by
+
+
+def test_a_changed_test_file_is_selected_and_a_deleted_one_is_not(tmp_path):
+    _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, [_TESTS + "test_other.py", _TESTS + "test_gone.py"])
+    by = _by_path(plan)
+    assert by[_TESTS + "test_other.py"]["reasons"] == ["changed in this diff"]
+    assert _TESTS + "test_gone.py" not in by
+
+
+def test_a_file_more_than_60_tests_import_adds_none_and_is_named(tmp_path):
+    """Acceptance: a changed file that more than 60 test files import adds none of them,
+    and the list names it. Exactly 60 still adds all 60."""
+    _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, [_SVC + "central.py"])
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py"}
+    (left,) = plan["left_out"]
+    assert left["path"] == _SVC + "central.py" and left["importers"] == 61
+    assert "61 test files import" in left["reason"] and "more than 60" in left["reason"]
+
+    plan = scan_ci.backend_plan(tmp_path, [_SVC + "edge.py"])
+    assert plan["left_out"] == []
+    assert len([p for p in _by_path(plan) if "/test_e" in p]) == 60
+
+    # One central file does not keep another changed file's tests out.
+    plan = scan_ci.backend_plan(tmp_path, [_SVC + "central.py", _SVC + "items.py"])
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py", _TESTS + "test_items.py"}
+    assert [entry["path"] for entry in plan["left_out"]] == [_SVC + "central.py"]
+
+
+@pytest.mark.parametrize("path", ["backend/alembic/versions/0001_x.py", "backend/alembic.ini",
+                                  "backend/alembic/env.py"])
+def test_a_migration_adds_the_migration_tests(tmp_path, path):
+    _git_repo(tmp_path)
+    by = _by_path(scan_ci.backend_plan(tmp_path, [path]))
+    assert set(by) == {_TESTS + "test_guard.py", _TESTS + "test_migrate.py"}
+    assert by[_TESTS + "test_migrate.py"]["reasons"] == [f"migration test; the diff touches {path}"]
+    # Without a migration in the diff they are not there.
+    assert _TESTS + "test_migrate.py" not in _by_path(
+        scan_ci.backend_plan(tmp_path, [_SVC + "items.py"]))
+
+
+def test_a_migration_path_used_as_test_data_does_not_make_a_migration_test(tmp_path):
+    _git_repo(tmp_path)
+    (tmp_path / _TESTS / "test_touch.py").write_text(
+        'AREAS = ["backend/alembic/versions/0400_x.py"]\n')
+    (tmp_path / _TESTS / "test_reads.py").write_text(
+        'import pathlib\nM = pathlib.Path(__file__).parents[1] / "alembic" / "versions" / "0001_x.py"\n')
+    assert scan_ci.migration_tests(tmp_path) == [_TESTS + "test_migrate.py",
+                                                 _TESTS + "test_reads.py"]
+
+
+@pytest.mark.parametrize("path,kind", [
+    ("backend/pyproject.toml", "dependencies"),
+    ("backend/uv.lock", "dependencies"),
+    ("backend/tests/conftest.py", "shared test setup"),
+    ("backend/tests/sharding.py", "shared test setup"),
+    ("scripts/scan_ci.py", "selection"),
+    (".github/workflows/ci.yml", "ci workflow"),
+])
+def test_a_change_the_small_check_says_little_about_says_its_full_run_is_in_the_group(
+        tmp_path, path, kind):
+    """Acceptance: a dependency, shared test setup, selection or CI workflow change gets the
+    small check, and the list says that its full run is in the group."""
+    _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, [path])
+    assert plan["mode"] == "small"
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py"}      # the small check, no more
+    (entry,) = plan["full_run_in_group"]
+    assert entry["kind"] == kind and entry["path"] == path
+    assert entry["reason"] == (f"{kind}: the small check says little about a change to "
+                               f"{path}; its full run is in the group")
+
+
+def test_no_change_selects_the_full_suite(tmp_path):
+    """Every kind of change at once still leaves tests out."""
+    _git_repo(tmp_path)
+    everything = ["backend/alembic/versions/0001_x.py", "backend/pyproject.toml",
+                  "backend/uv.lock", "backend/tests/conftest.py", "scripts/scan_ci.py",
+                  ".github/workflows/ci.yml", _SVC + "brand_new.py", _SVC + "orphan.py",
+                  _SVC + "central.py", "docs/guide.md", "web/src/x.ts"]
+    plan = scan_ci.backend_plan(tmp_path, everything)
+    assert plan["mode"] == "small"
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py", _TESTS + "test_migrate.py"}
+    assert {g["kind"] for g in plan["full_run_in_group"]} == {
+        "dependencies", "shared test setup", "selection", "ci workflow"}
+    all_tests = list((tmp_path / _TESTS).glob("test_*.py"))
+    assert len(plan["tests"]) < len(all_tests)
+
+
+def test_every_project_wide_test_carries_the_guard_marker():
+    assert scan_ci.unmarked_guards(REPO) == []
+
+
+@pytest.mark.parametrize("diff", [
+    ["backend/tests/test_brand_new_routes.py"],     # a PR that adds a test file
+    ["scripts/scan_ci.py"],                         # a PR that changes the selection
+])
+def test_the_check_for_unmarked_guards_is_itself_in_every_plan(diff):
+    """`test_every_project_wide_test_carries_the_guard_marker` reads the list of every test
+    file, so this file is a project-wide guard. Without it in the list, a PR that adds an
+    unmarked guard, or breaks the selection, passes its small check and fails in the group.
+
+    Sabotage: take "test_scan_ci.py" out of `PROJECT_GUARD_FILES`.
+    """
+    assert "test_scan_ci.py" in scan_ci.guard_files(REPO)
+    by = _by_path(scan_ci.backend_plan(REPO, diff))
+    assert by[_TESTS + "test_scan_ci.py"]["reasons"] == ["project-wide guard, always selected"]
+
+
+def test_taking_this_file_off_the_guard_list_fails_the_check(tmp_path):
+    """The unmarked-guard check has no exemption for its own file."""
+    _git_repo(tmp_path)
+    (tmp_path / _TESTS / "test_scan_ci.py").write_text(
+        "def test_all():\n    for r in app.routes:\n        pass\n")
+    assert scan_ci.unmarked_guards(tmp_path) == ["test_scan_ci.py"]
+
+
+def test_a_new_route_listing_test_without_the_marker_fails_the_check(tmp_path):
+    _git_repo(tmp_path)
+    (tmp_path / "backend/tests/test_new_routes.py").write_text(
+        "def test_all():\n    for r in app.routes:\n        pass\n")
+    assert scan_ci.unmarked_guards(tmp_path) == ["test_new_routes.py"]
+
+
+@pytest.mark.parametrize("name,body", [
+    ("test_new_tools.py", "def test_all():\n    names = {t['name'] for t in TOOLS}\n"),
+    ("test_new_locks.py", "def test_lock():\n    open('backend/uv.lock').read()\n"),
+    ("test_new_docs.py", "def test_docs():\n    from pathlib import Path\n"
+                         "    for p in Path('docs').glob('*.md'):\n        p.read_text()\n"),
+    ("test_new_generated.py",
+     "def test_gen():\n    open('scripts/gen_playbooks.py').read()\n"),
+])
+def test_a_new_project_wide_test_of_each_kind_without_the_marker_fails(tmp_path, name, body):
+    _git_repo(tmp_path)
+    (tmp_path / "backend/tests" / name).write_text(body)
+    assert scan_ci.unmarked_guards(tmp_path) == [name]
+
+
+def test_committed_file_checks_are_on_the_guard_list():
+    marked = scan_ci.guard_files(REPO)
+    for name in ("test_playbooks.py", "test_subagent_fleet.py", "test_docs_completeness.py",
+                 "test_docs_sync.py", "test_tool_tiers.py", "test_refusals.py",
+                 "test_scan_ci.py"):
+        assert name in marked
+
+
+def test_removing_the_guard_rule_drops_guards_from_the_selection(tmp_path):
+    """Sabotage: drop the `for test in tree.guards` loop from `backend_plan`."""
+    _git_repo(tmp_path)
+    f = [_TESTS + "test_other.py"]
+    assert _TESTS + "test_guard.py" in _by_path(scan_ci.backend_plan(tmp_path, f))
+    (tmp_path / "backend/tests/conftest.py").write_text("PROJECT_GUARD_FILES = frozenset()\n")
+    assert set(_by_path(scan_ci.backend_plan(tmp_path, f))) == {_TESTS + "test_other.py"}
+
+
+def test_the_plan_for_this_repository_holds_every_guard_and_leaves_tests_out():
+    """The real tree: one service, then a migration."""
+    tree = scan_ci.BackendTree.read(REPO)
+    all_tests = {p.relative_to(REPO).as_posix() for p in (REPO / "backend/tests").glob("test_*.py")}
+    path = "backend/app/services/items.py"
+    plan = scan_ci.backend_plan(REPO, [path], tree=tree)
+    picked = set(_by_path(plan))
+    assert set(tree.guards) <= picked < all_tests
+    importers = tree.importers[path]
+    if len(importers) > scan_ci.MAX_DIRECT_IMPORTERS:
+        assert [entry["path"] for entry in plan["left_out"]] == [path]
+        assert picked == set(tree.guards)
+    else:
+        assert picked == set(tree.guards) | set(importers)
+    assert f"{_TESTS}test_migration_sweeps.py" in tree.migration_tests
+    migration = scan_ci.backend_plan(REPO, ["backend/alembic/versions/0001_x.py"], tree=tree)
+    assert set(tree.migration_tests) <= set(_by_path(migration)) < all_tests
+
+
+def test_backend_plan_prints_the_list_for_a_diff(tmp_path, capsys):
+    base = _git_repo(tmp_path)
+    head = _commit(tmp_path, {_SVC + "util.py": "X = 2\n", "backend/uv.lock": "pin\n"})
+    rc = scan_ci.main(["--backend-plan", "--repo", str(tmp_path), "--base", base, "--head", head])
+    plan = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py", _TESTS + "test_util.py"}
+    assert [g["kind"] for g in plan["full_run_in_group"]] == ["dependencies"]
+
+
+def test_backend_plan_without_a_diff_fails_and_prints_no_list(tmp_path, capsys):
+    """There is no full-suite plan to fall back to, so an unreadable diff is an error."""
+    _git_repo(tmp_path)
+    rc = scan_ci.main(["--backend-plan", "--repo", str(tmp_path), "--base", "0" * 40,
+                       "--head", "1" * 40])
+    out = capsys.readouterr()
+    assert rc == 1 and out.out == ""
+    assert "small backend check not computed" in out.err
+
+
+def test_a_scan_without_a_head_commit_is_refused(capsys):
+    """`--backend-history` needs no head, so `--head` is no longer required by the parser.
+    The scan itself still refuses to run without one."""
+    assert scan_ci.main(["--base", "0" * 40]) == 2
+    assert "--head is required to scan and attest" in capsys.readouterr().err
+
+
+def test_backend_history_replays_the_small_check_on_recent_commits(tmp_path, capsys):
+    _git_repo(tmp_path)
+    _commit(tmp_path, {_SVC + "central.py": "C = 2\n"})
+    _commit(tmp_path, {"backend/alembic/versions/0001_x.py": "x = 1\n",
+                       "backend/pyproject.toml": "[project]\n"})
+    _commit(tmp_path, {"web/src/x.ts": "export {}\n"})
+    _commit(tmp_path, {_SVC + "items.py": "from app.services import util  # again\n"})
+    summary = scan_ci.backend_history(tmp_path, limit=4)
+    assert summary["commits"] == 4 and summary["touched_backend"] == 3
+    assert summary["guards"] == 1 and summary["migration_tests"] == 1
+    assert [r["n_tests"] for r in summary["rows"]] == [2, 1, 2, 1]   # newest first
+    assert summary["median_selected"] == 2 and summary["max_selected"] == 2
+    assert summary["migrations"] == 1 and summary["full_run_in_group"] == 1
+    assert summary["full_run_in_group_kinds"] == {"dependencies": 1}
+    assert summary["left_out"] == 1
+    assert summary["left_out_files"] == {_SVC + "central.py": 1}
+
+    rc = scan_ci.main(["--backend-history", "--repo", str(tmp_path), "--history-limit", "4"])
+    printed = json.loads(capsys.readouterr().out)
+    assert rc == 0 and "rows" not in printed and printed["touched_backend"] == 3
+
+
+def test_nothing_records_stores_or_reads_a_test_map():
+    """Acceptance: nothing records, stores or reads a test map, and no workflow or dependency
+    added for it remains (GRPH-P172, owner decision of 2027-01-01)."""
+    workflows = REPO / ".github/workflows"
+    assert not (workflows / "backend-test-map.yml").exists()
+    for wf in sorted(workflows.glob("*.yml")):
+        text = wf.read_text(encoding="utf-8")
+        for gone in ("--cov=", "--cov-context", "backend-test-map", "--record-map",
+                     "--shard-map", "--map-due"):
+            assert gone not in text, f"{wf.name} still has {gone}"
+    pyproject = (REPO / "backend/pyproject.toml").read_text(encoding="utf-8")
+    assert "pytest-cov" not in pyproject and "tool.coverage" not in pyproject
+    assert '"coverage' not in pyproject
+    lock = (REPO / "backend/uv.lock").read_text(encoding="utf-8")
+    assert 'name = "pytest-cov"' not in lock and 'name = "coverage"' not in lock
+    for name in ("map_from_coverage", "write_shard_map", "combine_shards", "record_map",
+                 "map_due", "map_of_app_files", "test_path_from_context", "MAP_MAX_AGE_DAYS"):
+        assert not hasattr(scan_ci, name), name
+    source = (REPO / "scripts/scan_ci.py").read_text(encoding="utf-8")
+    for gone in ("test_map", "--test-map", "import coverage", "cov-context"):
+        assert gone not in source, gone
+    # The pure-test refusal has no exemption for a coverage data file any more.
+    conftest = (REPO / "backend/tests/conftest.py").read_text(encoding="utf-8")
+    assert "coverage.sqlitedb" not in conftest
+    with pytest.raises(SystemExit):
+        scan_ci.main(["--backend-plan", "--test-map", "map.json"])
