@@ -612,6 +612,8 @@ class ProjectOut(ORMModel):
     pattern: str = "none"
     visibility: str
     description: str
+    # GRPH-3504: `advise` or `enforce`; shown when a project is created.
+    review_key_rule: str = "advise"
     # A benchmark run created this project (GRPH-3513).
     is_benchmark: bool = False
     share_global_memory: bool
@@ -2490,6 +2492,11 @@ class OrgWatcherOptInWrite(BaseModel):
     """GRPH-2726: the org default every inheriting project resolves to."""
     model_config = {"extra": "forbid"}
     on: bool
+
+
+class ReviewKeyRuleWrite(BaseModel):
+    model_config = {"extra": "forbid"}
+    level: Literal["advise", "enforce"]
 
 
 class PublishToOrgWrite(BaseModel):

@@ -5810,6 +5810,16 @@ export type ContributionMethod = "own" | "fork" | "follow" | "shared";
 export type ContributionTargetState = "unknown" | "readable" | "unreadable";
 
 /** One repository's contribution setting, as `/projects/{id}/contributions` returns it. */
+/** GRPH-3504: the review-key level and the last days' counts of reviews by key. */
+export interface ReviewKeySetting {
+  level: "advise" | "enforce";
+  days: number;
+  same: number;
+  different: number;
+  not_recorded: number;
+  same_key_drains: { drain: string; reviews: number }[];
+}
+
 export interface ContributionSetting {
   repo: string;
   method: ContributionMethod;

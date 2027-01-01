@@ -173,8 +173,8 @@ def test_template_build_tasks_each_carry_a_literal_implementation():
     builds = [t for t in S.load(S.template_manifest()).tasks if t.kind == "build"]
     assert builds and all(t.literal for t in builds)
     for t in builds:
-        (mod,) = [p for p in t.touchpoints if p.startswith("pkg/")]
-        assert [p for p, _ in t.literal] == [mod]
+        mods = [p for p in t.touchpoints if p.startswith(("pkg/", "app/"))]
+        assert sorted(p for p, _ in t.literal) == sorted(mods)
 
 
 def test_validate_reports_the_pre_2643_slugify_brief(tmp_path):

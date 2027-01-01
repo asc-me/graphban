@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import re
 import subprocess
 import sys
@@ -14,8 +15,8 @@ from gbfleet.bench.suite import LEAF_FLOOR, TEMPLATE_ID, load, parse
 from gbfleet.bench.template import fixture
 from gbfleet.cli import main
 
-COVERED = {"A1", "C2", "F1", "F2"}
-NOT_COVERED = ["A2", "A4", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "H1", "H2", "H3", "H4",
+COVERED = {"A1", "A2", "C1", "C2", "F1", "F2"}
+NOT_COVERED = ["A4", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "H1", "H2", "H3", "H4",
                "C3", "E3", "F3"]
 
 
@@ -29,7 +30,7 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "1.1.0" and len(tpl.tasks) >= 16
+    assert tpl.version == "2.0.0" and len(tpl.tasks) >= 31
 
 
 def test_template_claims_only_covered_leaves_with_floor():
@@ -39,6 +40,8 @@ def test_template_claims_only_covered_leaves_with_floor():
     assert suite_mod.leaf_floor_problems(tpl) == []
     assert sum("F1" in t.capabilities and t.expect == "bounce" for t in tpl.tasks) >= 5
     assert sum("F2" in t.capabilities and t.expect == "sign_off" for t in tpl.tasks) >= 5
+    for leaf in ("A1", "A2", "C1"):
+        assert len(_V2_TASKS_BY_SKILL[leaf]) >= 5, leaf
 
 
 def test_bench_validate_template_every_task_discriminates(repo, capsys):
@@ -46,7 +49,7 @@ def test_bench_validate_template_every_task_discriminates(repo, capsys):
     out = capsys.readouterr().out
     assert rc == 0, out
     lines = [ln for ln in out.splitlines() if ln.strip()]
-    assert len(lines) == 16 and all(ln.endswith(": ok") for ln in lines)
+    assert len(lines) == 31 and all(ln.endswith(": ok") for ln in lines)
 
 
 def test_bench_validate_template_builds_its_own_fixture(capsys):
@@ -54,21 +57,21 @@ def test_bench_validate_template_builds_its_own_fixture(capsys):
     rc = main(["bench", "validate", str(suite_mod.template_manifest())])
     out = capsys.readouterr().out
     assert rc == 0, out
-    assert sum(ln.endswith(": ok") for ln in out.splitlines()) == 16
+    assert sum(ln.endswith(": ok") for ln in out.splitlines()) == 31
 
 
 def test_validate_refuses_leaf_with_fewer_than_five_tasks(repo, tmp_path, capsys):
     text = suite_mod.template_manifest().read_text(encoding="utf-8")
-    # Drop one build task: every build leaf now has 5... drop two to get 4.
+    # Drop two A2 tasks: that leaf falls from 5 to 3.
     blocks = text.split("[[task]]")
-    kept = [blocks[0]] + [b for b in blocks[1:] if 'id = "build-roman"' not in b
-                          and 'id = "build-word_count"' not in b]
+    kept = [blocks[0]] + [b for b in blocks[1:] if 'id = "build-add-initials"' not in b
+                          and 'id = "build-add-get-int"' not in b]
     short = tmp_path / "short.toml"
     short.write_text("[[task]]".join(kept), encoding="utf-8")
     assert suite_mod.leaf_floor_problems(parse(short.read_text(encoding="utf-8")))
     rc = main(["bench", "validate", str(short), "--repo", str(repo)])
     err = capsys.readouterr().err
-    assert rc == 1 and "A1" in err and str(LEAF_FLOOR) in err
+    assert rc == 1 and "A2" in err and str(LEAF_FLOOR) in err
 
 
 def test_content_hash_recorded_next_to_version():
@@ -101,7 +104,7 @@ def test_readme_lists_covered_and_not_covered():
     assert rest
     for leaf in COVERED:
         assert leaf in covered.split("## Leaves covered")[1]
-    for leaf in ("A2", "A4", "C3", "E3", "F3", "B1", "H1"):
+    for leaf in ("A4", "C3", "E3", "F3", "B1", "H1"):
         assert leaf in rest
 
 
@@ -152,7 +155,12 @@ UNDERSTATED = {
         "    t = ''.join(c for c in s if c not in string.punctuation).lower()\n    return t == t[::-1]\n",
 }
 
-_BUILD_TASKS = [t for t in load(suite_mod.template_manifest()).tasks if t.kind == "build"]
+_ALL_TASKS = load(suite_mod.template_manifest()).tasks
+#: The v1 build tasks: one stub module each, `mN-ref` references.
+_BUILD_TASKS = [t for t in _ALL_TASKS if t.kind == "build" and t.reference in {f"m{n}-ref" for n in range(1, 7)}]
+#: The v2 build tasks (GRPH-3698): tasks on the `app/` program, references in `fixture.V2`.
+_V2_TASKS = [t for t in _ALL_TASKS if t.reference in fixture.V2]
+_V2_TASKS_BY_SKILL = {leaf: [t for t in _V2_TASKS if t.capabilities == (leaf,)] for leaf in ("A1", "A2", "C1")}
 
 
 def _rule(task) -> str:
@@ -205,3 +213,55 @@ def test_understated_briefs_fail_held_out_tests(rule, repo, tmp_path):
     assert _rule(task) != rule
     ok, _ = _held_out_passes(repo, task, UNDERSTATED[rule], tmp_path)
     assert not ok
+
+
+def _changed(repo: Path, task) -> tuple[list[str], list[str]]:
+    """(non-test, test) files the task's reference changes against its base."""
+    names = subprocess.run(["git", "-C", str(repo), "diff", "--name-only", task.base_sha, task.reference],
+                           capture_output=True, text=True, check=True).stdout.split()
+    return [n for n in names if not n.startswith("tests/")], [n for n in names if n.startswith("tests/")]
+
+
+def test_v2_tasks_claim_one_skill_each_and_cover_three_skills():
+    assert len(_V2_TASKS) == len(fixture.V2) == 15
+    assert all(len(t.capabilities) == 1 for t in _V2_TASKS)
+    assert {c: len(ts) for c, ts in _V2_TASKS_BY_SKILL.items()} == {"A1": 5, "A2": 5, "C1": 5}
+
+
+@pytest.mark.parametrize("task", _V2_TASKS, ids=lambda t: t.id)
+def test_v2_task_size_matches_files_its_reference_changes(task, repo):
+    source, tests = _changed(repo, task)
+    assert len(tests) == 1 and list(task.check.tests) == tests
+    assert sorted(task.touchpoints) == sorted(source + tests), "touchpoints name every file the reference changes"
+    band = "S" if len(source) == 1 else "M" if len(source) <= 4 else "L"
+    assert task.size_band == band, f"{task.id}: {len(source)} source files is band {band}"
+    assert sorted(p for p, _ in task.literal) == sorted(source)
+
+
+def test_v2_tasks_span_all_three_sizes_and_one_is_large(repo):
+    for leaf, tasks in _V2_TASKS_BY_SKILL.items():
+        assert {t.size_band for t in tasks} == {"S", "M", "L"}, leaf
+    large = [t for t in _V2_TASKS if t.size_band == "L"]
+    assert large and all(len(_changed(repo, t)[0]) >= 5 for t in large)
+
+
+@pytest.mark.parametrize("task", _V2_TASKS, ids=lambda t: t.id)
+def test_v2_brief_description_names_every_touchpoint_test_path(task):
+    """A v2 brief that names a different test file than its touchpoints measures which line the child believed."""
+    tests = [p for p in task.touchpoints if p.startswith("tests/")]
+    assert tests, f"{task.id}: no tests/ path in touchpoints"
+    missing = [p for p in tests if p not in task.description]
+    assert not missing, f"{task.id}: description does not name {missing}"
+    named = re.findall(r"tests/[\w./-]+\.py", task.description)
+    extra = [p for p in named if p not in tests]
+    assert not extra, f"{task.id}: description names {extra}, not in touchpoints"
+
+
+@pytest.mark.parametrize("task", _V2_TASKS, ids=lambda t: t.id)
+def test_v2_task_is_red_at_base_and_green_at_reference_and_literal(task, repo, capsys):
+    """Run the same three checks `bench validate` does, for this one task."""
+    from gbfleet.bench import validate as validate_mod
+    suite = load(suite_mod.template_manifest())
+    one = dataclasses.replace(suite, tasks=(task,))
+    (verdict,) = [v for v in validate_mod.validate(one, repo) if v.task == task.id]
+    assert verdict.status == "ok", verdict.line()
