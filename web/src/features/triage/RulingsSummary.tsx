@@ -89,13 +89,13 @@ export function RulingsSummary({ projectId }: { projectId: string }) {
   const [open, setOpen] = useState(false);
   const q = useRulingsSummary(projectId, open);
   return (
-    <div className="border-b border-line px-6 py-2" data-testid="rulings-summary">
+    <div className="mt-2" data-testid="rulings-summary">
       <button
         type="button"
         aria-expanded={open}
         aria-controls="rulings-summary-panel"
         onClick={() => setOpen((v) => !v)}
-        className="h-7 rounded-[6px] border border-control bg-surface-2 px-2 text-[12px] text-fg-2 hover:text-fg"
+        className="h-7 rounded-[6px] border border-control bg-surface-2 px-2 text-[13px] text-fg-2 hover:text-fg"
       >
         Agreement numbers {open ? "▾" : "▸"}
       </button>
@@ -109,7 +109,7 @@ export function RulingsSummary({ projectId }: { projectId: string }) {
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-small text-fg-2">
                   <caption className="sr-only">What the person did with the arbiter's recommendations, by kind of question</caption>
-                  <thead className="text-meta text-faint-2">
+                  <thead className="text-[11.5px] text-faint-2">
                     <tr>
                       <th scope="col" className="pb-1 pr-3 font-normal">Kind</th>
                       <th scope="col" className="pb-1 pr-3 font-normal">Recommended</th>
@@ -129,7 +129,7 @@ export function RulingsSummary({ projectId }: { projectId: string }) {
                   </tbody>
                 </table>
               </div>
-              <p className="mt-2 text-meta text-faint-2">
+              <p className="mt-2 text-[11.5px] text-faint-2">
                 Agreement is accepted out of accepted and answered differently; answers an agent passed on from a
                 session are in neither. Answered first: the person answered before the recommendation was shown.
                 Standards searched: the arbiter looked up industry standards for that recommendation.

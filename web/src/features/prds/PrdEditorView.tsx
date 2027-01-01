@@ -26,6 +26,7 @@ import { GrillPanel } from "./GrillPanel";
 import { PRD_SETTABLE_STATUSES, PRD_STATUS_META, prdStatusMeta } from "./meta";
 import { ApprovalEval } from "./ApprovalEval";
 import { ApprovedIsEarned, GrillProgress } from "./GrillProgress";
+import { useScrollTogether, useScrollTogetherSetting } from "./useScrollTogether";
 import { PrdRequestsPanel } from "./PrdRequests";
 import { useCanWriteProject } from "./SpecReaderView";
 import { AcceptancePanel } from "./AcceptancePanel";
@@ -86,6 +87,13 @@ export function PrdEditorView({ prd, body, setBody, closed }: PrdEditorProps) {
   const { data: projectItems = [] } = useItems(prd.project_id);
   const [diffVersion, setDiffVersion] = React.useState<PrdVersion | null>(null);
   const [aiBusy, setAiBusy] = React.useState<string | null>(null);
+  // Scrolling the source and the preview together (GRPH-3685). One pane shows at a time on a
+  // phone, so it does nothing there.
+  const [scrollTogether, setScrollTogether] = useScrollTogetherSetting();
+  const sourceRef = React.useRef<HTMLTextAreaElement>(null);
+  const viewRef = React.useRef<HTMLDivElement>(null);
+  const wide = typeof window === "undefined" || !window.matchMedia || window.matchMedia("(min-width: 768px)").matches;
+  useScrollTogether(scrollTogether && rightTab === "preview" && wide, sourceRef, viewRef, body);
 
   const diagramLocked = prd.status === "approved" ? { prdId: id } : undefined;
   // The parser that guards the lock also says whether there is a diagram to talk about.
@@ -111,18 +119,27 @@ export function PrdEditorView({ prd, body, setBody, closed }: PrdEditorProps) {
       {/* Toolbar */}
       <div className="flex flex-none items-center gap-2 border-b border-line px-5 py-2 max-md:flex-wrap">
         <span className="mr-1 font-mono text-[10px] uppercase tracking-wide text-faint">AI</span>
-        {AI_COMMANDS.map((c) => (
-          <button
-            key={c.key}
-            onClick={() => runAi(c.key)}
-            disabled={closed || !!aiBusy}
-            title={closed ? "A closed PRD takes no edits" : undefined}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-purple/20 bg-purple/10 px-2.5 py-1 text-[11.5px] text-purple-2 transition-colors hover:border-purple/40 disabled:opacity-50"
-          >
-            <span aria-hidden>✦</span>
-            {aiBusy === c.key ? "…" : c.label}
-          </button>
-        ))}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              disabled={closed}
+              title={closed ? "A closed PRD takes no edits" : "Expand, Generate risks or Summarize: the result is added to the text and is not saved"}
+              data-testid="prd-assist"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-purple/20 bg-purple/10 px-2.5 py-1 text-[11.5px] text-purple-2 transition-colors hover:border-purple/40 disabled:opacity-50"
+            >
+              <span aria-hidden>✦</span>
+              {aiBusy ? `${AI_COMMANDS.find((c) => c.key === aiBusy)?.label ?? "Assist"}…` : "Assist"}
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start">
+            {AI_COMMANDS.map((c) => (
+              <DropdownMenuItem key={c.key} disabled={!!aiBusy} onSelect={() => runAi(c.key)} data-testid={`prd-assist-${c.key}`}>
+                {aiBusy === c.key ? `${c.label}…` : c.label}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
         <button
           onClick={() => showTab("grill")}
           data-testid="prd-grill"
@@ -135,6 +152,21 @@ export function PrdEditorView({ prd, body, setBody, closed }: PrdEditorProps) {
         </button>
         <div className="ml-auto flex items-center gap-2 max-md:ml-0 max-md:w-full max-md:flex-col max-md:items-start">
           <LinkedButton itemCount={linkedIds.length} requestCount={linkedReqs.length} requestVotes={linkedReqs.reduce((n, r) => n + r.votes, 0)} onClick={() => showTab("requests")} />
+          {rightTab === "preview" && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={scrollTogether}
+              onClick={() => setScrollTogether(!scrollTogether)}
+              data-testid="prd-scroll-together"
+              className="inline-flex items-center gap-1.5 text-[11.5px] text-muted max-md:hidden"
+            >
+              <span className={cn("relative h-3.5 w-6 rounded-full transition-colors", scrollTogether ? "bg-accent" : "bg-surface-4")} aria-hidden>
+                <span className={cn("absolute top-0.5 size-2.5 rounded-full bg-bg transition-all", scrollTogether ? "left-3" : "left-0.5")} />
+              </span>
+              Scroll together
+            </button>
+          )}
           <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-surface-2 p-0.5 max-md:w-full max-md:overflow-x-auto" data-testid="prd-editor-tabs">
             <TabBtn id="preview" active={rightTab === "preview"} onClick={() => showTab("preview")} label="Preview" />
             <TabBtn id="requests" active={rightTab === "requests"} onClick={() => showTab("requests")} label="Linked" />
@@ -162,6 +194,7 @@ export function PrdEditorView({ prd, body, setBody, closed }: PrdEditorProps) {
         <textarea
           value={body}
           readOnly={closed}
+          ref={sourceRef}
           aria-label="PRD source"
           data-testid="prd-source"
           onChange={(e) => {
@@ -176,7 +209,7 @@ export function PrdEditorView({ prd, body, setBody, closed }: PrdEditorProps) {
           )}
         />
         </div>
-        <div className={cn("min-h-0 overflow-y-auto p-5", phonePane !== "view" && "max-md:hidden")} data-testid="prd-view-pane">
+        <div ref={viewRef} className={cn("min-h-0 overflow-y-auto p-5", phonePane !== "view" && "max-md:hidden")} data-testid="prd-view-pane">
           {rightTab === "preview" ? (
             <Markdown source={body} onChange={closed ? undefined : setBody} diagramLocked={diagramLocked} />
           ) : rightTab === "requests" ? (
