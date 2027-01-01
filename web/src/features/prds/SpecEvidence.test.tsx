@@ -311,6 +311,60 @@ describe("Evidence tab", () => {
     expect(screen.getByTestId("check-rules").textContent).toMatch(/Done when/);
   });
 
+  it("a failing check that is not a rule check clears when the check passes, not by being set to enforce", () => {
+    const ev = clear();
+    ev.rules = { rules: [
+      { spec: "arch", rule: "Secrets", check: "scan secrets", level: "report", status: "failing", reason: "the scan has findings" },
+    ], counts: { rules: 1, passing: 0, failing: 1, stale: 0, unchecked: 0 } };
+    render(<SpecEvidenceView ev={ev} canEdit />);
+    const text = screen.getByTestId("check-rules").textContent!;
+    expect(text).toMatch(/passes/);
+    expect(text).not.toContain("set to enforce");
+    expect(text).not.toContain("up to date");
+    expect(text).not.toContain("has a check");
+  });
+
+  it("a failing rule check says it clears when the rule is set to enforce", () => {
+    const ev = clear();
+    ev.rules = { rules: [
+      { spec: "arch", rule: "Review once", check: "rule r", level: "observe", status: "failing", reason: "at observe, not enforced" },
+    ], counts: { rules: 1, passing: 0, failing: 1, stale: 0, unchecked: 0 } };
+    render(<SpecEvidenceView ev={ev} canEdit />);
+    const text = screen.getByTestId("check-rules").textContent!;
+    expect(text).toContain("set to enforce");
+    expect(text).not.toMatch(/passes/);
+  });
+
+  it("names only the kinds of open check that are present", () => {
+    const single = (rule: { check: string | null; status: "failing" | "stale" | "unchecked" }, present: RegExp, absent: RegExp[]) => {
+      const ev = clear();
+      ev.rules = { rules: [
+        { spec: "arch", rule: "One", check: rule.check, level: "report", status: rule.status, reason: "" },
+      ], counts: { rules: 1, passing: 0, failing: rule.status === "failing" ? 1 : 0, stale: rule.status === "stale" ? 1 : 0, unchecked: rule.status === "unchecked" ? 1 : 0 } };
+      const { unmount } = render(<SpecEvidenceView ev={ev} canEdit />);
+      const text = screen.getByTestId("check-rules").textContent!;
+      expect(text).toMatch(present);
+      for (const re of absent) expect(text).not.toMatch(re);
+      unmount();
+    };
+    single({ check: "scan secrets", status: "failing" }, /passes/, [/set to enforce/, /up to date/, /has a check/]);
+    single({ check: "rule r", status: "failing" }, /set to enforce/, [/passes/, /up to date/, /has a check/]);
+    single({ check: "scan secrets", status: "stale" }, /up to date/, [/set to enforce/, /passes/, /has a check/]);
+    single({ check: null, status: "unchecked" }, /has a check, or is left as a statement/, [/set to enforce/, /passes/, /up to date/]);
+
+    const ev = clear();
+    ev.rules = { rules: [
+      { spec: "arch", rule: "Secrets", check: "scan secrets", level: "report", status: "failing", reason: "" },
+      { spec: "arch", rule: "Backups", check: null, level: "report", status: "unchecked", reason: "" },
+    ], counts: { rules: 2, passing: 0, failing: 1, stale: 0, unchecked: 1 } };
+    render(<SpecEvidenceView ev={ev} canEdit />);
+    const text = screen.getByTestId("check-rules").textContent!;
+    expect(text).toMatch(/passes/);
+    expect(text).toContain("has a check, or is left as a statement");
+    expect(text).not.toContain("set to enforce");
+    expect(text).not.toContain("up to date");
+  });
+
   it("the enforced key names this spec's rules, and says No rules when there are none", () => {
     const empty = render(<SpecEvidenceView ev={clear()} canEdit />);
     expect(screen.getByTestId("key-enforce").textContent).toBe("No rules");

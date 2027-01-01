@@ -800,7 +800,7 @@ class ContributionWrite(BaseModel):
     method: str = "own"
     target_repo: str | None = None
     target_branch: str | None = None
-    auto_merge: bool = False
+    auto_merge: bool | None = None
     never_sent_paths: list[str] | None = None
 
 

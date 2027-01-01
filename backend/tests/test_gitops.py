@@ -1677,3 +1677,18 @@ def test_github_repo_does_not_write_already(client, auth):
     assert not (remote.get("evidence") or [])
     assert gitops_svc.ALREADY_TAG in remote["tags"]
     assert remote["status"] == "blocked"
+
+
+def test_get_context_reports_the_project_test_command_for_a_no_ci_repo(client, auth):
+    """GRPH-3562: the target-moved watcher reads the stored no-CI test command here."""
+    key = _mcp_key(client, auth)
+    assert _ctx(client, key)["test_command"] is None
+    r = client.put("/api/projects/core/no-ci",
+                   json={"test_command": "pytest -q", "reason": "no workflows"},
+                   headers=auth)
+    assert r.status_code == 200, r.text
+    assert _ctx(client, key)["test_command"] == "pytest -q"
+    r = client.put("/api/projects/core/no-ci",
+                   json={"test_command": None, "reason": "CI is back"}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert _ctx(client, key)["test_command"] is None
