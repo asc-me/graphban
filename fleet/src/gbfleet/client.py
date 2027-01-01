@@ -1782,15 +1782,22 @@ class Graphban:
         return parsed
 
     def post_target_report(self, *, repo: str, target_repo: str, readable: bool,
-                           checked_at: str, project_id: str = "", timeout: float = 10.0) -> dict:
-        """Report whether the local GitHub login could read `target_repo` and when
-        (GRPH-3556, P170). The body names that target and carries no login. Raises
-        ObservationRefused when it did not land."""
+                           checked_at: str, can_open_pr: bool | None = None,
+                           branches: list[dict] | None = None,
+                           project_id: str = "", timeout: float = 10.0) -> dict:
+        """Report what the local GitHub login read of `target_repo` and when
+        (GRPH-3556, GRPH-3717, P170). The body names the target, its readability, the
+        optional PR answer and branch counts, never the login or GitHub's reply text.
+        Raises ObservationRefused when it did not land."""
         project = project_id or self.project_id
         path = CONTRIBUTION_TARGET_REPORT_PATH.format(project=project)
-        got = self._post(path, {"repo": repo, "target_repo": target_repo,
-                                "readable": bool(readable), "checked_at": checked_at},
-                         timeout=timeout, strict=True)
+        payload = {"repo": repo, "target_repo": target_repo,
+                   "readable": bool(readable), "checked_at": checked_at}
+        if can_open_pr is not None:
+            payload["can_open_pr"] = bool(can_open_pr)
+        if branches is not None:
+            payload["branches"] = branches
+        got = self._post(path, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{path}: empty reply")
         return got

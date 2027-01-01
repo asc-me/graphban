@@ -2335,15 +2335,15 @@ def open_cycle(gate: Callable[[], str], log: Callable[[str], None] = print) -> N
 
 
 def report_target_reads(client: Graphban, *, repo: Path | str,
-                        project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
+                        project_id: str = "", directory: Path | str | None = None,
+                        log: Callable[[str], None] = print) -> dict | None:
     """Read this checkout's contribution target with the local GitHub login and report it
     to the server with the time (GRPH-3556, P170).
 
-    The request names the target `read_target` was given, plus readable/unreadable and the
-    time; the login stays on this machine. Only `fork`, `follow` and `shared` settings are
-    tracked: an `own` repository with a target kept on its row reports nothing and is never
-    fetched. A repository with no target reports nothing.
-    Returns the saved contribution setting, or None when there was nothing to report.
+    Only fork, follow and shared settings with a target are tracked. The report includes
+    readability, the PR answer and branch counts when known. The login and GitHub reply
+    stay local. Watchers share the branch counts cache across events and sources.
+    Returns the saved setting, or None when there was nothing to report.
     """
     origin = upstream_sync.local_origin(repo)
     if not origin:
@@ -2365,16 +2365,25 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     target = setting.get("target_repo")
     if not target:
         return None
-    reading = upstream_sync.read_target(target, repo_path=repo)
-    return _post_target_read(client, project, setting, reading, log)
+    reading = upstream_sync.read_target(target, repo_path=repo, include_metadata=True)
+    return _post_target_read(client, project, setting, reading, log,
+                             repo=repo, directory=directory)
 
 
 def _post_target_read(client: Graphban, project: str, setting: dict,
-                      reading: upstream_sync.TargetReading, log: Callable[[str], None]) -> dict:
+                      reading: upstream_sync.TargetReading, log: Callable[[str], None], *,
+                      repo: Path | str, directory: Path | str | None) -> dict:
     target = setting["target_repo"]
+    can_open_pr = None
+    branches = None
+    if reading.readable:
+        can_open_pr, branches = upstream_sync.target_capabilities(
+            target, repo_path=repo, repo=setting["repo"], directory=directory,
+            metadata=reading.metadata)
     saved = client.post_target_report(
         project_id=project, repo=setting["repo"], target_repo=target,
         readable=reading.readable, checked_at=reading.checked_at,
+        can_open_pr=can_open_pr, branches=branches,
     )
     state = saved.get("target_state") or ("readable" if reading.readable else "unreadable")
     log(f"watcher: target {target} for {setting['repo']} is {state} "
@@ -2384,18 +2393,21 @@ def _post_target_read(client: Graphban, project: str, setting: dict,
 
 def target_report_cycle(client: Graphban, *, repo: Path | str,
                         directory: Path | str | None = None, event: str = PRD_APPROVED,
+                        counts_directory: Path | str | None = None,
                         project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
     """Report readability. For `--on target-moved`, report only the reads taken during
     the throttled noticing pass (GRPH-3561). A failed report does not prevent a look."""
     if event != TARGET_MOVED:
-        return report_target_reads(client, repo=repo, project_id=project_id, log=log)
+        return report_target_reads(client, repo=repo, project_id=project_id,
+                                   directory=counts_directory, log=log)
 
     saved = None
 
     def report(project: str, setting: dict, reading: upstream_sync.TargetReading) -> None:
         nonlocal saved
         try:
-            saved = _post_target_read(client, project, setting, reading, log)
+            saved = _post_target_read(client, project, setting, reading, log,
+                                      repo=repo, directory=counts_directory)
         except Exception as exc:  # noqa: BLE001 — the noticing pass still runs
             log(f"watcher: its target read did not report ({exc})")
 
