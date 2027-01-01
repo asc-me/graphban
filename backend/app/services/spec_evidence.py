@@ -495,3 +495,66 @@ def match(db: Session, project_id: str) -> dict:
             "exceptions": len(off_map) + len(excepted),
         },
     }
+
+
+# GRPH-3461 (GRPH-P160 S4): security labels on the live architecture diagrams.
+_PLAIN = {"http", "ws", "ftp", "telnet"}
+
+
+def _inside(d, box: str) -> set[str]:
+    """The boundary groups a box sits in, through nested groups."""
+    out: set[str] = set()
+    g = d.boxes[box].group if box in d.boxes else None
+    seen: set[str] = set()
+    while g is not None and g not in seen:
+        seen.add(g)
+        if g in d.boundaries:
+            out.add(g)
+        g = d.groups[g].parent if g in d.groups else None
+    return out
+
+
+def labels(db: Session, project_id: str) -> dict:
+    """Boundary crossings and stores on the live architecture diagrams, and how many are
+    labelled (GRPH-3461). A crossing is labelled when it has both `auth` and `transit`
+    (`none` is an answer). `transit=tls` on a connection the Stack map records as plain
+    HTTP is contradicted; with no protocol in the map there is nothing to compare.
+    Reports only."""
+    diagrams, unreadable = _architecture_diagrams(db, project_id)
+    state, nodes, edges = _app_map(db, project_id)
+    crossings, stores = [], []
+    for slug, _block, d in diagrams:
+        for c in d.connections:
+            if not _inside(d, c.source) ^ _inside(d, c.target):
+                continue
+            lab = d.links.get((c.source, c.target)) or d.links.get((c.target, c.source)) or {}
+            labelled = "auth" in lab and "transit" in lab
+            contradicted = False
+            if lab.get("transit") == "tls" and state == MEASURED:
+                a = resolve_stack_id(d.stack_links.get(c.source, ""), nodes) if c.source in d.stack_links else None
+                b = resolve_stack_id(d.stack_links.get(c.target, ""), nodes) if c.target in d.stack_links else None
+                e = edges.get(frozenset((a, b))) if a and b else None
+                proto = (e or {}).get("protocol", "").strip().lower()
+                contradicted = proto in _PLAIN
+            crossings.append({"connection": f"{slug}:{c.source} > {c.target}",
+                              "labelled": labelled, "contradicted": contradicted})
+        for bid in d.boxes:
+            is_store = bid in d.data or bid in d.db_boxes
+            if not is_store and bid in d.stack_links:
+                nid = resolve_stack_id(d.stack_links[bid], nodes)
+                is_store = bool(nid and (nodes.get(nid) or {}).get("kind") == "infra")
+            if is_store:
+                stores.append({"box": f"{slug}:{bid}", "classes": d.data.get(bid, []),
+                               "labelled": bid in d.data})
+    return {
+        "status": INCOMPLETE if unreadable else MEASURED,
+        "crossings": crossings, "stores": stores,
+        "counts": {
+            "crossings": len(crossings),
+            "crossings_labelled": sum(c["labelled"] for c in crossings),
+            "crossings_unlabelled": sum(not c["labelled"] for c in crossings),
+            "crossings_contradicted": sum(c["contradicted"] for c in crossings),
+            "stores": len(stores),
+            "stores_labelled": sum(s["labelled"] for s in stores),
+        },
+    }

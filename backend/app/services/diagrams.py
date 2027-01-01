@@ -137,7 +137,11 @@ _SEQ_END = re.compile(r"^end\b")
 _STACK_LINE = re.compile(rf"^stack\s+({_NAME})\s*:\s*(\S+)\s*$")
 _OFFMAP_LINE = re.compile(rf'^off-map\s+({_NAME})\s*:\s*"([^"]*)"\s*$')
 _UNDRAWN_LINE = re.compile(r'^undrawn\s+(\S+?)\s*:\s*"([^"]*)"\s*$')
-_KEYWORD = re.compile(r"^(?:flow|base|group|lane|type|stack|off-map|undrawn)\b|^\d+\.")
+_DB_SHAPE = re.compile(rf"(?<![\w-])({_NAME})\s*\[\(")
+_BOUNDARY_LINE = re.compile(rf"^boundary\s+({_NAME})\s*$")
+_DATA_LINE = re.compile(rf"^data\s+({_NAME})\s*:\s*(\S.*)$")
+_LINKLABEL_LINE = re.compile(rf"^link\s+({_NAME})\s*>\s*({_NAME})\s*:\s*(\S.*)$")
+_KEYWORD = re.compile(r"^(?:flow|base|group|lane|type|stack|off-map|undrawn|boundary|data|link)\b|^\d+\.")
 _STATE_END = rf"(\[\*\]|{_NAME})(?::::{_NAME})?"
 _STATE_EDGE = re.compile(rf"^{_STATE_END}\s*-->\s*{_STATE_END}\s*(?::.*)?$")
 _STATE_ALIAS = re.compile(rf'^state\s+"[^"]*"\s+as\s+({_NAME})\s*\{{?$')
@@ -221,6 +225,16 @@ class DiagramText:
     stack_links: dict[str, str] = field(default_factory=dict)
     off_map: dict[str, str] = field(default_factory=dict)
     undrawn: dict[str, str] = field(default_factory=dict)
+    # GRPH-3461: `%% boundary <group>` marks a group as a trust boundary;
+    # `%% data <box>: <class>, ...` says what a store holds;
+    # `%% link <a> > <b>: auth=<x>, transit=<y>` labels a connection.
+    boundaries: dict[str, int] = field(default_factory=dict)
+    data: dict[str, list[str]] = field(default_factory=dict)
+    data_lines: dict[str, int] = field(default_factory=dict)
+    # Boxes drawn with the database shape, `id[(label)]`.
+    db_boxes: set[str] = field(default_factory=set)
+    links: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
+    link_lines: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def problem(self, line: int, reason: str) -> None:
         self.problems.append({"line": line, "reason": reason})
@@ -582,6 +596,8 @@ def read_diagram(inner: str) -> DiagramText:
             if text == cur.until:
                 cur.until = None
             continue
+        if family == "flowchart":
+            d.db_boxes.update(m.group(1) for m in _DB_SHAPE.finditer(text))
         spans = read_line(d, cur, text, lineno)
         if spans is None:
             d.unread.append(lineno)
@@ -663,6 +679,8 @@ def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]],
             else:
                 d.undrawn[m.group(1)] = m.group(2).strip()
             continue
+        if _read_security(d, lineno, text):
+            continue
         m = _GROUP_LINE.match(text)
         if m:
             word = m.group(1)
@@ -696,6 +714,17 @@ def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]],
             elif member in d.boxes and d.boxes[member].group is None:
                 d.boxes[member].group = group.id
     if d.names_known:
+        for gid, line in d.boundaries.items():
+            if gid not in d.groups:
+                d.problem(line, f'boundary "{gid}" is not a group in this diagram')
+        for box, line in d.data_lines.items():
+            if box not in d.boxes:
+                d.problem(line, f'"{box}" is not a box in this diagram')
+        for (a, b), line in d.link_lines.items():
+            if a not in d.boxes or b not in d.boxes:
+                d.problem(line, f'link "{a} > {b}" names a box that is not in this diagram')
+            elif not any({c.source, c.target} == {a, b} for c in d.connections):
+                d.problem(line, f'link "{a} > {b}" is not a connection in this diagram')
         for box in [*d.stack_links, *d.off_map]:
             if box not in d.boxes:
                 d.problem(_link_line(comments, box), f'"{box}" is not a box in this diagram')
@@ -715,6 +744,73 @@ def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]],
             if (step.source, step.target) not in linked and (step.target, step.source) not in linked:
                 d.problem(step.line, f'step {step.number} goes from "{step.source}" to "{step.target}", '
                                      "which are not connected")
+
+
+DATA_CLASSES = ("public", "internal", "personal", "credentials", "payment")
+LINK_AUTH = ("none", "session", "token", "key", "mtls", "sso")
+LINK_TRANSIT = ("tls", "ssh", "local", "none")
+
+
+def _read_security(d: DiagramText, lineno: int, text: str) -> bool:
+    """Read a `boundary`, `data` or `link` line (GRPH-3461). True when the line was one of
+    them, good or bad; a bad one is a problem and never refuses a save."""
+    m = _BOUNDARY_LINE.match(text)
+    if m:
+        if m.group(1) in d.boundaries:
+            d.problem(lineno, f'"{m.group(1)}" is already marked a boundary')
+        else:
+            d.boundaries[m.group(1)] = lineno
+        return True
+    if re.match(r"^boundary\b", text):
+        d.problem(lineno, f"could not read the line: %% {text}")
+        return True
+    m = _DATA_LINE.match(text)
+    if m:
+        box = m.group(1)
+        classes = [c.strip() for c in m.group(2).split(",")]
+        bad = [c for c in classes if c not in DATA_CLASSES]
+        if bad:
+            d.problem(lineno, f'unknown data class "{bad[0]}" (use {", ".join(DATA_CLASSES)})')
+        elif box in d.data:
+            d.problem(lineno, f'"{box}" already has a data line')
+        else:
+            d.data[box] = classes
+            d.data_lines[box] = lineno
+        return True
+    if re.match(r"^data\b", text):
+        d.problem(lineno, f"could not read the line: %% {text}")
+        return True
+    m = _LINKLABEL_LINE.match(text)
+    if m:
+        a, b = m.group(1), m.group(2)
+        got: dict[str, str] = {}
+        err = None
+        for pair in (x.strip() for x in m.group(3).split(",")):
+            k, eq, v = pair.partition("=")
+            k, v = k.strip(), v.strip()
+            allowed = {"auth": LINK_AUTH, "transit": LINK_TRANSIT}.get(k)
+            if not eq or allowed is None:
+                err = f'could not read "{pair}" (use auth=... and transit=...)'
+            elif v not in allowed:
+                err = f'{k}={v} is not one of {", ".join(allowed)}'
+            elif k in got:
+                err = f"{k} is given twice"
+            else:
+                got[k] = v
+            if err:
+                break
+        if err:
+            d.problem(lineno, err)
+        elif (a, b) in d.links:
+            d.problem(lineno, f'"{a} > {b}" already has a link line')
+        else:
+            d.links[(a, b)] = got
+            d.link_lines[(a, b)] = lineno
+        return True
+    if re.match(r"^link\b", text):
+        d.problem(lineno, f"could not read the line: %% {text}")
+        return True
+    return False
 
 
 def _link_line(comments: list[tuple[int, int, str]], box: str) -> int:

@@ -1312,3 +1312,35 @@ export function addStackLink(text: string, box: string, id: string): string {
   lines.push(`%% stack ${box}: ${id}`);
   return lines.join("\n");
 }
+
+
+/** Replace the `%%` line that matches `own`, or append `line` when there is none. With a
+ *  null `line` the matching line is removed (GRPH-3461). */
+function setCommentLine(text: string, own: RegExp, line: string | null): string {
+  const lines = text.split("\n").filter((l) => !own.test(l));
+  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (line !== null) lines.push(line);
+  return lines.join("\n");
+}
+
+/** Mark a group as a trust boundary, or stop marking it: `%% boundary <group>`. */
+export function setBoundary(text: string, group: string, on: boolean): string {
+  return setCommentLine(text, new RegExp(`^\\s*%%\\s*boundary\\s+${escapeRe(group)}\\s*$`),
+    on ? `%% boundary ${group}` : null);
+}
+
+/** Say what a store holds: `%% data <box>: personal, credentials`. An empty list removes it. */
+export function setDataClasses(text: string, box: string, classes: string[]): string {
+  return setCommentLine(text, new RegExp(`^\\s*%%\\s*data\\s+${escapeRe(box)}\\s*:`),
+    classes.length ? `%% data ${box}: ${classes.join(", ")}` : null);
+}
+
+/** Label a connection: `%% link <a> > <b>: auth=session, transit=tls`. With neither value
+ *  the line is removed. */
+export function setLinkLabel(text: string, a: string, b: string,
+                             label: { auth?: string; transit?: string }): string {
+  const own = new RegExp(`^\\s*%%\\s*link\\s+${escapeRe(a)}\\s*>\\s*${escapeRe(b)}\\s*:`);
+  const parts = [label.auth ? `auth=${label.auth}` : "", label.transit ? `transit=${label.transit}` : ""]
+    .filter(Boolean);
+  return setCommentLine(text, own, parts.length ? `%% link ${a} > ${b}: ${parts.join(", ")}` : null);
+}
