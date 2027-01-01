@@ -1312,3 +1312,101 @@ export function addStackLink(text: string, box: string, id: string): string {
   lines.push(`%% stack ${box}: ${id}`);
   return lines.join("\n");
 }
+
+
+/** Replace the `%%` line that matches `own`, or append `line` when there is none. With a
+ *  null `line` the matching line is removed (GRPH-3461). */
+function setCommentLine(text: string, own: RegExp, line: string | null): string {
+  const lines = text.split("\n").filter((l) => !own.test(l));
+  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (line !== null) lines.push(line);
+  return lines.join("\n");
+}
+
+/** Mark a group as a trust boundary, or stop marking it: `%% boundary <group>`. */
+export function setBoundary(text: string, group: string, on: boolean): string {
+  return setCommentLine(text, new RegExp(`^\\s*%%\\s*boundary\\s+${escapeRe(group)}\\s*$`),
+    on ? `%% boundary ${group}` : null);
+}
+
+/** Say what a store holds: `%% data <box>: personal, credentials`. An empty list removes it. */
+export function setDataClasses(text: string, box: string, classes: string[]): string {
+  return setCommentLine(text, new RegExp(`^\\s*%%\\s*data\\s+${escapeRe(box)}\\s*:`),
+    classes.length ? `%% data ${box}: ${classes.join(", ")}` : null);
+}
+
+/** Label a connection: `%% link <a> > <b>: auth=session, transit=tls`. With neither value
+ *  the line is removed. */
+export function setLinkLabel(text: string, a: string, b: string,
+                             label: { auth?: string; transit?: string }): string {
+  const own = new RegExp(`^\\s*%%\\s*link\\s+${escapeRe(a)}\\s*>\\s*${escapeRe(b)}\\s*:`);
+  const parts = [label.auth ? `auth=${label.auth}` : "", label.transit ? `transit=${label.transit}` : ""]
+    .filter(Boolean);
+  return setCommentLine(text, own, parts.length ? `%% link ${a} > ${b}: ${parts.join(", ")}` : null);
+}
+
+/** The five data classes a `%% data` line may name (GRPH-3461). */
+export const DATA_CLASSES = ["public", "internal", "personal", "credentials", "payment"] as const;
+/** The auth values a `%% link` line may name. */
+export const LINK_AUTH = ["none", "session", "token", "key", "mtls", "sso"] as const;
+/** The transit values a `%% link` line may name. */
+export const LINK_TRANSIT = ["tls", "ssh", "local", "none"] as const;
+
+export type LinkLabel = { auth?: string; transit?: string };
+
+export type SecurityLabels = {
+  boundaries: Set<string>;
+  data: Record<string, string[]>;
+  links: Record<string, LinkLabel>;
+};
+
+/** Read the `%% boundary`, `%% data` and `%% link` lines the canvas draws (GRPH-3461).
+ *  A line the backend would report as a problem is left out: the canvas shows what it can. */
+export function readSecurityLabels(text: string): SecurityLabels {
+  const boundaries = new Set<string>();
+  const data: Record<string, string[]> = {};
+  const links: Record<string, LinkLabel> = {};
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line.startsWith("%%")) continue;
+    const comment = line.slice(2).trim();
+    const boundary = /^boundary\s+([A-Za-z_][\w-]*)\s*$/.exec(comment);
+    if (boundary) {
+      boundaries.add(boundary[1]);
+      continue;
+    }
+    const held = /^data\s+([A-Za-z_][\w-]*)\s*:\s*(\S.*)$/.exec(comment);
+    if (held) {
+      const classes = held[2].split(",").map((part) => part.trim()).filter(Boolean);
+      if (classes.length && classes.every((name) => (DATA_CLASSES as readonly string[]).includes(name))) {
+        data[held[1]] = classes;
+      }
+      continue;
+    }
+    const linked = /^link\s+([A-Za-z_][\w-]*)\s*>\s*([A-Za-z_][\w-]*)\s*:\s*(\S.*)$/.exec(comment);
+    if (!linked) continue;
+    const got: LinkLabel = {};
+    let ok = true;
+    for (const pair of linked[3].split(",")) {
+      const [key, value] = pair.split("=").map((part) => part.trim());
+      if (key === "auth" && (LINK_AUTH as readonly string[]).includes(value)) got.auth = value;
+      else if (key === "transit" && (LINK_TRANSIT as readonly string[]).includes(value)) got.transit = value;
+      else ok = false;
+    }
+    if (ok && (got.auth || got.transit)) links[`${linked[1]}>${linked[2]}`] = got;
+  }
+  return { boundaries, data, links };
+}
+
+/** The label on a connection, in either direction. */
+export function linkLabelOf(labels: SecurityLabels, a: string, b: string): LinkLabel | undefined {
+  return labels.links[`${a}>${b}`] ?? labels.links[`${b}>${a}`];
+}
+
+/** The words the canvas draws on a labelled connection. */
+export function linkLabelText(label: LinkLabel | undefined): string {
+  if (!label) return "";
+  return [label.auth ? `auth=${label.auth}` : "", label.transit ? `transit=${label.transit}` : ""]
+    .filter(Boolean)
+    .join(", ");
+}
