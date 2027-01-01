@@ -93,8 +93,9 @@ def test_repo_url_preserves_a_literal_git_suffix_when_moving_and_clearing():
     assert project.repos == [other, stored]
     assert projects.set_repo_url(project, None) == stored
     assert project.repos == [stored]
-    assert projects.set_repos(project, [stored, other]) == [stored, other]
-    assert projects.set_repo_url(project, stored) == stored
+    assert projects.set_repos(project, [stored, raw, other]) == [other, stored]
+    assert projects.set_repo_url(project, stored) == other
+    assert project.repos == [other, stored]
 
 
 def test_repo_url_round_trips_normalized_and_clears(client, auth):

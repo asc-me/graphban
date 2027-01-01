@@ -2098,6 +2098,12 @@ def project_id_for(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32] or "project"
 
 
+def _remote_for_write(key: str) -> str:
+    """Project writes take remotes. A key ending in .git needs the transport suffix
+    back so the server strips that suffix and keeps the repository's full name."""
+    return key + ".git" if key.endswith(".git") else key
+
+
 def create_project(client, name: str, repo_url: str | None = None) -> str:
     """Create the project `gban adopt` planned, and return its id (GRPH-2435).
 
@@ -2127,7 +2133,7 @@ def create_project(client, name: str, repo_url: str | None = None) -> str:
             f"named this one {pid!r}); no other name is tried — name the project to adopt "
             f"onto with --project{kept}")
     if repo_url:
-        client.call("PATCH", f"/api/projects/{pid}", {"repo_url": repo_url})
+        client.call("PATCH", f"/api/projects/{pid}", {"repo_url": _remote_for_write(repo_url)})
     return pid
 
 
@@ -2173,7 +2179,8 @@ def add_repo(client, project: str, repo_url: str) -> bool:
     if repo_url in repos:
         return False
     adopt.note_repo_added(project, repo_url)
-    client.call("PATCH", f"/api/projects/{project}", {"repos": repos + [repo_url]})
+    client.call("PATCH", f"/api/projects/{project}",
+                {"repos": [_remote_for_write(r) for r in repos + [repo_url]]})
     return True
 
 
@@ -2183,7 +2190,7 @@ def remove_repo(client, project: str, repo_url: str) -> bool:
     if repo_url not in repos:
         return False
     client.call("PATCH", f"/api/projects/{project}",
-                {"repos": [r for r in repos if r != repo_url]})
+                {"repos": [_remote_for_write(r) for r in repos if r != repo_url]})
     return True
 
 

@@ -1933,6 +1933,25 @@ def test_normalize_remote_table_matches_the_backend(raw, want):
     assert setup_mod.normalize_remote(raw) == want
 
 
+def test_project_writes_preserve_a_literal_git_suffix():
+    from unittest.mock import Mock
+
+    client = Mock()
+    key = setup_mod.normalize_remote("https://github.com/acme/app.git.git")
+    remote = "github.com/acme/app.git.git"
+    other = "github.com/acme/app"
+    client.call.return_value = {"id": "core"}
+    setup_mod.create_project(client, "Core", key)
+    client.call.assert_called_with("PATCH", "/api/projects/core", {"repo_url": remote})
+
+    client.call.return_value = [{"id": "core", "repos": [key]}]
+    setup_mod.add_repo(client, "core", other)
+    client.call.assert_called_with("PATCH", "/api/projects/core", {"repos": [remote, other]})
+    client.call.return_value = [{"id": "core", "repos": [key, other]}]
+    setup_mod.remove_repo(client, "core", other)
+    client.call.assert_called_with("PATCH", "/api/projects/core", {"repos": [remote]})
+
+
 def test_a_matching_remote_picks_the_project_even_when_names_differ(tmp_path):
     here = _checkout(tmp_path / "checkout-7", "git@github.com:Acme/App.git")
     rows = [{"id": "core", "name": "Core", "repo_url": "github.com/acme/app"},

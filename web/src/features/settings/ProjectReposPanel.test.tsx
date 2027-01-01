@@ -8,6 +8,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
 import { ProjectReposPanel, projectRepos } from "@/features/settings/ProjectReposPanel";
+import { api } from "@/lib/api";
 import type { Project } from "@/lib/types";
 
 const proj: Project = {
@@ -60,6 +61,17 @@ it("adds a repository by sending the whole list", async () => {
   expect(updateProject).toHaveBeenCalledWith("core", {
     repos: ["github.com/acme/web", "github.com/acme/api", "git@github.com:Acme/Docs.git"],
   });
+});
+
+it("preserves a stored literal .git name when adding a raw .git remote", async () => {
+  const key = "github.com/acme/app.git";
+  vi.mocked(api.projects).mockResolvedValueOnce([{ ...proj, repo_url: key, repos: [key] }]);
+  mount();
+  const box = await screen.findByLabelText("Add a repository");
+  const user = userEvent.setup();
+  await user.type(box, key);
+  await user.click(screen.getByRole("button", { name: "Add" }));
+  expect(updateProject).toHaveBeenCalledWith("core", { repos: [key + ".git", key] });
 });
 
 it("removes a repository and keeps the rest in order", async () => {
