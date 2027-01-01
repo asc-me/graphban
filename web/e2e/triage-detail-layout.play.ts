@@ -63,6 +63,7 @@ test("question detail at phone width: no sideways scroll, sections in order, arb
   await expect(rec).toBeVisible();
   await expect(rec.getByTestId("ruling")).toContainText(
     "storage.export.primary.tenant.application.regional.cluster.production.postgres");
+  await rec.getByRole("button", { name: "What it's based on" }).click();
   await expect(rec.getByTestId("ruling-source")).toContainText(
     "m_store_export_primary_tenant_application_regional_cluster_production_postgres");
   await expect(rec.getByRole("button", { name: /Accept recommendation/ })).toBeVisible();

@@ -219,7 +219,7 @@ describe("answering", () => {
     })]));
     m.acceptRuling.mockReturnValue(new Promise(() => {}));
     renderView();
-    fireEvent.click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Accept this answer/ }));
     const both = within(card()).getAllByTestId("triage-bot");
     expect(both.map((b) => b.getAttribute("data-move"))).toEqual(["jump", "jump-run"]);
     expect(both[0]).toHaveClass("triage-jump");
