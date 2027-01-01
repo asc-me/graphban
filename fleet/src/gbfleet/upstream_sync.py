@@ -121,6 +121,18 @@ LOOK_EVERY_SECONDS = 1800
 #: is moved, and the remote configuration is not changed.
 _TARGET_REF = "refs/gbfleet/target/{slug}/{branch}"
 
+#: Private ref namespace the integration branch is fetched into from `origin`.
+_INTEGRATION_REF = "refs/gbfleet/integration/{branch}"
+
+#: Contribution methods whose target branch is tracked. `own` is never fetched, even when the
+#: row keeps a target (the settings page keeps one on purpose).
+TRACKED_METHODS = ("fork", "follow", "shared")
+
+
+def tracks_target(setting: dict) -> bool:
+    """Whether a contribution setting's method has a target branch to follow."""
+    return str(setting.get("method") or "") in TRACKED_METHODS
+
 
 @dataclass(frozen=True)
 class TargetLook:
@@ -184,16 +196,42 @@ def _commit(repo_path: Path | str, ref: str) -> str:
     return (done.stdout or "").strip() if done.returncode == 0 else ""
 
 
-def _resolve_integration_ref(repo_path: Path | str, branch: str) -> str:
-    """The commit of an integration branch held locally or as `origin/<branch>`."""
+def _fetch_into_repo(repo_path: Path | str, source: str, branch: str, ref: str,
+                     timeout: float, what: str) -> tuple[bool, str]:
+    """Fetch `branch` from `source` into `ref`; returns `(ok, detail)`."""
+    from .worktree import git_env
+
+    try:
+        done = _git(
+            repo_path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+            source, f"+refs/heads/{branch}:{ref}", timeout=timeout,
+            env=git_env(repo_path),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"fetch could not run: {type(exc).__name__}"
+    if done.returncode != 0:
+        said = "\n".join(part for part in (done.stderr, done.stdout) if part).strip()
+        reason = said.replace("\n", " ")[:200] or f"git fetch exited {done.returncode}"
+        return False, reason
+    if not _commit(repo_path, ref):
+        return False, f"the {what} ref did not arrive after fetch"
+    return True, ""
+
+
+def fetch_integration(repo_path: Path | str, branch: str, *,
+                      timeout: float = 120.0) -> tuple[bool, str, str]:
+    """Fetch the integration branch from `origin` into a private ref.
+
+    Never falls back to the checkout's local branch: that branch is stale until someone pulls,
+    which is exactly the answer noticing must not give. Returns `(ok, ref, detail)`.
+    """
     branch = (branch or "").strip()
     if not branch:
-        return ""
-    for candidate in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", branch):
-        sha = _commit(repo_path, candidate)
-        if sha:
-            return sha
-    return ""
+        return False, "", "no integration branch to fetch"
+    ref = _INTEGRATION_REF.format(branch=branch)
+    ok, detail = _fetch_into_repo(repo_path, "origin", branch, ref, timeout,
+                                  "integration")
+    return ok, ref, detail
 
 
 def fetch_target(repo_path: Path | str, target_repo: str, target_branch: str, *,
@@ -212,23 +250,8 @@ def fetch_target(repo_path: Path | str, target_repo: str, target_branch: str, *,
         return False, "", "no target branch to fetch"
     ref = _TARGET_REF.format(slug=slug, branch=branch)
     url = _target_url(target_repo)
-    from .worktree import git_env
-
-    try:
-        done = _git(
-            repo_path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-            url, f"+refs/heads/{branch}:{ref}", timeout=timeout,
-            env=git_env(repo_path),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, ref, f"fetch could not run: {type(exc).__name__}"
-    if done.returncode != 0:
-        said = "\n".join(part for part in (done.stderr, done.stdout) if part).strip()
-        reason = said.replace("\n", " ")[:200] or f"git fetch exited {done.returncode}"
-        return False, ref, reason
-    if not _commit(repo_path, ref):
-        return False, ref, "the target ref did not arrive after fetch"
-    return True, ref, ""
+    ok, detail = _fetch_into_repo(repo_path, url, branch, ref, timeout, "target")
+    return ok, ref, detail
 
 
 def _count_between(repo_path: Path | str, base: str, tip: str) -> int | None:
@@ -251,8 +274,10 @@ def look_at_target(repo_path: Path | str, *, repo: str, target_repo: str,
     """Fetch one target branch and record how far behind and whether a trial merge conflicts.
 
     The trial merge is `git merge-tree --write-tree`, which writes no worktree and moves no
-    branch. A failed fetch, an unreadable integration branch or a merge-tree that could not
-    be asked leaves `behind` or `conflict` as None, with `failed=True` only for a failed look.
+    branch. Both branches are fetched (the integration branch from `origin`, the target from
+    its repository). A failed fetch, an unreadable integration branch or a merge-tree that
+    could not be asked leaves `behind` or `conflict` as None, with `failed=True` only for a
+    failed look.
     """
     looked_at = _stamp()
 
@@ -265,9 +290,13 @@ def look_at_target(repo_path: Path | str, *, repo: str, target_repo: str,
 
     if not (integration_branch or "").strip():
         return unknown("no integration branch to compare against")
-    integration_sha = _resolve_integration_ref(repo_path, integration_branch)
+    ok, integration_ref, detail = fetch_integration(
+        repo_path, integration_branch, timeout=timeout)
+    if not ok:
+        return unknown(f"integration fetch failed: {detail}")
+    integration_sha = _commit(repo_path, integration_ref)
     if not integration_sha:
-        return unknown(f"integration branch {integration_branch!r} is not in this checkout")
+        return unknown(f"integration branch {integration_branch!r} could not be read after fetch")
 
     ok, ref, detail = fetch_target(repo_path, target_repo, target_branch, timeout=timeout)
     if not ok:
@@ -285,9 +314,7 @@ def look_at_target(repo_path: Path | str, *, repo: str, target_repo: str,
             detail="could not count commits behind",
         )
 
-    from .worktree import conflicted_paths
-
-    files = conflicted_paths(repo_path, target_commit, integration_sha)
+    files = _conflicted_paths(repo_path, integration_sha, target_commit)
     if files is None:
         return TargetLook(
             repo=repo, target_repo=target_repo, target_branch=target_branch,
@@ -301,6 +328,28 @@ def look_at_target(repo_path: Path | str, *, repo: str, target_repo: str,
         behind=behind, conflict=bool(files), conflict_files=tuple(files),
         target_commit=target_commit, detail="",
     )
+
+
+def _conflicted_paths(repo_path: Path | str, ref: str, other: str) -> list[str] | None:
+    """The files `merge-tree` reports conflicted, read NUL-separated so non-ASCII names
+    are exact rather than git-quoted. None when the merge could not be asked."""
+    from .worktree import branch_rev
+
+    other_ref = branch_rev(repo_path, other)
+    if not _commit(repo_path, ref) or not _commit(repo_path, other_ref):
+        return None
+    try:
+        done = _git(repo_path, "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                    "-z", ref, other_ref, timeout=120.0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode == 0:
+        return []
+    if done.returncode != 1:
+        return None
+    # The first NUL-separated field is the tree id; conflicted paths follow it raw.
+    parts = (done.stdout or "").split("\0")
+    return sorted({path for path in parts[1:] if path})
 
 
 def describe_look(look: TargetLook) -> str:
@@ -332,13 +381,20 @@ def record_path(directory: Path | str, repo: str, target_repo: str,
     return Path(directory) / f"target-look-{_record_key(repo, target_repo, target_branch)}.json"
 
 
-def save_look(directory: Path | str, look: TargetLook) -> Path:
-    """Store one look beside the watcher's state, atomically enough for a restart."""
+def save_look(directory: Path | str, look: TargetLook, *,
+              key_branch: str | None = None) -> Path:
+    """Store one look beside the watcher's state, atomically enough for a restart.
+
+    `key_branch` is the setting's configured branch when the look came from a target with no
+    branch set and its default branch was resolved: the throttle then finds the record before
+    asking GitHub again.
+    """
     import json
 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    path = record_path(directory, look.repo, look.target_repo, look.target_branch)
+    branch = look.target_branch if key_branch is None else key_branch
+    path = record_path(directory, look.repo, look.target_repo, branch)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(look.as_dict(), indent=2, sort_keys=True))
     tmp.replace(path)
@@ -427,6 +483,8 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
     if not origin:
         log(f"watcher: no origin under {repo}; no contribution target to notice")
         return []
+    from .client import ObservationRefused
+
     project = project_id or client.project_id
     if not project:
         project = client.get_spend_limits().get("project_id")
@@ -442,25 +500,30 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
     integration = ""
     looks: list[TargetLook] = []
     for setting in rows:
+        if not tracks_target(setting):
+            continue
         target = setting.get("target_repo")
         if not target:
             continue
-        branch = str(setting.get("target_branch") or "").strip()
+        configured_branch = str(setting.get("target_branch") or "").strip()
+        # The throttle is checked before anything asks GitHub for the default branch, so a
+        # target with no branch set costs one default-branch read per 30 minutes, not per cycle.
+        previous = load_look(directory, origin, str(target), configured_branch)
+        if previous is not None and not look_due(
+                str(previous.get("looked_at") or ""), now=current):
+            continue
+        branch = configured_branch
         if not branch:
             branch = _target_default_branch(str(target), repo)
         if not branch:
             look = TargetLook(
                 repo=origin, target_repo=str(target), target_branch="",
-                integration_branch="", looked_at=_stamp(), failed=True,
+                integration_branch="", looked_at=current.isoformat(), failed=True,
                 detail="no target branch to fetch",
             )
-            save_look(directory, look)
+            save_look(directory, look, key_branch=configured_branch)
             log(f"watcher: {describe_look(look)}")
             looks.append(look)
-            continue
-        previous = load_look(directory, origin, str(target), branch)
-        if previous is not None and not look_due(
-                str(previous.get("looked_at") or ""), now=current):
             continue
         if not integration:
             integration = integration_branch_for(client, repo)
@@ -468,7 +531,7 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
             repo, repo=origin, target_repo=str(target), target_branch=branch,
             integration_branch=integration,
         )
-        save_look(directory, look)
+        save_look(directory, look, key_branch=configured_branch)
         log(f"watcher: {describe_look(look)}")
         looks.append(look)
     return looks
@@ -507,22 +570,10 @@ def _blob_at(repo_path: Path | str, ref: str, path: str) -> str:
 
 
 def _file_versions(repo_path: Path | str, ref: str, path: str) -> set[str]:
-    """Identifiers for the target's version of one file: git blob id and content digests."""
-    import hashlib
-
-    versions: set[str] = set()
+    """The git blob id of one file at `ref`; only the id, never its bytes (a file can be
+    binary, and decoding it as text raises UnicodeDecodeError)."""
     blob = _blob_at(repo_path, ref, path)
-    if blob:
-        versions.add(blob)
-    try:
-        done = _git(repo_path, "show", f"{ref}:{path}", timeout=30.0)
-    except (OSError, subprocess.SubprocessError):
-        done = None
-    if done is not None and done.returncode == 0:
-        data = (done.stdout or "").encode("utf-8")
-        versions.add(hashlib.sha256(data).hexdigest())
-        versions.add(hashlib.sha1(data, usedforsecurity=False).hexdigest())
-    return versions
+    return {blob} if blob else set()
 
 
 def _sent_matches(repo_path: Path | str, target_ref: str, path: str,
@@ -565,16 +616,22 @@ def _tree_keeping_ours(repo_path: Path | str, tree: str, ours_ref: str,
         if read.returncode != 0:
             return ""
         for path in kept:
-            listed = _git(repo_path, "ls-tree", ours_ref, "--", path)
-            line = ((listed.stdout or "").splitlines() or [""])[0].strip() if \
-                listed.returncode == 0 else ""
-            if not line:
+            # `-z` keeps non-ASCII paths raw instead of git's quoted form.
+            listed = _git(repo_path, "ls-tree", "-z", ours_ref, "--", path)
+            if listed.returncode != 0:
+                # A failed read is not "we deleted it": return no tree.
+                return ""
+            entries = [entry for entry in (listed.stdout or "").split("\0") if entry]
+            if not entries:
                 # Our branch deleted it; keeping our version removes it from the merge tree.
-                _git(repo_path, "update-index", "--force-remove", "--", path, env=env)
+                removed = _git(repo_path, "update-index", "--force-remove", "--", path, env=env)
+                if removed.returncode != 0:
+                    return ""
                 continue
-            meta, _, named = line.partition("\t")
+            line = entries[0]
+            meta, sep, named = line.partition("\t")
             parts = meta.split()
-            if len(parts) != 3 or named != path:
+            if not sep or len(parts) != 3 or named != path:
                 return ""
             mode, _kind, blob = parts
             added = _git(repo_path, "update-index", "--add", "--cacheinfo", mode, blob, path,
@@ -600,10 +657,8 @@ def resolve_squash_conflicts(repo_path: Path | str, target_ref: str, ours_ref: s
     every conflict is kept (or the merge is clean) `tree` is the resulting merge tree, ready
     for a real two-parent merge commit.
     """
-    from .worktree import conflicted_paths
-
     sent = sent or {}
-    files = conflicted_paths(repo_path, ours_ref, target_ref)
+    files = _conflicted_paths(repo_path, ours_ref, target_ref)
     if files is None:
         return ConflictResolution(checked=False)
     conflicts = tuple(files)

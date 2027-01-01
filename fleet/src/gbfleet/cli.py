@@ -559,8 +559,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional pre-minted enrolment codes, consumed before minting",
     )
     until.add_argument(
-        "--adapter", required=True,
-        help="which vendor to run: " + ", ".join(sorted(ADAPTERS)),
+        "--adapter", default="",
+        help="which vendor to run: " + ", ".join(sorted(ADAPTERS))
+             + " (required except with --on target-moved, which starts no child)",
     )
     until.add_argument("--binary", default=None, help="override the resolved path for --adapter")
     until.add_argument(
@@ -1921,6 +1922,9 @@ def _until(args) -> int:
     api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
+        return 2
+    if not args.on and not args.adapter:
+        print("gbfleet until: --adapter is required", file=sys.stderr)
         return 2
     if not args.dry_run:  # adoption mints a key; a dry run mints nothing (GRPH-3654)
         api_key = _adopt_service_key(args, api_key)

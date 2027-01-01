@@ -20,7 +20,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from gbfleet import cli, upstream_sync, watcher
+from gbfleet import cli, service as service_mod, upstream_sync, watcher
 from gbfleet.client import Graphban, SPEND_LIMITS_PATH
 
 NOW = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -238,6 +238,9 @@ def _two_branches(tmp_path: Path) -> tuple[Path, Path]:
     fork = _init_git(tmp_path / "fork", "main")
     target = _init_git(tmp_path / "target", "trunk")
     _commit_file(fork, "base.txt", "base\n", "base")
+    # The fork's origin answers the integration-branch fetch with its local main here; the
+    # real-repository test below uses a separate bare origin.
+    _git(fork, "remote", "add", "origin", str(fork))
     base = _git(fork, "rev-parse", "HEAD")
     _git(target, "fetch", "-q", str(fork), "main:main")
     _git(target, "reset", "-q", "--hard", base)
@@ -449,3 +452,288 @@ def test_target_moved_cycle_runs_the_noticing_pass(monkeypatch, tmp_path):
     watcher.target_report_cycle(
         object(), repo=tmp_path, directory=tmp_path / "state", event=watcher.PRD_APPROVED)
     assert len(seen) == 1
+
+
+def _commit_bytes(repo: Path, name: str, data: bytes, message: str) -> str:
+    (repo / name).write_bytes(data)
+    _git(repo, "add", "--", name)
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_a_failed_fetch_of_the_integration_branch_is_a_failed_look(monkeypatch, tmp_path):
+    fork, target = _two_branches(tmp_path)
+    _git(fork, "remote", "set-url", "origin", str(tmp_path / "missing-origin.git"))
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+
+    look = upstream_sync.look_at_target(
+        fork, repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main",
+    )
+
+    assert look.failed is True
+    assert look.behind is None
+    assert look.conflict is None
+    assert "integration" in look.detail
+
+
+def test_the_integration_branch_is_fetched_from_origin_not_the_stale_local_branch(
+        monkeypatch, tmp_path):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    seed = _init_git(tmp_path / "seed", "main")
+    _commit_file(seed, "base.txt", "base\n", "base")
+    base = _git(seed, "rev-parse", "HEAD")
+    _git(seed, "remote", "add", "origin", str(origin))
+    _git(seed, "push", "-q", "origin", "main")
+
+    # The watcher's checkout still has its local main at base.
+    fork = _init_git(tmp_path / "fork", "main")
+    _git(fork, "remote", "add", "origin", str(origin))
+    _git(fork, "fetch", "-q", "origin", "main")
+    _git(fork, "reset", "-q", "--hard", base)
+
+    target = _init_git(tmp_path / "target", "trunk")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _git(target, "reset", "-q", "--hard", base)
+    _commit_file(target, "target-only.txt", "one\n", "target one")
+    _commit_file(target, "target-only.txt", "two\n", "target two")
+    _commit_file(target, "target-only.txt", "three\n", "target three")
+    # Origin's main now takes the target's branch; the local checkout is not pulled.
+    _git(target, "push", "-q", str(origin), "trunk:main")
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+
+    look = upstream_sync.look_at_target(
+        fork, repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main",
+    )
+
+    assert look.failed is False
+    assert look.behind == 0
+    assert look.conflict is False
+    assert _git(fork, "rev-parse", "main") == base
+
+
+def test_an_own_repository_is_never_fetched_or_reported(monkeypatch, tmp_path):
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    setting = {
+        "repo": REPO, "method": "own", "target_repo": TARGET, "target_branch": "trunk",
+        "auto_merge": False, "never_sent_paths": [],
+        "target_state": "unknown", "target_checked_at": None,
+    }
+
+    class Client:
+        project_id = "core"
+
+        def __init__(self):
+            self.posted: list[dict] = []
+
+        def get_contributions(self, project, *, repo=None):
+            assert project == "core" and repo == REPO
+            return {"contributions": [setting]}
+
+        def post_target_report(self, **kw):
+            self.posted.append(kw)
+            return setting
+
+        def get_spend_limits(self):
+            return {"project_id": "core"}
+
+    client = Client()
+    reads: list[int] = []
+    monkeypatch.setattr(upstream_sync, "read_target",
+                        lambda *a, **kw: reads.append(1) or None)
+    assert watcher.report_target_reads(
+        client, repo=tmp_path, project_id="core", log=lambda _line: None) is None
+    assert reads == [] and client.posted == []
+
+    looks: list[int] = []
+    monkeypatch.setattr(upstream_sync, "look_at_target",
+                        lambda *a, **kw: looks.append(1))
+    assert upstream_sync.notice_targets(
+        client, repo=tmp_path, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None) == []
+    assert looks == []
+
+
+def test_a_target_with_no_branch_is_asked_about_at_most_once_every_thirty_minutes(
+        monkeypatch, tmp_path):
+    clock = [NOW]
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: clock[0])
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
+    requested: list[str] = []
+
+    def default_branch(target_repo, repo_path):
+        requested.append(str(target_repo))
+        return "trunk"
+
+    looks: list[str] = []
+
+    def look(repo_path, **kw):
+        looks.append(kw["target_branch"])
+        return upstream_sync.TargetLook(
+            repo=REPO, target_repo=TARGET, target_branch=kw["target_branch"],
+            integration_branch=kw["integration_branch"], looked_at=clock[0].isoformat(),
+            failed=False, behind=1, conflict=False,
+        )
+
+    monkeypatch.setattr(upstream_sync, "_target_default_branch", default_branch)
+    monkeypatch.setattr(upstream_sync, "look_at_target", look)
+
+    class Client:
+        project_id = "core"
+
+        def get_contributions(self, project, *, repo=None):
+            assert project == "core" and repo == REPO
+            return {"contributions": [{
+                "repo": REPO, "method": "fork", "target_repo": TARGET,
+                "target_branch": "", "auto_merge": False, "never_sent_paths": [],
+            }]}
+
+    state = tmp_path / "target-moved"
+    for minutes in range(0, 26, 5):
+        clock[0] = datetime.fromtimestamp(NOW.timestamp() + minutes * 60, tz=timezone.utc)
+        upstream_sync.notice_targets(
+            Client(), repo=tmp_path, directory=state, log=lambda _line: None)
+    assert len(requested) == 1
+    assert len(looks) == 1
+
+    clock[0] = datetime.fromtimestamp(NOW.timestamp() + 31 * 60, tz=timezone.utc)
+    upstream_sync.notice_targets(
+        Client(), repo=tmp_path, directory=state, log=lambda _line: None)
+    assert len(requested) == 2
+    assert len(looks) == 2
+
+
+def test_a_conflicting_binary_file_keeps_our_version_when_target_has_the_sent_blob(tmp_path):
+    repo = _init_git(tmp_path / "binary", "main")
+    _commit_bytes(repo, "image.bin", b"\x00\xff\xfe base", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "-c", "trunk", base)
+    _commit_bytes(repo, "image.bin", b"\x00\xff\xfe sent\x80", "target sent")
+    sent = _git(repo, "rev-parse", "trunk:image.bin")
+    _git(repo, "switch", "-q", "main")
+    _commit_bytes(repo, "image.bin", b"\x00\xff\xfe sent\x80 plus ours\x81", "ours later")
+    ours = _git(repo, "rev-parse", "main:image.bin")
+
+    resolved = upstream_sync.resolve_squash_conflicts(
+        repo, "trunk", "main", {"image.bin": sent})
+
+    assert resolved.checked is True
+    assert resolved.kept == ("image.bin",)
+    assert resolved.ticket == ()
+    assert resolved.clean is True
+    assert resolved.tree
+    assert _git(repo, "rev-parse", f"{resolved.tree}:image.bin") == ours
+
+
+def test_a_conflicting_non_ascii_name_keeps_our_version_when_target_has_the_sent_blob(tmp_path):
+    repo = _init_git(tmp_path / "unicode", "main")
+    name = "naïve.txt"
+    _commit_file(repo, name, "base\n", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "-c", "trunk", base)
+    _commit_file(repo, name, "sent\n", "target sent")
+    sent = _git(repo, "rev-parse", f"trunk:{name}")
+    _git(repo, "switch", "-q", "main")
+    _commit_file(repo, name, "sent plus ours\n", "ours later")
+    ours = _git(repo, "rev-parse", f"main:{name}")
+
+    resolved = upstream_sync.resolve_squash_conflicts(
+        repo, "trunk", "main", {name: sent})
+
+    assert resolved.checked is True
+    assert resolved.kept == (name,)
+    assert resolved.ticket == ()
+    assert resolved.clean is True
+    assert resolved.tree
+    assert _git(repo, "rev-parse", f"{resolved.tree}:{name}") == ours
+
+
+def test_a_failed_read_of_our_version_never_removes_the_file_from_the_merge(
+        monkeypatch, tmp_path):
+    repo = _init_git(tmp_path / "failed-read", "main")
+    _commit_file(repo, "kept.txt", "base\n", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "-c", "trunk", base)
+    _commit_file(repo, "kept.txt", "sent\n", "target sent")
+    sent = _git(repo, "rev-parse", "trunk:kept.txt")
+    _git(repo, "switch", "-q", "main")
+    _commit_file(repo, "kept.txt", "sent plus ours\n", "ours later")
+
+    real_git = upstream_sync._git
+
+    def failing_ls_tree(repo_path, *args, **kw):
+        if args and args[0] == "ls-tree":
+            return subprocess.CompletedProcess(["git", *args], 1, "", "fatal: boom")
+        return real_git(repo_path, *args, **kw)
+
+    monkeypatch.setattr(upstream_sync, "_git", failing_ls_tree)
+    resolved = upstream_sync.resolve_squash_conflicts(
+        repo, "trunk", "main", {"kept.txt": sent})
+
+    assert resolved.checked is False
+    assert resolved.tree == ""
+
+
+def test_a_failed_remove_of_our_deleted_file_returns_no_tree(monkeypatch, tmp_path):
+    repo = _init_git(tmp_path / "failed-remove", "main")
+    _commit_file(repo, "gone.txt", "base\n", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "-c", "trunk", base)
+    _commit_file(repo, "gone.txt", "sent\n", "target sent")
+    sent = _git(repo, "rev-parse", "trunk:gone.txt")
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "rm", "-q", "gone.txt")
+    _git(repo, "commit", "-q", "-m", "ours deleted it")
+
+    real_git = upstream_sync._git
+
+    def failing_remove(repo_path, *args, **kw):
+        if args[:2] == ("update-index", "--force-remove"):
+            return subprocess.CompletedProcess(["git", *args], 1, "", "fatal: boom")
+        return real_git(repo_path, *args, **kw)
+
+    monkeypatch.setattr(upstream_sync, "_git", failing_remove)
+    resolved = upstream_sync.resolve_squash_conflicts(
+        repo, "trunk", "main", {"gone.txt": sent})
+
+    assert resolved.checked is False
+    assert resolved.tree == ""
+
+
+def test_target_moved_starts_without_an_adapter(monkeypatch, tmp_path):
+    argv = ["until", "--on", "target-moved", "--server", "http://graphban.invalid",
+            "--repo", str(tmp_path)]
+    args = cli.build_parser().parse_args(argv)
+    args._argv = argv[1:]
+    assert args.on == ["target-moved"]
+    assert args.adapter == ""
+    assert service_mod.watcher_refusal(
+        ["target-moved"], None, "", cap_required=False) == ""
+    assert "--adapter is required" in service_mod.watcher_refusal(
+        ["prd-approved"], None, "", cap_required=False)
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_watcher")
+    monkeypatch.setattr(cli, "_adopt_service_key", lambda _args, key: key)
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+
+    class FakeClient:
+        def __init__(self, **_kw):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "Graphban", lambda **_kw: FakeClient())
+    seen: dict = {}
+
+    def watch(*_a, **kw):
+        seen["event"] = kw.get("event")
+
+    monkeypatch.setattr(watcher, "watch", watch)
+    assert cli._until(args) == 0
+    assert seen["event"] == "target-moved"

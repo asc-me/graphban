@@ -2334,7 +2334,9 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     to the server with the time (GRPH-3556, P170).
 
     The request names the target `read_target` was given, plus readable/unreadable and the
-    time; the login stays on this machine. A repository with no target reports nothing.
+    time; the login stays on this machine. Only `fork`, `follow` and `shared` settings are
+    tracked: an `own` repository with a target kept on its row reports nothing and is never
+    fetched. A repository with no target reports nothing.
     Returns the saved contribution setting, or None when there was nothing to report.
     """
     from . import upstream_sync
@@ -2352,9 +2354,10 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
             raise ObservationRefused("spend limits did not name the watcher's project")
     got = client.get_contributions(project, repo=origin)
     rows = got.get("contributions") or []
-    if not rows:
+    tracked = [row for row in rows if upstream_sync.tracks_target(row)]
+    if not tracked:
         return None
-    setting = rows[0]
+    setting = tracked[0]
     target = setting.get("target_repo")
     if not target:
         return None
