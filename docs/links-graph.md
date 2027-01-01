@@ -78,3 +78,13 @@ agents act in turns actions on or off; an owner of the agents' own project only 
 Keys, agents and anyone else are refused. An adopted `link_reach` rule that holds an action off
 is named in the reply and the action cannot be turned on. Each change is one `change_link_actions`
 event on both projects' activity.
+
+## Contract negotiation (GRPH-3668)
+
+A project link can carry one open contract negotiation: clauses and turns stored in
+`contract_negotiations`, `contract_negotiation_clauses` and `contract_negotiation_turns`
+(see `data-model.md`). `services/negotiations.py:take_turn` accepts a turn only from the side
+whose turn it is (`from` or `to`), needs an answer to every clause waiting for that side, and
+locks the negotiation row so two turns sent together store one. A clause is agreed when both
+sides accepted the same text; when every clause is agreed the state is `ready_to_sign`.
+Removing the link stops the open negotiation and keeps its rows. No agent, key or page yet.
