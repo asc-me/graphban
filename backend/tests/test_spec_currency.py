@@ -124,13 +124,24 @@ def test_still_correct_clears_changed_and_overdue_and_makes_no_version(db, pid, 
     _map(monkeypatch)
     doc = _go_live(db, pid)
     text, versions = doc.spec_text_hash, len(_history(db, pid, "auth-flow"))
+    # Backdate created_at past 12 months so OVERDUE is true from go-live time.
+    # A currency() that still reads created_at after a review cannot then report CURRENT.
+    doc.created_at = datetime.now(timezone.utc) - timedelta(days=400)
+    db.commit()
+    db.expire_all()
+    assert _status(db, pid)["status"] == ev.OVERDUE
+    out = _review(db, pid)
+    assert out["status"] == ev.CURRENT
+    live = _live(db, pid)
+    assert live.reviewed_by.startswith("user:") and live.reviewed_commit == "c0ffee"
+    assert live.reviewed_at is not None
+    assert live.spec_text_hash == text and len(_history(db, pid, "auth-flow")) == versions
+
     _map(monkeypatch, extra=("cache",))
     assert _status(db, pid)["status"] == ev.CHANGED
     out = _review(db, pid)
     assert out["status"] == ev.CURRENT and out["added"] == [] and out["removed"] == []
     live = _live(db, pid)
-    assert live.reviewed_by.startswith("user:") and live.reviewed_commit == "c0ffee"
-    assert live.reviewed_at is not None
     assert live.spec_text_hash == text and len(_history(db, pid, "auth-flow")) == versions
     late = datetime.now(timezone.utc) + timedelta(days=300)
     assert ev.currency(db, live, now=late)["status"] == ev.CURRENT
@@ -148,3 +159,26 @@ def test_an_agent_cannot_record_still_correct(db, pid, monkeypatch):
     with pytest.raises(errors.Validation):
         _review(db, pid, at_commit=" ")
     assert _live(db, pid).reviewed_by == ""
+
+
+def test_rest_review_route_records_the_signed_in_person(client, auth, db, pid, monkeypatch):
+    """POST /api/specs/review is the person's form: the session identity is stored,
+    an empty commit is refused, and currency comes back current."""
+    from app.models import User
+    from sqlalchemy import select
+
+    _map(monkeypatch)
+    _go_live(db, pid)
+    empty = client.post("/api/specs/review", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "commit": ""})
+    assert empty.status_code == 422 and "commit" in empty.json()["detail"]
+
+    res = client.post("/api/specs/review", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "commit": "c0ffee"})
+    assert res.status_code == 200, res.text
+    out = res.json()
+    assert out["status"] == ev.CURRENT
+    uid = db.scalars(select(User).where(User.email == "alex@ascme-labs.com")).first().id
+    live = _live(db, pid)
+    assert live.reviewed_by == f"user:{uid}" and live.reviewed_commit == "c0ffee"
+    assert live.reviewed_at is not None
