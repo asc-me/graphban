@@ -1929,6 +1929,9 @@ function renderList(block: ListBlock, keyBase: string, nested: boolean): React.R
  *  that would be silently lost. A callback: drags stay in the reader, and each commit
  *  reports the fence's moved scene with its diagram index — the order `diagramBlocks`
  *  counts mermaid and sketch fences — so the caller can collect moves and save once. */
+/** What to put beside a `##` heading: the heading's words in, a node or null out. */
+export type HeadingAside = (text: string) => React.ReactNode;
+
 export type BoardMoves = "off" | ((diagramIndex: number, scene: SketchScene) => void);
 
 function MarkdownBody({
@@ -1939,6 +1942,7 @@ function MarkdownBody({
   diagramLocked,
   flowSource,
   boardMoves,
+  headingAside,
 }: {
   source: string;
   /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
@@ -1952,6 +1956,8 @@ function MarkdownBody({
    *  flow from it (GRPH-3255). Absent: the readers draw without the start control. */
   flowSource?: FlowSource;
   boardMoves?: BoardMoves;
+  /** Something drawn at the right of a `##` heading, from its text; null draws none (GRPH-3684). */
+  headingAside?: HeadingAside;
 }) {
   const nodes: React.ReactNode[] = [];
   let key = 0;
@@ -2025,8 +2031,15 @@ function MarkdownBody({
             ? "mt-4 mb-1.5 text-[15px] font-semibold text-fg"
             : "mt-3 mb-1 text-[13px] font-semibold text-muted-2";
       const content = inline(block.text, `h${key}`);
+      const aside = level === 2 && headingAside ? headingAside(block.text) : null;
+      const heading = React.createElement(`h${level}`, { key: aside ? undefined : key++, id: headingIds[headingAt++], className: cls }, content);
       nodes.push(
-        React.createElement(`h${level}`, { key: key++, id: headingIds[headingAt++], className: cls }, content),
+        aside ? (
+          <div key={key++} className="flex items-baseline justify-between gap-3">
+            {heading}
+            <span className="flex-none">{aside}</span>
+          </div>
+        ) : heading,
       );
       continue;
     }
@@ -2179,6 +2192,7 @@ function MarkdownResolving({
   diagramLocked,
   flowSource,
   boardMoves,
+  headingAside,
 }: {
   source: string;
   tokens: readonly string[];
@@ -2186,6 +2200,8 @@ function MarkdownResolving({
   diagramLocked?: { prdId: string };
   flowSource?: FlowSource;
   boardMoves?: BoardMoves;
+  /** Something drawn at the right of a `##` heading, from its text; null draws none (GRPH-3684). */
+  headingAside?: HeadingAside;
 }) {
   const { projectId, pending } = useCitationProjectId();
   const query = useDiagramCitations(projectId, tokens);
@@ -2202,6 +2218,7 @@ function MarkdownResolving({
       diagramLocked={diagramLocked}
       flowSource={flowSource}
       boardMoves={boardMoves}
+      headingAside={headingAside}
     />
   );
 }
@@ -2213,6 +2230,7 @@ export function Markdown({
   diagramLocked,
   flowSource,
   boardMoves,
+  headingAside,
 }: {
   source: string;
   /** Keyed by the token as written. When set, the caller already checked; no request is made. */
@@ -2225,6 +2243,8 @@ export function Markdown({
   flowSource?: FlowSource;
   /** How read-only sketch boards drag in this document (GRPH-3256). Absent: reader-local. */
   boardMoves?: BoardMoves;
+  /** Something drawn at the right of a `##` heading, from its text; null draws none (GRPH-3684). */
+  headingAside?: HeadingAside;
 }) {
   const tokens = React.useMemo(() => documentCitationTokens(source), [source]);
   // A caller that already holds verdicts, or a document with nothing to check, draws
@@ -2239,6 +2259,7 @@ export function Markdown({
           diagramLocked={diagramLocked}
           flowSource={flowSource}
           boardMoves={boardMoves}
+          headingAside={headingAside}
         />
       </MarkdownInfraIds>
     );
@@ -2252,6 +2273,7 @@ export function Markdown({
         diagramLocked={diagramLocked}
         flowSource={flowSource}
         boardMoves={boardMoves}
+        headingAside={headingAside}
       />
     </MarkdownInfraIds>
   );

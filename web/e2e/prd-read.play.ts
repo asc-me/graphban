@@ -86,3 +86,21 @@ test("at 390px the outline is a menu that closes after a choice", async ({ page 
   await expect(page.getByTestId("prd-outline-menu-list")).toBeHidden();
   await expect(page.getByTestId("where")).toHaveText("#section-3");
 });
+
+test("selecting a chip opens the items and leaves the scroll alone, and Escape returns focus to the chip", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${HARNESS}?approved=1`);
+  const chip = page.getByTestId("prd-section-chip").first();
+  await expect(chip).toHaveText("1 of 2 done", COMPILE);
+  await expect(page.getByTestId("prd-section-chip").nth(1)).toHaveText("no items yet");
+  const scroller = page.getByTestId("prd-read");
+  await chip.scrollIntoViewIfNeeded();
+  const before = await scroller.evaluate((el) => el.scrollTop);
+  await chip.click();
+  await expect(page.getByTestId("prd-section-item")).toHaveCount(2);
+  expect(await scroller.evaluate((el) => el.scrollTop)).toBe(before);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("prd-section-panel")).toHaveCount(0);
+  await expect(chip).toBeFocused();
+  expect(await scroller.evaluate((el) => el.scrollTop)).toBe(before);
+});

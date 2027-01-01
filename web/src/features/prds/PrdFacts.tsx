@@ -1,4 +1,5 @@
 import * as React from "react";
+import { Link } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -463,11 +464,19 @@ function SpecsBlock({ prd, body }: { prd: Prd; body: string }) {
 }
 
 /** The column beside the text on the reading page. */
-export function PrdSide({ prd, body, hasDiagram, refresh }: {
+export function PrdSide({ prd, body, hasDiagram, refresh, coverageLine }: {
   prd: Prd; body: string; hasDiagram: boolean; refresh: () => void;
+  /** The one line about the coverage call while it loads or when it failed (GRPH-3684). */
+  coverageLine?: React.ReactNode;
 }) {
   return (
-    <aside aria-label="PRD facts" data-testid="prd-read-facts" className="flex flex-col gap-5 md:w-72 md:flex-none">
+    <aside aria-label="PRD facts" data-testid="prd-read-facts" className="flex flex-col gap-5">
+      {coverageLine}
+      {(prd.status === "approved" || prd.status === "closed") && (
+        <Link to={`/prds/${encodeURIComponent(prd.id)}/acceptance`} className="text-accent underline" data-testid="prd-acceptance-link">
+          Acceptance
+        </Link>
+      )}
       {/* What Edit's facts band says, under the name it has there. Reference is present while
           the facts load, when they fail and once they are read, so this is never an empty gap. */}
       <div data-testid="spec-facts" className="flex flex-col gap-5">
