@@ -13,7 +13,7 @@ import time
 import zlib
 
 from contextlib import contextmanager
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, text as sql_text, update
 from sqlalchemy.orm import Session, defer, load_only, selectinload
@@ -2432,6 +2432,112 @@ def _pushed_after_green(evidence, pushed: str, recorded: str) -> bool:
                         for q in (e.get("predicates") or []))):
             last_green = i
     return last_push > last_green
+
+
+#: GRPH-3581. Written by the fleet supervisor (`gbfleet.supervisor.CI_WAIT_MARKER`) when a
+#: child exited before CI answered for its push.
+CI_WAIT_MARKER = "gbfleet: waiting on CI for head "
+_CI_WAIT_RE = re.compile(
+    re.escape(CI_WAIT_MARKER) + r"([0-9a-f]{7,40}) until (\d+), held by (\S+?)[;.]")
+
+
+def _ci_wait_fields(item) -> tuple[str, int, list, str]:
+    """`(head, until, suite_green flags, holder)` of the newest CI-wait note. `head` is ""
+    when there is none, or when the item has left that wait since.
+
+    A wait belongs to one claim. A handback (`RELEASED`) or a review transition written
+    after the note ends it: whoever holds the item next is building, not waiting. Without
+    that, a head that passed would keep a later builder's lapsed claim for good.
+    """
+    head, until, holder = "", 0, ""
+    evidence = getattr(item, "evidence", None)
+    bases = cut_from_commits(evidence)
+    for e in evidence or []:
+        if not isinstance(e, dict):
+            continue
+        detail = str(e.get("detail") or "")
+        got = _CI_WAIT_RE.search(detail)
+        if got:
+            head, until, holder = got.group(1), int(got.group(2)), got.group(3)
+        elif head:
+            if "review_sequence" in e or detail.startswith("RELEASED ("):
+                head, until, holder = "", 0, ""
+                continue
+            sha = _detail_push_sha(detail)
+            if sha and not any(same_commit(sha, base) for base in bases):
+                head = sha
+    flags: list = []
+    if head:
+        flags = [q.get("passed") for a in attestation_receipts(evidence)
+                 if same_commit(str(a.get("commit") or ""), head)
+                 for q in a.get("predicates") or []
+                 if isinstance(q, dict) and q.get("name") == CI_PREDICATE]
+    return head, until, flags, holder
+
+
+def _failed_suite_detail(evidence, head: str) -> str:
+    """What the newest failed `suite_green` at `head` says failed."""
+    for a in reversed(attestation_receipts(evidence)):
+        if not same_commit(str(a.get("commit") or ""), head):
+            continue
+        for q in a.get("predicates") or []:
+            if (isinstance(q, dict) and q.get("name") == CI_PREDICATE
+                    and q.get("passed") is False):
+                return str(q.get("detail") or a.get("detail") or "no job named") or "no job named"
+    return "no job named"
+
+
+def ci_wait_open(item, now: datetime | None = None) -> bool:
+    """Whether an exited builder's item is still held for CI, lease or no lease.
+
+    Only for the claim the note names: an item somebody else holds now is not in this wait.
+
+    - `suite_green` passed at the waited head: held, also past the note's deadline. The
+      drain moves it to review, and a drain that was down across the deadline must still
+      find it. Requeueing it starts a second builder on finished, green work.
+    - `suite_green` failed there: not held. It is offered for rework.
+    - No verdict: held until the deadline. The limit is for a head CI never reports.
+    """
+    head, until, flags, holder = _ci_wait_fields(item)
+    if not head or holder != str(getattr(item, "claimed_by", None) or ""):
+        return False
+    if True in flags:
+        return True
+    if flags:
+        return False
+    return (now or datetime.now(timezone.utc)).timestamp() < until
+
+
+def ci_wait_end_reason(item, now: datetime | None = None) -> str:
+    """Why an exited builder's CI wait is over, or "" while it still holds.
+
+    A red `suite_green` names the failing job. A deadline with no verdict names the wait.
+    A pass is "": the drain moves it to review, and a deadline must not call that a timeout.
+    The sentence is what `requeue_offline_items` passes to `release_item`, and what the
+    drain passes when it settles the child first — the same words on both paths (GRPH-3581).
+    "" as well when another agent holds the item now: its lapse is not this wait's ending.
+    """
+    head, until, flags, holder = _ci_wait_fields(item)
+    if not head or str(getattr(item, "claimed_by", None) or "") not in ("", holder):
+        return ""
+    passed = True in flags
+    failed = any(flag is False for flag in flags)
+    if failed and not passed:
+        return (f"gbfleet: CI red: suite_green failed at {head[:12]}: "
+                f"{_failed_suite_detail(getattr(item, 'evidence', None), head)}")
+    if passed:
+        return ""
+    if (now or datetime.now(timezone.utc)).timestamp() >= until:
+        return (f"gbfleet: waiting on CI at {head[:12]} passed its limit with no verdict")
+    return ""
+
+
+def ci_wait_release_reason(text: str) -> bool:
+    """Whether `text` is the rework sentence `ci_wait_end_reason` writes."""
+    reason = (text or "").strip()
+    return (reason.startswith("gbfleet: CI red: suite_green failed at ")
+            or (reason.startswith("gbfleet: waiting on CI at ")
+                and "passed its limit" in reason))
 
 
 def awaiting_own_ci(item) -> bool:
@@ -5781,6 +5887,9 @@ def _is_claimable(it: Item, cutoff) -> bool:
     from app.services.waits import is_decision_wait
     if is_decision_wait(it):
         return False
+    # GRPH-3581. Its builder exited before CI answered. The wait outlives the lease.
+    if it.status == "in_progress" and ci_wait_open(it):
+        return False
     # GRPH-2637. A live claim waiting on CI for its own push is not handed to a second
     # child. The hold ends with the lease: a holder quiet past `cutoff` is gone, and
     # keeping the item unclaimable then is how a head CI never reports stays stuck.
@@ -7676,6 +7785,12 @@ def release_item(db: Session, item_id: str, agent_id: str, to_status: str = "nex
     # wrote anything at all. Recording first would let an agent that claimed, typed a reason and
     # wrote no code keep the authorship — and with `built_by` set, `independent()` bars it from
     # reviewing the item it just handed back (GRPH-434/435).
+    # GRPH-3581. The sweep and the drain both release a red or timed-out CI wait through here.
+    # The sentence is the rework brief the next builder reads, so it also lands on
+    # `bounce_reason`. Any other reason stays a handback only: a release is not a bounce.
+    text = (reason or "").strip()
+    if text and ci_wait_release_reason(text) and not (item.bounce_reason or "").strip():
+        item.bounce_reason = text
     _record_handback(db, item, agent_id, reason, review=False)
     item.claimed_by = None
     item.claimed_at = None

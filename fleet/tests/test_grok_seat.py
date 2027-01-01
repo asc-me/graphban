@@ -168,13 +168,16 @@ def test_spawn_writes_the_grok_seat_as_toml_mcp_servers(
 
 @pytest.mark.parametrize("name", sorted(ADAPTERS))
 def test_every_adapter_launch_passes_its_own_seat_format(
-    name: str, tmp_path: Path, git_repo: Path
+    name: str, tmp_path: Path, git_repo: Path, monkeypatch
 ):
     """Declaring `seat_format` on the class and forgetting to pass it in `launch()`
     would write JSON to a TOML path and produce exactly the bug this ticket fixes —
     with the class looking correct."""
     from gbfleet.worktree import create
 
+    # OpenCode refuses a launch when its binary cannot say which servers the operator has,
+    # and a CI runner has no such binary.
+    monkeypatch.setattr("gbfleet.adapters.opencode.operator_servers", lambda binary: set())
     tree = create(git_repo, tmp_path / f"w-{name}", "wave", "1")
     adapter = ADAPTERS[name]
     launch = adapter.launch(SEAT, tree, tmp_path / "prompt.txt", Path(adapter.binary))

@@ -392,6 +392,7 @@ stack_publish -> link_device | existing
 stack_publish -> scan_inventory | existing
 stack_publish -> scan_topology | existing
 stack_publish -> scans | existing
+stack_publish -> spec_evidence | stack report labels counts come from the same check as GET /api/specs/labels
 stack_publish -> stack | existing
 suggestions -> events | existing
 sync_storage -> code_sync | existing
