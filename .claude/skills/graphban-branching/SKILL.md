@@ -19,7 +19,7 @@ Read the last 200 merged pull requests, or say how many there were. Read every o
 
 1. **Life of a change.** Hours from open to merge and lines changed: the median and the 90th percentile.
 2. **Collisions.** Open pull requests that conflict now, and pairs that touch the same file. Name the files that recur. GitHub works out conflicts on request, so read an `UNKNOWN` again before you count it.
-3. **What lands untested.** For the last 40 merges, compare the git tree the last passing pull request run checked out with the tree that landed. If they differ, that result was first tested after it landed. A head behind the base does not prove this: a GitHub `pull_request` run checks out a temporary merge with the base by default, not the head. The run's checkout log names that commit. If you cannot read it, the answer is unknown. Report how far heads were behind as its own number.
+3. **Tested tree against landed tree.** For the last 40 merges, compare the git tree the last passing pull request run checked out with the tree that landed, and report how many differ. The run's checkout log names the commit; if you cannot read it, that merge is unknown. A difference does not prove the landed tree was never tested before it landed: an earlier run or a merge queue may have tested it. Call it untested only when you have checked those runs too. A head behind the base does not prove this either, because a GitHub `pull_request` run checks out a temporary merge with the base by default. Report how far heads were behind as its own number.
 4. **Why the base breaks.** For each of the last 20 failed runs on the base branch: did the pull request pass, was it behind, and which step failed? A failed scan, lint or host on a pull request that was up to date is not a branching problem.
 5. **Repeats.** CI runs per pull request, and how many were cancelled because the branch or the base moved.
 6. **Releases.** How often, from which branch, and whether an older version still gets fixes.
@@ -31,7 +31,7 @@ If waiting for CI is the largest loss, run `graphban-ci-audit` to find where the
 
 | Model | Choose it when | What it costs |
 |---|---|---|
-| Short branches to the base | changes are small and merge within a day or so | the merged tree is first tested after it lands |
+| Short branches to the base | changes are small and merge within a day or so | when the base moves after the last run, the tree that lands may not be tested until after it lands |
 | Require up-to-date branches | few merges a day, and the base breaks on combinations | every merge makes the other branches run CI again |
 | Merge queue | many are ready at once, and the base breaks on combinations | a wait before landing. A queue that tests each entry protects the base and saves no CI time |
 | Group merging: one full run for several changes | many are ready at once, and a full run is expensive | a failed group must be split to find the cause |
