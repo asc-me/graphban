@@ -225,6 +225,26 @@ def test_setup_reports_a_refused_setting_as_a_failed_check_not_a_traceback(
     assert put[2]["method"] == "own" and put[2]["target_repo"] is None
 
 
+@pytest.mark.parametrize("cancel_at", ["method", "branch"])
+def test_setup_cancel_at_either_prompt_stores_nothing(
+        fork_repo, monkeypatch, home, cancel_at):
+    """Ctrl-C or EOF at a prompt is "cancel", not an empty answer taking the defaults."""
+    _patch_gh(monkeypatch, Gh())
+    client = Client()
+
+    def ask(prompt):
+        if cancel_at == "method" or "How does" not in prompt:
+            raise KeyboardInterrupt
+        return "fork"
+
+    lines = setup_mod.contribution_step(
+        client, "core", fork_repo, url=URL, interactive=True, ask=ask)
+
+    assert len(lines) == 1 and lines[0]["status"] == UNKNOWN
+    assert "nothing stored" in lines[0]["detail"]
+    assert [c for c in client.calls if c[0] == "PUT"] == []
+
+
 # ---- `gban contribution show` and `set` ---------------------------------------------------------
 
 def test_show_prints_the_setting_and_how_far_apart_the_two_are(monkeypatch, tmp_path, home):

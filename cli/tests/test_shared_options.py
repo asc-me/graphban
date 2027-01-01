@@ -22,6 +22,7 @@ NEEDS = {
     ("agents", "role"): ["A1", "worker"],
     ("keys", "mint"): ["--role", "worker"],
     ("harness", "test"): ["claude"],
+    ("contribution", "set"): ["own"],
     ("prd", "export"): ["GRPH-P1", "--corpus"],
 }
 

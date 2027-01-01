@@ -423,14 +423,18 @@ def set_setting(client, project: str, repo: str, *, method: str, target_repo=Non
     return saved, human
 
 
+class _Cancelled(Exception):
+    """The person ended input at a prompt (Ctrl-C or EOF): store nothing, not the defaults."""
+
+
 def _ask(ask, question: str) -> str:
     out_mod.ask(question)
     reader = input if ask is None else ask
     try:
         return reader("")
-    except (EOFError, KeyboardInterrupt):
+    except (EOFError, KeyboardInterrupt) as exc:
         out_mod.progress("")
-        return ""
+        raise _Cancelled() from exc
 
 
 def _choose_method(ask) -> str:
@@ -507,16 +511,14 @@ def setup_step(client, project: str, repo: Path | str, *, url: str = "",
         out_mod.progress(f"       {row}")
     if suggested is not None:
         out_mod.progress(f"Suggested: {suggested.name} ({note})")
-    method = _choose_method(ask)
-    if method not in ("fork", "follow", "own"):
+    try:
+        method = _choose_method(ask)
+        branch = None
+        if method in TARGETED_METHODS:
+            branch = _choose_branch(ask, counts, suggested, fork.parent)
+    except _Cancelled:
         return [_line("config", UNKNOWN, "contribution",
                       f"nothing stored for {fork.origin}; run `{would}`")]
-    branch = None
-    if method in TARGETED_METHODS:
-        branch = _choose_branch(ask, counts, suggested, fork.parent)
-        if not branch:
-            return [_line("config", UNKNOWN, "contribution",
-                          f"nothing stored for {fork.origin}; run `{would}`")]
     try:
         saved = _put(client, project, fork.origin, method=method,
                      target_repo=fork.parent if method in TARGETED_METHODS else None,
