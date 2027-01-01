@@ -6533,6 +6533,13 @@ class RepoContribution(Base):
     #: Paths in the repository never sent to the target.
     never_sent_paths: Mapped[list] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]")
+    #: Whether the watcher could read the target with the local GitHub login (GRPH-3556):
+    #: unknown | readable | unreadable. Unknown until a watcher reports a read.
+    target_state: Mapped[str] = mapped_column(
+        String, nullable=False, default="unknown", server_default="unknown")
+    #: When the watcher last read the target. The login itself is never stored.
+    target_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class ArbiterWatcherReport(Base):

@@ -2321,6 +2321,47 @@ def open_cycle(gate: Callable[[], str], log: Callable[[str], None] = print) -> N
             log(text)
 
 
+def report_target_reads(client: Graphban, *, repo: Path | str,
+                        project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
+    """Read this checkout's contribution target with the local GitHub login and report it
+    to the server with the time (GRPH-3556, P170).
+
+    The request names the target `read_target` was given, plus readable/unreadable and the
+    time; the login stays on this machine. A repository with no target reports nothing.
+    Returns the saved contribution setting, or None when there was nothing to report.
+    """
+    from . import upstream_sync
+
+    origin = upstream_sync.local_origin(repo)
+    if not origin:
+        log(f"watcher: no origin under {repo}; no contribution target to report")
+        return None
+    project = project_id or client.project_id
+    if not project:
+        # Without --project, use the same key-scoped project as the watcher report.
+        # Both watcher paths can read it from the spend limits without posting a notice.
+        project = client.get_spend_limits().get("project_id")
+        if not project:
+            raise ObservationRefused("spend limits did not name the watcher's project")
+    got = client.get_contributions(project, repo=origin)
+    rows = got.get("contributions") or []
+    if not rows:
+        return None
+    setting = rows[0]
+    target = setting.get("target_repo")
+    if not target:
+        return None
+    reading = upstream_sync.read_target(target, repo_path=repo)
+    saved = client.post_target_report(
+        project_id=project, repo=setting["repo"], target_repo=target,
+        readable=reading.readable, checked_at=reading.checked_at,
+    )
+    state = saved.get("target_state") or ("readable" if reading.readable else "unreadable")
+    log(f"watcher: target {target} for {setting['repo']} is {state} "
+        f"(read at {reading.checked_at})")
+    return saved
+
+
 def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen],
           every: int, busy: Callable[[], str | None] = lambda: None,
           log: Callable[[str], None] = print,
@@ -2331,6 +2372,7 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
           paused: Callable[[], bool] = lambda: False,
           announce: Callable[[str, str], None] = lambda kind, subject: None,
           report: Callable[[], None] = lambda: None,
+          targets: Callable[[], None] = lambda: None,
           settle: Callable[[], object] = lambda: None,
           unopted: bool = False,
           record: RecordView | None = None,
@@ -2392,6 +2434,10 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
                 report()
             except Exception as exc:  # noqa: BLE001 — a report that did not land costs nothing
                 log(f"watcher: its cycle report did not land ({exc})")
+            try:
+                targets()
+            except Exception as exc:  # noqa: BLE001 — one failed target read costs nothing
+                log(f"watcher: its target read did not report ({exc})")
         if not stop and not ride_out(outage, turn):
             continue
         children = _finish(children, announce)
@@ -3754,7 +3800,8 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                   start_outside: Callable[[dict, str], object] | None = None,
                   note: Callable[[str, str], None] = lambda item, why: None,
                   seat_key: SeatKeyMint | None = None,
-                  start_bound: Callable[[str, str, str], subprocess.Popen] | None = None
+                  start_bound: Callable[[str, str, str], subprocess.Popen] | None = None,
+                  targets: Callable[[], None] = lambda: None
                   ) -> None:
     """As `watch`: stay alive while a reviewer this process started runs.
 
@@ -3798,6 +3845,10 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
     while True:
         if not paused_now(paused, log):
             open_cycle(gate, log)
+            try:
+                targets()
+            except Exception as exc:  # noqa: BLE001 — one failed target read costs nothing
+                log(f"watcher: its target read did not report ({exc})")
             if not ride_out(outage, lambda: review_cycle(
                     view, adapter=adapter, model=model, directory=directory, mint=mint,
                     busy=busy, log=log, gate=gate, start=begin,
