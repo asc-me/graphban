@@ -29,6 +29,11 @@ const selectClass =
 export const GRANT =
   "An outgoing link lets this project's agents read the other project, file items there, and add a dependency from their own item.";
 
+/** What an incoming link grants, written from the receiving side: the OTHER project gains access. */
+export function incomingGrant(other: string): string {
+  return `Accepting lets ${other}'s agents read this project, file items here, and make their own items wait on ours.`;
+}
+
 function day(iso: string | null): string {
   if (!iso) return "time not recorded";
   return iso.slice(0, 10);
@@ -71,8 +76,12 @@ function removalText(link: ProjectLinkView): string {
   return "removal not recorded";
 }
 
+/** Whether the link gives reach now. Decided from the row's facts, never from the words
+ *  {@link removalText} shows: a link made before owners were asked is live too. */
 export function isLive(link: ProjectLinkView): boolean {
-  return removalText(link) === "live";
+  if (link.removed_at) return false;
+  if (link.consent === "requested" || link.consent === "declined") return false;
+  return link.filing === "open";
 }
 
 /** Whether the link carries a contract, and the way to the reader (GRPH-3014). An empty
@@ -252,8 +261,11 @@ export function ProjectLinksPanel() {
                     {link.direction === "out"
                       ? "waiting for the owner"
                       : "waiting for the owner of this project to answer"}
-                    {" — "}{GRANT}
+                    {" — "}{link.direction === "in" ? incomingGrant(other) : GRANT}
                   </p>
+                )}
+                {link.can_answer && link.direction === "in" && link.consent !== "requested" && (
+                  <p className="mt-1" data-testid="link-grant">{incomingGrant(other)}</p>
                 )}
                 {link.can_answer && (
                   <div className="mt-2 flex gap-2">
