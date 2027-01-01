@@ -35,10 +35,18 @@ def _exports() -> dict:
     return dict(sorted(out.items()))
 
 
+def _type(t) -> str:
+    """The type's class and its settings, not `str(t)`: SQLAlchemy 2.0 spells Float "FLOAT" and
+    2.1 spells it "DOUBLE", so the rendered text differs between the locked version and others."""
+    extra = {k: getattr(t, k) for k in ("length", "precision", "scale", "timezone")
+             if getattr(t, k, None) not in (None, False)}
+    return type(t).__name__ + (json.dumps(extra, sort_keys=True) if extra else "")
+
+
 def _column(col) -> dict:
     return {
         "name": col.name,
-        "type": str(col.type),
+        "type": _type(col.type),
         "nullable": bool(col.nullable),
         "primary_key": bool(col.primary_key),
         "server_default": (str(col.server_default.arg) if col.server_default is not None else None),
