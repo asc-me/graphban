@@ -47,10 +47,9 @@ credential wrote is not evidence this run checked anything.
 The separate --fleet-plan mode prints a proposed set of backend test files for a shadow
 comparison. It runs no scans or tests and writes no attestation. Required CI stays in force.
 
-The backend selection (GRPH-3610) has its own modes, none of which scans or attests:
---backend-plan prints the tests a diff selects, --backend-history replays that on recent
-commits, and --map-due, --shard-map and --record-map are the three steps of
-`.github/workflows/backend-test-map.yml`, which records the file->tests map the plan reads.
+The small backend check (GRPH-3610) has two modes, neither of which scans, runs a test or
+attests: --backend-plan prints the test files a diff selects, with a reason for each, and
+--backend-history replays that on recent commits.
 """
 from __future__ import annotations
 
@@ -94,8 +93,6 @@ MAPPED: tuple[tuple[str, str], ...] = (
     (".github/workflows/ci.yml", "backend/"),
     # Runs shell on our self-hosted runners; scanned like ci.yml (docs/ci-runners.md).
     (".github/workflows/stale-base.yml", "backend/"),
-    # Records the backend test map on our runners; test_ci_shape.py reads it (GRPH-3610).
-    (".github/workflows/backend-test-map.yml", "backend/"),
     # Same self-hosted merge-and-call path as stale-base; scanned with ci.yml.
     (".github/workflows/group-trial.yml", "backend/"),
     # The release workflows run scripts/graphban_release.py (GRPH-2518) — scanned with it.
@@ -344,12 +341,13 @@ def fleet_diff_plan(repo: pathlib.Path, *, base: str, head: str) -> dict:
         return _full_plan(f"diff not computed: {e}")
 
 
-# ---- backend selection (GRPH-3610, spec GRPH-P172) --------------------------------------
-# Selection only. It does not change which tests a PR runs; the full run on the group still
-# catches a miss before anything merges.
+# ---- the small backend check (GRPH-3610, spec GRPH-P172) --------------------------------
+# This only produces the list. It does not change which tests a PR runs. The list is meant
+# to miss things: the full run on the group catches them before anything merges.
 
 BACKEND_ENGINES = ["sqlite", "postgres"]
-MAP_MAX_AGE_DAYS = 7
+#: An app file that more test files than this import directly adds none of them.
+MAX_DIRECT_IMPORTERS = 60
 # A test that walks a list of everything. `PROJECT_GUARD_FILES` in conftest must name it.
 # Routes, tables, migrations, tools, locks, docs and generated files — the kinds GRPH-P172
 # names. A new test of any of those kinds that lacks the marker fails `unmarked_guards`.
@@ -361,19 +359,29 @@ GUARD_SHAPE = re.compile(
     r"|docs/completeness-baseline|Path\([\"']docs[\"']\)|[\"']docs[\"']\s*/"
     r"|docs\.glob|docs.*(?:listdir|iterdir|rglob)"
     r"|gen_playbooks\.py|gen_subagents\.py")
-_FULL_RULES = (  # (rule, predicate on a repo path)
-    ("migration", lambda p: p.startswith("backend/alembic/") or p == "backend/alembic.ini"),
-    ("dependencies", lambda p: pathlib.PurePosixPath(p).name in (
-        "pyproject.toml", "uv.lock", "package.json", "package-lock.json")),
-    ("shared test setup", lambda p: p.startswith("backend/tests/")
-        and not pathlib.PurePosixPath(p).name.startswith("test_")),
+# A test that runs alembic or reads a migration file. A path such as
+# "backend/alembic/versions/0400_x.py" used as test data does not match.
+MIGRATION_TEST_SHAPE = re.compile(
+    r"^\s*(?:from alembic\b|import alembic\b)|ScriptDirectory"
+    r"|[\"']alembic[\"']\s*/\s*[\"']versions[\"']|alembic\.ini|versions.*(?:glob|iterdir)",
+    re.MULTILINE)
+# Changes the small check says little about. They get the same list as any other change;
+# the plan names them so the reviewer knows their full run is the one on the group.
+_GROUP_RULES = (  # (kind, predicate on a repo path)
+    ("dependencies", lambda p: p in ("backend/pyproject.toml", "backend/uv.lock")),
+    ("shared test setup", lambda p: p.startswith("backend/tests/") and not _is_test(p)),
     ("selection", lambda p: p in ("scripts/scan_ci.py", "backend/tests/test_scan_ci.py")),
     ("ci workflow", lambda p: p.startswith(".github/workflows/")),
 )
 
 
-def _backend_full(rule: str, detail: str) -> dict:
-    return {"mode": "full", "rule": rule, "tests": [], "reasons": [f"{rule}: {detail}"]}
+def _is_test(path: str) -> bool:
+    return (path.startswith("backend/tests/") and path.endswith(".py")
+            and pathlib.PurePosixPath(path).name.startswith("test_"))
+
+
+def _is_migration(path: str) -> bool:
+    return path.startswith("backend/alembic/") or path == "backend/alembic.ini"
 
 
 def guard_files(repo: pathlib.Path) -> set[str]:
@@ -392,6 +400,20 @@ def unmarked_guards(repo: pathlib.Path) -> list[str]:
     return sorted(
         t.name for t in (repo / "backend/tests").glob("test_*.py")
         if t.name not in marked and t.name != "test_scan_ci.py" and GUARD_SHAPE.search(t.read_text(encoding="utf-8")))
+
+
+def migration_tests(repo: pathlib.Path) -> list[str]:
+    """The test files that run alembic or read a migration file."""
+    found = []
+    for t in (repo / "backend/tests").glob("test_*.py"):
+        try:
+            text = t.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        # This file holds the shape as test data; it is selected by the `selection` rule.
+        if t.name != "test_scan_ci.py" and MIGRATION_TEST_SHAPE.search(text):
+            found.append(t.relative_to(repo).as_posix())
+    return sorted(found)
 
 
 def _module_name(rel: str) -> str:
@@ -430,386 +452,42 @@ def import_graph(repo: pathlib.Path) -> dict[str, set[str]]:
     return graph
 
 
-def importers(graph: dict[str, set[str]], target: str) -> set[str]:
-    """Every file that reaches `target` through imports, however many modules apart."""
-    reverse: dict[str, set[str]] = {}
-    for src, dsts in graph.items():
-        for d in dsts:
-            reverse.setdefault(d, set()).add(src)
-    seen: set[str] = set()
-    todo = [target]
-    while todo:
-        for src in reverse.get(todo.pop(), ()):
-            if src not in seen:
-                seen.add(src)
-                todo.append(src)
-    return seen
+def direct_importers(graph: dict[str, set[str]]) -> dict[str, list[str]]:
+    """App file -> the test files that import it themselves, not through another module."""
+    found: dict[str, list[str]] = {}
+    for src in sorted(graph):
+        if _is_test(src):
+            for target in graph[src]:
+                if target.startswith("backend/app/"):
+                    found.setdefault(target, []).append(src)
+    return found
 
 
-# pytest-cov `--cov-context=test` writes `tests/test_foo.py::test_bar|setup` (and `|run`,
-# `|teardown`). That mode switches context at the start of the test item, so fixture setup
-# and teardown are credited to the test. coverage's `dynamic_context=test_function` does not.
-_COV_PHASE = re.compile(r"\|(?:setup|run|teardown)$")
+@dataclass
+class BackendTree:
+    """What a plan reads from the checkout. Read once, so a replay can reuse it."""
+    guards: list[str]
+    migration_tests: list[str]
+    importers: dict[str, list[str]]
+
+    @classmethod
+    def read(cls, repo: pathlib.Path) -> "BackendTree":
+        return cls(guards=sorted(f"backend/tests/{n}" for n in guard_files(repo)),
+                   migration_tests=migration_tests(repo),
+                   importers=direct_importers(import_graph(repo)))
 
 
-def _app_rel(path: str) -> str | None:
-    """Repo path of a measured app file, or None when it is not backend app code."""
-    rel = pathlib.PurePath(path).as_posix()
-    if "backend/app/" in rel:
-        return "backend/app/" + rel.split("backend/app/", 1)[1]
-    if "/app/" in rel:
-        return "backend/app/" + rel.split("/app/", 1)[1]
-    if rel.startswith("app/"):
-        return "backend/" + rel
-    return None
+def backend_plan(repo: pathlib.Path, files: list[str], *,
+                 tree: BackendTree | None = None) -> dict:
+    """The small backend check for a diff: each test file with the reasons it is there.
 
-
-def test_path_from_context(ctx: str) -> str:
-    """The backend test file a pytest-cov context names. Raises if it cannot be resolved."""
-    node = _COV_PHASE.sub("", ctx.replace("\\", "/"))
-    head = node.split("::", 1)[0]
-    if head.startswith("backend/tests/") and pathlib.PurePosixPath(head).name.startswith("test_"):
-        return head
-    if head.startswith("tests/") and pathlib.PurePosixPath(head).name.startswith("test_"):
-        return "backend/" + head
-    raise DiffError(f"coverage context {ctx!r} does not resolve to a test file")
-
-
-def _coverage_tests(data_file: str) -> dict[str, set[str]]:
-    """App file -> test files, read from one pytest-cov data file (`--cov-context=test`).
-
-    Empty contexts are import-time execution, not a test, and are skipped. Any other
-    context that does not resolve to a test file is an error: dropping it would be a
-    silent miss.
+    Every test runs on both engines. The list is the union of every project-wide guard, the
+    test files the diff changes, the test files that directly import a changed app file,
+    and the migration tests when the diff touches a migration. No change selects the full
+    suite. `left_out` names each changed app file that too many tests import to narrow
+    down. `full_run_in_group` names each change the small check says little about.
     """
-    import coverage  # only the recording run has it
-    # coverage reads a missing file as empty data, with no error.
-    if not pathlib.Path(data_file).is_file():
-        raise DiffError(f"coverage data file {data_file} does not exist")
-    data = coverage.CoverageData(basename=data_file)
-    data.read()
-    files: dict[str, set[str]] = {}
-    unresolved: set[str] = set()
-    resolved: dict[str, str] = {}
-    for f in data.measured_files():
-        rel = _app_rel(f)
-        if rel is None:
-            continue
-        seen: set[str] = set()
-        for cs in data.contexts_by_lineno(f).values():
-            seen.update(cs)
-        tests: set[str] = set()
-        for ctx in seen:
-            if not ctx:
-                continue
-            if ctx not in resolved:
-                try:
-                    resolved[ctx] = test_path_from_context(ctx)
-                except DiffError:
-                    unresolved.add(ctx)
-                    continue
-            tests.add(resolved[ctx])
-        files[rel] = tests
-    if unresolved:
-        sample = ", ".join(sorted(unresolved)[:5])
-        raise DiffError(f"coverage context does not resolve to a test file: {sample}")
-    return files
-
-
-def _shard_of(shard: str) -> tuple[int, int]:
-    """`2/3` -> (2, 3), the form `GRAPHBAN_TEST_SHARD` takes."""
-    m = re.fullmatch(r"(\d+)/(\d+)", shard.strip())
-    if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
-        raise DiffError(f"shard {shard!r} is not N/M with 1 <= N <= M")
-    return int(m.group(1)), int(m.group(2))
-
-
-def map_from_coverage(data_file: str, *, commit: str, engine: str, shard: str) -> dict:
-    """One shard's part of the map, from the coverage data of a pytest run that PASSED.
-
-    The caller runs this only after pytest exits 0: a shard that failed, timed out or lost
-    a worker has partial coverage, and its part must not exist. A shard that names no test
-    is refused here, because coverage that recorded nothing reads as "no test ran this
-    file" for every file.
-    """
-    if engine not in BACKEND_ENGINES:
-        raise DiffError(f"engine {engine!r} is not one of {BACKEND_ENGINES}")
-    n, of = _shard_of(shard)
-    files = _coverage_tests(data_file)
-    tests = set().union(*files.values()) if files else set()
-    if not tests:
-        raise DiffError(f"{engine} shard {n}/{of} recorded no test in {data_file}")
-    return {"commit": commit, "engine": engine, "shard": n, "of": of, "tests": len(tests),
-            "files": {k: sorted(v) for k, v in sorted(files.items())}}
-
-
-def write_shard_map(data_file: str, out: str, *, commit: str, engine: str,
-                    shard: str) -> dict:
-    part = map_from_coverage(data_file, commit=commit, engine=engine, shard=shard)
-    path = pathlib.Path(out)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(part) + "\n", encoding="utf-8")
-    return part
-
-
-def combine_shards(shard_dir: str, *, commit: str, recorded_at: float | None = None) -> dict:
-    """The whole map from the shard parts under `shard_dir`, or a `DiffError` naming what
-    is missing.
-
-    Complete means: for each engine in `BACKEND_ENGINES`, parts 1..M of the M that engine's
-    parts declare, all recorded at `commit`. A shard whose pytest step failed uploaded no
-    part, so it is missing here and no map is written; the plan then runs everything.
-    """
-    parts: dict[str, dict[int, dict]] = {}
-    for path in sorted(pathlib.Path(shard_dir).rglob("*.json")):
-        try:
-            part = json.loads(path.read_text(encoding="utf-8"))
-            engine, n, of = part["engine"], int(part["shard"]), int(part["of"])
-            files = part["files"]
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            raise DiffError(f"shard part {path.name} cannot be read: {e}") from e
-        if part.get("commit") != commit:
-            raise DiffError(f"{engine} shard {n}/{of} was recorded at "
-                            f"{str(part.get('commit'))[:9]}, not {commit[:9]}")
-        if not isinstance(files, dict) or not part.get("tests") or not 1 <= n <= of:
-            raise DiffError(f"{engine} shard {n}/{of} names no test or is not a shard")
-        if n in parts.setdefault(engine, {}):
-            raise DiffError(f"{engine} shard {n}/{of} is there twice")
-        parts[engine][n] = part
-    missing = []
-    counts: dict[str, int] = {}
-    for engine in BACKEND_ENGINES:
-        got = parts.get(engine) or {}
-        totals = {p["of"] for p in got.values()}
-        if not got:
-            missing.append(f"every {engine} shard")
-            continue
-        if len(totals) != 1:
-            raise DiffError(f"{engine} shards disagree on how many there are: {sorted(totals)}")
-        of = totals.pop()
-        missing += [f"{engine} {n}/{of}" for n in range(1, of + 1) if n not in got]
-        counts[engine] = of
-    unexpected = sorted(set(parts) - set(BACKEND_ENGINES))
-    if unexpected:
-        raise DiffError(f"shard parts for an engine the selection does not run: {unexpected}")
-    if missing:
-        raise DiffError("the map needs every shard to have passed; missing: "
-                        + ", ".join(missing))
-    files: dict[str, set[str]] = {}
-    for got in parts.values():
-        for part in got.values():
-            for rel, tests in part["files"].items():
-                files.setdefault(rel, set()).update(tests)
-    return {"commit": commit, "recorded_at": recorded_at or time.time(),
-            "engines": counts, "shards": sum(counts.values()),
-            "files": {k: sorted(v) for k, v in sorted(files.items())}}
-
-
-def record_map(shard_dir: str, out: str, *, commit: str,
-               recorded_at: float | None = None) -> dict:
-    """Write the map a later plan can fetch. Writes nothing unless every shard is there."""
-    recorded = combine_shards(shard_dir, commit=commit, recorded_at=recorded_at)
-    path = pathlib.Path(out)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
-    return recorded
-
-
-# The daily recording refreshes a map this long before a plan would refuse it for age, so a
-# quiet week does not end with every plan running everything.
-MAP_REFRESH_DAYS = MAP_MAX_AGE_DAYS - 2
-
-
-def map_due(repo: pathlib.Path, *, last_commit: str, last_recorded_at: float,
-            head: str = "HEAD", now: float | None = None, force: bool = False) -> dict:
-    """Whether the scheduled run should record a new map, and why.
-
-    A recording is the whole backend suite again with coverage, so it is skipped when the
-    last map is still right: nothing under `backend/` changed since its commit and it is
-    not near the age a plan refuses. Anything that cannot be read answers "due".
-    """
-    now = time.time() if now is None else now
-    if force:
-        return {"due": True, "reason": "forced by whoever started the run"}
-    if not last_commit:
-        return {"due": True, "reason": "no earlier map was found"}
-    age = (now - last_recorded_at) / 86400
-    if age > MAP_REFRESH_DAYS:
-        return {"due": True, "reason": f"the map of {last_commit[:9]} is {age:.1f} days old; "
-                                       f"a plan refuses it after {MAP_MAX_AGE_DAYS}"}
-    try:
-        _git(repo, "merge-base", "--is-ancestor", last_commit, head)
-        changed = [p for p in _git(repo, "diff", "--name-only", last_commit, head, "--",
-                                   "backend/").splitlines() if p]
-    except DiffError as e:
-        return {"due": True, "reason": f"the map of {last_commit[:9]} cannot be compared "
-                                       f"with {head[:9]}: {e}"}
-    if changed:
-        return {"due": True, "reason": f"{len(changed)} file(s) under backend/ changed since "
-                                       f"the map of {last_commit[:9]}"}
-    return {"due": False, "reason": f"nothing under backend/ changed since the map of "
-                                    f"{last_commit[:9]}, recorded {age:.1f} days ago"}
-
-
-def _epoch(text: str) -> float:
-    """Seconds since the epoch from a number or an ISO 8601 time (`2026-12-31T04:23:00Z`)."""
-    text = text.strip()
-    if not text:
-        return 0.0
-    try:
-        return float(text)
-    except ValueError:
-        import datetime
-        when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=datetime.timezone.utc)
-        return when.timestamp()
-
-
-def map_of_app_files(repo: pathlib.Path, commit: str, *,
-                     recorded_at: float | None = None) -> dict:
-    """A map that knows every app file and names no tests. For history replay when no
-    recorded map is given: unknown-file then fires only for paths outside `backend/app/`."""
-    files = {}
-    root = repo / "backend" / "app"
-    if root.is_dir():
-        for f in root.rglob("*.py"):
-            files[f.relative_to(repo).as_posix()] = []
-    return {"commit": commit, "recorded_at": recorded_at or time.time(),
-            "engines": {e: 1 for e in BACKEND_ENGINES}, "shards": len(BACKEND_ENGINES),
-            "files": files}
-
-
-def backend_history(repo: pathlib.Path, *, limit: int = 150, test_map: dict | None = None,
-                    ref: str = "HEAD", now: float | None = None) -> dict:
-    """Replay `backend_plan` on the last `limit` commits of `ref`.
-
-    The reviewer of GRPH-3610 ran this on main with a map that knows every app file.
-    Pass a recorded map to repeat it with real coverage data. Does not change the
-    import rule or the unknown-file rule.
-    """
-    now = time.time() if now is None else now
-    shas = [s for s in _git(repo, "log", f"-n{limit}", "--format=%H", ref).splitlines() if s]
-    n_tests = len(list((repo / "backend/tests").glob("test_*.py")))
-    graph = import_graph(repo)
-    rows = []
-    full = unknown = unknown_docs = migrations = selected = 0
-    backend_full = backend_unknown = backend_unknown_docs = backend_selected = 0
-    selected_counts: list[int] = []
-    backend_selected_counts: list[int] = []
-    # Tests selected for a reason other than imports: changed, ran the file, or a guard.
-    not_only_imports: list[int] = []
-    touched_backend = 0
-    for sha in shas:
-        try:
-            parent = _git(repo, "rev-parse", f"{sha}^").strip()
-            files = changed_files(repo, parent, sha)
-        except DiffError:
-            try:
-                files = [p for p in _git(repo, "diff-tree", "--no-commit-id", "--name-only",
-                                         "-r", "--root", sha).splitlines() if p]
-            except DiffError:
-                continue
-        backend_touch = any(p.startswith("backend/") for p in files)
-        if backend_touch:
-            touched_backend += 1
-        head_map = test_map if test_map is not None else map_of_app_files(
-            repo, sha, recorded_at=now)
-        # History replay asks what the selection WOULD do on that commit's tree. The
-        # map's commit is rewritten to this sha so the ancestor check does not force
-        # a full run for every older commit.
-        replay_map = {**head_map, "commit": sha, "recorded_at": now}
-        plan = backend_plan(repo, files, test_map=replay_map, head=sha, now=now, graph=graph)
-        row = {"commit": sha, "mode": plan["mode"], "rule": plan.get("rule") or "",
-               "files": files, "n_tests": len(plan.get("tests") or [])}
-        rows.append(row)
-        if plan["mode"] == "full":
-            full += 1
-            rule = plan.get("rule") or ""
-            if rule == "unknown file":
-                unknown += 1
-                if any(p.startswith("docs/") for p in files):
-                    unknown_docs += 1
-            if rule == "migration":
-                migrations += 1
-            if backend_touch:
-                backend_full += 1
-                if rule == "unknown file":
-                    backend_unknown += 1
-                    if any(p.startswith("docs/") for p in files):
-                        backend_unknown_docs += 1
-        else:
-            selected += 1
-            selected_counts.append(len(plan["tests"]))
-            not_only_imports.append(sum(
-                1 for t in plan["tests"]
-                if any(not r.startswith("imports ") for r in t["reasons"])))
-            if backend_touch:
-                backend_selected += 1
-                backend_selected_counts.append(len(plan["tests"]))
-    selected_counts.sort()
-    backend_selected_counts.sort()
-    median = selected_counts[len(selected_counts) // 2] if selected_counts else 0
-    not_only_imports.sort()
-    median_other = not_only_imports[len(not_only_imports) // 2] if not_only_imports else 0
-    backend_median = (backend_selected_counts[len(backend_selected_counts) // 2]
-                      if backend_selected_counts else 0)
-    return {"ref": ref, "limit": limit, "commits": len(rows),
-            # Which map the replay used: a recorded one, or the stand-in that names no test.
-            "map": "recorded" if test_map is not None else "app files only",
-            "map_commit": (test_map or {}).get("commit", ""),
-            "map_files": len((test_map or {}).get("files") or {}),
-            "touched_backend": touched_backend, "full": full, "selected": selected,
-            "unknown_file": unknown, "unknown_docs": unknown_docs,
-            "migrations": migrations, "median_selected": median,
-            # The same plans counted without the tests that are there only through imports.
-            # A measurement for the owner's question; the import rule itself is unchanged.
-            "median_selected_not_only_imports": median_other,
-            "backend_full": backend_full, "backend_selected": backend_selected,
-            "backend_unknown_file": backend_unknown,
-            "backend_unknown_docs": backend_unknown_docs,
-            "backend_median_selected": backend_median,
-            "test_files": n_tests, "rows": rows}
-
-
-def _map_problem(repo: pathlib.Path, test_map: dict | None, head: str, now: float) -> str:
-    if not test_map or not isinstance(test_map.get("files"), dict) or not test_map.get("commit"):
-        return "no test map from a full run on main"
-    # A map is written only when every shard of both engines passed (`combine_shards`). One
-    # that does not say so may hold partial coverage, which names too few tests.
-    engines = test_map.get("engines")
-    if (not isinstance(engines, dict)
-            or any(type(engines.get(e)) is not int or engines[e] < 1 for e in BACKEND_ENGINES)
-            or test_map.get("shards") != sum(engines[e] for e in BACKEND_ENGINES)):
-        return (f"map from {test_map['commit'][:9]} does not say every shard of "
-                f"{' and '.join(BACKEND_ENGINES)} passed")
-    age = now - float(test_map.get("recorded_at") or 0)
-    if age > MAP_MAX_AGE_DAYS * 86400:
-        return f"map from {test_map['commit'][:9]} is {age / 86400:.0f} days old (limit {MAP_MAX_AGE_DAYS})"
-    try:
-        _git(repo, "merge-base", "--is-ancestor", test_map["commit"], head)
-    except DiffError:
-        return f"map commit {test_map['commit'][:9]} is not an ancestor of {head[:9]}"
-    return ""
-
-
-def backend_plan(repo: pathlib.Path, files: list[str], *, test_map: dict | None,
-                 head: str = "HEAD", now: float | None = None,
-                 graph: dict[str, set[str]] | None = None) -> dict:
-    """The backend tests to run for a diff, each with the reasons it is there and the engines.
-
-    `mode` is `select` or `full`; a full plan names the `rule` that applied. By file, not by
-    line: a test that ran any code in a changed file is selected.
-    """
-    now = time.time() if now is None else now
-    for rule, hit in _FULL_RULES:
-        for path in files:
-            if hit(path):
-                return _backend_full(rule, path)
-    problem = _map_problem(repo, test_map, head, now)
-    if problem:
-        return _backend_full("stale or missing map", problem)
-
+    tree = BackendTree.read(repo) if tree is None else tree
     picked: dict[str, list[str]] = {}
 
     def add(test: str, reason: str) -> None:
@@ -818,29 +496,86 @@ def backend_plan(repo: pathlib.Path, files: list[str], *, test_map: dict | None,
             if reason not in reasons:
                 reasons.append(reason)
 
-    graph = import_graph(repo) if graph is None else graph
-    for path in files:
-        if path.startswith("backend/tests/") and pathlib.PurePosixPath(path).name.startswith("test_"):
+    left_out = []
+    in_group = []
+    for path in sorted(set(files)):
+        if _is_test(path):
             add(path, "changed in this diff")
-            continue
-        known = test_map["files"].get(path)
-        if known is None:
-            return _backend_full("unknown file", f"{path} is not in the map")
-        for test in known:
-            if not (repo / test).is_file():
-                return _backend_full(
-                    "unresolved map context",
-                    f"{test} from the map of {path} is not a test file")
-            add(test, f"ran code in {path} in the full run on {test_map['commit'][:9]}")
-        for src in sorted(importers(graph, path)):
-            if src.startswith("backend/tests/") and pathlib.PurePosixPath(src).name.startswith("test_"):
-                add(src, f"imports {path}, directly or through other modules")
-    for name in sorted(guard_files(repo)):
-        add(f"backend/tests/{name}", "project-wide guard, always selected")
-    return {"mode": "select", "rule": "", "engines": BACKEND_ENGINES,
+        elif path.startswith("backend/app/") and path.endswith(".py"):
+            tests = tree.importers.get(path, [])
+            if len(tests) > MAX_DIRECT_IMPORTERS:
+                left_out.append({
+                    "path": path, "importers": len(tests),
+                    "reason": f"{len(tests)} test files import {path} directly, more than "
+                              f"{MAX_DIRECT_IMPORTERS}: too central to narrow down, so it "
+                              "adds none; the full run on the group covers it"})
+            for test in tests if len(tests) <= MAX_DIRECT_IMPORTERS else ():
+                add(test, f"imports {path} directly")
+        if _is_migration(path):
+            for test in tree.migration_tests:
+                add(test, f"migration test; the diff touches {path}")
+        for kind, hit in _GROUP_RULES:
+            if hit(path):
+                in_group.append({
+                    "kind": kind, "path": path,
+                    "reason": f"{kind}: the small check says little about a change to "
+                              f"{path}; its full run is in the group"})
+    for test in tree.guards:
+        add(test, "project-wide guard, always selected")
+    return {"mode": "small", "engines": BACKEND_ENGINES,
             "tests": [{"path": t, "engines": BACKEND_ENGINES, "reasons": r}
                       for t, r in sorted(picked.items())],
-            "reasons": [f"{t}: {'; '.join(r)}" for t, r in sorted(picked.items())]}
+            "reasons": [f"{t}: {'; '.join(r)}" for t, r in sorted(picked.items())],
+            "left_out": left_out, "full_run_in_group": in_group}
+
+
+def backend_history(repo: pathlib.Path, *, limit: int = 150, ref: str = "HEAD") -> dict:
+    """Replay `backend_plan` on the last `limit` commits of `ref`.
+
+    Each commit's own changed files, against the guard list, the migration tests and the
+    imports of the tree that is checked out now. It counts test files, not test time.
+    """
+    shas = [s for s in _git(repo, "log", f"-n{limit}", "--format=%H", ref).splitlines() if s]
+    tree = BackendTree.read(repo)
+    rows = []
+    sizes: list[int] = []
+    kinds: dict[str, int] = {}
+    central: dict[str, int] = {}
+    for sha in shas:
+        try:
+            parent = _git(repo, "rev-parse", f"{sha}^").strip()
+            files = changed_files(repo, parent, sha)
+        except DiffError:
+            continue
+        plan = backend_plan(repo, files, tree=tree)
+        backend = bool(touched(files).components.get("backend/"))
+        row = {"commit": sha, "backend": backend, "n_tests": len(plan["tests"]),
+               "migration": any(_is_migration(p) for p in files),
+               "kinds": sorted({g["kind"] for g in plan["full_run_in_group"]}),
+               "left_out": [entry["path"] for entry in plan["left_out"]]}
+        rows.append(row)
+        if not backend:
+            continue
+        sizes.append(row["n_tests"])
+        for kind in row["kinds"]:
+            kinds[kind] = kinds.get(kind, 0) + 1
+        for path in row["left_out"]:
+            central[path] = central.get(path, 0) + 1
+    sizes.sort()
+    on_backend = [r for r in rows if r["backend"]]
+    return {"ref": ref, "limit": limit, "commits": len(rows),
+            "touched_backend": len(on_backend),
+            "test_files": len(list((repo / "backend/tests").glob("test_*.py"))),
+            "guards": len(tree.guards), "migration_tests": len(tree.migration_tests),
+            # Of the commits that touch the backend by CI's path rules:
+            "median_selected": sizes[len(sizes) // 2] if sizes else 0,
+            "max_selected": sizes[-1] if sizes else 0,
+            "migrations": sum(1 for r in on_backend if r["migration"]),
+            "full_run_in_group": sum(1 for r in on_backend if r["kinds"]),
+            "full_run_in_group_kinds": dict(sorted(kinds.items())),
+            "left_out": sum(1 for r in on_backend if r["left_out"]),
+            "left_out_files": dict(sorted(central.items(), key=lambda kv: (-kv[1], kv[0]))[:10]),
+            "rows": rows}
 
 
 # ---- the tools --------------------------------------------------------------------------
@@ -1229,73 +964,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fleet-plan", action="store_true",
                     help="print shadow selection JSON only, without scanning or attesting")
     ap.add_argument("--backend-plan", action="store_true",
-                    help="print the backend selection JSON only, using --test-map")
-    ap.add_argument("--test-map", default="", help="JSON map recorded by a full run on main")
-    ap.add_argument("--shard-map", action="store_true",
-                    help="write one passed shard's part of the map from its coverage data")
-    ap.add_argument("--coverage-data", default=".coverage",
-                    help="coverage data file written by pytest-cov --cov-context=test")
-    ap.add_argument("--engine", default="", help="sqlite or postgres, with --shard-map")
-    ap.add_argument("--shard", default="", help="N/M as in GRAPHBAN_TEST_SHARD, with --shard-map")
-    ap.add_argument("--record-map", action="store_true",
-                    help="write the file->tests map from every shard's part, or nothing")
-    ap.add_argument("--shard-dir", default="", help="directory holding the shard parts")
-    ap.add_argument("--map-out", default="",
-                    help="where --shard-map or --record-map writes its JSON")
-    ap.add_argument("--map-due", action="store_true",
-                    help="say whether the scheduled run should record a new map")
-    ap.add_argument("--last-commit", default="", help="commit of the last recorded map")
-    ap.add_argument("--last-recorded", default="",
-                    help="when the last map was recorded: epoch seconds or ISO 8601")
-    ap.add_argument("--force", action="store_true", help="with --map-due: record anyway")
+                    help="print the small backend check for --base..--head as JSON only")
     ap.add_argument("--backend-history", action="store_true",
-                    help="replay backend_plan on recent commits and print the summary")
+                    help="replay the small backend check on recent commits and print the summary")
     ap.add_argument("--history-limit", type=int, default=150)
     ap.add_argument("--history-ref", default="HEAD")
     ap.add_argument("--timeout", type=float, default=TOOL_TIMEOUT)
     args = ap.parse_args(argv)
 
-    if args.shard_map or args.record_map:
-        if not args.map_out or not args.head:
-            print("--shard-map and --record-map need --map-out and --head", file=sys.stderr)
-            return 2
-        try:
-            if args.shard_map:
-                part = write_shard_map(args.coverage_data, args.map_out, commit=args.head,
-                                       engine=args.engine, shard=args.shard)
-                print(json.dumps({k: part[k] for k in ("commit", "engine", "shard", "of", "tests")}
-                                 | {"files": len(part["files"])}))
-                return 0
-            recorded = record_map(args.shard_dir, args.map_out, commit=args.head)
-        except (DiffError, OSError, ValueError) as e:
-            # Exit 1 and no file: a later plan finds no map and runs everything.
-            print(f"map not recorded: {e}", file=sys.stderr)
-            return 1
-        print(json.dumps({k: recorded[k] for k in ("commit", "recorded_at", "engines", "shards")}
-                         | {"files": len(recorded["files"])}))
-        return 0
-
-    if args.map_due:
-        try:
-            answer = map_due(pathlib.Path(args.repo).resolve(), last_commit=args.last_commit,
-                             last_recorded_at=_epoch(args.last_recorded),
-                             head=args.head or "HEAD", force=args.force)
-        except ValueError as e:
-            answer = {"due": True, "reason": f"the last map's time cannot be read: {e}"}
-        # One line each: `$GITHUB_OUTPUT` reads a newline as the end of the value.
-        lines = [f"due={'true' if answer['due'] else 'false'}",
-                 f"reason={' '.join(str(answer['reason']).split())}"]
-        print("\n".join(lines))
-        gh = os.environ.get("GITHUB_OUTPUT")
-        if gh:
-            with open(gh, "a", encoding="utf-8") as f:
-                f.write("\n".join(lines) + "\n")
-        return 0
-
     if args.backend_history:
-        repo = pathlib.Path(args.repo).resolve()
-        tmap = json.loads(pathlib.Path(args.test_map).read_text()) if args.test_map else None
-        summary = backend_history(repo, limit=args.history_limit, test_map=tmap,
+        summary = backend_history(pathlib.Path(args.repo).resolve(), limit=args.history_limit,
                                   ref=args.history_ref)
         summary.pop("rows", None)
         print(json.dumps(summary))
@@ -1304,11 +982,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.backend_plan:
         repo = pathlib.Path(args.repo).resolve()
         try:
-            tmap = json.loads(pathlib.Path(args.test_map).read_text()) if args.test_map else None
-            plan = backend_plan(repo, changed_files(repo, args.base, args.head),
-                                test_map=tmap, head=args.head)
-        except (DiffError, OSError, ValueError) as e:
-            plan = _backend_full("stale or missing map", f"cannot plan: {e}")
+            plan = backend_plan(repo, changed_files(repo, args.base, args.head))
+        except (DiffError, OSError, SyntaxError) as e:
+            # No list at all. There is no full-suite plan to fall back to, so say so and fail.
+            print(f"small backend check not computed: {e}", file=sys.stderr)
+            return 1
         print(json.dumps(plan))
         return 0
 

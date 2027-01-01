@@ -211,7 +211,7 @@ def pytest_configure(config):
     _kind_gate_marker(config)
     config.addinivalue_line(
         "markers", "project_guard: checks a list of all routes, columns, tools, locks, docs, "
-                   "migrations or generated files; the backend selection always runs it")
+                   "migrations or generated files; the small backend check always selects it")
     config.addinivalue_line(
         "markers", "outside_review_switch: run `review.outside_review` as production does (off)")
     config.addinivalue_line(
@@ -230,7 +230,7 @@ def _kind_gate_marker(config):
 #: internal path's test file belongs on this list.
 # Project-wide guards: tests that walk ALL routes, columns, tools, locks, docs, migrations or
 # generated files. A diff can break one without touching anything the test imports, so the
-# backend selection (scripts/scan_ci.py `backend_plan`) always runs them (GRPH-P172). A new
+# small backend check (scripts/scan_ci.py `backend_plan`) always selects them (GRPH-P172). A new
 # test matching `scan_ci.GUARD_SHAPE` and missing here fails
 # `test_every_project_wide_test_carries_the_guard_marker`. Keep this a plain literal:
 # scan_ci reads it without importing.
@@ -252,7 +252,7 @@ PROJECT_GUARD_FILES = frozenset({
     "test_grill_goes_nowhere.py", "test_health_collation.py", "test_host_install.py",
     "test_import_sources.py", "test_infra_identity.py", "test_item_kind.py",
     "test_key_route_reach.py", "test_lean_projection.py", "test_linear_adapter.py",
-    "test_live.py", "test_llm_meter.py", "test_mcp_annotations.py",
+    "test_live.py", "test_llm_meter.py", "test_lock_constraints.py", "test_mcp_annotations.py",
     "test_mcp_contract_snapshot.py", "test_mcp_errors.py", "test_mcp_footprint.py",
     "test_mcp_role_manifest.py", "test_origin_app.py", "test_phase4.py", "test_playbooks.py",
     "test_prd_coverage.py", "test_prd_key_own_wave.py", "test_prd_key_routes.py",
@@ -261,7 +261,8 @@ PROJECT_GUARD_FILES = frozenset({
     "test_project_sync_outbox.py", "test_question_subjects.py", "test_refusals.py",
     "test_release_channels.py", "test_release_cut.py", "test_review_only_seat.py",
     "test_rule_pack.py", "test_rule_toggles.py", "test_rules_import_buckets.py",
-    "test_scans.py", "test_signup_email_domains.py", "test_spec_alignment.py",
+    "test_scans.py", "test_schema_teardown.py", "test_signup_email_domains.py",
+    "test_spec_alignment.py",
     "test_spec_guidance.py", "test_stack_app_record.py", "test_stack_publish.py",
     "test_stack_topology.py", "test_stamp_only.py", "test_subagent_fleet.py",
     "test_tier_savings.py", "test_tool_tiers.py", "test_upstream.py",
@@ -826,23 +827,14 @@ def _database_refused():
     `_no_name_resolution` for a swallowed lookup.
     """
     import sqlite3
-    import sys
 
     import psycopg
     from sqlalchemy.pool import Pool
 
     refusals = _Refusals()
-    real_sqlite_connect = sqlite3.connect
 
     def refuse(seam):
         def refused(*args, **kwargs):
-            # GRPH-3610: the run that records the test map (`--cov-context=test`) has
-            # coverage open its own data file at every test's setup, call and teardown,
-            # on the test's thread. That file is coverage's, not the app's database. Only
-            # a call made from coverage's own module passes; every other caller is refused.
-            if (seam == "sqlite3.connect"
-                    and sys._getframe(1).f_globals.get("__name__") == "coverage.sqlitedb"):
-                return real_sqlite_connect(*args, **kwargs)
             refusals.add(seam)
             pytest.fail(f"{_PURE_REFUSED} ({seam}). Remove @pytest.mark.pure to restore a snapshot.")
 

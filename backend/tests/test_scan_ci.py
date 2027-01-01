@@ -14,7 +14,6 @@ import stat
 import subprocess
 import sys
 import textwrap
-import time
 
 import pytest
 import yaml
@@ -481,7 +480,6 @@ def test_tests_only_touches_backend(repo, fakes):
 
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml",
                                   ".github/workflows/stale-base.yml",
-                                  ".github/workflows/backend-test-map.yml",
                                   ".github/workflows/group-trial.yml",
                                   ".github/workflows/release-fleet.yml",
                                   ".github/workflows/release-cli.yml", "scripts/foo.py",
@@ -853,122 +851,180 @@ def test_a_bare_body_mention_gets_no_scans_clean(repo, fakes, foreign_ledger, mo
     assert "GRPH-1536: only mentioned in the PR body" in capsys.readouterr().out
 
 
-# ---- backend selection (GRPH-3610) ------------------------------------------------------
+# ---- the small backend check (GRPH-3610, GRPH-P172 "Choose the affected tests") ---------
+
+_GIT = ("-c", "user.name=t", "-c", "user.email=t@t")
+_SVC = "backend/app/services/"
+_TESTS = "backend/tests/"
+
 
 def _git_repo(tmp_path):
+    """A small backend tree in a real git repository. Returns its first commit.
+
+    `central.py` is imported by 61 test files and `edge.py` by exactly 60.
+    """
     def g(*a):
         return subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True,
                               text=True).stdout.strip()
     files = {
         "backend/app/__init__.py": "",
-        "backend/app/services/__init__.py": "",
-        "backend/app/services/items.py": "from app.services import util\n",
-        "backend/app/services/util.py": "X = 1\n",
-        "backend/app/services/orphan.py": "def _private(): return 1\n",
-        "backend/tests/conftest.py":
-            'PROJECT_GUARD_FILES = frozenset({"test_guard.py"})\n',
-        "backend/tests/test_guard.py": "def test_g(): pass\n",
-        "backend/tests/test_items.py": "from app.services import items\n",
-        "backend/tests/test_other.py": "def test_o(): pass\n",
+        _SVC + "__init__.py": "",
+        _SVC + "items.py": "from app.services import util\n",
+        _SVC + "util.py": "X = 1\n",
+        _SVC + "orphan.py": "def _private(): return 1\n",
+        _SVC + "central.py": "C = 1\n",
+        _SVC + "edge.py": "E = 1\n",
+        _TESTS + "conftest.py": 'PROJECT_GUARD_FILES = frozenset({"test_guard.py"})\n',
+        _TESTS + "test_guard.py": "def test_g(): pass\n",
+        _TESTS + "test_items.py": "from app.services import items\n",
+        _TESTS + "test_util.py": "def test_u():\n    from app.services.util import X\n",
+        _TESTS + "test_migrate.py": "from alembic import command\n",
+        _TESTS + "test_other.py": "def test_o(): pass\n",
     }
+    for i in range(61):
+        files[f"{_TESTS}test_c{i:02d}.py"] = "import app.services.central\n"
+    for i in range(60):
+        files[f"{_TESTS}test_e{i:02d}.py"] = "from app.services.edge import E\n"
     for rel, text in files.items():
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
     g("init", "-q")
-    g("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
-    g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    g(*_GIT, "add", "-A")
+    g(*_GIT, "commit", "-qm", "init")
     return g("rev-parse", "HEAD")
 
 
-def _map(commit, **files):
-    return {"commit": commit, "recorded_at": 1000.0,
-            "engines": {"sqlite": 3, "postgres": 4}, "shards": 7,
-            "files": {"backend/app/services/" + k: v for k, v in files.items()}}
+def _commit(repo, changes, message="change"):
+    """Commit `changes` (path -> text, or None to delete). Returns the new commit."""
+    def g(*a):
+        return subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True,
+                              text=True).stdout.strip()
+    for rel, text in changes.items():
+        p = repo / rel
+        if text is None:
+            p.unlink()
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+    g(*_GIT, "add", "-A")
+    g(*_GIT, "commit", "-qm", message)
+    return g("rev-parse", "HEAD")
 
 
-def test_backend_plan_selects_own_tests_and_every_guard_with_reasons(tmp_path):
-    head = _git_repo(tmp_path)
-    m = _map(head, **{"items.py": ["backend/tests/test_items.py"], "util.py": [],
-                      "orphan.py": ["backend/tests/test_other.py"]})
-    plan = scan_ci.backend_plan(tmp_path, ["backend/app/services/util.py"], test_map=m,
-                                head=head, now=2000.0)
-    assert plan["mode"] == "select"
-    by = {t["path"]: t for t in plan["tests"]}
-    # test_items imports items, which imports util: found through the chain.
-    assert "imports backend/app/services/util.py" in by["backend/tests/test_items.py"]["reasons"][0]
-    assert "guard" in by["backend/tests/test_guard.py"]["reasons"][0]
-    assert "backend/tests/test_other.py" not in by
-    assert all(t["engines"] == ["sqlite", "postgres"] for t in plan["tests"])
+def _by_path(plan):
+    return {t["path"]: t for t in plan["tests"]}
 
 
-def test_backend_plan_private_helper_selects_every_test_that_ran_the_file(tmp_path):
-    head = _git_repo(tmp_path)
-    m = _map(head, **{"orphan.py": ["backend/tests/test_other.py", "backend/tests/test_items.py"]})
-    plan = scan_ci.backend_plan(tmp_path, ["backend/app/services/orphan.py"], test_map=m,
-                                head=head, now=2000.0)
-    paths = {t["path"] for t in plan["tests"]}
-    assert {"backend/tests/test_other.py", "backend/tests/test_items.py"} <= paths
+def test_a_change_to_one_service_selects_every_guard_and_its_direct_importers(tmp_path):
+    """Acceptance: every guard and the tests that directly import that service, on both
+    engines, with a reason for each."""
+    _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, [_SVC + "items.py"])
+    by = _by_path(plan)
+    assert set(by) == {_TESTS + "test_guard.py", _TESTS + "test_items.py"}
+    assert by[_TESTS + "test_items.py"]["reasons"] == [f"imports {_SVC}items.py directly"]
+    assert by[_TESTS + "test_guard.py"]["reasons"] == ["project-wide guard, always selected"]
+    assert plan["engines"] == ["sqlite", "postgres"]
+    assert all(t["engines"] == ["sqlite", "postgres"] and t["reasons"] for t in plan["tests"])
+    assert plan["reasons"] == [f"{t['path']}: {'; '.join(t['reasons'])}" for t in plan["tests"]]
+    assert plan["left_out"] == [] and plan["full_run_in_group"] == []
 
 
-def test_backend_plan_changed_test_file_is_selected(tmp_path):
-    head = _git_repo(tmp_path)
-    plan = scan_ci.backend_plan(tmp_path, ["backend/tests/test_other.py"],
-                                test_map=_map(head), head=head, now=2000.0)
-    other = next(t for t in plan["tests"] if t["path"].endswith("test_other.py"))
-    assert other["reasons"] == ["changed in this diff"]
+def test_a_test_that_reaches_a_file_only_through_another_module_is_not_selected(tmp_path):
+    """Direct imports only: test_items imports items, which imports util."""
+    _git_repo(tmp_path)
+    by = _by_path(scan_ci.backend_plan(tmp_path, [_SVC + "util.py"]))
+    assert _TESTS + "test_util.py" in by          # a lazy import inside a function counts
+    assert _TESTS + "test_items.py" not in by
 
 
-@pytest.mark.parametrize("path,rule", [
-    ("backend/alembic/versions/0001_x.py", "migration"),
+def test_a_changed_test_file_is_selected_and_a_deleted_one_is_not(tmp_path):
+    _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, [_TESTS + "test_other.py", _TESTS + "test_gone.py"])
+    by = _by_path(plan)
+    assert by[_TESTS + "test_other.py"]["reasons"] == ["changed in this diff"]
+    assert _TESTS + "test_gone.py" not in by
+
+
+def test_a_file_more_than_60_tests_import_adds_none_and_is_named(tmp_path):
+    """Acceptance: a changed file that more than 60 test files import adds none of them,
+    and the list names it. Exactly 60 still adds all 60."""
+    _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, [_SVC + "central.py"])
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py"}
+    (left,) = plan["left_out"]
+    assert left["path"] == _SVC + "central.py" and left["importers"] == 61
+    assert "61 test files import" in left["reason"] and "more than 60" in left["reason"]
+
+    plan = scan_ci.backend_plan(tmp_path, [_SVC + "edge.py"])
+    assert plan["left_out"] == []
+    assert len([p for p in _by_path(plan) if "/test_e" in p]) == 60
+
+    # One central file does not keep another changed file's tests out.
+    plan = scan_ci.backend_plan(tmp_path, [_SVC + "central.py", _SVC + "items.py"])
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py", _TESTS + "test_items.py"}
+    assert [entry["path"] for entry in plan["left_out"]] == [_SVC + "central.py"]
+
+
+@pytest.mark.parametrize("path", ["backend/alembic/versions/0001_x.py", "backend/alembic.ini",
+                                  "backend/alembic/env.py"])
+def test_a_migration_adds_the_migration_tests(tmp_path, path):
+    _git_repo(tmp_path)
+    by = _by_path(scan_ci.backend_plan(tmp_path, [path]))
+    assert set(by) == {_TESTS + "test_guard.py", _TESTS + "test_migrate.py"}
+    assert by[_TESTS + "test_migrate.py"]["reasons"] == [f"migration test; the diff touches {path}"]
+    # Without a migration in the diff they are not there.
+    assert _TESTS + "test_migrate.py" not in _by_path(
+        scan_ci.backend_plan(tmp_path, [_SVC + "items.py"]))
+
+
+def test_a_migration_path_used_as_test_data_does_not_make_a_migration_test(tmp_path):
+    _git_repo(tmp_path)
+    (tmp_path / _TESTS / "test_touch.py").write_text(
+        'AREAS = ["backend/alembic/versions/0400_x.py"]\n')
+    (tmp_path / _TESTS / "test_reads.py").write_text(
+        'import pathlib\nM = pathlib.Path(__file__).parents[1] / "alembic" / "versions" / "0001_x.py"\n')
+    assert scan_ci.migration_tests(tmp_path) == [_TESTS + "test_migrate.py",
+                                                 _TESTS + "test_reads.py"]
+
+
+@pytest.mark.parametrize("path,kind", [
     ("backend/pyproject.toml", "dependencies"),
     ("backend/uv.lock", "dependencies"),
     ("backend/tests/conftest.py", "shared test setup"),
+    ("backend/tests/sharding.py", "shared test setup"),
     ("scripts/scan_ci.py", "selection"),
     (".github/workflows/ci.yml", "ci workflow"),
-    ("backend/app/services/brand_new.py", "unknown file"),
 ])
-def test_backend_plan_runs_everything_and_names_the_rule(tmp_path, path, rule):
-    head = _git_repo(tmp_path)
-    plan = scan_ci.backend_plan(tmp_path, [path], test_map=_map(head, **{"items.py": []}),
-                                head=head, now=2000.0)
-    assert plan["mode"] == "full" and plan["rule"] == rule and rule in plan["reasons"][0]
+def test_a_change_the_small_check_says_little_about_says_its_full_run_is_in_the_group(
+        tmp_path, path, kind):
+    """Acceptance: a dependency, shared test setup, selection or CI workflow change gets the
+    small check, and the list says that its full run is in the group."""
+    _git_repo(tmp_path)
+    plan = scan_ci.backend_plan(tmp_path, [path])
+    assert plan["mode"] == "small"
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py"}      # the small check, no more
+    (entry,) = plan["full_run_in_group"]
+    assert entry["kind"] == kind and entry["path"] == path
+    assert entry["reason"] == (f"{kind}: the small check says little about a change to "
+                               f"{path}; its full run is in the group")
 
 
-def test_backend_plan_missing_or_stale_map_runs_everything(tmp_path):
-    head = _git_repo(tmp_path)
-    f = ["backend/app/services/util.py"]
-    assert scan_ci.backend_plan(tmp_path, f, test_map=None, head=head)["rule"] == "stale or missing map"
-    old = _map(head, **{"util.py": []})
-    plan = scan_ci.backend_plan(tmp_path, f, test_map=old, head=head, now=1000.0 + 30 * 86400)
-    assert plan["mode"] == "full" and "days old" in plan["reasons"][0]
-    foreign = _map("0" * 40, **{"util.py": []})
-    plan = scan_ci.backend_plan(tmp_path, f, test_map=foreign, head=head, now=2000.0)
-    assert plan["mode"] == "full" and "ancestor" in plan["reasons"][0]
-
-
-@pytest.mark.parametrize("change", [
-    {"engines": None}, {"shards": None},
-    {"engines": {"sqlite": 3}, "shards": 3},              # one engine only
-    {"engines": {"sqlite": 3, "postgres": 0}, "shards": 3},
-    {"engines": {"sqlite": 3, "postgres": 4}, "shards": 6},  # a shard short of its own count
-    {"engines": ["sqlite", "postgres"], "shards": 7},
-])
-def test_a_map_that_does_not_say_every_shard_passed_runs_everything(tmp_path, change):
-    """A map made from part of a run names too few tests and looks like any other map.
-    `combine_shards` writes the shard count and the engines only for a complete run, so a
-    map without them, or with them short, is refused and the plan runs everything.
-
-    Sabotage: drop the `engines` check from `_map_problem`.
-    """
-    head = _git_repo(tmp_path)
-    good = _map(head, **{"util.py": []})
-    f = ["backend/app/services/util.py"]
-    assert scan_ci.backend_plan(tmp_path, f, test_map=good, head=head, now=2000.0)["mode"] == "select"
-    bad = {k: v for k, v in {**good, **change}.items() if v is not None}
-    plan = scan_ci.backend_plan(tmp_path, f, test_map=bad, head=head, now=2000.0)
-    assert plan["mode"] == "full" and plan["rule"] == "stale or missing map"
-    assert "does not say every shard of sqlite and postgres passed" in plan["reasons"][0]
+def test_no_change_selects_the_full_suite(tmp_path):
+    """Every kind of change at once still leaves tests out."""
+    _git_repo(tmp_path)
+    everything = ["backend/alembic/versions/0001_x.py", "backend/pyproject.toml",
+                  "backend/uv.lock", "backend/tests/conftest.py", "scripts/scan_ci.py",
+                  ".github/workflows/ci.yml", _SVC + "brand_new.py", _SVC + "orphan.py",
+                  _SVC + "central.py", "docs/guide.md", "web/src/x.ts"]
+    plan = scan_ci.backend_plan(tmp_path, everything)
+    assert plan["mode"] == "small"
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py", _TESTS + "test_migrate.py"}
+    assert {g["kind"] for g in plan["full_run_in_group"]} == {
+        "dependencies", "shared test setup", "selection", "ci workflow"}
+    all_tests = list((tmp_path / _TESTS).glob("test_*.py"))
+    assert len(plan["tests"]) < len(all_tests)
 
 
 def test_every_project_wide_test_carries_the_guard_marker():
@@ -1003,351 +1059,99 @@ def test_committed_file_checks_are_on_the_guard_list():
         assert name in marked
 
 
-def test_removing_the_guard_rule_drops_guards_from_the_selection(tmp_path, monkeypatch):
-    head = _git_repo(tmp_path)
-    f = ["backend/tests/test_other.py"]
-    kw = dict(test_map=_map(head), head=head, now=2000.0)
-    assert any(t["path"].endswith("test_guard.py")
-               for t in scan_ci.backend_plan(tmp_path, f, **kw)["tests"])
+def test_removing_the_guard_rule_drops_guards_from_the_selection(tmp_path):
+    """Sabotage: drop the `for test in tree.guards` loop from `backend_plan`."""
+    _git_repo(tmp_path)
+    f = [_TESTS + "test_other.py"]
+    assert _TESTS + "test_guard.py" in _by_path(scan_ci.backend_plan(tmp_path, f))
     (tmp_path / "backend/tests/conftest.py").write_text("PROJECT_GUARD_FILES = frozenset()\n")
-    assert not any(t["path"].endswith("test_guard.py")
-                   for t in scan_ci.backend_plan(tmp_path, f, **kw)["tests"])
+    assert set(_by_path(scan_ci.backend_plan(tmp_path, f))) == {_TESTS + "test_other.py"}
 
 
-def test_an_unresolved_map_entry_runs_everything(tmp_path):
-    head = _git_repo(tmp_path)
-    m = _map(head, **{"util.py": ["not-a-test"]})
-    plan = scan_ci.backend_plan(tmp_path, ["backend/app/services/util.py"], test_map=m,
-                                head=head, now=2000.0)
-    assert plan["mode"] == "full" and plan["rule"] == "unresolved map context"
+def test_the_plan_for_this_repository_holds_every_guard_and_leaves_tests_out():
+    """The real tree: one service, then a migration."""
+    tree = scan_ci.BackendTree.read(REPO)
+    all_tests = {p.relative_to(REPO).as_posix() for p in (REPO / "backend/tests").glob("test_*.py")}
+    path = "backend/app/services/items.py"
+    plan = scan_ci.backend_plan(REPO, [path], tree=tree)
+    picked = set(_by_path(plan))
+    assert set(tree.guards) <= picked < all_tests
+    importers = tree.importers[path]
+    if len(importers) > scan_ci.MAX_DIRECT_IMPORTERS:
+        assert [entry["path"] for entry in plan["left_out"]] == [path]
+        assert picked == set(tree.guards)
+    else:
+        assert picked == set(tree.guards) | set(importers)
+    assert f"{_TESTS}test_migration_sweeps.py" in tree.migration_tests
+    migration = scan_ci.backend_plan(REPO, ["backend/alembic/versions/0001_x.py"], tree=tree)
+    assert set(tree.migration_tests) <= set(_by_path(migration)) < all_tests
 
 
-def test_coverage_context_that_is_not_a_test_file_is_an_error():
-    assert scan_ci.test_path_from_context(
-        "tests/test_uses_fixture.py::test_uses_fixture|setup"
-    ) == "backend/tests/test_uses_fixture.py"
-    with pytest.raises(scan_ci.DiffError, match="does not resolve"):
-        scan_ci.test_path_from_context("test_uses_fixture")
-
-
-def _recorded_run(tmp_path):
-    """A real pytest-cov run in which a fixture calls app code. Returns the data file."""
-    (tmp_path / "app").mkdir()
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "app" / "__init__.py").write_text("")
-    (tmp_path / "app" / "mod.py").write_text(
-        "def helper():\n    return 1\ndef cleanup():\n    return 2\n")
-    (tmp_path / "tests" / "conftest.py").write_text(
-        "import pytest\nfrom app.mod import helper, cleanup\n"
-        "@pytest.fixture\ndef primed():\n    v = helper()\n    yield v\n    cleanup()\n")
-    (tmp_path / "tests" / "test_uses_fixture.py").write_text(
-        "def test_uses_fixture(primed):\n    assert primed == 1\n")
-    env = {**os.environ, "PYTHONPATH": str(tmp_path), "COVERAGE_FILE": str(tmp_path / ".coverage")}
-    ran = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "tests/test_uses_fixture.py",
-         "--cov=app", "--cov-context=test", "--cov-report="],
-        cwd=tmp_path, env=env, capture_output=True, text=True)
-    assert ran.returncode == 0, ran.stdout + ran.stderr
-    return str(tmp_path / ".coverage")
-
-
-def test_map_from_coverage_credits_fixture_setup_and_teardown(tmp_path):
-    """A real pytest-cov run: the fixture calls app code, and the map names the test file."""
-    part = scan_ci.map_from_coverage(_recorded_run(tmp_path), commit="abc123",
-                                     engine="sqlite", shard="2/3")
-    assert part["files"]["backend/app/mod.py"] == ["backend/tests/test_uses_fixture.py"]
-    assert (part["commit"], part["engine"], part["shard"], part["of"]) == ("abc123", "sqlite", 2, 3)
-    assert part["tests"] == 1
-
-
-def test_a_shard_that_recorded_no_test_has_no_part(tmp_path):
-    """Coverage that recorded nothing would read as "no test ran this file", for every file."""
-    import coverage
-    empty = coverage.CoverageData(basename=str(tmp_path / "empty.dat"))
-    empty.add_lines({str(tmp_path / "backend/app/mod.py"): [1]})  # import time, no test
-    empty.write()
-    with pytest.raises(scan_ci.DiffError, match="recorded no test"):
-        scan_ci.map_from_coverage(str(tmp_path / "empty.dat"), commit="c", engine="sqlite",
-                                  shard="1/3")
-    for engine, shard in (("mysql", "1/3"), ("sqlite", "4/3"), ("sqlite", "one")):
-        with pytest.raises(scan_ci.DiffError):
-            scan_ci.map_from_coverage(str(tmp_path / "empty.dat"), commit="c", engine=engine,
-                                      shard=shard)
-
-
-ALL_SHARDS = [("sqlite", n, 3) for n in (1, 2, 3)] + [("postgres", n, 4) for n in (1, 2, 3, 4)]
-
-
-def _shard_parts(root, commit="deadbeef", shards=ALL_SHARDS):
-    """The parts the seven shard jobs upload, laid out as download-artifact leaves them."""
-    for engine, n, of in shards:
-        d = root / f"backend-test-map-shard-{engine}-{n}"
-        d.mkdir(parents=True)
-        (d / "shard.json").write_text(json.dumps({
-            "commit": commit, "engine": engine, "shard": n, "of": of, "tests": 1,
-            "files": {"backend/app/mod.py": [f"backend/tests/test_{engine}_{n}.py"],
-                      f"backend/app/{engine}_{n}.py": ["backend/tests/test_shared.py"]}}))
-    return root
-
-
-def test_record_map_joins_every_shard_and_says_what_it_holds(tmp_path):
-    out = tmp_path / "map.json"
-    recorded = scan_ci.record_map(str(_shard_parts(tmp_path / "parts")), str(out),
-                                  commit="deadbeef", recorded_at=1234.0)
-    loaded = json.loads(out.read_text())
-    assert loaded == recorded
-    assert (loaded["commit"], loaded["recorded_at"]) == ("deadbeef", 1234.0)
-    assert loaded["engines"] == {"sqlite": 3, "postgres": 4} and loaded["shards"] == 7
-    # A file's tests are the union over the shards that ran it.
-    assert loaded["files"]["backend/app/mod.py"] == sorted(
-        f"backend/tests/test_{e}_{n}.py" for e, n, _ in ALL_SHARDS)
-    assert loaded["files"]["backend/app/postgres_4.py"] == ["backend/tests/test_shared.py"]
-
-
-@pytest.mark.parametrize("failed", ALL_SHARDS, ids=lambda s: f"{s[0]}-{s[1]}")
-def test_one_failed_shard_and_no_map_is_written(tmp_path, failed, capsys):
-    """GRPH-3610 bounce. A shard whose pytest step failed uploads no part. With any one of
-    the seven missing, nothing is written and the command exits 1, so the upload step after
-    it does not run and a later plan finds no map.
-
-    Sabotage: make `combine_shards` join whatever parts are there.
-    """
-    parts = _shard_parts(tmp_path / "parts", shards=[s for s in ALL_SHARDS if s != failed])
-    out = tmp_path / "map.json"
-    with pytest.raises(scan_ci.DiffError, match=f"missing: {failed[0]} {failed[1]}/{failed[2]}"):
-        scan_ci.record_map(str(parts), str(out), commit="deadbeef")
-    assert not out.exists()
-    rc = scan_ci.main(["--record-map", "--shard-dir", str(parts), "--head", "deadbeef",
-                       "--map-out", str(out)])
-    assert rc == 1 and not out.exists()
-    assert "map not recorded" in capsys.readouterr().err
-
-
-def test_a_whole_engine_missing_or_a_part_from_another_commit_is_no_map(tmp_path):
-    sqlite_only = _shard_parts(tmp_path / "a", shards=[s for s in ALL_SHARDS if s[0] == "sqlite"])
-    with pytest.raises(scan_ci.DiffError, match="every postgres shard"):
-        scan_ci.combine_shards(str(sqlite_only), commit="deadbeef")
-    mixed = _shard_parts(tmp_path / "b")
-    stale = mixed / "backend-test-map-shard-postgres-2" / "shard.json"
-    stale.write_text(stale.read_text().replace("deadbeef", "0ldc0mm1t"))
-    with pytest.raises(scan_ci.DiffError, match="postgres shard 2/4 was recorded at 0ldc0mm1t"):
-        scan_ci.combine_shards(str(mixed), commit="deadbeef")
-    empty = _shard_parts(tmp_path / "c")
-    part = empty / "backend-test-map-shard-sqlite-1" / "shard.json"
-    part.write_text(part.read_text().replace('"tests": 1', '"tests": 0'))
-    with pytest.raises(scan_ci.DiffError, match="sqlite shard 1/3 names no test"):
-        scan_ci.combine_shards(str(empty), commit="deadbeef")
-    with pytest.raises(scan_ci.DiffError, match="every sqlite shard"):
-        scan_ci.combine_shards(str(tmp_path / "nothing-downloaded"), commit="deadbeef")
-
-
-def test_the_shard_and_record_steps_run_as_the_workflow_runs_them(tmp_path, capsys):
-    """`--shard-map` on a real coverage file, then `--record-map` over the parts, and the
-    map that comes out is one `backend_plan` accepts."""
-    (tmp_path / "run").mkdir()
-    data = _recorded_run(tmp_path / "run")
-    parts = tmp_path / "parts"
-    for engine, n, of in ALL_SHARDS:
-        rc = scan_ci.main(["--shard-map", "--coverage-data", data, "--engine", engine,
-                           "--shard", f"{n}/{of}", "--head", "cafe",
-                           "--map-out", str(parts / f"{engine}-{n}" / "shard.json")])
-        assert rc == 0
-    out = tmp_path / "backend-test-map.json"
-    assert scan_ci.main(["--record-map", "--shard-dir", str(parts), "--head", "cafe",
-                         "--map-out", str(out)]) == 0
-    said = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert said["shards"] == 7 and said["engines"] == {"sqlite": 3, "postgres": 4}
-    recorded = json.loads(out.read_text())
-    assert recorded["files"]["backend/app/mod.py"] == ["backend/tests/test_uses_fixture.py"]
-    (tmp_path / "repo").mkdir()
-    head = _git_repo(tmp_path / "repo")
-    recorded["commit"] = head
-    assert scan_ci._map_problem(tmp_path / "repo", recorded, head, recorded["recorded_at"]) == ""
-    # A data file that is not there is an error and writes no part. It used to give a map
-    # with no files and exit 0.
-    bad = tmp_path / "bad" / "shard.json"
-    assert scan_ci.main(["--shard-map", "--coverage-data", str(tmp_path / "absent.dat"),
-                         "--engine", "sqlite", "--shard", "1/3", "--head", "cafe",
-                         "--map-out", str(bad)]) == 1
-    assert not bad.exists()
-    assert "absent.dat does not exist" in capsys.readouterr().err
-
-
-DAY = 86400.0
-
-
-def _edit(repo, path, text):
-    """Commit one file to a `_git_repo` tree and return the new head."""
-    p = repo / path
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text)
-    for args in (("add", "-A"), ("commit", "-qm", f"edit {path}")):
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo,
-                       check=True, capture_output=True)
-    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True,
-                          capture_output=True, text=True).stdout.strip()
-
-
-def test_the_daily_recording_is_skipped_when_nothing_under_backend_changed(tmp_path):
-    """A recording is the whole backend suite again, so the day is skipped while the last
-    map is still right. It is not skipped when the map is near the age a plan refuses,
-    when it cannot be found or compared, or when someone forces it.
-
-    Sabotage: make `map_due` return due whenever a last map exists, or never check its age.
-    """
-    last = _git_repo(tmp_path)
-    docs = _edit(tmp_path, "docs/guide.md", "words\n")
-    quiet = scan_ci.map_due(tmp_path, last_commit=last, last_recorded_at=0.0, head=docs,
-                            now=1 * DAY)
-    assert quiet["due"] is False and "nothing under backend/ changed" in quiet["reason"]
-    # Still nothing changed, but a plan refuses a map after 7 days: refresh before that.
-    old = scan_ci.map_due(tmp_path, last_commit=last, last_recorded_at=0.0, head=docs,
-                          now=5.5 * DAY)
-    assert old["due"] is True and "days old" in old["reason"]
-    assert scan_ci.MAP_REFRESH_DAYS < scan_ci.MAP_MAX_AGE_DAYS - 1
-    forced = scan_ci.map_due(tmp_path, last_commit=last, last_recorded_at=0.0, head=docs,
-                             now=1 * DAY, force=True)
-    assert forced["due"] is True
-    changed = _edit(tmp_path, "backend/app/services/util.py", "X = 2\n")
-    due = scan_ci.map_due(tmp_path, last_commit=last, last_recorded_at=0.0, head=changed,
-                          now=1 * DAY)
-    assert due["due"] is True and "1 file(s) under backend/ changed" in due["reason"]
-    test_only = scan_ci.map_due(tmp_path, last_commit=changed, last_recorded_at=0.0,
-                                head=_edit(tmp_path, "backend/tests/test_new.py", "\n"),
-                                now=1 * DAY)
-    assert test_only["due"] is True
-    for missing in ("", "0" * 40):
-        answer = scan_ci.map_due(tmp_path, last_commit=missing, last_recorded_at=0.0,
-                                 head=changed, now=1 * DAY)
-        assert answer["due"] is True, missing
-
-
-def test_map_due_prints_the_step_output_the_workflow_reads(tmp_path, capsys, monkeypatch):
-    last = _git_repo(tmp_path)
-    out = tmp_path / "github_output"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
-    recorded = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
-    rc = scan_ci.main(["--map-due", "--repo", str(tmp_path), "--head", last,
-                       "--last-commit", last, "--last-recorded", recorded])
+def test_backend_plan_prints_the_list_for_a_diff(tmp_path, capsys):
+    base = _git_repo(tmp_path)
+    head = _commit(tmp_path, {_SVC + "util.py": "X = 2\n", "backend/uv.lock": "pin\n"})
+    rc = scan_ci.main(["--backend-plan", "--repo", str(tmp_path), "--base", base, "--head", head])
+    plan = json.loads(capsys.readouterr().out)
     assert rc == 0
-    lines = out.read_text().splitlines()
-    assert lines[0] == "due=false" and lines[1].startswith("reason=nothing under backend/")
-    assert capsys.readouterr().out.splitlines() == lines
-    # No last map (the lookup failed or there is none yet): both values arrive empty.
-    out.write_text("")
-    assert scan_ci.main(["--map-due", "--repo", str(tmp_path), "--head", last,
-                         "--last-commit", "", "--last-recorded", ""]) == 0
-    assert out.read_text().splitlines()[0] == "due=true"
-    out.write_text("")
-    assert scan_ci.main(["--map-due", "--repo", str(tmp_path), "--head", last,
-                         "--last-commit", last, "--last-recorded", recorded, "--force"]) == 0
-    assert out.read_text().splitlines()[0] == "due=true"
-    out.write_text("")
-    assert scan_ci.main(["--map-due", "--repo", str(tmp_path), "--head", last,
-                         "--last-commit", last, "--last-recorded", "yesterday"]) == 0
-    assert out.read_text().splitlines()[0] == "due=true"
-    assert len(out.read_text().splitlines()) == 2, "a reason must stay on one line"
+    assert set(_by_path(plan)) == {_TESTS + "test_guard.py", _TESTS + "test_util.py"}
+    assert [g["kind"] for g in plan["full_run_in_group"]] == ["dependencies"]
 
 
-def test_a_pure_test_passes_in_a_recording_run(tmp_path):
-    """THE CALL: a real pytest process, this repository's conftest, a pure test, and
-    `--cov-context=test`. Before the fix every pure test errored at its teardown switch
-    ("Database access in a pure test (sqlite3.connect)") and the worker ended with an
-    INTERNALERROR, so a recording could not pass. The second inner test shows the guard
-    still refuses a database call made by anything else.
-
-    Sabotage: remove the `coverage.sqlitedb` exemption from conftest's `_database_refused`.
-    """
-    import coverage
-    (tmp_path / "conftest.py").write_text(
-        "raise RuntimeError('the inner pytest looked above its --confcutdir')\n")
-    root = tmp_path / "inner"
-    root.mkdir()
-    case = root / "test_pure_case.py"
-    case.write_text(textwrap.dedent('''
-        import sqlite3
-
-        import pytest
-
-        from app import hashing
+def test_backend_plan_without_a_diff_fails_and_prints_no_list(tmp_path, capsys):
+    """There is no full-suite plan to fall back to, so an unreadable diff is an error."""
+    _git_repo(tmp_path)
+    rc = scan_ci.main(["--backend-plan", "--repo", str(tmp_path), "--base", "0" * 40,
+                       "--head", "1" * 40])
+    out = capsys.readouterr()
+    assert rc == 1 and out.out == ""
+    assert "small backend check not computed" in out.err
 
 
-        @pytest.mark.pure
-        def test_pure_and_recorded():
-            assert hashing.content_hash("x") != hashing.content_hash("y")
+def test_backend_history_replays_the_small_check_on_recent_commits(tmp_path, capsys):
+    _git_repo(tmp_path)
+    _commit(tmp_path, {_SVC + "central.py": "C = 2\n"})
+    _commit(tmp_path, {"backend/alembic/versions/0001_x.py": "x = 1\n",
+                       "backend/pyproject.toml": "[project]\n"})
+    _commit(tmp_path, {"web/src/x.ts": "export {}\n"})
+    _commit(tmp_path, {_SVC + "items.py": "from app.services import util  # again\n"})
+    summary = scan_ci.backend_history(tmp_path, limit=4)
+    assert summary["commits"] == 4 and summary["touched_backend"] == 3
+    assert summary["guards"] == 1 and summary["migration_tests"] == 1
+    assert [r["n_tests"] for r in summary["rows"]] == [2, 1, 2, 1]   # newest first
+    assert summary["median_selected"] == 2 and summary["max_selected"] == 2
+    assert summary["migrations"] == 1 and summary["full_run_in_group"] == 1
+    assert summary["full_run_in_group_kinds"] == {"dependencies": 1}
+    assert summary["left_out"] == 1
+    assert summary["left_out_files"] == {_SVC + "central.py": 1}
+
+    rc = scan_ci.main(["--backend-history", "--repo", str(tmp_path), "--history-limit", "4"])
+    printed = json.loads(capsys.readouterr().out)
+    assert rc == 0 and "rows" not in printed and printed["touched_backend"] == 3
 
 
-        @pytest.mark.pure
-        def test_the_guard_still_refuses_a_database_call(database_refusals):
-            with pytest.raises(pytest.fail.Exception):
-                sqlite3.connect(":memory:")
-            assert database_refusals.take() == ["sqlite3.connect"]
-    '''))
-    env = dict(os.environ)
-    # Its own database and coverage file, and no xdist worker identity: a second, serial run.
-    env["DATABASE_URL"] = f"sqlite:///{tmp_path / 'inner.db'}"
-    env["COVERAGE_FILE"] = str(tmp_path / "coverage.dat")
-    for name in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "GRAPHBAN_TEST_SHARD",
-                 "GB_SCHEMA_PROBE_DIR", "GB_STACKDUMP_DIR", "PYTEST_CURRENT_TEST",
-                 "COVERAGE_PROCESS_START", "COVERAGE_PROCESS_CONFIG"):
-        env.pop(name, None)
-    run = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "-p", "no:cacheprovider",
-         "-p", "no:xdist", "--rootdir", str(root), "--confcutdir", str(root), "-c", os.devnull,
-         "--cov=app", "--cov-context=test", "--cov-report=", str(case)],
-        cwd=REPO / "backend", env=env, capture_output=True, text=True, timeout=240)
-    out = run.stdout + run.stderr
-    assert run.returncode == 0, out
-    assert "2 passed" in out and "INTERNALERROR" not in out, out
-    data = coverage.CoverageData(basename=str(tmp_path / "coverage.dat"))
-    data.read()
-    assert any(c.endswith("::test_pure_and_recorded|run") for c in data.measured_contexts())
-
-
-@pytest.mark.pure
-def test_a_recording_run_writes_coverage_data_inside_a_pure_test(tmp_path, database_refusals):
-    """GRPH-3610: `--cov-context=test` has coverage open its data file at every test's setup,
-    call and teardown. The pure guard refused that as a database call, so each of the
-    suite's pure tests errored in a recording run and its shard could never pass.
-
-    Coverage's own file goes through; any other caller is refused as before.
-
-    Sabotage: remove the `coverage.sqlitedb` exemption from conftest's `_database_refused`.
-    """
-    import sqlite3
-
-    import coverage
-    data = coverage.CoverageData(basename=str(tmp_path / "coverage.dat"))
-    data.set_context("tests/test_x.py::test_y|run")
-    data.add_lines({str(tmp_path / "app" / "mod.py"): [1, 2]})
-    data.write()
-    assert database_refusals.take() == []
-    assert (tmp_path / "coverage.dat").exists()
-    with pytest.raises(pytest.fail.Exception, match="Database access in a pure test"):
-        sqlite3.connect(":memory:")
-    assert database_refusals.take() == ["sqlite3.connect"]
-
-
-def test_backend_history_replays_recent_commits(tmp_path):
-    head = _git_repo(tmp_path)
-    summary = scan_ci.backend_history(tmp_path, limit=5, ref=head, now=2000.0)
-    assert summary["commits"] >= 1
-    assert "median_selected" in summary and "unknown_file" in summary
-    assert summary["map"] == "app files only" and summary["map_files"] == 0
-    assert "median_selected_not_only_imports" in summary
-    assert summary["rows"][0]["commit"] == head
-
-
-def test_backend_history_with_a_recorded_map_counts_what_imports_add(tmp_path):
-    """The replay a reviewer repeats with the map of a real recording. It also counts each
-    plan without the tests that are there only through imports, so the two rules can be
-    told apart on real history."""
-    first = _git_repo(tmp_path)
-    head = _edit(tmp_path, "backend/app/services/util.py", "X = 2\n")
-    recorded = _map(first, **{"util.py": ["backend/tests/test_other.py"], "items.py": []})
-    summary = scan_ci.backend_history(tmp_path, limit=1, test_map=recorded, ref=head, now=2000.0)
-    assert summary["map"] == "recorded" and summary["map_commit"] == first
-    assert summary["map_files"] == 2 and summary["selected"] == 1
-    # test_other ran util.py, test_guard is a guard, test_items only imports it.
-    assert summary["median_selected"] == 3
-    assert summary["median_selected_not_only_imports"] == 2
+def test_nothing_records_stores_or_reads_a_test_map():
+    """Acceptance: nothing records, stores or reads a test map, and no workflow or dependency
+    added for it remains (GRPH-P172, owner decision of 2027-01-01)."""
+    workflows = REPO / ".github/workflows"
+    assert not (workflows / "backend-test-map.yml").exists()
+    for wf in sorted(workflows.glob("*.yml")):
+        text = wf.read_text(encoding="utf-8")
+        for gone in ("--cov=", "--cov-context", "backend-test-map", "--record-map",
+                     "--shard-map", "--map-due"):
+            assert gone not in text, f"{wf.name} still has {gone}"
+    pyproject = (REPO / "backend/pyproject.toml").read_text(encoding="utf-8")
+    assert "pytest-cov" not in pyproject and "tool.coverage" not in pyproject
+    assert '"coverage' not in pyproject
+    lock = (REPO / "backend/uv.lock").read_text(encoding="utf-8")
+    assert 'name = "pytest-cov"' not in lock and 'name = "coverage"' not in lock
+    for name in ("map_from_coverage", "write_shard_map", "combine_shards", "record_map",
+                 "map_due", "map_of_app_files", "test_path_from_context", "MAP_MAX_AGE_DAYS"):
+        assert not hasattr(scan_ci, name), name
+    source = (REPO / "scripts/scan_ci.py").read_text(encoding="utf-8")
+    for gone in ("test_map", "--test-map", "import coverage", "cov-context"):
+        assert gone not in source, gone
+    # The pure-test refusal has no exemption for a coverage data file any more.
+    conftest = (REPO / "backend/tests/conftest.py").read_text(encoding="utf-8")
+    assert "coverage.sqlitedb" not in conftest
+    with pytest.raises(SystemExit):
+        scan_ci.main(["--backend-plan", "--test-map", "map.json"])

@@ -53,12 +53,6 @@ dev = [
     # built snapshot against docs/bench-snapshot.schema.json — the schema graphban-site's
     # build validates the published snapshot against (GRPH-2653).
     "jsonschema>=4.23",
-    # GRPH-3610: the full backend run on main records which tests ran which files.
-    # pytest-cov's `--cov-context=test` switches context at the start of each test item,
-    # so fixture setup and teardown are credited to that test. coverage's own
-    # `dynamic_context=test_function` leaves fixture code in the empty context.
-    "coverage>=7.6",
-    "pytest-cov>=6.0",
 ]
 
 [build-system]
@@ -113,11 +107,3 @@ exclude_dirs = [
     # A local virtualenv is third-party code, audited by pip-audit, not ours to lint.
     ".venv",
 ]
-
-# GRPH-3610: the map is by file. `relative_files` keeps shard data combinable after the
-# checkout path changes; `parallel` is required under pytest-xdist.
-[tool.coverage.run]
-source = ["app"]
-parallel = true
-relative_files = true
-

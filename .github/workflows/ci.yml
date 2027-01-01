@@ -146,8 +146,6 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/group-trial.yml'
               - '.github/workflows/stale-base.yml'
-              # GRPH-3610: records the backend test map; test_ci_shape.py holds its shape.
-              - '.github/workflows/backend-test-map.yml'
               # The release workflows call scripts/graphban_release.py, whose guards the
               # backend suite tests; scripts/scan_ci.py maps them to backend/ to match.
               - '.github/workflows/release-*.yml'
