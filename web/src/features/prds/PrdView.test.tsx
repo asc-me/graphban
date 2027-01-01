@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +12,7 @@ vi.mock("@/features/assistant/AssistantPanel", () => ({ AssistantPanel: () => <d
 vi.mock("@/features/prds/GrillPanel", () => ({ GrillPanel: () => <div>grill panel</div> }));
 vi.mock("@/features/prds/ApprovalEval", () => ({ ApprovalEval: () => <div>approval eval</div> }));
 
-const mocks = vi.hoisted(() => ({ prd: vi.fn(), myMemberships: vi.fn() }));
+const mocks = vi.hoisted(() => ({ prd: vi.fn(), myMemberships: vi.fn(), specPrd: vi.fn(), prdVersions: vi.fn(), intentDiff: vi.fn() }));
 
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
@@ -20,13 +20,14 @@ vi.mock("@/lib/api", () => ({
     projects: vi.fn(async () => [{ id: "core", name: "Core", tag: "GRPH" }]),
     platform: vi.fn(async () => ({ effective_chat_provider: "anthropic" })),
     prd: mocks.prd,
-    prdVersions: vi.fn(async () => []),
+    prdVersions: mocks.prdVersions,
     grillState: vi.fn(async () => null),
-    intentDiff: vi.fn(async () => null),
+    intentDiff: mocks.intentDiff,
     prdRequests: vi.fn(async () => []),
     prdRenumbers: vi.fn(async () => []),
     items: vi.fn(async () => []),
-    specPrd: vi.fn(async () => null),
+    specPrd: mocks.specPrd,
+    specLibrary: vi.fn(async () => ({ specs: [], ideas: [] })),
     myMemberships: mocks.myMemberships,
   },
 }));
@@ -56,7 +57,8 @@ function Where() {
   return <div data-testid="where">{l.pathname + l.search + l.hash}</div>;
 }
 
-async function show(status: string, access: "write" | "read", at = "") {
+async function show(status: string, access: "write" | "read", at = "", facts: unknown = null) {
+  mocks.specPrd.mockResolvedValue(facts);
   mocks.prd.mockResolvedValue({
     id: "GRPH-P1", title: "A PRD", status, version: "v1.0", linked: [], updated_at: "", created_at: "",
     project_id: "core", body: "## S1\n\nBuild it.",
@@ -91,6 +93,8 @@ afterEach(async () => {
 
 beforeEach(() => {
   Object.values(mocks).forEach((m) => m.mockReset());
+  mocks.prdVersions.mockResolvedValue([]);
+  mocks.intentDiff.mockResolvedValue(null);
 });
 
 describe("which view opens", () => {
@@ -182,5 +186,66 @@ describe("who can edit", () => {
     await user.click(screen.getByTestId("prd-view-read"));
     expect(screen.getByTestId("prd-save")).toHaveTextContent("Save");
     expect(screen.getByTestId("prd-read")).toHaveTextContent("More.");
+  });
+
+});
+
+/** GRPH-3682: Read starts with the text, so the facts sit under it. A closed PRD and a person
+ *  who cannot write have no Edit: Read is the only place they can see them. */
+describe("the facts in Read", () => {
+  const H = (c: string) => `sha256:${c.repeat(64)}`;
+  const facts = (status: string, baselined = true) => ({
+    prd_id: "GRPH-P1", status, version: "v1.0", content_hash: H("a"),
+    baseline_hash: baselined ? H("b") : null, baseline_version: baselined ? "v1.0" : null, design_set: null,
+    specs: [{ slug: "billing", version: "1.0", relation: "relies", project: "core", version_state: "approved" }],
+  });
+  const follows = (a: Element, b: Element) =>
+    (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+
+  it.each([
+    ["a closed PRD", "closed", "write", ""],
+    ["a person who cannot write", "approved", "read", ""],
+    ["a person who cannot write and asks for Edit", "review", "read", "?view=edit"],
+  ] as const)("%s reads its baseline and its specs under the text", async (_who, status, access, at) => {
+    await show(status, access, at, facts(status));
+    expect(viewOf()).toBe("read");
+    const read = screen.getByTestId("prd-read");
+    const baseline = await within(read).findByTestId("hash-baseline");
+    expect(within(read).getByTestId("prd-spec-row")).toHaveTextContent("billing 1.0");
+    expect(within(read).getByTestId("prd-specs-relies")).toHaveTextContent("Specs this PRD relies on · 1");
+    if (status === "closed") expect(within(read).getByTestId("closed-line")).toBeInTheDocument();
+    if (status === "review") expect(within(read).getByTestId("hash-live")).toBeInTheDocument();
+    // Under the text, and once: nothing is left above it.
+    expect(follows(within(read).getByText("Build it."), baseline)).toBe(true);
+    expect(screen.getAllByTestId("spec-facts")).toHaveLength(1);
+    expect(screen.getAllByTestId("prd-specs")).toHaveLength(1);
+  });
+
+  it("says a PRD has no baseline, to a person who cannot write", async () => {
+    await show("review", "read", "", facts("review", false));
+    const read = screen.getByTestId("prd-read");
+    expect(await within(read).findByTestId("no-baseline")).toBeInTheDocument();
+    expect(within(read).queryByTestId("hash-baseline")).toBeNull();
+  });
+
+  it("keeps the facts on the approved version's text, which is not the Read layout", async () => {
+    mocks.intentDiff.mockResolvedValue({ governed: true, baseline_version: "1.0", pending: null, sections: [] });
+    mocks.prdVersions.mockResolvedValue([{ id: 1, version: "1.0", date: "", note: "", body: "## Approved text", created_at: "" }]);
+    await show("draft", "write", "?view=read", facts("draft"));
+    await userEvent.setup().click(await screen.findByTestId("prd-open-approved"));
+    const pane = screen.getByTestId("prd-approved-text");
+    expect(screen.queryByTestId("prd-read")).toBeNull();
+    expect(follows(await screen.findByTestId("hash-baseline"), pane)).toBe(true);
+    expect(screen.getAllByTestId("spec-facts")).toHaveLength(1);
+    expect(screen.getAllByTestId("prd-specs")).toHaveLength(1);
+  });
+
+  it("keeps the facts above the text in Edit", async () => {
+    await show("draft", "write", "?view=edit", facts("draft"));
+    const baseline = await screen.findByTestId("hash-baseline");
+    expect(screen.getByTestId("draft-line")).toBeInTheDocument();
+    expect(follows(baseline, screen.getByTestId("prd-source"))).toBe(true);
+    expect(screen.getAllByTestId("spec-facts")).toHaveLength(1);
+    expect(screen.queryByTestId("prd-read-facts")).toBeNull();
   });
 });

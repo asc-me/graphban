@@ -191,6 +191,10 @@ export function TriageView() {
   const [params] = useSearchParams();
   const linked = params.get("item");
   const [selId, setSelId] = useState<string | null>(linked);
+  // Below md the list and the open question are one screen each (GRPH-3662):
+  // the list first, then the question at full height with a way back. Wider screens
+  // keep both side by side (GRPH-3644).
+  const [phonePane, setPhonePane] = useState<"list" | "detail">(linked ? "detail" : "list");
   const [processed, setProcessed] = useState<Processed[]>([]);
   const [confirming, setConfirming] = useState<TriageAction | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -212,6 +216,7 @@ export function TriageView() {
       setTab("all");
       setFilters(NO_FILTERS);
       setSelId(linked);
+      setPhonePane("detail");
     }
   }, [linked]);
 
@@ -412,7 +417,7 @@ export function TriageView() {
       if (k === "k" || e.key === "ArrowUp") { move(-1); e.preventDefault(); return; }
       if (e.key === "Backspace") { void undo(); e.preventDefault(); return; }
       const tabHit = VIEWS.find((x) => x.key === e.key);
-      if (tabHit) { setTab(tabHit.id); setSelId(null); return; }
+      if (tabHit) { setTab(tabHit.id); setSelId(null); setPhonePane("list"); return; }
       if (e.key === "Enter") {
         // A focused button handles its own Enter; running the primary too would fire twice.
         if (t?.tagName === "BUTTON") return;
@@ -441,6 +446,9 @@ export function TriageView() {
   const failedSources = feedQ.data?.failed_sources ?? [];
 
   const queueClear = !loading && !failedRead && live.length === 0 && failedSources.length === 0;
+  // A phone shows the list or the open question, never both (GRPH-3662). With nothing
+  // selected the list stays on screen instead of leaving the pane empty.
+  const detailOpen = !!sel && phonePane === "detail";
   const processedCard = processed.length > 0 && (
     <div className="border-t border-line px-3.5 py-2.5">
       <div className="flex items-center gap-2 font-mono text-[11.5px] font-semibold uppercase tracking-[0.07em] text-muted">
@@ -508,6 +516,7 @@ export function TriageView() {
             e.stopPropagation();
             setTab(VIEWS[j].id);
             setSelId(null);
+            setPhonePane("list");
             document.getElementById(`triage-tab-${VIEWS[j].id}`)?.focus();
           }}>
           {VIEWS.map((t) => {
@@ -521,7 +530,7 @@ export function TriageView() {
                 aria-selected={on}
                 aria-controls="triage-panel"
                 tabIndex={on ? 0 : -1}
-                onClick={() => { setTab(t.id); setSelId(null); }}
+                onClick={() => { setTab(t.id); setSelId(null); setPhonePane("list"); }}
                 className={`flex h-[34px] items-center gap-1.5 rounded-md border px-3 text-[13px] ${
                   on ? "border-control bg-surface-3 font-semibold text-fg" : "border-transparent text-muted hover:text-fg-2"
                 }`}
@@ -670,8 +679,8 @@ export function TriageView() {
           {processedCard}
         </div>
       ) : (
-      <div data-testid="triage-split" className="mx-6 mb-6 mt-3 grid rounded-[13px] border border-line bg-surface lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(360px,1fr)_2fr] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden">
-        <div className="flex min-w-0 flex-col border-b border-line lg:min-h-0 lg:overflow-hidden lg:border-b-0 lg:border-r">
+      <div data-testid="triage-split" className="mx-6 mb-6 mt-3 grid rounded-[13px] border border-line bg-surface max-md:flex-none lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(360px,1fr)_2fr] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden">
+        <div className={`flex min-w-0 flex-col border-b border-line lg:min-h-0 lg:overflow-hidden lg:border-b-0 lg:border-r ${detailOpen ? "max-md:hidden" : ""}`}>
           <div className="min-w-0 overflow-x-hidden lg:min-h-0 lg:flex-1 lg:overflow-y-auto" role="listbox" aria-label="Triage queue">
             {failedRead ? (
               <PlannerError message={FETCH_FAILED} onRetry={() => void feedQ.refetch()} />
@@ -713,7 +722,7 @@ export function TriageView() {
                     <div
                       role="option"
                       aria-selected={on}
-                      onClick={() => setSelId(r.id)}
+                      onClick={() => { setSelId(r.id); setPhonePane("detail"); }}
                       className={`m-1.5 cursor-pointer relative rounded-lg border px-3 py-2 ${on ? "border-control bg-surface-3" : "border-transparent hover:bg-surface-2"}`}
                     >
                                       <div className="flex items-start gap-2.5">
@@ -757,7 +766,8 @@ export function TriageView() {
         </div>
 
         {sel && (
-          <div className="min-w-0 overflow-x-hidden overflow-y-auto lg:min-h-0 lg:max-h-full">
+          <div data-testid="triage-detail-pane"
+            className={`min-w-0 overflow-x-hidden overflow-y-auto max-md:min-h-[60vh] max-md:overflow-x-visible max-md:overflow-y-visible lg:min-h-0 lg:max-h-full ${detailOpen ? "" : "max-md:hidden"}`}>
             {decisionPending ? (
               <p data-testid="decision-refresh" className="px-4 py-5 text-small text-muted">Reading this question…</p>
             ) : (
@@ -765,7 +775,8 @@ export function TriageView() {
                 arbiterNotComing={feedQ.data?.arbiter_not_coming ?? null} arbiterOff={arbiterQ.data ? !arbiterQ.data.on : undefined}
                 leaving={leaving[sel.id]?.mode} onPlaying={setPlaying}
                 onAnswerText={(t) => void run(answerTextAction(sel, t))}
-                onOpenRow={(id) => { setTab("all"); setFilters(NO_FILTERS); setSelId(id); }} />
+                onOpenRow={(id) => { setTab("all"); setFilters(NO_FILTERS); setSelId(id); setPhonePane("detail"); }}
+                onBack={() => setPhonePane("list")} />
             )}
           </div>
         )}

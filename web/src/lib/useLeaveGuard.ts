@@ -49,9 +49,11 @@ export function useLeaveGuard(active: boolean) {
   pathRef.current = pathname;
 
   // Keep the sentinel on top while the page is dirty. A Read/Edit `replace` overwrites
-  // the current entry, so this re-pushes when `href` changes.
+  // the current entry, so this re-pushes when `href` changes. Not during a confirmed leave:
+  // the walk back passes this page's older entries (`?view=read`, then the bare path), each a
+  // new `href`, and a sentinel pushed then sits in front of the walk and can stop it.
   React.useEffect(() => {
-    if (!active) return;
+    if (!active || bypass.current) return;
     pushSentinel();
   }, [active, href]);
 

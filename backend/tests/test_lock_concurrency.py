@@ -40,6 +40,7 @@ RACED = {
     "services/items.py": "test_sign_off_and_receipt_delivery_lock_the_same_review",
     "services/rulings.py": "test_recording_an_arbiter_try_locks_the_wait_it_writes",
     "services/registration.py": "test_two_first_registration_ids_agree_on_the_locked_row",
+    "services/negotiations.py": "test_a_turn_locks_the_negotiation_it_passes",
     "services/rules_org.py": "test_two_rule_pulls_that_add_the_same_rule_queue_on_the_pull_row",
 }
 
@@ -601,3 +602,26 @@ def test_two_rule_pulls_that_add_the_same_rule_queue_on_the_pull_row(_clean_data
     with SessionLocal() as s:
         assert sorted(s.scalars(select(RuleToggle.rule_id).where(
             RuleToggle.org_id == "lk_rules"))) == ["lk-rule", "lk-rule-added"]
+
+
+@postgres_only
+def test_a_turn_locks_the_negotiation_it_passes(org):
+    """GRPH-3668: `take_turn` reads the negotiation FOR UPDATE, so two turns sent together
+    queue on the row and the second finds the turn already passed."""
+    from app.models import Project, ProjectLink
+    from app.services import negotiations
+
+    s = SessionLocal()
+    try:
+        s.add(Project(id="lk_prj2", name="Other", tag="LO", org_id=org["org"]))
+        s.add(ProjectLink(id="pjl_lk", from_project_id=org["project"], to_project_id="lk_prj2"))
+        s.commit()
+        neg_id = negotiations.start(s, link_id="pjl_lk").id
+    finally:
+        s.close()
+
+    assert _blocks_while_row_is_locked(
+        f"SELECT id FROM contract_negotiations WHERE id = '{neg_id}' FOR KEY SHARE",
+        lambda v: negotiations.take_turn(
+            v, negotiation_id=neg_id, side="from", new_clauses=["one"]),
+    ), "the turn never contended for the negotiation row — the lock is absent"
