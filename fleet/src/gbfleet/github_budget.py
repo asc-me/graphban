@@ -403,6 +403,9 @@ def _as_gh(row: dict) -> dict:
         "isDraft": row.get("draft") if "draft" in row else row.get("isDraft"),
         "mergeCommit": {"oid": merge_sha} if merge_sha else row.get("mergeCommit"),
     }
+    if isinstance(row.get("labels"), list):  # GRPH-3488: names only, as `gh pr list` prints
+        shaped["labels"] = [{"name": x.get("name")} if isinstance(x, dict) else {"name": x}
+                            for x in row["labels"]]
     return shaped
 
 
@@ -620,6 +623,25 @@ def _usable_listing(cached, limit: int) -> dict | None:
     if any(_usable_page(page) is None for page in pages.values()):
         return None
     return cached
+
+
+def stored(repo, kind: str, fields: str) -> tuple[list[dict] | None, str]:
+    """`(rows, version)` of the listing as `listing` last stored it. Calls nothing (GRPH-3488).
+
+    The rows are what a drain on this host last read, for its own work, so they can be
+    behind GitHub. `rows` is None when nothing usable is stored. `version` is the same
+    text for as long as no read has stored the listing anew with other ETags.
+    """
+    from . import github_etags
+
+    key = (github_etags.identity(), _repo_key(repo), kind)
+    cached = _usable_listing(github_etags.load(repo, f"listing:{kind}") or _listings.get(key), 0)
+    if not cached:
+        return None, ""
+    pages = cached.get("pages") or {}
+    version = json.dumps([cached.get("etag") or "",
+                          sorted((number, page.get("etag")) for number, page in pages.items())])
+    return _project(cached["rows"], fields), version
 
 
 def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 120.0):
