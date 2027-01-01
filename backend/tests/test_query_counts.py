@@ -858,3 +858,46 @@ def test_the_bell_matches_reading_each_alert_on_its_own(client, auth, db):
     assert {a["kind"] for a in alone} >= {"response_needed", "drain_drained", "drain_stuck",
                                           "watcher_notice"}
     assert batched == alone
+
+
+# GRPH-3711. `sign_off` read every item of the project (and every link) to answer "which of
+# this item's dependencies are open", so it took longer the bigger the project was.
+def _signed_off_statements(client, auth, db, name, n_items):
+    from tests.test_sign_off_known_head import BASE, HEAD, _ok
+
+    proj = client.post("/api/projects", json={"name": name}, headers=auth).json()["id"]
+    key = client.post("/api/api-keys", json={"name": name, "project_id": proj},
+                      headers=auth).json()["plaintext"]
+    for i in range(n_items):
+        _ok(client, key, "create_item", {"title": f"filler {i}", "status": "backlog"})
+    worker = _ok(client, key, "register_agent",
+                 {"branch": "gb/c", "label": "w", "capabilities": {"instance": "w"}})
+    _ok(client, key, "create_item", {"title": "the slice", "status": "next", "effort": 1})
+    item = _ok(client, key, "claim_next", {"agent_id": worker["agent_id"]})["item"]["id"]
+    _ok(client, key, "update_item", {"id": item, "agent_id": worker["agent_id"], "evidence": [
+        {"kind": "note", "detail": f"gbfleet: branch cut from {BASE} (`gb/c`)"},
+        {"kind": "note", "detail": f"gbfleet: committed {HEAD} on `gb/c` by {worker['agent_id']}"}]})
+    _ok(client, key, "update_item", {"id": item, "status": "review", "agent_id": worker["agent_id"]})
+    reviewer = _ok(client, key, "register_agent",
+                   {"branch": "gb/c", "label": "r", "capabilities": {"instance": "r"}})
+    db.expire_all()
+    loaded = []
+    on_load = lambda target, context: loaded.append(target.id)  # noqa: E731
+    event.listen(Item, "load", on_load)
+    try:
+        with _Count(db) as c:
+            out = _ok(client, key, "sign_off",
+                      {"id": item, "agent_id": reviewer["agent_id"], "commit": HEAD})
+    finally:
+        event.remove(Item, "load", on_load)
+    assert out["status"] == "done"
+    c.items_loaded = len(loaded)
+    return c
+
+
+def test_sign_off_statement_count_is_flat_in_project_size(client, auth, db):
+    small = _signed_off_statements(client, auth, db, "Small", 20)
+    big = _signed_off_statements(client, auth, db, "Big", 200)
+    assert small.n == big.n, (small.n, big.n)
+    # Statements alone stay flat when one of them reads the whole project; rows do not.
+    assert small.items_loaded == big.items_loaded, (small.items_loaded, big.items_loaded)
