@@ -7,10 +7,10 @@ import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
-import type { ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageRuling } from "@/lib/types";
+import type { TriageWork, ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageRuling } from "@/lib/types";
 
 import { DrainNote } from "./DrainNote";
-import { TriageBot, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
+import { TriageBot, workFace, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
 
 import { acceptableRuling, askerAnswer, askerDiffers, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
 
@@ -220,7 +220,7 @@ function AskedBy({ row, leaving }: { row: TriageFeedRow; leaving?: LeaveMode }) 
     return (
       <span className="flex flex-wrap items-center gap-1.5" data-face-vendor={faceVendor(agent.harness, agent.vendor)}>
         <TriageBot hop move={askerMove(leaving)}>
-          <ThemedAgentFace size={14} vendor={faceVendor(agent.harness, agent.vendor)} model={agent.model} name={agent.id} />
+          <ThemedAgentFace size={14} vendor={faceVendor(agent.harness, agent.vendor)} model={agent.model} name={agent.id} eyes {...workFace(row.work)} />
         </TriageBot>
         <span className="break-words">{agent.id} · {modelInHarness(agent.model, agent.harness, agent.vendor)}</span>
       </span>
@@ -445,7 +445,7 @@ export function TriageDetail({
           <Recommendation decision={row.decision} acceptAction={playing ? undefined : acceptAction} onAction={onAction}
             agreedWith={combinedAgree ? row.decision.asker_recommendation : undefined}
             holdHeight={watched} typed={playing ? played.shown : undefined} leaving={leaving}
-            asker={combinedAgree ? row.agent : undefined} />
+            asker={combinedAgree ? row.agent : undefined} work={row.work} />
           <div key={`live-${row.id}`} aria-live="polite" className="sr-only" data-testid="arbiter-live">{announce}</div>
           {onAnswerText && (
             <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} recommendedOption={playing ? undefined : rec?.option}
@@ -692,7 +692,7 @@ function AskerCard({ row, askerAction, onAction, collapseAgree, holdHeight, leav
       <div className="flex items-center gap-1.5 font-mono text-micro uppercase tracking-[0.07em] text-accent">
         {row.agent && recorded(row.agent.model) && (
           <TriageBot hop move={askerMove(leaving)}>
-            <ThemedAgentFace size={12} vendor={faceVendor(row.agent.harness, row.agent.vendor)} model={row.agent.model} />
+            <ThemedAgentFace size={12} vendor={faceVendor(row.agent.harness, row.agent.vendor)} model={row.agent.model} eyes {...workFace(row.work)} />
           </TriageBot>
         )}
         The asking agent recommends
@@ -749,7 +749,8 @@ export function ArbiterWaitBox({ notComing, off }: { notComing: ArbiterNotComing
   );
 }
 
-function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeight, typed, leaving, asker }: {
+function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeight, typed, leaving, asker, work }: {
+  work?: TriageWork;
   decision: NonNullable<TriageBlockerRow["decision"]>;
   /** The asking agent's recommendation when it names the same answer as the arbiter's (GRPH-3345). */
   agreedWith?: { reason: string };
@@ -786,12 +787,12 @@ function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeig
       >
         {arbiterModel && (
           <TriageBot hop bob={!!busyWord && working?.phase === "looking"} move={arbiterMove(leaving)}>
-            <ThemedAgentFace size={12} vendor={arbiterVendor} model={arbiterModel} />
+            <ThemedAgentFace size={12} vendor={arbiterVendor} model={arbiterModel} eyes {...workFace(work)} />
           </TriageBot>
         )}
         {asker && recorded(asker.model) && (
           <TriageBot hop move={askerMove(leaving)}>
-            <ThemedAgentFace size={12} vendor={faceVendor(asker.harness, asker.vendor)} model={asker.model} />
+            <ThemedAgentFace size={12} vendor={faceVendor(asker.harness, asker.vendor)} model={asker.model} eyes {...workFace(work)} />
           </TriageBot>
         )}
         <span data-testid="arbiter-heading">{busyWord || (recommends ? "The arbiter recommends" : "The arbiter")}</span>
@@ -953,7 +954,7 @@ function AnsweredCard({ row }: { row: TriageAnsweredRow }) {
             </>
           )}
         </div>
-        {!!row.rulings?.length && <Recommendation decision={{ question: row.question, options: [], rulings: row.rulings }} />}
+        {!!row.rulings?.length && <Recommendation decision={{ question: row.question, options: [], rulings: row.rulings }} work={row.work} />}
       </div>
       {isAgent && (
         <div data-testid="agent-quote" className="mt-3 rounded-lg border border-purple/30 bg-purple/[0.07] px-3 py-2.5">
