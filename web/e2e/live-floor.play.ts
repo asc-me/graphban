@@ -1694,3 +1694,35 @@ test("legend waiting and bounce marks match the room, and no mark overlaps its w
     expect(hit.problems, `${width}px`).toEqual([]);
   }
 });
+
+test("at 420px every Live header control is inside the window and the header does not widen the page (GRPH-3631)", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").first().waitFor({ timeout: 120_000 });
+  await page.evaluate(() => document.fonts.ready);
+
+  const header = page.getByTestId("place-header");
+  const controls: [string, Locator][] = [
+    ["Show", header.getByRole("combobox", { name: "Project filter" })],
+    ["Show benchmark projects", header.locator("label", { hasText: "Show benchmark projects" })],
+    ["Bot theme", header.getByRole("button", { name: "Bot theme" })],
+    ["Pause", header.getByRole("button", { name: "Pause" })],
+    ["Fleet", header.getByRole("link", { name: "Fleet" })],
+  ];
+  const check = async (when: string) => {
+    for (const [name, control] of controls) {
+      const box = (await control.boundingBox())!;
+      expect(box.x, `${when}: ${name} left edge`).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width, `${when}: ${name} right edge`).toBeLessThanOrEqual(420);
+    }
+    // The header's own overflow, and the page's: either one cuts a control off.
+    expect(await header.evaluate((el) => el.scrollWidth - el.clientWidth), when).toBeLessThanOrEqual(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), when).toBeLessThanOrEqual(420);
+  };
+  await check("fixture names");
+  // The select is as wide as its longest option, and real project names are longer.
+  await controls[0]![1].evaluate((s: HTMLSelectElement) => {
+    s.add(new Option("A rather long project name for a real team and linked"));
+  });
+  await check("long project name");
+});
