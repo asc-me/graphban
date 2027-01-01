@@ -1386,3 +1386,24 @@ def test_unmeasured_match_is_sent_with_status_and_no_counts(db, monkeypatch):
     monkeypatch.setattr(ev, "_architecture_diagrams", lambda _db, _pid: ([("s", "b", None)], False))
     monkeypatch.setattr(ev, "match", lambda _db, _pid: {"status": "map_stale", "reason": "x"})
     assert ev.design_sent(db, "core", ["match"]) == {"match": {"status": "map_stale"}}
+
+
+def test_a_receipt_listing_design_rules_sends_only_that_result(db):
+    """A design capability is SEEN when a receipt lists it (GRPH-3463).
+
+    Passing `advertised=` to `build_report` skips `SCAN_CATEGORY_CAPABILITIES`, which is
+    the only path from a receipt's `capabilities` to the default advertised set.
+    """
+    from app.services import spec_evidence as ev
+
+    _receipt(["box_build"], db)
+    db.expire_all()
+    none = pub.build_report(db, "core", head_sha="h1")
+    assert none is not None and "design" not in none["health"]
+
+    _receipt(["design_rules"], db)
+    db.expire_all()
+    one = pub.build_report(db, "core", head_sha="h1")
+    assert one is not None
+    assert one["health"]["design"] == ev.design_sent(db, "core", ["rules"])
+    assert set(one["health"]["design"]) == {"rules"}

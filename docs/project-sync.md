@@ -426,8 +426,10 @@ have the console as actor and the name it gave as a label. The box names `answer
 `rules`. Each is sent only after the latest box-push receipt has listed its own capability
 (`design_approval`, `design_currency`, `design_match`, `design_labels`, `design_rules`), so an
 older console receives the same report as before and a result not sent reads as not reported,
-never as zero. Each is `{status, counts}` from a fixed list of counts; no spec slug, title, box
-name, Stack id, difference, reason or person is sent. With no live architecture spec a result is
+never as zero. `approval`, `currency`, `match` and `rules` are `{status, counts}` from a fixed
+list of counts. `labels` is sent flat (`{status, labelled, unprotected, …}`, the GRPH-3547
+shape). No spec slug, title, box name, Stack id, difference, reason or person is sent. With no
+live architecture spec a result is
 `{status: "no_design"}`; a check that could not run (`no_map`, `map_stale`, `incomplete`) is
 sent with its status and no counts. A contradicted label is counted in `labels.contradicted`.
 A stale rule is counted in `rules.stale`. Nothing is sent when the project's `publish_to_org`

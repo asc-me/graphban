@@ -18,9 +18,11 @@ and each only after a box-push receipt has advertised its `scan_<category>` capa
 record is omitted, never sent as null.
 
 `health.design` (GRPH-3463) holds `approval`, `currency`, `match`, `labels` and `rules`, each
-only after its own capability (`design_<name>`) has been advertised. Each carries a status and,
-when measured, fixed counts; no spec slug, title, box, Stack id, difference, reason or person
-is copied. With no live architecture spec each is `no_design`.
+only after its own capability (`design_<name>`) has been advertised. `approval`, `currency`,
+`match` and `rules` carry a status and, when measured, nest fixed counts under `counts`.
+`labels` is sent flat (`{status, labelled, unprotected, …}`, the GRPH-3547 shape). No spec
+slug, title, box, Stack id, difference, reason or person is copied. With no live architecture
+spec each is `no_design`.
 
 `inventory` is the exception to counts by severity (GRPH-3186, P152 S2 decision 11): its
 `counts` are two fixed totals, `components` and `no_licence`, of the latest complete
