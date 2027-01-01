@@ -434,7 +434,9 @@ it waits for the children still running.
 
 `--drain` is refused beside `--prd`, `--line` or `--seats`, by `until` and by `service
 install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
-`--line`.
+`--line`. With `--on review-ready`, `--dry-run` reads the review queue once and prints which
+item it would review and on what kind of seat; it mints no seat or key and starts no reviewer.
+The other `--on` events refuse `--dry-run`.
 
 A finished scope leaves the drain on its own (GRPH-2399). While the run goes on — once a
 minute, and again when the loop ends on its own (`idle`, `review-unsigned`, ...) — it asks
@@ -710,6 +712,9 @@ once: it only recommends, and the person decides on the Triage page
   to that one task (GRPH-3626). It can claim, sign off and bounce nothing else, so tasks left
   to a drain or to another harness do not hold it back. A watcher whose key cannot mint one
   (no `gate` scope) starts that reviewer only while nothing else in review is held back.
+  The same applies to a watcher key with no owner: the watcher asks once per run, logs that
+  the key has no owner, and does not mint another seat for that refusal. Run `gban login`,
+  mint the watcher a key from that session and restart it (GRPH-3654).
 - A task the watcher skips for the same reason for more than an hour says in its log line how
   long it has waited.
 - The child reads the project's preamble first, from `get_context` (GRPH-3156): what the app is
@@ -882,3 +887,5 @@ Fleet shows only what is running: live agents, and running drains in the Wave ta
 ## A review runs on a different key than the build (GRPH-P168)
 
 The project setting `review_key_rule` is `advise` (default) or `enforce`. At `enforce`, a reviewer on the same API key as any author of the item, or on the renewed form of that key, is refused at `claim_review` and at `sign_off`; two seats on one key no longer make it independent. The refusal names the rule and says to get a review key (a drain mints one per reviewer). At `advise` nothing is refused that is accepted today.
+
+The key that counts is the one the agent registered on. The item keeps each author's key (`items.author_keys`), so the check still works after that key is renewed or revoked. A renewed key counts as the key it replaced. Every author counts: the builder, and anyone else who asked for the review. Today's other rules stay: an agent cannot review its own work, its parent's or its child's, or work it handed out. The same rule applies when a review is claimed, at sign-off, and when recording that an item's checks passed. An author with no recorded key is shown as "author's key not recorded" and is never reported as a different key.

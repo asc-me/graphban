@@ -1338,10 +1338,13 @@ export function setDataClasses(text: string, box: string, classes: string[]): st
 /** Label a connection: `%% link <a> > <b>: auth=session, transit=tls`. With neither value
  *  the line is removed. */
 export function setLinkLabel(text: string, a: string, b: string,
-                             label: { auth?: string; transit?: string }): string {
-  // A label written in either direction is the connection's one label: drop both lines.
+                             label: { auth?: string; transit?: string },
+                             opposite = false): string {
+  // One connection between the boxes: a label written in either direction is its one label.
+  // With both `a --> b` and `b --> a` drawn, each direction has its own line: touch only ours.
+  const reverse = opposite ? "" : `|${escapeRe(b)}\\s*>\\s*${escapeRe(a)}`;
   const own = new RegExp(
-    `^\\s*%%\\s*link\\s+(?:${escapeRe(a)}\\s*>\\s*${escapeRe(b)}|${escapeRe(b)}\\s*>\\s*${escapeRe(a)})\\s*:`);
+    `^\\s*%%\\s*link\\s+(?:${escapeRe(a)}\\s*>\\s*${escapeRe(b)}${reverse})\\s*:`);
   const parts = [label.auth ? `auth=${label.auth}` : "", label.transit ? `transit=${label.transit}` : ""]
     .filter(Boolean);
   return setCommentLine(text, own, parts.length ? `%% link ${a} > ${b}: ${parts.join(", ")}` : null);
@@ -1349,11 +1352,13 @@ export function setLinkLabel(text: string, a: string, b: string,
 
 /** The boxes whose `%% stack` line names an infrastructure entry (`infra:...`) of the Stack
  *  map: the server counts each of them as a store. */
-export function infraStoreBoxes(text: string): Set<string> {
+export function infraStoreBoxes(text: string, infraIds?: ReadonlySet<string>): Set<string> {
   const out = new Set<string>();
   for (const raw of text.split("\n")) {
-    const m = /^\s*%%\s*stack\s+([A-Za-z_][\w-]*)\s*:\s*infra:\S/.exec(raw);
-    if (m) out.add(m[1]);
+    const m = /^\s*%%\s*stack\s+([A-Za-z_][\w-]*)\s*:\s*(\S+)/.exec(raw);
+    if (!m) continue;
+    // `infra:<id>`, or the bare id of an infrastructure entry of the project's map.
+    if (/^infra:\S/.test(m[2]) || infraIds?.has(m[2])) out.add(m[1]);
   }
   return out;
 }
@@ -1412,8 +1417,9 @@ export function readSecurityLabels(text: string): SecurityLabels {
 }
 
 /** The label on a connection, in either direction. */
-export function linkLabelOf(labels: SecurityLabels, a: string, b: string): LinkLabel | undefined {
-  return labels.links[`${a}>${b}`] ?? labels.links[`${b}>${a}`];
+export function linkLabelOf(labels: SecurityLabels, a: string, b: string,
+                            opposite = false): LinkLabel | undefined {
+  return labels.links[`${a}>${b}`] ?? (opposite ? undefined : labels.links[`${b}>${a}`]);
 }
 
 /** The words the canvas draws on a labelled connection. */

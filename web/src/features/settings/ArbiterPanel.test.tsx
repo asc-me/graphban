@@ -11,6 +11,9 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { App } from "@/App";
+import { AuthProvider } from "@/features/auth/AuthContext";
+import { ProjectProvider } from "@/features/ProjectContext";
 import { ArbiterPanel } from "@/features/settings/ArbiterPanel";
 
 const api = vi.hoisted(() => ({
@@ -22,6 +25,11 @@ const api = vi.hoisted(() => ({
   revokeArbiterKey: vi.fn(),
   setArbiterMode: vi.fn(),
   arbiter: vi.fn(),
+  projects: vi.fn(),
+  me: vi.fn(),
+  config: vi.fn(),
+  myMemberships: vi.fn(),
+  specPreamble: vi.fn(),
 }));
 vi.mock("@/lib/api", () => ({ api, hasSession: () => true, setActiveProjectId: vi.fn() }));
 
@@ -61,6 +69,7 @@ beforeEach(() => {
       watchers: [{ machine: "ms-s1-ubt", model: "claude:opus", check_every_seconds: 30, last_checked_at: "" }] },
   ]);
   api.arbiter.mockResolvedValue({ project_id: "p1", on: true, can_change: false, max_tries: 2, wanted: [] });
+  api.projects.mockResolvedValue([{ id: "p1", tag: "CORE", name: "Core" }, { id: "p2", tag: "SIDE", name: "Side" }]);
 });
 
 describe("the state box", () => {
@@ -415,5 +424,32 @@ describe("at phone width", () => {
     const projectLine = within(screen.getByTestId("arbiter-project")).getByText("Core").parentElement!;
     expect(projectLine).toHaveClass("flex", "flex-wrap");
     expect(within(projectLine).getByRole("button", { name: "Follow server" })).toBeInTheDocument();
+  });
+});
+
+describe("\"Add one\" for a project with no preamble (GRPH-3658)", () => {
+  afterEach(() => localStorage.clear());
+
+  it("opens the second project's preamble editor through the app's own routes", async () => {
+    api.me.mockResolvedValue({ id: "u1", name: "Ada", handle: "ada", email: "ada@example.com", avatar: "#c6f24e", initials: "A" });
+    api.config.mockResolvedValue({ hosted_mode: false, signup_mode: "closed" });
+    api.myMemberships.mockResolvedValue([{ project_id: "p2", access: "write" }]);
+    api.specPreamble.mockRejectedValue(Object.assign(new Error("none"), { status: 404 }));
+    api.arbiterStatus.mockResolvedValue(status({ projects: [
+      project({ has_preamble: false }), project({ id: "p2", name: "Side", has_preamble: false }),
+    ] }));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/settings/deployment/arbiter"]}>
+          <AuthProvider><ProjectProvider><App /></ProjectProvider></AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const row = (await screen.findAllByTestId("arbiter-project"))[1]!;
+    await userEvent.click(await within(row).findByRole("link", { name: "Add one" }));
+
+    expect(await screen.findByTestId("preamble-first")).toBeInTheDocument();
+    expect(api.specPreamble).toHaveBeenLastCalledWith("p2");
   });
 });
