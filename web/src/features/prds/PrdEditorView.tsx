@@ -27,7 +27,7 @@ import { ApprovalEval } from "./ApprovalEval";
 import { ApprovedIsEarned, GrillProgress } from "./GrillProgress";
 import { useScrollTogether, useScrollTogetherSetting } from "./useScrollTogether";
 import { PrdRequestsPanel } from "./PrdRequests";
-import { ReferenceBlock, VersionHistory, SpecLivePanel } from "./PrdFacts";
+import { RebaselineRequest, VersionHistory, SpecLivePanel } from "./PrdFacts";
 import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
@@ -290,7 +290,8 @@ export function PrdBands({ prd, body, saveErr, broken, refresh, factsAboveText =
         <div className="flex-none border-b border-line px-5 py-2"><SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} /></div>
       )}
       {diagramLocked && factsAboveText && (
-        <div className="flex-none border-b border-line px-5 py-2"><ReferenceBlock prd={prd} refresh={refresh} hasDiagram={hasDiagram} /></div>
+        // The facts band above already shows the baseline, so Edit takes the request alone.
+        <RebaselineRequest prd={prd} refresh={refresh} hasDiagram={hasDiagram} className="flex-none border-b border-line px-5 py-2" />
       )}
       {factsAboveText && (
         <RenumberNotice

@@ -65,9 +65,11 @@ is never cut.
 
 **Facts column.** Each block reads its own data (`useSpecPrd`, `usePrdVersions`,
 `usePrdRequests`, `useItems`, the Specs library; no new server call) and shows only when it has
-something: *Reference* (the approved version, its short hash, when it was approved, and
-"Request a rebaseline" for people who can write; the form opens in a dialog and is no longer a
-bar above the text in either view), the status lines a reader used to see in the facts band
+something: *Reference* (the approved version, its short hash and when it was approved, or "no
+baseline" for a PRD that never froze one, so it is present whenever the facts are read; under
+it, "Request a rebaseline" for people who can write to an approved PRD. The form opens in a
+dialog and is no longer a bar above the text in either view. Edit shows the baseline in its
+facts band, so there the button stands alone under that band), the status lines a reader used to see in the facts band
 (the live hash when the PRD is not approved, the draft line, the approved line), *Design set*,
 *Specs* (changed, relied on, ideas mentioned in the text being read), *Linked items* (open
 ones listed; finished ones behind "N finished"), *Linked requests*, *Documents* (reference

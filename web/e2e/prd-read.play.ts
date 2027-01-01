@@ -62,7 +62,9 @@ for (const width of [1440, 1000, 390]) {
     // Read is the only view a closed PRD or a person who cannot write has, so the column stays on it.
     const facts = page.getByTestId("prd-read").getByTestId("prd-read-facts");
     await expect(facts).toHaveCount(1);
-    await expect(page.getByTestId("spec-facts")).toHaveCount(0);
+    // The facts are in the column, once, and still say this draft has no baseline.
+    await expect(page.getByTestId("spec-facts")).toHaveCount(1);
+    await expect(facts.getByTestId("spec-facts").getByTestId("no-baseline")).toHaveText("no baseline");
     await expect(page.getByTestId("request-rebaseline-dialog")).toHaveCount(0);
     const text = (await page.getByTestId("prd-read-text").boundingBox())!;
     const f = (await facts.boundingBox())!;

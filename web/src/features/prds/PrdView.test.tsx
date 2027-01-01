@@ -217,17 +217,20 @@ describe("the facts in Read", () => {
     if (status === "review") expect(within(read).getByTestId("hash-live")).toBeInTheDocument();
     if (status === "approved") expect(within(read).getByTestId("approved-line")).toBeInTheDocument();
     // In the side column, once: nothing is above the text and nothing is under it.
-    expect(within(within(read).getByTestId("prd-read-facts")).getByTestId("hash-baseline")).toBe(baseline);
-    expect(screen.queryByTestId("spec-facts")).toBeNull();
+    const column = within(read).getByTestId("prd-read-facts");
+    expect(within(column).getByTestId("hash-baseline")).toBe(baseline);
+    expect(screen.getAllByTestId("hash-baseline")).toHaveLength(1);
+    expect(screen.getAllByTestId("spec-facts")).toHaveLength(1);
+    expect(column.contains(screen.getByTestId("spec-facts"))).toBe(true);
     expect(screen.getAllByTestId("prd-specs")).toHaveLength(1);
   });
 
-  it("shows no baseline block for a PRD without one", async () => {
+  it("says a PRD has no baseline, to a person who cannot write", async () => {
     await show("review", "read", "", facts("review", false));
     const read = screen.getByTestId("prd-read");
-    await within(read).findByTestId("prd-specs");
+    expect(await within(read).findByTestId("no-baseline")).toHaveTextContent("no baseline");
+    expect(within(read).getByTestId("prd-reference")).toContainElement(within(read).getByTestId("no-baseline"));
     expect(within(read).queryByTestId("hash-baseline")).toBeNull();
-    expect(within(read).queryByTestId("prd-reference")).toBeNull();
   });
 
   it("keeps the facts on the approved version's text, which is not the Read layout", async () => {
@@ -240,6 +243,17 @@ describe("the facts in Read", () => {
     expect(follows(await screen.findByTestId("hash-baseline"), pane)).toBe(true);
     expect(screen.getAllByTestId("spec-facts")).toHaveLength(1);
     expect(screen.getAllByTestId("prd-specs")).toHaveLength(1);
+  });
+
+  it("shows an approved PRD's baseline once in Edit, beside the way to ask for a rebaseline", async () => {
+    await show("approved", "write", "?view=edit", facts("approved"));
+    // The facts band has the baseline; the rebaseline band under it does not say it again.
+    const baseline = await screen.findByTestId("hash-baseline");
+    expect(screen.getAllByTestId("hash-baseline")).toHaveLength(1);
+    expect(screen.getByTestId("spec-facts")).toContainElement(baseline);
+    expect(screen.queryByTestId("prd-reference")).toBeNull();
+    expect(await screen.findByTestId("request-rebaseline-open")).toBeInTheDocument();
+    expect(follows(screen.getByTestId("request-rebaseline"), screen.getByTestId("prd-source"))).toBe(true);
   });
 
   it("keeps the facts above the text in Edit", async () => {

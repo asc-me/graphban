@@ -11,8 +11,8 @@ import "@/index.css";
 /**
  * GRPH-3682: the real PRD page, in Read, inside the real app frame, with a stubbed `/api`,
  * so a Playwright test can measure the outline and the text column at three widths. The PRD
- * is a draft with no baseline (its facts column has nothing to show but what failed to load), has a long title, many sections
- * and a comment in the body.
+ * is a draft with no baseline (its facts column says so, and little else), has a long title,
+ * many sections and a comment in the body.
  */
 function Where() {
   const l = useLocation();

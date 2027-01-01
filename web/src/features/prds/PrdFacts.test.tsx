@@ -120,9 +120,34 @@ describe("the Reference block", () => {
 
     const user = userEvent.setup();
     await user.click(screen.getByTestId("request-rebaseline-open"));
+    // With the dialog open the two still have their own names: the element a diagram links to, and the form.
+    expect(screen.getAllByTestId("request-rebaseline")).toHaveLength(1);
+    expect(screen.getByTestId("request-rebaseline")).toHaveAttribute("id", "request-rebaseline");
+    expect(screen.getByTestId("request-rebaseline-dialog")).toContainElement(screen.getByTestId("request-rebaseline-form"));
     await user.type(screen.getByLabelText("Rebaseline reason"), "wrong number");
     await user.click(screen.getByRole("button", { name: "Request rebaseline" }));
     expect(mocks.requestRebaseline).toHaveBeenCalledWith("GRPH-P1", { reason_type: "correction", reason: "wrong number" });
+  });
+
+  it.each(["approved", "review", "draft", "closed"])("with status %s, says a PRD that never froze a baseline has none", async (status) => {
+    mocks.specPrd.mockResolvedValue({ ...quiet, status });
+    show({ prd: { status } });
+    const ref = await screen.findByTestId("prd-reference");
+    expect(await within(ref).findByTestId("no-baseline")).toHaveTextContent("no baseline");
+    expect(screen.queryByTestId("hash-baseline")).toBeNull();
+    expect(screen.queryByTestId("approved-line")).toBeNull();
+    // The name Edit's facts band has: the same facts, in the column.
+    expect(screen.getByTestId("spec-facts")).toContainElement(ref);
+  });
+
+  it("does not say there is no baseline when the facts could not be read", async () => {
+    mocks.specPrd.mockRejectedValue(new Error("down"));
+    show();
+    const ref = await screen.findByTestId("prd-reference");
+    await waitFor(() => expect(ref).toHaveAttribute("data-state", "error"));
+    expect(screen.queryByTestId("no-baseline")).toBeNull();
+    // Asking for a rebaseline needs no facts.
+    expect(await screen.findByTestId("request-rebaseline-open")).toBeInTheDocument();
   });
 
   it("offers no rebaseline to a person who cannot write", async () => {

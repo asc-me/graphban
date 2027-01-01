@@ -69,29 +69,48 @@ export function FactBlock({ testid, title, state, empty, children }: {
   );
 }
 
-/** The approved version, its short hash, when it was approved, and the way to ask for a
- *  rebaseline. The form opens in a dialog, so it is never a bar over the text. The block keeps
- *  `id="request-rebaseline"`: an approved diagram links to it. */
+/** The approved version, its short hash and when it was approved; or, once the facts are read,
+ *  "no baseline" for a PRD that never froze one. A reader with no Edit learns it here and
+ *  nowhere else, so the block is present whenever the facts are. Asking for a rebaseline sits
+ *  under it. */
 export function ReferenceBlock({ prd, refresh, hasDiagram = false }: { prd: Prd; refresh: () => void; hasDiagram?: boolean }) {
   const facts = useSpecPrd(prd.project_id, prd.id);
   const versions = usePrdVersions(prd.id);
-  const canWrite = useCanWriteProject(prd.project_id);
-  const [open, setOpen] = React.useState(false);
   const f = facts.data;
-  const approved = prd.status === "approved";
   const approvedOn = versions.data?.find((v) => v.version === f?.baseline_version)?.date;
   return (
-    <div id="request-rebaseline" data-testid="request-rebaseline">
-      <FactBlock testid="prd-reference" title="Reference" state={facts} empty={!f?.baseline_hash && !approved}>
+    <div>
+      <FactBlock testid="prd-reference" title="Reference" state={facts} empty={!f}>
         <div className="flex flex-wrap items-center gap-2">
           {f?.baseline_version && <span data-testid="prd-reference-version">Version {f.baseline_version}</span>}
-          {f?.baseline_hash && <HashChip label="baseline" hash={f.baseline_hash} />}
+          {f?.baseline_hash ? (
+            <HashChip label="baseline" hash={f.baseline_hash} />
+          ) : (
+            <span className="font-mono text-[10.5px] text-faint" data-testid="no-baseline">no baseline</span>
+          )}
           {approvedOn && <span className="text-muted" data-testid="prd-reference-date">approved {approvedOn}</span>}
         </div>
       </FactBlock>
       {/* Outside the block: asking for a rebaseline needs no facts, so a failed read does not take it away. */}
-      {approved && canWrite && (
-        <Button size="sm" variant="outline" className="mt-2" onClick={() => setOpen(true)} data-testid="request-rebaseline-open">
+      <RebaselineRequest prd={prd} refresh={refresh} hasDiagram={hasDiagram} className="mt-2" />
+    </div>
+  );
+}
+
+/** "Request a rebaseline", for a person who can write to an approved PRD. The form opens in a
+ *  dialog, so it is never a bar over the text. Read has it under the Reference block and Edit
+ *  in a band of its own, where the facts band already shows the baseline. The element keeps
+ *  `id="request-rebaseline"`: an approved diagram links to it. */
+export function RebaselineRequest({ prd, refresh, hasDiagram = false, className }: {
+  prd: Prd; refresh: () => void; hasDiagram?: boolean; className?: string;
+}) {
+  const canWrite = useCanWriteProject(prd.project_id);
+  const [open, setOpen] = React.useState(false);
+  if (prd.status !== "approved") return null;
+  return (
+    <div id="request-rebaseline" data-testid="request-rebaseline" className={className}>
+      {canWrite && (
+        <Button size="sm" variant="outline" onClick={() => setOpen(true)} data-testid="request-rebaseline-open">
           Request a rebaseline
         </Button>
       )}
@@ -108,8 +127,9 @@ export function ReferenceBlock({ prd, refresh, hasDiagram = false }: { prd: Prd;
   );
 }
 
-/** The rebaseline action an approved diagram links to. The baseline stays until the grill earns a new one. */
-export function RebaselineForm({ prdId, hasDiagram, onDone }: { prdId: string; hasDiagram: boolean; onDone: () => void }) {
+/** The form the dialog holds. The baseline stays until the grill earns a new one. Its test id
+ *  is its own: `request-rebaseline` is the element that opens it. */
+function RebaselineForm({ prdId, hasDiagram, onDone }: { prdId: string; hasDiagram: boolean; onDone: () => void }) {
   const [reasonType, setReasonType] = React.useState("correction");
   const [reason, setReason] = React.useState("");
   const [err, setErr] = React.useState("");
@@ -132,7 +152,7 @@ export function RebaselineForm({ prdId, hasDiagram, onDone }: { prdId: string; h
 
   return (
     <form
-      data-testid="request-rebaseline"
+      data-testid="request-rebaseline-form"
       onSubmit={submit}
       className="flex flex-col gap-2 text-small text-muted"
     >
@@ -448,10 +468,14 @@ export function PrdSide({ prd, body, hasDiagram, refresh }: {
 }) {
   return (
     <aside aria-label="PRD facts" data-testid="prd-read-facts" className="flex flex-col gap-5 md:w-72 md:flex-none">
-      <ReferenceBlock prd={prd} refresh={refresh} hasDiagram={hasDiagram} />
-      <StatusBlock prd={prd} />
-      <ClosedBlock prd={prd} refresh={refresh} />
-      <DesignSetBlock prd={prd} />
+      {/* What Edit's facts band says, under the name it has there. Reference is present while
+          the facts load, when they fail and once they are read, so this is never an empty gap. */}
+      <div data-testid="spec-facts" className="flex flex-col gap-5">
+        <ReferenceBlock prd={prd} refresh={refresh} hasDiagram={hasDiagram} />
+        <StatusBlock prd={prd} />
+        <ClosedBlock prd={prd} refresh={refresh} />
+        <DesignSetBlock prd={prd} />
+      </div>
       <SpecsBlock prd={prd} body={body} />
       <LinkedItemsBlock prd={prd} />
       <LinkedRequestsBlock prd={prd} />
