@@ -5,16 +5,16 @@ Existing rows default to 1. A fresh roll writes `harness.ROLL_VERSION` (2).
 Harness page does not mix the old E1 meaning (failures only, ~0%) with the new
 one (every finished attempt). Reversible.
 
-Revision ID: 0373
-Revises: 0372
+Revision ID: 0374
+Revises: 0373
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0373"
-down_revision: Union[str, None] = "0372"
+revision: str = "0374"
+down_revision: Union[str, None] = "0373"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

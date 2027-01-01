@@ -1033,13 +1033,18 @@ def apply_tier_overrides(matrix: "Matrix",
     return Matrix(rows=tuple(kept), path=matrix.path), notes
 
 
-def vendor_of(harness: str, matrix: "Matrix | None" = None) -> str:
+def vendor_of(harness: str, matrix: "Matrix | None" = None, model: str = "") -> str:
     """The vendor a matrix row gives this harness, else the harness name itself.
 
     Folded through `adapters.canonical_vendor` (GRPH-1120). A grok row that still
     says `grok`, and the harness-name fallback, come out as `xai` — the spelling
     `Grok.vendor` declares — so a new capability row cannot carry the other one.
+
+    A harness that fronts several companies answers from `model` instead (GRPH-3689).
     """
+    company = adapters_mod.model_company(harness, model)
+    if company:
+        return adapters_mod.canonical_vendor(company)
     rows = (matrix or load()).rows
     declared = harness
     for r in rows:
@@ -1057,7 +1062,7 @@ def declaration(harness: str, model: str = "", tier: str | None = None,
     as requested or as the one row for this harness+model says, and `effort` when the cell
     that ran named one (GRPH-2338) — the attempt then records the effort it ran at."""
     mat = matrix or load()
-    out: dict = {"vendor": vendor_of(harness, mat)}
+    out: dict = {"vendor": vendor_of(harness, mat, model)}
     if model:
         out["model"] = model
     if effort:

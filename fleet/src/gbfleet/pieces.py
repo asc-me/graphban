@@ -253,7 +253,7 @@ def _started(state: Path, item: str, piece: Piece, tier: str, lane: Lane) -> str
     attempt = f"{piece.id[:40]}-{uuid.uuid4().hex[:12]}"
     _journal(state, {
         "item": item, "id": attempt, "piece": piece.id, "by": "subagent", "state": RUNNING,
-        "tier": tier, "adapter": lane.adapter, "vendor": matrix.vendor_of(lane.adapter),
+        "tier": tier, "adapter": lane.adapter, "vendor": matrix.vendor_of(lane.adapter, model=lane.model or ""),
         "model": lane.model or None, "started": time.time()})
     return attempt
 

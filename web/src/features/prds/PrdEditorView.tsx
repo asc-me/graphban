@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, Copy, FlaskConical, ListChecks } from "lucide-react";
 import * as React from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { NoModelBanner } from "@/components/NoModelBanner";
 import { Button } from "@/components/ui/button";
@@ -18,8 +18,7 @@ import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
 import { lineDiff } from "@/lib/diff";
 import { Markdown } from "@/lib/markdown";
 import { publicApi } from "@/lib/publicApi";
-import { keys, useDismissPrdRenumber, useGrillState, useIntentDiff, useItems, useCloseReport, usePrd, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
-import { useProjectCtx } from "@/features/ProjectContext";
+import { keys, useDismissPrdRenumber, useGrillState, useIntentDiff, useItems, useCloseReport, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
 import type { BrokenCitation, Item, PrdStatus, PrdVersion, PrototypeVerdictOut } from "@/lib/types";
 
 import { AssistantPanel } from "@/features/assistant/AssistantPanel";
@@ -28,7 +27,7 @@ import { PRD_SETTABLE_STATUSES, PRD_STATUS_META, prdStatusMeta } from "./meta";
 import { ApprovalEval } from "./ApprovalEval";
 import { ApprovedIsEarned, GrillProgress } from "./GrillProgress";
 import { PrdRequestsPanel } from "./PrdRequests";
-import { useCanWriteProject, useOpenAtHeading } from "./SpecReaderView";
+import { useCanWriteProject } from "./SpecReaderView";
 import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
@@ -54,25 +53,23 @@ const UNSETTABLE: Record<"approved" | "closed", string> = {
   closed: "Closing the PRD closes it; it is not picked.",
 };
 
-/** The PRD document of the Spec reader (GRPH-1319). Also the editor it always was: the
- *  views below operate on the PRD that is open. `/prds/new` is an empty draft with no id;
- *  the first save creates it. */
-export function PrdEditorView() {
-  const { id: routeId = "" } = useParams();
-  const isNew = routeId === "new";
-  const id = isNew ? "" : routeId;
-  const qc = useQueryClient();
-  const { activeId } = useProjectCtx();
-  const { data: prd } = usePrd(id);
-  const { data: renumbers = [] } = usePrdRenumbers(id);
-  const dismissRenumber = useDismissPrdRenumber(id);
-  const { data: facts } = useSpecPrd(prd?.project_id ?? "", id);
+/** What `PrdView` hands the editor: the text being edited and the actions on it live there,
+ *  so Read and Edit show the same text (GRPH-P173). */
+export interface PrdEditorProps {
+  prd: import("@/lib/types").Prd;
+  body: string;
+  setBody: React.Dispatch<React.SetStateAction<string>>;
+  closed: boolean;
+}
+
+/** The editing half of the PRD page (GRPH-1319): source beside a tabbed right pane. The
+ *  header, title and save are `PrdView`'s. */
+export function PrdEditorView({ prd, body, setBody, closed }: PrdEditorProps) {
+  const id = prd.id;
   const { data: versions = [] } = usePrdVersions(id);
   const { data: grill } = useGrillState(id);
   const { data: diff } = useIntentDiff(id);
 
-  const [title, setTitle] = React.useState("");
-  const [body, setBody] = React.useState("");
   // The list's request dots open the editor on `?tab=requests`.
   const [params] = useSearchParams();
   const [rightTab, setRightTab] = React.useState<RightTab>(params.get("tab") === "requests" ? "requests" : "preview");
@@ -83,91 +80,18 @@ export function PrdEditorView() {
     setRightTab(tab);
     setPhonePane("view");
   };
-  // A search hit or a `@prd:` citation names a heading in the address (GRPH-3000).
-  useOpenAtHeading(rightTab === "preview" && body !== "");
   const { data: linkedReqs = [] } = usePrdRequests(id);
   // An item whose `prd_id` is this PRD is linked to it, whether or not anyone also ran
-  // link_prd on it (GRPH-2140): decompose files items that way, and the chip used to read
-  // "0 items" beside a Coverage tab listing them done.
-  const { data: projectItems = [] } = useItems(prd?.project_id);
+  // link_prd on it (GRPH-2140).
+  const { data: projectItems = [] } = useItems(prd.project_id);
   const [diffVersion, setDiffVersion] = React.useState<PrdVersion | null>(null);
-  const [saving, setSaving] = React.useState(false);
-  const [saveErr, setSaveErr] = React.useState("");
-  // GRPH-3008: the last save's reply named citations it broke. The save is stored either way.
-  const [broken, setBroken] = React.useState<BrokenCitation[]>([]);
   const [aiBusy, setAiBusy] = React.useState<string | null>(null);
 
-  // Load draft when the PRD arrives / changes id.
-  React.useEffect(() => {
-    if (prd) {
-      setTitle(prd.title);
-      setBody(prd.body);
-    }
-  }, [prd?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  if (isNew) {
-    return <NewPrdReader projectId={activeId} />;
-  }
-  if (!prd) {
-    return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
-  }
-
-  const dirty = title !== prd.title || body !== prd.body;
-  const closed = prd.status === "closed";
   const diagramLocked = prd.status === "approved" ? { prdId: id } : undefined;
   // The parser that guards the lock also says whether there is a diagram to talk about.
   const hasDiagram = diagramFenceSignature(body) !== "";
   const linkedIds = linkedItemIds(prd.id, prd.linked, projectItems);
-
-  const refresh = () => {
-    qc.invalidateQueries({ queryKey: keys.prd(id) });
-    qc.invalidateQueries({ queryKey: keys.prds });
-    qc.invalidateQueries({ queryKey: ["spec-prd"] });
-    // Specs keeps this list for 15s. A save changes the row's status and live hash.
-    qc.invalidateQueries({ queryKey: keys.specLibrary(activeId) });
-  };
-
-  async function save() {
-    setSaving(true);
-    setSaveErr("");
-    try {
-      // A diagram edit on an approved PRD is not a new draft. The baseline stays, and
-      // the editors name the rebaseline action instead of writing a copy.
-      if (prd?.status === "approved" && prd.body != null
-          && diagramFenceSignature(body) !== diagramFenceSignature(prd.body)) {
-        setSaveErr("This diagram is part of the approved PRD's frozen baseline. The PRD needs a rebaseline.");
-        return;
-      }
-      // Saving an approved PRD writes the next draft on the same row; the baseline stays
-      // what default search returns. A closed PRD is terminal and the server says so.
-      const saved = await api.updatePrd(id, prd?.status === "approved" ? { title, body, status: "draft" } : { title, body });
-      setBroken(saved?.broken_citations ?? []);
-      refresh();
-    } catch (e) {
-      setSaveErr(errText(e));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function setStatus(status: PrdStatus) {
-    setSaveErr("");
-    try {
-      await api.updatePrd(id, { status });
-      refresh();
-    } catch (e) {
-      setSaveErr(errText(e));
-    }
-  }
-
-  async function snapshot() {
-    const note = window.prompt("Version note", "Version snapshot.");
-    if (note === null) return;
-    if (dirty) await api.updatePrd(id, { title, body });
-    await api.snapshotPrd(id, note);
-    refresh();
-    qc.invalidateQueries({ queryKey: keys.prdVersions(id) });
-  }
+  const refresh = useRefreshPrd(id, prd.project_id);
 
   async function runAi(command: string) {
     setAiBusy(command);
@@ -180,62 +104,10 @@ export function PrdEditorView() {
     }
   }
 
-
   return (
     // On a phone the bars above the body take most of the screen, so the page scrolls and
     // the body keeps a height of its own (GRPH-3651).
-    <div className="flex h-full min-h-0 flex-col max-md:overflow-y-auto">
-      {/* Header */}
-      <ReaderHeader kind="PRD">
-        <span className="font-mono text-small text-faint">{prd.id}</span>
-        <input
-          value={title}
-          readOnly={closed}
-          onChange={(e) => setTitle(e.target.value)}
-          aria-label="PRD title"
-          className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold outline-none max-md:order-last max-md:basis-full"
-        />
-        <StatusMenu status={prd.status} onChange={setStatus} complete={!!grill?.complete} />
-        <span className="rounded-md bg-surface-4 px-2 py-1 font-mono text-[10px] text-muted-2">{prd.version}</span>
-        <Button variant="outline" size="sm" onClick={snapshot}>
-          Snapshot
-        </Button>
-        <Button
-          size="sm"
-          onClick={save}
-          disabled={closed || !dirty || saving}
-          data-testid="prd-save"
-          // A closed PRD takes no edits, so it shows no lit "Saved" either (GRPH-2140).
-          className={cn(!closed && !dirty && !saving && "disabled:bg-accent/55 disabled:text-bg disabled:opacity-100")}
-        >
-          {closed ? "Closed" : saving ? "Saving…" : dirty ? "Save" : "Saved"}
-        </Button>
-      </ReaderHeader>
-
-      <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
-      <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />
-      {closed && <SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} />}
-      {diagramLocked && <RebaselineAction prdId={id} hasDiagram={hasDiagram} onDone={refresh} />}
-      <RenumberNotice
-        notices={renumbers}
-        busy={dismissRenumber.isPending}
-        onDismiss={(noticeId) => dismissRenumber.mutate(noticeId)}
-      />
-      <WatcherOptInBand prdId={id} />
-      {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
-      {broken.length > 0 && (
-        <div className="mx-5 mt-2 text-small text-st-blocked" data-testid="broken-citations">
-          <p>Saved. This save broke {broken.length === 1 ? "a citation" : `${broken.length} citations`} in other documents, which cite a heading it removed or renamed:</p>
-          <ul className="ml-4 list-disc">
-            {broken.map((c) => (
-              <li key={`${c.source_kind}:${c.source_id}:${c.token}`} data-testid="broken-citation">
-                <span className="font-mono text-small">{c.source_id}</span> cites <span className="font-mono text-small">{c.token}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="prd-editor">
       {/* Toolbar */}
       <div className="flex flex-none items-center gap-2 border-b border-line px-5 py-2 max-md:flex-wrap">
         <span className="mr-1 font-mono text-[10px] uppercase tracking-wide text-faint">AI</span>
@@ -349,6 +221,60 @@ export function PrdEditorView() {
       </DiagramTextSlot>
       </div>
     </div>
+  );
+}
+
+/** The refresh after a change to a PRD: the row, the list, and the Specs library. */
+export function useRefreshPrd(id: string, projectId: string) {
+  const qc = useQueryClient();
+  return () => {
+    qc.invalidateQueries({ queryKey: keys.prd(id) });
+    qc.invalidateQueries({ queryKey: keys.prds });
+    qc.invalidateQueries({ queryKey: ["spec-prd"] });
+    // Specs keeps this list for 15s. A save changes the row's status and live hash.
+    qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
+  };
+}
+
+/** The bands over both views: facts, specs, the closed PRD's live question, the rebaseline
+ *  action, renumber and watcher notices, and what the last save said. */
+export function PrdBands({ prd, body, saveErr, broken, refresh }: {
+  prd: import("@/lib/types").Prd; body: string; saveErr: string; broken: BrokenCitation[]; refresh: () => void;
+}) {
+  const id = prd.id;
+  const closed = prd.status === "closed";
+  const { data: renumbers = [] } = usePrdRenumbers(id);
+  const dismissRenumber = useDismissPrdRenumber(id);
+  const { data: facts } = useSpecPrd(prd.project_id, id);
+  const diagramLocked = prd.status === "approved" ? { prdId: id } : undefined;
+  const hasDiagram = diagramFenceSignature(body) !== "";
+  return (
+    <>
+      <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
+      <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />
+      {closed && <SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} />}
+      {diagramLocked && <RebaselineAction prdId={id} hasDiagram={hasDiagram} onDone={refresh} />}
+      <RenumberNotice
+        notices={renumbers}
+        busy={dismissRenumber.isPending}
+        onDismiss={(noticeId) => dismissRenumber.mutate(noticeId)}
+      />
+      <WatcherOptInBand prdId={id} />
+      {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
+      {broken.length > 0 && (
+        <div className="mx-5 mt-2 text-small text-st-blocked" data-testid="broken-citations">
+          <p>Saved. This save broke {broken.length === 1 ? "a citation" : `${broken.length} citations`} in other documents, which cite a heading it removed or renamed:</p>
+          <ul className="ml-4 list-disc">
+            {broken.map((c) => (
+              <li key={`${c.source_kind}:${c.source_id}:${c.token}`} data-testid="broken-citation">
+                <span className="font-mono text-small">{c.source_id}</span> cites <span className="font-mono text-small">{c.token}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+    </>
   );
 }
 
@@ -507,7 +433,7 @@ function SpecLivePanel({ prdId, projectId, facts, onAnswered }: {
 }
 
 /** An empty draft with no id and no baseline. The first save creates the PRD. */
-function NewPrdReader({ projectId }: { projectId: string }) {
+export function NewPrdReader({ projectId }: { projectId: string }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [title, setTitle] = React.useState("");
@@ -580,7 +506,7 @@ function TabBtn({ id, active, onClick, label }: { id: RightTab; active: boolean;
   );
 }
 
-function StatusMenu({
+export function StatusMenu({
   status,
   onChange,
   complete,
