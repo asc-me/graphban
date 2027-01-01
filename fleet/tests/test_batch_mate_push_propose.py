@@ -17,6 +17,8 @@ Sabotage, run against this file:
   `wave.undeclared`): the undeclared-wait tests open a draft for the file outside the
   declaration. Gating only items already in `review`, or measuring only after
   `_exit_to_review` returns, leaves the same draft.
+- drop the `opens_prs` return in `_ensure_pr_for_ci_wait`: a push-only exit calls
+  the forge for the waiting branch and leaves no handoff line.
 """
 from __future__ import annotations
 
@@ -247,6 +249,35 @@ def test_exit_with_a_waiting_pushed_item_and_no_pr_opens_one(batch, monkeypatch)
     assert opened[0]["items"] == ["GRPH-2"]
     assert wave.proposed[mate_branch].url
     assert wave.failures == []
+
+
+def test_exit_on_a_push_only_host_hands_the_pr_off(batch, monkeypatch):
+    """A host measured as push-only does not call the forge from the CI-wait exit.
+
+    Same wave as `test_exit_with_a_waiting_pushed_item_and_no_pr_opens_one`, with
+    `capabilities=['push']`. The draft stays closed, the branch is handed to a host
+    that declares gh, and one line names the item and that reason.
+
+    Sabotage: drop the `opens_prs` return in `_ensure_pr_for_ci_wait` and this calls
+    the forge for the mate branch.
+    """
+    child, tree, mate_branch, _first_head, mate_head, ledger, _bare = batch
+    child.held_items = ["GRPH-2"]
+    monkeypatch.setattr(sup.propose_mod, "ci_rollup", lambda *a: ("unknown", mate_head, ""))
+    opened = _propose_ok(monkeypatch)
+    wave = sup.Wave(capabilities=["push"])
+
+    kept = sup._exit_to_review(wave, child, tree, ledger)
+
+    assert kept == {"GRPH-2"}
+    assert opened == []
+    assert not (wave.proposed.get(mate_branch) and wave.proposed[mate_branch].url)
+    assert wave.pr_handoff[mate_branch] == propose_mod.NO_GH_HANDOFF
+    lines = [line for line in wave.failures if "GRPH-2" in line]
+    assert len(lines) == 1
+    assert mate_branch in lines[0] and mate_head[:12] in lines[0]
+    assert "this host has no gh" in lines[0]
+    assert ledger.rows["GRPH-2"]["status"] == "in_progress"
 
 
 def test_exit_with_a_waiting_and_unproposable_item_logs_one_line_naming_it(

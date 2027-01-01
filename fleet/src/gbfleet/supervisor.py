@@ -3577,9 +3577,23 @@ def _ensure_pr_for_ci_wait(wave: Wave, client: Graphban | None, repo: Path,
     measurement happens here. A file outside the declaration is logged as the refusal
     `_refuse_proposal` names, on one line that also names the item. An unreadable diff
     withholds the draft, and the line says the touchpoints were not measured.
+
+    A host whose measured capabilities do not include ``gh`` does not open the draft
+    (GRPH-2599). The same gate `_propose_on_push` and `_publish` already apply: the
+    pull request is handed to the next host of this record that declares ``gh``, and
+    one line names the item and that reason. Measuring and proposing here would call
+    the forge on a push-only host.
     """
     got = wave.proposed.get(branch)
     if got is not None and got.url:
+        return
+    # GRPH-2599. The call. A measured list without `gh` still waits on CI.
+    # Opening the PR is the next host of this record that declares `gh`.
+    if not propose_mod.opens_prs(wave.capabilities):
+        wave.pr_handoff[branch] = propose_mod.NO_GH_HANDOFF
+        wave.failures.append(
+            f"{item_id}: waiting for CI at {head[:12]} with no PR for {branch}; "
+            f"{propose_mod.NO_GH_HANDOFF}")
         return
     if child is not None and _undeclared_before_push_propose(
             wave, child, repo, client, branch=branch, items=[item_id]):
