@@ -1344,3 +1344,69 @@ export function setLinkLabel(text: string, a: string, b: string,
     .filter(Boolean);
   return setCommentLine(text, own, parts.length ? `%% link ${a} > ${b}: ${parts.join(", ")}` : null);
 }
+
+/** The five data classes a `%% data` line may name (GRPH-3461). */
+export const DATA_CLASSES = ["public", "internal", "personal", "credentials", "payment"] as const;
+/** The auth values a `%% link` line may name. */
+export const LINK_AUTH = ["none", "session", "token", "key", "mtls", "sso"] as const;
+/** The transit values a `%% link` line may name. */
+export const LINK_TRANSIT = ["tls", "ssh", "local", "none"] as const;
+
+export type LinkLabel = { auth?: string; transit?: string };
+
+export type SecurityLabels = {
+  boundaries: Set<string>;
+  data: Record<string, string[]>;
+  links: Record<string, LinkLabel>;
+};
+
+/** Read the `%% boundary`, `%% data` and `%% link` lines the canvas draws (GRPH-3461).
+ *  A line the backend would report as a problem is left out: the canvas shows what it can. */
+export function readSecurityLabels(text: string): SecurityLabels {
+  const boundaries = new Set<string>();
+  const data: Record<string, string[]> = {};
+  const links: Record<string, LinkLabel> = {};
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line.startsWith("%%")) continue;
+    const comment = line.slice(2).trim();
+    const boundary = /^boundary\s+([A-Za-z_][\w-]*)\s*$/.exec(comment);
+    if (boundary) {
+      boundaries.add(boundary[1]);
+      continue;
+    }
+    const held = /^data\s+([A-Za-z_][\w-]*)\s*:\s*(\S.*)$/.exec(comment);
+    if (held) {
+      const classes = held[2].split(",").map((part) => part.trim()).filter(Boolean);
+      if (classes.length && classes.every((name) => (DATA_CLASSES as readonly string[]).includes(name))) {
+        data[held[1]] = classes;
+      }
+      continue;
+    }
+    const linked = /^link\s+([A-Za-z_][\w-]*)\s*>\s*([A-Za-z_][\w-]*)\s*:\s*(\S.*)$/.exec(comment);
+    if (!linked) continue;
+    const got: LinkLabel = {};
+    let ok = true;
+    for (const pair of linked[3].split(",")) {
+      const [key, value] = pair.split("=").map((part) => part.trim());
+      if (key === "auth" && (LINK_AUTH as readonly string[]).includes(value)) got.auth = value;
+      else if (key === "transit" && (LINK_TRANSIT as readonly string[]).includes(value)) got.transit = value;
+      else ok = false;
+    }
+    if (ok && (got.auth || got.transit)) links[`${linked[1]}>${linked[2]}`] = got;
+  }
+  return { boundaries, data, links };
+}
+
+/** The label on a connection, in either direction. */
+export function linkLabelOf(labels: SecurityLabels, a: string, b: string): LinkLabel | undefined {
+  return labels.links[`${a}>${b}`] ?? labels.links[`${b}>${a}`];
+}
+
+/** The words the canvas draws on a labelled connection. */
+export function linkLabelText(label: LinkLabel | undefined): string {
+  if (!label) return "";
+  return [label.auth ? `auth=${label.auth}` : "", label.transit ? `transit=${label.transit}` : ""]
+    .filter(Boolean)
+    .join(", ");
+}

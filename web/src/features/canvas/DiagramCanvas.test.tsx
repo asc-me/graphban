@@ -1640,3 +1640,53 @@ describe("shape outlines can be seen (GRPH-3368)", () => {
     expect(box("o").getAttribute("opacity")).toBe("0.28");
   });
 });
+
+describe("GRPH-3461 security labels on the canvas", () => {
+  const LABELLED = [
+    "%% type: architecture",
+    "flowchart LR",
+    '  subgraph edge["Edge"]',
+    "    browser[Browser]",
+    "  end",
+    "  api[API]",
+    "  db[(DB)]",
+    "  browser --> api",
+    "  api --> db",
+    "  %% boundary edge",
+    "  %% data db: personal, credentials",
+    "  %% link browser > api: auth=session, transit=tls",
+  ].join("\n");
+
+  it("draws a boundary group, data classes on a store, and auth and transit on a connection", () => {
+    render(<DiagramCanvas source={LABELLED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const group = canvas.querySelector('[data-canvas-group="edge"]')!;
+    expect(group).toHaveAttribute("data-boundary", "true");
+    expect(group.querySelector("[data-boundary-word]")!.textContent).toBe("boundary");
+    const store = canvas.querySelector('[data-canvas-box="db"]')!;
+    expect(store).toHaveAttribute("data-data-classes", "personal,credentials");
+    expect(store.querySelector("[data-data-word]")!.textContent).toBe("personal, credentials");
+    const crossing = canvas.querySelector('[data-canvas-connection][data-from="browser"][data-to="api"]')!;
+    expect(crossing).toHaveAttribute("data-link-auth", "session");
+    expect(crossing).toHaveAttribute("data-link-transit", "tls");
+    expect(crossing.querySelector("[data-security-label]")!.textContent).toBe("auth=session, transit=tls");
+    const inside = canvas.querySelector('[data-canvas-connection][data-from="api"][data-to="db"]')!;
+    expect(inside.querySelector("[data-security-label]")).toBeNull();
+  });
+
+  it("edits a boundary, a store's classes and a connection through the same text lines", () => {
+    const writes: string[] = [];
+    render(<DiagramCanvas source={LABELLED} onSource={(next) => writes.push(next)} />);
+    fireEvent.click(screen.getByTestId("diagram-canvas").querySelector('[data-canvas-group="edge"] rect')!);
+    fireEvent.click(screen.getByTestId("canvas-boundary"));
+    expect(writes.at(-1)).not.toContain("%% boundary edge");
+
+    fireEvent.click(screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="db"]')!);
+    fireEvent.click(screen.getByLabelText("payment"));
+    expect(writes.at(-1)).toContain("%% data db: personal, credentials, payment");
+
+    fireEvent.click(screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="browser"]')!);
+    fireEvent.change(screen.getByTestId("canvas-link-auth-browser-api"), { target: { value: "none" } });
+    expect(writes.at(-1)).toContain("%% link browser > api: auth=none, transit=tls");
+  });
+});

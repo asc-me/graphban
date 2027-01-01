@@ -51,12 +51,35 @@ def test_stores_are_counted_by_shape_or_data_line(db, pid, monkeypatch):
     assert got["counts"]["stores"] == 1 and got["counts"]["stores_labelled"] == 1
 
 
-def test_bad_lines_are_problems_with_line_numbers_and_never_refuse():
-    body = ("```mermaid\n" + HEAD + "a-->b\n%% boundary nope\n%% data a: secret\n"
-            "%% link a > c: auth=x\n%% link a > b: transit=tls\n```\n")
-    probs = dg.diagram_problems(body)
+def test_bad_lines_are_problems_with_line_numbers_and_never_refuse(client, auth, pid):
+    """A bad stack, off-map, undrawn, boundary, data or link line is reported with its
+    line number. Saving the idea still succeeds: the problems ride on the reply."""
+    diagram = (HEAD + "a[A]\nb[B]\na-->b\n"
+               "%% stack\n%% off-map a\n%% undrawn x\n"
+               "%% boundary nope\n%% data a: secret\n"
+               "%% link a > c: auth=x\n%% link a > b: transit=tls\n")
+    body = "## Design\n```mermaid\n" + diagram + "```\n"
+    saved = client.put("/api/specs/ideas", headers=auth, json={
+        "project_id": pid, "slug": "labelled", "title": "Labelled", "body": body,
+    })
+    assert saved.status_code == 200, saved.text
+    reply = saved.json()
+    assert reply["status"] == "idea"
+    probs = reply["diagram_problems"]
     reasons = " | ".join(p["reason"] for p in probs)
-    assert "boundary" in reasons and "secret" in reasons and "auth=x" in reasons
+    for word in ("stack", "off-map", "undrawn", "boundary", "secret", "auth=x"):
+        assert word in reasons, reasons
     assert all("line" in p for p in probs)
+    lines = {p["line"] for p in probs}
+    body_lines = body.split("\n")
+    for needle in ("%% stack", "%% off-map a", "%% undrawn x",
+                   "%% boundary nope", "%% data a: secret", "%% link a > c"):
+        at = next(i for i, line in enumerate(body_lines, 1) if line.strip() == needle
+                  or line.strip().startswith(needle))
+        assert at in lines, (needle, at, lines)
+    stored = client.get(f"/api/specs/documents/{reply['id']}",
+                        params={"project_id": pid}, headers=auth)
+    assert stored.status_code == 200, stored.text
+    assert "%% boundary nope" in stored.json()["body"]
     d = dg.read_diagram(HEAD + "a-->b\n%% link a > b: transit=tls\n")
     assert d.links[("a", "b")] == {"transit": "tls"}
