@@ -1366,6 +1366,9 @@ def create_item(
         # Reply-only. Not a column: a later read of the row must not say the line was
         # defaulted, and a refresh must not drop the flag before the caller serializes.
         db.info.setdefault("line_defaulted", set()).add(item.id)
+    if commit:
+        from app.services import negotiations
+        negotiations.recheck_project(db, item.project_id)
     return item
 
 
@@ -4301,6 +4304,19 @@ def _bug_inputs(item: Item) -> str:
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
                 *, closed_by_owner: bool = False, actor_role: str | None = None,
                 **fields) -> Item | None:
+    """Patch fields or advance status, then look again for work shared across a link
+    when the text changed (GRPH-3669). See `_update_item`."""
+    item = _update_item(db, item_id, defer, submitted_by, closed_by_owner=closed_by_owner,
+                        actor_role=actor_role, **fields)
+    if item is not None and any(k in fields for k in ("title", "description")):
+        from app.services import negotiations
+        negotiations.recheck_project(db, item.project_id)
+    return item
+
+
+def _update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
+                 *, closed_by_owner: bool = False, actor_role: str | None = None,
+                 **fields) -> Item | None:
     """Patch fields or advance status.
 
     `submitted_by` is who is making THIS call — an agent id, or `key:<name>` for a bare
