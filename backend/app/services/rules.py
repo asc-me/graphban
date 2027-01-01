@@ -555,6 +555,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "member; while it is off a ruling-wanted watcher starts no child (GRPH-3110).",
          "enforced", _src("app/routers/projects.py", "_arbiter_person"), "code",
          risk="standard"),
+    Rule("project.contribution_owner_or_admin", "build",
+         "A contribution setting is changed by a signed-in owner or admin",
+         "A repository's contribution method, target and paths never sent are changed only "
+         "by a signed-in project owner or admin through PUT "
+         "/api/projects/{id}/contributions. An agent API key can read them and is refused "
+         "writing with a 403 naming this rule; any other member is refused too (GRPH-3555).",
+         "enforced", _src("app/routers/projects.py", "_contribution_person"), "code",
+         risk="standard"),
     Rule("keys.arbiter_watcher_limited", "build",
          "The arbiter watcher's key reaches only its four calls",
          "The whole-server watcher's key (gb_wk_, no project, no expiry) reaches "
