@@ -31,6 +31,7 @@ from sqlalchemy import (
     false,
     true,
 )
+from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Mapped, column_property, mapped_column, object_session, relationship
 from sqlalchemy.types import TypeDecorator
 
@@ -6323,6 +6324,80 @@ class ProjectLink(Base):
         CheckConstraint("from_project_id != to_project_id", name="ck_project_link_not_self"),
         Index("ix_project_links_to_project_id", "to_project_id"),
     )
+
+
+class ContractNegotiation(Base):
+    """Two sides of a project link agreeing the contract, clause by clause (GRPH-P174).
+
+    `state`: waiting_for_work | running | needs_person | ready_to_sign | signed | stopped.
+    `turn_side` is `from` or `to` (the link's directions); null once nobody is to answer.
+    A link has at most one open negotiation (not signed, not stopped). `rounds` counts
+    stored turns. Rules live in `services/negotiations.py`.
+    """
+
+    __tablename__ = "contract_negotiations"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # neg_...
+    link_id: Mapped[str] = mapped_column(ForeignKey("project_links.id"))
+    base_contract_version: Mapped[str] = mapped_column(String, default="")
+    state: Mapped[str] = mapped_column(String, default="waiting_for_work")
+    turn_side: Mapped[str | None] = mapped_column(String, nullable=True)
+    rounds: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stop_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+
+    __table_args__ = (
+        Index("ix_contract_negotiations_link_id", "link_id"),
+        # One open negotiation per link, enforced by the database on both engines.
+        Index(
+            "uq_contract_negotiation_open_link", "link_id", unique=True,
+            postgresql_where=sql_text("state NOT IN ('signed', 'stopped')"),
+            sqlite_where=sql_text("state NOT IN ('signed', 'stopped')"),
+        ),
+    )
+
+
+class ContractClause(Base):
+    """One clause of a negotiation: current text, who wrote it, and where it stands.
+
+    `state`: open | agreed | needs_person | dropped. `accepted_by` lists the sides
+    (`from`, `to`) that accepted the CURRENT text; writing text counts as accepting it.
+    """
+
+    __tablename__ = "contract_negotiation_clauses"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    negotiation_id: Mapped[str] = mapped_column(ForeignKey("contract_negotiations.id"))
+    position: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    written_by_side: Mapped[str] = mapped_column(String)
+    state: Mapped[str] = mapped_column(String, default="open")
+    accepted_by: Mapped[list] = mapped_column(JSON, default=list)
+
+    __table_args__ = (
+        Index("ix_contract_clauses_negotiation", "negotiation_id", "position"),
+    )
+
+
+class ContractTurn(Base):
+    """One answer to one clause. Rows are never changed."""
+
+    __tablename__ = "contract_negotiation_turns"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    negotiation_id: Mapped[str] = mapped_column(ForeignKey("contract_negotiations.id"))
+    clause_id: Mapped[int] = mapped_column(ForeignKey("contract_negotiation_clauses.id"))
+    round: Mapped[int] = mapped_column(Integer)
+    side: Mapped[str] = mapped_column(String)
+    agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    verb: Mapped[str] = mapped_column(String)  # propose | accept | counter | refuse
+    text: Mapped[str] = mapped_column(Text, default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (Index("ix_contract_turns_negotiation", "negotiation_id", "round"),)
 
 
 class Installation(Base):
