@@ -165,9 +165,11 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
     const qwen = within(missing).getByTestId("harness-qwen-code");
     expect(qwen).toHaveTextContent("Qwen Code");
     expect(qwen).toHaveTextContent("Alibaba");
-    expect(qwen).toHaveTextContent("not installed");
+    expect(qwen).not.toHaveTextContent(/not installed/i);
     expect(qwen).toHaveTextContent(QWEN_INSTALL);
-    expect(within(qwen).getByTestId("served-tier-qwen-code")).toHaveTextContent("cheap");
+    // No tier text on a not-installed row, even though the tier map lists qwen for cheap.
+    expect(within(qwen).queryByTestId("served-tier-qwen-code")).toBeNull();
+    expect(qwen).not.toHaveTextContent(/cheap|serves no tier/);
   });
 
   it("on the catalog, a machine whose only signed-in harness is claude shows no warning", async () => {
@@ -203,9 +205,8 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
     ]);
     show();
     await screen.findAllByTestId("tier-warning");
-    const cards = screen.getAllByTestId("machine-row");
-    const laptop = cards.find((c) => c.textContent?.includes("laptop"))!;
-    const desk = cards.find((c) => c.textContent?.includes("desk"))!;
+    // One machine at a time: laptop is open; desk is chosen from its tab.
+    const laptop = screen.getByTestId("machine-row");
     // Signed-out claude is listed for every tier, and nothing else here is signed in.
     expect(within(laptop).getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
       "nothing here can serve cheap",
@@ -214,6 +215,10 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
     ]);
     expect(laptop).toHaveTextContent("run `claude` and type `/login`");
     expect(within(laptop).getByTestId("served-tier-claude")).toHaveTextContent("cheap · claude:sonnet, frontier · claude:opus, s · claude:fable");
+    // Desk has an unserved tier too, and its tab says so while laptop is open.
+    expect(screen.getByTestId("machine-tab-dot-mch_desk")).toHaveAttribute("class", expect.stringContaining("bg-st-review"));
+    await userEvent.click(screen.getByRole("tab", { name: /desk/ }));
+    const desk = screen.getByTestId("machine-row");
     // Grok is listed for frontier and s. Cheap has no signed-in harness on this card.
     expect(within(desk).getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
       "nothing here can serve cheap",
@@ -232,7 +237,11 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
     await screen.findAllByTestId("tier-warning");
     expect(row).toHaveAttribute("data-freshness", "not_tested_recently");
     expect(row.className).toContain("text-muted");
-    expect(row).toHaveTextContent("available · not tested recently");
+    const state = within(row).getByTestId("harness-state-claude");
+    expect(state).toHaveAttribute("data-state", "available");
+    expect(state).toHaveTextContent("available · not tested recently");
+    expect(state).toHaveClass("text-muted");
+    expect(state.querySelector("[aria-hidden]")).toHaveClass("bg-muted");
     expect(screen.getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
       "nothing here can serve cheap",
       "nothing here can serve frontier",
@@ -711,5 +720,91 @@ describe("Settings → Machines failure facts (GRPH-3648)", () => {
     show();
     await screen.findByTestId("harness-claude");
     expect(screen.queryByTestId("bridge-down")).toBeNull();
+  });
+});
+
+describe("Settings → Machines design (GRPH-3650)", () => {
+  const states: Array<[string, Partial<MachineHarness>, string]> = [
+    ["available", { test_state: "available" }, "available"],
+    ["not_signed_in", { test_state: "not_signed_in" }, "signed out"],
+    ["error", { test_state: "error" }, "error"],
+    ["not_tested", { test_state: undefined }, "not tested"],
+  ];
+
+  it.each(states)("%s reads its own word and state attribute", async (key, over, word) => {
+    api.machines.mockResolvedValue([machine({ harness_states: [harness(over)] })]);
+    show();
+    const state = await screen.findByTestId("harness-state-claude");
+    expect(state).toHaveAttribute("data-state", key);
+    expect(state).toHaveTextContent(word);
+  });
+
+  it("colours the four states differently", async () => {
+    const seen = new Set<string>();
+    for (const [, over] of states) {
+      api.machines.mockResolvedValue([machine({ harness_states: [harness(over)] })]);
+      const { unmount } = show();
+      seen.add((await screen.findByTestId("harness-state-claude")).className.split(" ").find((c) => c.startsWith("text-st-") || c === "text-faint")!);
+      unmount();
+    }
+    expect(seen.size).toBe(4);
+  });
+
+  it("with one machine there are no tabs", async () => {
+    api.machines.mockResolvedValue([machine({ harness_states: [harness()] })]);
+    show();
+    await screen.findByTestId("machine-row");
+    expect(screen.queryByRole("tablist")).toBeNull();
+  });
+
+  it("with two machines only the chosen card shows and the other is chosen by keyboard", async () => {
+    api.machines.mockResolvedValue([
+      machine({ id: "mch_a", label: "laptop", harness_states: [harness()] }),
+      machine({ id: "mch_b", label: "desk", machine_id: "gbm_2", harness_states: [harness({ name: "grok", display_name: "Grok" })] }),
+    ]);
+    show();
+    expect(await screen.findByTestId("harness-claude")).toBeTruthy();
+    expect(screen.getAllByTestId("machine-row")).toHaveLength(1);
+    expect(screen.queryByTestId("harness-grok")).toBeNull();
+    screen.getByRole("tab", { name: /laptop/ }).focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(await screen.findByTestId("harness-grok")).toBeTruthy();
+    expect(screen.queryByTestId("harness-claude")).toBeNull();
+    expect(screen.getByRole("tab", { name: /desk/ })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("an old report makes the tab amber while another machine is open", async () => {
+    const old = new Date(Date.now() - 20 * 86400_000).toISOString();
+    api.machines.mockResolvedValue([
+      machine({ id: "mch_a", label: "laptop", harness_states: [harness()] }),
+      machine({ id: "mch_b", label: "desk", machine_id: "gbm_2", last_reported_at: old, harness_states: [harness()] }),
+    ]);
+    show();
+    await screen.findByTestId("harness-claude");
+    expect(screen.getByTestId("machine-tab-mch_b")).toHaveAttribute("data-attention", "true");
+    expect(screen.getByTestId("machine-tab-mch_a")).toHaveAttribute("data-attention", "false");
+  });
+
+  it("the unserved-tier warning is an amber box, not red text", async () => {
+    api.machines.mockResolvedValue([machine({ harness_states: [harness({ test_state: "not_signed_in" })] })]);
+    show();
+    const box = await screen.findByTestId("tier-warnings");
+    expect(box.className).toContain("border-st-review");
+    expect(within(box).getAllByTestId("tier-warning")[0].className).not.toContain("text-danger");
+  });
+
+  it("a signed-out harness listed for a tier has an amber border", async () => {
+    api.machines.mockResolvedValue([machine({ harness_states: [harness({ test_state: "not_signed_in" })] })]);
+    show();
+    const row = await screen.findByTestId("harness-claude");
+    await screen.findByTestId("served-tier-claude");
+    expect(row).toHaveAttribute("data-attention", "true");
+  });
+
+  it("the card header names the versions, report time and bridge", async () => {
+    api.machines.mockResolvedValue([machine({ bridge_reachable: false, harness_states: [harness()] })]);
+    show();
+    const card = await screen.findByTestId("machine-row");
+    expect(card).toHaveTextContent(/gban 0\.8\.0.gbfleet 0\.18\.0.reported .+ago.bridge not running/);
   });
 });
