@@ -109,6 +109,21 @@ a verdict. Review is scored two ways:
 A clean control is what makes precision mean something. Without one, a reviewer that bounces
 everything would look perfect.
 
+### Review tasks from our own send-backs
+
+`gbfleet bench harvest --reviews PAIRS` builds review tasks from commits a reviewer sent back.
+`PAIRS` is a JSON list of `{"sent_back": <sha>, "signed_off": <sha>, "title": ..., "item": ...}`
+(`title` and `item` are optional): the commit that was sent back, and the later commit that
+fixed it with a test.
+
+A pair is kept only when the tests the fix changed are red on the sent-back commit and green on
+the signed-off one, each run 3 times. A kept pair becomes two review tasks: the sent-back commit
+expects a `bounce`, the signed-off commit expects a `sign_off`. Tasks are written to
+`.gbfleet/bench-review-tasks.json`; nothing is sent to the server.
+
+A dropped pair is listed with its reason: `unknown_commit`, `not_a_fix` (the signed-off commit
+does not build on the sent-back one), `no_tests`, `flaky`, `green_at_parent`, `red_at_merge`.
+
 ## The validity guard
 
 A task can only measure models if it tells them apart. A task that every model fails, or that

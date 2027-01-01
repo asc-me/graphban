@@ -914,6 +914,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_har.add_argument("--limit", type=int, default=50, help="most merges to scan")
     bench_har.add_argument("--sabotage-items", default="",
                            help="comma-separated item ids with a red sabotage: ranked first")
+    bench_har.add_argument("--reviews", metavar="PAIRS",
+                           help="build review tasks from our own send-backs: PAIRS is a JSON file "
+                                "of {sent_back, signed_off, title?, item?}; a pair is kept only "
+                                "when the fix's test is red on the first commit and green on the "
+                                "second")
     bench_cmp = bench_do.add_parser("compare", help="show two baseline runs side by side")
     bench_cmp.add_argument("runs", nargs=2, metavar="RUN", help="two run ids (or record ids)")
     bench_cmp.add_argument("--server", required=True, help="Graphban base URL")
@@ -3240,8 +3245,34 @@ def _entitlement(args) -> int:
     return 0
 
 
+def _bench_harvest_reviews(args: argparse.Namespace) -> int:
+    from .bench import review as review_mod
+
+    try:
+        pairs = json.loads(Path(args.reviews).read_text(encoding="utf-8"))
+        if not isinstance(pairs, list) or not all(isinstance(p, dict) for p in pairs):
+            raise ValueError("expected a JSON list of objects")
+        tasks, dropped = review_mod.harvest_sendbacks(Path(args.repo), pairs)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"gbfleet bench harvest --reviews: {exc}", file=sys.stderr)
+        return 1
+    out = Path(args.repo) / ".gbfleet" / "bench-review-tasks.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(tasks, indent=2) + "\n", encoding="utf-8")
+    for t in tasks:
+        print(f"{t['id']}: expect={t['expect']} ref={t['ref'][:10]} {t['title']}")
+    for d in dropped:
+        print(f"dropped {d.merge_sha[:10]}: {d.reason}" + (f" ({d.detail})" if d.detail else ""))
+    print(f"{len(tasks) // 2} pair(s) kept ({len(tasks)} tasks), {len(dropped)} dropped; "
+          f"nothing was sent to the server ({out}).")
+    return 0
+
+
 def _bench_harvest(args: argparse.Namespace) -> int:
     from .bench import harvest as harvest_mod
+
+    if args.reviews:
+        return _bench_harvest_reviews(args)
 
     sab = frozenset(i.strip() for i in args.sabotage_items.split(",") if i.strip())
     try:
