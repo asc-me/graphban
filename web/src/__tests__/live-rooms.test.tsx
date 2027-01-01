@@ -738,6 +738,31 @@ describe("Live rooms (GRPH-2937)", () => {
     }
   });
 
+  it("after three missed polls everything in the room stops (GRPH-3520)", async () => {
+    setReducedMotion(false);
+    rooms.rooms[0] = room("core", "Core", board(
+      [agent("a1", [holding("CORE-1", "build")])],
+      { stages: LIVE_STAGES.map((stage) => ({ stage, agents: stage === "build" ? 1 : 0 })) },
+    ));
+    renderLive();
+    const core0 = await roomEl("Core");
+    expect(core0.getByTestId("walkway-dashes")).not.toHaveClass("live-stopped");
+    expect(core0.getByTestId("station-bar")).not.toHaveClass("live-stopped");
+    vi.mocked(api.liveRooms).mockImplementation(async () => {
+      throw new Error("down");
+    });
+    const poll = () => act(async () => { await qc.refetchQueries({ queryKey: ["live-rooms"] }); });
+    await poll();
+    await poll();
+    expect(screen.getByRole("region", { name: "Room Core" })).not.toHaveClass("live-stopped");
+    await poll();
+    await screen.findByTestId("rooms-not-updating");
+    const core = await roomEl("Core");
+    expect(screen.getByRole("region", { name: "Room Core" })).toHaveClass("live-stopped");
+    expect(core.getByTestId("walkway-dashes")).toHaveClass("live-stopped");
+    expect(core.getByTestId("station-bar")).toHaveClass("live-stopped");
+  });
+
   it("after three failed polls shows Not updating with the last read's time and keeps the rooms; a good read removes it (GRPH-2939)", async () => {
     renderLive();
     await roomEl("Core");
