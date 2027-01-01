@@ -185,7 +185,7 @@ def _aware(dt: datetime | None) -> datetime | None:
 #: did. `*` matches across `/` (fnmatch), so `*alembic/versions*` is the old substring test.
 PATH_CLASSES_DEFAULT: dict[str, list[str]] = {
     "frontend": ["web", "web/**"],
-    "migration": ["*alembic/versions*", "*models/__init__*"],
+    "migration": ["*alembic/versions*", "*models/__init__*", "*app/models/*"],
     "mcp_tool": ["*mcp_server.py"],
     "docs": ["*.md", "docs/**"],
 }

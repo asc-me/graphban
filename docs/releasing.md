@@ -101,6 +101,36 @@ The refusal is not fussiness. A version number on PyPI **can never be reused**: 
 published once is published forever, and the only remedy is another number. Everything the
 workflow does before uploading exists to make that impossible.
 
+## A release needs a full CI pass (GRPH-3613)
+
+`publish` refuses a CalVer cut unless CI passed in full on the commit it packs, or on the commit
+below it when this one differs only by the version stamp (the four files `stamp` writes, nothing
+else). Required, from the commit's check runs: every Backend SQLite shard (3) and Postgres shard
+(4), the web tests + build, the CLI tests, the fleet supervisor tests, the Windows fleet shards (3)
+and Windows CLI tests, and the `CI` gate. A suite that is missing, failed or skipped makes the
+refusal list it by name. This runs under `--dry-run` too, before anything is tagged.
+
+CI skips an area when nothing in it changed. A skipped suite counts only if you name an earlier
+commit whose green run of it covers it. That commit must be an ancestor of the commit whose run
+counts, and no file in that suite's area (the `changes` filters in `.github/workflows/ci.yml`)
+may have changed between the two. A named pass is refused for a suite that did not run unless
+GitHub reported the job as skipped. It is also refused when that suite's filter cannot be read
+from `ci.yml` (renamed, empty, or written in a form the script does not parse): an area that
+cannot be compared is not treated as unchanged. The refusal has one entry for each skipped suite,
+with a ready `--prior-pass` argument for the newest earlier commit that qualifies, or a statement
+that none does:
+
+```bash
+python3 scripts/graphban_release.py publish --prior-pass 'CLI tests=<commit>' --prior-pass 'Windows CLI tests=<commit>'
+```
+
+The suite is one of the labels printed in the refusal. Named passes are printed and written into
+the release notes. To publish without a full pass, an owner passes `--override-by <name>
+--override-reason "<why>"`. Both are required; the release notes end with
+`Full CI pass overridden by <name>: <why>`. Uploading onto an existing release appends that
+line to the notes already on GitHub. Those notes are read first; if `gh` cannot read them,
+`publish` stops before uploading anything, because editing would replace them with the one line.
+
 ## Recording a release with Graphban
 
 `publish` records each box release it publishes (GRPH-3489): after the GitHub Release exists it sends
@@ -272,3 +302,43 @@ sections in this order.
 Beta tag. The bump is a commit of `Formula/gban.rb` in
 [`asc-me/homebrew-tap`](https://github.com/asc-me/homebrew-tap), after that Stable publish.
 A Beta publish leaves the tap where it is.
+
+## Release notes format (GRPH-3490)
+
+`graphban_release.py notes` and `publish` build the CalVer release body from the **tasks**
+(`GRPH-n` in each landing's title), not from GitHub labels. The Updates page reads this
+format. Under `**Since <previous>**`, in this order, each block present only when it has lines:
+
+```
+**Highlights**
+* fleet 0.18.12 released (#1359)
+* PRD GRPH-P9: Attached boxes (completes this PRD's tasks)
+
+**Since 2026.10.3**
+**PRD GRPH-P9: Attached boxes** (completes this PRD's tasks)
+- #1347 [feature] [ui] Attached box fetches its own notes (GRPH-1344)
+**Fixes**
+- #1348 Fix the summary pill (GRPH-1345)
+**Performance**
+**Other changes**
+- #1359 [fleet 0.18.12] Bump graphban-fleet
+**Security**
+```
+
+- **PRD heading**: one per PRD, with its title, then its changes whatever their type. The
+  parenthesis is `completes this PRD's tasks` when no task of the PRD is left unfinished, else
+  `adds to this PRD's tasks`. A task with a PRD and no type has no type tag.
+- **Fixes**, **Performance**: tasks with no PRD, by type. **Other changes**: every other
+  change with no PRD (features, chores, unknown type, no task, or a task the server does not
+  know). Nothing is dropped and no tag is guessed.
+- A change line is `- #<pr> [<package>] [<type>] [<area>] <title>`; tags are omitted when
+  unknown. Area never decides the group. A pull request with several tasks is listed under
+  each task's own heading.
+- **Highlights** are `* ` lines: package releases (`fleet`, `cli`) and one line per PRD, not
+  one per pull request.
+- If the tasks cannot be read the notes publish as the plain `- ` list, and the command
+  prints `could not read the tasks — <why>` on stderr.
+- **Security**: the command asks the person publishing, on the terminal, whether to list the
+  tasks marked `severity: security` under `**Security**`. Anything but yes, or no terminal to
+  ask (CI), leaves the heading out; those fixes then appear as ordinary changes, unmarked,
+  and the command says on stderr that they were not listed, without naming them.

@@ -30,7 +30,6 @@ from app.services import contributions as contrib
 from app.services import projects
 
 _BACKEND = pathlib.Path(__file__).parents[1]
-_MIGRATION = _BACKEND / "alembic" / "versions" / "0368_repo_contributions.py"
 
 REPO = "github.com/acme/app"
 TARGET = "github.com/upstream/project"
@@ -204,7 +203,10 @@ def test_clear_returns_the_repository_to_own(db):
 # ---- migration --------------------------------------------------------------------------------
 
 def _migration():
-    spec = importlib.util.spec_from_file_location("mig_repo_contributions", _MIGRATION)
+    # gbfleet renumbers new migrations when another PR lands first.
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_repo_contributions.py")
+    spec = importlib.util.spec_from_file_location("mig_repo_contributions", migration)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -231,8 +233,9 @@ def test_contribution_migration_upgrade_and_downgrade_round_trip():
     _run(eng, mod.upgrade)
 
 
-def test_contribution_migration_follows_review_key_rule():
+def test_contribution_migration_follows_previous_revision():
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory(str(_BACKEND / "alembic"))
-    assert script.get_revision("0368").down_revision == "0367"
+    revision = script.get_revision(_migration().revision)
+    assert revision.down_revision == f"{int(revision.revision) - 1:04d}"

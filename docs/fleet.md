@@ -20,6 +20,20 @@ It has two tabs: **Fleet management** and **Harness config**.
 - **Ready work**: non-colliding work and why anything held back is waiting.
 - Prompt snippets and install steps for an all-in-one agent or planner, and supervisor setup.
 
+### Labels on the pull request (GRPH-3487)
+
+When gbfleet opens a pull request, on the `gh` route and on the REST route, it labels it from
+the tasks it carries: `type: fix`, the PRD id (described with the PRD's title, shortened to
+GitHub's 100-character limit) and `area: web`, one label per distinct value. A fact the task
+does not record adds no label. A missing label is created once; an existing one is reused.
+A task with `severity: security` gets these labels and nothing that says it is a security fix:
+not in a label, label description, title, body, branch name or comment.
+
+Labels never hold up work. If GitHub refuses one or the call allowance is spent, the pull
+request still opens and the drain log prints `labels missing: <names> (<reason>)`. A task
+the drain cannot read, or a client that may not call `get_item_details`, is named in that
+same log line. Creating a label that another drain just created is treated as success.
+
 ### Which key supervises a wave
 
 A supervisor (`gbfleet up` / `until`) records each child's base, lease and PR on

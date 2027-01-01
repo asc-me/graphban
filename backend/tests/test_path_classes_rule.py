@@ -18,14 +18,14 @@ claims = "checked"
 default = "on"
 [params]
 frontend = ["web", "web/**"]
-migration = ["*alembic/versions*", "*models/__init__*"]
+migration = ["*alembic/versions*", "*models/__init__*", "*app/models/*"]
 mcp_tool = ["*mcp_server.py"]
 docs = ["*.md", "docs/**"]
 '''
 
 CASES = [
     ["web/src/a.tsx"], ["backend/x.py"], ["web/a.ts", "backend/x.py"],
-    ["backend/alembic/versions/x.py"], ["backend/app/models/__init__.py"],
+    ["backend/alembic/versions/x.py"], ["backend/app/models/__init__.py"], ["backend/app/models/knowledge.py"],
     ["backend/app/mcp_server.py"], ["docs/rules.md"], ["README.md", "docs/a.json"],
     ["./web/a.tsx"], ["web"], ["docs/a.json", "backend/x.py"], [],
 ]
@@ -41,7 +41,7 @@ def library(monkeypatch):
 
 
 def _old_checklist(paths):
-    if any("alembic/versions" in p or "models/__init__" in p for p in paths):
+    if any("alembic/versions" in p or "models/__init__" in p or "app/models/" in p for p in paths):
         return "migration"
     if any(p.endswith("mcp_server.py") for p in paths):
         return "mcp_tool"
@@ -136,3 +136,9 @@ def test_harness_task_class_reads_the_project_rule(client, library):
         assert H.task_class(item) == "general"
     finally:
         db.close()
+
+
+def test_a_models_file_is_classed_like_models_init():
+    assert D.checklist_for(["backend/app/models/knowledge.py"]) == "migration"
+    assert (D.checklist_for(["backend/app/models/knowledge.py"])
+            == D.checklist_for(["backend/app/models/__init__.py"]))

@@ -962,6 +962,11 @@ class Item(Base):
     # standard). NULL when the reviewer named none, and NULL stays unknown: the review gate rows
     # leave such a bounce out rather than guess its class from the reason text.
     bounce_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Who sent this item back the last time (GRPH-3544): `{"kind": "reviewer" | "program",
+    # "agent": <agent id or null>}`. A reviewer's bounce names its agent; a delivery bounce or
+    # a server return (red CI, conflict, gone branch) is `program`. NULL means never returned,
+    # or returned before this column existed: unknown, not "nobody".
+    bounced_by: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # Spec traceability (feature D): the PRD + section this item implements.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # The project's maintenance line this item belongs to (GRPH-1681). Holds the line's
