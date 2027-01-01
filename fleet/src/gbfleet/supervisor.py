@@ -3277,7 +3277,12 @@ def _keep_pr_labels(children: Sequence[Child], client: Graphban | None,
     may not be the repository.
     """
     global _label_pass_at
-    if client is None:
+    from . import pr_labels
+
+    # GRPH-3692. Off, or a client that cannot read tasks: no GitHub call, no task read, and
+    # no claim on the pass another drain could make.
+    if (client is None or not pr_labels.enabled()
+            or "get_item_details" not in (getattr(client, "allowed", None) or ())):
         return
     now = time.monotonic()
     incomplete = _label_state.get("done") is False
@@ -3289,7 +3294,7 @@ def _keep_pr_labels(children: Sequence[Child], client: Graphban | None,
             _label_state.pop(key, None)
     _label_pass_at = now
     try:
-        from . import pr_labels
+        from . import github_etags
         from .state import repo_root
 
         if repo is None:
@@ -3303,9 +3308,16 @@ def _keep_pr_labels(children: Sequence[Child], client: Graphban | None,
             return
         project = str(getattr(client, "project_id", "") or "")
         deadline = now + LABEL_PASS_BUDGET_S
-        for line in pr_labels.reconcile(lambda *a: propose_mod._gh(repo, *a), client, rows,
-                                        project, state=_label_state, deadline=deadline):
-            print(f"gbfleet: {line}", flush=True)
+        repository = "\n".join((github_etags._remote(repo) or str(Path(repo).resolve()),
+                                str(getattr(client, "base_url", "") or ""), project))
+        with pr_labels.shared(repository, _label_state, 2 * LABEL_PASS_S) as mine:
+            if not mine:
+                _label_state["done"] = True
+                _label_state["cursor"] = 0
+                return
+            for line in pr_labels.reconcile(lambda *a: propose_mod._gh(repo, *a), client, rows,
+                                            project, state=_label_state, deadline=deadline):
+                print(f"gbfleet: {line}", flush=True)
     except Exception as exc:  # noqa: BLE001 — a label is never worth a stopped drain
         print(f"gbfleet: labels not checked ({exc})", flush=True)
 
@@ -5926,7 +5938,8 @@ def _open_pr(wave: Wave, repo: Path, branch: str, items: list[str], base: str, s
         if pieces:
             body = body.rstrip() + f"\n\nBlock pieces and their commits: {pieces}\n"
     from . import pr_labels
-    tasks, read_note = pr_labels.tasks_for(client, items)
+    tasks, read_note = (pr_labels.tasks_for(client, items) if pr_labels.enabled()
+                        else ([], ""))
     got = propose_mod.propose(repo, branch, base, title=title, body=body,
                               head=_branch_head(repo, branch) or "", items=items,
                               tasks=tasks)
