@@ -276,7 +276,10 @@ def resolve_spec(c: Candidate, fetch_item=None) -> dict | None:
 
 
 def _layer(p: str) -> str | None:
-    if "/routers/" in f"/{p}/" or p.endswith("docs/api-reference.md"):
+    """First matching layer for `p`. Used only for B3's "no other layer" check, matching
+    `_layer_of` in backend/app/services/harness.py. B1/B2/B4–B8 each test their own
+    predicate, because a path can sit in two layers."""
+    if "/routers/" in f"/{p}/" or p.endswith("docs/api-reference.md") or p == "docs/api-reference.md":
         return "B1"
     if p.endswith("mcp_server.py") or p.endswith("tool_tiers.py"):
         return "B2"
@@ -288,7 +291,7 @@ def _layer(p: str) -> str | None:
         return "B5"
     if p.startswith("web/src/components/ui") or p.endswith(".css"):
         return "B6"
-    if p.startswith("fleet/") or p.startswith("cli/"):
+    if p.startswith("fleet/src/gbfleet/") or p.startswith("cli/") or p.startswith("fleet/"):
         return "B7"
     if p.startswith(".github/") or p.startswith("docker") or p.startswith("pyproject"):
         return "B8"
@@ -321,18 +324,30 @@ def capabilities_for_paths(paths: list[str]) -> list[str]:
 
     if any("alembic/versions" in p or "/models/" in f"/{p}/" or "models/__init__" in p for p in ps):
         add("A4")
-    layers = [_layer(p) for p in ps]
-    for leaf in ("B1", "B2"):
-        if leaf in layers:
-            add(leaf)
-    other = {x for x in layers if x and x != "B3"}
-    if any(p.endswith(".py") and "/services/" in f"/{p}/" for p in ps) and not other:
+    # Each B leaf tests its own predicate, the way capabilities() in harness.py does.
+    # `_layer` gives a path its FIRST match, so using it here would drop the second leaf
+    # of a hybrid path (cli/.../models/user.rb is B4 and B7).
+    if any("/routers/" in f"/{p}/" or p.endswith("docs/api-reference.md") or p == "docs/api-reference.md"
+           for p in ps):
+        add("B1")
+    if any(p.endswith("mcp_server.py") or p.endswith("tool_tiers.py") for p in ps):
+        add("B2")
+    service_py = [p for p in ps if "/services/" in f"/{p}/" and p.endswith(".py")]
+    other_layers = {L for L in (_layer(p) for p in ps) if L and L != "B3"}
+    if service_py and not other_layers:
         add("B3")
     if any("/models/" in f"/{p}/" or "models/__init__" in p for p in ps):
         add("B4")
-    for leaf in ("B5", "B6", "B7", "B8"):
-        if leaf in layers:
-            add(leaf)
+    if any(p.startswith("web/src/features") or p.startswith("web/src/lib") for p in ps):
+        add("B5")
+    if any(p.startswith("web/src/components/ui") or p.endswith(".css") for p in ps):
+        add("B6")
+    if any(p.startswith("fleet/src/gbfleet/") or p.startswith("cli/") or p.startswith("fleet/")
+           for p in ps):
+        add("B7")
+    if any(p.startswith(".github/") or p.startswith("docker") or p.startswith("pyproject")
+           for p in ps):
+        add("B8")
     if any(_H1_RE.search(p) for p in ps):
         add("H1")
     if any(p.endswith("security/authz.py") or p.endswith("keys.py") or "authz" in p

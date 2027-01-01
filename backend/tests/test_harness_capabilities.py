@@ -209,6 +209,11 @@ def test_fleet_path_labelling_equals_the_server_on_the_same_file_list():
         ["backend/app/mcp_server.py"], ["backend/app/security/authz.py"],
         ["backend/app/services/lease.py"], ["AGENTS.md"], ["backend/tests/test_refusal.py"],
         ["backend/app/db_postgres.py", "backend/tests/test_sqlite.py"], ["README.txt"],
+        # Hybrid paths: each matches two layers. A first-match `_layer` drops the second leaf.
+        ["cli/tests/fixtures/ruby/lib/app/models/user.rb"],
+        ["web/src/lib/models/x.ts"],
+        ["fleet/src/gbfleet/services/x.py"],
+        ["web/src/features/routers/a.ts"],
     ]
     for files in cases:
         server = [c for c in hsvc.capabilities(_item(), _shape(paths=files)) if c != "other"]
