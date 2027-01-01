@@ -1328,15 +1328,29 @@ class _Planner:
         return {"results": self.rows}
 
 
+def _pr_evidence(item, n=1):
+    return {"kind": "url", "detail": "draft PR opened by gbfleet",
+            "url": f"https://github.com/asc-me/graphban/pull/{n}"}
+
+
+def _sign_off(head):
+    return {"kind": "attestation", "adapter": "fleet.sign_off", "commit": head,
+            "predicates": [{"name": "independent_review", "passed": True}]}
+
+
 def _row(i, **kw):
-    return {"id": i, "status": "done", "reviewed_by": "r", "pr": 1, "branch": f"b{i}",
-            "prd_id": "P1", **kw}
+    evidence = kw.pop("evidence", None)
+    row = {"id": i, "status": "done", "reviewed_by": "r", "branch": f"b{i}",
+           "prd_id": "P1",
+           "evidence": [_pr_evidence(i)] if evidence is None else evidence}
+    row.update(kw)
+    return row
 
 
 def test_scope_reads_only_signed_off_tasks_in_scope_with_one_call():
     from gbfleet import until_merge as um
     rows = [_row("A"), _row("B", prd_id="P2"), _row("C", reviewed_by=""),
-            _row("D", pr=None), _row("E", status="review"), _row("F", line_id="L"),
+            _row("D", evidence=[]), _row("E", status="review"), _row("F", line_id="L"),
             _row("A")]
     p = _Planner(rows)
     assert [r["id"] for r in um.signed_off_scope_rows(p, "P1", None)] == ["A", "F"]
@@ -1380,10 +1394,15 @@ def test_scope_read_leaves_out_a_merged_or_closed_pr():
 
 
 def _trial_row(item, branch, paths, head=""):
-    row = _row(item, branch=branch, touchpoints=list(paths), prd_id="P1", depends_on=[])
+    evidence = [_pr_evidence(item)]
     if head:
-        row["head_commit"] = head
-    return row
+        evidence.append(_sign_off(head))
+        # CI posts attestations at unreviewed heads; those must not become the signed-off head.
+        evidence.append({"kind": "attestation", "adapter": "github-actions",
+                         "commit": "c" * 40,
+                         "predicates": [{"name": "suite_green", "passed": True}]})
+    return _row(item, branch=branch, touchpoints=list(paths), prd_id="P1",
+                depends_on=[], evidence=evidence)
 
 
 def _spare():
@@ -1570,8 +1589,10 @@ def test_unknown_dependencies_are_excluded(git_repo, tmp_path, trial_on):
     base = _g(repo, "rev-parse", "HEAD")
     h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
     h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
-    rows = [_row("GRPH-1", branch="pr/one", prd_id="P1", head_commit=h1),
-            _row("GRPH-2", branch="pr/two", prd_id="P1", head_commit=h2)]
+    rows = [_row("GRPH-1", branch="pr/one", prd_id="P1",
+                 evidence=[_pr_evidence("GRPH-1"), _sign_off(h1)]),
+            _row("GRPH-2", branch="pr/two", prd_id="P1",
+                 evidence=[_pr_evidence("GRPH-2"), _sign_off(h2)])]
     ran = []
     got = um.trial_cycle(
         _Planner(rows), repo, base, prd="P1", state=tmp_path,
@@ -1797,7 +1818,7 @@ def test_a_trial_does_not_cancel_itself_for_its_own_queued_jobs(
     h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
     rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
             _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
-    dispatched = {"nonce": "", "on": False}
+    dispatched = {"nonce": "", "on": False, "viewed": False}
     cancelled = []
 
     def fake_gh(repo, *args, timeout=8.0):
@@ -1818,10 +1839,13 @@ def test_a_trial_does_not_cancel_itself_for_its_own_queued_jobs(
                 ' "status": "in_progress"}]' % dispatched["nonce"])
             return done
         if args[:2] == ("run", "view"):
+            dispatched["viewed"] = True
+            # Run-level startedAt equals createdAt on real GitHub runs; queue time
+            # has to come from the jobs.
             done.stdout = (
                 '{"status":"completed","conclusion":"success",'
                 '"createdAt":"2026-12-31T00:00:00Z",'
-                '"startedAt":"2026-12-31T00:02:00Z",'
+                '"startedAt":"2026-12-31T00:00:00Z",'
                 '"updatedAt":"2026-12-31T00:50:00Z"}')
             return done
         if args[:2] == ("run", "cancel"):
@@ -1836,7 +1860,18 @@ def test_a_trial_does_not_cancel_itself_for_its_own_queued_jobs(
             else:
                 done.stdout = '{"workflow_runs":[]}'
         elif "/runs/44/jobs" in cmd:
-            done.stdout = '{"jobs":[{"status":"queued"},{"status":"queued"}]}'
+            if dispatched["viewed"]:
+                done.stdout = (
+                    '{"jobs":['
+                    '{"status":"completed","created_at":"2026-12-31T00:00:00Z",'
+                    '"started_at":"2026-12-31T00:10:00Z",'
+                    '"completed_at":"2026-12-31T00:20:00Z"},'
+                    '{"status":"completed","created_at":"2026-12-31T00:00:00Z",'
+                    '"started_at":"2026-12-31T00:20:00Z",'
+                    '"completed_at":"2026-12-31T00:50:00Z"}'
+                    ']}')
+            else:
+                done.stdout = '{"jobs":[{"status":"queued"},{"status":"queued"}]}'
         elif "actions/runners" in cmd:
             done.stdout = '{"runners":[]}'
         else:
@@ -1854,8 +1889,9 @@ def test_a_trial_does_not_cancel_itself_for_its_own_queued_jobs(
     assert got["started"] == 1
     assert stored["results"] and stored["results"][0]["outcome"] == "passed"
     assert stored.get("cancelled_for_required", 0) == 0
-    assert stored["results"][0].get("queue_seconds") == 120.0
-    assert stored["results"][0].get("run_seconds") == 2880.0
+    assert stored["results"][0].get("queue_seconds_mean") == 900.0
+    assert stored["results"][0].get("queue_seconds_max") == 1200.0
+    assert stored["results"][0].get("runner_minutes") == 40.0
 
 
 def test_an_unfinished_group_is_given_up_after_two_attempts(git_repo, tmp_path, trial_on):
@@ -1968,3 +2004,69 @@ def test_queued_job_count_leaves_out_the_trial_run(git_repo, monkeypatch):
     assert um.queued_job_count(repo) == 2
     assert um.queued_job_count(repo, exclude_run_id="44") == 0
     assert um.required_check_waiting(repo, exclude_run_id="44") is False
+
+
+def test_signed_off_rows_dropped_record_why_per_task(git_repo, tmp_path, trial_on):
+    """When every signed-off task is dropped, group-trial.json names why for each."""
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    h1 = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    # Evidence carries the PR, but neither row has a passing fleet.sign_off.
+    rows = [_row("GRPH-1", branch="pr/one", depends_on=[],
+                 evidence=[_pr_evidence("GRPH-1")]),
+            _row("GRPH-2", branch="pr/two", depends_on=[],
+                 evidence=[_pr_evidence("GRPH-2")])]
+    ran = []
+    got = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=False, free_runners=_spare(), background=False,
+        verify=lambda c: ran.append(c) or True)
+    stored = um.load_group_trial(um.group_trial_path(repo, tmp_path))
+    assert got["started"] == 0 and ran == []
+    assert stored["dropped"] == {"GRPH-1": "no signed-off head",
+                                 "GRPH-2": "no signed-off head"}
+    # A later CI attestation at the origin head is not a sign-off.
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], h1),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
+    for row in rows:
+        row["evidence"] = [e for e in row["evidence"]
+                           if e.get("adapter") != "fleet.sign_off"]
+        row["evidence"].append({"kind": "attestation", "adapter": "github-actions",
+                                "commit": h1 if row["id"] == "GRPH-1" else h2,
+                                "predicates": [{"name": "suite_green", "passed": True}]})
+    got = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=False, free_runners=_spare(), background=False,
+        verify=lambda c: ran.append(c) or True)
+    stored = um.load_group_trial(um.group_trial_path(repo, tmp_path))
+    assert got["started"] == 0
+    assert stored["dropped"]["GRPH-1"] == "no signed-off head"
+
+
+def test_a_push_after_sign_off_is_left_out_of_the_group(git_repo, tmp_path, trial_on):
+    from gbfleet import until_merge as um
+    repo = git_repo
+    base = _g(repo, "rev-parse", "HEAD")
+    signed = _pr(repo, "pr/one", {"one.txt": "1\n"}, base=base)
+    h2 = _pr(repo, "pr/two", {"two.txt": "2\n"}, base=base)
+    here = _g(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _g(repo, "checkout", "-q", "pr/one")
+    (repo / "one.txt").write_text("pushed after sign-off\n")
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "-q", "-m", "after sign-off")
+    moved = _g(repo, "rev-parse", "HEAD")
+    _g(repo, "checkout", "-q", here)
+    _g(repo, "update-ref", "refs/remotes/origin/pr/one", moved)
+    rows = [_trial_row("GRPH-1", "pr/one", ["one.txt"], signed),
+            _trial_row("GRPH-2", "pr/two", ["two.txt"], h2)]
+    ran = []
+    got = um.trial_cycle(
+        _Planner(rows), repo, base, prd="P1", state=tmp_path,
+        required_waiting=False, free_runners=_spare(), background=False,
+        verify=lambda c: ran.append(c) or True)
+    stored = um.load_group_trial(um.group_trial_path(repo, tmp_path))
+    assert got["started"] == 0 and ran == []
+    assert stored["dropped"]["GRPH-1"] == "origin head differs"
+    assert "GRPH-2" not in stored["dropped"]

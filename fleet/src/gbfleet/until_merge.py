@@ -3692,7 +3692,7 @@ def signed_off_scope_read(
     (`prd_id` / `line_id` / `scopes`) and `merge_unrecorded`. A reply with `has_more` is
     `truncated: True`, never a silent miss. An unscoped drain
     matches nothing. Merged or closed PRs are left out."""
-    empty = {"rows": [], "truncated": False, "calls": 0}
+    empty = {"rows": [], "truncated": False, "calls": 0, "dropped": {}}
     if not prd and not line and inside is None and not scopes:
         return empty
     in_scope = inside if inside is not None else (lambda r: _in_wave_scope(r, prd, line))
@@ -3715,6 +3715,7 @@ def signed_off_scope_read(
         truncated = bool(got.get("has_more")) if isinstance(got, dict) else False
         rows = [row for row in page if isinstance(row, dict)]
     out: list[dict] = []
+    dropped: dict[str, str] = {}
     seen: set[str] = set()
     for row in rows:
         if not isinstance(row, dict):
@@ -3724,13 +3725,19 @@ def signed_off_scope_read(
             continue
         if str(row.get("status") or "") != "done" or not str(row.get("reviewed_by") or "").strip():
             continue
-        if not row.get("pr") or not str(row.get("branch") or "").strip():
+        # search_items fields=full is item_dict: no `pr` field. The URL lives in evidence.
+        if not _recorded_pr_url(row):
+            dropped[item_id] = "no pull request"
+            continue
+        if not str(row.get("branch") or "").strip():
+            dropped[item_id] = "no branch"
             continue
         if _merge_recorded(row) or _pr_closed_or_merged(row):
+            dropped[item_id] = "merged or closed"
             continue
         seen.add(item_id)
         out.append(row)
-    return {"rows": out, "truncated": truncated, "calls": calls}
+    return {"rows": out, "truncated": truncated, "calls": calls, "dropped": dropped}
 
 
 def signed_off_scope_rows(
@@ -3947,11 +3954,11 @@ def load_group_trial(path: Path) -> dict:
     except (OSError, ValueError):
         return {"cycles": 0, "main_moved": 0, "results": [], "ungrouped": {},
                 "truncated": False, "report": None, "tested": [], "attempts": {},
-                "given_up": []}
+                "given_up": [], "dropped": {}}
     if not isinstance(data, dict):
         return {"cycles": 0, "main_moved": 0, "results": [], "ungrouped": {},
                 "truncated": False, "report": None, "tested": [], "attempts": {},
-                "given_up": []}
+                "given_up": [], "dropped": {}}
     data.setdefault("cycles", 0)
     data.setdefault("main_moved", 0)
     data.setdefault("results", [])
@@ -3960,6 +3967,7 @@ def load_group_trial(path: Path) -> dict:
     data.setdefault("tested", [])
     data.setdefault("attempts", {})
     data.setdefault("given_up", [])
+    data.setdefault("dropped", {})
     return data
 
 
@@ -4100,26 +4108,55 @@ def _git_out(repo: Path | str, *args: str) -> str:
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
+def _independent_review_passed(att: dict) -> bool:
+    for pred in att.get("predicates") or []:
+        if (isinstance(pred, dict) and pred.get("name") == "independent_review"
+                and pred.get("passed") is True):
+            return True
+    return False
+
+
 def _signed_off_head(row: dict) -> str:
-    for key in ("head_commit", "head", "commit"):
-        value = str(row.get(key) or "").strip()
-        if value:
-            return value
-    return ""
+    """The commit of the newest `fleet.sign_off` whose independent_review passed.
+
+    item_dict does not serve `head_commit`. CI attestations land at unreviewed heads,
+    so the newest attestation of any kind is the wrong commit.
+    """
+    from .propose import SIGN_OFF_ADAPTER
+    found = ""
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict) or entry.get("kind") != "attestation":
+            continue
+        if str(entry.get("adapter") or "") != SIGN_OFF_ADAPTER:
+            continue
+        if not _independent_review_passed(entry):
+            continue
+        commit = str(entry.get("commit") or "").strip()
+        if commit:
+            found = commit
+    return found
+
+
+def _row_head_drop(repo: Path | str, row: dict) -> tuple[str, str]:
+    """`(origin head, "")` when it is the signed-off head, else `("", reason)`."""
+    branch = str(row.get("branch") or "").strip()
+    signed = _signed_off_head(row)
+    if not signed:
+        return "", "no signed-off head"
+    if not branch:
+        return "", "no branch"
+    sha = _git_out(repo, "rev-parse", "--verify", "--quiet", f"origin/{branch}^{{commit}}")
+    if not sha:
+        return "", "origin head unread"
+    if sha == signed or sha.startswith(signed) or signed.startswith(sha):
+        return sha, ""
+    return "", "origin head differs"
 
 
 def _row_head(repo: Path | str, row: dict) -> str:
     """The pushed origin head, and only when it is the head that was signed off."""
-    branch = str(row.get("branch") or "").strip()
-    signed = _signed_off_head(row)
-    if not branch or not signed:
-        return ""
-    sha = _git_out(repo, "rev-parse", "--verify", "--quiet", f"origin/{branch}^{{commit}}")
-    if not sha:
-        return ""
-    if sha == signed or sha.startswith(signed) or signed.startswith(sha):
-        return sha
-    return ""
+    head, _reason = _row_head_drop(repo, row)
+    return head
 
 
 def _row_paths(repo: Path | str, base: str, head: str, row: dict) -> tuple[str, ...] | None:
@@ -4221,6 +4258,45 @@ def _parse_gh_time(value) -> float | None:
         return None
 
 
+def _job_times(jobs: list) -> dict:
+    """Queue mean/max and runner minutes from one completed run's jobs.
+
+    A run's startedAt equals its createdAt, so run-level timestamps always report
+    queue 0. Each job's wait is started_at minus created_at. Runner minutes are the
+    sum of job durations, which is what the trial compares.
+    """
+    waits: list[float] = []
+    durations: list[float] = []
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        created = _parse_gh_time(job.get("created_at") or job.get("createdAt"))
+        started = _parse_gh_time(job.get("started_at") or job.get("startedAt"))
+        completed = _parse_gh_time(job.get("completed_at") or job.get("completedAt"))
+        if created is not None and started is not None:
+            waits.append(max(0.0, started - created))
+        if started is not None and completed is not None:
+            durations.append(max(0.0, completed - started))
+    out: dict = {}
+    if waits:
+        out["queue_seconds_mean"] = sum(waits) / len(waits)
+        out["queue_seconds_max"] = max(waits)
+    if durations:
+        out["runner_minutes"] = sum(durations) / 60.0
+    return out
+
+
+def _read_completed_job_times(repo: Path | str, run_id: str) -> dict:
+    """One jobs read after the run completes. Empty when the jobs cannot be read."""
+    slug = _origin_slug(repo)
+    if not slug or not run_id:
+        return {}
+    payload = _gh_json(repo, "api", f"repos/{slug}/actions/runs/{run_id}/jobs?per_page=100")
+    if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
+        return {}
+    return _job_times(payload["jobs"])
+
+
 def _suite_verify(repo: Path | str, timeout: float = TRIAL_TIMEOUT_SECONDS, *,
                   poll: float = TRIAL_POLL_SECONDS, sleep=time.sleep):
     """Dispatch `group-trial.yml` for the replayed group. Never runs a suite here.
@@ -4231,7 +4307,8 @@ def _suite_verify(repo: Path | str, timeout: float = TRIAL_TIMEOUT_SECONDS, *,
     The trial's own queued jobs are not treated as required work."""
     root = Path(repo)
     state = {"conclusion": "", "run_id": "", "cancelled_for_required": False,
-             "base_sha": "", "heads": (), "queue_seconds": None, "run_seconds": None}
+             "base_sha": "", "heads": (), "queue_seconds_mean": None,
+             "queue_seconds_max": None, "runner_minutes": None}
 
     def verify(commit: str):
         members = _replay_members(root, commit)
@@ -4279,19 +4356,18 @@ def _suite_verify(repo: Path | str, timeout: float = TRIAL_TIMEOUT_SECONDS, *,
                         state["conclusion"] = "cancelled"
                         return None
                 viewed = _gh_json(root, "run", "view", run_id, "--json",
-                                  "status,conclusion,createdAt,startedAt,updatedAt")
-                if isinstance(viewed, dict):
-                    created = _parse_gh_time(viewed.get("createdAt"))
-                    started = _parse_gh_time(viewed.get("startedAt"))
-                    updated = _parse_gh_time(viewed.get("updatedAt"))
-                    if created is not None and started is not None:
-                        state["queue_seconds"] = max(0.0, started - created)
-                    if started is not None and updated is not None:
-                        state["run_seconds"] = max(0.0, updated - started)
-                    if str(viewed.get("status") or "") == "completed":
-                        conclusion = str(viewed.get("conclusion") or "")
-                        state["conclusion"] = conclusion or "unread"
-                        return _map_trial_conclusion(conclusion)
+                                  "status,conclusion")
+                if isinstance(viewed, dict) and str(viewed.get("status") or "") == "completed":
+                    conclusion = str(viewed.get("conclusion") or "")
+                    state["conclusion"] = conclusion or "unread"
+                    times = _read_completed_job_times(root, run_id)
+                    if times.get("queue_seconds_mean") is not None:
+                        state["queue_seconds_mean"] = times["queue_seconds_mean"]
+                    if times.get("queue_seconds_max") is not None:
+                        state["queue_seconds_max"] = times["queue_seconds_max"]
+                    if times.get("runner_minutes") is not None:
+                        state["runner_minutes"] = times["runner_minutes"]
+                    return _map_trial_conclusion(conclusion)
             sleep(poll)
         if run_id:
             propose._gh(root, "run", "cancel", run_id, timeout=15.0)
@@ -4302,17 +4378,24 @@ def _suite_verify(repo: Path | str, timeout: float = TRIAL_TIMEOUT_SECONDS, *,
     return verify
 
 
-def _trial_inputs(repo: Path | str, base: str, rows: list[dict]) -> list:
+def _trial_inputs(repo: Path | str, base: str, rows: list[dict]) -> tuple[list, dict]:
     from .scheduler import ShadowInput
     out = []
+    dropped: dict[str, str] = {}
     for row in rows:
         item = str(row.get("id") or "")
-        head = _row_head(repo, row)
-        if not item or not head or _already_on_base(repo, base, head):
+        if not item:
+            continue
+        head, reason = _row_head_drop(repo, row)
+        if not head:
+            dropped[item] = reason or "no signed-off head"
+            continue
+        if _already_on_base(repo, base, head):
+            dropped[item] = "already on base"
             continue
         paths = _row_paths(repo, base, head, row)
         out.append(ShadowInput(item, head, paths, _row_depends(row)))
-    return out
+    return out, dropped
 
 
 def _tested_key(base: str, heads: list[str] | tuple[str, ...]) -> str:
@@ -4384,7 +4467,10 @@ def trial_cycle(
     report["truncated"] = read["truncated"]
     stored["truncated"] = read["truncated"]
 
-    inputs = _trial_inputs(repo, base, read["rows"])
+    inputs, dropped = _trial_inputs(repo, base, read["rows"])
+    dropped = {**(read.get("dropped") or {}), **dropped}
+    stored["dropped"] = dropped
+    report["dropped"] = dropped
     plan = scheduler.shadow_trial_plan(
         inputs, merges_cleanly=lambda heads: group_merges_cleanly(repo, base, heads))
     stored["ungrouped"] = dict(plan.get("ungrouped") or {})
@@ -4482,10 +4568,12 @@ def trial_cycle(
                 if checker_state.get("cancelled_for_required"):
                     out["cancelled_for_required"] = True
                     stored["cancelled_for_required"] = int(stored.get("cancelled_for_required") or 0) + 1
-                if checker_state.get("queue_seconds") is not None:
-                    out["queue_seconds"] = checker_state["queue_seconds"]
-                if checker_state.get("run_seconds") is not None:
-                    out["run_seconds"] = checker_state["run_seconds"]
+                if checker_state.get("queue_seconds_mean") is not None:
+                    out["queue_seconds_mean"] = checker_state["queue_seconds_mean"]
+                if checker_state.get("queue_seconds_max") is not None:
+                    out["queue_seconds_max"] = checker_state["queue_seconds_max"]
+                if checker_state.get("runner_minutes") is not None:
+                    out["runner_minutes"] = checker_state["runner_minutes"]
             stored.setdefault("attempts", {})
             stored["attempts"][group_key] = int(stored["attempts"].get(group_key) or 0) + 1
             if out.get("outcome") in {"passed", "failed"}:
