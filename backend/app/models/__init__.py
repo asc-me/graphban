@@ -6247,16 +6247,15 @@ class PrdLink(Base):
     __table_args__ = (UniqueConstraint("prd_a_id", "prd_b_id", name="uq_prd_link_pair"),)
 
 
-_ALL_LINK_ACTIONS_JSON = (
-    '["read_prds", "read_tickets", "read_specs", "open_prds", "open_tickets", '
-    '"wait_on_tickets", "edit_prds", "edit_tickets"]'
-)
-
-
 def _all_link_actions() -> list:
     from app.services.link_actions import default_actions
 
     return default_actions()
+
+
+def _all_link_actions_json() -> str:
+    """JSON server default derived from `link_actions.ALL_ACTIONS`."""
+    return json.dumps(_all_link_actions())
 
 
 class ProjectLink(Base):
@@ -6296,9 +6295,13 @@ class ProjectLink(Base):
     #: What the from project's agents may do in the to project, and the other way
     #: (GRPH-P174). Names come from `services/link_actions.py`. Stored, not yet enforced.
     forward_actions: Mapped[list] = mapped_column(
-        JSON, default=_all_link_actions, server_default=_ALL_LINK_ACTIONS_JSON)
+        JSON, default=_all_link_actions, server_default=_all_link_actions_json())
     back_actions: Mapped[list] = mapped_column(
-        JSON, default=_all_link_actions, server_default=_ALL_LINK_ACTIONS_JSON)
+        JSON, default=_all_link_actions, server_default=_all_link_actions_json())
+    #: Existing links keep today's reverse limit: the linked side opens only
+    #: fixes. New links are false. Cleared when a person changes the lists.
+    back_fixes_only: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
 
     @property
     def is_live(self) -> bool:

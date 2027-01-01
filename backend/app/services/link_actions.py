@@ -3,9 +3,11 @@
 This module is the only place the action names, their words for a person and
 which action needs which are spelled out. A link row stores two lists:
 `forward_actions` is what the from project's agents may do in the to project,
-`back_actions` is the other way. This module stores and reads the lists; it does
-not enforce them (that is `security/authz.py`) and nothing here changes a list
-except `turn_off` and `normalise`.
+`back_actions` is the other way. Existing links also store `back_fixes_only`:
+the linked side may open only fixes, matching `authz._through_reverse`. This
+module stores and reads the lists; it does not enforce them (that is
+`security/authz.py`). `write_lists` is the function that changes a stored list
+and clears that limit.
 """
 # area: core
 from __future__ import annotations
@@ -64,3 +66,16 @@ def turn_off(actions: Iterable[str] | None, action: str) -> list[str]:
     if action not in ACTIONS:
         raise ValueError(f"unknown link action {action!r}")
     return normalise(a for a in (actions or []) if a != action)
+
+
+def write_lists(link, *, forward: Iterable[str] | None = None,
+                back: Iterable[str] | None = None) -> None:
+    """Write one or both stored lists on `link`. Changing a list clears the
+    legacy fixes-only limit on the linked side."""
+    if forward is None and back is None:
+        return
+    if forward is not None:
+        link.forward_actions = normalise(forward)
+    if back is not None:
+        link.back_actions = normalise(back)
+    link.back_fixes_only = False

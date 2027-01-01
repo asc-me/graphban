@@ -107,6 +107,7 @@ def as_dict(link: ProjectLink) -> dict:
         "decided_by_user_id": link.decided_by_user_id,
         "forward_actions": list(link.forward_actions or []),
         "back_actions": list(link.back_actions or []),
+        "back_fixes_only": bool(link.back_fixes_only),
     }
 
 

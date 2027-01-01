@@ -66,5 +66,7 @@ agents may do in the to project) and `back_actions` (the other way). The eight a
 `open_tickets`); `services/link_actions.py` is the only place they are spelled out. A new link
 has all eight on both ways; turning one off turns off what needs it (`link_actions.turn_off`).
 Links made before the lists existed store the reach they had: forward all eight, back only the
-open and edit actions. `project_links.as_dict` and `list_touching` return both lists. Nothing
-enforces them yet; `security/authz.py` still decides.
+open and edit actions, and `back_fixes_only` true so the linked side still opens only fixes.
+A new link stores `back_fixes_only` false. Changing a stored list (`link_actions.write_lists`)
+clears that limit. `project_links.as_dict` and `list_touching` return both lists and the flag.
+Nothing enforces them yet; `security/authz.py` still decides.
