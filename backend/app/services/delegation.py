@@ -728,6 +728,9 @@ def _attempt(row: Delegation) -> dict:
         "state": state(row),
         "failure_class": row.failure_class,
         "bounce_reason": row.bounce_reason or "",
+        # GRPH-3731: whether the text this attempt's child was sent is kept. The text itself
+        # is read through `agent_instructions.for_delegation`.
+        "instructions_recorded": bool(row.instructions_hash),
     }
 
 

@@ -839,3 +839,14 @@ def test_step_timings_add_no_server_call_to_a_cycle_on_a_prd_line_or_drain_run(
     assert after == before
     assert timed["setup_seconds"] == 4.5
     assert "setup_seconds" not in plain or plain["setup_seconds"] is None
+
+
+def test_the_instruction_text_is_read_back_for_the_exit_post(tmp_path):
+    """GRPH-3731: the fleet's part of what a child is told rides the exit post it already
+    makes; an unreadable file is None, which the server reads as not recorded."""
+    from gbfleet import supervisor
+
+    path = tmp_path / ".gbfleet-instruction"
+    path.write_text("do the work", encoding="utf-8")
+    assert supervisor._instruction_text(path) == "do the work"
+    assert supervisor._instruction_text(tmp_path / "missing") is None

@@ -1453,7 +1453,8 @@ def start_one(
         seat = _hand_block_to(tree, seat, limits.subagents)
     else:
         _take_block_from(tree, seat)
-    launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
+    instruction_path = _instruction_file(tree, seat, wave_name, limits.subagents)
+    launch = launch_factory(seat, tree, instruction_path, debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     # Before the process exists, so the record is there when the child registers.
     _record_seat_launch(client, seat, launch)
@@ -1465,6 +1466,7 @@ def start_one(
     )
     child.role = seat.role
     child.setup_seconds = setup_seconds
+    child.instructions = _instruction_text(instruction_path)
     if seat.block is not None:
         # Before `on_spawned`, which persists the child: a takeover has to read this cap.
         child.wall_clock_cap = seat.block.wall_clock(limits.child_wall_clock)
@@ -1501,6 +1503,19 @@ def start_one(
         stop(child, Reason.SERVER_ERROR)
         raise
     return child
+
+
+def _instruction_text(path: Path) -> str | None:
+    """The text this child was told, read back from its instruction file (GRPH-3731).
+
+    Sent on the exit post the supervisor already makes, so no call is added. The server adds
+    its own brief and removes the seat token and the access key before keeping it. A file
+    that cannot be read is None, which the server reads as "not recorded".
+    """
+    try:
+        return path.read_text(encoding="utf-8") or None
+    except OSError:
+        return None
 
 
 def _record_seat_launch(client: Graphban, seat: Seat, launch: Launch) -> None:
@@ -8145,6 +8160,8 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             # GRPH-2981: on the exit post already sent, so no call is added. None is dropped
             # by the server's merge, which reads as not measured.
             setup_seconds=getattr(child, "setup_seconds", None),
+            # GRPH-3731: what the child was told, on the post it already makes.
+            instructions=getattr(child, "instructions", None),
             test_seconds=(timed_test_seconds(child.log_dir)
                           if getattr(child, "log_dir", None) else None),
             **facts,
