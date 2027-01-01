@@ -1,0 +1,223 @@
+"""Contribution methods — stored setting (GRPH-3554, P170).
+
+A repository with no `RepoContribution` row reads as `own`. Each of the four methods
+round-trips; an unknown method is refused by name. `fork` accepts any target repository
+(GitHub's parent link is never consulted) and refuses a target that is the repository
+itself.
+
+Sabotage:
+(a) drop the unknown-method check in `set_contribution` -> the unknown-method test fails.
+(b) drop the self-target check for `fork` -> the self-target test fails.
+(c) make `read` return the stored row's method regardless of absence (or raise on no row)
+    -> the no-row-is-own test fails.
+(d) skip the trailing suffix loop in _key -> the address round trips and self-target
+    checks fail for stored project keys, uppercase suffixes and repeated suffixes.
+"""
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import create_engine, inspect, text
+
+from app.errors import Validation
+from app.models import Project
+from app.services import contributions as contrib
+
+_BACKEND = pathlib.Path(__file__).parents[1]
+
+REPO = "github.com/acme/app"
+TARGET = "github.com/upstream/project"
+METHODS = ("own", "fork", "follow", "shared")
+ADDRESSES = (
+    REPO,
+    "https://github.com/acme/app",
+    "git@github.com:Acme/App",
+    "GITHUB.COM/ACME/APP",
+    "github.com/acme/app/",
+    "github.com/acme/app.git",
+    "https://github.com/Acme/App.GIT",
+    "git@github.com:acme/app.git.git",
+    "https://github.com/Acme/App.GIT.git.GIT/",
+)
+
+
+@pytest.fixture()
+def db(client):
+    from app.db import SessionLocal
+
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def test_no_row_reads_as_own(db):
+    assert contrib.row_for(db, "core", REPO) is None
+    setting = contrib.read(db, "core", REPO)
+    assert setting == {
+        "repo": REPO,
+        "method": "own",
+        "target_repo": None,
+        "target_branch": None,
+        "auto_merge": False,
+        "never_sent_paths": [],
+    }
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_each_method_round_trips(db, method):
+    if method == "own":
+        kwargs = dict(target_repo=None, target_branch=None)
+    elif method == "shared":
+        kwargs = dict(target_repo=REPO, target_branch="integration")
+    else:
+        kwargs = dict(target_repo=TARGET, target_branch="trunk")
+    saved = contrib.set_contribution(
+        db, "core", REPO, method=method, auto_merge=True,
+        never_sent_paths=["vendor/", "*.lock", "vendor/"], **kwargs,
+    )
+    db.commit()
+    db.expire_all()
+    setting = contrib.read(db, "core", REPO)
+    assert saved == setting
+    assert setting["method"] == method
+    assert setting["target_repo"] == kwargs["target_repo"]
+    assert setting["target_branch"] == kwargs["target_branch"]
+    assert setting["auto_merge"] is True
+    assert setting["never_sent_paths"] == ["vendor/", "*.lock"]
+
+
+def test_unknown_method_is_refused_by_name(db):
+    with pytest.raises(Validation) as exc:
+        contrib.set_contribution(db, "core", REPO, method="fast-forward")
+    assert "fast-forward" in str(exc.value)
+    assert contrib.read(db, "core", REPO)["method"] == "own"
+
+
+def test_fork_accepts_a_target_github_does_not_list_as_parent(db):
+    # No GitHub lookup happens: any repository other than this one is a valid target.
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo="github.com/someone/entirely-other"
+    )
+    db.commit()
+    assert saved["method"] == "fork"
+    assert saved["target_repo"] == "github.com/someone/entirely-other"
+    assert contrib.read(db, "core", REPO)["target_repo"] == "github.com/someone/entirely-other"
+
+
+@pytest.mark.parametrize("method", ["fork", "follow"])
+@pytest.mark.parametrize("address", ADDRESSES)
+def test_fork_refuses_a_target_that_is_the_repository_itself(db, address, method):
+    for repo, target in [(REPO, address), (address, REPO)]:
+        with pytest.raises(Validation, match="itself"):
+            contrib.set_contribution(db, "core", repo, method=method, target_repo=target)
+    assert contrib.list_for_project(db, "core") == []
+
+
+@pytest.mark.parametrize("address", ADDRESSES)
+def test_one_setting_across_address_spellings(db, address):
+    saved = contrib.set_contribution(db, "core", address, method="fork", target_repo=TARGET)
+    db.commit()
+    assert saved["repo"] == REPO
+    assert contrib.read(db, "core", REPO) == saved
+    assert contrib.row_for(db, "core", address).repo == REPO
+
+    updated = contrib.set_contribution(db, "core", REPO, method="shared", target_repo=address)
+    db.commit()
+    assert updated["target_repo"] == REPO
+    assert contrib.read(db, "core", address) == updated
+    assert contrib.list_for_project(db, "core") == [updated]
+
+    cleared = contrib.clear(db, "core", address)
+    db.commit()
+    assert cleared["method"] == "own"
+    assert contrib.read(db, "core", REPO) == cleared
+    assert contrib.list_for_project(db, "core") == []
+
+
+def test_existing_project_key_finds_the_contribution_setting(db):
+    # The project stored this key for https://github.com/Acme/App.GIT.
+    project = db.get(Project, "core")
+    project.repo_url = "github.com/acme/app.git"
+    db.commit()
+    saved = contrib.set_contribution(db, "core", REPO, method="follow", target_repo=TARGET)
+    assert contrib.read(db, "core", project.repo_url) == saved
+    assert project.repo_url == "github.com/acme/app.git"
+
+
+def test_fork_normalizes_target_and_repo(db):
+    saved = contrib.set_contribution(
+        db, "core", "https://github.com/Acme/App.git", method="fork",
+        target_repo="git@github.com:Upstream/Project.GIT.git/",
+    )
+    assert saved["repo"] == REPO
+    assert saved["target_repo"] == TARGET
+    assert contrib.list_for_project(db, "core") == [saved]
+
+
+def test_shared_target_is_the_repository_itself(db):
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="shared", target_branch="integration"
+    )
+    assert saved["target_repo"] == REPO
+    with pytest.raises(Validation):
+        contrib.set_contribution(
+            db, "core", REPO, method="shared", target_repo=TARGET
+        )
+
+
+def test_clear_returns_the_repository_to_own(db):
+    contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo=TARGET
+    )
+    db.commit()
+    cleared = contrib.clear(db, "core", REPO)
+    db.commit()
+    assert cleared["method"] == "own"
+    assert contrib.read(db, "core", REPO)["method"] == "own"
+
+
+# ---- migration --------------------------------------------------------------------------------
+
+def _migration():
+    # gbfleet renumbers new migrations when another PR lands first.
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_repo_contributions.py")
+    spec = importlib.util.spec_from_file_location("mig_repo_contributions", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run(eng, fn):
+    with eng.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            fn()
+
+
+def test_contribution_migration_upgrade_and_downgrade_round_trip():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE projects (id VARCHAR PRIMARY KEY)"))
+    mod = _migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert {"project_id", "repo", "method", "target_repo", "target_branch",
+            "auto_merge", "never_sent_paths"} <= cols
+    _run(eng, mod.downgrade)
+    assert "repo_contributions" not in inspect(eng).get_table_names()
+    _run(eng, mod.upgrade)
+
+
+def test_contribution_migration_follows_previous_revision():
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory(str(_BACKEND / "alembic"))
+    revision = script.get_revision(_migration().revision)
+    assert revision.down_revision == f"{int(revision.revision) - 1:04d}"
