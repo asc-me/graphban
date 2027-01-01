@@ -367,7 +367,94 @@ def reaches(db: Session, from_project_id: str) -> list[str]:
     ).all())
 
 
-def list_touching(db: Session, project_id: str) -> list[dict]:
+#: The link-rule act that holds each action off (`narrowed` speaks acts).
+_RULE_ACT = {
+    "read_prds": "read", "read_tickets": "read", "read_specs": "read",
+    "open_prds": "file", "open_tickets": "file",
+    "wait_on_tickets": "dependency",
+    "edit_prds": "edit", "edit_tickets": "edit",
+}
+DIRECTIONS = ("forward", "back")
+
+
+def _homes(link: ProjectLink, direction: str) -> tuple[str, str]:
+    """(project whose agents act, project they act in) for one direction."""
+    if direction == "forward":
+        return link.from_project_id, link.to_project_id
+    return link.to_project_id, link.from_project_id
+
+
+def _held_by_rule(db: Session, link: ProjectLink, direction: str, action: str) -> str | None:
+    """The adopted `link_reach` rule that holds `action` off, else None. Link
+    rules sit on the linking project, so they narrow the forward direction."""
+    if direction != "forward":
+        return None
+    hit = narrowed(db, link, _RULE_ACT[action])
+    return hit[0] if hit else None
+
+
+def action_state(db: Session, link: ProjectLink, user_id: str | None) -> dict:
+    """For each direction and action: on or off, whether this person may turn
+    it on or off, and the rule that holds it off."""
+    from app.services import link_actions as la
+
+    out = {}
+    for direction in DIRECTIONS:
+        agents_in, acts_in = _homes(link, direction)
+        owns_target = _owns(db, user_id, acts_in)
+        owns_source = _owns(db, user_id, agents_in)
+        live = link.removed_at is None
+        stored = set(getattr(link, f"{direction}_actions") or [])
+        rows = []
+        for a in la.ALL_ACTIONS:
+            rule = _held_by_rule(db, link, direction, a)
+            on = a in stored
+            rows.append({
+                "action": a, "words": la.words(a), "on": on,
+                "can_turn_on": bool(live and owns_target and not on and rule is None),
+                "can_turn_off": bool(live and (owns_target or owns_source) and on),
+                "held_off_by_rule": rule,
+            })
+        out[direction] = rows
+    return out
+
+
+def change_actions(db: Session, link: ProjectLink, *, user_id: str, direction: str,
+                   actions: list[str]) -> tuple[list[str], list[str]]:
+    """Save one direction's whole list. Returns (turned_on, turned_off).
+
+    The owner of the project the agents act in may turn anything on or off;
+    the owner of the agents' own project may only turn off. Raises
+    `PermissionError` for a person who may not, `ValueError` for a bad list or
+    an action an adopted link rule holds off.
+    """
+    from app.services import link_actions as la
+
+    if direction not in DIRECTIONS:
+        raise ValueError("direction must be forward or back")
+    unknown = [a for a in actions if a not in la.ACTIONS]
+    if unknown:
+        raise ValueError(f"unknown link action: {', '.join(unknown)}")
+    agents_in, acts_in = _homes(link, direction)
+    old = list(getattr(link, f"{direction}_actions") or [])
+    new = la.normalise(actions)
+    added = [a for a in new if a not in old]
+    removed = [a for a in old if a not in new]
+    if added and not _owns(db, user_id, acts_in):
+        raise PermissionError(
+            f"only an owner of {acts_in} can turn on what agents of {agents_in} do there")
+    if removed and not (_owns(db, user_id, acts_in) or _owns(db, user_id, agents_in)):
+        raise PermissionError("only an owner of either project can turn actions off")
+    for a in added:
+        rule = _held_by_rule(db, link, direction, a)
+        if rule:
+            raise ValueError(f"{rule} holds {la.words(a)} off on this link")
+    if added or removed:
+        la.write_lists(link, **{direction: new})
+    return added, removed
+
+
+def list_touching(db: Session, project_id: str, user_id: str | None = None) -> list[dict]:
     """Links this project is an end of, including ones that were removed.
 
     `direction` is `out` when it is the source. `filing` is `open` or the gone
@@ -387,6 +474,8 @@ def list_touching(db: Session, project_id: str) -> list[dict]:
     for row in rows:
         item = as_dict(row)
         item["direction"] = "out" if row.from_project_id == project_id else "in"
+        if user_id is not None:
+            item["actions"] = action_state(db, row, user_id)
         out.append(item)
     return out
 

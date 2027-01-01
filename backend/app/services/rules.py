@@ -370,6 +370,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "(GRPH-2576).",
          "enforced", _src("app/security/authz.py", "require_write_membership"), "code",
          risk="standard"),
+    Rule("project_links.actions_owner_only", "plan",
+         "Only a signed-in owner changes what agents can do over a link",
+         "An owner of the project the agents act in turns any action on or off; an owner of "
+         "the agents' own project turns actions off only. Keys, agents and everyone else are "
+         "refused; an action an adopted link rule holds off cannot be turned on (GRPH-3666).",
+         "enforced", _src("app/routers/projects.py", "put_link_actions"), "code",
+         risk="standard"),
     Rule("project_links.reach", "plan",
          "A project link lets the linking side read and file, not build",
          "Through a live link, an agent holding the linking project may read the linked "
