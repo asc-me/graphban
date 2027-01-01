@@ -17,9 +17,14 @@ description, acceptance), touchpoints, and a check (a test command and the test 
 - **The template suite** (`gbfleet-template`) ships inside gbfleet, in
   `fleet/src/gbfleet/bench/template/suite.toml`. Its tasks run against a small fixture
   repository that gbfleet builds the same way every time, so running it needs none of your
-  code. It has build tasks and review tasks and covers the capability leaves A1, C2, F1 and F2:
+  code. It has build tasks and review tasks and covers the capability leaves A1, A2, A3, A4, A5, C1,
+  F1 and F2 (version 2 has 40 tasks: 30 build tasks, five for each of the six build skills, in the
+  three sizes, and 10 review tasks; the one-function stub tasks such as `slugify` and `clamp` are
+  gone from it, and results recorded on version 1 are still shown under that version):
   a build task claims only the skill it tests, one main capability and two at most, and the
-  loader refuses a build task that claims three. Every build task carries a size: S is one
+  loader refuses a build task that claims three. The build skills are a local fix (A1), a feature
+  across files (A2), a refactor that keeps behaviour (A3), a data migration (A4), a deletion (A5)
+  and a change with a test that can fail (C1). Every build task carries a size: S is one
   file, M is 2 to 4 files, L is 5 or more. `gbfleet bench list` prints its id, version and task count. It has
   its own version, which goes up whenever its manifest or fixture changes.
 - **The repo suite** is harvested from one project's own merged history (see below) and is
@@ -168,7 +173,7 @@ published, every task it scored must pass two checks:
   implementation that follows the brief's words literally. Each build task in the versioned
   suite manifest carries a hand-written literal implementation of its brief, and the validity
   check runs the held-out tests against it. This catches a task that rewards guessing a rule
-  the brief never stated. On 2026-12-17, `build-slugify` was red in 8 of 8 runs across three
+  the brief never stated. On 2026-12-17, `build-slugify` (a version 1 task, no longer in the suite) was red in 8 of 8 runs across three
   models for exactly that reason (GRPH-2643).
 
 A task that fails either check is listed as invalid, with the reason. Its outcomes are dropped
