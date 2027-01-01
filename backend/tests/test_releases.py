@@ -104,3 +104,61 @@ def test_only_a_writer_can_record(client, auth, proj, other_proj, db):
 def test_missing_fields_are_refused(client, auth, proj):
     assert _post(client, auth, proj, commit="  ").status_code == 422
     assert client.get(f"/api/projects/{proj}/releases/nope", headers=auth).status_code == 404
+
+
+def _merged_at(db, iid, when):
+    from datetime import datetime, timezone
+
+    from app.services import flow_stages
+
+    item = db.get(Item, iid)
+    at = datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone(timezone.utc)
+    note = flow_stages.forge_note("1", flow_stages.FORGE_MERGED, at, C)
+    item.evidence = [*item.evidence, {"kind": "note", "detail": note,
+                                      "url": "https://github.com/o/r/pull/1"}]
+    db.commit()
+
+
+def test_a_task_merged_before_the_first_record_is_never_unreleased(client, auth, proj, db):
+    old = _task(client, auth, proj, db, "old", commit=C)
+    _merged_at(db, old, "2025-12-01T00:00:00Z")
+    _post(client, auth, proj)  # first release published 2026-01-02
+    rows = client.get(f"/api/projects/{proj}/release-tasks", headers=auth).json()["tasks"]
+    assert rows[0]["state"] == "unknown"
+
+
+def test_a_task_merged_after_the_newest_record_is_still_unreleased(client, auth, proj, db):
+    new = _task(client, auth, proj, db, "new", commit=C)
+    _merged_at(db, new, "2026-02-01T00:00:00Z")
+    _post(client, auth, proj)
+    rows = client.get(f"/api/projects/{proj}/release-tasks", headers=auth).json()["tasks"]
+    assert rows[0]["state"] == "unreleased"
+
+
+def test_recording_the_same_backfill_twice_keeps_the_rows_and_commits(client, auth, proj, db):
+    """The same earlier-release record posted twice leaves one row and the same commits."""
+    first = _post(client, auth, proj, version="2026.0.9", tag="v2026.0.9", commit=A,
+                  published_at="2025-12-01T00:00:00Z", commits=[A])
+    second = _post(client, auth, proj, version="2026.1.1")
+    assert first.status_code == 201 and second.status_code == 201
+    again_first = _post(client, auth, proj, version="2026.0.9", tag="v2026.0.9", commit=A,
+                        published_at="2025-12-01T00:00:00Z", commits=[A])
+    again_second = _post(client, auth, proj, version="2026.1.1")
+    assert again_first.status_code == 200 and again_first.json()["created"] is False
+    assert again_second.status_code == 200 and again_second.json()["created"] is False
+    db.expire_all()
+    rows = {r.version: r for r in db.query(Release).filter(Release.project_id == proj).all()}
+    assert set(rows) == {"2026.0.9", "2026.1.1"}
+    assert rows["2026.0.9"].commits == [A]
+    assert rows["2026.1.1"].commits == [A, B]
+
+
+def test_a_task_in_two_ranges_is_credited_to_the_release_published_first(client, auth, proj, db):
+    t = _task(client, auth, proj, db, "both", commit=A)
+    # recorded later (as a backfill is) but published first
+    _post(client, auth, proj, version="2026.1.2", tag="t2", commit=C,
+          published_at="2026-01-03T00:00:00Z", commits=[A, C])
+    _post(client, auth, proj, version="2026.1.1", commits=[A, B])
+    rows = {r["id"]: r for r in client.get(f"/api/projects/{proj}/release-tasks",
+                                           headers=auth).json()["tasks"]}
+    assert rows[t]["first_release"] == "2026.1.1"

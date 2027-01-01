@@ -13,10 +13,15 @@ Card flags (GRPH-2346): drop the `blocked` flag, the `follow_up_of` flag or the
 `waiting_on` flag in `roadmap._flags` and its test below fails; drop the item, person or
 decision naming in `_waits_on` and the Blocked test fails; drop the `dep.prd_id == prd.id`
 skip and the same-PRD dependency test fails.
+
+Delivery before the first record (GRPH-3715): replace
+`if rel is None and releases_svc.predates_records(...)` in `roadmap._delivery` with
+`if False:` and `test_a_card_never_calls_a_pre_record_merge_unreleased` plus
+`test_a_card_still_calls_a_post_release_merge_unreleased` fail.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -328,14 +333,14 @@ SHA_A, SHA_B = "a" * 40, "b" * 40
 PR_URL = "https://github.com/acme/app/pull/77"
 
 
-def _merged(db, pid, num, sha, kind="feature", url=PR_URL, severity=""):
+def _merged(db, pid, num, sha, kind="feature", url=PR_URL, severity="", when=None):
     """A done item whose pull request GitHub says merged, with the merge commit it named."""
     from datetime import datetime, timezone
 
     from app.services import flow_stages
 
-    note = flow_stages.forge_note("77", flow_stages.FORGE_MERGED,
-                                  datetime(2026, 12, 1, tzinfo=timezone.utc), sha)
+    at = when or datetime(2026, 12, 1, tzinfo=timezone.utc)
+    note = flow_stages.forge_note("77", flow_stages.FORGE_MERGED, at, sha)
     db.add(Item(id=f"CORE-{num}", project_id=PROJ, number=num, title=f"merged {num}",
                 status="done", prd_id=pid, kind=kind, github_url=url, severity=severity,
                 evidence=[{"kind": "note", "detail": note, "url": url}]))
@@ -346,7 +351,8 @@ def _release(db, version, commits, project=PROJ):
     from app.services import releases
 
     releases.record_release(db, project, version=version, tag=f"v{version}", commit=commits[0],
-                            published_at=utcnow(), commits=commits)
+                            published_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+                            commits=commits)
     db.commit()
 
 
@@ -377,6 +383,43 @@ def test_released_counts_follow_recorded_releases(client, auth, db):
     assert by[str(base + 5)]["type"] == "fix"
     assert by[str(base + 6)]["state"] == "unreleased"
     assert by[str(base + 5)]["number"] == "77"
+
+
+def _clear_releases(db):
+    from app.models import Release
+
+    db.query(Release).filter(Release.project_id == PROJ).delete()
+    db.commit()
+
+
+def test_a_card_never_calls_a_pre_record_merge_unreleased(client, auth, db):
+    """A merge older than the first recorded release is `unknown` on the card, not unreleased."""
+    _clear_releases(db)
+    pid = _prd(db, items=["backlog"])
+    num = _n[0] * 10 + 5
+    _merged(db, pid, num, SHA_B, when=datetime(2026, 10, 1, tzinfo=timezone.utc))
+    _release(db, "2026.12.1", [SHA_A])  # published 2026-11-01; SHA_B is in no range
+    d = _card(_lanes(client, auth), pid)["delivery"]
+    [pr] = [p for p in d["pull_requests"] if p["title"] == f"merged {num}"]
+    assert pr["state"] == "unknown"
+    assert pr["state"] != "unreleased"
+
+
+def test_a_card_still_calls_a_post_release_merge_unreleased(client, auth, db):
+    """A merge after the newest recorded release stays `unreleased` on the card.
+
+    The same card also holds a pre-record merge, so skipping the `_delivery` predates
+    check (`if False:`) fails this test: that older merge would read `unreleased`."""
+    _clear_releases(db)
+    pid = _prd(db, items=["backlog"])
+    old, new = _n[0] * 10 + 5, _n[0] * 10 + 6
+    _merged(db, pid, old, SHA_A, when=datetime(2026, 10, 1, tzinfo=timezone.utc))
+    _merged(db, pid, new, SHA_B, when=datetime(2026, 12, 15, tzinfo=timezone.utc))
+    _release(db, "2026.12.1", ["c" * 40])  # published 2026-11-01; neither sha is in range
+    d = _card(_lanes(client, auth), pid)["delivery"]
+    by = {p["title"]: p for p in d["pull_requests"]}
+    assert by[f"merged {new}"]["state"] == "unreleased"
+    assert by[f"merged {old}"]["state"] == "unknown"
 
 
 def test_public_reply_has_no_pr_link_or_number_when_visibility_unknown(client, auth, db):

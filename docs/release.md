@@ -28,6 +28,21 @@ prebuilt `web/dist`, maybe a `.env`, no `GIT_SHA`. Native Install fetches
 `graphban-<tag>.tar.gz`. A Release with only the zip looks published and
 cannot be applied. That was `2026.09.1`.
 
+### Record earlier releases
+
+A release record holds the commits since the tag before it, so work that shipped before the
+first recorded release is in no record and the roadmap says its release is not known. From a
+checkout with the tags (`git fetch --tags`), with the agent key and project set as for
+`record`, run once:
+
+```bash
+python3 scripts/graphban_release.py record-earlier
+```
+
+It records every box, fleet and CLI tag, oldest first, each published when its commit was
+made, so a task in two ranges is credited to the release published first. Running it again
+changes nothing: the server keeps a version it already has.
+
 Fleet (`fleet/pyproject.toml`) stays `0.1.0` until that distribution has its
 own cut. Do not stamp it here.
 

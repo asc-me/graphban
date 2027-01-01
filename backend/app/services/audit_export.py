@@ -193,6 +193,37 @@ def merge_time(db: Session, item: Item) -> tuple[datetime | None, str]:
     return None, ""
 
 
+def merge_times(db: Session, items: list[Item]) -> dict[str, datetime | None]:
+    """`{item.id: when}` for every item, same rule as `merge_time`, one FlowStage query.
+
+    Forge notes need no query. Items whose merge landed without a forge note share one
+    `waiting_to_merge` read, so a board of thousands does not issue a query per task."""
+    out: dict[str, datetime | None] = {}
+    need_stage: list[str] = []
+    for item in items:
+        seen = flow_stages.forge_outcome(item)
+        if seen is not None and seen[0] == flow_stages.FORGE_MERGED:
+            out[item.id] = seen[1]
+        elif fleet_svc.merge_landed(item):
+            need_stage.append(item.id)
+            out[item.id] = None
+        else:
+            out[item.id] = None
+    if not need_stage:
+        return out
+    rows = db.scalars(
+        select(FlowStage).where(FlowStage.item_id.in_(need_stage),
+                                FlowStage.stage == flow_stages.WAITING_TO_MERGE,
+                                FlowStage.ended_at.is_not(None))
+        .order_by(FlowStage.ended_at.desc(), FlowStage.id.desc())).all()
+    seen_ids: set[str] = set()
+    for row in rows:
+        if row.item_id not in seen_ids:
+            out[row.item_id] = _aware(row.ended_at)
+            seen_ids.add(row.item_id)
+    return out
+
+
 # ---- one row -----------------------------------------------------------------------------
 
 def _actor(db: Session, agent_id: str | None, role: str, project_id: str | None = None) -> tuple[str | dict, str | dict]:

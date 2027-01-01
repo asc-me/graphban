@@ -2995,3 +2995,31 @@ def test_main_always_wires_the_full_pass_check(monkeypatch):
     assert seen["full_pass"] is rel.check_full_pass
     assert seen["prior_passes"] == {"CLI tests": "abc"}
     assert (seen["override_by"], seen["override_reason"]) == ("a", "r")
+
+
+def test_record_earlier_records_every_tag_oldest_first_and_reruns_the_same(tmp_path, capsys):
+    repo = _record_repo(tmp_path)
+    a = _record_commit(repo, "a")
+    _git(repo, "tag", "2026.12.1")
+    b = _record_commit(repo, "b")
+    _git(repo, "tag", "2026.12.2")
+    seen = []
+
+    def record(version, sha, commits, *, published_at):
+        seen.append((version, list(commits)))
+        return None
+
+    assert rel.cmd_record_earlier(repo, record=record) == 0
+    first = list(seen)
+    assert [v for v, _ in first] == ["2026.12.1", "2026.12.2"]
+    assert first[0][1] == [a] and first[1][1] == [b]
+    seen.clear()
+    assert rel.cmd_record_earlier(repo, record=record) == 0
+    assert seen == first  # same calls; the server keeps what it has
+
+
+def test_record_earlier_fails_when_a_record_fails(tmp_path, capsys):
+    repo = _record_repo(tmp_path)
+    _record_commit(repo, "a")
+    _git(repo, "tag", "2026.12.1")
+    assert rel.cmd_record_earlier(repo, record=lambda *a, **k: "down") == 1

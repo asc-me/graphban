@@ -42,7 +42,9 @@ band shows the milestone phases when any exist, each with a title, a tag, and a 
 A PRD card shows `N tasks, D done, R released, latest in <release>`, from the releases
 recorded with the release call. Open the card to list its merged pull requests with their type
 and the release each went out in, or "merged, not released"; a task whose merge commit is not
-known says so. A project with no recorded release shows merged pull requests with their type
+known says so, and so does one that merged before the first recorded release was published:
+it is in no recorded range, so its release is not known, never "merged, not released". Record
+the earlier releases with `python3 scripts/graphban_release.py record-earlier`. A project with no recorded release shows merged pull requests with their type
 and says nothing about releases — no release count, and no "merged, not released". The counts
 and lists come in the board's one reply. Shipped still depends only on closing the PRD.
 
