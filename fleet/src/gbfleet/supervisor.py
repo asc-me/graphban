@@ -3540,7 +3540,7 @@ def _wait_for_ci(client: Graphban, child: Child, item_id: str, head: str, *,
     return True
 
 
-def _kept_for_own_ci(client: Graphban, child: Child) -> set[str]:
+def _kept_for_own_ci(client: Graphban, child: Child, items: list[str] | None = None) -> set[str]:
     """Held items whose evidence says the builder is waiting on its own push.
 
     No evidence, an unreadable row, or a verdict at the new head: empty, and the
@@ -3549,7 +3549,7 @@ def _kept_for_own_ci(client: Graphban, child: Child) -> set[str]:
     if "get_item_details" not in client.allowed:
         return set()
     kept: set[str] = set()
-    for item_id in child.held_items:
+    for item_id in (child.held_items if items is None else items):
         try:
             got = client.call("get_item_details", id=item_id)
         except (ToolFailed, NotPermitted, ServerUnreachable):
@@ -3557,6 +3557,79 @@ def _kept_for_own_ci(client: Graphban, child: Child) -> set[str]:
         if awaiting_own_ci(got):
             kept.add(item_id)
     return kept
+
+
+def _ensure_pr_for_ci_wait(wave: Wave, client: Graphban | None, repo: Path,
+                           branch: str, item_id: str, head: str, *,
+                           child: Child | None = None) -> None:
+    """An exited child's item waits on CI, so a PR must carry its head (GRPH-3722).
+
+    CI runs only on a pull request. `_propose_on_push` normally opens the draft while the
+    child runs; when a batch mate's push was missed (or the child exited before a tick saw
+    it), a later item was kept waiting on a head no PR carried and could never move to
+    review. `propose_branch` opens the draft or reports the PR already there; when it
+    cannot open one, one line names the item and why so the wait is never silent.
+
+    The branch is measured against that item's own declaration before the draft is opened
+    (GRPH-949). `_reap_exited` calls `_exit_to_review` before `_measure`, and
+    `propose_branch` refuses only a finding already recorded on `wave.undeclared`. The
+    review gate reads items in `review`; this item is still `in_progress`, so the
+    measurement happens here. A file outside the declaration is logged as the refusal
+    `_refuse_proposal` names, on one line that also names the item. An unreadable diff
+    withholds the draft, and the line says the touchpoints were not measured.
+
+    A host whose measured capabilities do not include ``gh`` does not open the draft
+    (GRPH-2599). The same gate `_propose_on_push` and `_publish` already apply: the
+    pull request is handed to the next host of this record that declares ``gh``, and
+    one line names the item and that reason. Measuring and proposing here would call
+    the forge on a push-only host.
+    """
+    got = wave.proposed.get(branch)
+    if got is not None and got.url:
+        return
+    # GRPH-2599. The call. A measured list without `gh` still waits on CI.
+    # Opening the PR is the next host of this record that declares `gh`.
+    if not propose_mod.opens_prs(wave.capabilities):
+        wave.pr_handoff[branch] = propose_mod.NO_GH_HANDOFF
+        wave.failures.append(
+            f"{item_id}: waiting for CI at {head[:12]} with no PR for {branch}; "
+            f"{propose_mod.NO_GH_HANDOFF}")
+        return
+    if child is not None and _undeclared_before_push_propose(
+            wave, child, repo, client, branch=branch, items=[item_id]):
+        # Unreadable: `_undeclared_before_push_propose` withholds and records nothing
+        # on `wave.undeclared`. `propose_branch` would then open the draft.
+        if not (wave.undeclared.get(branch) or []):
+            # `_undeclared_before_push_propose` already noted the branch. This wait is
+            # about one item, so that note is replaced by the line that names it.
+            prefix = f"{branch}: touchpoints not measured"
+            wave.failures = [line for line in wave.failures if not line.startswith(prefix)]
+            wave.failures.append(
+                f"{item_id}: waiting for CI at {head[:12]} with no PR for {branch}; "
+                "not opened (touchpoints not measured)")
+            return
+    before = len(wave.failures)
+    try:
+        propose_branch(wave, repo, branch, [item_id], client=client)
+    except Exception as exc:  # noqa: BLE001 — a failed proposal is reported, never fatal
+        wave.failures.append(
+            f"{item_id}: waiting for CI at {head[:12]} with no PR for {branch}; "
+            f"could not open one ({exc})")
+        return
+    got = wave.proposed.get(branch)
+    if got is not None and got.url:
+        return
+    reason = (got.reason if got is not None else "") or "gh opened no PR"
+    # `_open_pr` appends "<branch>: <reason>" and a touchpoint refusal appends
+    # "<branch>: not proposed — <reason>". Replace either with the line that names the
+    # item waiting on the head, so this is one line and says which item is stuck.
+    generic = f"{branch}: {reason}"
+    named = f"{branch}: not proposed — {reason}"
+    wave.failures[before:] = [
+        line for line in wave.failures[before:] if line not in (generic, named)]
+    wave.failures.append(
+        f"{item_id}: waiting for CI at {head[:12]} with no PR for {branch}; "
+        f"could not open one ({reason})")
 
 
 def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
@@ -3568,59 +3641,79 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
     green CI run on the pushed head (it carries the Postgres shards) is the receipt instead.
     Returns the items moved or kept in progress while the ledger awaits CI. GitHub checks
     can be green before the ledger receives suite_green (GRPH-3581). Never fatal.
+
+    A batch child's later items are built on branches of their own (GRPH-2644): each item
+    is judged by the commits and CI of the branch it was built on, never the first item's.
     """
     moved: set[str] = set()
+    kept_all: set[str] = set()
     if not client or not child.held_items or not child.agent_id:
         return moved
     if "update_item" not in client.allowed:
         return moved
+    repo = tree.repo
     try:
-        repo = tree.repo
-        if not wt_mod.commits_beyond_base(repo, child.branch, child.base):
-            return moved
-        head = _branch_head(repo, child.branch)
-        if not head:
-            return moved
-        state, at, _ = propose_mod.ci_rollup(repo, child.branch)
-    except Exception as exc:  # noqa: BLE001 — unreadable CI is "not green", never fatal
-        _note_once(wave, f"{child.branch}: CI state unreadable ({exc})")
-        return moved
-    if state != "green" or at != head:
-        # The call. Returning empty here releases a builder that is waiting on CI
-        # for the head it just pushed, and the drain starts another child.
-        kept = _kept_for_own_ci(client, child)
-        # GRPH-3581. A salvaged tree is unfinished work and is rebuilt, not waited on.
-        for item_id in child.held_items:
-            if (not salvaged and _lease_holder(client, item_id) == child.agent_id
-                    and not block_unfinished(client, repo, child.branch, item_id)
-                    and _wait_for_ci(client, child, item_id, head,
-                                     pending=state == "pending" and at == head)):
-                kept.add(item_id)
-        return kept
+        own = _batch_mate_branches(child, repo)
+    except Exception as exc:  # noqa: BLE001 — unreadable refs fall back to the child's branch
+        _note_once(wave, f"{child.branch}: batch branches unreadable ({exc})")
+        own = {}
+    groups: dict[str, list[str]] = {}
     for item_id in child.held_items:
-        if _lease_holder(client, item_id) != child.agent_id:
-            continue
-        unfinished = block_unfinished(client, repo, child.branch, item_id)
-        if unfinished:
-            # GRPH-2839. Green CI on a half-reworked block is not a finished block: released,
-            # so the next parent carries on with the pieces that are left.
-            observe.emit("block_unfinished", item=item_id, branch=child.branch,
-                         detail=unfinished)
-            continue
+        branch = own.get(item_id, child.branch)
+        groups.setdefault(branch, []).append(item_id)
+    for branch, branch_items in groups.items():
         try:
-            client.call("update_item", id=item_id, status="review", agent_id=child.agent_id,
-                        evidence=[{"kind": "note", "detail":
-                                   f"gbfleet: child exited with {child.branch} committed, "
-                                   f"pushed and CI green at {head[:12]}; moved to review"}])
-            moved.add(item_id)
-        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
-            if (not salvaged and isinstance(exc, ToolFailed)
-                    and "build.engine_evidence" in str(exc) and "waiting for CI" in str(exc)
-                    and _wait_for_ci(client, child, item_id, head)):
-                moved.add(item_id)
+            if not wt_mod.commits_beyond_base(repo, branch, child.base):
                 continue
-            wave.failures.append(f"{child.branch}: move {item_id} to review failed ({exc})")
-    return moved
+            head = _branch_head(repo, branch)
+            if not head:
+                continue
+            state, at, _ = propose_mod.ci_rollup(repo, branch)
+        except Exception as exc:  # noqa: BLE001 — unreadable CI is "not green", never fatal
+            _note_once(wave, f"{branch}: CI state unreadable ({exc})")
+            continue
+        if state != "green" or at != head:
+            # The call. Returning empty here releases a builder that is waiting on CI
+            # for the head it just pushed, and the drain starts another child.
+            kept = _kept_for_own_ci(client, child, items=branch_items)
+            # GRPH-3581. A salvaged tree is unfinished work and is rebuilt, not waited on.
+            for item_id in branch_items:
+                if (not salvaged and _lease_holder(client, item_id) == child.agent_id
+                        and not block_unfinished(client, repo, branch, item_id)
+                        and _wait_for_ci(client, child, item_id, head,
+                                         pending=state == "pending" and at == head)):
+                    kept.add(item_id)
+            for item_id in kept:
+                _ensure_pr_for_ci_wait(
+                    wave, client, repo, branch, item_id, head, child=child)
+            kept_all.update(kept)
+            continue
+        for item_id in branch_items:
+            if _lease_holder(client, item_id) != child.agent_id:
+                continue
+            unfinished = block_unfinished(client, repo, branch, item_id)
+            if unfinished:
+                # GRPH-2839. Green CI on a half-reworked block is not a finished block: released,
+                # so the next parent carries on with the pieces that are left.
+                observe.emit("block_unfinished", item=item_id, branch=branch,
+                             detail=unfinished)
+                continue
+            try:
+                client.call("update_item", id=item_id, status="review", agent_id=child.agent_id,
+                            evidence=[{"kind": "note", "detail":
+                                       f"gbfleet: child exited with {branch} committed, "
+                                       f"pushed and CI green at {head[:12]}; moved to review"}])
+                moved.add(item_id)
+            except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+                if (not salvaged and isinstance(exc, ToolFailed)
+                        and "build.engine_evidence" in str(exc) and "waiting for CI" in str(exc)
+                        and _wait_for_ci(client, child, item_id, head)):
+                    _ensure_pr_for_ci_wait(
+                        wave, client, repo, branch, item_id, head, child=child)
+                    moved.add(item_id)
+                    continue
+                wave.failures.append(f"{branch}: move {item_id} to review failed ({exc})")
+    return moved | kept_all
 
 
 def _lease_holder(client: Graphban, item_id: str) -> str | None:
@@ -4915,6 +5008,11 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
     Cheap by construction: the remote is not asked until a running child has a commit beyond
     its base that has not been push-proposed, and then at most once per revision per
     `PUSH_PROPOSE_RECHECK_SECONDS`. The ledger is asked only for children whose push landed.
+
+    Each batch item is proposed on the branch it was built on (GRPH-3722). The child's own
+    branch is the first item's; a later item is on `_batch_mate_branches` and used to be
+    skipped here because only `child.branch` was read, so its head never got a PR and CI
+    never ran for it.
     """
     pending = [c for c in children
                if c.running and c.base and c.branch and c.worktree is not None]
@@ -4924,28 +5022,38 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
     for child in pending:
         try:
             repo = _repo_of(child)
-            if not wt_mod.commits_beyond_base(repo, child.branch, child.base):
-                continue
-            head = _branch_head(repo, child.branch)
+            own = _batch_mate_branches(child, repo)
         except Exception as exc:  # noqa: BLE001 — reported, never fatal to the watch loop
             _note_once(wave, f"{child.branch}: could not resolve its tree ({exc})")
             continue
-        if not head or wave.proposed_on_push.get(child.branch) == head:
-            continue
-        asked = wave.push_propose_asked.get(child.branch)
-        if (asked and asked[0] == head
-                and time.monotonic() - asked[1] < PUSH_PROPOSE_RECHECK_SECONDS):
-            continue
-        try:
-            remote = wt_mod.remote_name(repo, child.branch)
-        except Exception:  # noqa: BLE001  # nosec B112 — an unread remote is not a push
-            continue
-        wave.push_propose_asked[child.branch] = (head, time.monotonic())
-        if not remote.known or not remote.exists:
-            continue  # committed but not pushed yet; ask again after the interval
-        if not propose_mod.same_commit(remote.sha, head):
-            continue  # the remote carries a different head; not this child's push to propose
-        landed.append((child, repo, head))
+        branches = [child.branch]
+        for branch in own.values():
+            if branch and branch not in branches:
+                branches.append(branch)
+        for branch in branches:
+            try:
+                if not wt_mod.commits_beyond_base(repo, branch, child.base):
+                    continue
+                head = _branch_head(repo, branch)
+            except Exception as exc:  # noqa: BLE001 — reported, never fatal to the watch loop
+                _note_once(wave, f"{branch}: could not resolve its tree ({exc})")
+                continue
+            if not head or wave.proposed_on_push.get(branch) == head:
+                continue
+            asked = wave.push_propose_asked.get(branch)
+            if (asked and asked[0] == head
+                    and time.monotonic() - asked[1] < PUSH_PROPOSE_RECHECK_SECONDS):
+                continue
+            try:
+                remote = wt_mod.remote_name(repo, branch)
+            except Exception:  # noqa: BLE001  # nosec B112 — an unread remote is not a push
+                continue
+            wave.push_propose_asked[branch] = (head, time.monotonic())
+            if not remote.known or not remote.exists:
+                continue  # committed but not pushed yet; ask again after the interval
+            if not propose_mod.same_commit(remote.sha, head):
+                continue  # the remote carries a different head; not this child's push to propose
+            landed.append((child, repo, branch, head, own))
     if not landed:
         return
     in_progress = _ids_with_status(client, "in_progress")
@@ -4953,38 +5061,57 @@ def _propose_on_push(wave: Wave, children: Sequence[Child], client: Graphban | N
         # A client that cannot read items cannot tell a held claim from a handed-over one.
         # The reap still proposes; nothing here reads an unread board as an empty one.
         return
-    for child, repo, head in landed:
-        items = [i for i in (child.held_items or []) if i and i in in_progress]
+    for child, repo, branch, head, own in landed:
+        items = _push_propose_items(child, branch, own, in_progress)
         if not items:
             continue
         if not propose_mod.opens_prs(wave.capabilities):
-            wave.pr_handoff[child.branch] = propose_mod.NO_GH_HANDOFF
+            wave.pr_handoff[branch] = propose_mod.NO_GH_HANDOFF
             continue
-        if _undeclared_before_push_propose(wave, child, repo, client):
+        if _undeclared_before_push_propose(wave, child, repo, client,
+                                           branch=branch, items=items):
             # The child is still building and may still declare. Opening the draft now
             # would hand CI a branch the reap gate would have withheld (GRPH-949).
             continue
-        if any(block_unfinished(client, repo, child.branch, i) for i in items):
+        if any(block_unfinished(client, repo, branch, i) for i in items):
             # GRPH-2839. A block gets its PR when every piece is done, not at its first push.
             # Asked again after the recheck interval; the reap says it out loud.
             continue
-        if _behind_before_push_propose(wave, child, repo, client):
+        if _behind_before_push_propose(wave, child, repo, client, branch=branch):
             # An earlier attempt was refused for being behind, and this head is not clear of
             # it yet. Its child holds the claim and is resolving it: a send-back now would
             # take that claim away. The reap classifies the branch again and says so.
             continue
-        base = proposal_base(child.branch, base_branch)
-        propose_branch(wave, repo, child.branch, items, client=client, base_override=base)
-        got = wave.proposed.get(child.branch)
+        base = proposal_base(branch, base_branch)
+        propose_branch(wave, repo, branch, items, client=client, base_override=base)
+        got = wave.proposed.get(branch)
         if got is not None and got.url:
-            first = wave.proposed_on_push.get(child.branch) != head
-            wave.proposed_on_push[child.branch] = head
+            first = wave.proposed_on_push.get(branch) != head
+            wave.proposed_on_push[branch] = head
             if first:
-                _note_push_ci_wait(wave, client, items, child.branch, head)
+                _note_push_ci_wait(wave, client, items, branch, head)
+
+
+def _push_propose_items(child: Child, branch: str, own: dict[str, str],
+                        in_progress: set[str]) -> list[str]:
+    """The in-progress items that belong on `branch` for push-proposal (GRPH-3722).
+
+    The child's branch is the first item's: batch mates are kept out of it (GRPH-2644).
+    A mate's branch carries that mate alone. A batch child's roster reading can name only
+    the seat it matched, so the batch item list is an operand too: otherwise the item whose
+    branch was pushed is invisible when its seat is not the one the roster lists.
+    """
+    held = [str(i) for i in (child.held_items or []) if i]
+    if branch == child.branch:
+        batch_items = [str(i) for i, _ in tuple(getattr(child, "batch", None) or ()) if i]
+        candidates = list(dict.fromkeys([*batch_items, *held]))
+        mates = set(own)
+        return [i for i in candidates if i in in_progress and i not in mates]
+    return [i for i, b in own.items() if b == branch and i in in_progress]
 
 
 def _behind_before_push_propose(wave: Wave, child: Child, repo: Path,
-                                client: Graphban | None) -> bool:
+                                client: Graphban | None, *, branch: str = "") -> bool:
     """Whether an earlier attempt's behind finding still holds a running child's push (GRPH-2839).
 
     A resumed branch is on the remote the moment its child starts, so the push-propose runs
@@ -4994,7 +5121,7 @@ def _behind_before_push_propose(wave: Wave, child: Child, repo: Path,
     made itself clears it. A branch that needs the trunk merged in waits for the reap, since
     the child is still writing this tree.
     """
-    branch = child.branch
+    branch = branch or child.branch
     if branch not in wave.stale:
         return False
     tree = Worktree(path=child.worktree, branch=branch, repo=repo, base=child.base)
@@ -5003,24 +5130,42 @@ def _behind_before_push_propose(wave: Wave, child: Child, repo: Path,
 
 
 def _undeclared_before_push_propose(wave: Wave, child: Child, repo: Path,
-                                    client: Graphban | None) -> bool:
+                                    client: Graphban | None, *, branch: str = "",
+                                    items: list[str] | None = None) -> bool:
     """Whether a running child's pushed branch changed a file nobody declared (GRPH-2758).
 
     Measured here, against the declaration as it stands now, because `propose_branch`
     only refuses undeclared files that a prior measurement recorded. Opening the draft
     without that measurement would start CI on a branch the reap gate exists to withhold.
     A live worktree is not merged with the trunk here: the child is still writing it.
+
+    A batch mate's branch is measured and compared with that item's declaration alone
+    (GRPH-3722), exactly as `_gate_batch_mates` does for the running gate.
     """
-    tree = Worktree(path=child.worktree, branch=child.branch, repo=repo, base=child.base)
+    branch = branch or child.branch
+    tree = Worktree(path=child.worktree, branch=branch, repo=repo, base=child.base)
     try:
         measured = _measure(wave, tree)
     except (ValueError, OSError) as exc:
-        _note_once(wave, f"{child.branch}: touchpoints not measured before push-propose ({exc})")
+        _note_once(wave, f"{branch}: touchpoints not measured before push-propose ({exc})")
         return True  # unread is not a clean declaration
-    wave.touched[child.branch] = tp_mod.including_stream(
-        child.adapter, measured, child.stdout_text())
-    _note_touchpoints(wave, child, client)
-    missing = wave.undeclared.get(child.branch) or []
+    if branch == child.branch:
+        wave.touched[branch] = tp_mod.including_stream(
+            child.adapter, measured, child.stdout_text())
+        _note_touchpoints(wave, child, client)
+        missing = wave.undeclared.get(branch) or []
+    else:
+        wave.touched[branch] = measured
+        wave.undeclared.pop(branch, None)
+        declared: list[str] = []
+        for item_id in (items or []):
+            now, why = _declared_now(client, item_id)
+            if now is None:
+                wave.declared_unread[branch] = f"{item_id}: {why}"
+                now = list(wave.declared.get(item_id) or [])
+            declared += now
+        missing = (_undeclared_on(wave, client, child, branch, measured, declared, items or [])
+                   if declared else [])
     if not missing:
         return False
     return _undeclared_mode(client) != "warn"
