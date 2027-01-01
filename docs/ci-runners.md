@@ -310,6 +310,9 @@ python3 scripts/fleet_shadow.py --replay --records items.json \
   `search_items` tool with `fields=full`. Each item's evidence holds the failed `suite_green`
   receipts of its heads. A receipt names at most five tests, so the replay reads the job logs
   of that run where GitHub still has them, and marks the head incomplete where it does not.
+  A receipt with no `recorded_at` is dated by the commit date of its head in the checkout.
+  Where neither date is known the receipt is not a head and is counted as `undated`. The
+  output and summary give the first and last date of the heads counted.
 - `--github-repo` adds every failed `CI` run since that date in which a backend test job
   failed. It lists the runs day by day. A failed run whose backend jobs passed is counted
   and is not a head.

@@ -44,7 +44,7 @@ vi.mock("@/lib/api", () => ({
 }));
 vi.mock("@/lib/publicApi", () => ({ publicApi: { uploadAttachment: vi.fn() } }));
 
-const { PrdEditorView } = await import("@/features/prds/PrdEditorView");
+const { PrdView } = await import("@/features/prds/PrdView");
 const { PreambleReaderView, SetConstraintsReaderView } = await import("@/features/prds/SpecReaderView");
 
 // GRPH-3168: mermaid's first import, and its first flowchart draw (which loads the diagram and
@@ -103,7 +103,7 @@ function show(path: string) {
             <Route path="/prds" element={<div>specs list</div>} />
             <Route path="/prds/preamble" element={<PreambleReaderView />} />
             <Route path="/prds/constraints/:setId" element={<SetConstraintsReaderView />} />
-            <Route path="/prds/:id" element={<PrdEditorView />} />
+            <Route path="/prds/:id" element={<PrdView />} />
           </Routes>
         </ProjectProvider>
       </MemoryRouter>
@@ -140,7 +140,7 @@ describe("PRD document", () => {
     mocks.prd.mockResolvedValue(prd("approved"));
     mocks.specPrd.mockResolvedValue(facts("approved", true));
     mocks.updatePrd.mockResolvedValue(prd("draft"));
-    show("/prds/GRPH-P9");
+    show("/prds/GRPH-P9?view=edit");
     const chip = await screen.findByTestId("hash-baseline");
     expect(chip).toHaveTextContent("baseline");
     expect(within(chip).getByText("baseline").className).toContain("text-st-done");

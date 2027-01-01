@@ -45,6 +45,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
   api: {
+    myMemberships: vi.fn(async () => [{ project_id: "core", project_name: "Core", accent: "", role: "member", access: "write" }]),
     projects: vi.fn(async () => [{ id: "core", name: "Core", tag: "GRPH" }]),
     platform: vi.fn(async () => ({ effective_chat_provider: "anthropic" })),
     prd: mocks.prd,
@@ -63,7 +64,7 @@ vi.mock("@/lib/publicApi", () => ({
   publicApi: { uploadAttachment: vi.fn() },
 }));
 
-const { PrdEditorView } = await import("@/features/prds/PrdEditorView");
+const { PrdView } = await import("@/features/prds/PrdView");
 
 /** The S4 names plus Requests (GRPH-1150), in the order the spec lists them. */
 const TAB_IDS = ["preview", "requests", "assistant", "grill", "coverage", "acceptance", "history"];
@@ -120,10 +121,10 @@ async function show() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={["/prds/GRPH-P47"]}>
+      <MemoryRouter initialEntries={["/prds/GRPH-P47?view=edit"]}>
         <ProjectProvider>
           <Routes>
-            <Route path="/prds/:id" element={<PrdEditorView />} />
+            <Route path="/prds/:id" element={<PrdView />} />
           </Routes>
         </ProjectProvider>
       </MemoryRouter>
