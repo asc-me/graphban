@@ -23,7 +23,8 @@ const HASH = `sha256:${"ab".repeat(32)}`;
 const PRD = {
   id: "CP-P1",
   title: "Public feedback form with a title long enough to need its own line",
-  status: "draft",
+  // `?approved=1` on the harness address: the chips and the items panel (GRPH-3684).
+  status: new URLSearchParams(location.search).has("approved") ? "approved" : "draft",
   version: "v1.0",
   linked: [],
   project_id: PROJECT.id,
@@ -50,6 +51,22 @@ function answer(path: string): unknown {
   if (path === `/api/prds/${PRD.id}`) return PRD;
   if (path === `/api/specs/prds/${PRD.id}`) {
     return { prd_id: PRD.id, status: PRD.status, version: PRD.version, content_hash: HASH, baseline_hash: null, baseline_version: null, design_set: null, specs: [] };
+  }
+  if (path === `/api/prds/${PRD.id}/coverage`) {
+    return {
+      prd_id: PRD.id, title: PRD.title, status: PRD.status, shaped: true,
+      sections: [
+        { section: "Problem", implementable: false, item_count: 0, done: 0, resolved: 0, item_ids: [] },
+        { section: "Section 1", implementable: true, item_count: 2, done: 1, resolved: 0, item_ids: ["CP-1", "CP-2"] },
+        { section: "Section 2", implementable: true, item_count: 0, done: 0, resolved: 0, item_ids: [] },
+      ],
+    };
+  }
+  if (path === "/api/items") {
+    return [
+      { id: "CP-1", title: "Build the form", status: "done", project_id: PROJECT.id, tags: [], touchpoints: [] },
+      { id: "CP-2", title: "Send the mail", status: "next", project_id: PROJECT.id, tags: [], touchpoints: [] },
+    ];
   }
   if (path === "/api/platform") return { effective_chat_provider: "anthropic" };
   if (path.startsWith("/api/events")) return { results: [], total: 0, limit: 50, offset: 0, has_more: false };
