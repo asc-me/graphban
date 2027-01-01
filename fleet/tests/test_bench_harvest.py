@@ -426,3 +426,125 @@ def test_adopt_refuses_three_label_candidate_unless_capability_given(repo, monke
         assert ("too_many_capabilities" in out) == (cap is None)
         if cap:
             assert fake.sent[0]["capabilities"] == ["B5"]
+
+
+# --- review tasks from send-backs (GRPH-3704) ---------------------------------------------------
+
+
+def _commit(repo: Path, files: dict[str, str], msg: str) -> str:
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", msg)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def _sendback_repo(tmp_path):
+    from gbfleet.bench import review as R
+
+    r = tmp_path / "sb"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    base = _commit(r, {"README": "x"}, "base")
+    git(r, "checkout", "-q", "-b", "work")
+    bad = _commit(r, {"mod.py": "def ok():\n    return False\n"}, "add mod GRPH-1")
+    fixed = _commit(r, {"mod.py": "def ok():\n    return True\n",
+                        "tests/test_mod.py": "import mod\n\n\ndef test_it():\n    assert mod.ok()\n"},
+                    "fix mod with a test")
+    untested = _commit(r, {"other.py": "y = 2\n"}, "fix without a test")
+    green = _commit(r, {"tests/test_green.py": "def test_g():\n    assert True\n"}, "test already green")
+    return R, r, base, bad, fixed, untested, green
+
+
+def test_sendback_pair_kept_only_when_red_then_green_and_dropped_with_reason(tmp_path):
+    R, r, base, bad, fixed, untested, green = _sendback_repo(tmp_path)
+    pairs = [
+        {"sent_back": bad, "signed_off": fixed, "item": "GRPH-1"},
+        {"sent_back": fixed, "signed_off": untested},
+        {"sent_back": untested, "signed_off": green},
+        {"sent_back": "deadbeef", "signed_off": fixed},
+        {"sent_back": fixed, "signed_off": bad},
+    ]
+    tasks, dropped = R.harvest_sendbacks(r, pairs, commands=CMDS)
+    assert [(t["expect"], t["ref"]) for t in tasks] == [("bounce", bad), ("sign_off", fixed)]
+    assert all(t["kind"] == "review" and t["base_sha"] == base for t in tasks)
+    for t in tasks:  # the whole change is in the diff, and nothing gives the answer away
+        assert git(r, "diff", "--name-only", t["base_sha"], t["ref"]).strip()
+        assert "fix mod" not in t["title"] + t["description"]
+        assert "sentback" not in t["id"] and "signedoff" not in t["id"]
+    assert tasks[0]["title"] == tasks[1]["title"] and tasks[0]["description"] == tasks[1]["description"]
+    assert [d.reason for d in dropped] == ["no_tests", "green_at_parent", "unknown_commit", "not_a_fix"]
+
+
+def test_sendback_pair_with_a_test_that_is_green_on_the_sent_back_commit_is_dropped(tmp_path):
+    """Sabotage: keeping pairs without the red check would keep this one."""
+    R, r, base, bad, fixed, untested, green = _sendback_repo(tmp_path)
+    tasks, dropped = R.harvest_sendbacks(r, [{"sent_back": untested, "signed_off": green}], commands=CMDS)
+    assert tasks == [] and dropped[0].reason == "green_at_parent"
+
+
+def test_harvest_reviews_cli_writes_tasks_and_lists_drops(tmp_path, capsys, monkeypatch):
+    R, r, base, bad, fixed, untested, green = _sendback_repo(tmp_path)
+    monkeypatch.setattr(H, "PY_COMMAND", PYTEST)
+    pairs = tmp_path / "pairs.json"
+    pairs.write_text(json.dumps([{"sent_back": bad, "signed_off": fixed},
+                                 {"sent_back": fixed, "signed_off": untested}]))
+    assert cli.main(["bench", "harvest", "--repo", str(r), "--reviews", str(pairs)]) == 0
+    out = capsys.readouterr().out
+    assert "expect=bounce" in out and "expect=sign_off" in out
+    assert f"dropped {fixed[:10]}: no_tests" in out
+    assert "1 pair(s) kept" in out
+    assert len(json.loads((r / ".gbfleet" / "bench-review-tasks.json").read_text())) == 2
+
+
+def test_sendback_main_merged_between_commits_stays_out_of_both_diffs(tmp_path):
+    from gbfleet.bench import review as R
+
+    r = tmp_path / "mm"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    _commit(r, {"README": "x"}, "base")
+    git(r, "checkout", "-q", "-b", "work")
+    bad = _commit(r, {"mod.py": "def ok():\n    return False\n"}, "add mod")
+    git(r, "checkout", "-q", "main")
+    main2 = _commit(r, {"only_main.py": "z = 1\n"}, "main moves")
+    git(r, "checkout", "-q", "work")
+    git(r, "merge", "-q", "--no-edit", "main")
+    fixed = _commit(r, {"mod.py": "def ok():\n    return True\n",
+                        "tests/test_mod.py": "import mod\n\n\ndef test_it():\n    assert mod.ok()\n"}, "fix")
+    tasks, dropped = R.harvest_sendbacks(r, [{"sent_back": bad, "signed_off": fixed}], commands=CMDS)
+    assert not dropped and len(tasks) == 2
+    assert tasks[1]["base_sha"] == main2 and tasks[0]["base_sha"] != main2
+    for t in tasks:
+        assert "only_main.py" not in git(r, "diff", "--name-only", t["base_sha"], t["ref"])
+
+
+def test_sendback_main_merged_between_commits_does_not_use_trunk_tests(tmp_path):
+    """Trunk tests that arrived with a merge must not make a green-at-parent pair look red-then-green."""
+    from gbfleet.bench import review as R
+
+    r = tmp_path / "mm-tests"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    _commit(r, {"README": "x"}, "base")
+    git(r, "checkout", "-q", "-b", "work")
+    bad = _commit(r, {"mod.py": "def ok():\n    return True\n"}, "add mod")
+    git(r, "checkout", "-q", "main")
+    _commit(r, {"feat.py": "def feat():\n    return 1\n",
+                "tests/test_feat.py": "import feat\n\n\ndef test_feat():\n    assert feat.feat() == 1\n"},
+            "main adds feat")
+    git(r, "checkout", "-q", "work")
+    git(r, "merge", "-q", "--no-edit", "main")
+    fixed = _commit(r, {"tests/test_mod.py": "import mod\n\n\ndef test_it():\n    assert mod.ok()\n"},
+                    "add a test that was already green")
+    tasks, dropped = R.harvest_sendbacks(r, [{"sent_back": bad, "signed_off": fixed}], commands=CMDS)
+    assert tasks == [] and dropped[0].reason == "green_at_parent"
+
+
+def test_sendback_on_trunk_is_dropped_as_base_not_found(tmp_path):
+    R, r, base, bad, fixed, untested, green = _sendback_repo(tmp_path)
+    git(r, "checkout", "-q", "main")
+    git(r, "merge", "-q", "work")
+    tasks, dropped = R.harvest_sendbacks(r, [{"sent_back": bad, "signed_off": fixed}], commands=CMDS)
+    assert tasks == [] and dropped[0].reason == "base_not_found"

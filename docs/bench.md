@@ -109,6 +109,31 @@ a verdict. Review is scored two ways:
 A clean control is what makes precision mean something. Without one, a reviewer that bounces
 everything would look perfect.
 
+### Review tasks from our own send-backs
+
+`gbfleet bench harvest --reviews PAIRS` builds review tasks from commits a reviewer sent back.
+`PAIRS` is a JSON list of `{"sent_back": <sha>, "signed_off": <sha>, "title": ..., "item": ...}`
+(`title` and `item` are optional): the commit that was sent back, and the later commit that
+fixed it with a test.
+
+A pair is kept only when the tests the fix changed are red on the sent-back commit and green on
+the signed-off one, each run 3 times. Those tests are the ones the branch's own work changed
+versus its trunk base: a test that arrived unchanged when trunk was merged in is not the fix's
+check. A kept pair becomes two review tasks: the sent-back commit
+expects a `bounce`, the signed-off commit expects a `sign_off`. Tasks are written to
+`.gbfleet/bench-review-tasks.json`; nothing is sent to the server.
+
+A dropped pair is listed with its reason: `unknown_commit`, `not_a_fix` (the signed-off commit
+does not build on the sent-back one), `no_tests`, `flaky`, `green_at_parent`, `red_at_merge`, `base_not_found`.
+
+Each task's `base_sha` is the trunk commit (`origin/main`, `main` or `master`, or a pair's
+`trunk`) its work was cut from, found with `git merge-base`, never the sent-back commit. So
+`base_sha..ref` is the whole change and never empty. When trunk was merged into the branch
+between the two commits, the two tasks have different bases and a file changed only on trunk is
+in neither diff. A pair with no such base is dropped as `base_not_found`. Both tasks carry the
+same title and description (the pair's `title`, else "Review this change"; never the fix's
+commit message), and their ids are built from the ref, so nothing says which is which.
+
 ## The validity guard
 
 A task can only measure models if it tells them apart. A task that every model fails, or that
