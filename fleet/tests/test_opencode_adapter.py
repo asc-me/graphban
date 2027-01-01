@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from gbfleet.adapters import ADAPTERS, AdapterUnavailable, ModelUnsupported, VersionUnsupported, resolve
+from gbfleet import matrix, watcher
+from gbfleet.adapters import (ADAPTERS, AdapterUnavailable, ModelUnsupported, VersionUnsupported,
+                              canonical_vendor, resolve)
 from gbfleet.adapters.opencode import INLINE, inline_without_mcp, operator_servers
 from gbfleet.seat import Seat
 from gbfleet.worktree import create
@@ -157,3 +159,20 @@ def test_the_exit_names_opencodes_own_error():
     line = json.dumps({"type": "error", "error": {
         "type": "provider.no-route", "message": "Model unavailable: a/b"}})
     assert ADAPTERS["opencode"].exit_detail(1, line) == "provider.no-route: Model unavailable: a/b"
+
+def test_the_company_of_an_opencode_child_comes_from_its_model():
+    want = {"openscale/deepseek/deepseek-v4.1-flash": "deepseek", "xai/grok-4.7": "xai",
+            "openai/gpt-5": "openai", "opencode/deepseek-v4.1-flash-free": "deepseek",
+            "openrouter/x-ai/grok-4.7": "xai", "acme/deepseek-v4": "acme",
+            "opencode/mystery-1": "opencode"}
+    for model, company in want.items():
+        declared = matrix.declaration("opencode", model)
+        assert (declared["vendor"], declared["model"]) == (company, model)
+    assert matrix.declaration("opencode", "")["vendor"] == "opencode"
+
+
+def test_dsh_and_opencode_deepseek_are_one_company():
+    builder = matrix.declaration("opencode", "openscale/deepseek/deepseek-v4.1-flash")
+    reviewer = matrix.declaration("dsh", "deepseek-v4.1-flash")
+    assert canonical_vendor(builder["vendor"]) == canonical_vendor(reviewer["vendor"])
+    assert watcher.same_harness("opencode", builder["model"], builder["vendor"], builder["model"])

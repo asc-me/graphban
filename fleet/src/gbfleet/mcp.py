@@ -544,7 +544,7 @@ def _runner_up(resolution: dict | None, matrix=None) -> str:
     row = (resolution or {}).get("runner_up") or None
     if not isinstance(row, dict):
         return ""
-    vendor = matrix_mod.vendor_of(row.get("harness") or "", matrix)
+    vendor = matrix_mod.vendor_of(row.get("harness") or "", matrix, row.get("model") or "")
     return f"{vendor}:{row.get('model') or ''}"
 
 
