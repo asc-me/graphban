@@ -3176,6 +3176,24 @@ class SpecReview(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class SpecReviewSetting(Base):
+    """A system spec's `security review` setting (GRPH-3465, P165): required or not.
+
+    One row per spec slug, written only when a person sets it. Without a row the setting is
+    the proposal computed from the spec. Turning it off needs `reason`, shown with `set_by`."""
+
+    __tablename__ = "spec_review_settings"
+    __table_args__ = (Index("ux_spec_review_settings_spec", "project_id", "slug", unique=True),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    slug: Mapped[str] = mapped_column(String)
+    required: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    set_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    set_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class SpecFinding(Base):
     """One finding of a security review (GRPH-3471, P165).
 
