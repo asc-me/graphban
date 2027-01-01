@@ -2101,6 +2101,139 @@ def test_noticing_hands_every_look_to_the_server_reporter(monkeypatch, tmp_path)
     assert seen[0]["payload"]["conflict_count"] == 2
 
 
+def test_a_squash_conflict_with_no_sent_record_files_a_maintenance_ticket(
+        monkeypatch, tmp_path):
+    """GRPH-3563: with no row for a file, nothing was sent, so a conflict files a ticket."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    fork = _init_git(tmp_path / "fork", "main")
+    _commit_file(fork, "unsent.txt", "base\n", "base")
+    _git(fork, "remote", "add", "origin", str(origin))
+    base = _git(fork, "rev-parse", "HEAD")
+    target = _init_git(tmp_path / "target", "trunk")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _git(target, "reset", "-q", "--hard", base)
+    _commit_file(target, "unsent.txt", "owner\n", "owner change")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _commit_file(fork, "unsent.txt", "ours\n", "our change")
+    _git(fork, "push", "-q", "origin", "main")
+
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    problems: list[dict] = []
+
+    class Client:
+        def post_update_problem(self, **kw):
+            problems.append(kw)
+            return {"item": "CORE-9", "created": True}
+
+    look = _clean_look(monkeypatch, fork, target)
+    outcome = upstream_sync.clean_update(
+        Client(), repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, sent={}, test_command="exit 0", log=lambda _line: None,
+    )
+    assert outcome.status == upstream_sync.UPDATE_NEEDS_WORK
+    assert outcome.ticket == ("unsent.txt",)
+    assert outcome.maintenance_ticket == "CORE-9"
+    assert fake.prs == []
+    assert len(problems) == 1
+    assert problems[0]["target_commit"] == look.target_commit
+    assert problems[0]["conflict_files"] == ["unsent.txt"]
+
+
+def test_a_failing_test_command_files_one_ticket_naming_each_failing_test(
+        monkeypatch, tmp_path):
+    fork, _target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    problems: list[dict] = []
+
+    class Client:
+        def post_update_problem(self, **kw):
+            problems.append(kw)
+            return {"item": "CORE-10", "created": True}
+
+    script = ("import sys; print('FAILED tests/test_a.py::test_one - boom'); "
+              "print('FAILED tests/test_b.py::test_two'); sys.exit(1)")
+    command = f'"{sys.executable}" -c "{script}"'
+    look = _clean_look(monkeypatch, fork, target=_target)
+    outcome = upstream_sync.clean_update(
+        Client(), repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command=command, log=lambda _line: None,
+    )
+    assert outcome.status == upstream_sync.UPDATE_TESTS_FAILED
+    assert outcome.maintenance_ticket == "CORE-10"
+    assert outcome.ticket == ("tests/test_a.py::test_one", "tests/test_b.py::test_two")
+    assert len(problems) == 1
+    assert problems[0]["conflict_files"] == []
+    assert problems[0]["failing_tests"] == [
+        "tests/test_a.py::test_one", "tests/test_b.py::test_two"]
+    assert problems[0]["target_commit"] == look.target_commit
+    assert fake.merged == []
+
+
+def _squash_conflict_repo(tmp_path):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    fork = _init_git(tmp_path / "fork", "main")
+    _commit_file(fork, "kept.txt", "base\n", "base")
+    _git(fork, "remote", "add", "origin", str(origin))
+    base = _git(fork, "rev-parse", "HEAD")
+    target = _init_git(tmp_path / "target", "trunk")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _git(target, "reset", "-q", "--hard", base)
+    _commit_file(target, "kept.txt", "sent\n", "target sent")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _commit_file(fork, "kept.txt", "sent plus ours\n", "ours later")
+    _git(fork, "push", "-q", "origin", "main")
+    return fork, target, _git(target, "rev-parse", "trunk:kept.txt")
+
+
+@pytest.mark.parametrize("sent_known", [True, False])
+def test_noticing_reads_sent_versions_before_resolving_a_squash_conflict(
+        monkeypatch, tmp_path, sent_known):
+    fork, target, sent_blob = _squash_conflict_repo(tmp_path)
+    fake = _FakeUpdatePRs(tmp_path / "origin.git").install(monkeypatch)
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+    problems: list[dict] = []
+    sent_requests: list[str] = []
+    setting = _fork_setting(test_command="exit 0")
+
+    class Client:
+        project_id = "core"
+
+        def get_contributions(self, project, *, repo=None):
+            return {"contributions": [setting]}
+
+        def get_sent_files(self, *, repo):
+            sent_requests.append(repo)
+            return {"kept.txt": sent_blob} if sent_known else {}
+
+        def post_update_problem(self, **kw):
+            problems.append(kw)
+            return {"item": "CORE-11", "created": True}
+
+        def call(self, tool, **kw):
+            assert tool == "get_context"
+            return {"gitops": {"base_branch": {"value": "main", "source": "project"}},
+                    "test_command": "exit 0"}
+
+    looks = upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None,
+    )
+    assert len(looks) == 1 and looks[0].conflict is True
+    assert sent_requests == [REPO]
+    if sent_known:
+        assert len(fake.prs) == 1 and fake.merged
+        assert problems == []
+    else:
+        assert fake.prs == []
+        assert len(problems) == 1
+        assert problems[0]["conflict_files"] == ["kept.txt"]
+
+
 def test_target_moved_cycle_posts_each_look_to_the_look_report_route(monkeypatch, tmp_path):
     monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
     monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)

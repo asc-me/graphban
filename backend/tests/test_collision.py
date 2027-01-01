@@ -1016,3 +1016,50 @@ def test_a_status_scope_keeps_that_status_and_a_blank_one_keeps_every_item(
                    headers=auth)
     assert r.status_code == 200, r.text
     check([i for c in r.json()["clusters"] for i in c["items"]])
+
+
+# ---- An open update maintenance ticket holds back other tickets over its files (GRPH-3563) ----
+
+def test_an_open_maintenance_ticket_holds_back_every_ticket_over_its_files(db, monkeypatch):
+    """A ticket that would edit a conflicting file is not handed out until the ticket is done."""
+    from app.models import Item
+    from app.services import contributions as contrib
+    from app.services import lines as lines_svc
+
+    _no_code_hits(monkeypatch)
+    repo, target = "github.com/acme/app", "github.com/upstream/project"
+    if lines_svc.get_line(db, "core") is None:
+        lines_svc.create_line(db, "core", "Maintenance")
+    contrib.set_contribution(
+        db, "core", repo, method="fork", target_repo=target, target_branch="trunk")
+    problem = contrib.file_update_problem(
+        db, "core", repo, target_repo=target, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["backend/app/shared.py"],
+    )
+    ticket = db.get(Item, problem["id"])
+    sibling = _item(db, "Sibling over conflict", touchpoints=["backend/app/shared.py"])
+    elsewhere = _item(db, "Elsewhere", touchpoints=["backend/app/other.py"])
+
+    clusters = collision.clusters_for_project(db, "core")
+    members = [i for cl in clusters for i in cl["items"]]
+    assert ticket.id in members
+    assert sibling.id not in members, "a held sibling must not be handed out"
+    assert elsewhere.id in members
+    ticket_cluster = next(cl for cl in clusters if ticket.id in cl["items"])
+    assert not ticket_cluster.get("held_by"), "the maintenance ticket itself stays claimable"
+    row = next(r for r in ticket_cluster["held_because"]
+               if r.get("reserved") == "maintenance")
+    assert row["by"] == ticket.key
+    assert sibling.key in row["held"]
+    assert "backend/app/shared.py" in row["holds"]
+    holds = collision.update_ticket_holds(db, "core")
+    assert collision.item_held_by_update_ticket(sibling, holds) == ticket.key
+    assert collision.item_held_by_update_ticket(ticket, holds) == ""
+
+    # Done: the sibling is handed out again.
+    ticket.status = "done"
+    db.commit()
+    clusters = collision.clusters_for_project(db, "core")
+    members = [i for cl in clusters for i in cl["items"]]
+    assert sibling.id in members
+    assert collision.update_ticket_holds(db, "core") == []

@@ -206,10 +206,14 @@ ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
 CONTRIBUTIONS_PATH = "/api/projects/{project}/contributions"
 CONTRIBUTION_TARGET_REPORT_PATH = CONTRIBUTIONS_PATH + "/target-report"
 CONTRIBUTION_LOOK_REPORT_PATH = CONTRIBUTIONS_PATH + "/look-report"
+CONTRIBUTION_SENT_FILES_PATH = CONTRIBUTIONS_PATH + "/sent-files"
+CONTRIBUTION_UPDATE_PROBLEM_PATH = CONTRIBUTIONS_PATH + "/update-problem"
 _CONTRIBUTION_TARGET_REPORT_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/target-report$")
 _CONTRIBUTION_LOOK_REPORT_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/look-report$")
+_CONTRIBUTION_UPDATE_PROBLEM_RE = re.compile(
+    r"^/api/projects/[^/]+/contributions/update-problem$")
 
 
 def _is_contribution_target_report(path: str) -> bool:
@@ -218,6 +222,10 @@ def _is_contribution_target_report(path: str) -> bool:
 
 def _is_contribution_look_report(path: str) -> bool:
     return bool(_CONTRIBUTION_LOOK_REPORT_RE.match(path))
+
+
+def _is_contribution_update_problem(path: str) -> bool:
+    return bool(_CONTRIBUTION_UPDATE_PROBLEM_RE.match(path))
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -1919,6 +1927,50 @@ class Graphban:
             raise ObservationRefused(f"{path}: empty reply")
         return got
 
+    def get_sent_files(self, *, repo: str, project_id: str = "",
+                       timeout: float = 20.0) -> dict:
+        """The versions of files sent for one repository (GRPH-3563, P170).
+
+        Returns `{path: file_version}`; a repository with no sent rows returns `{}`.
+        Raises ObservationRefused on any failure."""
+        project = project_id or self.project_id
+        path = CONTRIBUTION_SENT_FILES_PATH.format(project=project)
+        try:
+            reply = self._client().get(
+                self.base_url.rstrip("/") + path, params={"repo": repo}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("files"), dict):
+            raise ObservationRefused(f"{path}: reply has no files mapping")
+        return {str(k): str(v) for k, v in parsed["files"].items() if str(k) and str(v)}
+
+    def post_update_problem(self, *, repo: str, target_repo: str, target_branch: str,
+                            target_commit: str, conflict_files: list[str] | None = None,
+                            failing_tests: list[str] | None = None,
+                            project_id: str = "", timeout: float = 10.0) -> dict:
+        """File or update one maintenance ticket for an update that needs work
+        (GRPH-3563, P170). Raises ObservationRefused when it did not land."""
+        project = project_id or self.project_id
+        path = CONTRIBUTION_UPDATE_PROBLEM_PATH.format(project=project)
+        payload = {
+            "repo": repo, "target_repo": target_repo, "target_branch": target_branch,
+            "target_commit": target_commit,
+            "conflict_files": list(conflict_files or []),
+            "failing_tests": list(failing_tests or []),
+        }
+        got = self._post(path, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{path}: empty reply")
+        return got
+
     def post_model_inventory(self, *, timeout: float = 10.0, **payload: Any) -> dict:
         """One harness's model listing on this machine (GRPH-2279).
 
@@ -1939,6 +1991,7 @@ class Graphban:
                 and not _is_build_key_mint(path, payload) and not _is_arbiter_try(path)
                 and not _is_contribution_target_report(path)
                 and not _is_contribution_look_report(path)
+                and not _is_contribution_update_problem(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "

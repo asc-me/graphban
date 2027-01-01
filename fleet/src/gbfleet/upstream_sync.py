@@ -852,8 +852,18 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
             on_look(project, setting, look)
         if not look.failed and str(look.target_commit or "").strip():
             try:
+                sent = {}
+                if look.conflict is not False:
+                    getter = getattr(client, "get_sent_files", None)
+                    if callable(getter):
+                        try:
+                            sent = getter(repo=origin) or {}
+                        except Exception as exc:  # noqa: BLE001 — no record is an empty record
+                            log(f"watcher: sent file versions could not be read ({exc})")
+                            sent = {}
                 outcome = clean_update(client, repo=repo, directory=directory,
-                                       setting=setting, look=look, log=log)
+                                       setting=setting, look=look, sent=sent,
+                                       log=log)
                 if outcome.status in (UPDATE_NEEDS_WORK, UPDATE_FAILED):
                     log(f"watcher: update for {look.target_repo} {look.target_branch}: "
                         f"{outcome.status}: {outcome.reason}")
@@ -1068,6 +1078,7 @@ class UpdateOutcome:
     test_command: str = ""
     reason: str = ""
     ticket: tuple[str, ...] = ()
+    maintenance_ticket: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -1082,6 +1093,7 @@ class UpdateOutcome:
             "test_command": self.test_command,
             "reason": self.reason,
             "ticket": list(self.ticket),
+            "maintenance_ticket": self.maintenance_ticket,
         }
 
 
@@ -1291,6 +1303,60 @@ def _update_body(look: TargetLook, head: str, tests_text: str,
     return "\n".join(lines) + "\n"
 
 
+def parse_failing_tests(detail: str) -> list[str]:
+    """Test names from a failed test command's output, in order, deduplicated.
+
+    Reads pytest's `FAILED <node>[ - reason]` / `ERROR <node>` summary lines and unittest's
+    `FAIL: <name>` lines. Anything else stays unnamed; the caller names the command failure
+    as the fallback material rather than guessing test names.
+    """
+    names: list[str] = []
+    for raw in str(detail or "").splitlines():
+        line = raw.strip()
+        for prefix in ("FAILED ", "ERROR "):
+            if line.startswith(prefix):
+                found = line[len(prefix):].split(" - ", 1)[0].strip()
+                if found and found not in names:
+                    names.append(found)
+                break
+        else:
+            if line.startswith("FAIL: "):
+                found = line[len("FAIL: "):].strip()
+                if found and found not in names:
+                    names.append(found)
+            elif " FAILED" in line and not line.startswith("<"):
+                found = line.split(" FAILED", 1)[0].strip()
+                if found and found not in names:
+                    names.append(found)
+    return names
+
+
+def _report_update_problem(client, *, repo: str, look: TargetLook,
+                           target_commit: str, conflict_files=(),
+                           failing_tests=(), log: Callable[[str], None] = print) -> str:
+    """File or update the one maintenance ticket for this update problem; return its key.
+
+    The server owns deduplication: while the ticket is open, a newer target commit updates
+    it instead of filing another. No client (a local run or a test without a server) is
+    not an error; the caller still reports that work is needed.
+    """
+    reporter = getattr(client, "post_update_problem", None) if client is not None else None
+    if not callable(reporter):
+        return ""
+    try:
+        reply = reporter(
+            repo=repo, target_repo=look.target_repo, target_branch=look.target_branch,
+            target_commit=target_commit, conflict_files=list(conflict_files),
+            failing_tests=list(failing_tests),
+        )
+    except Exception as exc:  # noqa: BLE001 — an unreachable server never hides the failure
+        log(f"watcher: maintenance ticket could not be filed ({exc})")
+        return ""
+    if not isinstance(reply, dict):
+        return ""
+    return str(reply.get("item") or "")
+
+
 def clean_update(client, *, repo: Path | str, directory: Path | str,
                  setting: dict, look: TargetLook,
                  sent: dict[str, str] | None = None,
@@ -1360,9 +1426,13 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                                  branch=branch, url=url,
                                  reason="the trial merge could not be checked")
         if not resolved.clean:
+            maintenance = _report_update_problem(
+                client, repo=repo_key, look=look, target_commit=target_commit,
+                conflict_files=resolved.ticket, log=log,
+            ) if resolved.ticket else ""
             return UpdateOutcome(
                 status=UPDATE_NEEDS_WORK, target_commit=target_commit, branch=branch,
-                url=url, ticket=resolved.ticket,
+                url=url, ticket=resolved.ticket, maintenance_ticket=maintenance,
                 reason=("conflicts in " + ", ".join(resolved.ticket)
                         + " need a maintenance ticket" if resolved.ticket
                         else "the trial merge needs work"),
@@ -1418,6 +1488,7 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     no_ci = ci_state == "no_checks" and same_head
     tests_passed: bool | None = None
     waiting_person = False
+    failing_problems: list[str] = []
     if not no_ci:
         if ci_state == "green" and same_head:
             tests_passed = True
@@ -1427,10 +1498,14 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             tests_passed = False
             tests_text = f"repository CI failed ({failing or 'a job'})"
             status_reason = tests_text
+            failing_problems = ([part.strip() for part in str(failing).split(",") if part.strip()]
+                                or ["repository CI"])
         elif ci_state == "external" and same_head:
             tests_passed = False
             tests_text = f"repository CI passed, but {failing or 'a check'} failed"
             status_reason = tests_text
+            failing_problems = ([part.strip() for part in str(failing).split(",") if part.strip()]
+                                or ["repository CI check"])
         elif ci_state == "unknown":
             tests_text = "could not read repository CI; waiting for a successful read"
             status_reason = tests_text
@@ -1456,6 +1531,9 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             tests_passed = False
             tests_text = f"`{command}` failed (exit {result['returncode']})"
             status_reason = tests_text
+            failing_problems = parse_failing_tests(result.get("detail") or "") or [
+                f"`{command}` failed (exit {result['returncode']})"
+            ]
     else:
         tests_passed = None
         tests_text = "no CI and no test command; waiting for a person"
@@ -1518,8 +1596,15 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     if tests_passed is True:
         waiting_person = True
         status_reason = "tests passed; waiting for a person to merge"
+    maintenance = ""
+    failing_ticket: tuple[str, ...] = ()
     if tests_passed is False:
         status = UPDATE_TESTS_FAILED
+        failing_ticket = tuple(failing_problems)
+        maintenance = _report_update_problem(
+            client, repo=repo_key, look=look, target_commit=target_commit,
+            failing_tests=failing_problems, log=log,
+        )
     elif waiting_person:
         status = UPDATE_WAITING_PERSON
     elif tests_passed is None:
@@ -1532,7 +1617,7 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     return UpdateOutcome(
         status=status, branch=branch, url=url, head=head, target_commit=target_commit,
         waiting_for_person=waiting_person, tests_passed=tests_passed, test_command=command,
-        reason=status_reason,
+        reason=status_reason, ticket=failing_ticket, maintenance_ticket=maintenance,
     )
 
 

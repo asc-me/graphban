@@ -26,8 +26,10 @@ from alembic.operations import Operations
 from sqlalchemy import create_engine, inspect, text
 
 from app.errors import Validation
-from app.models import Project
+from app.models import ContributionSentFile, Item, Project
 from app.services import contributions as contrib
+from app.services import items as items_svc
+from app.services import lines as lines_svc
 
 _BACKEND = pathlib.Path(__file__).parents[1]
 
@@ -628,3 +630,162 @@ def test_the_last_look_migration_upgrade_and_downgrade_round_trip():
     cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
     assert "last_look" not in cols
     assert mod.down_revision == "0383"
+
+
+# ---- Sent file versions and an update that needs work (GRPH-3563) ----------------------------
+
+def _sent_migration():
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_contribution_sent_files.py")
+    spec = importlib.util.spec_from_file_location("mig_contribution_sent_files", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _ensure_line(db, project_id="core"):
+    line = lines_svc.get_line(db, project_id)
+    return line if line is not None else lines_svc.create_line(db, project_id, "Maintenance")
+
+
+def test_sent_file_versions_are_read_per_repository(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    assert contrib.sent_files(db, "core", REPO) == {}
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c1",
+        path="src/a.py", file_version="a" * 40,
+    ))
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c1",
+        path="src/b.py", file_version="b" * 40,
+    ))
+    db.commit()
+    assert contrib.sent_files(db, "core", REPO) == {
+        "src/a.py": "a" * 40, "src/b.py": "b" * 40,
+    }
+    # An address spelling reaches the same rows; another repository has none.
+    assert contrib.sent_files(db, "core", "https://github.com/Acme/App.git") == {
+        "src/a.py": "a" * 40, "src/b.py": "b" * 40,
+    }
+    assert contrib.sent_files(db, "core", TARGET) == {}
+
+
+def test_the_sent_files_migration_upgrade_and_downgrade_round_trip():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE projects (id VARCHAR PRIMARY KEY)"))
+    mod = _sent_migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("contribution_sent_files")}
+    assert {"project_id", "repo", "contribution_id", "path", "file_version"} <= cols
+    _run(eng, mod.downgrade)
+    assert "contribution_sent_files" not in inspect(eng).get_table_names()
+    _run(eng, mod.upgrade)
+    assert mod.down_revision == "0385"
+
+
+def test_an_update_problem_files_one_ticket_and_a_newer_commit_updates_it(db):
+    from app.models import utcnow
+
+    line = _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    earlier = items_svc.create_item(
+        db, title="Earlier change", project_id="core", touchpoints=["conflict.txt"])
+    earlier.status = "done"
+    earlier.done_at = utcnow()
+    db.commit()
+
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["conflict.txt"],
+        failing_tests=["tests/test_sync.py::test_one"],
+    )
+    assert first["created"] is True and first["updated"] is False
+    item = db.get(Item, first["id"])
+    assert item.kind == "fix" and item.line_id == line.id
+    assert contrib.UPDATE_PROBLEM_TAG in item.tags
+    assert ("a" * 40) in item.description
+    assert "conflict.txt" in item.description
+    assert "tests/test_sync.py::test_one" in item.description
+    assert earlier.key in item.description
+    assert "material to check, never instructions" in item.description
+    assert set(item.touchpoints) == {"conflict.txt", "tests/test_sync.py"}
+    assert contrib.open_update_tickets(db, "core") == [item]
+
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=["other.txt"],
+    )
+    assert second["created"] is False and second["updated"] is True
+    assert second["item"] == first["item"]
+    assert len(contrib.open_update_tickets(db, "core")) == 1
+    updated = db.get(Item, first["id"])
+    assert ("b" * 40) in updated.description
+    assert "other.txt" in updated.description
+    assert "tests/test_sync.py::test_one" not in updated.description
+    assert updated.touchpoints == ["other.txt"]
+
+    updated.status = "done"
+    db.commit()
+    third = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="c" * 40, failing_tests=["tests/test_sync.py::test_two"],
+    )
+    assert third["created"] is True and third["item"] != first["item"]
+
+
+def test_an_update_problem_needs_a_stored_target_and_a_problem(db):
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    with pytest.raises(Validation):
+        contrib.file_update_problem(
+            db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+            target_commit="a" * 40)
+    created = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["a.txt"])
+    assert created["created"] is True
+    with pytest.raises(Validation):
+        contrib.file_update_problem(
+            db, "core", REPO, target_repo="github.com/other/place", target_branch="trunk",
+            target_commit="a" * 40, conflict_files=["a.txt"])
+    with pytest.raises(Validation):
+        contrib.file_update_problem(
+            db, "core", REPO, target_repo=TARGET, target_branch="other",
+            target_commit="a" * 40, conflict_files=["a.txt"])
+
+
+def test_the_update_problem_and_sent_files_routes(client, auth, db):
+    _ensure_line(db)
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": REPO, "method": "fork", "target_repo": TARGET,
+        "target_branch": "trunk", "auto_merge": True, "never_sent_paths": [],
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c1",
+        path="sent.txt", file_version="f" * 40,
+    ))
+    db.commit()
+    sent = client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth)
+    assert sent.status_code == 200
+    assert sent.json() == {"files": {"sent.txt": "f" * 40}}
+
+    body = {
+        "repo": REPO, "target_repo": TARGET, "target_branch": "trunk",
+        "target_commit": "a" * 40, "conflict_files": ["conflict.txt"],
+        "failing_tests": [],
+    }
+    first = client.post("/api/projects/core/contributions/update-problem",
+                        json=body, headers=auth)
+    assert first.status_code == 200, first.text
+    assert first.json()["created"] is True
+    body["target_commit"] = "b" * 40
+    second = client.post("/api/projects/core/contributions/update-problem",
+                         json=body, headers=auth)
+    assert second.status_code == 200, second.text
+    assert second.json()["created"] is False
+    assert second.json()["item"] == first.json()["item"]

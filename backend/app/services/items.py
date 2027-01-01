@@ -6001,6 +6001,12 @@ def _ready_candidates(db: Session, project_id: str | None, lease_seconds: int) -
         out.append(it)
     framing = framing_ready_ids(db, out, ctx)
     out = [it for it in out if it.id not in framing]
+    # An open maintenance ticket for a contribution update holds back every other ticket
+    # that would edit its conflicting files (GRPH-3563). Its own ticket stays claimable.
+    from app.services import collision as collision_svc
+    holds = collision_svc.update_ticket_holds(db, project_id)
+    if holds:
+        out = [it for it in out if not collision_svc.item_held_by_update_ticket(it, holds)]
     out.sort(key=lambda it: (-prio.score(ctx, it), it.sort_order))
     return out
 
@@ -7434,6 +7440,10 @@ def claim_item(db: Session, item_id: str, agent_id: str, lease_seconds: int = DE
         from app.services import projects as projects_svc
         projects_svc.refuse_if_archived(db, it.project_id, f"claiming {it.key}")
     if it is None or not _is_claimable(it, cutoff) or pinned_elsewhere(it, agent_id):
+        return None
+    from app.services import collision as collision_svc
+    holds = collision_svc.update_ticket_holds(db, it.project_id)
+    if holds and collision_svc.item_held_by_update_ticket(it, holds):
         return None
     # GRPH-1530. The cluster pool keeps a stale in_progress row even when a dependency
     # is still open (collision.clusters_for_project includes every claimable
