@@ -661,7 +661,7 @@ it forwards the arguments. The service refuses a relative path, because the unit
 under the supervisor, whose working directory is not this checkout:
 
 ```bash
-gban fleet service install --name target-moved -- --repo . \
+gban fleet service install --name target-moved-<id> -- --repo . \
     --server http://localhost:8080 --project <id> --on target-moved
 ```
 
