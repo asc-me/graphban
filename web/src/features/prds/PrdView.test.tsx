@@ -206,7 +206,7 @@ describe("the facts in Read", () => {
     ["a closed PRD", "closed", "write", ""],
     ["a person who cannot write", "approved", "read", ""],
     ["a person who cannot write and asks for Edit", "review", "read", "?view=edit"],
-  ] as const)("%s reads its baseline and its specs under the text", async (_who, status, access, at) => {
+  ] as const)("%s reads its baseline and its specs beside the text", async (_who, status, access, at) => {
     await show(status, access, at, facts(status));
     expect(viewOf()).toBe("read");
     const read = screen.getByTestId("prd-read");
@@ -215,16 +215,21 @@ describe("the facts in Read", () => {
     expect(within(read).getByTestId("prd-specs-relies")).toHaveTextContent("Specs this PRD relies on · 1");
     if (status === "closed") expect(within(read).getByTestId("closed-line")).toBeInTheDocument();
     if (status === "review") expect(within(read).getByTestId("hash-live")).toBeInTheDocument();
-    // Under the text, and once: nothing is left above it.
-    expect(follows(within(read).getByText("Build it."), baseline)).toBe(true);
+    if (status === "approved") expect(within(read).getByTestId("approved-line")).toBeInTheDocument();
+    // In the side column, once: nothing is above the text and nothing is under it.
+    const column = within(read).getByTestId("prd-read-facts");
+    expect(within(column).getByTestId("hash-baseline")).toBe(baseline);
+    expect(screen.getAllByTestId("hash-baseline")).toHaveLength(1);
     expect(screen.getAllByTestId("spec-facts")).toHaveLength(1);
+    expect(column.contains(screen.getByTestId("spec-facts"))).toBe(true);
     expect(screen.getAllByTestId("prd-specs")).toHaveLength(1);
   });
 
   it("says a PRD has no baseline, to a person who cannot write", async () => {
     await show("review", "read", "", facts("review", false));
     const read = screen.getByTestId("prd-read");
-    expect(await within(read).findByTestId("no-baseline")).toBeInTheDocument();
+    expect(await within(read).findByTestId("no-baseline")).toHaveTextContent("no baseline");
+    expect(within(read).getByTestId("prd-reference")).toContainElement(within(read).getByTestId("no-baseline"));
     expect(within(read).queryByTestId("hash-baseline")).toBeNull();
   });
 
@@ -238,6 +243,17 @@ describe("the facts in Read", () => {
     expect(follows(await screen.findByTestId("hash-baseline"), pane)).toBe(true);
     expect(screen.getAllByTestId("spec-facts")).toHaveLength(1);
     expect(screen.getAllByTestId("prd-specs")).toHaveLength(1);
+  });
+
+  it("shows an approved PRD's baseline once in Edit, beside the way to ask for a rebaseline", async () => {
+    await show("approved", "write", "?view=edit", facts("approved"));
+    // The facts band has the baseline; the rebaseline band under it does not say it again.
+    const baseline = await screen.findByTestId("hash-baseline");
+    expect(screen.getAllByTestId("hash-baseline")).toHaveLength(1);
+    expect(screen.getByTestId("spec-facts")).toContainElement(baseline);
+    expect(screen.queryByTestId("prd-reference")).toBeNull();
+    expect(await screen.findByTestId("request-rebaseline-open")).toBeInTheDocument();
+    expect(follows(screen.getByTestId("request-rebaseline"), screen.getByTestId("prd-source"))).toBe(true);
   });
 
   it("keeps the facts above the text in Edit", async () => {
