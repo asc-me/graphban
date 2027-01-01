@@ -828,6 +828,45 @@ def _project_link_rows(db: Session, project_id: str, now, user: User | None = No
     return rows
 
 
+def _signing_rows(db: Session, project_id: str, now, user: User | None = None) -> list[dict]:
+    """A row for each contract ready to sign that this project has not signed (GRPH-3673).
+
+    Read off the negotiation and its standing signatures, so signing or any change to the
+    contract (which clears them and reopens it) removes the row with no second write."""
+    from app.models import Project, ProjectLink
+    from app.security import authz
+    from app.services import contract_signing
+
+    can_decide = user is not None and authz.project_role(db, user.id, project_id) == "owner"
+    rows = []
+    for neg in contract_signing.needing_signature(db, project_id):
+        link = db.get(ProjectLink, neg.link_id)
+        src, dst = db.get(Project, link.from_project_id), db.get(Project, link.to_project_id)
+        rows.append({
+            "id": neg.id, "kind": "contract_signature",
+            "title": f"Sign the contract between {src.name if src else link.from_project_id}"
+                     f" and {dst.name if dst else link.to_project_id}",
+            "age_seconds": _age(neg.updated_at, now),
+            "by": "", "reason": "Both sides agreed the clauses; an owner of each project signs",
+            "paths": [], "link_id": link.id,
+            "from": {"id": link.from_project_id, "name": src.name if src else None},
+            "to": {"id": link.to_project_id, "name": dst.name if dst else None},
+            "can_decide": can_decide,
+            "view": "needs_you", "group": "other", "rank_reason": "a contract to sign",
+            "next_step": "You sign the contract or send it back with a note",
+            "issue": "A contract needs your signature",
+            "work": "not_filed", "prd": None, "affects": [], "holds_up": [],
+            "outpost": None, "agent": None,
+        })
+    return rows
+
+
+def _pending_signing_count(db: Session, project_id: str) -> int:
+    from app.services import contract_signing
+
+    return len(contract_signing.needing_signature(db, project_id))
+
+
 def _pending_project_link_count(db: Session, project_id: str) -> int:
     """The Triage row count for pending project-link requests, as one COUNT (GRPH-3496)."""
     from app.models import ProjectLink
@@ -943,6 +982,7 @@ def feed(db: Session, project_id: str, user: User | None = None) -> dict:
     for name, fn in (("requests", _request_rows), ("blockers", _blocker_rows),
                      ("collisions", _collision_rows), ("prd_links", partial(_prd_link_rows, user=user)),
                      ("project_links", partial(_project_link_rows, user=user)),
+                     ("contract_signatures", partial(_signing_rows, user=user)),
                      ("answered", _answered_rows)):
         try:
             rows.extend(fn(db, project_id, now))
@@ -1030,7 +1070,8 @@ def _monotonic() -> float:
 
 def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
     """What the blocker, collision and pending-link rows are computed from, in one statement."""
-    from app.models import CollisionDecision, Link, PrdLink, ProjectLink
+    from app.models import (
+        CollisionDecision, ContractNegotiation, ContractSignature, Link, PrdLink, ProjectLink)
 
     def sub(*cols, model, where=()):
         return select(*cols).select_from(model).where(model.project_id == project_id, *where)
@@ -1054,6 +1095,12 @@ def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
             ProjectLink.to_project_id == project_id,
             ProjectLink.consent == "requested",
             ProjectLink.removed_at.is_(None)).scalar_subquery(),
+        # Contracts ready to sign and standing signatures (GRPH-3673): a change moves both.
+        select(func.count()).select_from(ContractNegotiation).where(
+            ContractNegotiation.state == "ready_to_sign").scalar_subquery(),
+        select(func.count()).select_from(ContractSignature).where(
+            ContractSignature.project_id == project_id,
+            ContractSignature.cleared_at.is_(None)).scalar_subquery(),
     )).one()
     return tuple(str(v) for v in row)
 
@@ -1080,7 +1127,8 @@ def held_waiting_count(db: Session, project_id: str) -> int | None:
         rest = (sum(1 for r in _blocker_rows(db, project_id, now) if r["view"] == "needs_you")
                 + len(_collision_rows(db, project_id, now))
                 + _pending_link_count(db, project_id)
-                + _pending_project_link_count(db, project_id))
+                + _pending_project_link_count(db, project_id)
+                + _pending_signing_count(db, project_id))
     except Exception:  # noqa: BLE001
         logger.warning("triage waiting count failed", exc_info=True)
         db.rollback()
