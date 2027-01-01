@@ -10,6 +10,7 @@ access key and the seat token, and stores the result once per distinct text, by 
   hash and its skill versions stay, and `text_deleted_at` says the text is gone.
 - Nothing here refuses anything, and nothing here is sent to the console (P176 D4, D5).
 """
+# area: fleet
 from __future__ import annotations
 
 import hashlib
