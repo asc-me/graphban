@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import SpecFinding, SpecReview, SpecReviewSetting
+from app.models import Agent, SpecFinding, SpecReview, SpecReviewSetting
 from app.services import documents as docs
 
 SEVERITIES = ("critical", "high", "medium", "low")
@@ -69,12 +69,54 @@ def _items(name: str, value) -> list[str]:
     return items
 
 
+#: Tiers a spec review may run on (GRPH-3467): frontier or the hardest-task tier. Never cheap.
+REVIEW_TIERS = ("frontier", "s")
+
+
+def _reviewer_standing(db: Session, *, project_id: str, slug: str, agent: Agent) -> tuple[str, bool]:
+    """`(model, independent)` for a review recorded by `agent` (GRPH-3467).
+
+    Refused (`Refused` 403/422) when the agent is on the cheap tier or declared none, or when it
+    wrote the spec. Stored as NOT independent when it shares a key, or a vendor and model, with
+    an agent that wrote the spec, or built an item the spec cites: the review says so.
+    """
+    caps = agent.capabilities if isinstance(agent.capabilities, dict) else {}
+    tier = str(caps.get("tier") or "").strip().lower()
+    if tier not in REVIEW_TIERS:
+        raise errors.Refused(
+            422, f"a spec review runs on the frontier or hardest-task tier, not "
+                 f"{tier or 'an undeclared tier'!r}",
+            rule_id="spec_review.tier", hint="register the reviewer with tier frontier or s")
+    authors = {r.created_by for r in docs._spec_rows(db, project_id, slug) if r.created_by}
+    if agent.id in authors:
+        raise errors.Refused(
+            403, "the agent that wrote a spec does not review it",
+            rule_id="spec_review.not_the_author", hint="another agent takes this review")
+    independent = True
+    for other in (db.get(Agent, a) for a in authors):
+        if other is None:
+            continue
+        oc = other.capabilities if isinstance(other.capabilities, dict) else {}
+        if (other.api_key_id and other.api_key_id == agent.api_key_id) or (
+                oc.get("vendor") and oc.get("vendor") == caps.get("vendor")
+                and oc.get("model") == caps.get("model")):
+            independent = False
+    return str(caps.get("model") or ""), independent
+
+
 def record_review(db: Session, *, project_id: str, slug: str, commit: str,
                   sound: list[str] | None, not_checked: list[str] | None,
                   reviewer: str = "", findings: list[dict] | None = None,
                   model: str = "", independent: bool = False,
-                  not_true: list | None = None, decisions: list[str] | None = None) -> dict:
+                  not_true: list | None = None, decisions: list[str] | None = None,
+                  agent: Agent | None = None) -> dict:
     slug = docs._spec_slug(slug)
+    if agent is not None:
+        # GRPH-3467: an agent's review is judged on what the server knows of it, not on what
+        # it says of itself.
+        model, independent = _reviewer_standing(db, project_id=project_id, slug=slug,
+                                                agent=agent)
+        reviewer = agent.id
     sound_items = _items("sound", sound)
     unchecked = _items("not_checked", not_checked)
     if not (commit or "").strip():

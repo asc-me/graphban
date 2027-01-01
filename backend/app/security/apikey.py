@@ -462,6 +462,8 @@ def renew_idle_key(db: Session, user: User, session_id: str | None,
     new.review_item_id = row.review_item_id
     new.arbiter_seat_id = row.arbiter_seat_id
     new.arbiter_question_id = row.arbiter_question_id
+    new.spec_review_seat_id = row.spec_review_seat_id
+    new.spec_review_slug = row.spec_review_slug
     # Dropping this would let the successor outlive the key that asked for the old one.
     new.minted_by_key_id = row.minted_by_key_id
     new.base_url = row.base_url
@@ -793,6 +795,15 @@ def arbiter_key_alive(db: Session, row: ApiKey) -> bool:
     return question_open(db, row.arbiter_question_id)
 
 
+def spec_review_key_alive(db: Session, row: ApiKey) -> bool:
+    """Whether a spec-review key still grants anything (GRPH-3467): while its seat is."""
+    from app.models import Enrolment
+    from app.services.fleet import enrolment_state
+
+    seat = db.get(Enrolment, row.spec_review_seat_id)
+    return seat is not None and enrolment_state(seat) in ("unused", "consumed")
+
+
 def _minting_key_alive(db: Session, row: ApiKey) -> bool:
     parent = db.get(ApiKey, row.minted_by_key_id)
     if parent is None or parent.revoked:
@@ -840,6 +851,9 @@ def _verified(db: Session, facts: tuple | None) -> ApiKey | None:
     # An arbiter key dies with its seat and with its question (GRPH-3109): once the question
     # is answered, or the seat revoked, every call is refused. Derived on every call.
     if row.arbiter_seat_id and not arbiter_key_alive(db, row):
+        return None
+    # A spec-review key dies with its seat (GRPH-3467), derived on every call.
+    if row.spec_review_seat_id and not spec_review_key_alive(db, row):
         return None
     # A key minted on another key's say dies with that key: revoked, expired or gone.
     if row.minted_by_key_id and not _minting_key_alive(db, row):
