@@ -3,7 +3,6 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type React
 import { Info } from "lucide-react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 
-import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { FETCH_FAILED, PlannerError, TriageQueueSkeleton } from "@/components/planner/PlannerStates";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { tagFromPath } from "@/lib/routes";
@@ -46,13 +45,7 @@ const KIND_TEXT: Record<string, string> = {
   collision: "text-st-review",
   answered: "text-st-done",
 };
-const KIND_DOT: Record<string, string> = {
-  blocker: "bg-st-blocked",
-  collision: "bg-st-review",
-  answered: "bg-st-done",
-};
 const kindText = (r: TriageFeedRow) => KIND_TEXT[r.kind] ?? "text-muted";
-const kindDot = (r: TriageFeedRow) => KIND_DOT[r.kind] ?? "bg-faint-2";
 
 /** A question the arbiter has not finished and has not handed back. */
 function questionUnresolved(row: TriageFeedRow | null | undefined): boolean {
@@ -106,11 +99,11 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
       <span role="group" aria-label="Arbiter recommends answers to questions handed to a person"
         title="While on, an agent recommends an answer to each question handed to a person. The person still decides."
         className="flex max-w-full flex-wrap items-center gap-1">
-        <span className="text-[12px] text-fg-2">Arbiter: <strong data-testid="arbiter-now">{on ? "on" : "off"}</strong></span>
+        <span className="text-[13px] text-fg-2">Arbiter: <strong data-testid="arbiter-now">{on ? "on" : "off"}</strong></span>
         {(["follow", "on", "off"] as const).map((m) => (
           <button key={m} type="button" aria-pressed={mode === m} disabled={set.isPending}
             onClick={() => set.mutate(m)}
-            className={`h-auto min-h-7 max-w-full whitespace-normal break-words rounded-[6px] border px-2 py-0.5 text-left text-[12px] ${mode === m ? "border-fg bg-surface-3" : "border-control bg-surface-2"} text-fg-2 hover:text-fg disabled:opacity-60`}>
+            className={`h-auto min-h-[34px] max-w-full whitespace-normal break-words rounded-[6px] border px-2 py-0.5 text-left text-[12px] ${mode === m ? "border-fg bg-surface-3" : "border-control bg-surface-2"} text-fg-2 hover:text-fg disabled:opacity-60`}>
             {m === "follow" ? "Follow server" : m === "on" ? "On" : "Off"}
           </button>
         ))}
@@ -125,7 +118,7 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
         data-testid="arbiter-standards-switch"
         disabled={setStd.isPending}
         onClick={() => setStd.mutate(!std)}
-        className="h-auto min-h-7 max-w-full whitespace-normal break-words rounded-[6px] border border-control bg-surface-2 px-2 py-0.5 text-left text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
+        className="h-auto min-h-[34px] max-w-full whitespace-normal break-words rounded-[6px] border border-control bg-surface-2 px-2 py-0.5 text-left text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
       >
         Look up industry standards: <strong>{std ? "on" : "off"}</strong>
       </button>
@@ -136,12 +129,12 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
 }
 
 /** The tag and left edge a row wears. A question wears its state, not "Blocker". */
-function tagOf(r: TriageFeedRow): { word: string; text: string; edge: string } {
+function tagOf(r: TriageFeedRow): { word: string; text: string } {
   if (r.kind === "blocker" && r.question_state === "response_needed")
-    return { word: "Response Needed", text: "text-st-review", edge: r.nobody_alerted ? "bg-st-blocked" : "bg-st-review" };
+    return { word: "Response Needed", text: "text-st-review" };
   if (r.kind === "blocker" && r.question_state === "checking")
-    return { word: "Checking context", text: "text-muted", edge: r.nobody_alerted ? "bg-st-blocked" : "" };
-  return { word: kindWord(r), text: kindText(r), edge: r.kind === "blocker" && r.nobody_alerted ? "bg-st-blocked" : "" };
+    return { word: "Checking context", text: "text-muted" };
+  return { word: kindWord(r), text: kindText(r) };
 }
 
 /** A meta fragment the server's rank_reason already states. "blocks GRPH-1353" restates
@@ -186,6 +179,7 @@ export function TriageView() {
   const lineQ = useMaintenanceLine(projectId || undefined);
   // The subtitle says what a person does here; the mechanics sit behind the (i) (GRPH-2328).
   const [helpOpen, setHelpOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   // A failed read is "unread", not "none": accept stays offered and the server decides.
   const line = lineQ.isError ? "unread" as const : lineQ.isLoading ? undefined : (lineQ.data ?? null);
 
@@ -237,7 +231,6 @@ export function TriageView() {
   );
   // The page's number is the Needs-you set — the same one the server's `triage_waiting`
   // counts, which Home's Triage tile and the sidebar badge read (GRPH-2143, GRPH-3344).
-  const waitingCount = live.filter((r) => r.view === "needs_you").length;
   // A ticket key selects the question row that blocks it; a wait key selects itself.
   const resolvedSel = useMemo(() => {
     if (!selId) return null;
@@ -446,12 +439,11 @@ export function TriageView() {
   const loading = feedQ.isLoading;
   const failedRead = feedQ.isError && !feedQ.data;
   const failedSources = feedQ.data?.failed_sources ?? [];
-  const total = live.length + processed.length;
 
   const queueClear = !loading && !failedRead && live.length === 0 && failedSources.length === 0;
   const processedCard = processed.length > 0 && (
     <div className="border-t border-line px-3.5 py-2.5">
-      <div className="flex items-center gap-2 font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
+      <div className="flex items-center gap-2 font-mono text-[11.5px] font-semibold uppercase tracking-[0.07em] text-muted">
         <span className="flex-1">Processed</span>
         <button
           onClick={() => void undo()}
@@ -482,64 +474,77 @@ export function TriageView() {
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <PlaceHeader
-        viewName="Triage"
-        purpose={
-          <span className="flex min-w-0 flex-wrap items-center gap-2.5">
-            Decide what's waiting on you: blockers, bugs, requests, collisions.
-            <button
-              type="button"
-              aria-label="How Triage works"
-              aria-expanded={helpOpen}
-              aria-controls="triage-help"
-              onClick={() => setHelpOpen((o) => !o)}
-              className="inline-flex h-5 w-5 flex-none items-center justify-center rounded-full text-faint-2 hover:text-fg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-            >
-              <Info size={13} aria-hidden="true" />
-            </button>
-            <span className="rounded-full border border-st-next/30 bg-st-next/[0.07] px-2 py-0.5 font-mono text-meta uppercase tracking-[0.06em] text-st-next">
-              per-project · {active?.tag ?? "—"}
-            </span>
-          </span>
-        }
-      />
+    // Below lg the page grows and scrolls, so a stacked row is not cut by a nested list
+    // scroller. At lg the view fills the frame and the split row is 1fr, so the divider
+    // (the list column's border) reaches the panel bottom.
+    <div className="flex min-h-full flex-col lg:h-full lg:min-h-0">
+      {/* One header row (the approved design): title, the four views as tabs, the keyboard hints. */}
+      <div className="flex max-w-full flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-6 py-3" data-testid="place-header">
+        <h1 className="flex items-baseline gap-2.5 text-[21px] font-semibold leading-none text-fg" title="Decide what's waiting on you: blockers, bugs, requests, collisions.">
+          Triage
+          <span className="font-mono text-body font-normal text-muted" data-testid="place-header-tag">{active?.tag ?? "—"}</span>
+        </h1>
+        <span className="sr-only">Decide what's waiting on you: blockers, bugs, requests, collisions.</span>
+        <button
+          type="button"
+          aria-label="How Triage works"
+          aria-expanded={helpOpen}
+          aria-controls="triage-help"
+          onClick={() => setHelpOpen((o) => !o)}
+          className="inline-flex h-5 w-5 flex-none items-center justify-center rounded-full text-faint-2 hover:text-fg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+        >
+          <Info size={13} aria-hidden="true" />
+        </button>
+        <div className="flex max-w-full flex-wrap gap-1" role="tablist" aria-label="Triage views"
+          onKeyDown={(e) => {
+            const focused = (e.target as HTMLElement).id.replace("triage-tab-", "");
+            const i = VIEWS.findIndex((x) => x.id === focused);
+            if (i < 0) return;
+            const j = e.key === "ArrowRight" ? (i + 1) % VIEWS.length
+              : e.key === "ArrowLeft" ? (i + VIEWS.length - 1) % VIEWS.length
+              : e.key === "Home" ? 0 : e.key === "End" ? VIEWS.length - 1 : -1;
+            if (j < 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setTab(VIEWS[j].id);
+            setSelId(null);
+            document.getElementById(`triage-tab-${VIEWS[j].id}`)?.focus();
+          }}>
+          {VIEWS.map((t) => {
+            const n = feedQ.data?.counts[t.id];
+            const on = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                id={`triage-tab-${t.id}`}
+                role="tab"
+                aria-selected={on}
+                aria-controls="triage-panel"
+                tabIndex={on ? 0 : -1}
+                onClick={() => { setTab(t.id); setSelId(null); }}
+                className={`flex h-[34px] items-center gap-1.5 rounded-md border px-3 text-[13px] ${
+                  on ? "border-control bg-surface-3 font-semibold text-fg" : "border-transparent text-muted hover:text-fg-2"
+                }`}
+              >
+                {t.label}
+                <span className="font-mono text-[11.5px] text-faint-2">{n ?? "·"}</span>
+              </button>
+            );
+          })}
+        </div>
+        <span className="flex-1" />
+        <span className="flex max-w-full flex-wrap items-center gap-1.5 font-mono text-[11.5px] text-faint-2">
+          <Kbd>J</Kbd><Kbd>K</Kbd> move · <Kbd>1–4</Kbd> views · <Kbd>A…H</Kbd> answer · <Kbd>C</Kbd> type an answer · <Kbd>⌫</Kbd> undo
+        </span>
+      </div>
       {helpOpen && (
-        <div id="triage-help" role="note" className="border-b border-line bg-surface-2 px-5 py-2.5 text-small leading-relaxed text-muted">
+        <div id="triage-help" role="note" className="border-b border-line bg-surface-2 px-5 py-2.5 text-[13px] leading-relaxed text-muted">
           One keyboard-driven queue across this project's blockers, bugs, requests and collisions. It opens on
           Needs you — what a person can act on now, in priority order. Number keys switch views, j and k move,
           Enter runs the primary action and Backspace undoes it. Clustering reasons over this project's code graph only — overlaps across repos
           are not computed — a shared package name is a galaxy edge, not a collision.
         </div>
       )}
-
-      <div className="flex max-w-full flex-wrap items-center gap-4 border-b border-line px-6 py-2.5 text-muted">
-        <span className="flex items-baseline gap-2">
-          <span className="text-[22px] font-semibold leading-none text-fg">{loading || failedRead ? "—" : waitingCount}</span>
-          <span className="text-small">waiting</span>
-          <span className="font-mono text-meta text-faint-2">{processed.length} processed this session</span>
-        </span>
-        <div
-          className="h-1 w-40 overflow-hidden rounded-full bg-surface-3"
-          role="progressbar"
-          aria-label="Processed this session"
-          aria-valuemin={0}
-          aria-valuemax={total}
-          aria-valuenow={processed.length}
-        >
-          <div
-            className="h-full bg-accent"
-            style={{ width: total ? `${(processed.length / total) * 100}%` : "0%" }}
-          />
-        </div>
-        <span className="flex-1" />
-        {projectId && <ArbiterSwitch projectId={projectId} />}
-        <span className="flex max-w-full flex-wrap items-center gap-1.5 font-mono text-meta text-faint-2">
-          <Kbd>J</Kbd><Kbd>K</Kbd> move · <Kbd>1–4</Kbd> views · <Kbd>A…H</Kbd> answer · <Kbd>C</Kbd> type an answer · <Kbd>⌫</Kbd> undo
-        </span>
-      </div>
-
-      {projectId && <RulingsSummary projectId={projectId} />}
 
       {failedSources.length > 0 && (
         <div role="alert" className="border-b border-st-review/30 bg-st-review/[0.07] px-6 py-2 text-small text-st-review">
@@ -583,60 +588,22 @@ export function TriageView() {
         </div>
       )}
 
-      <div className="flex max-w-full flex-wrap gap-1.5 px-6 pt-3" role="tablist" aria-label="Triage views"
-        onKeyDown={(e) => {
-          const focused = (e.target as HTMLElement).id.replace("triage-tab-", "");
-          const i = VIEWS.findIndex((x) => x.id === focused);
-          if (i < 0) return;
-          const j = e.key === "ArrowRight" ? (i + 1) % VIEWS.length
-            : e.key === "ArrowLeft" ? (i + VIEWS.length - 1) % VIEWS.length
-            : e.key === "Home" ? 0 : e.key === "End" ? VIEWS.length - 1 : -1;
-          if (j < 0) return;
-          e.preventDefault();
-          e.stopPropagation();
-          setTab(VIEWS[j].id);
-          setSelId(null);
-          document.getElementById(`triage-tab-${VIEWS[j].id}`)?.focus();
-        }}>
-        {VIEWS.map((t) => {
-          const n = feedQ.data?.counts[t.id];
-          const on = tab === t.id;
-          return (
-            <button
-              key={t.id}
-              id={`triage-tab-${t.id}`}
-              role="tab"
-              aria-selected={on}
-              aria-controls="triage-panel"
-              tabIndex={on ? 0 : -1}
-              onClick={() => { setTab(t.id); setSelId(null); }}
-              className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-small ${
-                on ? "border-control bg-surface-3 text-fg" : "border-control text-muted hover:text-fg-2"
-              }`}
-            >
-              {t.label}
-              <span className="font-mono text-meta text-faint-2">{n ?? "·"}</span>
-            </button>
-          );
-        })}
-      </div>
-
       {/* The list filters (the approved design): search, Kind, Work, Waiting, recommendation.
           "Clear filters" shows only while one is on. */}
-      <div className="flex max-w-full flex-wrap items-center gap-2 px-6 pt-2 text-small text-muted">
+      <div className="flex max-w-full flex-wrap items-center gap-2 px-6 pt-3 text-[13px] text-muted">
         <input
           type="search"
           aria-label="Search the queue"
           placeholder="Search id, title, text…"
           value={filters.text}
           onChange={(e) => setFilters((f) => ({ ...f, text: e.target.value }))}
-          className="h-7 w-52 max-w-full rounded-md border border-control bg-surface px-2 text-small text-fg placeholder:text-faint-2"
+          className="h-[34px] w-52 max-w-full rounded-md border border-control bg-surface px-2 text-[13px] text-fg placeholder:text-faint-2"
         />
         <label className="flex items-center gap-1">
           Kind
           <select aria-label="Kind" value={filters.kind}
             onChange={(e) => setFilters((f) => ({ ...f, kind: e.target.value }))}
-            className="h-7 rounded-md border border-control bg-surface px-1.5 text-small text-fg">
+            className="h-[34px] rounded-md border border-control bg-surface px-1.5 text-[13px] text-fg">
             <option value="any">Any</option>
             <option value="bug">Bug</option>
             <option value="feature">Feature</option>
@@ -653,7 +620,7 @@ export function TriageView() {
           Work
           <select aria-label="Work" value={filters.work}
             onChange={(e) => setFilters((f) => ({ ...f, work: e.target.value }))}
-            className="h-7 rounded-md border border-control bg-surface px-1.5 text-small text-fg">
+            className="h-[34px] rounded-md border border-control bg-surface px-1.5 text-[13px] text-fg">
             <option value="any">Any</option>
             <option value="feature">Feature</option>
             <option value="maintenance">Maintenance</option>
@@ -664,35 +631,48 @@ export function TriageView() {
           Waiting
           <select aria-label="Waiting" value={filters.age}
             onChange={(e) => setFilters((f) => ({ ...f, age: e.target.value }))}
-            className="h-7 rounded-md border border-control bg-surface px-1.5 text-small text-fg">
+            className="h-[34px] rounded-md border border-control bg-surface px-1.5 text-[13px] text-fg">
             <option value="any">Any time</option>
             <option value="7d">Over 7 days</option>
             <option value="30d">Over 30 days</option>
           </select>
         </label>
-        <label className="flex items-center gap-1.5">
-          <input type="checkbox" aria-label="Has a recommendation" checked={filters.rec}
-            onChange={(e) => setFilters((f) => ({ ...f, rec: e.target.checked }))} />
+        <button type="button" aria-pressed={filters.rec}
+          onClick={() => setFilters((f) => ({ ...f, rec: !f.rec }))}
+          className={`h-[34px] rounded-md border px-3 text-[13px] ${filters.rec ? "border-fg bg-surface-3 font-semibold text-fg" : "border-control bg-surface text-muted hover:text-fg"}`}>
           Has a recommendation
-        </label>
+        </button>
         {activeFilters && (
           <button type="button" onClick={() => setFilters(NO_FILTERS)}
-            className="h-7 rounded-md border border-control px-2 text-small text-muted hover:text-fg">
+            className="h-[34px] rounded-md border border-control px-2 text-[13px] text-muted hover:text-fg">
             Clear filters
           </button>
         )}
+        <span className="flex-1" />
+        <button type="button" aria-expanded={settingsOpen} aria-controls="arbiter-settings"
+          onClick={() => setSettingsOpen((o) => !o)}
+          className="h-[34px] rounded-md border border-control bg-surface-2 px-3 text-[13px] text-fg-2 hover:text-fg">
+          Arbiter settings · {arbiterQ.data ? (arbiterQ.data.on ? "on" : "off") : "…"} {settingsOpen ? "▾" : "▸"}
+        </button>
       </div>
 
-      <div role="tabpanel" id="triage-panel" aria-labelledby={`triage-tab-${tab}`} className="flex min-h-0 flex-1 flex-col">
+      {settingsOpen && projectId && (
+        <div id="arbiter-settings" className="mx-6 mt-2 rounded-lg border border-line bg-surface px-3 py-2.5">
+          <ArbiterSwitch projectId={projectId} />
+          <RulingsSummary projectId={projectId} />
+        </div>
+      )}
+
+      <div role="tabpanel" id="triage-panel" aria-labelledby={`triage-tab-${tab}`} className="flex min-h-0 flex-col lg:flex-1">
       {queueClear ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-6 pt-3">
           <ClearCard processed={processed.length} />
           {processedCard}
         </div>
       ) : (
-      <div className="grid min-h-0 flex-1 content-start items-start gap-3 p-6 pt-3 lg:grid-cols-[360px_1fr]">
-        <div className="flex max-h-full min-h-0 flex-col overflow-hidden rounded-[13px] border border-line bg-surface">
-          <div className="min-h-0 overflow-y-auto overflow-x-hidden" role="listbox" aria-label="Triage queue">
+      <div data-testid="triage-split" className="mx-6 mb-6 mt-3 grid rounded-[13px] border border-line bg-surface lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(360px,1fr)_2fr] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden">
+        <div className="flex min-w-0 flex-col border-b border-line lg:min-h-0 lg:overflow-hidden lg:border-b-0 lg:border-r">
+          <div className="min-w-0 overflow-x-hidden lg:min-h-0 lg:flex-1 lg:overflow-y-auto" role="listbox" aria-label="Triage queue">
             {failedRead ? (
               <PlannerError message={FETCH_FAILED} onRetry={() => void feedQ.refetch()} />
             ) : loading ? (
@@ -726,7 +706,7 @@ export function TriageView() {
                   <Fragment key={r.id}>
                     {header && (
                       <div role="presentation" data-testid="needs-you-group"
-                        className="px-3 pb-1 pt-2 font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
+                        className="px-3 pb-1 pt-2 font-mono text-[11.5px] font-semibold uppercase tracking-[0.07em] text-muted">
                         {header} · {groupCount}
                       </div>
                     )}
@@ -734,21 +714,19 @@ export function TriageView() {
                       role="option"
                       aria-selected={on}
                       onClick={() => setSelId(r.id)}
-                      className={`m-1.5 cursor-pointer relative rounded-lg border px-3 py-2 ${on ? "border-control bg-surface-2" : "border-transparent hover:bg-surface-2"}`}
+                      className={`m-1.5 cursor-pointer relative rounded-lg border px-3 py-2 ${on ? "border-control bg-surface-3" : "border-transparent hover:bg-surface-2"}`}
                     >
-                      {tag.edge && <span data-testid="row-edge" className={`absolute inset-y-1 left-0 w-[3px] rounded ${tag.edge}`} aria-hidden />}
-                      <div className="flex items-start gap-2.5">
-                        <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${kindDot(r)}`} aria-hidden />
-                        <span className={`min-w-0 flex-1 text-body leading-snug ${on ? "text-fg" : "text-fg-2"}`}>{rowTitle(r)}</span>
-                        <span className="shrink-0 font-mono text-meta text-faint-2">{formatAge(r.age_seconds)}</span>
+                                      <div className="flex items-start gap-2.5">
+                        <span className={`min-w-0 flex-1 text-lead font-medium leading-snug ${on ? "text-fg" : "text-fg-2"}`}>{rowTitle(r)}</span>
+                        <span className="shrink-0 font-mono text-[11.5px] text-faint-2">{formatAge(r.age_seconds)}</span>
                       </div>
                       {/* The approved design's four lines: title and age (above); next step;
                           bot, type of work and PRD; id and why it is ranked here. Each is one
                           line of text, so it wraps as text and not as columns. */}
-                      <div className="mt-0.5 pl-[18px] text-small text-fg-2" data-testid="row-next-step">
-                        {leaving[r.id]?.ok ? <span className="text-st-done">{nextStep}</span> : nextStep}
+                      <div className="mt-0.5 text-[13px] text-fg-2" data-testid="row-next-step">
+                        {leaving[r.id]?.ok ? <span className="text-st-done">{nextStep}</span> : r.view === "needs_you" ? <span className="text-st-review">{nextStep}</span> : nextStep}
                       </div>
-                      <div className="mt-0.5 pl-[18px] font-mono text-meta text-faint-2" data-testid="row-work">
+                      <div className="mt-0.5 text-body text-muted" data-testid="row-work">
                         {r.agent?.model && (
                           <span className="mr-1.5 inline-block align-middle">
                             <TriageBot hop={on} move={askerMove(leaving[r.id]?.mode)}>
@@ -760,7 +738,7 @@ export function TriageView() {
                         {r.prd ? ` · ${r.prd.title ? `${r.prd.id} — ${r.prd.title}` : r.prd.id}` : ""}
                         {r.outpost ? ` · ${r.outpost}` : ""}
                       </div>
-                      <div className="mt-0.5 pl-[18px] font-mono text-meta text-faint-2" data-testid="row-meta">
+                      <div className="mt-0.5 font-mono text-[11.5px] text-faint-2" data-testid="row-meta">
                         {tag.word.toLowerCase() !== step && <><span className={tag.text}>{tag.word}</span> · </>}
                         {r.id}
                         {rank ? ` · ${rank}` : ""}
@@ -779,7 +757,7 @@ export function TriageView() {
         </div>
 
         {sel && (
-          <div className="max-h-full min-h-0 overflow-y-auto overflow-x-hidden rounded-[13px] border border-line bg-surface">
+          <div className="min-w-0 overflow-x-hidden overflow-y-auto lg:min-h-0 lg:max-h-full">
             {decisionPending ? (
               <p data-testid="decision-refresh" className="px-4 py-5 text-small text-muted">Reading this question…</p>
             ) : (
@@ -839,7 +817,7 @@ function ReasonDialog({ action, onCancel, onSend }: {
       <div className="w-[380px] rounded-[13px] border border-line-2 bg-surface-2 p-5">
         <div className="text-lead font-semibold">{action.label}?</div>
         <p className="mt-2 text-small leading-relaxed text-muted">{action.confirm}</p>
-        <label htmlFor="triage-reason" className="mt-3 block font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
+        <label htmlFor="triage-reason" className="mt-3 block font-mono text-[11.5px] uppercase tracking-[0.07em] text-faint-2">
           Reason
         </label>
         <textarea
@@ -915,5 +893,5 @@ function ClearCard({ processed }: { processed: number }) {
 }
 
 function Kbd({ children }: { children: ReactNode }) {
-  return <kbd className="rounded border border-control bg-surface-3 px-1 font-mono text-micro text-muted">{children}</kbd>;
+  return <kbd className="rounded border border-control bg-surface-3 px-1 font-mono text-small text-muted">{children}</kbd>;
 }

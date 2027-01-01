@@ -322,14 +322,14 @@ export function actionsFor(
   if (row.kind === "blocker") {
     const owner = row.owner ?? "the agent";
     const escalate: TriageAction = {
-      key: "e", label: "Escalate",
+      key: "e", label: "Send to the project owners",
       run: async () => {
         await api.blockerAction(row.id, "escalate");
         return { result: "Escalated to project owner", undo: () => api.undoBlocker(row.id) };
       },
     };
     const snooze: TriageAction = {
-      key: "s", label: "Snooze 1d",
+      key: "s", label: "Snooze 1 day",
       run: async () => {
         await api.snoozeBlocker(row.id, iso(24 * HOUR));
         return { result: "Snoozed until tomorrow", undo: () => api.undoBlocker(row.id) };

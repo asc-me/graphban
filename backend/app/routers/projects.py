@@ -24,6 +24,7 @@ from app.security.deps import get_agent_key, get_current_user
 from app.services import areas as areas_svc
 from app.services import audit_export as audit_export_svc
 from app.services import code_sync
+from app.services import contributions as contributions_svc
 from app.services import events as events_svc
 from app.services import gitops
 from app.services import handles
@@ -755,6 +756,117 @@ def patch_gitops(project_id: str, body: GitopsPatch, db: Session = Depends(get_d
     )
     view = gitops.resolve(db, project_id)
     return gitops.fill_writable(view, db, user.id)
+
+
+#: GRPH-3555, P170. Changing a repository's contribution method is a signed-in owner's
+#: or admin's act; an agent API key can read it and cannot write it.
+CONTRIBUTION_RULE = "project.contribution_owner_or_admin"
+
+
+class ContributionWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    method: str = "own"
+    target_repo: str | None = None
+    target_branch: str | None = None
+    auto_merge: bool = False
+    never_sent_paths: list[str] | None = None
+
+
+def _contribution_person(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User:
+    """A signed-in person; an API key is refused by name before any project is looked up."""
+    bearer = _bearer(authorization)
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(
+            403,
+            "changing a contribution setting is a person's act: a signed-in owner or admin "
+            "can change it, and an API key cannot",
+            rule_id=CONTRIBUTION_RULE,
+            hint="a signed-in owner or admin changes it from Settings → Project",
+        )
+    return get_current_user(request=request, authorization=authorization, db=db)
+
+
+def _contribution_reader(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """A person's session or an agent API key: both may read a contribution setting."""
+    bearer = _bearer(authorization)
+    if bearer and not is_api_key(bearer) and not x_api_key:
+        return get_current_user(request=request, authorization=authorization, db=db)
+    return get_agent_key(request=request, authorization=authorization, x_api_key=x_api_key,
+                         db=db)
+
+
+@router.get("/{project_id}/contributions")
+def get_contributions(
+    project_id: str,
+    repo: str | None = None,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """Read a project's repository contribution methods (GRPH-3555, P170).
+
+    A signed-in project reader or an agent API key may read. With `?repo=` the reply holds
+    that repository's setting (no row reads as `own`); without it, every stored setting.
+    A project the key cannot read is 404.
+    """
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_readable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        if repo is not None and repo.strip():
+            rows = [contributions_svc.read(db, project_id, repo)]
+        else:
+            rows = contributions_svc.list_for_project(db, project_id)
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    return {"contributions": rows}
+
+
+@router.put("/{project_id}/contributions")
+def set_contribution(
+    project_id: str,
+    body: ContributionWrite,
+    db: Session = Depends(get_db),
+    user: User = Depends(_contribution_person),
+):
+    """Store one repository's contribution method (GRPH-3555, P170).
+
+    A signed-in project owner or admin only; an API key is refused by name, another member
+    is refused, and both refusals name `project.contribution_owner_or_admin`.
+    """
+    authz.require_writable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(
+            403,
+            "changing a contribution setting requires the project owner or an admin; "
+            "a signed-in owner or admin can change it",
+            rule_id=CONTRIBUTION_RULE,
+        )
+    try:
+        saved = contributions_svc.set_contribution(
+            db, project_id, body.repo, method=body.method, target_repo=body.target_repo,
+            target_branch=body.target_branch, auto_merge=body.auto_merge,
+            never_sent_paths=body.never_sent_paths,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    events_svc.record_user(
+        db, user, action="update_contribution", target_type="project", target_id=project_id,
+        project_id=project_id, meta={"repo": saved["repo"], "method": saved["method"]},
+    )
+    return saved
 
 
 @router.get("/{project_id}/areas")

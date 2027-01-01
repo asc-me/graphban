@@ -56,3 +56,27 @@ org's `prd_link_accept_agents` setting. A removed project link stops counting; l
 already accepted stay accepted. Decline and unlink are unchanged, and they outrank the project
 link: once a pair has been declined or unlinked, a re-request stays pending until a person
 decides it (GRPH-2805).
+
+## Link actions (GRPH-P174)
+
+Each project link row stores two lists of actions: `forward_actions` (what the from project's
+agents may do in the to project) and `back_actions` (the other way). The eight actions are
+`read_prds`, `read_tickets`, `read_specs`, `open_prds`, `open_tickets`, `wait_on_tickets`
+(needs `read_tickets`), `edit_prds` (needs `open_prds`) and `edit_tickets` (needs
+`open_tickets`); `services/link_actions.py` is the only place they are spelled out. A new link
+has all eight on both ways; turning one off turns off what needs it (`link_actions.turn_off`).
+Links made before the lists existed store the reach they had: forward all eight, back only the
+open and edit actions, and `back_fixes_only` true so the linked side still opens only fixes.
+A new link stores `back_fixes_only` false. Changing a stored list (`link_actions.write_lists`)
+clears that limit. `project_links.as_dict` and `list_touching` return both lists and the flag.
+Nothing enforces them yet; `security/authz.py` still decides.
+
+## Contract negotiation (GRPH-3668)
+
+A project link can carry one open contract negotiation: clauses and turns stored in
+`contract_negotiations`, `contract_negotiation_clauses` and `contract_negotiation_turns`
+(see `data-model.md`). `services/negotiations.py:take_turn` accepts a turn only from the side
+whose turn it is (`from` or `to`), needs an answer to every clause waiting for that side, and
+locks the negotiation row so two turns sent together store one. A clause is agreed when both
+sides accepted the same text; when every clause is agreed the state is `ready_to_sign`.
+Removing the link stops the open negotiation and keeps its rows. No agent, key or page yet.
