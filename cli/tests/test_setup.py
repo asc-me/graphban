@@ -2308,6 +2308,8 @@ def test_branching_measures_first_and_changes_nothing_without_a_yes(tmp_path):
             in body)
     assert "A number you could not read is unknown, not zero." in body
     assert "is not a branching problem" in body
+    assert "compare the git tree the last passing pull request run checked out" in body
+    assert "A head behind the base does not prove this" in body
     assert '"Keep what you have" is a full answer' in body
     assert "ask before you delete" in body
     assert "It may be the only copy of the work." in body

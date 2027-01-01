@@ -19,7 +19,7 @@ Read the last 200 merged pull requests, or say how many there were. Read every o
 
 1. **Life of a change.** Hours from open to merge and lines changed: the median and the 90th percentile.
 2. **Collisions.** Open pull requests that conflict now, and pairs that touch the same file. Name the files that recur. GitHub works out conflicts on request, so read an `UNKNOWN` again before you count it.
-3. **What lands untested.** For the last 40 merges, how many commits the head was behind the base when it merged. Above zero, the merged tree is one no pull request run tested.
+3. **What lands untested.** For the last 40 merges, compare the git tree the last passing pull request run checked out with the tree that landed. If they differ, that result was first tested after it landed. A head behind the base does not prove this: a GitHub `pull_request` run checks out a temporary merge with the base by default, not the head. The run's checkout log names that commit. If you cannot read it, the answer is unknown. Report how far heads were behind as its own number.
 4. **Why the base breaks.** For each of the last 20 failed runs on the base branch: did the pull request pass, was it behind, and which step failed? A failed scan, lint or host on a pull request that was up to date is not a branching problem.
 5. **Repeats.** CI runs per pull request, and how many were cancelled because the branch or the base moved.
 6. **Releases.** How often, from which branch, and whether an older version still gets fixes.
