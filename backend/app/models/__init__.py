@@ -6247,6 +6247,18 @@ class PrdLink(Base):
     __table_args__ = (UniqueConstraint("prd_a_id", "prd_b_id", name="uq_prd_link_pair"),)
 
 
+_ALL_LINK_ACTIONS_JSON = (
+    '["read_prds", "read_tickets", "read_specs", "open_prds", "open_tickets", '
+    '"wait_on_tickets", "edit_prds", "edit_tickets"]'
+)
+
+
+def _all_link_actions() -> list:
+    from app.services.link_actions import default_actions
+
+    return default_actions()
+
+
 class ProjectLink(Base):
     """A one-way link from one project to another on this deployment (GRPH-P130).
 
@@ -6281,6 +6293,12 @@ class ProjectLink(Base):
     agreed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     decided_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: What the from project's agents may do in the to project, and the other way
+    #: (GRPH-P174). Names come from `services/link_actions.py`. Stored, not yet enforced.
+    forward_actions: Mapped[list] = mapped_column(
+        JSON, default=_all_link_actions, server_default=_ALL_LINK_ACTIONS_JSON)
+    back_actions: Mapped[list] = mapped_column(
+        JSON, default=_all_link_actions, server_default=_ALL_LINK_ACTIONS_JSON)
 
     @property
     def is_live(self) -> bool:

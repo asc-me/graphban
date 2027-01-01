@@ -105,6 +105,8 @@ def as_dict(link: ProjectLink) -> dict:
         "agreed_at": _iso(link.agreed_at),
         "decided_at": _iso(link.decided_at),
         "decided_by_user_id": link.decided_by_user_id,
+        "forward_actions": list(link.forward_actions or []),
+        "back_actions": list(link.back_actions or []),
     }
 
 
