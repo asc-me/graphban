@@ -9,6 +9,7 @@ import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { SpecsLibraryView } from "@/features/prds/SpecsLibraryView";
+import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
 import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
 import { Markdown } from "@/lib/markdown";
 import type { HarnessCell, HarnessReport, Item } from "@/lib/types";
@@ -58,7 +59,97 @@ const SHELL_USER = {
   avatar: "#6aa", initials: "PE", license_current: true,
 };
 
+/**
+ * `?view=project-links` (GRPH-3649): the real Linked projects panel. One outgoing link with a
+ * contract and a link rule, one incoming link made by a person, one request this owner can
+ * answer, and one removed link. The raw user and key ids are in the payload on purpose: the
+ * panel must not print them.
+ */
+const LINK_PROJECTS = [
+  { id: "grph", name: "Graphban", tag: "GRPH", accent: "#c6f24e" },
+  { id: "gbc", name: "Graphban Control", tag: "GBC", accent: "#7aa2ff" },
+  { id: "gbr", name: "Graphban Rules", tag: "GBR", accent: "#e0a0c8" },
+  { id: "flt", name: "Fleet Box", tag: "FLT", accent: "#f0c674" },
+  { id: "old", name: "Old Ledger", tag: "OLD", accent: "#8b939c" },
+];
+
+function linkRow(over: Record<string, unknown>) {
+  return {
+    from_project_id: "grph",
+    to_project_id: "gbc",
+    created_by_agent_id: null,
+    created_by_key_id: null,
+    created_by_user_id: null,
+    created_at: "2026-12-18T12:00:00Z",
+    removed_at: null,
+    removed_by_agent_id: null,
+    removed_by_key_id: null,
+    removed_by_user_id: null,
+    rule_spec_ids: [] as string[],
+    contract_spec_ids: [] as string[],
+    filing: "open",
+    consent: "live",
+    can_answer: false,
+    ...over,
+  };
+}
+
+const LINK_ROWS = [
+  linkRow({
+    id: "pjl_out",
+    direction: "out",
+    to_project_id: "gbc",
+    created_by_agent_id: "GRPH-A55379",
+    contract_spec_ids: ["spec-contract"],
+    rule_spec_ids: ["spec-rule"],
+  }),
+  linkRow({
+    id: "pjl_in",
+    direction: "in",
+    from_project_id: "gbr",
+    to_project_id: "grph",
+    created_by_user_id: "user_ada",
+    created_at: "2026-12-01T12:00:00Z",
+  }),
+  linkRow({
+    id: "pjl_wait",
+    direction: "in",
+    from_project_id: "flt",
+    to_project_id: "grph",
+    created_by_agent_id: "GRPH-A1",
+    created_at: "2026-12-20T09:00:00Z",
+    consent: "requested",
+    can_answer: true,
+    filing: "the link from flt to grph is waiting for the owner of grph",
+  }),
+  linkRow({
+    id: "pjl_gone",
+    direction: "out",
+    to_project_id: "old",
+    created_by_key_id: "key_1",
+    created_at: "2026-10-03T09:00:00Z",
+    removed_at: "2026-12-10T08:00:00Z",
+    filing: "the link from grph to old is gone",
+  }),
+];
+
+/** Answers only the project-links view. `undefined` leaves the shared stub in charge. */
+function projectLinksAnswer(path: string): unknown {
+  if (new URLSearchParams(location.search).get("view") !== "project-links") return undefined;
+  if (path === "/api/projects") return LINK_PROJECTS;
+  if (path === "/api/auth/me/memberships") {
+    return [
+      { project_id: "grph", project_name: "Graphban", accent: "#c6f24e", role: "owner", access: "write" },
+      { project_id: "gbc", project_name: "Graphban Control", accent: "#7aa2ff", role: "admin", access: "write" },
+    ];
+  }
+  if (/^\/api\/projects\/[^/]+\/links$/.test(path)) return { results: LINK_ROWS };
+  return undefined;
+}
+
 function answer(path: string): unknown {
+  const linked = projectLinksAnswer(path);
+  if (linked !== undefined) return linked;
   // `?view=shell` (GRPH-3609): the signed-in app frame, self-host.
   if (path === "/api/auth/me") return SHELL_USER;
   if (path === "/api/me/alerts") return { alerts: [], unread: 0 };
@@ -254,6 +345,16 @@ createRoot(document.getElementById("root")!).render(
             </Route>
           </Routes>
         </AuthProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  ) : view === "project-links" ? (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/p/GRPH/settings/project"]}>
+        <ProjectProvider>
+          <main className="p-4">
+            <ProjectLinksPanel />
+          </main>
+        </ProjectProvider>
       </MemoryRouter>
     </QueryClientProvider>
   ) : view === "specs-list" ? (
