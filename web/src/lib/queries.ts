@@ -4,7 +4,7 @@ import * as React from "react";
 import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
-import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, ProjectArea, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
+import type { AutoUpdatePatch, ContributionSetting, ContributionWrite, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, ProjectArea, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
 import type { TriageFeed } from "./types";
 
 export const keys = {
@@ -86,6 +86,7 @@ export const keys = {
   installations: ["installations"] as const,
   registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
+  contributions: (projectId: string, repo?: string) => ["contributions", projectId, repo ?? null] as const,
 };
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -1771,6 +1772,29 @@ export function usePutProjectAreas(projectId: string) {
   return useMutation({
     mutationFn: (areas: ProjectArea[]) => api.putProjectAreas(projectId, areas),
     onSuccess: (data) => qc.setQueryData(["project-areas", projectId], data),
+  });
+}
+
+/** One repository's contribution setting (GRPH-3555, GRPH-3559, P170). A repository with no
+ * stored row reads as `own`. */
+export function useContribution(projectId: string, repo: string) {
+  return useQuery({
+    queryKey: keys.contributions(projectId, repo),
+    queryFn: () => api.contributions(projectId, repo),
+    enabled: !!projectId && !!repo,
+    select: (data): ContributionSetting | undefined => data.contributions[0],
+  });
+}
+
+/** Save one repository's contribution setting; owner or admin only. */
+export function useSetContribution(projectId: string, repo: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: ContributionWrite) => api.setContribution(projectId, body),
+    onSuccess: (saved) => {
+      qc.setQueryData(keys.contributions(projectId, repo), { contributions: [saved] });
+      qc.invalidateQueries({ queryKey: ["contributions", projectId] });
+    },
   });
 }
 
