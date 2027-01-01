@@ -4304,19 +4304,6 @@ def _bug_inputs(item: Item) -> str:
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
                 *, closed_by_owner: bool = False, actor_role: str | None = None,
                 **fields) -> Item | None:
-    """Patch fields or advance status, then look again for work shared across a link
-    when the text changed (GRPH-3669). See `_update_item`."""
-    item = _update_item(db, item_id, defer, submitted_by, closed_by_owner=closed_by_owner,
-                        actor_role=actor_role, **fields)
-    if item is not None and any(k in fields for k in ("title", "description")):
-        from app.services import negotiations
-        negotiations.recheck_project(db, item.project_id)
-    return item
-
-
-def _update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
-                 *, closed_by_owner: bool = False, actor_role: str | None = None,
-                 **fields) -> Item | None:
     """Patch fields or advance status.
 
     `submitted_by` is who is making THIS call — an agent id, or `key:<name>` for a bare
@@ -4935,6 +4922,10 @@ def _update_item(db: Session, item_id: str, defer=None, submitted_by: str | None
         from app.services import harness as harness_svc
         harness_svc.on_bug_updated(db, item)
         db.commit()
+    if any(k in fields for k in ("title", "description")):
+        # GRPH-3669: new text may name the other project of a link.
+        from app.services import negotiations
+        negotiations.recheck_project(db, item.project_id)
     return item
 
 
