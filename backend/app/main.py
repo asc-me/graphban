@@ -203,6 +203,16 @@ async def lifespan(app: FastAPI):
         logger.warning("flow stage retention pass failed; expired rows stay until the next "
                        "boot", exc_info=True)
 
+    # GRPH-3688: migration 0374 moved attempts between size bands; rebuild those weeks now.
+    try:
+        from app.services import harness as harness_svc
+
+        with leader.boot_lock(), SessionLocal() as _hdb:
+            harness_svc.reroll_rebanded(_hdb)
+    except Exception:  # noqa: BLE001
+        logger.warning("harness rollup re-banding failed; marked weeks re-roll when the "
+                       "harness page is next read", exc_info=True)
+
     # GRPH-55's deferral, evaluated (GRPH-540). It parked real scaling work behind a precise
     # trigger — first project over ~5k items — and nothing checked it, so the condition could
     # only fire if somebody re-measured on a hunch. Here rather than beside `check_security`
