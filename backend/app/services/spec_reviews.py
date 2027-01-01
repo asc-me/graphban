@@ -200,7 +200,32 @@ def record_review(db: Session, *, project_id: str, slug: str, commit: str,
         if f["severity"] in AUTO_FILED:
             _file_fix(db, finding)
     db.commit()
-    return _view(row)
+    return {**_view(row), **_read_scope(db, row)}
+
+
+def _read_scope(db: Session, r: SpecReview) -> dict:
+    """What a review read and carried (GRPH-3469). With no earlier review every section was
+    read. After one, it read the sections whose text changed since that review plus every
+    finding still open, and carries the rest forward marked with the version last read."""
+    prev = db.scalars(select(SpecReview).where(
+        SpecReview.project_id == r.project_id, SpecReview.slug == r.slug,
+        SpecReview.created_at < r.created_at, SpecReview.id != r.id
+    ).order_by(SpecReview.created_at.desc())).first()
+    now = r.section_hashes or {}
+    if prev is None:
+        return {"sections_read": sorted(h or "(introduction)" for h in now),
+                "carried_forward": [], "previous_version": None}
+    then = prev.section_hashes or {}
+    read = sorted(h or "(introduction)" for h in set(now) | set(then)
+                  if now.get(h) != then.get(h))
+    older = db.scalars(select(SpecFinding).where(
+        SpecFinding.project_id == r.project_id, SpecFinding.slug == r.slug,
+        SpecFinding.review_id != r.id, SpecFinding.created_at <= r.created_at)).all()
+    carried = [{"id": f.id, "severity": f.severity, "summary": f.summary,
+                "state": effective_state(f), "version_read": prev.spec_version}
+               for f in older]
+    return {"sections_read": read, "carried_forward": carried,
+            "previous_version": prev.spec_version}
 
 
 def _fingerprint(severity: str, summary: str) -> str:
@@ -367,7 +392,7 @@ def security_review(db: Session, *, project_id: str, slug: str,
     rows = docs._spec_rows(db, project_id, slug)
     changed = (_changed_sections(db, project_id, slug, row)
                if rows and docs.spec_label(rows[-1]) != row.spec_version else [])
-    return {"title": "Security review", "status": "Reviewed", **_view(row),
+    return {"title": "Security review", "status": "Reviewed", **_view(row), **_read_scope(db, row),
             "current_version": docs.spec_label(rows[-1]) if rows else row.spec_version,
             "changed_sections": changed,
             "findings": [finding_view(f, details=include_details) for f in found]}
