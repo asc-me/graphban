@@ -770,8 +770,8 @@ PRD_KEY_REFUSED_WRITES = frozenset({
     "bench", "set_entitlement", "put_preamble", "put_document",
     "put_contract", "create_project_link", "remove_project_link", "request_prd_link",
     "decide_prd_link", "propose_rule", "publish_memory", "reject_memory",
-    "review_recommendation", "recommend_ruling", "file_finding", "file_suggested_item",
-    "resolve_finding", "record_scan", "open_design", "put_canvas", "put_set_constraints",
+    "review_recommendation", "recommend_ruling", "record_spec_review", "file_finding",
+    "file_suggested_item", "resolve_finding", "record_scan", "open_design", "put_canvas", "put_set_constraints",
     "compile_prompts", "confirm_tier",
     # A PRD drain does not file an outside-review item (request_review names no PRD) or
     # post on a PRD-link thread (post_comment names a two-project link).
@@ -905,8 +905,9 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
     # narrowed to are this PRD's. `wave` is the tag stored on the new key.
     ("POST", "/fleet/keys"): PrdKeyRoute(
         ids={"body:project_id": "project", "body:review_seat": "seat_id",
-             "body:item": "item", "body:arbiter_seat": "seat_id", "body:question": "item"},
-        plain=_fields("body", "role also[] wave label machine model harness")),
+             "body:item": "item", "body:arbiter_seat": "seat_id", "body:question": "item",
+             "body:spec_review_seat": "seat_id"},
+        plain=_fields("body", "role also[] wave label machine model harness spec_slug")),
     ("POST", "/fleet/merger-lease"): PrdKeyRoute(
         ids=_DRAIN_HOST_IDS, plain=_fields("body", "agent_id release"),
         needs=("body:drain", "body:scope")),

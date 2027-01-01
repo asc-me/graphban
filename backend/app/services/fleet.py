@@ -1764,6 +1764,8 @@ TOOL_ROLES: dict[str, tuple[str, ...]] = {
     # The self-review ban is keyed on authorship (`built_by != agent_id`), not on role,
     # so merging the roles costs no invariant that is keyed on authorship.
     "claim_review": ("worker",),
+    # GRPH-3467: a spec reviewer is a worker; the planner has no use for the recording.
+    "record_spec_review": ("worker",),
     "sign_off": ("worker",),
     # GRPH-1472: the planner (until) returns a red-CI review to its author once. It may not
     # `sign_off`: that stays worker-only, so a planner still cannot approve anything.
@@ -1915,9 +1917,6 @@ OPEN_TOOLS: dict[str, str] = {
     # ---- work verbs: bounded by ownership rather than by role ----------------------------
     "create_item": "any role may record work that needs doing; creating is not claiming",
     "request_review": "files a review item for an outside pull request, like create_item; filing is not reviewing",
-    "record_spec_review": "records a spec review on the key's own spec and nothing else "
-                          "(GRPH-3467); the key is an allowlist and the service refuses a "
-                          "cheap-tier or non-independent reviewer",
     "recommend_ruling": "records a recommendation on a decision wait and nothing else (GRPH-3107): "
                         "the wait stays open, its dependents stay blocked, no claim moves",
     "update_item": "the worker's verb, and its authority is bounded by WORKER_STATUS_CEILING "

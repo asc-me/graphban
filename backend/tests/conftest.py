@@ -234,7 +234,7 @@ def _kind_gate_marker(config):
 PROJECT_GUARD_FILES = frozenset({
     "test_acceptance_mcp_surface.py", "test_agent_calls.py",
     "test_an_unreadable_revision_is_not_a_bounce.py", "test_api.py",
-    "test_authority_gates.py", "test_bootstrap.py", "test_bound_only_seat.py",
+    "test_authority_gates.py", "test_spec_review_seat.py", "test_bootstrap.py", "test_bound_only_seat.py",
     "test_box_settings_admin.py", "test_ci_pull.py", "test_ci_shape.py",
     "test_clustering_symbols.py", "test_code_graph_analysis.py", "test_code_map_bounded.py",
     "test_collision_shared_files.py", "test_compose_settings.py",
