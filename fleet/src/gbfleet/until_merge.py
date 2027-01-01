@@ -1085,14 +1085,21 @@ def _push_review_head(repo: Path, branch: str, base: str, item: str, head: str) 
     """Push `head`, the head under review, when the remote lacks it (GRPH-3623).
 
     "" when the remote holds it, this call put it there, or there is nothing to say (no
-    remote, no answer, or the commits past it are another item's). Else why it is unpushed.
+    remote, or the commits past it are another item's). A remote that did not answer
+    is reported with the lookup's reason and `head`. Else why it is unpushed.
     Never forced.
     """
     from .supervisor import _carries_another_item
 
     try:
         remote = wt_mod.remote_name(repo, branch)
-        if not remote.known or not remote.remote:
+        # A failed lookup is not "the remote holds the old head". Saying nothing here
+        # makes `_ci_attested` wait for CI on that head (GRPH-3623).
+        if not remote.known:
+            why = (remote.reason or "ls-remote failed").strip()
+            named = remote.remote or "the remote"
+            return f"{named} lookup failed: {why}; the head under review is {head}"
+        if not remote.remote:
             return ""
         if remote.exists:
             if not _tip(repo, f"{remote.sha}^{{commit}}"):

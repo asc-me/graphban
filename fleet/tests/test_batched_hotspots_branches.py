@@ -921,3 +921,37 @@ def test_the_drain_pushes_or_names_an_unpushed_review_head(
     else:
         assert _remote_sha(bare, nxt) == rework
         assert "review_head_pushed" in events
+
+
+def test_a_failed_remote_lookup_names_the_newer_head(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """An origin that cannot be asked is not a wait for CI on the old head.
+
+    Sabotage: `_push_review_head` returns "" when `remote_name.known` is false.
+    The bare remote stays at the first build and the only event is
+    `review_waits_on_ci` for the old SHA.
+    """
+    from gbfleet import observe, until_merge
+
+    bare, _tree, nxt, _child, _ledger = _mate_with_a_pr(git_repo, tmp_path, running=True)
+    old = _remote_sha(bare, nxt)
+    rework = _git(git_repo, "rev-parse", nxt)
+    _git(git_repo, "remote", "set-url", "origin", str(tmp_path / "offline"))
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(observe, "emit", lambda event, **kw: events.append((event, kw)))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda _r, _b: ("pending", old, ""))
+    monkeypatch.setattr(until_merge, "_release_if_ci_will_not_run", lambda *_a, **_k: False)
+    rows = [{"id": "GRPH-2", "branch": nxt, "evidence": []}]
+
+    until_merge._ci_attested(rows, git_repo, set(), base="origin/main")
+
+    assert _remote_sha(bare, nxt) == old
+    names = [name for name, _kw in events]
+    assert "review_waits_on_ci" not in names, events
+    reported = [kw for name, kw in events if name == "review_head_unpushed"]
+    assert len(reported) == 1, events
+    detail = reported[0]["detail"]
+    assert reported[0]["commit"] == rework
+    assert rework in detail
+    assert "offline" in detail
