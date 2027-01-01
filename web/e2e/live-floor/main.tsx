@@ -4,6 +4,15 @@ import { MemoryRouter } from "react-router-dom";
 import { liveFixtureFetch } from "@/features/live/liveFixture";
 import { LiveView } from "@/features/live/LiveView";
 import { ProjectProvider } from "@/features/ProjectContext";
+// Match the fonts loaded by src/main.tsx. The outline test also checks the
+// system fonts used by the original fixture.
+import "@fontsource/ibm-plex-sans/400.css";
+import "@fontsource/ibm-plex-sans/500.css";
+import "@fontsource/ibm-plex-sans/600.css";
+import "@fontsource/ibm-plex-sans/700.css";
+import "@fontsource/ibm-plex-mono/400.css";
+import "@fontsource/ibm-plex-mono/500.css";
+import "@fontsource/ibm-plex-mono/600.css";
 import "@/index.css";
 
 /**
