@@ -370,7 +370,8 @@ class Fleet:
         # the forgotten `mcp` that held the lock for a day. A running child is.
         if self.lock is not None and any(child.running for child in self.children):
             self.lock.touch()
-        watch_tick(self.wave, self.children, self.limits, self.client, debug=debug)
+        watch_tick(self.wave, self.children, self.limits, self.client, debug=debug,
+                   repo=self.repo)
         adopt_mod.persist(adopt_mod.children_path(self.repo), self.children)
 
     def find(self, agent_id: str | None, pid: int | None) -> Child | None:

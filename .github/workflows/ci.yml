@@ -9,6 +9,18 @@ on:
   push:
     branches: [main, stable]
   pull_request:
+  # GRPH-3612: group-trial.yml calls this workflow so a trial run uses the same
+  # suites as a pull request. Check names on a PR stay those of this file, because
+  # a PR still triggers ci.yml directly. `trial` skips attestation; `checkout_sha`
+  # is the merge the trial built, which is not github.sha of the dispatch.
+  workflow_call:
+    inputs:
+      trial:
+        type: boolean
+        default: false
+      checkout_sha:
+        type: string
+        default: ""
 
 # A newer push to a PR branch supersedes the older run (GRPH-2822): only the head's
 # `suite_green` is ever read, by the drain and by the sign-off gate, so a superseded run only
@@ -26,7 +38,7 @@ on:
 #
 # `security-scans` keeps its own job-level group; this one sits above it.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.head_ref) || github.ref == 'refs/heads/main' && 'ci-main' || format('{0}-{1}', github.ref, github.sha) }}
+  group: ci-${{ inputs.trial == true && format('trial-{0}', inputs.checkout_sha) || github.event_name == 'pull_request' && format('pr-{0}', github.head_ref) || github.ref == 'refs/heads/main' && 'ci-main' || format('{0}-{1}', github.ref, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -44,12 +56,12 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, graphban-ci]
     outputs:
-      backend: ${{ steps.filter.outputs.backend == 'true' || steps.push_base.outputs.all == 'true' }}
+      backend: ${{ inputs.trial == true || steps.filter.outputs.backend == 'true' || steps.push_base.outputs.all == 'true' }}
       # GRPH-3551: `all` is set on a push to main when the last passing commit cannot be read.
-      frontend: ${{ steps.filter.outputs.frontend == 'true' || steps.push_base.outputs.all == 'true' }}
-      fleet: ${{ steps.filter.outputs.fleet == 'true' || steps.push_base.outputs.all == 'true' }}
-      cli: ${{ steps.filter.outputs.cli == 'true' || steps.push_base.outputs.all == 'true' }}
-      instructions: ${{ steps.filter.outputs.instructions == 'true' || steps.push_base.outputs.all == 'true' }}
+      frontend: ${{ inputs.trial == true || steps.filter.outputs.frontend == 'true' || steps.push_base.outputs.all == 'true' }}
+      fleet: ${{ inputs.trial == true || steps.filter.outputs.fleet == 'true' || steps.push_base.outputs.all == 'true' }}
+      cli: ${{ inputs.trial == true || steps.filter.outputs.cli == 'true' || steps.push_base.outputs.all == 'true' }}
+      instructions: ${{ inputs.trial == true || steps.filter.outputs.instructions == 'true' || steps.push_base.outputs.all == 'true' }}
       # What a push compared with; the fleet plan and the attestation read it.
       base: ${{ steps.push_base.outputs.base }}
       covers: ${{ steps.push_base.outputs.covers }}
@@ -61,16 +73,18 @@ jobs:
       # for both backend suites, the frontend build and the fleet suite (~15 min wall) to
       # test that a string changed.
       # The wheel install is the one job a stamp can break, and it is not gated on this.
-      stamp_only: ${{ steps.stamp.outputs.stamp_only }}
+      stamp_only: ${{ inputs.trial != true && steps.stamp.outputs.stamp_only }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.checkout_sha }}
           # The stamp check diffs base..head itself; paths-filter fetches its own.
           fetch-depth: 0
       # GRPH-1416: announce the run, so a sign_off refused past the PR cooldown can say "CI run
       # … in progress" instead of reading as a run that will never attest. Not a verdict:
       # `ci_in_progress` is not `suite_green`. Best effort; a miss only loses the wording.
       - name: Announce this run to Graphban
+        if: ${{ inputs.trial != true }}
         continue-on-error: true
         env:
           GRAPHBAN_URL: ${{ vars.GRAPHBAN_URL }}
@@ -130,6 +144,7 @@ jobs:
               - 'backend/app/services/prds.py'
               - 'backend/tests/fixtures/prds/**'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/group-trial.yml'
               - '.github/workflows/stale-base.yml'
               # The release workflows call scripts/graphban_release.py, whose guards the
               # backend suite tests; scripts/scan_ci.py maps them to backend/ to match.
@@ -170,6 +185,7 @@ jobs:
             frontend:
               - 'web/**'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/group-trial.yml'
             # graphban-fleet is a separate distribution (PRD-22 D-e) with its own
             # pyproject and venv. Its suite reads backend/pyproject.toml to derive the
             # dependencies it must NOT share, so a backend dependency change has to run
@@ -187,6 +203,7 @@ jobs:
               # that touches only it must run this suite; scripts/scan_ci.py maps it too.
               - '.checkov.yaml'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/group-trial.yml'
             fleet:
               - 'fleet/**'
               - 'backend/pyproject.toml'
@@ -199,6 +216,7 @@ jobs:
               # PR that touches only it must run this suite; scripts/scan_ci.py maps it too.
               - '.gbagent.toml'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/group-trial.yml'
             # GRPH-3201: what gbagent puts in its prompt from this repository. One fleet
             # test file holds it to the instruction budget, so these paths run that file
             # (`fleet-instructions`) and not the whole suite on two platforms.
@@ -217,6 +235,8 @@ jobs:
     runs-on: [self-hosted, graphban-ci]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       - run: python3 scripts/refusal_ratchet.py check
 
   # Every suite job below bounds itself with `timeout-minutes` (GRPH-1928). Before this the
@@ -277,6 +297,8 @@ jobs:
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       # GRPH-2921: where the last step's look at the host's kernel log starts from.
       - id: oom_window
         run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
@@ -375,6 +397,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       - uses: actions/download-artifact@v4
         with:
           pattern: schema-probe-sqlite-*
@@ -448,6 +472,8 @@ jobs:
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       # The host OOM window, as in backend-sqlite (GRPH-2921).
       - id: oom_window
         run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
@@ -537,6 +563,8 @@ jobs:
         working-directory: backend
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       - uses: astral-sh/setup-uv@v5
         with:
           # Actions cache on GitHub-hosted runners only; uv's own directory on the
@@ -632,6 +660,8 @@ jobs:
       NPM_CONFIG_MINIMUM_RELEASE_AGE: "0"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       # GRPH-3313: one store per runner, in this runner's tool cache, which persists between
       # runs and is outside the folder pnpm/action-setup deletes. The default store lives
       # under PNPM_HOME (= dest), so every setup wiped it: the failing run downloaded all
@@ -735,6 +765,8 @@ jobs:
         working-directory: fleet
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -768,6 +800,8 @@ jobs:
         working-directory: fleet
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -803,6 +837,8 @@ jobs:
         working-directory: cli
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -862,6 +898,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -970,6 +1008,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -997,6 +1037,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -1240,7 +1282,7 @@ jobs:
     # filter looks like a green PR). Fork PRs are excluded: this job talks to the
     # LAN ledger on ubuntu-srv, and a public repo must not run untrusted checkout
     # there. Same-repo PRs and pushes to main are the only callers.
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: always() && inputs.trial != true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # The ledger CI attests is ubuntu-srv (http://127.0.0.1:8080 from this runner).
     # GitHub-hosted runners cannot reach it. cloud.graphban.dev is a different
     # database — pointing there 404s every GRPH-* item.
@@ -1271,6 +1313,7 @@ jobs:
         if: always()
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.checkout_sha }}
           fetch-depth: 0  # `git rev-list base..head` for the receipt's range (GRPH-1411)
       # GRPH-2771. A step, not a job: a new job would have to join `ci.needs` to satisfy
       # `test_ci_gate_covers_every_job`. Main's unweighted count must not fail the suite,

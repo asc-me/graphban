@@ -59,6 +59,9 @@ class Proposed:
     #: landed once the PR merged is the case it names: the reviewed work is on the trunk,
     #: and this PR carries only what came after it.
     merged_before: str = ""
+    #: GRPH-3487. Which labels the PR is missing and why; "" when it carries them all.
+    #: Never a reason the PR did not open.
+    labels_note: str = ""
 
 
 def find() -> str:
@@ -1110,7 +1113,19 @@ def _listed_checked(repo: Path, state: str, fields: str) -> tuple[list[dict], st
 
 def open_prs(repo: Path) -> list[dict]:
     """Every open PR with what is needed to tell whose it is, or [] when it cannot be read."""
-    return _listed(repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body")
+    return _listed(repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body,labels")
+
+
+def open_prs_stored(repo: Path) -> tuple[list[dict], str]:
+    """`(rows, version)`: the open PRs as this host's drains last read them (GRPH-3488).
+
+    Calls nothing. The label pass works from this: it may not spend a GitHub call to find
+    out that nothing needs to change. [] when no open listing is stored."""
+    from . import github_budget
+
+    rows, version = github_budget.stored(
+        repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body,labels")
+    return rows or [], version
 
 
 def open_prs_for_item(repo: Path, item_id: str) -> list[str]:
@@ -1335,7 +1350,8 @@ def _html_url(done: subprocess.CompletedProcess) -> str:
 
 
 def _opened(repo: Path, branch: str, url: str,
-            items: tuple[str, ...] | list[str], merged_before: str = "") -> Proposed:
+            items: tuple[str, ...] | list[str], merged_before: str = "",
+            tasks: tuple[dict, ...] | list[dict] = ()) -> Proposed:
     """A PR exists at `url`. Older drafts of the same item are superseded (GRPH-1396)."""
     by = f"#{_pr_number(url)}" if _pr_number(url) else url
     for item in items:
@@ -1343,12 +1359,18 @@ def _opened(repo: Path, branch: str, url: str,
                        older_drafts_only=True)
     reason = (f"opened for commits beyond merged PR {merged_before}"
               if merged_before else "")
+    note = ""
+    if tasks:
+        from . import pr_labels
+        note = pr_labels.apply(lambda *a: _gh(repo, *a), _pr_number(url),
+                               pr_labels.labels_for(tasks))
     return Proposed(branch=branch, url=url, ok=True, reason=reason,
-                    merged_before=merged_before)
+                    merged_before=merged_before, labels_note=note)
 
 
 def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
-            head: str = "", items: tuple[str, ...] | list[str] = ()) -> Proposed:
+            head: str = "", items: tuple[str, ...] | list[str] = (),
+            tasks: tuple[dict, ...] | list[dict] = ()) -> Proposed:
     """Open a draft PR for `branch` against `base`, or say why not.
 
     Never raises and never fails a wave. The work is committed and pushed by the time this
@@ -1478,7 +1500,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             if rest.returncode == 0:
                 url = _html_url(rest)
                 if url:
-                    return _opened(repo, branch, url, items, merged_before)
+                    return _opened(repo, branch, url, items, merged_before, tasks)
                 return Proposed(
                     branch=branch,
                     reason="gh pr create rate limited; REST create reported success without a URL")
@@ -1507,7 +1529,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                 if line.strip().startswith("http")), "")
     if url:
         # GRPH-1396: this attempt replaces older drafts of the same item.
-        return _opened(repo, branch, url, items, merged_before)
+        return _opened(repo, branch, url, items, merged_before, tasks)
     return Proposed(branch=branch, reason="gh reported success without a URL")
 
 

@@ -1,31 +1,27 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 
-import { HandOff } from "@/components/kit/HandOff";
-import { STAGE_LABEL } from "@/components/kit/StageStrip";
-import { TicketChip } from "@/components/kit/TicketChip";
 import { formatCount } from "@/lib/format";
-import { LIVE_STAGES, type LiveRoom } from "@/lib/types";
+import { type LiveRoom } from "@/lib/types";
 import { cn } from "@/lib/cn";
 
-import { QueueStatus, RoomQueues } from "./RoomQueues";
+import { PrdLanes } from "./PrdLanes";
+import { RoomQueues } from "./RoomQueues";
 import { StageCells } from "./StageCells";
-import {
-  type RoomTicket,
-  roomCounts,
-  roomTickets,
-  ticketUrgency,
-  unheldMore,
-  ticketsByPrd,
-  ticketFaceFill,
-  ticketsByStage,
-} from "./liveUtils";
+import { Stations } from "./Stations";
+import { type TicketMove, changeLine, roomCounts, roomTickets, ticketUrgency } from "./liveUtils";
 
 export type RoomsView = "stage" | "prd";
 
+/** One project a room links to or is linked from: its id to open, and the name to show. */
+export interface RoomLink {
+  id: string;
+  label: string;
+}
+
 /** Projects a room links to or is linked from, named by their tags when known. */
 export interface RoomLinks {
-  to: string[];
-  from: string[];
+  to: RoomLink[];
+  from: RoomLink[];
 }
 
 interface RoomProps {
@@ -41,103 +37,17 @@ interface RoomProps {
   revealNonce?: number;
   /** Tickets that changed stage on the last poll; they travel unless motion is reduced. */
   moved: Set<string>;
+  /** Each moved ticket's previous stage and pill position, for the walkway travel. */
+  travel?: Map<string, TicketMove>;
+  /** The latest hand-off, bounce or escalation in this room, named in words at the bottom. */
+  latest?: TicketMove | null;
   reduced: boolean;
   onOpenAlone: () => void;
+  /** Clicking a linked project's name opens that project's room. */
+  onOpenRoom?: (projectId: string) => void;
   onHide: () => void;
   /** Clicking a ticket id filters the side panel's stream to that ticket (GRPH-2941). */
   onTicket?: (ticketId: string) => void;
-}
-
-/** A ticket in a stage cell: its chip and status. A ticket at Review also draws a Hand-off,
- *  builder to reviewer — or to "no one yet" while no reviewer has claimed it (GRPH-2938).
- *  A builder off the board is the one the item records (GRPH-3119); an item that records
- *  none is undeclared, never guessed from the reviewer. */
-function Chip({ t, travel, onTicket }: { t: RoomTicket; travel: boolean; onTicket?: (id: string) => void }) {
-  return (
-    <span
-      data-testid="room-ticket"
-      data-ticket={t.id}
-      data-travel={travel ? "moving" : undefined}
-      className={cn("inline-flex flex-wrap items-center gap-1", travel && "live-travel")}
-      title={t.held ? `${t.id} · ${t.title} · ${t.holderLabel}` : `${t.id} · ${t.title} · no holder`}
-    >
-      {onTicket ? (
-        <button
-          type="button"
-          onClick={() => onTicket(t.id)}
-          aria-label={`Filter the stream to ${t.id}`}
-          className="rounded-md hover:bg-surface-3"
-        >
-          <TicketChip
-            id={t.id}
-            bounces={t.bounces}
-            face={t.held ? { vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) } : null}
-          />
-        </button>
-      ) : (
-        <TicketChip
-          id={t.id}
-          bounces={t.bounces}
-          face={t.held ? { vendor: t.vendor, model: t.model, name: t.holderLabel, ...ticketFaceFill(t.kind) } : null}
-        />
-      )}
-      <QueueStatus t={t} />
-      {t.stage === "review" && (
-        <HandOff
-          builder={
-            t.builder
-              ? { vendor: t.builder.vendor, model: t.builder.model, name: t.builder.label }
-              : { vendor: "undeclared", model: "undeclared", name: "no builder recorded" }
-          }
-          reviewer={
-            t.reviewer
-              ? { vendor: t.reviewer.vendor, model: t.reviewer.model, name: t.reviewer.label }
-              : null
-          }
-        />
-      )}
-    </span>
-  );
-}
-
-function StageRow({
-  tickets,
-  moved,
-  reduced,
-  label,
-  onTicket,
-  unheld,
-}: {
-  tickets: RoomTicket[];
-  moved: Set<string>;
-  reduced: boolean;
-  label?: string;
-  onTicket?: (id: string) => void;
-  unheld?: LiveRoom["unheld"];
-}) {
-  const byStage = ticketsByStage(tickets);
-  return (
-    <div className="grid grid-cols-7 gap-px" aria-label={label}>
-      {LIVE_STAGES.map((s) => (
-        <div
-          key={s}
-          data-testid="room-stage"
-          data-stage={s}
-          aria-label={STAGE_LABEL[s]}
-          className="flex min-h-7 min-w-0 flex-wrap content-start gap-1 px-1 py-1"
-        >
-          {byStage[s].map((t) => (
-            <Chip key={t.id} t={t} travel={moved.has(t.id) && !reduced} onTicket={onTicket} />
-          ))}
-          {unheld && unheldMore(unheld, s) > 0 && (
-            <span data-testid="room-more" className="text-small text-faint">
-              +{unheldMore(unheld, s)} more
-            </span>
-          )}
-        </div>
-      ))}
-    </div>
-  );
 }
 
 /** One room (GRPH-2937, GRPH-3518): a project's seven stages, its tickets as Ticket Chips,
@@ -151,8 +61,11 @@ export function Room({
   open,
   revealNonce,
   moved,
+  travel,
+  latest,
   reduced,
   onOpenAlone,
+  onOpenRoom,
   onHide,
   onTicket,
 }: RoomProps) {
@@ -175,6 +88,7 @@ export function Room({
       className={cn(
         "rounded-[11px] border bg-surface-2 p-3.5",
         needsYou > 0 ? "border-st-needs_you" : "border-line-2",
+        reduced && "live-stopped",
       )}
     >
       <header
@@ -204,11 +118,39 @@ export function Room({
             >
               {links.to.length > 0 && (
                 <span data-testid="room-linked-to" className="text-st-next">
-                  Linked to {links.to.join(", ")}
+                  Linked to{" "}
+                  {links.to.map((l, i) => (
+                    <Fragment key={l.id}>
+                      {i > 0 && ", "}
+                      <button
+                        type="button"
+                        onClick={() => onOpenRoom?.(l.id)}
+                        className="hover:underline"
+                      >
+                        {l.label}
+                      </button>
+                    </Fragment>
+                  ))}
                 </span>
               )}
               {links.to.length > 0 && links.from.length > 0 && " · "}
-              {links.from.length > 0 && <>Linked from {links.from.join(", ")}</>}
+              {links.from.length > 0 && (
+                <span data-testid="room-linked-from">
+                  Linked from{" "}
+                  {links.from.map((l, i) => (
+                    <Fragment key={l.id}>
+                      {i > 0 && ", "}
+                      <button
+                        type="button"
+                        onClick={() => onOpenRoom?.(l.id)}
+                        className="hover:underline"
+                      >
+                        {l.label}
+                      </button>
+                    </Fragment>
+                  ))}
+                </span>
+              )}
             </span>
           )}
         </div>
@@ -291,18 +233,41 @@ export function Room({
       </div>
       {!collapsed &&
         (view === "stage" ? (
-          <StageRow tickets={tickets} moved={moved} reduced={reduced} onTicket={onTicket} unheld={room.unheld} />
+          <Stations
+            tickets={tickets}
+            unheld={room.unheld}
+            stages={room.board.stages}
+            doneToday={room.board.done_today?.count ?? null}
+            moved={moved}
+            travel={travel}
+            reduced={reduced}
+            onOpenRoom={onOpenAlone}
+            onTicket={onTicket}
+          />
         ) : (
-          <div className="mt-1 space-y-1">
-            {ticketsByPrd(tickets).map((g) => (
-              <div key={g.key} data-testid="room-prd" data-prd={g.key}>
-                <div className="px-1 text-small font-medium text-fg-2">{g.key}</div>
-                <StageRow tickets={g.tickets} moved={moved} reduced={reduced} label={g.key} onTicket={onTicket} />
-              </div>
-            ))}
-            {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets.</p>}
-          </div>
+          <PrdLanes
+            tickets={tickets}
+            prds={room.prds}
+            maintenance={room.maintenance}
+            moved={moved}
+            reduced={reduced}
+            onOpenRoom={onOpenAlone}
+            onTicket={onTicket}
+          />
         ))}
+      {!collapsed && (
+        <p
+          data-testid="room-latest-change"
+          data-kind={latest ? (latest.bounced ? "bounced" : latest.escalated ? "escalated" : "hand-off") : undefined}
+          className={cn(
+            "mt-1 truncate px-1 text-small",
+            latest && (latest.bounced || latest.escalated) ? "text-st-review" : "text-muted",
+          )}
+          title={latest ? changeLine(latest) : undefined}
+        >
+          {latest ? changeLine(latest) : ""}
+        </p>
+      )}
       {!collapsed && open && <RoomQueues tickets={tickets} name={room.name} unheld={room.unheld} />}
     </section>
   );

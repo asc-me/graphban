@@ -8,7 +8,7 @@ import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { useReducedMotion } from "@/components/kit/shapes";
 import { useConfig, useFleet, useLive, useLiveFeed, useLiveProjectFeed, useLiveRooms, useLiveRoomsAll, useMyAlerts } from "@/lib/queries";
-import { projectPath } from "@/lib/routes";
+import { projectPath, tagFromPath } from "@/lib/routes";
 import type { AlertRow, LiveBoard, LiveRoom } from "@/lib/types";
 
 import { AgentBoard } from "./AgentBoard";
@@ -19,15 +19,39 @@ import { LiveStreamPanel } from "./LiveStream";
 import { PlannerDesk } from "./PlannerDesk";
 import { PlannerStrip } from "./PlannerStrip";
 import { PresenceStrip } from "./PresenceStrip";
+import { ProjectChips } from "./ProjectChips";
 import { RoleCounts } from "./RoleCounts";
 import type { RoomsView } from "./Room";
 import { Rooms, type RoomReveal } from "./Rooms";
-import { SidePanel } from "./SidePanel";
+import { SidePanel, useSideTab } from "./SidePanel";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
 import { formatCount } from "@/lib/format";
 
 const MISSED_POLLS_LIMIT = 3;
+
+/** Hidden rooms are remembered in the browser (GRPH-3525). Storage can throw (private mode). */
+const HIDDEN_ROOMS_KEY = "gb_live_hidden_rooms";
+
+function loadHiddenRooms(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(HIDDEN_ROOMS_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((id): id is string => typeof id === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveHiddenRooms(hidden: Set<string>): void {
+  try {
+    window.localStorage.setItem(HIDDEN_ROOMS_KEY, JSON.stringify([...hidden]));
+  } catch {
+    // Storage disabled: hiding still works for this visit.
+  }
+}
 
 type PollQuery = { dataUpdatedAt: number; errorUpdatedAt: number; isFetching: boolean };
 
@@ -107,7 +131,32 @@ export function LiveView() {
   const reduced = useReducedMotion();
   const [filter, setFilter] = React.useState<string | null>(null);
   const filterId = filter ?? activeId ?? "";
-  const [hidden, setHidden] = React.useState<Set<string>>(() => new Set());
+  const [hidden, setHidden] = React.useState<Set<string>>(loadHiddenRooms);
+  React.useEffect(() => saveHiddenRooms(hidden), [hidden]);
+  // Opening a room alone is temporary. Only explicit hides survive a reload.
+  const [soloId, setSoloId] = React.useState<string | null>(null);
+  // Only a direct benchmark link overrides saved visibility. Open it once on arrival
+  // so the chip can still hide the room afterwards.
+  const routedId = tagFromPath(pathname) && active?.is_benchmark ? active.id : null;
+  const openedRoute = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!routedId || openedRoute.current === routedId) return;
+    openedRoute.current = routedId;
+    setHidden((h) => {
+      if (!h.has(routedId)) return h;
+      const n = new Set(h);
+      n.delete(routedId);
+      return n;
+    });
+  }, [routedId]);
+  // Benchmark projects are left out of the Show list and "All projects" until asked for
+  // (GRPH-3525). A direct link to one still reads its room: that is the single-project path.
+  const [showBenchmark, setShowBenchmark] = React.useState(false);
+  const allProjects = React.useMemo(
+    () => projects.filter((p) => showBenchmark || !p.is_benchmark),
+    [projects, showBenchmark],
+  );
+  const allProjectIds = React.useMemo(() => allProjects.map((p) => p.id), [allProjects]);
   // Pause stops every poll this page owns: the board, the fleet, the rooms, the alerts and
   // the feeds. The shell's sidebar badge and bell observe two of the same reads with their
   // own interval; that is theirs, so what Live draws while paused is a snapshot.
@@ -123,26 +172,61 @@ export function LiveView() {
   const allMode = filterId === ALL_PROJECTS;
   const roomsOne = useLiveRooms(view !== "agents" && !allMode ? filterId : undefined, paused);
   const roomsAll = useLiveRoomsAll(
-    projects.map((p) => p.id),
+    allProjectIds,
     view !== "agents" && allMode,
     paused,
   );
-  const rooms: LiveRoom[] = allMode
-    ? roomsAll.flatMap((q) => q.data?.rooms.filter((r) => r.direction === "self") ?? [])
+  // Each read describes links relative to its own project. Keep those links for the
+  // headers even when All projects draws only the self room from each read.
+  const roomReads = new Map<string, LiveRoom[]>();
+  if (allMode) {
+    for (const { data } of roomsAll) {
+      if (data) roomReads.set(data.project_id, data.rooms);
+    }
+  }
+  const rooms = allMode
+    ? [...roomReads.values()].flatMap((read) => read.filter((r) => r.direction === "self"))
     : roomsOne.data?.rooms ?? [];
+  const shownRooms = rooms.filter((r) => !hidden.has(r.project_id));
+  const solo = shownRooms.some((r) => r.project_id === soloId) ? soloId : null;
+  const visibleRooms = solo ? shownRooms.filter((r) => r.project_id === solo) : shownRooms;
+
+  function hideRoom(id: string) {
+    setSoloId(null);
+    setHidden((h) => new Set(h).add(id));
+  }
+
+  function unhideRoom(id: string) {
+    setHidden((h) => {
+      if (!h.has(id)) return h;
+      const next = new Set(h);
+      next.delete(id);
+      return next;
+    });
+  }
+
+  function toggleRoom(id: string) {
+    if (visibleRooms.some((r) => r.project_id === id)) {
+      hideRoom(id);
+    } else {
+      setSoloId(null);
+      unhideRoom(id);
+    }
+  }
+
   // Pending, not only fetching: before the project resolves the read has not started, and an
   // empty room list then would read as "no rooms" rather than "not loaded yet".
   const roomsLoading = allMode ? roomsAll.some((q) => q.isPending) && rooms.length === 0 : roomsOne.isPending;
   // "All projects": a project whose read failed has no room, so it is named rather than
   // dropped. `roomsAll` is index-aligned with `projects`.
-  const failedProjects = allMode ? projects.filter((_, i) => roomsAll[i]?.isError && !roomsAll[i]?.data) : [];
+  const failedProjects = allMode ? allProjects.filter((_, i) => roomsAll[i]?.isError && !roomsAll[i]?.data) : [];
   const roomsError = allMode
-    ? projects.length > 0 && failedProjects.length === projects.length && rooms.length === 0
+    ? allProjects.length > 0 && failedProjects.length === allProjects.length && rooms.length === 0
     : roomsOne.isError && !roomsOne.data;
   // The page keeps the last good read (GRPH-2939): a failed poll keeps `data`, so a project
   // that has a read is not "failed"; only a project with nothing to show is named.
   const queries = allMode ? roomsAll : [roomsOne];
-  const pollIds = allMode ? projects.map((p) => p.id) : [filterId];
+  const pollIds = allMode ? allProjectIds : [filterId];
   const { staleIds, lastRead } = useMissedPolls(pollIds, queries);
   // One project's read draws every room in single-project mode (its linked rooms included);
   // in "All projects" each room is its own project's read.
@@ -190,19 +274,25 @@ export function LiveView() {
   const streamProject = allMode ? activeId : filterId;
   const { data: roomsFeed } = useLiveProjectFeed(streamProject || undefined, intervalMs, !paused && view !== "agents");
   const [ticket, setTicket] = React.useState<string | null>(null);
+  const { tab, selectTab } = useSideTab();
+  function showTicketStream(ticketId: string) {
+    setTicket(ticketId);
+    selectTab("stream");
+  }
+
   const [reveal, setReveal] = React.useState<RoomReveal | null>(null);
   const revealSeq = React.useRef(0);
   function showRoom(projectId: string, ticketId: string) {
-    setHidden((h) => {
-      if (!h.has(projectId)) return h;
-      const next = new Set(h);
-      next.delete(projectId);
-      return next;
-    });
+    unhideRoom(projectId);
     revealSeq.current += 1;
     setReveal({ projectId, ticket: ticketId, nonce: revealSeq.current });
   }
   const filterLabel = allMode ? null : `${projects.find((p) => p.id === filterId)?.name ?? filterId} and linked`;
+  function selectProject(id: string) {
+    setFilter(id);
+    setSoloId(null);
+    setTicket(null);
+  }
 
   const feed = focusId ? focusFeed : projectFeed;
   const lanes = React.useMemo(
@@ -245,11 +335,9 @@ export function LiveView() {
               <LiveFilter
                 value={filterId}
                 projects={projects}
-                onChange={(v) => {
-                  setFilter(v);
-                  setHidden(new Set());
-                  setTicket(null);
-                }}
+                onChange={selectProject}
+                showBenchmark={showBenchmark}
+                onShowBenchmarkChange={setShowBenchmark}
               />
             )}
             <button
@@ -335,6 +423,16 @@ export function LiveView() {
             />
           ) : (
             <div className="space-y-4 p-5">
+              <ProjectChips
+                rooms={rooms}
+                visibleRooms={visibleRooms}
+                hidden={hidden}
+                onToggle={toggleRoom}
+                onShowAll={() => {
+                  setHidden(new Set());
+                  setSoloId(null);
+                }}
+              />
               {failedProjects.length > 0 && (
                 <div
                   role="status"
@@ -360,26 +458,25 @@ export function LiveView() {
               <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
                 <div className="min-w-0 space-y-4">
                   <PlannerStrip
-                    rooms={rooms.filter((r) => !hidden.has(r.project_id))}
+                    rooms={shownRooms}
                     feed={roomsFeed}
                     fleet={fleet}
                     servedAt={roomsFeed?.served_at ?? ""}
                   />
                   <Rooms
                     rooms={rooms}
+                    roomReads={roomReads}
+                    onSelectProject={selectProject}
                     initialView={initialRoomView}
                     projectTags={projectTags}
                     stale={staleRooms}
                     hidden={hidden}
-                    onHide={(id) => setHidden((h) => new Set(h).add(id))}
-                    onShow={(id) =>
-                      setHidden((h) => {
-                        const n = new Set(h);
-                        n.delete(id);
-                        return n;
-                      })
-                    }
-                    onTicket={setTicket}
+                    visibleRooms={visibleRooms}
+                    solo={solo}
+                    onSoloChange={setSoloId}
+                    onHide={hideRoom}
+                    onShow={unhideRoom}
+                    onTicket={showTicketStream}
                     reveal={reveal}
                   />
                 </div>
@@ -391,6 +488,8 @@ export function LiveView() {
                   trackerTo={trackerTo}
                   filterLabel={filterLabel}
                   projectId={allMode ? undefined : filterId}
+                  tab={tab}
+                  selectTab={selectTab}
                   ticket={ticket}
                   onClearTicket={() => setTicket(null)}
                   onShowRoom={showRoom}

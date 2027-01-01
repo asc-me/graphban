@@ -616,7 +616,7 @@ timings.
 | Method | Path | Auth | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/dashboard` | JWT | Aggregated project health |
-| GET | `/api/roadmap` | JWT | Phases + milestones + progress |
+| GET | `/api/roadmap` | JWT | Phases + milestones + progress. `view=lanes`: each card carries `delivery` (GRPH-3492): `tasks`, `done`, `released` (null when the project recorded no release), `latest_release`, `has_releases` and `pull_requests` (`task`, `title`, `type`, `state`, `release`, and `number`/`url`). When `has_releases` is false, every row's `state` is `merged` |
 | GET | `/api/links` | JWT | Typed links |
 | GET | `/api/mcp/tools` | JWT | Tool schemas + live call counts |
 | GET | `/api/events` | JWT | The audit ledger: who did what, most recent first, scoped to projects the caller can read. The Activity view's filters ride on this same read |
@@ -975,7 +975,7 @@ status change is reported although nothing was written to the item.
 | --- | --- | --- |
 | POST | `/api/public/requests` | Submit feedback + return duplicates. Hosted: ingest token (`Authorization: Bearer gbfb_…`) or legacy share token; never a raw `project_id` |
 | GET | `/api/public/duplicates` | Live duplicate check (`?q=&project_id=`) |
-| GET | `/api/public/roadmap` | Read-only roadmap (for the share link) |
+| GET | `/api/public/roadmap` | Read-only roadmap (for the share link). `delivery` carries the counts and release names. `delivery.pull_requests` is `[]` unless the repository is known public, so task titles do not leave the server. When it is known public, a task with `severity: security` is omitted until a recorded release contains it |
 | GET | `/api/public/boards/issues` | Published bugs (allow-list payload; surface flag off → 404) |
 | GET | `/api/public/boards/requests` | Published features/enhancements (same allow-list) |
 | GET | `/api/public/t/{track_token}` | Submitter tracking page. Capability URL; unpublished still 200 for a real token |

@@ -54,7 +54,10 @@ def _eval(expr: str, event: dict) -> str:
         m = re.fullmatch(r"(.+?)\s*==\s*(.+)", tok)
         if m:
             return value(m.group(1)) == value(m.group(2))
-        if re.fullmatch(r"github\.[\w.]+", tok):
+        m = re.fullmatch(r"(.+?)\s*!=\s*(.+)", tok)
+        if m:
+            return value(m.group(1)) != value(m.group(2))
+        if re.fullmatch(r"(?:github|inputs)\.[\w.]+", tok):
             return event[tok]
         raise AssertionError(f"unsupported expression term: {tok!r}")
 
@@ -82,6 +85,8 @@ def _pr(head_ref: str, sha: str) -> dict:
         "github.head_ref": head_ref,
         "github.ref": "refs/pull/1/merge",
         "github.sha": sha,
+        "inputs.trial": False,
+        "inputs.checkout_sha": "",
     }
 
 
@@ -91,6 +96,20 @@ def _push(branch: str, sha: str) -> dict:
         "github.head_ref": "",
         "github.ref": f"refs/heads/{branch}",
         "github.sha": sha,
+        "inputs.trial": False,
+        "inputs.checkout_sha": "",
+    }
+
+
+def _trial(checkout_sha: str) -> dict:
+    """A group-trial.yml dispatch: the called ci.yml sees the caller's github.*."""
+    return {
+        "github.event_name": "workflow_dispatch",
+        "github.head_ref": "",
+        "github.ref": "refs/heads/main",
+        "github.sha": "dispatch",
+        "inputs.trial": True,
+        "inputs.checkout_sha": checkout_sha,
     }
 
 
@@ -130,6 +149,23 @@ def test_main_pushes_replace_a_waiting_run_but_never_cancel_a_running_one() -> N
     assert _eval(conc["group"], _push("main", "aaa")) == _eval(conc["group"], _push("main", "bbb"))
     assert _eval(conc["group"], _push("main", "aaa")) != _eval(conc["group"], _push("stable", "aaa"))
     assert _eval(conc["group"], _push("main", "aaa")) != _eval(conc["group"], _pr("main", "aaa"))
+
+
+def test_a_trial_does_not_share_main_or_another_trial() -> None:
+    """github.* in a called workflow is the caller's, so a trial on main would otherwise
+    land in ci-main and two trials would cancel each other or a main push."""
+    conc = _concurrency("ci.yml")
+    one = _eval(conc["group"], _trial("aaa111"))
+    two = _eval(conc["group"], _trial("bbb222"))
+    main = _eval(conc["group"], _push("main", "aaa111"))
+    pr = _eval(conc["group"], _pr("gb/line-x-11", "aaa111"))
+    assert one != two
+    assert one != main and two != main
+    assert one != pr
+    assert _eval(str(conc["cancel-in-progress"]), _trial("aaa111")) == "false"
+    # Pull request and main groups stay what they were when inputs.trial is false.
+    assert _eval(conc["group"], _pr("gb/line-x-11", "aaa")) == "ci-pr-gb/line-x-11"
+    assert _eval(conc["group"], _push("main", "aaa")) == "ci-ci-main"
 
 
 def test_base_freshness_still_runs_every_main_push() -> None:

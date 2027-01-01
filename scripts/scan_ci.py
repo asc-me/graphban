@@ -88,6 +88,8 @@ MAPPED: tuple[tuple[str, str], ...] = (
     (".github/workflows/ci.yml", "backend/"),
     # Runs shell on our self-hosted runners; scanned like ci.yml (docs/ci-runners.md).
     (".github/workflows/stale-base.yml", "backend/"),
+    # Same self-hosted merge-and-call path as stale-base; scanned with ci.yml.
+    (".github/workflows/group-trial.yml", "backend/"),
     # The release workflows run scripts/graphban_release.py (GRPH-2518) — scanned with it.
     (".github/workflows/release-*.yml", "backend/"),
     ("scripts/**", "backend/"),
@@ -236,6 +238,9 @@ _RUNTIME = ("fleet_observations", "reservation_shrink", "glob_collides_by_match"
 _SOURCE = ("mcp_contract_snapshot", *_RUNTIME)
 # Reads every gbfleet source file for the fixed words a drain notice sends (GRPH-3534).
 _GBFLEET = (*_SOURCE, "prd_key_machine_notices")
+# A real `search_items` row through the drain's group trial (GRPH-3612). Named on every
+# file whose functions that test runs, measured by profiling it.
+_GROUP_TRIAL = ("group_trial_search_row",)
 FLEET_READERS = {
     "fleet/src/gbfleet/*.py": (*_GBFLEET, "fleet_blocker_contract"),
     "fleet/src/gbfleet/adapters/*.py": _GBFLEET,
@@ -250,8 +255,16 @@ FLEET_READERS = {
     # `arbiter_model`: the server's grant-harness copy against the watcher's (GRPH-3428).
     "fleet/src/gbfleet/watcher.py": ("deploy_docs", "outside_review", "rulings",
                                      "red_hold_bounce", "arbiter_model"),
-    "fleet/src/gbfleet/until_merge.py": ("red_hold_bounce",),
+    "fleet/src/gbfleet/until_merge.py": ("red_hold_bounce", *_GROUP_TRIAL),
     "fleet/src/gbfleet/until_review.py": ("red_hold_bounce",),
+    # `until_merge.trial_cycle` plans with the scheduler, replays heads through worktree's
+    # git calls (which take their credentials from the two token modules) and reads the
+    # sign-off adapter's name from propose (GRPH-3612).
+    "fleet/src/gbfleet/scheduler.py": _GROUP_TRIAL,
+    "fleet/src/gbfleet/worktree.py": _GROUP_TRIAL,
+    "fleet/src/gbfleet/propose.py": _GROUP_TRIAL,
+    "fleet/src/gbfleet/github_token.py": _GROUP_TRIAL,
+    "fleet/src/gbfleet/gitlab_remote.py": _GROUP_TRIAL,
     "fleet/src/gbagent/coord.py": ("agent_calls",),
     # A review-seat key's start-up through the real supervisor, client and seat (GRPH-3087).
     "fleet/src/gbfleet/supervisor.py": ("review_seat_key", "item_kind"),

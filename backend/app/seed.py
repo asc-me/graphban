@@ -26,6 +26,9 @@ from app.models import (
 )
 from app.security.passwords import hash_password
 
+from app import event_setup  # noqa: E402  (GRPH-3596)
+event_setup.setup()
+
 # bandit B105: the local demo seed's documented login, never used outside `seed`.
 SEED_PASSWORD = "graphban"  # nosec B105
 

@@ -33,11 +33,17 @@ export default defineConfig({
   testMatch: "e2e/**/*.play.ts",
   timeout: 120_000,
   globalTimeout: 420_000,
+  // Loads each page once, one at a time, before the first test (GRPH-3608).
+  globalSetup: "./e2e/warm-up.ts",
   reporter: [["list"], ["./e2e/begin-reporter.ts"]],
   projects: [
-    // Fixed count: do not let this grow with CPU count or the number of .play.ts files.
-    // The runner's 3.5 GiB memory limit is why (GRPH-3590).
-    { name: "layout", testIgnore: "e2e/canvas-bench.play.ts", workers: 4 },
+    // In CI: at most 4, not the CPU count or the number of .play.ts files. The runner's
+    // 3.5 GiB memory limit (GRPH-3590) and a cold vite (GRPH-3608) are why. Local runs keep the default.
+    {
+      name: "layout",
+      testIgnore: "e2e/canvas-bench.play.ts",
+      ...(process.env.CI ? { workers: 4 } : {}),
+    },
     {
       name: "canvas-bench",
       testMatch: "e2e/canvas-bench.play.ts",

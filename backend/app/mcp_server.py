@@ -4952,6 +4952,13 @@ def tool_search_items(call: ToolCall) -> Any:
         shape = _lean_item if lean else (
             lambda i: {**_item_dict(i), "blocker": i.blocker or ""})
         page["results"] = [_with_filed_from(shape(i), i) for i in shown]
+        if not lean:
+            # GRPH-3612. The drain's one scoped search has to carry dependencies: a
+            # missing field is unknown, and unknown is excluded from a group. Empty
+            # means this read looked and found none.
+            depends = links_svc.depends_on_keys(db, shown)
+            for row, item in zip(page["results"], shown):
+                row["depends_on"] = depends.get(item.id, [])
         if args.get("cross_project_waits"):
             for row, item in zip(page["results"], shown):
                 row["cross_project_waits"] = prioritization.cross_project_waits(ctx, item)

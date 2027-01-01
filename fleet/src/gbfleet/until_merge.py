@@ -11,6 +11,7 @@ import re
 import subprocess
 import json
 import math
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -3662,6 +3663,93 @@ def _in_wave_scope(row: dict, prd: str | None, line: str | None) -> bool:
     return False
 
 
+#: One combined signed-off read per cycle. A reply with `has_more` is truncated, never
+#: treated as the whole board (GRPH-3612).
+_TRIAL_LIMIT = 10_000
+
+
+def _merge_recorded(row: dict) -> bool:
+    """A recorded merge, so this PR is no longer an open pull request."""
+    from .propose import merge_receipt
+    return bool(merge_receipt(row))
+
+
+def _pr_closed_or_merged(row: dict) -> bool:
+    state = str(row.get("pr_state") or row.get("pull_state") or "").strip().upper()
+    return state in {"MERGED", "CLOSED"}
+
+
+def signed_off_scope_read(
+    planner: Graphban, prd: str | None, line: str | None,
+    *, inside: Callable[[dict], bool] | None = None, rows: list[dict] | None = None,
+    scopes: list[dict] | None = None,
+) -> dict:
+    """Signed-off items with an open pull request, in this drain's own scope (GRPH-3612).
+
+    `--prd` and `--line` read their own tasks; `--drain` passes `inside` and `scopes`, the
+    combined scope of its PRDs and lines, each task once. `rows` are rows the cycle already
+    read and are reused with no call. With none, the `search_items` read is scoped
+    (`prd_id` / `line_id` / `scopes`) and `merge_unrecorded`. A reply with `has_more` is
+    `truncated: True`, never a silent miss. An unscoped drain
+    matches nothing. Merged or closed PRs are left out."""
+    empty = {"rows": [], "truncated": False, "calls": 0, "dropped": {}}
+    if not prd and not line and inside is None and not scopes:
+        return empty
+    in_scope = inside if inside is not None else (lambda r: _in_wave_scope(r, prd, line))
+    calls = 0
+    truncated = False
+    if rows is None:
+        args: dict = {"status": "done", "fields": "full", "limit": _TRIAL_LIMIT,
+                      "merge_unrecorded": True}
+        if scopes:
+            args["scopes"] = scopes
+        elif line:
+            args["line_id"] = line
+        elif prd:
+            args["prd_id"] = prd
+        got = planner.call("search_items", **args)
+        calls = 1
+        page = got.get("results") if isinstance(got, dict) else None
+        if not isinstance(page, list):
+            raise ToolFailed("search_items", "error", "done listing carried no results list")
+        truncated = bool(got.get("has_more")) if isinstance(got, dict) else False
+        rows = [row for row in page if isinstance(row, dict)]
+    out: list[dict] = []
+    dropped: dict[str, str] = {}
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        item_id = str(row.get("id") or "")
+        if not item_id or item_id in seen or not in_scope(row):
+            continue
+        if str(row.get("status") or "") != "done" or not str(row.get("reviewed_by") or "").strip():
+            continue
+        # search_items fields=full is item_dict: no `pr` field. The URL lives in evidence.
+        if not _recorded_pr_url(row):
+            dropped[item_id] = "no pull request"
+            continue
+        if not str(row.get("branch") or "").strip():
+            dropped[item_id] = "no branch"
+            continue
+        if _merge_recorded(row) or _pr_closed_or_merged(row):
+            dropped[item_id] = "merged or closed"
+            continue
+        seen.add(item_id)
+        out.append(row)
+    return {"rows": out, "truncated": truncated, "calls": calls, "dropped": dropped}
+
+
+def signed_off_scope_rows(
+    planner: Graphban, prd: str | None, line: str | None,
+    *, inside: Callable[[dict], bool] | None = None, rows: list[dict] | None = None,
+    scopes: list[dict] | None = None,
+) -> list[dict]:
+    """The rows of `signed_off_scope_read` (GRPH-3612)."""
+    return signed_off_scope_read(
+        planner, prd, line, inside=inside, rows=rows, scopes=scopes)["rows"]
+
+
 def _has_wait_tag(row: dict) -> bool:
     tags = row.get("tags") or []
     return any(str(t) in wait_mod.WAIT_TAGS for t in tags if t)
@@ -3809,6 +3897,752 @@ def advance_stable_backport(repo, item, *, green, main_commit: str = "", hold=No
     """Cherry-pick a merged fix onto `stable` (GRPH-2622). See `propose.advance_backport`."""
     from .propose import advance_backport
     return advance_backport(repo, item, green=green, main_commit=main_commit, hold=hold)
+
+
+# ---------------------------------------------------------------------------------------------
+# Grouped full-run trial on the drain cycle (GRPH-3612). Shadow only: never merge, approve,
+# or record suite_green. A failure or a hang here must not delay the drain.
+# ---------------------------------------------------------------------------------------------
+
+#: Off until a person turns it on for one drain. `1`, `true`, `on` or `yes` enable it.
+GROUP_TRIAL_ENV = "GB_GROUP_TRIAL"
+
+#: Workflow the drain dispatches. It merges on the runner and calls ci.yml.
+GROUP_TRIAL_WORKFLOW = "group-trial.yml"
+
+#: How many in-progress runs one spare-runner read may open for queued jobs.
+_TRIAL_JOB_READ_CAP = 8
+
+#: Suites run on runners labelled graphban-ci (docs/ci-runners.md). A full trial fans
+#: out to about 15 jobs; 12 idle graphban-ci runners is the minimum that can take that
+#: wave without treating one leftover ledger runner as spare capacity.
+TRIAL_RUNNER_LABEL = "graphban-ci"
+TRIAL_MIN_IDLE_RUNNERS = 12
+
+#: A normal full CI run has taken 51–57 minutes; 90 minutes covers that plus queueing.
+TRIAL_TIMEOUT_SECONDS = 5400.0
+
+#: How often the verifier asks GitHub whether the trial run has finished.
+TRIAL_POLL_SECONDS = 60.0
+
+#: How often the verifier re-reads queued jobs while a trial is in flight.
+TRIAL_WAIT_CHECK_SECONDS = 120.0
+
+#: Attempts per base-and-heads set before the group is given up.
+TRIAL_MAX_ATTEMPTS = 2
+
+#: In-flight trial threads, keyed by repository. The cycle never joins them.
+_TRIAL_RUNNING: dict[str, threading.Thread] = {}
+_TRIAL_LOCK = threading.Lock()
+
+
+def group_trial_enabled() -> bool:
+    raw = str(os.environ.get(GROUP_TRIAL_ENV, "")).strip().lower()
+    return raw in {"1", "true", "on", "yes"}
+
+
+def group_trial_path(repo: Path | str, state: Path | str | None = None) -> Path:
+    """Where trial results persist across drain restarts (GRPH-3612)."""
+    if state:
+        return Path(state) / "group-trial.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.group-trial.json"
+
+
+def load_group_trial(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"cycles": 0, "main_moved": 0, "results": [], "ungrouped": {},
+                "truncated": False, "report": None, "tested": [], "attempts": {},
+                "given_up": [], "dropped": {}}
+    if not isinstance(data, dict):
+        return {"cycles": 0, "main_moved": 0, "results": [], "ungrouped": {},
+                "truncated": False, "report": None, "tested": [], "attempts": {},
+                "given_up": [], "dropped": {}}
+    data.setdefault("cycles", 0)
+    data.setdefault("main_moved", 0)
+    data.setdefault("results", [])
+    data.setdefault("ungrouped", {})
+    data.setdefault("truncated", False)
+    data.setdefault("tested", [])
+    data.setdefault("attempts", {})
+    data.setdefault("given_up", [])
+    data.setdefault("dropped", {})
+    return data
+
+
+def save_group_trial(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _gh_json(repo: Path | str, *args: str, timeout: float = 8.0):
+    """A `gh` call parsed as JSON, or None when the answer cannot be read."""
+    try:
+        from . import propose
+        done = propose._gh(Path(repo), *args, timeout=timeout)
+        if done.returncode != 0:
+            return None
+        return json.loads(done.stdout or "null")
+    except (OSError, ValueError, subprocess.SubprocessError, TypeError):
+        return None
+
+
+def _origin_slug(repo: Path | str) -> str:
+    url = _git_out(repo, "remote", "get-url", "origin")
+    if not url:
+        return ""
+    text = url.strip()
+    if text.endswith(".git"):
+        text = text[:-4]
+    if text.startswith("git@") and ":" in text:
+        return text.split(":", 1)[1]
+    marker = "github.com/"
+    if marker in text:
+        return text.split(marker, 1)[1].strip("/")
+    return ""
+
+
+def queued_job_count(repo: Path | str, *, exclude_run_id: str = "") -> int | None:
+    """Queued Actions jobs, including jobs still queued inside an in-progress run.
+
+    `gh run list --status queued` misses that second case. None when the count cannot
+    be read, or when more in-progress runs exist than one cycle may open.
+    `exclude_run_id` leaves the trial's own run out while it is in flight."""
+    slug = _origin_slug(repo)
+    if not slug:
+        return None
+    queued = _gh_json(repo, "api", f"repos/{slug}/actions/runs?status=queued&per_page=20")
+    running = _gh_json(repo, "api", f"repos/{slug}/actions/runs?status=in_progress&per_page=20")
+    if not isinstance(queued, dict) or not isinstance(running, dict):
+        return None
+    q_runs = queued.get("workflow_runs")
+    r_runs = running.get("workflow_runs")
+    if not isinstance(q_runs, list) or not isinstance(r_runs, list):
+        return None
+    skip = str(exclude_run_id or "")
+    q_runs = [run for run in q_runs if not (isinstance(run, dict) and str(run.get("id") or "") == skip)]
+    r_runs = [run for run in r_runs if not (isinstance(run, dict) and str(run.get("id") or "") == skip)]
+    if len(r_runs) > _TRIAL_JOB_READ_CAP or len(q_runs) > _TRIAL_JOB_READ_CAP:
+        return None
+    count = 0
+    for run in q_runs:
+        if not isinstance(run, dict) or not run.get("id"):
+            return None
+        jobs = _gh_json(repo, "api", f"repos/{slug}/actions/runs/{run['id']}/jobs?per_page=100")
+        if not isinstance(jobs, dict) or not isinstance(jobs.get("jobs"), list):
+            # A queued run whose jobs are not listed yet is still waiting work.
+            count += 1
+            continue
+        waiting = [j for j in jobs["jobs"] if isinstance(j, dict)
+                   and str(j.get("status") or "") in {"queued", "waiting", "pending"}]
+        count += len(waiting) if waiting else 1
+    for run in r_runs:
+        if not isinstance(run, dict) or not run.get("id"):
+            return None
+        jobs = _gh_json(repo, "api", f"repos/{slug}/actions/runs/{run['id']}/jobs?per_page=100")
+        if not isinstance(jobs, dict) or not isinstance(jobs.get("jobs"), list):
+            return None
+        count += sum(1 for j in jobs["jobs"] if isinstance(j, dict)
+                     and str(j.get("status") or "") in {"queued", "waiting", "pending"})
+    return count
+
+
+def _runner_payload(repo: Path | str, slug: str) -> dict | None:
+    payload = _gh_json(repo, "api", f"repos/{slug}/actions/runners?per_page=100")
+    if isinstance(payload, dict) and isinstance(payload.get("runners"), list) and payload["runners"]:
+        return payload
+    owner = slug.split("/", 1)[0]
+    org = _gh_json(repo, "api", f"orgs/{owner}/actions/runners?per_page=100")
+    if isinstance(org, dict) and isinstance(org.get("runners"), list):
+        return org
+    if isinstance(payload, dict) and isinstance(payload.get("runners"), list):
+        return payload
+    return None
+
+
+def _runner_has_label(runner: dict, label: str) -> bool:
+    labels = runner.get("labels")
+    if not isinstance(labels, list):
+        return False
+    for entry in labels:
+        name = entry.get("name") if isinstance(entry, dict) else entry
+        if str(name or "") == label:
+            return True
+    return False
+
+
+def idle_online_runners(repo: Path | str) -> int | None:
+    """Idle online runners that carry the suite label. None when the pool cannot be read."""
+    slug = _origin_slug(repo)
+    if not slug:
+        return None
+    payload = _runner_payload(repo, slug)
+    if payload is None:
+        return None
+    idle = 0
+    for runner in payload["runners"]:
+        if not isinstance(runner, dict):
+            return None
+        if (str(runner.get("status") or "") == "online" and runner.get("busy") is False
+                and _runner_has_label(runner, TRIAL_RUNNER_LABEL)):
+            idle += 1
+    return idle
+
+
+def required_check_waiting(repo: Path | str, *, exclude_run_id: str = "") -> bool | None:
+    """True when a required job is queued, False when none is, None when unread."""
+    queued = queued_job_count(repo, exclude_run_id=exclude_run_id)
+    if queued is None:
+        return None
+    return queued > 0
+
+
+def _git_out(repo: Path | str, *args: str) -> str:
+    try:
+        done = subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True)
+    except OSError:
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def _independent_review_passed(att: dict) -> bool:
+    for pred in att.get("predicates") or []:
+        if (isinstance(pred, dict) and pred.get("name") == "independent_review"
+                and pred.get("passed") is True):
+            return True
+    return False
+
+
+def _signed_off_head(row: dict) -> str:
+    """The commit of the newest `fleet.sign_off` whose independent_review passed.
+
+    item_dict does not serve `head_commit`. CI attestations land at unreviewed heads,
+    so the newest attestation of any kind is the wrong commit.
+    """
+    from .propose import SIGN_OFF_ADAPTER
+    found = ""
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict) or entry.get("kind") != "attestation":
+            continue
+        if str(entry.get("adapter") or "") != SIGN_OFF_ADAPTER:
+            continue
+        if not _independent_review_passed(entry):
+            continue
+        commit = str(entry.get("commit") or "").strip()
+        if commit:
+            found = commit
+    return found
+
+
+def _row_head_drop(repo: Path | str, row: dict) -> tuple[str, str]:
+    """`(origin head, "")` when it is the signed-off head, else `("", reason)`."""
+    branch = str(row.get("branch") or "").strip()
+    signed = _signed_off_head(row)
+    if not signed:
+        return "", "no signed-off head"
+    if not branch:
+        return "", "no branch"
+    sha = _git_out(repo, "rev-parse", "--verify", "--quiet", f"origin/{branch}^{{commit}}")
+    if not sha:
+        return "", "origin head unread"
+    if sha == signed or sha.startswith(signed) or signed.startswith(sha):
+        return sha, ""
+    return "", "origin head differs"
+
+
+def _row_head(repo: Path | str, row: dict) -> str:
+    """The pushed origin head, and only when it is the head that was signed off."""
+    head, _reason = _row_head_drop(repo, row)
+    return head
+
+
+def _row_paths(repo: Path | str, base: str, head: str, row: dict) -> tuple[str, ...] | None:
+    """Changed files from the real diff. Declared touchpoints are not the diff."""
+    del row
+    if not head or not base:
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "diff", "--name-only", f"{base}...{head}"],
+            cwd=str(repo), capture_output=True, text=True)
+    except OSError:
+        return None
+    if done.returncode != 0:
+        return None
+    return tuple(p for p in done.stdout.splitlines() if p.strip())
+
+
+def _row_depends(row: dict) -> tuple[str, ...] | None:
+    """The item's dependency links. None means unknown, and unknown is excluded."""
+    if "depends_on" in row:
+        raw = row.get("depends_on")
+        if raw is None:
+            return None
+        if isinstance(raw, (list, tuple)):
+            return tuple(str(x) for x in raw if str(x).strip())
+        return None
+    links = row.get("links")
+    if not isinstance(links, list):
+        return None
+    item = str(row.get("id") or "")
+    deps = []
+    for link in links:
+        if not isinstance(link, dict) or str(link.get("type") or "") != "dependency":
+            continue
+        if str(link.get("a") or "") == item:
+            far = str(link.get("b") or "").strip()
+            if far:
+                deps.append(far)
+    return tuple(deps)
+
+
+def _already_on_base(repo: Path | str, base: str, head: str) -> bool:
+    if not base or not head:
+        return False
+    try:
+        done = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", head, base],
+            cwd=str(repo), capture_output=True, text=True)
+    except OSError:
+        return False
+    return done.returncode == 0
+
+
+def _replay_members(repo: Path | str, commit: str) -> tuple[str, tuple[str, ...]] | None:
+    """Base sha and member heads encoded in a local `replay_group` commit."""
+    heads: list[str] = []
+    current = commit
+    for _ in range(8):
+        subject = _git_out(repo, "log", "-1", "--format=%s", current)
+        if subject != "gbfleet shadow replay (no ref)":
+            break
+        parents = _git_out(repo, "rev-parse", f"{current}^@").split()
+        if len(parents) != 2:
+            return None
+        heads.append(parents[1])
+        current = parents[0]
+    if not heads or not current:
+        return None
+    return current, tuple(reversed(heads))
+
+
+def _dispatch_ref(repo: Path | str) -> str:
+    ref = _git_out(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    prefix = "refs/remotes/origin/"
+    if ref.startswith(prefix):
+        return ref[len(prefix):]
+    return "main"
+
+
+def _map_trial_conclusion(conclusion: str) -> bool | None:
+    if conclusion == "success":
+        return True
+    if conclusion == "failure":
+        return False
+    return None
+
+
+def _parse_gh_time(value) -> float | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        from datetime import datetime
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def _job_times(jobs: list) -> dict:
+    """Queue mean/max and runner minutes from one completed run's jobs.
+
+    A run's startedAt equals its createdAt, so run-level timestamps always report
+    queue 0. Each job's wait is started_at minus created_at. Runner minutes are the
+    sum of job durations, which is what the trial compares.
+    """
+    waits: list[float] = []
+    durations: list[float] = []
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        created = _parse_gh_time(job.get("created_at") or job.get("createdAt"))
+        started = _parse_gh_time(job.get("started_at") or job.get("startedAt"))
+        completed = _parse_gh_time(job.get("completed_at") or job.get("completedAt"))
+        if created is not None and started is not None:
+            waits.append(max(0.0, started - created))
+        if started is not None and completed is not None:
+            durations.append(max(0.0, completed - started))
+    out: dict = {}
+    if waits:
+        out["queue_seconds_mean"] = sum(waits) / len(waits)
+        out["queue_seconds_max"] = max(waits)
+    if durations:
+        out["runner_minutes"] = sum(durations) / 60.0
+    return out
+
+
+def _read_completed_job_times(repo: Path | str, run_id: str) -> dict:
+    """One jobs read after the run completes. Empty when the jobs cannot be read."""
+    slug = _origin_slug(repo)
+    if not slug or not run_id:
+        return {}
+    payload = _gh_json(repo, "api", f"repos/{slug}/actions/runs/{run_id}/jobs?per_page=100")
+    if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
+        return {}
+    return _job_times(payload["jobs"])
+
+
+def _suite_verify(repo: Path | str, timeout: float = TRIAL_TIMEOUT_SECONDS, *,
+                  poll: float = TRIAL_POLL_SECONDS, sleep=time.sleep):
+    """Dispatch `group-trial.yml` for the replayed group. Never runs a suite here.
+
+    The workflow merges `base_sha` and `heads` on the runner and calls `ci.yml`.
+    Passed is True, failed is False, and cancelled, timed out, or unread is None.
+    If a required job starts waiting while the run is in flight, the run is cancelled.
+    The trial's own queued jobs are not treated as required work."""
+    root = Path(repo)
+    state = {"conclusion": "", "run_id": "", "cancelled_for_required": False,
+             "base_sha": "", "heads": (), "queue_seconds_mean": None,
+             "queue_seconds_max": None, "runner_minutes": None}
+
+    def verify(commit: str):
+        members = _replay_members(root, commit)
+        if members is None:
+            state["conclusion"] = "unread"
+            return None
+        base_sha, heads = members
+        state["base_sha"] = base_sha
+        state["heads"] = heads
+        nonce = f"{base_sha[:12]}-{heads[0][:12]}-{int(time.time())}"
+        from . import propose
+        dispatched = propose._gh(
+            root, "workflow", "run", GROUP_TRIAL_WORKFLOW,
+            "--ref", _dispatch_ref(root),
+            "-f", f"base_sha={base_sha}",
+            "-f", f"heads={','.join(heads)}",
+            "-f", f"nonce={nonce}",
+            timeout=30.0)
+        if dispatched.returncode != 0:
+            state["conclusion"] = "unread"
+            return None
+        deadline = time.monotonic() + timeout
+        run_id = ""
+        last_wait_check = 0.0
+        wait_every = TRIAL_WAIT_CHECK_SECONDS if poll >= 1.0 else max(poll, 0.0)
+        while time.monotonic() < deadline:
+            if not run_id:
+                listed = _gh_json(
+                    root, "run", "list", "--workflow", GROUP_TRIAL_WORKFLOW,
+                    "--limit", "10", "--json", "databaseId,displayTitle,status,conclusion")
+                if isinstance(listed, list):
+                    for row in listed:
+                        if isinstance(row, dict) and nonce in str(row.get("displayTitle") or ""):
+                            run_id = str(row.get("databaseId") or "")
+                            state["run_id"] = run_id
+                            break
+            if run_id:
+                now_mono = time.monotonic()
+                if last_wait_check == 0.0 or now_mono - last_wait_check >= wait_every:
+                    last_wait_check = now_mono
+                    waiting = required_check_waiting(root, exclude_run_id=run_id)
+                    if waiting is True:
+                        propose._gh(root, "run", "cancel", run_id, timeout=15.0)
+                        state["cancelled_for_required"] = True
+                        state["conclusion"] = "cancelled"
+                        return None
+                viewed = _gh_json(root, "run", "view", run_id, "--json",
+                                  "status,conclusion")
+                if isinstance(viewed, dict) and str(viewed.get("status") or "") == "completed":
+                    conclusion = str(viewed.get("conclusion") or "")
+                    state["conclusion"] = conclusion or "unread"
+                    times = _read_completed_job_times(root, run_id)
+                    if times.get("queue_seconds_mean") is not None:
+                        state["queue_seconds_mean"] = times["queue_seconds_mean"]
+                    if times.get("queue_seconds_max") is not None:
+                        state["queue_seconds_max"] = times["queue_seconds_max"]
+                    if times.get("runner_minutes") is not None:
+                        state["runner_minutes"] = times["runner_minutes"]
+                    return _map_trial_conclusion(conclusion)
+            sleep(poll)
+        if run_id:
+            propose._gh(root, "run", "cancel", run_id, timeout=15.0)
+        state["conclusion"] = "timed_out"
+        return None
+
+    verify.state = state  # type: ignore[attr-defined]
+    return verify
+
+
+def _trial_inputs(repo: Path | str, base: str, rows: list[dict]) -> tuple[list, dict]:
+    from .scheduler import ShadowInput
+    out = []
+    dropped: dict[str, str] = {}
+    for row in rows:
+        item = str(row.get("id") or "")
+        if not item:
+            continue
+        head, reason = _row_head_drop(repo, row)
+        if not head:
+            dropped[item] = reason or "no signed-off head"
+            continue
+        if _already_on_base(repo, base, head):
+            dropped[item] = "already on base"
+            continue
+        paths = _row_paths(repo, base, head, row)
+        out.append(ShadowInput(item, head, paths, _row_depends(row)))
+    return out, dropped
+
+
+def _tested_key(base: str, heads: list[str] | tuple[str, ...]) -> str:
+    return base + " " + " ".join(sorted(heads))
+
+
+def _resolve_base(repo: Path | str, base: str) -> str:
+    return _git_out(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
+
+
+def _drain_scopes(drain) -> list[dict] | None:
+    if drain is None:
+        return None
+    scopes = getattr(drain, "scopes", None) or []
+    payload = [{"kind": s.kind, "scope": s.key} for s in scopes if getattr(s, "key", None)]
+    return payload
+
+
+def trial_cycle(
+    planner: Graphban, repo: Path | str, base: str, *,
+    prd: str | None = None, line: str | None = None, drain=None,
+    rows: list[dict] | None = None, state: Path | str | None = None,
+    required_waiting=None, free_runners=None, verify=None,
+    background: bool = True, now: float | None = None,
+) -> dict:
+    """One drain cycle of the grouped full-run trial (GRPH-3612).
+
+    `--prd`, `--line` and `--drain` each read only signed-off open PRs in that scope, with
+    at most one extra combined search and none per task. A group starts only when two or
+    more such PRs are waiting and no required check waits for a runner. The result is
+    written to `group_trial_path` so a restart can still read it. Nothing here merges,
+    approves, or records `suite_green`."""
+    from . import scheduler
+    from .worktree import group_merges_cleanly
+
+    report = {"started": 0, "skipped": "", "calls": 0, "truncated": False,
+              "groups": [], "ungrouped": {}}
+    if not group_trial_enabled():
+        report["skipped"] = "off"
+        return report
+    if not base:
+        report["skipped"] = "no base"
+        return report
+    resolved = _resolve_base(repo, base)
+    if not resolved:
+        report["skipped"] = "no base"
+        return report
+    base = resolved
+
+    path = group_trial_path(repo, state)
+    stored = load_group_trial(path)
+    stored["cycles"] = int(stored.get("cycles") or 0) + 1
+
+    # `--prd` / `--line` stay on that one scope even when the run joined a drain record.
+    if prd or line:
+        inside, scopes = None, None
+    else:
+        inside = drain.owns if drain is not None and hasattr(drain, "owns") else None
+        scopes = _drain_scopes(drain)
+    try:
+        read = signed_off_scope_read(
+            planner, prd, line, inside=inside, rows=rows, scopes=scopes)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        stored["last_error"] = str(exc)[:200]
+        save_group_trial(path, stored)
+        report["skipped"] = "unread"
+        return report
+    report["calls"] = read["calls"]
+    report["truncated"] = read["truncated"]
+    stored["truncated"] = read["truncated"]
+
+    inputs, dropped = _trial_inputs(repo, base, read["rows"])
+    dropped = {**(read.get("dropped") or {}), **dropped}
+    stored["dropped"] = dropped
+    report["dropped"] = dropped
+    plan = scheduler.shadow_trial_plan(
+        inputs, merges_cleanly=lambda heads: group_merges_cleanly(repo, base, heads))
+    stored["ungrouped"] = dict(plan.get("ungrouped") or {})
+    report["ungrouped"] = stored["ungrouped"]
+    planned = list(plan.get("groups") or []) + list(plan.get("shared_groups") or [])
+    report["groups"] = [[m.item for m in g] for g in planned]
+    tested = set(stored.get("tested") or [])
+    attempts = dict(stored.get("attempts") or {})
+    given_up = set(stored.get("given_up") or [])
+    groups = []
+    for planned_group in planned:
+        group_key = _tested_key(base, [m.head for m in planned_group])
+        if group_key in tested or group_key in given_up:
+            continue
+        if int(attempts.get(group_key) or 0) >= TRIAL_MAX_ATTEMPTS:
+            given_up.add(group_key)
+            continue
+        groups.append(planned_group)
+    stored["given_up"] = sorted(given_up)
+
+    key = str(Path(repo).resolve())
+    with _TRIAL_LOCK:
+        live = _TRIAL_RUNNING.get(key)
+        busy = live is not None and live.is_alive()
+    if busy:
+        report["skipped"] = "already running"
+        save_group_trial(path, stored)
+        return report
+    if not groups:
+        if planned and all(_tested_key(base, [m.head for m in g]) in tested for g in planned):
+            report["skipped"] = "already tested"
+        elif planned and any(
+                _tested_key(base, [m.head for m in g]) in given_up
+                or int(attempts.get(_tested_key(base, [m.head for m in g])) or 0) >= TRIAL_MAX_ATTEMPTS
+                for g in planned):
+            report["skipped"] = "given up"
+        else:
+            report["skipped"] = "no group"
+        stored["report"] = scheduler.trial_report(
+            stored.get("results") or [], plan,
+            shared=[[m.item for m in g] for g in (plan.get("shared_groups") or [])],
+            main_moved=int(stored.get("main_moved") or 0),
+            cycles=int(stored.get("cycles") or 0))
+        save_group_trial(path, stored)
+        return report
+
+    # Spare-runner reads cost several GitHub calls; spend them only when a group exists.
+    waiting = required_check_waiting(repo) if required_waiting is None else required_waiting
+    if free_runners is None:
+        runners = idle_online_runners(repo)
+    else:
+        runners = free_runners
+    spare = runners if isinstance(runners, int) and runners >= TRIAL_MIN_IDLE_RUNNERS else 0
+    may = scheduler.trial_may_start(
+        required_waiting=waiting, free_runners=spare if runners is not None else 0,
+        required_demand=0, max_runs=1)
+    if may < 1:
+        if waiting is not False:
+            report["skipped"] = "required check waiting"
+        elif runners is None:
+            report["skipped"] = "runners unread"
+        else:
+            report["skipped"] = "no spare runner"
+        stored["report"] = scheduler.trial_report(
+            stored.get("results") or [], plan,
+            shared=[[m.item for m in g] for g in (plan.get("shared_groups") or [])],
+            main_moved=int(stored.get("main_moved") or 0),
+            cycles=int(stored.get("cycles") or 0))
+        save_group_trial(path, stored)
+        return report
+
+    group = groups[0]
+    shared = [[m.item for m in g] for g in (plan.get("shared_groups") or [])]
+    checker = verify if verify is not None else _suite_verify(repo)
+    heads = {m.item: m.head for m in group}
+
+    def read_head(item: str) -> str:
+        for row in read["rows"]:
+            if str(row.get("id") or "") == item:
+                return _row_head(repo, row)
+        return ""
+
+    def run() -> None:
+        try:
+            out = scheduler.evaluate_group(
+                repo, base, group, verify=checker, read_head=read_head, budget=3,
+                read_base=lambda: _git_out(repo, "rev-parse", "--verify", "--quiet",
+                                           f"{base}^{{commit}}") or base,
+                now=now)
+            if out.get("outcome") == "stale" and "main" in (out.get("moved") or []):
+                stored["main_moved"] = int(stored.get("main_moved") or 0) + 1
+            checker_state = getattr(checker, "state", None)
+            group_key = _tested_key(base, [m.head for m in group])
+            if isinstance(checker_state, dict):
+                if checker_state.get("cancelled_for_required"):
+                    out["cancelled_for_required"] = True
+                    stored["cancelled_for_required"] = int(stored.get("cancelled_for_required") or 0) + 1
+                if checker_state.get("queue_seconds_mean") is not None:
+                    out["queue_seconds_mean"] = checker_state["queue_seconds_mean"]
+                if checker_state.get("queue_seconds_max") is not None:
+                    out["queue_seconds_max"] = checker_state["queue_seconds_max"]
+                if checker_state.get("runner_minutes") is not None:
+                    out["runner_minutes"] = checker_state["runner_minutes"]
+            stored.setdefault("attempts", {})
+            stored["attempts"][group_key] = int(stored["attempts"].get(group_key) or 0) + 1
+            if out.get("outcome") in {"passed", "failed"}:
+                stored.setdefault("tested", []).append(group_key)
+            elif stored["attempts"][group_key] >= TRIAL_MAX_ATTEMPTS:
+                stored.setdefault("given_up", [])
+                if group_key not in stored["given_up"]:
+                    stored["given_up"].append(group_key)
+                out["given_up"] = True
+            stored.setdefault("results", []).append(out)
+            stored["report"] = scheduler.trial_report(
+                stored.get("results") or [], plan, shared=shared,
+                main_moved=int(stored.get("main_moved") or 0),
+                cycles=int(stored.get("cycles") or 0))
+            save_group_trial(path, stored)
+        except Exception as exc:  # noqa: BLE001 — a trial fault is evidence, not a drain stop
+            stored["last_error"] = str(exc)[:200]
+            try:
+                save_group_trial(path, stored)
+            except OSError:
+                pass
+        finally:
+            with _TRIAL_LOCK:
+                if _TRIAL_RUNNING.get(key) is threading.current_thread():
+                    _TRIAL_RUNNING.pop(key, None)
+
+    report["started"] = 1
+    if background:
+        thread = threading.Thread(target=run, name="gbfleet-group-trial", daemon=True)
+        with _TRIAL_LOCK:
+            _TRIAL_RUNNING[key] = thread
+        thread.start()
+        save_group_trial(path, stored)
+        return report
+    run()
+    return report
+
+
+def trial_cycle_safe(*args, **kwargs) -> dict:
+    """`trial_cycle`, swallowing every fault so the drain's own work continues."""
+    try:
+        return trial_cycle(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        observe.emit("group_trial_failed", detail=str(exc)[:200])
+        return {"started": 0, "skipped": "error", "calls": 0, "truncated": False,
+                "groups": [], "ungrouped": {}}
+
+
+_TRIAL_CYCLE_BUSY: set[str] = set()
+
+
+def trial_cycle_async(planner, repo, *args, **kwargs) -> None:
+    """Start `trial_cycle_safe` off the drain's thread so a hang cannot delay the cycle."""
+    key = str(Path(repo).resolve())
+    with _TRIAL_LOCK:
+        if key in _TRIAL_CYCLE_BUSY:
+            return
+        _TRIAL_CYCLE_BUSY.add(key)
+    kwargs.setdefault("background", False)
+
+    def run() -> None:
+        try:
+            trial_cycle_safe(planner, repo, *args, **kwargs)
+        finally:
+            with _TRIAL_LOCK:
+                _TRIAL_CYCLE_BUSY.discard(key)
+
+    thread = threading.Thread(target=run, name="gbfleet-group-trial-cycle", daemon=True)
+    thread.start()
 
 
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name

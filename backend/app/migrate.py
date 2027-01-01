@@ -8,6 +8,10 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
+from app import event_setup  # noqa: E402  (GRPH-3596)
+
+event_setup.setup()
+
 _BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -46,6 +50,7 @@ def _database_heads() -> tuple[str, ...] | None:
 
 
 def run_migrations() -> None:
+    event_setup.setup()
     # Fast path: the database already says it is at the scripts' head, so `upgrade head`
     # would apply nothing. Skipping it saves ~50 ms per app start, which the test suite pays
     # on every `TestClient` (measured 2026-11-01). Anything short of an exact match — behind,

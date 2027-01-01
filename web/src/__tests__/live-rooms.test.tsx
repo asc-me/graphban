@@ -123,6 +123,7 @@ function setReducedMotion(on: boolean) {
 
 describe("Live rooms (GRPH-2937)", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     // Reset here, not at the end of the test that changed it: a failing test must not leak
     // its implementation into the next.
     vi.mocked(api.liveRooms).mockReset().mockImplementation(async () => rooms);
@@ -138,6 +139,7 @@ describe("Live rooms (GRPH-2937)", () => {
 
   afterEach(() => {
     delete (window as { matchMedia?: unknown }).matchMedia;
+    window.localStorage.clear();
   });
 
   it("never shows the Showing N of M agents bar on the rooms view", async () => {
@@ -461,7 +463,9 @@ describe("Live rooms (GRPH-2937)", () => {
     const list = within(await screen.findByRole("region", { name: "Alerts" }));
     expect(list.getByText("Needs a person")).toBeInTheDocument();
     expect(list.getByText("Pick a schema")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Show Side" })).toBeInTheDocument();
+    const chips = within(screen.getByTestId("project-chips"));
+    expect(chips.getByRole("button", { name: "Side" })).toHaveAttribute("aria-pressed", "false");
+    expect(chips.getByRole("button", { name: "Show all" })).toBeInTheDocument();
   });
 
   it("an alert outside the filter has no row; its needs-a-person ones count in the outside badge (GRPH-2940)", async () => {
@@ -591,6 +595,13 @@ describe("Live rooms (GRPH-2937)", () => {
     await waitFor(() => expect(vi.mocked(api.liveRooms).mock.calls.map((c) => c[0])).toContain("side"));
     await waitFor(() => expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project")))
       .toEqual(["core", "side"]));
+    const core = await roomEl("Core");
+    const side = await roomEl("Side");
+    expect(core.getByTestId("room-linked-to")).toHaveTextContent("Linked to SIDE");
+    expect(side.getByTestId("room-linked-from")).toHaveTextContent("Linked from CORE");
+    fireEvent.click(core.getByRole("button", { name: "SIDE" }));
+    expect(screen.getByLabelText("Project filter")).toHaveValue("__all__");
+    expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project"))).toEqual(["side"]);
   });
 
   const alert = (over: Partial<AlertRow>): AlertRow => ({
@@ -725,6 +736,31 @@ describe("Live rooms (GRPH-2937)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("after three missed polls everything in the room stops (GRPH-3520)", async () => {
+    setReducedMotion(false);
+    rooms.rooms[0] = room("core", "Core", board(
+      [agent("a1", [holding("CORE-1", "build")])],
+      { stages: LIVE_STAGES.map((stage) => ({ stage, agents: stage === "build" ? 1 : 0 })) },
+    ));
+    renderLive();
+    const core0 = await roomEl("Core");
+    expect(core0.getByTestId("walkway-dashes")).not.toHaveClass("live-stopped");
+    expect(core0.getByTestId("station-bar")).not.toHaveClass("live-stopped");
+    vi.mocked(api.liveRooms).mockImplementation(async () => {
+      throw new Error("down");
+    });
+    const poll = () => act(async () => { await qc.refetchQueries({ queryKey: ["live-rooms"] }); });
+    await poll();
+    await poll();
+    expect(screen.getByRole("region", { name: "Room Core" })).not.toHaveClass("live-stopped");
+    await poll();
+    await screen.findByTestId("rooms-not-updating");
+    const core = await roomEl("Core");
+    expect(screen.getByRole("region", { name: "Room Core" })).toHaveClass("live-stopped");
+    expect(core.getByTestId("walkway-dashes")).toHaveClass("live-stopped");
+    expect(core.getByTestId("station-bar")).toHaveClass("live-stopped");
   });
 
   it("after three failed polls shows Not updating with the last read's time and keeps the rooms; a good read removes it (GRPH-2939)", async () => {
