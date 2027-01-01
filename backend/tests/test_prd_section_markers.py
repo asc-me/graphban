@@ -11,8 +11,17 @@ FENCED = "An example:\n\n```markdown\n<!-- framing -->\n```"
 # A fence whose every line is quoted, and a span whose closer shares the marker's line.
 QUOTED_FENCE = "> ```markdown\n> <!-- framing -->\n> ```"
 SPLIT_SPAN = "Example `a\n<!-- framing -->`"
-QUOTED = [INLINE, FENCED, QUOTED_FENCE, SPLIT_SPAN]
-QUOTED_IDS = ["inline", "fenced", "quoted-fence", "split-span"]
+# A fence that opens on a list item, behind the item's own marker.
+LIST_FENCE = "- ```markdown\n  <!-- framing -->\n  ```"
+NUMBERED_FENCE = "1. ```markdown\n   <!-- framing -->\n   ```"
+QUOTED_LIST_FENCE = "> - ```markdown\n>   <!-- framing -->\n>   ```"
+LIST_QUOTED_FENCE = "- > ```markdown\n  > <!-- framing -->\n  > ```"
+# A span that runs across the lines of one quoted paragraph.
+QUOTED_SPAN = "> a span `over\n> two <!-- framing --> lines`"
+QUOTED = [INLINE, FENCED, QUOTED_FENCE, SPLIT_SPAN, LIST_FENCE, NUMBERED_FENCE,
+          QUOTED_LIST_FENCE, LIST_QUOTED_FENCE, QUOTED_SPAN]
+QUOTED_IDS = ["inline", "fenced", "quoted-fence", "split-span", "list-fence",
+              "numbered-fence", "quoted-list-fence", "list-quoted-fence", "quoted-span"]
 
 
 @pytest.mark.parametrize("mention", QUOTED, ids=QUOTED_IDS)
@@ -52,12 +61,8 @@ def test_a_quoted_framing_marker_alone_still_proposes_the_section(client, auth, 
     assert cov["gaps"] == ["The reading page"]
 
 
-@pytest.mark.parametrize("mention", [
-    "Never write `<!-- buildable -->` here.",
-    "```\n<!-- buildable -->\n```",
-    "> ```markdown\n> <!-- buildable -->\n> ```",
-    "Example `a\n<!-- buildable -->`",
-], ids=QUOTED_IDS)
+@pytest.mark.parametrize(
+    "mention", [mention.replace("framing", "buildable") for mention in QUOTED], ids=QUOTED_IDS)
 @pytest.mark.parametrize("framing_first", [True, False], ids=["marker-first", "quote-first"])
 def test_a_real_framing_marker_survives_a_quoted_buildable_one(mention, framing_first):
     parts = ["<!-- framing -->", mention]
@@ -84,8 +89,23 @@ def test_the_first_real_marker_wins(first, second, buildable):
     "> <!-- framing -->",
     "Example `a\n` <!-- framing -->",
     "Example `a\n<!-- buildable -->` <!-- framing -->",
+    "- <!-- framing -->",
+    "1. <!-- framing -->",
+    "> - <!-- framing -->",
+    "- point\n\n    <!-- framing -->",
+    "- ```\n  code\n  ```\n<!-- framing -->",
+    "- ```\n  code\n  ```\n- <!-- framing -->",
+    "- a stray ` backtick\n- <!-- framing -->\n- and another ` one",
+    "> a stray ` backtick\n> <!-- framing -->\n> and another ` one",
+    "> a stray ` backtick\n\n<!-- framing --> and another ` one",
+    "> ```\n> code\n\n<!-- framing -->\n\n```\ncode\n```",
+    "-```\n<!-- framing -->\n```",
 ], ids=["next-line", "paragraphs", "escaped", "triple-span", "before-span", "nested-fence",
-        "blockquote", "closer-then-marker", "marker-after-closer"])
+        "blockquote", "closer-then-marker", "marker-after-closer", "list-item",
+        "numbered-item", "quoted-list-item", "indented-under-an-item", "after-a-list-fence",
+        "item-after-a-list-fence", "stray-ticks-in-other-items", "quoted-next-line",
+        "stray-tick-in-a-quote-above", "after-an-unclosed-quoted-fence",
+        "no-space-is-no-list-item"])
 def test_a_real_marker_near_code_still_counts(body):
     assert classify_section("Anything", body)[0] is False
 
@@ -100,7 +120,38 @@ def test_a_real_marker_near_code_still_counts(body):
     "Example `a\n<!-- framing -->`",
     "> ~~~\n> <!-- framing -->\n> ~~~",
     ">   ```\n>   <!-- framing -->\n>   ```",
+    "- ```markdown\n  <!-- framing -->\n  ```",
+    "* ~~~\n  <!-- framing -->\n  ~~~",
+    "+ ```\n  <!-- framing -->\n  ```",
+    "1) ```\n   <!-- framing -->\n   ```",
+    "10. ```\n    <!-- framing -->\n    ```",
+    "- item\n  - ```\n    <!-- framing -->\n    ```",
+    "- - ```\n    <!-- framing -->\n    ```",
+    "> > ```\n> > <!-- framing -->\n> > ```",
+    ">> - ```\n>>   <!-- framing -->\n>>   ```",
+    "- ```\n<!-- framing -->\n```",
+    "1. ```\n  <!-- framing -->\n  ```",
+    "- ```\n\n  <!-- framing -->\n\n  ```",
+    "```markdown\n> ```\n> <!-- framing -->\n> ```\n```",
+    "```markdown\n- ```\n  <!-- framing -->\n  ```\n```",
+    "- see `<!-- framing -->`",
+    "- a span `over\n  two <!-- framing --> lines`",
+    "- Example `a\n  <!-- framing -->`",
+    "> Example `a\n> <!-- framing -->`",
+    "> a span `over\ntwo <!-- framing --> lines`",
+    "> - a span `over\n>   two <!-- framing --> lines`",
+    "| a | `<!-- framing -->` |",
+    "```\n- ```\n<!-- framing -->",
+    "```\n> ```\n<!-- framing -->",
 ], ids=["double-tick", "two-lines", "indented-fence", "tilde", "longer-fence",
-        "quoted-fence", "split-span", "quoted-tilde", "quoted-indented"])
+        "quoted-fence", "split-span", "quoted-tilde", "quoted-indented", "list-fence",
+        "star-tilde-fence", "plus-fence", "paren-numbered-fence", "wide-numbered-fence",
+        "nested-item-fence", "double-bullet-fence", "double-quoted-fence",
+        "double-quoted-list-fence", "list-fence-not-indented",
+        "numbered-fence-under-indented", "list-fence-with-blank-lines",
+        "quoted-fence-shown-in-a-fence", "list-fence-shown-in-a-fence", "item-span",
+        "item-two-lines", "item-split-span", "quoted-split-span", "quoted-lazy-line",
+        "quoted-item-two-lines", "table-cell",
+        "bullet-line-does-not-close-a-fence", "quoted-line-does-not-close-a-fence"])
 def test_other_shapes_of_code_are_ignored(body):
     assert classify_section("Anything", body)[0] is True
