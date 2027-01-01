@@ -52,3 +52,65 @@ def test_only_a_person_who_owns_or_administers_changes_the_level(client, auth, k
                        headers={"Authorization": f"Bearer {key}"})
     assert agent.status_code in (401, 403)
     assert fleet.review_key_rule(db, proj) == "enforce"
+
+
+def test_a_new_project_starts_at_enforce_and_shows_it(client, auth, monkeypatch):
+    from app.services import projects as projects_svc
+
+    monkeypatch.setattr(projects_svc, "NEW_PROJECT_REVIEW_KEY_RULE",
+                        projects_svc.REVIEW_KEY_RULE_FOR_NEW_PROJECTS)
+    made = client.post("/api/projects", json={"name": "Fresh"}, headers=auth).json()
+    assert made["review_key_rule"] == "enforce"
+    got = client.get(f"/api/projects/{made['id']}/review-key", headers=auth).json()
+    assert got["level"] == "enforce"
+
+
+def test_an_existing_project_stays_at_advise_and_finishes_a_same_key_item(
+        client, key, proj, db):
+    # `proj` models a project that existed before the update: stored at advise.
+    assert fleet.review_key_rule(db, proj) == "advise"
+    w, r = _two_seats_one_key(client, key, db, proj)
+    item_id = _built_by(client, key, w)
+    assert _ok(client, key, "claim_review", {"agent_id": r})["claimed"] is True
+    assert _ok(client, key, "sign_off", {"id": item_id, "agent_id": r})["status"] == "done"
+
+
+def test_counts_separate_same_different_and_not_recorded(client, auth, key, proj, db):
+    from datetime import datetime, timezone
+    from app.models import Agent, Item
+
+    w, r = _two_seats_one_key(client, key, db, proj)
+    wkey = db.get(Agent, w).api_key_id
+    now = datetime.now(timezone.utc)
+    other = client.post("/api/api-keys", json={"name": "other", "project_id": proj,
+                        "scopes": ["read", "write", "gate"]}, headers=auth).json()
+    db.add(Agent(id="GRPH-OTHER", project_id=proj, number=9001, api_key_id=other["id"]))
+    db.commit()
+
+    seen = []
+
+    def _done(iid, reviewer_id, author_keys):
+        seen.append(iid)
+        db.add(Item(id=iid, number=9000 + len(seen), project_id=proj, title=iid, status="done", done_at=now,
+                    built_by=w, reviewed_by=reviewer_id, author_keys=author_keys))
+        db.commit()
+
+    _done("T-SAME", r, {w: wkey})
+    _done("T-DIFF", "GRPH-OTHER", {w: wkey})
+    _done("T-NONE", "GRPH-OTHER", {w: None})
+    counts = fleet.review_key_counts(db, proj)
+    assert (counts["same"], counts["different"], counts["not_recorded"]) == (1, 1, 1)
+
+
+def test_a_member_who_is_not_owner_or_admin_is_refused(client, proj, db):
+    from app.models import Membership, User
+
+    ops = client.post("/api/auth/login", json={"email": "ops@ascme-labs.com",
+                                               "password": "graphban"}).json()["access_token"]
+    uid = db.query(User).filter(User.email == "ops@ascme-labs.com").one().id
+    db.add(Membership(user_id=uid, project_id=proj, role="member", access="write"))
+    db.commit()
+    r = client.put(f"/api/projects/{proj}/review-key", json={"level": "enforce"},
+                   headers={"Authorization": f"Bearer {ops}"})
+    assert r.status_code == 403
+    assert fleet.review_key_rule(db, proj) == "advise"
