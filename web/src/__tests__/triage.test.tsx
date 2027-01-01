@@ -2002,6 +2002,38 @@ describe("Triage state words (GRPH-3640)", () => {
       expect(["Feature request", "Enhancement", "Feedback"]).toContain(w);
     }
   });
+  it("the open ticket's pill is Your step in Needs you and Blocked in All", async () => {
+    const step: TriageFeedRow = {
+      ...blocker, id: "GRPH-1354", title: "Ship the export", decision: undefined,
+      view: "needs_you", group: "blocks", rank_reason: "blocks 1 ticket",
+      next_step: "You unblock the export",
+    };
+    m.projectTriage.mockResolvedValue(feed([step]));
+    renderTriage();
+    expect(await screen.findByText("Your step", { selector: "span.rounded-full" })).toBeInTheDocument();
+    await openAll();
+    expect(await screen.findByText("Blocked", { selector: "span.rounded-full" })).toBeInTheDocument();
+    expect(screen.queryByText("Your step", { selector: "span.rounded-full" })).not.toBeInTheDocument();
+  });
+  it("a feature request's open ticket says Feature request, never Your step", async () => {
+    m.projectTriage.mockResolvedValue(feed([feature]));
+    renderTriage();
+    expect(await screen.findByText("Feature request", { selector: "span.rounded-full" })).toBeInTheDocument();
+    expect(screen.queryByText("Your step", { selector: "span.rounded-full" })).not.toBeInTheDocument();
+  });
+  it("a list row bot has eyes and Live's fill for the type of work", async () => {
+    const row: TriageFeedRow = {
+      ...blocker, id: "GRPH-W9", title: "wait: pick a backend",
+      decision: { question: "Which backend?", options: ["A"] },
+      view: "needs_you", group: "questions", work: "feature",
+      agent: { id: "core-A1", vendor: "anthropic", model: "opus" },
+    };
+    m.projectTriage.mockResolvedValue(feed([row]));
+    renderTriage();
+    const listRow = await screen.findByRole("option", { name: /Which backend/ });
+    expect(within(listRow).getByTestId("agent-face-eyes")).toBeInTheDocument();
+    expect(within(listRow).getByTestId("agent-face")).toHaveAttribute("data-fill", "issue:feature");
+  });
 });
 
 /** Each named fact once, in the design's order: title, age, next step, work and PRD, then state, id, why ranked. */
