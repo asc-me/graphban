@@ -5795,3 +5795,49 @@ export interface ProjectArea {
   kind: "code" | "subject";
   paths: string[];
 }
+
+/** How a project repository contributes work (GRPH-3554, P170). `own` is the default: branches
+ * stay in the repository and finished work goes nowhere else. */
+export type ContributionMethod = "own" | "fork" | "follow" | "shared";
+
+/** What the watcher last reported of a repository's target (GRPH-3556, P170). `unknown` until
+ * a watcher reports — never shown as readable. */
+export type ContributionTargetState = "unknown" | "readable" | "unreadable";
+
+/** One repository's contribution setting, as `/projects/{id}/contributions` returns it. */
+export interface ContributionSetting {
+  repo: string;
+  method: ContributionMethod;
+  target_repo: string | null;
+  target_branch: string | null;
+  /** Whether clean updates merge by themselves once tests have passed. */
+  auto_merge: boolean;
+  /** Paths in this repository never sent to the target. */
+  never_sent_paths: string[];
+  target_state: ContributionTargetState;
+  /** When the watcher last read the target, or null when none has reported. */
+  target_checked_at: string | null;
+  /** Whether the watcher can open a PR on the target. A separate fact from
+   * `target_state`: true and false are answers, and null or absent means nobody
+   * has checked. Older servers omit it. Never derived from readability. */
+  target_can_open_pr?: boolean | null;
+  /** Target branches the watcher/setup saw, busiest first, with merged-PR counts. Optional:
+   * an older server or one with no branch report omits it. */
+  branches?: ContributionBranchCount[];
+}
+
+/** A target branch and how many PRs merged into it in the last 30 days. */
+export interface ContributionBranchCount {
+  name: string;
+  merged_count: number;
+}
+
+/** The fields a person saves for one repository. */
+export interface ContributionWrite {
+  repo: string;
+  method: ContributionMethod;
+  target_repo?: string | null;
+  target_branch?: string | null;
+  auto_merge?: boolean;
+  never_sent_paths?: string[];
+}
