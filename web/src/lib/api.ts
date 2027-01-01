@@ -1,4 +1,4 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea } from "@/lib/types";
+import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -230,6 +230,8 @@ export interface ArbiterTry {
 export interface ArbiterState {
   project_id: string;
   on: boolean;
+  /** GRPH-3424: follow the server, or this project's own on or off. Absent on an older server. */
+  mode?: "follow" | "on" | "off";
   /** Only a signed-in project owner or admin may turn it on or off. */
   can_change: boolean;
   /** GRPH-3200: "Look up industry standards" — the arbiter may web-search. Off by default; absent on an older server. */
@@ -2241,6 +2243,27 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ on }),
     }),
+  /** GRPH-3424: follow the server, or set this project's own on or off. */
+  setArbiterMode: (id: string, mode: "follow" | "on" | "off") =>
+    request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`, {
+      method: "PUT",
+      body: JSON.stringify({ mode }),
+    }),
+  /** GRPH-3424: the server's arbiter setting. */
+  arbiterSetting: () => request<ArbiterSetting>("/settings/arbiter"),
+  /** Server admin, signed in: change the server's switch, model or concurrency. */
+  setArbiterSetting: (patch: { on?: boolean; model?: string; max_running?: number }) =>
+    request<ArbiterSetting>("/settings/arbiter", { method: "PUT", body: JSON.stringify(patch) }),
+  /** GRPH-3433: what the Arbiter page shows. */
+  arbiterStatus: () => request<ArbiterStatus>("/settings/arbiter/status"),
+  /** GRPH-3426: the watcher keys and what each machine reported. Server admin. */
+  arbiterKeys: () => request<ArbiterKeyRow[]>("/settings/arbiter/keys"),
+  /** Makes a watcher key; `plaintext` is in this reply and nowhere else. */
+  makeArbiterKey: () =>
+    request<ArbiterKeyRow & { plaintext: string }>("/settings/arbiter/keys", { method: "POST", body: JSON.stringify({}) }),
+  /** Revoke one machine's key (the route that revokes arbiter watcher keys). */
+  revokeArbiterKey: (keyId: string) =>
+    request<void>(`/settings/arbiter/keys/${encodeURIComponent(keyId)}`, { method: "DELETE" }),
   /** GRPH-3200: turn "Look up industry standards" on or off. Owner or admin, signed in; an API key is refused. */
   setArbiterStandards: (id: string, standards: boolean) =>
     request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`, {

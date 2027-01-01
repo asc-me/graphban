@@ -9,7 +9,7 @@ import { FETCH_FAILED, PlannerError, TriageQueueSkeleton } from "@/components/pl
 import { useProjectCtx } from "@/features/ProjectContext";
 import { tagFromPath } from "@/lib/routes";
 import { errorDetail } from "@/lib/errors";
-import { keys, useArbiter, useMaintenanceLine, useSetArbiter, useSetArbiterStandards, useTriageFeed, useTriageWatch } from "@/lib/queries";
+import { keys, useArbiter, useMaintenanceLine, useSetArbiterMode, useSetArbiterStandards, useTriageFeed, useTriageWatch } from "@/lib/queries";
 import type { DrainNote as DrainNoteData, TriageFeedRow } from "@/lib/types";
 
 import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
@@ -95,25 +95,27 @@ const kindWord = (r: TriageFeedRow) =>
  * delayed, and the person still decides. */
 export function ArbiterSwitch({ projectId }: { projectId: string }) {
   const q = useArbiter(projectId);
-  const set = useSetArbiter(projectId);
+  const set = useSetArbiterMode(projectId);
   const setStd = useSetArbiterStandards(projectId);
   if (!q.data?.can_change) return null;
   const on = q.data.on;
+  const mode = q.data.mode ?? (on ? "on" : "off");
   const std = !!q.data.standards;
   return (
     <span className="flex items-center gap-2" data-testid="arbiter-switch">
-      <button
-        type="button"
-        role="switch"
-        aria-checked={on}
-        aria-label="Arbiter recommends answers to questions handed to a person"
+      {/* GRPH-3424: the same three-way setting as the Arbiter page. */}
+      <span role="group" aria-label="Arbiter recommends answers to questions handed to a person"
         title="While on, an agent recommends an answer to each question handed to a person. The person still decides."
-        disabled={set.isPending}
-        onClick={() => set.mutate(!on)}
-        className="h-7 rounded-[6px] border border-control bg-surface-2 px-2 text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
-      >
-        Arbiter: <strong>{on ? "on" : "off"}</strong>
-      </button>
+        className="flex items-center gap-1">
+        <span className="text-[12px] text-fg-2">Arbiter: <strong data-testid="arbiter-now">{on ? "on" : "off"}</strong></span>
+        {(["follow", "on", "off"] as const).map((m) => (
+          <button key={m} type="button" aria-pressed={mode === m} disabled={set.isPending}
+            onClick={() => set.mutate(m)}
+            className={`h-7 rounded-[6px] border px-2 text-[12px] ${mode === m ? "border-fg bg-surface-3" : "border-control bg-surface-2"} text-fg-2 hover:text-fg disabled:opacity-60`}>
+            {m === "follow" ? "Follow server" : m === "on" ? "On" : "Off"}
+          </button>
+        ))}
+      </span>
       {/* GRPH-3200: a separate switch, off by default (Graphban works offline by default). */}
       <button
         type="button"
@@ -164,6 +166,7 @@ export function TriageView() {
   const projectId = active?.id ?? "";
   const qc = useQueryClient();
   const feedQ = useTriageFeed(projectId);
+  const arbiterQ = useArbiter(projectId);
   const lineQ = useMaintenanceLine(projectId || undefined);
   // The subtitle says what a person does here; the mechanics sit behind the (i) (GRPH-2328).
   const [helpOpen, setHelpOpen] = useState(false);
@@ -754,6 +757,7 @@ export function TriageView() {
               <p data-testid="decision-refresh" className="px-4 py-5 text-small text-muted">Reading this question…</p>
             ) : (
               <TriageDetail row={sel} actions={actions} onAction={trigger}
+                arbiterNotComing={feedQ.data?.arbiter_not_coming ?? null} arbiterOff={arbiterQ.data ? !arbiterQ.data.on : undefined}
                 leaving={leaving[sel.id]?.mode} onPlaying={setPlaying}
                 onAnswerText={(t) => void run(answerTextAction(sel, t))}
                 onOpenRow={(id) => { setTab("all"); setFilters(NO_FILTERS); setSelId(id); }} />

@@ -1658,6 +1658,78 @@ export interface TriageFeed {
   failed_sources: string[];
   /** Rows in Response Needed only; Checking context is not waiting on a person (GRPH-P75 D1). */
   waiting_on_person?: number;
+  /** GRPH-3433: why no recommendation is coming while the arbiter is on for the project; null when one is, or it is off. */
+  arbiter_not_coming?: ArbiterNotComing | null;
+}
+
+/** GRPH-3433: the watcher is not set up, has not checked in, or is paused. Never names a machine. */
+export interface ArbiterNotComing {
+  state: "not_set_up" | "not_checking_in" | "paused";
+  text: string;
+  resume_at: string | null;
+}
+
+export type ArbiterWatcherState = "not_set_up" | "running" | "not_checking_in" | "paused";
+export type ArbiterMode = "follow" | "on" | "off";
+
+/** GET /api/settings/arbiter (GRPH-3424). */
+export interface ArbiterSetting {
+  on: boolean;
+  model: string;
+  max_running: number;
+  choices: { model: string; harness: string; name: string; tier: string }[];
+  last_failure: string;
+  can_change: boolean;
+  pause?: unknown;
+}
+
+export interface ArbiterMachine {
+  machine: string;
+  model: string;
+  last_checked_at: string;
+  check_every_seconds: number;
+  state: "running" | "not_checking_in" | "paused";
+  paused_reason: string | null;
+  resume_at: string | null;
+}
+
+export interface ArbiterAgreement {
+  recommendations: number;
+  accepted: number;
+  answered_differently: number;
+  passed_on: number;
+  agreement: number | null;
+}
+
+export interface ArbiterProjectRow {
+  id: string;
+  name: string;
+  setting: ArbiterMode;
+  on: boolean;
+  has_preamble: boolean;
+  waiting: number;
+  own_watcher: boolean;
+  agreement: ArbiterAgreement;
+}
+
+/** GET /api/settings/arbiter/status (GRPH-3433). `machines`, `server` and `last_failure` are null for a non-admin. */
+export interface ArbiterStatus {
+  state: ArbiterWatcherState;
+  projects: ArbiterProjectRow[];
+  machines: ArbiterMachine[] | null;
+  server: (Pick<ArbiterSetting, "on" | "model" | "max_running"> & { agreement: ArbiterAgreement; resume_at: string | null }) | null;
+  last_failure: { what: string; do: string } | null;
+}
+
+/** GET /api/settings/arbiter/keys (GRPH-3426): never a plaintext. */
+export interface ArbiterKeyRow {
+  id: string;
+  name: string;
+  prefix: string;
+  created_at: string;
+  last_used: string | null;
+  revoked: boolean;
+  watchers: { machine: string; model: string; check_every_seconds: number; last_checked_at: string }[];
 }
 
 export interface TriageRow {
