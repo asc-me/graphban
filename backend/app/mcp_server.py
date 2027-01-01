@@ -4302,6 +4302,12 @@ def tool_get_context(call: ToolCall) -> Any:
         # with repo null; an unreported or unreadable target carries `target_state`.
         "contribution": contributions_svc.for_agent(db, pid, project_repo),
         "contributions": stored,
+        # GRPH-3562, P170. The command a project with no CI declared (Project.no_ci,
+        # GRPH-3052), so the target-moved watcher can run it for a clean update. None
+        # when the project has CI or no command is stored. Reply-only, like
+        # `release_channel`: declaring it on the output schema puts the manifest over
+        # its ceiling, and every key would pay for a field only that watcher reads.
+        "test_command": rule_toggles_svc.no_ci_command(db, pid) if pid else None,
         # GRPH-1681. Null = the line has not been created, NOT "no bugs".
         "maintenance_line": lines_svc.context_field(db, pid),
         # GRPH-P104 S3. Unread PRD-link requests and thread messages for this project's

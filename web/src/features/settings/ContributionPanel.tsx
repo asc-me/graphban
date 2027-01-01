@@ -282,6 +282,9 @@ function ContributionBlock({ projectId, repo }: { projectId: string; repo: strin
 
   function pickMethod(method: ContributionMethod) {
     const patch: Partial<Draft> = { method };
+    if (setting!.method === "own" && current!.method === "own" && method !== "own") {
+      patch.auto_merge = true;
+    }
     const self = setting!.repo;
     if (method === "shared") {
       // Shared's target is this repository. Remember a different one so leaving
