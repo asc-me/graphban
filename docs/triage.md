@@ -39,6 +39,18 @@ one is on, and clears them together. A view emptied by a filter says so. An aler
 `?item=` opens its row whatever view or filter is on. The waiting number on the page, on Home
 and on the sidebar badge is the same Needs-you count.
 
+Layout (the approved design): one header row holds the title, the four views as tabs with their
+counts, and the keyboard hints; the filters are one row under it, with **Has a recommendation** as
+a button that stays pressed (`aria-pressed`). The project's Follow server / On / Off setting, Look up
+industry standards and the agreement numbers sit in one collapsed **Arbiter settings** control at
+the end of the filter row; its closed label says whether the arbiter is on. Who can see and change
+each is unchanged. The list and the detail share one bordered panel (list at least 360px, detail
+text at most 780px) and the line between them runs the full height of that panel. On a phone they
+stack and the page scrolls, so a row is not cut off inside the list. Nothing on the page is smaller
+than 11px. A row has no
+kind dot or colored edge: the group heading, the next step and the state words say it. The last row
+of buttons is **Snooze 1 day**, then **Send to the project owners**.
+
 ## What the page is for
 
 - The **incoming queue** holds untriaged requests, and items where an agent is waiting on an
@@ -55,7 +67,7 @@ A package name shared across repos is a galaxy edge, not a collision. This scree
   duplicate (its votes carry over and the report closes).
 - **Answer** an agent's question. With options, pick one; for an open question, type the answer
   the agent should work from. An empty answer is not sent. The agent resumes once answered.
-- **Escalate** to the project owner, **mark unblocked**, or **release** a stuck claim back to Next.
+- **Send to the project owners** (escalate), **mark unblocked**, or **release** a stuck claim back to Next.
 - On a cluster, **hold** one item behind another (it queues until the first merges) or **allow
   parallel** (an override that permits overlapping claims; project owner only).
 - A just-made change can be undone from the toast. A **Processed** count shows what you cleared
