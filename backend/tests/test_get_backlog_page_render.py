@@ -59,13 +59,13 @@ def test_only_the_rows_on_the_page_have_their_bodies_read(client, auth, key, fie
 
     event.listen(engine, "before_cursor_execute", spy)
     try:
-        page = _backlog(client, key, fields=fields, limit=2, offset=3)
+        page = _backlog(client, key, fields=fields, limit=3, offset=2)
     finally:
         event.remove(engine, "before_cursor_execute", spy)
 
-    assert len(page["results"]) == 2
+    assert len(page["results"]) == 3
     # One statement for the page's bodies on a full read, and none on a lean one. A second
     # statement is a row fetched on its own, or the whole board loaded with its bodies.
     assert len(seen) == body_reads, seen
     if body_reads:
-        assert len(seen[0]) == 2, "bodies were asked for rows off the page"
+        assert len(seen[0]) == 3, "bodies were asked for rows off the page"
