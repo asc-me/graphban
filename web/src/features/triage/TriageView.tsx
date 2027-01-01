@@ -474,7 +474,10 @@ export function TriageView() {
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    // Below lg the page grows and scrolls, so a stacked row is not cut by a nested list
+    // scroller. At lg the view fills the frame and the split row is 1fr, so the divider
+    // (the list column's border) reaches the panel bottom.
+    <div className="flex min-h-full flex-col lg:h-full lg:min-h-0">
       {/* One header row (the approved design): title, the four views as tabs, the keyboard hints. */}
       <div className="flex max-w-full flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-6 py-3" data-testid="place-header">
         <h1 className="flex items-baseline gap-2.5 text-[21px] font-semibold leading-none text-fg" title="Decide what's waiting on you: blockers, bugs, requests, collisions.">
@@ -660,16 +663,16 @@ export function TriageView() {
         </div>
       )}
 
-      <div role="tabpanel" id="triage-panel" aria-labelledby={`triage-tab-${tab}`} className="flex min-h-0 flex-1 flex-col">
+      <div role="tabpanel" id="triage-panel" aria-labelledby={`triage-tab-${tab}`} className="flex min-h-0 flex-col lg:flex-1">
       {queueClear ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-6 pt-3">
           <ClearCard processed={processed.length} />
           {processedCard}
         </div>
       ) : (
-      <div className="mx-6 mb-6 mt-3 grid min-h-0 flex-1 content-start items-start overflow-hidden rounded-[13px] border border-line bg-surface lg:grid-cols-[minmax(360px,1fr)_2fr]">
-        <div className="flex max-h-full min-h-0 flex-col overflow-hidden border-b border-line lg:border-b-0 lg:border-r">
-          <div className="min-h-0 overflow-y-auto overflow-x-hidden" role="listbox" aria-label="Triage queue">
+      <div data-testid="triage-split" className="mx-6 mb-6 mt-3 grid rounded-[13px] border border-line bg-surface lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(360px,1fr)_2fr] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden">
+        <div className="flex min-w-0 flex-col border-b border-line lg:min-h-0 lg:overflow-hidden lg:border-b-0 lg:border-r">
+          <div className="min-w-0 overflow-x-hidden lg:min-h-0 lg:flex-1 lg:overflow-y-auto" role="listbox" aria-label="Triage queue">
             {failedRead ? (
               <PlannerError message={FETCH_FAILED} onRetry={() => void feedQ.refetch()} />
             ) : loading ? (
@@ -754,7 +757,7 @@ export function TriageView() {
         </div>
 
         {sel && (
-          <div className="max-h-full min-h-0 overflow-y-auto overflow-x-hidden">
+          <div className="min-w-0 overflow-x-hidden overflow-y-auto lg:min-h-0 lg:max-h-full">
             {decisionPending ? (
               <p data-testid="decision-refresh" className="px-4 py-5 text-small text-muted">Reading this question…</p>
             ) : (

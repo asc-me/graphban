@@ -45,7 +45,9 @@ a button that stays pressed (`aria-pressed`). The project's Follow server / On /
 industry standards and the agreement numbers sit in one collapsed **Arbiter settings** control at
 the end of the filter row; its closed label says whether the arbiter is on. Who can see and change
 each is unchanged. The list and the detail share one bordered panel (list at least 360px, detail
-text at most 780px); on a phone they stack. Nothing on the page is smaller than 11px. A row has no
+text at most 780px) and the line between them runs the full height of that panel. On a phone they
+stack and the page scrolls, so a row is not cut off inside the list. Nothing on the page is smaller
+than 11px. A row has no
 kind dot or colored edge: the group heading, the next step and the state words say it. The last row
 of buttons is **Snooze 1 day**, then **Send to the project owners**.
 
