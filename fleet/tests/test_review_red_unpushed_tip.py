@@ -346,3 +346,44 @@ def test_the_hold_the_gate_writes_is_the_hold_the_respawn_reads(git_repo: Path, 
     after = warm.read("GRPH-1", _details(REVIEWER_BOUNCE, ["bounced", "released", "bounced"],
                                          note))
     _is_the_bounce(after, REVIEWER_BOUNCE)
+
+
+# --- a rebased branch (GRPH-3659) ---------------------------------------------------------
+#
+# The incident (GRPH-3642): gbfleet rebased the branch while it was in review. The replaced
+# head's run was cancelled by the newer push, read as red, and the item was bounced although
+# it already recorded the newer head. A rebased head is not an ancestor of its replacement.
+#
+# Sabotage: restore the ancestry-only answer in `_recorded_head_past` and both tests fail.
+
+def _rebased(repo: Path) -> tuple[str, str]:
+    _git(repo, "checkout", "-qb", "gb/x")
+    old = _commit(repo, "first.py", "head before the rebase")
+    _git(repo, "checkout", "-q", "--orphan", "rebased")
+    _git(repo, "rm", "-rqf", ".")
+    new = _commit(repo, "other.py", "head after the rebase, not a descendant")
+    _git(repo, "checkout", "-q", "gb/x")
+    return old, new
+
+
+def test_red_on_a_head_a_rebase_replaced_is_not_charged(git_repo: Path, monkeypatch):
+    old, new = _rebased(git_repo)
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", old, "fleet-tests"))
+    _quiet(monkeypatch)
+    planner = _Planner()
+    row = _row(old, _note(f"gbfleet: head is {old}"), _note(f"gbfleet: head is {new}"))
+    assert _ci_attested([row], git_repo, set(), planner=planner) == ([], [row], [])
+    assert planner.calls == []
+
+
+def test_cancelled_ledger_red_on_a_rebased_head_is_not_charged(git_repo: Path, monkeypatch):
+    old, new = _rebased(git_repo)
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("green", old, ""))
+    _quiet(monkeypatch)
+    planner = _Planner()
+    red = _att([{"name": "suite_green", "passed": False,
+                 "detail": "failing jobs: fleet-tests (timed out ... killed by its "
+                           "timeout-minutes, or a cancel)"}], commit=old)
+    row = _row(old, _note(f"gbfleet: head is {old}"), red, _note(f"gbfleet: head is {new}"))
+    assert _ci_attested([row], git_repo, set(), planner=planner) == ([], [row], [])
+    assert planner.calls == []

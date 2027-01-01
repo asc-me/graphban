@@ -63,6 +63,12 @@ const BUG = {
 const ROWS = [QUESTION, BUG, BLOCKED];
 function answer(method: string, path: string): unknown {
   if (path === "/api/projects/p1/line") return LINE;
+  if (path === "/api/projects/p1/arbiter") {
+    return { project_id: "p1", on: false, mode: "follow", can_change: true, standards: false, max_tries: 2, wanted: [] };
+  }
+  if (path === "/api/projects/p1/rulings/summary") {
+    return { project_id: "p1", decides_nothing: "These numbers do not let the arbiter decide anything.", kinds: [] };
+  }
   if (path === "/api/projects/p1/triage") {
     return {
       rows: ROWS,

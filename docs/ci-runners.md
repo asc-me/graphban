@@ -232,6 +232,135 @@ the list on recent commits and counts test files, not test time. On the 150 comm
 was 212. 90 of those are guards. `test_scan_ci.py` is one of them, because it holds the check
 for a guard that is missing from the list.
 
+## Measuring what the small check leaves to the group
+
+The small check is meant to miss failures. The full run on the group catches them. GRPH-3611
+measures how often that happens, and what it would cost, without changing which tests a PR
+runs. `scripts/fleet_shadow.py` does it in four commands.
+
+**On each pull request.** A step of the existing `CI` job runs `--small-check` on every pull
+request that touches the backend. It computes the list and compares it with the full results
+that run already produced. It is a step, not a job: a new check on the PR would hold review
+while it was pending, and a failed advisory job would read as red. The step continues on
+error, runs no test, and cannot change the `CI` verdict. It reads the log of each failed
+backend job, stops reading after 150 seconds, and has a 5-minute limit. The `CI` job asks for
+`actions: read` so that it can read those logs. No other job has it. The step writes a
+notice on the run, "Small check beside full CI", that gives the class and says whether it
+could read the run's job list.
+
+A newer push cancels the older run of a pull request, and the `CI` job still runs there.
+When the cancel reaches that job, the step sees it in `job.status` and writes the class
+**superseded**. It reads no log in that run. A job that starts after the cancel is not told
+about it, so `--collect` also reads GitHub's own conclusion for each run, and calls the
+record of a cancelled run superseded whatever the step wrote.
+
+The step's `env` uses `job.status`, not `cancelled()`. GitHub allows a status function only
+in an `if:`. Anywhere else the whole workflow file is invalid and no job runs.
+
+Each record names the head, the run and the attempt, the list, the reasons, the tests that
+failed, which of them the small check would have left to the group, how many logs it read,
+and the estimated machine time. A run is **left to the group** only when no failing test was
+in the list. A run with one test in the list and one outside it is **caught**: the small
+check stops that PR, so it never reaches a group.
+
+The machine time is the selected files' share of backend test time, taken from
+`backend/tests/shard_weights.json`. A file with no weight counts as the median weight, and
+the record says how many there were. Where the pytest steps were timed, the share applies to
+them, and each of the two engines still pays one job's setup.
+
+**Collect the records.** Each run uploads its record as the artifact `small-check`, kept for
+30 days.
+
+```
+python3 scripts/fleet_shadow.py --collect --github-repo OWNER/NAME --out present.json
+```
+
+This downloads every artifact and joins them, one record per head and run. It counts the
+artifacts that have expired, the ones it could not read, and the finished pull request runs
+whose backend tests ran and that left no record. It needs a token that can read Actions, in
+`GITHUB_TOKEN` or `--token`.
+
+**The request limit.** GitHub allows an account 5,000 requests an hour, and the owner's
+sessions and the fleet share them. A replay of the full history takes about 4,700. So
+`--collect` and `--replay` read the count GitHub sends with each reply, and stop asking
+while 2,000 are left (`--keep-requests`). With a smaller limit they keep 40% of it. What
+they read goes to a cache file, `<out>.cache` unless `--cache` names another, and the next
+run asks only for the rest. An answer that can still change is not kept: a run that could
+not be read is asked for again. Output that stopped early says `partial` and why, and its
+summary starts with "PARTIAL, not the result". Run it again after the hour to finish it.
+
+**Replay the past.** `--replay` puts every failed backend head since 17 December in exactly
+one class: caught by the small check, left to the group, host fault or time limit, clashing
+migration heads, or incomplete. There is one row per head, however many runs failed on it,
+and the class totals add up to the number of heads.
+
+A run that a newer push cancelled is not a failed head. Its `CI` job ends in failure and can
+post a failed receipt, so the replay asks for the run's own conclusion, leaves a cancelled
+run out, and counts it in `superseded_runs_left_out`. A backend job that was stopped and
+named no failing test is a host fault only when its log was read. Where the log was not
+read, the job may have failed a test first, and the head is incomplete. The reason says
+"time limit" only where the log or the receipt named one.
+
+```
+python3 scripts/fleet_shadow.py --replay --records items.json \
+    --github-repo OWNER/NAME --fetch-missing --out replay.json
+```
+
+- `--records` holds the recorded failed heads. The file is the saved reply of the
+  `search_items` tool with `fields=full`. Each item's evidence holds the failed `suite_green`
+  receipts of its heads. A receipt names at most five tests, so the replay reads the job logs
+  of that run where GitHub still has them, and marks the head incomplete where it does not.
+- `--github-repo` adds every failed `CI` run since that date in which a backend test job
+  failed. It lists the runs day by day. A failed run whose backend jobs passed is counted
+  and is not a head.
+- The list is the small check as the checkout defines it, applied to the files the head
+  changed. A head whose commit is not in the checkout says so and is incomplete.
+  `--fetch-missing` fetches it first.
+- Without a token no log can be read, and most heads are incomplete.
+
+**Report.** `--report --present-file present.json --replay-file replay.json --trial-file
+group-trial.json` shows days, runs, real failures, how many the small check would have
+caught and how many it left to the group.
+
+Every rate comes from the pull request runs. The replay holds only failed heads, so it has
+no rate of its own. Its counts are shown beside the others and never added to them. The
+chance that a change is left to the group is the left-to-group runs divided by the
+completed runs.
+
+A **completed run** is one whose backend jobs all finished and that was decided: passed,
+caught, left to the group, or clashing migration heads. Only completed runs count towards
+the 100, the days, today's machine time and the small check's time. A superseded run is
+short and leaves a record too, so counting it would reach 100 early and make today's time
+look small. The report shows the records it did not count, by kind: superseded, host fault,
+incomplete, and decided runs with a backend job that did not finish.
+
+For a change alone and for groups of 2, 3, 4 and 5 the report estimates how often the group
+fails, and the machine time per merged change:
+
+- Every change runs the small check once.
+- Each time a change enters a group it pays its share of that group's one full run.
+- A failed group is split the way the grouped trial splits it: each member runs alone, so a
+  group of four costs four more full runs, divided among its four members.
+- A change in a failed group enters another group, until one passes.
+
+A group fails when the small check left a failure in it, or when its changes fail together
+although each passes alone. The second rate comes from the grouped trial
+(`group-trial.json`, see [fleet.md](fleet.md)): its groups hold changes that each passed the
+full suite alone. The report uses the trial's own rate for a size it recorded, scales it
+for a size it did not, and says which. It also gives the machine time at the mix of group
+sizes the trial formed. With no trial file, it assumes none and says so.
+
+A failure left to the group is expected and is not a fault. The tests of the left-to-group
+runs are listed, most frequent first, so a person can decide whether one of them should
+always run.
+
+The switch is ready for the owner's decision after at least 7 days and 100 completed PR runs
+with backend changes, when that estimated machine time is half of today's or less. Today's
+is the median time of the backend test jobs of one PR run. Groups start at 3 and the owner
+can raise them to 4 or 5, so the report says whether the switch is ready at each of those
+sizes, by name. This task builds the measurement. The 7 days of results are collected
+afterwards.
+
 ## A ledger box behind NAT
 
 This repository's own CI can post `suite_green` to `127.0.0.1` because the runner and the
