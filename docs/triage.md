@@ -202,3 +202,10 @@ at once, from `_blocker_rows`; the sync does not copy the rules. See
 
 An answer given on the console shows as "answered by <name> on the console"; the name is not linked
 to a user here (GRPH-3447, see `project-sync.md`).
+
+## List rows, state words and context fields (GRPH-3640)
+
+- A blocked ticket that is not a question reads "Your step" in the Needs you view and "Blocked" in every other view. Feature requests, enhancements and feedback read "Feature request", "Enhancement" and "Feedback", never "Your step".
+- A list row is four short lines, each fact once: title and age; next step; bot, type of work and PRD (id and title); the state, id and why it is ranked there. Each Needs you group heading shows its row count, which follows the filters.
+- The detail leaves out "Affects" when there are no recorded links, and "Asked by" when nobody asked or reported. Other missing facts still say "Not recorded".
+- At 390px wide the Arbiter switch buttons wrap their text in full and the page does not scroll sideways.

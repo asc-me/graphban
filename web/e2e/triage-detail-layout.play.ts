@@ -110,6 +110,39 @@ for (const activation of ["r", "click"] as const) {
   });
 }
 
+test("at 390px no button text is cut off and the page does not scroll sideways", async ({ page }) => {
+  await open(page, 390);
+  const follow = page.getByRole("button", { name: "Follow server" });
+  const standards = page.getByRole("switch", { name: "Look up industry standards" });
+  await expect(follow).toBeVisible();
+  await expect(standards).toContainText("Look up industry standards: off");
+
+  const clipped = await page.evaluate(() => {
+    const bad: string[] = [];
+    for (const el of document.querySelectorAll("button")) {
+      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const textBox = range.getBoundingClientRect();
+      const box = el.getBoundingClientRect();
+      if (textBox.width === 0 && textBox.height === 0) continue;
+      const outside = textBox.left < box.left - 1 || textBox.right > box.right + 1
+        || textBox.top < box.top - 1 || textBox.bottom > box.bottom + 1
+        || textBox.right > window.innerWidth + 1 || textBox.left < -1;
+      if (outside) bad.push(text);
+    }
+    return bad;
+  });
+  expect(clipped).toEqual([]);
+
+  const overflowPx = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflowPx).toBeLessThanOrEqual(0);
+  await shot(page, "triage-390");
+});
+
 test("bug detail at phone width: no sideways scroll and sections in order", async ({ page }) => {
   await open(page, 375);
   await selectRow(page, "Export to CSV drops the last row");

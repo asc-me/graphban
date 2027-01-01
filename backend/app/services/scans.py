@@ -1813,3 +1813,25 @@ def component_health(db: Session, project_id: str, *, head_sha: str = "") -> dic
         # Explicit: no single health score is fabricated.
         "scored": False,
     }
+
+
+def category_state(db: Session, project_id: str, category: str, head_sha: str) -> str | None:
+    """One word for a scan category at `head_sha` (GRPH-3462): `clean`, `findings`, `stale`
+    (never run, behind head, or did not complete), or None when nothing has scanned it.
+    Reads stored rows only. A row behind the head is `stale` even when that run had
+    findings: S5 / D5 never report a stale source as a pass or a failure. Stack overlay
+    cells still keep those findings visible via `_scan_state`."""
+    rows = [s for s in _current_scans(db, project_id) if s.category == category]
+    if not rows:
+        return None
+    found = _findings_by_scan(db, [s.id for s in rows])
+    head = (head_sha or "").strip()
+    states = []
+    for s in rows:
+        if head and s.scanned_sha != head:
+            states.append("stale")
+        else:
+            states.append(_scan_state(s, found.get(s.id, []), head_sha)["state"])
+    if "has_findings" in states:
+        return "findings"
+    return "clean" if all(s == "clean_at_sha" for s in states) else "stale"

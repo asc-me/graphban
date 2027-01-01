@@ -5,7 +5,7 @@ import { MemoryRouter, useNavigate } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
-import { actionsFor } from "@/features/triage/actions";
+import { actionsFor, stateWord } from "@/features/triage/actions";
 import { TriageDetail } from "@/features/triage/TriageDetail";
 import { TriageView } from "@/features/triage/TriageView";
 import type { Project, TriageAnsweredRow, TriageFeed, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow } from "@/lib/types";
@@ -1562,7 +1562,7 @@ describe("Triage: the approved design's list (GRPH-3344)", () => {
     renderTriage();
     const headers = await screen.findAllByTestId("needs-you-group");
     expect(headers.map((h) => h.textContent)).toEqual([
-      "Holding up other work", "Everything else for you",
+      "Holding up other work · 1", "Everything else for you · 1",
     ]);
     const row = queueOptions()[0];
     expect(row).toHaveTextContent("You choose an answer");
@@ -1703,7 +1703,7 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     expect(ctx).not.toHaveTextContent("in anthropic");
     expect(ctx.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "anthropic");
     expect(ctx).toHaveTextContent("mac-1");
-    expect(ctx).toHaveTextContent("Not recorded"); // no affects recorded
+    expect(ctx).not.toHaveTextContent("Affects"); // no links: the field is left out
     expect(within(ctx).getByTestId("agent-face")).toBeInTheDocument();
   });
 
@@ -2088,5 +2088,239 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     expect(screen.getByTestId("same-answer"))
       .toHaveTextContent("Same answer as the arbiter. Accepting it above accepts both.");
     expect(screen.getByTestId("both-option")).toBeInTheDocument();
+  });
+});
+
+describe("Triage state words (GRPH-3640)", () => {
+  const plain = { ...blocker, decision: undefined } as TriageFeedRow;
+  it("a step only the person can take is Your step in Needs you, Blocked elsewhere", () => {
+    expect(stateWord(plain, "needs_you")).toBe("Your step");
+    expect(stateWord(plain, "waiting")).toBe("Blocked");
+    expect(stateWord(plain, "all")).toBe("Blocked");
+    expect(stateWord(plain)).toBe("Blocked");
+  });
+  it("feature requests, enhancements and feedback never say Your step", () => {
+    for (const kind of ["feature", "enhancement", "feedback"] as const) {
+      const w = stateWord({ kind } as unknown as TriageFeedRow, "needs_you");
+      expect(w).not.toBe("Your step");
+      expect(["Feature request", "Enhancement", "Feedback"]).toContain(w);
+    }
+  });
+  it("the open ticket's pill is Your step in Needs you and Blocked in All", async () => {
+    const step: TriageFeedRow = {
+      ...blocker, id: "GRPH-1354", title: "Ship the export", decision: undefined,
+      view: "needs_you", group: "blocks", rank_reason: "blocks 1 ticket",
+      next_step: "You unblock the export",
+    };
+    m.projectTriage.mockResolvedValue(feed([step]));
+    renderTriage();
+    expect(await screen.findByText("Your step", { selector: "span.rounded-full" })).toBeInTheDocument();
+    await openAll();
+    expect(await screen.findByText("Blocked", { selector: "span.rounded-full" })).toBeInTheDocument();
+    expect(screen.queryByText("Your step", { selector: "span.rounded-full" })).not.toBeInTheDocument();
+  });
+  it("a feature request's open ticket says Feature request, never Your step", async () => {
+    m.projectTriage.mockResolvedValue(feed([feature]));
+    renderTriage();
+    expect(await screen.findByText("Feature request", { selector: "span.rounded-full" })).toBeInTheDocument();
+    expect(screen.queryByText("Your step", { selector: "span.rounded-full" })).not.toBeInTheDocument();
+  });
+  it("a list row bot has eyes and Live's fill for the type of work", async () => {
+    const row: TriageFeedRow = {
+      ...blocker, id: "GRPH-W9", title: "wait: pick a backend",
+      decision: { question: "Which backend?", options: ["A"] },
+      view: "needs_you", group: "questions", work: "feature",
+      agent: { id: "core-A1", vendor: "anthropic", model: "opus" },
+    };
+    m.projectTriage.mockResolvedValue(feed([row]));
+    renderTriage();
+    const listRow = await screen.findByRole("option", { name: /Which backend/ });
+    expect(within(listRow).getByTestId("agent-face-eyes")).toBeInTheDocument();
+    expect(within(listRow).getByTestId("agent-face")).toHaveAttribute("data-fill", "issue:feature");
+  });
+});
+
+/** Each named fact once, in the design's order: title, age, next step, work and PRD, then state, id, why ranked. */
+function factsOnceInOrder(row: HTMLElement, facts: string[]) {
+  const text = row.textContent ?? "";
+  let at = -1;
+  for (const fact of facts) {
+    const i = text.indexOf(fact);
+    expect(i, fact).toBeGreaterThan(at);
+    expect(text.indexOf(fact, i + fact.length), `${fact} twice`).toBe(-1);
+    at = i;
+  }
+}
+
+describe("Triage list rows say each fact once (GRPH-3640)", () => {
+  const blocking: TriageFeedRow = {
+    ...blocker, id: "GRPH-1354", title: "Ship the export", age_seconds: 3600, owner: null,
+    decision: undefined, waiting_on: undefined, view: "needs_you", group: "blocks",
+    rank_reason: "blocks 1 ticket", next_step: "You unblock the export", work: "feature",
+    prd: { id: "PRD-9", title: "Exports" }, outpost: "mac-1", agent: null,
+    blocks: { id: "GRPH-1353", title: "The waiting export" },
+    holds_up: [{ id: "GRPH-1353", title: "The waiting export", status: "blocked" }],
+  };
+  const question: TriageFeedRow = {
+    ...blocker, id: "GRPH-W9", title: "wait: pick a backend", age_seconds: 7200, owner: null,
+    waiting_on: undefined, view: "needs_you", group: "questions",
+    rank_reason: "a question for you", next_step: "You choose an answer", work: "feature",
+    prd: { id: "PRD-7", title: "Catalog" }, outpost: "mac-1",
+    agent: { id: "core-A1", vendor: "anthropic", model: "opus" },
+    blocks: { id: "GRPH-1353", title: "The waiting export" },
+    decision: { question: "Which backend?", options: ["A", "B"] },
+  };
+
+  it("a blocking row and a question row each say a fact once, in the design's order", async () => {
+    m.projectTriage.mockResolvedValue(feed([blocking, question]));
+    renderTriage();
+    await waitFor(() => expect(queueOptions()).toHaveLength(2));
+    const [blockRow, questionRow] = queueOptions();
+    factsOnceInOrder(blockRow, [
+      "Ship the export", "1h", "You unblock the export", "Feature", "PRD-9 — Exports",
+      "Blocker", "GRPH-1354", "blocks 1 ticket", "unclaimed",
+    ]);
+    // rank_reason already says it blocks one ticket, so the blocked id is not said again.
+    expect(blockRow).not.toHaveTextContent("blocks GRPH-1353");
+    expect(blockRow).not.toHaveTextContent("GRPH-1353");
+    factsOnceInOrder(questionRow, [
+      "Which backend?", "2h", "You choose an answer", "Feature", "PRD-7 — Catalog",
+      "Blocker", "GRPH-W9", "a question for you", "blocks GRPH-1353",
+    ]);
+    // rank_reason already says it is a question, so "needs a decision" is not said again.
+    expect(questionRow).not.toHaveTextContent("needs a decision");
+  });
+
+  it("names the blocked dependency once, keeping the explanation and the rank", async () => {
+    const waiting: TriageFeedRow = {
+      ...blocker, id: "CP-905", work: "maintenance", outpost: "Host not recorded",
+      waiting_on: { id: "CP-898", title: "Credentials panel", status: "blocked" },
+      next_step: "Waiting on CP-898, which is also blocked",
+    };
+    m.projectTriage.mockResolvedValue(feed([waiting]));
+    renderTriage();
+    await openAll();
+    const row = await within(await screen.findByRole("listbox")).findByRole("option");
+    factsOnceInOrder(row, ["Waiting on CP-898, which is also blocked", "CP-905", "waiting on other work", "worker-3"]);
+    expect(row.textContent?.match(/CP-898/g)).toHaveLength(1);
+  });
+
+  it("keeps the immediate dependency when the next step names a different ticket down the chain", async () => {
+    const waiting: TriageFeedRow = {
+      ...blocker, next_step: "Waiting on GRPH-8981, which is also blocked",
+    };
+    m.projectTriage.mockResolvedValue(feed([waiting]));
+    renderTriage();
+    await openAll();
+    const row = await within(await screen.findByRole("listbox")).findByRole("option");
+    expect(within(row).getByTestId("row-next-step")).toHaveTextContent("Waiting on GRPH-8981, which is also blocked");
+    expect(within(row).getByTestId("row-meta")).toHaveTextContent("waiting on GRPH-898");
+  });
+
+  it("shows Your step once when the rank repeats the next step with different casing", async () => {
+    const step: TriageFeedRow = {
+      ...blocker, view: "needs_you", group: "other", waiting_on: undefined,
+      next_step: "Your step", rank_reason: "your step",
+    };
+    m.projectTriage.mockResolvedValue(feed([step]));
+    renderTriage();
+    const row = await within(await screen.findByRole("listbox")).findByRole("option");
+    factsOnceInOrder(row, ["Your step", "GRPH-905", "worker-3"]);
+    expect(row.textContent?.match(/your step/gi)).toHaveLength(1);
+  });
+
+  it("nobody alerted, a question, and the PRD link, project link and answered facts stay on the row", async () => {
+    const alerted: TriageFeedRow = {
+      ...blocker, id: "GRPH-A", title: "Nobody was told", owner: "worker-3",
+      view: "needs_you", group: "other", question_state: "response_needed", nobody_alerted: true,
+      decision: { question: "Who is on call?", options: ["Ann"] },
+      rank_reason: "a question for you", next_step: "You choose an answer",
+    };
+    const plus: TriageFeedRow = {
+      ...blocker, id: "GRPH-B", title: "Also a question", owner: "worker-3",
+      view: "needs_you", group: "other",
+      also_questions: [{ id: "GRPH-W1", question: "Which store?" }],
+      rank_reason: "your step", next_step: "Your step",
+    };
+    const prdLink: TriageFeedRow = {
+      id: "plk_abc123", kind: "prd_link", title: "PRD link request: need the contract",
+      age_seconds: 600, paths: [], by: "agent-a (Ann)", reason: "need the contract",
+      from: { id: "PAA-P1" }, to: { id: "PBB-P2", title: "B two" }, can_decide: true,
+      view: "needs_you", group: "other", rank_reason: "a link to decide",
+      next_step: "You accept or decline the link", issue: "need the contract", work: "not_filed",
+      prd: { id: "PBB-P2", title: "B two" }, holds_up: [],
+      outpost: "No agent has worked on this", agent: null,
+    } as TriageFeedRow;
+    const projectLink: TriageFeedRow = {
+      id: "pjl_abc123", kind: "project_link", title: "Project link request from Ledger",
+      age_seconds: 600, paths: [], by: "GRPH-A1", reason: "read across",
+      from: { id: "ledger", name: "Ledger" }, to: { id: "prj_core", name: "Core" }, can_decide: true,
+      view: "needs_you", group: "other", rank_reason: "a link to decide",
+      next_step: "You accept or decline the link", issue: "read across", work: "not_filed",
+      prd: null, holds_up: [], outpost: "No agent has worked on this", agent: null,
+    } as TriageFeedRow;
+    const answered: TriageFeedRow = {
+      id: "GRPH-907", kind: "answered", title: "which store?", age_seconds: 120, paths: [],
+      question: "Which store?", answer: "redis",
+      by: { agent: "GRPH-A7", user: null }, source: { kind: "session", ref: null },
+      quote: "the user said redis", answered_by: "answered from session by GRPH-A7",
+      drain: { status: "not_live", prd: "GRPH-P75", message: "", command: "" },
+      view: "receipt", rank_reason: "answered", next_step: "Answered",
+    } as TriageFeedRow;
+    m.projectTriage.mockResolvedValue(feed([alerted, plus, prdLink, projectLink, answered]));
+    renderTriage();
+    await openAll();
+    await waitFor(() => expect(queueOptions()).toHaveLength(5));
+    const text = (id: string) => queueOptions().find((r) => r.textContent?.includes(id))!;
+    expect(text("GRPH-A")).toHaveTextContent("nobody alerted");
+    expect(text("GRPH-B")).toHaveTextContent("+ a question");
+    expect(text("plk_abc123")).toHaveTextContent("PAA-P1 → PBB-P2 · asked by agent-a (Ann)");
+    expect(text("pjl_abc123")).toHaveTextContent("ledger → prj_core · asked by GRPH-A1");
+    expect(text("GRPH-907")).toHaveTextContent("answered by GRPH-A7 (agent)");
+    expect(within(text("GRPH-907")).getByTestId("row-meta")).toHaveTextContent(/^GRPH-907 · answered by GRPH-A7 \(agent\)$/);
+  });
+
+  it("the group count follows the filters", async () => {
+    const hold = (id: string, title: string): TriageFeedRow => ({
+      ...blocker, id, title, owner: null, decision: undefined, waiting_on: undefined,
+      view: "needs_you", group: "blocks", rank_reason: "blocks 1 ticket", next_step: "Your step",
+      blocks: { id: "GRPH-1353", title: "Waiting ticket" },
+    });
+    const other = (id: string, title: string): TriageFeedRow => ({
+      ...bug, id, title, group: "other",
+    });
+    m.projectTriage.mockResolvedValue(feed([
+      hold("GRPH-1", "Ship the export"), hold("GRPH-2", "Ship the import"),
+      other("CORE-R1", "Crash on empty project"), other("CORE-R2", "Sidebar flicker"),
+    ]));
+    renderTriage();
+    const headers = () => screen.getAllByTestId("needs-you-group").map((h) => h.textContent);
+    await waitFor(() => expect(headers()).toEqual([
+      "Holding up other work · 2", "Everything else for you · 2",
+    ]));
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Search the queue"), "import");
+    expect(headers()).toEqual(["Holding up other work · 1"]);
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(headers()).toEqual(["Holding up other work · 2", "Everything else for you · 2"]);
+    await user.type(screen.getByLabelText("Search the queue"), "Sidebar");
+    expect(headers()).toEqual(["Everything else for you · 1"]);
+  });
+
+  it("Asked by is left out on a ticket nobody asked about, and shown where somebody did", async () => {
+    const nobody: TriageFeedRow = {
+      ...blocker, id: "GRPH-905", title: "Silent fallback", owner: null, decision: undefined,
+      agent: null, view: "needs_you", group: "other",
+    };
+    m.projectTriage.mockResolvedValue(feed([nobody, bug]));
+    renderTriage();
+    const ctx = await screen.findByTestId("context-fields");
+    expect(within(ctx).queryByText("Asked by")).not.toBeInTheDocument();
+    expect(ctx).toHaveTextContent("Outpost");
+    expect(ctx).toHaveTextContent("No agent has worked on this");
+    await userEvent.setup().click(screen.getByRole("option", { name: /Crash on empty project/ }));
+    const asked = screen.getByTestId("context-fields");
+    expect(within(asked).getByText("Asked by")).toBeInTheDocument();
+    expect(asked).toHaveTextContent("dana");
   });
 });

@@ -441,3 +441,27 @@ def record_security_review(slug: str, body: ReviewIn, db: Session = Depends(get_
                  findings=body.findings, reviewer=f"user:{user.id}",
                  model=body.model, independent=body.independent, not_true=body.not_true,
                  decisions=body.decisions)
+
+
+class ReviewSettingIn(BaseModel):
+    project_id: str
+    required: bool
+    reason: str = ""
+
+
+@router.get("/{slug}/security-review/setting")
+def get_review_setting(slug: str, project_id: str, db: Session = Depends(get_db),
+                       user: User = Depends(get_current_user)):
+    """The spec's `security review` setting: required or not, what matched, and who turned
+    it off and why (GRPH-3465)."""
+    authz.require_readable(db, user.id, project_id)
+    return _call(reviews_svc.review_setting, db, project_id=project_id, slug=slug)
+
+
+@router.put("/{slug}/security-review/setting")
+def put_review_setting(slug: str, body: ReviewSettingIn, db: Session = Depends(get_db),
+                       user: User = Depends(get_current_user)):
+    """A person sets required or not. Off without a reason is refused."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(reviews_svc.set_review_required, db, project_id=body.project_id, slug=slug,
+                 required=body.required, reason=body.reason, actor=f"user:{user.id}")
