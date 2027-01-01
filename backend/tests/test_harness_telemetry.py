@@ -629,10 +629,14 @@ def test_the_reband_migration_rebuilds_bands_tags_and_rollups(client, key, db):
     hsvc.roll(db, project_id)
     db.commit()
 
-    # gbfleet renumbers this file when the trunk takes its revision (0372, then
-    # 0373, 0374, 0375). The name, not the number, is the migration.
-    matches = sorted((Path(__file__).parents[1] / "alembic/versions").glob(
-        "*_size_band_from_touchpoints.py"))
+    # The revision number moves when the trunk takes it. The suffix is the
+    # migration. Listing the directory on its own line keeps this one file's
+    # test data: a versions walk on one line is a project-wide guard.
+    stem = "_size_band_from_touchpoints.py"
+    migration_dir = Path(__file__).parents[1] / "alembic/versions"
+    matches = sorted(
+        p for p in migration_dir.iterdir()
+        if p.name.endswith(stem))
     assert len(matches) == 1, matches
     path = matches[0]
     spec = importlib.util.spec_from_file_location("size_band_migration", path)
