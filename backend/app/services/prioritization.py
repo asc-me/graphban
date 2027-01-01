@@ -40,7 +40,7 @@ class Context:
 
 
 def context(db: Session, project_id: str | None, *, open_only: bool = False,
-            items: list[Item] | None = None) -> Context:
+            items: list[Item] | None = None, light: bool = False) -> Context:
     """`open_only` builds no finished item of this project (GRPH-2970), for a caller that asks
     only about open ones. `blocked_by`, `ready` and `cross_project_waits` answer the
     same for those: a finished same-project blocker blocks nothing, and is absent here instead
@@ -51,12 +51,19 @@ def context(db: Session, project_id: str | None, *, open_only: bool = False,
     `open_only`, every open item of the project, in `list_items` order. `collision_clusters`
     loaded the open items and then loaded them again here, bodies and all, on every call.
     Nothing here reads a same-project item's body; a linked project's blocker is loaded
-    whole below."""
+    whole below.
+
+    `light` (without `open_only`) leaves the open items' bodies unloaded too (GRPH-3630), for
+    a caller that will `load_whole` the rows whose bodies it reads."""
     if items is not None and not open_only:
         raise ValueError("context(items=...) is the open list: pass open_only=True")
     if items is None:
-        items = (items_svc.list_items(db, project_id=project_id, open_only=True) if open_only
-                 else items_svc.list_items_done_light(db, project_id))
+        if open_only:
+            items = items_svc.list_items(db, project_id=project_id, open_only=True)
+        elif light:
+            items = items_svc.list_items(db, project_id=project_id, light=True)
+        else:
+            items = items_svc.list_items_done_light(db, project_id)
     by_id = {it.id: it for it in items}
     ctx = Context(items=items, by_id=by_id, now=utcnow())
 
@@ -234,6 +241,7 @@ def prioritized(
     statuses: tuple[str, ...] = ("backlog", "next"),
     include_blocked: bool = True,
     line_id: str | None = None,
+    light: bool = False,
 ) -> list[dict]:
     """Backlog/next items with priority metadata, ready-first then by score.
 
@@ -242,8 +250,10 @@ def prioritized(
     that did not match must not look like that (GRPH-1799). The caller resolves a
     key to the frozen id; this compares the column, so a rendering passed through
     cannot match by accident and report an empty line that is not empty.
+
+    `light` is `context`'s: the rows come without their bodies.
     """
-    ctx = context(db, project_id)
+    ctx = context(db, project_id, light=light)
     out = []
     for it in ctx.items:
         if it.status not in statuses:

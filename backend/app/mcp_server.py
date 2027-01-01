@@ -5087,7 +5087,7 @@ def tool_get_backlog(call: ToolCall) -> Any:
     # error, not an empty page, and an empty page is only "this line has no open items".
     ranked = prio_svc.prioritized(
         db, pid, statuses=("backlog", "next"), include_blocked=True,
-        line_id=_backlog_line(db, pid, args.get("line_id")))
+        line_id=_backlog_line(db, pid, args.get("line_id")), light=True)
     # The ranking signal (ready/blocked_by/unblocks/votes/score) is the reason to
     # call get_backlog, so it stays; only the fat item fields are opt-in (AL-78).
     lean = not _full(args)
@@ -5105,6 +5105,9 @@ def tool_get_backlog(call: ToolCall) -> Any:
     # in the declaration too — a caller checking `fields` must see what it will actually
     # get, not what the item shape alone carries.
     page = _paginate(ranked, args, fields=fields)
+    # Ranking reads no body, so only a full row of this page pays for one.
+    if not lean:
+        items_svc.load_whole(db, [r["item"] for r in page["results"]])
     rows = []
     for r in page["results"]:
         row = {**shape(r["item"]), "ready": r["ready"],

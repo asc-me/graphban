@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 
 import pytest
+from sqlalchemy import event
 
 from app import mcp_server
+from app.db import engine
 
 
 @pytest.fixture()
@@ -39,3 +41,31 @@ def test_only_the_rows_on_the_page_are_rendered(client, auth, key, monkeypatch,
     assert rendered == [row["id"] for row in page["results"]]
     assert page["results"] == whole["results"][3:5]
     assert (page["total"], page["has_more"]) == (whole["total"], True)
+
+
+@pytest.mark.parametrize("fields,body_reads", [("lean", 0), ("full", 1)])
+def test_only_the_rows_on_the_page_have_their_bodies_read(client, auth, key, fields,
+                                                          body_reads):
+    for n in range(7):
+        client.post("/api/items", json={"title": f"open row {n}", "status": "next",
+                                        "description": f"body {n}"}, headers=auth)
+
+    seen = []
+
+    def spy(conn, cursor, statement, parameters, context, executemany):
+        if "items.description" in statement:
+            seen.append(list(parameters.values() if isinstance(parameters, dict)
+                             else parameters))
+
+    event.listen(engine, "before_cursor_execute", spy)
+    try:
+        page = _backlog(client, key, fields=fields, limit=2, offset=3)
+    finally:
+        event.remove(engine, "before_cursor_execute", spy)
+
+    assert len(page["results"]) == 2
+    # One statement for the page's bodies on a full read, and none on a lean one. A second
+    # statement is a row fetched on its own, or the whole board loaded with its bodies.
+    assert len(seen) == body_reads, seen
+    if body_reads:
+        assert len(seen[0]) == 2, "bodies were asked for rows off the page"
