@@ -1,6 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 
 import { useReducedMotion } from "@/components/kit/shapes";
+import { ticketFaceFill } from "@/features/live/liveUtils";
+import type { TriageWork } from "@/lib/types";
 
 /**
  * Triage motion (GRPH-3353, "Triage design: clear tickets", Motion). Only Triage wraps its bots in
@@ -33,6 +35,12 @@ export function TriageBot({ children, hop, bob, move }: {
       </span>
     </span>
   );
+}
+
+/** Live's face fill for a row's type of work: a feature is a feature, maintenance is fixes, and a
+ *  row not filed under either falls back as Live does for a ticket with no kind. */
+export function workFace(work: TriageWork | undefined) {
+  return ticketFaceFill(work === "feature" ? "feature" : work === "maintenance" ? "fix" : null);
 }
 
 /** The asking agent's move for a row being answered: it runs, after a jump when they agreed. */

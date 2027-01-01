@@ -57,6 +57,14 @@
       "sign_in": "grok login"
     },
     {
+      "name": "opencode",
+      "binary": "opencode",
+      "display_name": "OpenCode",
+      "vendor": "OpenCode",
+      "install": "curl -fsSL https://opencode.ai/install | bash",
+      "sign_in": "opencode auth login"
+    },
+    {
       "name": "qwen-code",
       "binary": "qwen",
       "display_name": "Qwen Code",

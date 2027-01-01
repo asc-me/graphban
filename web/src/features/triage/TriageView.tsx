@@ -16,7 +16,7 @@ import { useReducedMotion } from "@/components/kit/shapes";
 import "@/components/kit/kit.css";
 import { NEEDS_YOU_GROUP_LABEL, NO_FILTERS, SaysSameNeeded, VIEWS, WORK_WORD, acceptableRuling, actionsFor, answerTextAction, answeredMetaCopy, askerAnswer, askerDiffers, duplicateHintCopy, filtersActive, formatAge, inView, matchesFilters, rowTitle, type TriageAction, type TriageFilters, type Undo } from "./actions";
 import { DrainNote } from "./DrainNote";
-import { TriageBot, askerMove, leaveMs, type LeaveMode } from "./motion";
+import { TriageBot, workFace, askerMove, leaveMs, type LeaveMode } from "./motion";
 import { RulingsSummary } from "./RulingsSummary";
 import { OPEN_ANSWER_EVENT, TriageDetail, sourceHref } from "./TriageDetail";
 import type { TriageView as TriageViewId } from "@/lib/types";
@@ -289,7 +289,7 @@ export function TriageView() {
   const selRowId = sel?.id ?? null;
   useEffect(() => { setNotice(null); setAsking(null); }, [selRowId]);
   const actions = useMemo(
-    () => (decisionPending || !sel ? [] : actionsFor(sel, projectId, line))
+    () => (decisionPending || !sel ? [] : actionsFor(sel, projectId, line, playing === sel.id))
       // Accept waits for the typed-out answer to finish, the key as well as the button.
       .filter((a) => !(a.acceptsRuling && playing === sel?.id)),
     [decisionPending, sel, projectId, line, playing],
@@ -433,7 +433,7 @@ export function TriageView() {
           return;
         }
       }
-      const hit = actions.find((a) => a.key === k);
+      const hit = actions.find((a) => a.key === k || a.alias === k);
       if (hit) { e.preventDefault(); trigger(hit); }
     };
     window.addEventListener("keydown", onKey);
@@ -745,7 +745,7 @@ export function TriageView() {
                         {r.agent?.model && (
                           <span className="mr-1.5 inline-block align-middle">
                             <TriageBot hop={on} move={askerMove(leaving[r.id]?.mode)}>
-                              <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} />
+                              <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} eyes {...workFace(r.work)} />
                             </TriageBot>
                           </span>
                         )}

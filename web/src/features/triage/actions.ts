@@ -16,8 +16,10 @@ export interface TriageAction {
   answers?: boolean;
   /** The arbiter recommendation's own Accept: drawn in its section, never the general toolbar (GRPH-3343). */
   acceptsRuling?: boolean;
-  /** The asking agent's own Accept, drawn on its card when its answer differs from the arbiter's (GRPH-3345). */
+  /** The asking agent's own Accept, drawn on its card unless the arbiter's shown answer is the same (GRPH-3345). */
   acceptsAsker?: boolean;
+  /** A second key for the same action: T accepts the one answer both recommend (GRPH-3638). */
+  alias?: string;
   /** Override, Merge and a PRD-link decision: the actions Undo does not reverse cleanly ask first. */
   confirm?: string;
   /** The confirm dialog also asks for a reason, required, and passes it to `run`. */
@@ -231,6 +233,21 @@ export function askerDiffers(row: TriageFeedRow): boolean {
   return (arb.option || arb.text || "").trim() !== mine.trim();
 }
 
+/** True when the arbiter's shown recommendation is the asking agent's answer. */
+export function askerAgrees(row: TriageFeedRow): boolean {
+  return !!askerAnswer(row) && !!acceptableRuling(row) && !askerDiffers(row);
+}
+
+/** Whether the two used the same model; null when either model is not recorded. */
+export function sameModel(row: TriageFeedRow): boolean | null {
+  if (row.kind !== "blocker") return null;
+  const tries = row.decision?.arbiter_tries ?? [];
+  const asker = [...tries].reverse().find((t) => t.asker_model)?.asker_model?.trim() || row.agent?.model?.trim();
+  const arbiter = acceptableRuling(row)?.model?.trim();
+  if (asker && arbiter) return asker === arbiter;
+  return tries.some((t) => t.same_model) ? true : null;
+}
+
 /**
  * `line` is the project's maintenance line: `undefined` while it loads, `null` when there is none,
  * `"unread"` when the read failed. A bug request lands on it and is never offered a PRD (GRPH-1700).
@@ -238,6 +255,8 @@ export function askerDiffers(row: TriageFeedRow): boolean {
  */
 export function actionsFor(
   row: TriageFeedRow, projectId: string, line?: MaintenanceLine | null | "unread",
+  /** The arbiter's answer is still being typed out, so nothing yet says the two agree. */
+  playing?: boolean,
 ): TriageAction[] {
   // Already answered: nothing to act on, the row only says who answered and what happens next.
   if (row.kind === "answered") return [];
@@ -315,16 +334,18 @@ export function actionsFor(
       }));
       const rec = acceptableRuling(row);
       // Never primary: ↵ must not answer a human decision, and Accept is the person's own press.
+      const agrees = !playing && askerAgrees(row);
       const accept: TriageAction[] = rec ? [{
         key: "r", label: "Accept recommendation", answers: true, acceptsRuling: true,
+        alias: agrees ? "t" : undefined,
         run: answerRun(row, (who) => `Accepted the recommendation — ${who} resumed`,
           () => api.acceptRuling(row.id, rec.id, row.decision?.question_version)),
       }] : [];
-      // GRPH-3345. The asking agent's different answer is its own Accept (T): it records the
-      // person's answer, and the arbiter's recommendation settles as answered differently.
+      // GRPH-3345/3638. The asking agent's answer is its own Accept (T) unless the arbiter's shown
+      // one is the same: it records the person's answer.
       const mine = askerAnswer(row);
       const askerRec = row.decision.asker_recommendation;
-      const acceptAsker: TriageAction[] = mine && askerDiffers(row) ? [{
+      const acceptAsker: TriageAction[] = mine && !agrees ? [{
         key: "t", label: "Accept the asking agent's answer", answers: true, acceptsAsker: true,
         run: answerRun(row, (who) => `Accepted the asking agent's answer — ${who} resumed`,
           (same) => askerRec?.option
