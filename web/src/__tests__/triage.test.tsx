@@ -413,7 +413,7 @@ describe("Triage inbox", () => {
     expect(m.answerBlocker).not.toHaveBeenCalled();
     await user.keyboard("{Escape}"); // leave the answer box that C opened
     await user.keyboard("d");
-    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-906", "Both"));
+    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-906", "Both", undefined));
   });
 
   it("after a person answers, the Processed line names the person and the restart command", async () => {
@@ -488,7 +488,7 @@ describe("Triage inbox", () => {
     renderTriage("/p/CORE/triage?item=CORE-3");
     const box = await screen.findByPlaceholderText(/The agent asked an open question/);
     await userEvent.setup().type(box, "use redis{Enter}");
-    await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-906", "use redis"));
+    await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-906", "use redis", undefined));
     await screen.findByTestId("answered-by");
     expect(selected()).toHaveTextContent("which store?");
   });
@@ -955,7 +955,7 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
     const seventh = screen.getByRole("button", { name: "o7" });
     expect(seventh.querySelector("kbd")).toBeNull();
     await userEvent.setup().click(seventh);
-    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-910", "o7"));
+    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-910", "o7", undefined));
   });
 
   it("a question with no options shows the box; Enter sends {text}", async () => {
@@ -964,7 +964,7 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
     const box = await screen.findByPlaceholderText(/The agent asked an open question/);
     const user = userEvent.setup();
     await user.type(box, "use redis{Enter}");
-    await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-910", "use redis"));
+    await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-910", "use redis", undefined));
     expect(await screen.findByText(/Answered "use redis"/)).toBeInTheDocument();
   });
 
@@ -1448,6 +1448,31 @@ describe("Triage project-link request row (GRPH-3496)", () => {
     await waitFor(() => expect(m.projectTriage.mock.calls.length).toBeGreaterThan(calls));
   });
 
+  describe("an answer to a question edited while it was read (GRPH-3660)", () => {
+    const asked = { option: "SQLite", text: "", reason: "small" };
+    const before = () => withRuling({ rulings: [], asker_recommendation: asked });
+    const after = () => withRuling({ rulings: [], question: "Which store, really?", question_version: "v2" });
+    const refusal = () => new Error(JSON.stringify({ detail: "changed", rule_id: "ruling.accept_current_version" }));
+
+    it.each([
+      ["the asking agent's answer", m.answerBlocker, ["GRPH-920", "SQLite", "v1"],
+        async (user: ReturnType<typeof userEvent.setup>) => { await user.keyboard("t"); }],
+      ["an option", m.answerBlocker, ["GRPH-920", "Postgres", "v1"],
+        async (user: ReturnType<typeof userEvent.setup>) => { await user.keyboard("a"); }],
+      ["a written answer", m.answerBlockerText, ["GRPH-920", "use a file", "v1"],
+        async (user: ReturnType<typeof userEvent.setup>) => { await user.type(screen.getByRole("textbox"), "use a file{Enter}"); }],
+    ] as const)("%s sends the version shown, says it changed and shows the new wording", async (_, call, args, give) => {
+      m.projectTriage.mockResolvedValueOnce(feed([before()])).mockResolvedValue(feed([after()]));
+      call.mockRejectedValueOnce(refusal());
+      renderTriage();
+      await screen.findByRole("textbox");
+      await give(userEvent.setup());
+      expect(call).toHaveBeenCalledWith(...args);
+      expect(await screen.findByText(/The question changed while you were reading/)).toBeInTheDocument();
+      expect((await screen.findAllByText("Which store, really?")).length).toBeGreaterThan(0);
+    });
+  });
+
   it("a question to be answered first says a recommendation exists and shows no text or Accept", async () => {
     const hidden = { ...ruling, answer_first: true, hidden: true, option: undefined, reason: undefined,
       would_change: undefined, sources: undefined, model: undefined };
@@ -1513,7 +1538,7 @@ describe("Triage project-link request row (GRPH-3496)", () => {
     const ask = await screen.findByTestId("says-same");
     expect(m.answerBlockerText).toHaveBeenCalledTimes(1);
     await user.click(within(ask).getByRole("button", { name: /Yes, the same/ }));
-    await waitFor(() => expect(m.answerBlockerText).toHaveBeenLastCalledWith("GRPH-920", "use the boring one", true));
+    await waitFor(() => expect(m.answerBlockerText).toHaveBeenLastCalledWith("GRPH-920", "use the boring one", "v1", true));
   });
 
   it("says when the arbiter and the asker used the same model, and nothing when they did not", async () => {
@@ -1811,7 +1836,7 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     renderTriage();
     const options = await screen.findByTestId("answer-options");
     await userEvent.setup().click(within(options).getByRole("button", { name: /SQLite/ }));
-    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "SQLite"));
+    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "SQLite", "v1"));
   });
 
   it("a recommendation held back shows neither its text, its Accept nor the marked option", async () => {
@@ -2020,7 +2045,7 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     renderTriage();
     await screen.findByTestId("asker-recommendation");
     await userEvent.setup().keyboard("t");
-    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "SQLite"));
+    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "SQLite", "v1"));
     expect(m.acceptRuling).not.toHaveBeenCalled();
   });
 
@@ -2032,7 +2057,7 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     renderTriage();
     await screen.findByRole("button", { name: /Accept the asking agent's answer/ });
     await userEvent.setup().keyboard("t");
-    await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-920", "neither, use a file"));
+    await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-920", "neither, use a file", "v1"));
   });
 
   it("a held-back ruling does not reveal whether the two agree", async () => {
@@ -2052,7 +2077,7 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     expect(screen.queryByTestId("both-option")).toBeNull();
     expect(screen.queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("button", { name: /Accept the asking agent's answer/ }));
-    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "Postgres"));
+    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "Postgres", "v1"));
   });
 
   it("marks each chosen option with whose it is", async () => {

@@ -2810,11 +2810,12 @@ def same_harness(adapter: str, model: str, builder_vendor: str, builder_model: s
     watcher off the exact harness that built the item. `review_cycle` logs the rows it cannot
     tell apart (`harness_undecided`), so they are visible rather than silently decided.
     """
-    from .adapters import canonical_vendor
+    from .adapters import canonical_vendor, model_company
 
     if not builder_vendor or not adapter:
         return False
-    if canonical_vendor(adapter).lower() != canonical_vendor(builder_vendor).lower():
+    mine_is = canonical_vendor(model_company(adapter, model) or adapter)
+    if mine_is.lower() != canonical_vendor(builder_vendor).lower():
         return False
     mine, theirs = (model or "").strip().lower(), (builder_model or "").strip().lower()
     if not mine or not theirs:
@@ -2827,11 +2828,12 @@ def harness_undecided(adapter: str, model: str, builder_vendor: str, builder_mod
 
     The row is still started: the server refuses a builder its own review, so starting is
     safe, and this names the gap in the cycle's log instead of skipping on a guess."""
-    from .adapters import canonical_vendor
+    from .adapters import canonical_vendor, model_company
 
     if not builder_vendor or not adapter:
         return ""
-    if canonical_vendor(adapter).lower() != canonical_vendor(builder_vendor).lower():
+    mine_is = canonical_vendor(model_company(adapter, model) or adapter)
+    if mine_is.lower() != canonical_vendor(builder_vendor).lower():
         return ""
     missing = [who for who, m in (("this watcher", model), ("the builder", builder_model))
                if not (m or "").strip()]

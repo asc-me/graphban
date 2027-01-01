@@ -72,7 +72,8 @@ only then slices the page, so each full page took about 22s on the live ledger �
 10s timeout — and paging 100 rows at a time walked the whole project (GRPH-2604). Kind is
 not on a lean row. Notes and the hotfix check take it from one `fields=full` call whose
 limit covers the project and whose timeout is 60s, not from a page of 100 and not from
-`get_item_details` per item. A read that times out once is retried; a read that keeps
+`get_item_details` per item. The lean status reads wait the same 60s (GRPH-3690): on a
+busy server they passed 10s. A read that times out once is retried; a read that keeps
 failing still refuses. The server is the one gban already uses: `GRAPHBAN_URL` or `url` in
 `~/.graphban/gban.json`, and `GRAPHBAN_API_KEY` or the project key `gban setup` stored in
 `~/.graphban/supervisor.json` (a `gb_sk_…` key). Unreadable tasks still publish, as a plain
@@ -637,8 +638,8 @@ def _require_server(config) -> None:
 _LEDGER_LIMIT = 10_000
 #: The first timeout is retried. A read that times out again still refuses the release.
 _READ_ATTEMPTS = 2
-#: `fields=full` shapes every item before the page. Measured at ~22s for this project, so
-#: the 10s items-done timeout cannot cover it. One call, this long, is the kind read.
+#: `fields=full` shapes every item before the page. Measured at ~22s for this project, and
+#: the lean status read passed 10s on a busy server (GRPH-3690). Both wait at least this.
 _FULL_READ_TIMEOUT = 60.0
 
 
@@ -786,6 +787,8 @@ def server_item_states(ids: list[str], *, config=server_config,
     builds the full dict for every project item before slicing, about 22s a page, over the
     10s timeout. `partial` is a second lean call, `tags=["partial"]`. An id in that result
     carries the tag. A lean status row has no tags, and that absence is not "not partial".
+    Both calls wait at least `_FULL_READ_TIMEOUT`: on a busy server the lean page of the
+    whole project took longer than 10s (GRPH-3690).
     A row that does carry a `partial` tag or a `partial` boolean counts too. An item the
     status pages do not contain is absent from the result; the caller decides what that
     means. HTTP 401 raises KeyRefused. A timeout is retried once.
@@ -793,6 +796,7 @@ def server_item_states(ids: list[str], *, config=server_config,
     wanted = list(dict.fromkeys(ids))
     if not wanted:
         return {}
+    timeout = max(float(timeout), _FULL_READ_TIMEOUT)
     status_rows = _search_pages(config=config, timeout=timeout, need=("id", "status"))
     partial_rows = _search_pages(config=config, timeout=timeout, tags=("partial",),
                                  need=("id",))
@@ -2084,7 +2088,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
             return _fail(f"rule {RULE_ITEMS_DONE}: {e} — not publishing")
         except KindsUnreadable as e:
             return _fail(f"rule {RULE_ITEMS_DONE}: the ledger could not be read ({e}) — "
-                         "not publishing")
+                         "not publishing. This run tagged nothing, so running it again "
+                         "is safe")
         if bad:
             return _fail(f"rule {RULE_ITEMS_DONE}: " + "; ".join(bad)
                          + " — finish or drop them from the range")
@@ -3320,8 +3325,11 @@ def _mcp_call(tool: str, arguments: dict, *, config=server_config, timeout: floa
             raise
         except KindsUnreadable as exc:
             last = exc
-            if attempt + 1 >= max(1, attempts) or not _call_timed_out(exc):
+            if not _call_timed_out(exc):
                 raise
+            if attempt + 1 >= max(1, attempts):
+                raise KindsUnreadable(
+                    f"{exc}; waited {timeout:g}s on each of {attempt + 1} tries") from exc
     assert last is not None
     raise last
 

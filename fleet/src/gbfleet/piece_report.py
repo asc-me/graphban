@@ -86,7 +86,7 @@ def attempts(worktree: Path | str, item: str, *, ended: bool = False) -> list[di
         if built:
             tier, adapter, model = built.groups()
             one.update(by="subagent", tier=tier, adapter=adapter, model=model,
-                       vendor=matrix_mod.vendor_of(adapter))
+                       vendor=matrix_mod.vendor_of(adapter, model=model))
         found.append(one)
     found.sort(key=lambda one: one.get("started") or 0)
     return [{k: v for k, v in one.items() if k != "started" and v is not None} for one in found]
