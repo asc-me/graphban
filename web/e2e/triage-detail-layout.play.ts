@@ -208,6 +208,18 @@ test("at 1380px the first row, the list, the detail and the divider meet the mea
 });
 
 for (const width of [390, 1380]) {
+  test(`different recommendations at ${width}px: only the arbiter's Accept is primary`, async ({ page }) => {
+    await open(page, width);
+    const asker = page.getByTestId("asker-recommendation");
+    await expect(asker).toContainText("SQLite");
+    await expect(asker.getByRole("button", { name: /Accept the asking agent's answer/ })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Send my answer" })).toBeEnabled();
+
+    const primary = page.locator("button.bg-accent:visible");
+    await expect(primary).toHaveCount(1);
+    await expect(primary).toHaveText(/Accept recommendation/);
+  });
+
   test(`answered question at ${width}px: drain text is at least 11px`, async ({ page }) => {
     await open(page, width);
     await page.getByRole("tab", { name: /^All/ }).click();

@@ -22,11 +22,12 @@ const OPEN_QUESTION =
   "The agent asked an open question, so there are no options. Type the answer it should work from.";
 
 function AnswerOptions({
-  options, onAction, onText, recommendedOption, askerOption, bothRecommend,
+  options, onAction, onText, hasArbiterAccept, recommendedOption, askerOption, bothRecommend,
 }: {
   options: TriageAction[];
   onAction: (a: TriageAction) => void;
   onText: (text: string) => void;
+  hasArbiterAccept: boolean;
   /** The option the arbiter recommends, marked with text (GRPH-3343). Undefined when held back. */
   recommendedOption?: string;
   /** The asking agent's option, marked with text (GRPH-3345). */
@@ -107,7 +108,14 @@ function AnswerOptions({
         />
         {err && <div role="alert" className="mt-1 text-[13px] text-st-blocked">{err}</div>}
         <div className="mt-1.5">
-          <button onClick={send} className="h-7 rounded-md bg-accent px-3 text-[13px] font-semibold text-bg">Send my answer</button>
+          <button
+            onClick={send}
+            className={`h-7 rounded-md px-3 text-[13px] ${hasArbiterAccept
+              ? "border border-control text-fg-2 hover:bg-surface-3"
+              : "bg-accent font-semibold text-bg"}`}
+          >
+            Send my answer
+          </button>
         </div>
       </div>
     </div>
@@ -330,7 +338,6 @@ export function TriageDetail({
   onPlaying?: (id: string | null) => void;
 }) {
   const optionActions = actions.filter((a) => a.option);
-  const acceptAction = actions.find((a) => a.acceptsRuling);
   const askerAction = actions.find((a) => a.acceptsAsker);
   // Snooze and escalate sit last (the approved design); the rest move the row forward.
   const tailActions = actions.filter((a) => !a.option && (a.key === "s" || a.key === "e")).sort((x, y) => (x.key === "s" ? -1 : 1) - (y.key === "s" ? -1 : 1));
@@ -356,6 +363,7 @@ export function TriageDetail({
   const answerText = rec ? (rec.option || rec.text || "") : "";
   const played = usePlayout(rec ? `${answerText}\n${rec.reason ?? ""}` : "", watched);
   const playing = !!rec && !played.done;
+  const acceptAction = playing ? undefined : actions.find((a) => a.acceptsRuling);
   const agrees = !playing && askerAgrees(row);
   useEffect(() => {
     onPlaying?.(playing ? row.id : null);
@@ -462,7 +470,7 @@ export function TriageDetail({
           {unanswered && !working && arbiterOff !== undefined && (
             <ArbiterWaitBox notComing={arbiterNotComing ?? null} off={arbiterOff} holdHeight={watched} />
           )}
-          <Recommendation decision={row.decision} acceptAction={playing ? undefined : acceptAction} onAction={onAction}
+          <Recommendation decision={row.decision} acceptAction={acceptAction} onAction={onAction}
             agreedWith={combinedAgree ? row.decision.asker_recommendation : undefined}
             holdHeight={watched} typed={playing ? played.shown : undefined} leaving={leaving}
             asker={combinedAgree ? row.agent : undefined} compared={!!rec && !!askerAnswer(row)} work={row.work} />
@@ -471,6 +479,7 @@ export function TriageDetail({
           <div key={`live-${row.id}`} aria-live="polite" className="sr-only" data-testid="arbiter-live">{announce}</div>
           {onAnswerText && (
             <AnswerOptions key={row.id} options={optionActions} onAction={onAction} onText={onAnswerText} recommendedOption={playing ? undefined : rec?.option}
+              hasArbiterAccept={!!acceptAction}
               askerOption={row.decision.asker_recommendation?.option}
               bothRecommend={agrees ? rec?.option : undefined} />
           )}

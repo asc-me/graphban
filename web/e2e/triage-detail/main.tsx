@@ -34,6 +34,7 @@ const QUESTION = {
   blocks: { id: "CP-412", title: "Build the store" },
   decision: {
     question: "Which store should the export use?", options: [STORE, "SQLite"], question_version: "v1",
+    asker_recommendation: { option: "SQLite", reason: "Small local files." },
     rulings: [{
       id: 7, kind: "recommend", question_version: "v1", answer_first: false, hidden: false, outcome: "",
       option: STORE, reason: "One store to run, and the board already reads from it.",
