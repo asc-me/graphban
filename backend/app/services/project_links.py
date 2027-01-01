@@ -437,7 +437,9 @@ def change_actions(db: Session, link: ProjectLink, *, user_id: str, direction: s
     the owner of the agents' own project may only turn off. Raises
     `PermissionError` for a person who may not, `ValueError` for a bad list or
     an action an adopted link rule holds off. Saving writes the list even when
-    it did not change, so the legacy fixes-only limit clears on every save.
+    it did not change. The legacy fixes-only limit clears only when the caller
+    owns the from project: that flag limits what the to project's agents may
+    open there, so lifting it is a turn-on only that owner may make.
     """
     from app.services import link_actions as la
 
@@ -462,7 +464,8 @@ def change_actions(db: Session, link: ProjectLink, *, user_id: str, direction: s
         rule = _held_by_rule(db, link, direction, a)
         if rule:
             raise ValueError(f"{rule} holds {la.words(a)} off on this link")
-    la.write_lists(link, **{direction: new})
+    la.write_lists(link, **{direction: new},
+                   clear_fixes_only=_owns(db, user_id, link.from_project_id))
     return added, removed
 
 

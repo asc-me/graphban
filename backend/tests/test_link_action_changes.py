@@ -78,29 +78,43 @@ def test_owner_of_the_other_project_turns_off_what_their_agents_do(client, auth)
     assert set(r.json()["forward_actions"]) == set(la.ALL_ACTIONS)
 
 
-def test_dependent_actions_drop_and_fixes_only_clears(client, auth):
-    source, target, key, link_id, owner_a, owner_b = _world(client, auth, "dep")
+def _set_fixes_only(link_id, value=True):
     s = SessionLocal()
     try:
         row = s.get(links_svc.ProjectLink, link_id)
-        row.back_fixes_only = True
+        row.back_fixes_only = value
         s.commit()
     finally:
         s.close()
+
+
+def test_dependent_actions_drop_and_fixes_only_clears(client, auth):
+    source, target, key, link_id, owner_a, owner_b = _world(client, auth, "dep")
+    _set_fixes_only(link_id)
     r = _put(client, owner_b, link_id, "forward", ["edit_tickets", "read_prds"])
     assert r.status_code == 200
     assert r.json()["forward_actions"] == ["read_prds"]
-    assert r.json()["back_fixes_only"] is False
-    s = SessionLocal()
-    try:
-        row = s.get(links_svc.ProjectLink, link_id)
-        row.back_fixes_only = True
-        s.commit()
-    finally:
-        s.close()
-    r = _put(client, owner_b, link_id, "forward", ["read_prds"])
+    # owner of B does not own the from project, so the fixes-only limit stays
+    assert r.json()["back_fixes_only"] is True
+    _set_fixes_only(link_id)
+    r = _put(client, owner_a, link_id, "forward", ["read_prds"])
     assert r.status_code == 200
     assert r.json()["forward_actions"] == ["read_prds"]
+    assert r.json()["back_fixes_only"] is False
+
+
+def test_only_the_from_project_owner_clears_fixes_only(client, auth):
+    source, target, key, link_id, owner_a, owner_b = _world(client, auth, "fixonly")
+    _set_fixes_only(link_id)
+    r = _put(client, owner_b, link_id, "forward", ["read_prds"])
+    assert r.status_code == 200, r.text
+    assert r.json()["back_fixes_only"] is True
+    stored_back = r.json()["back_actions"]
+    r = _put(client, owner_b, link_id, "back", stored_back)
+    assert r.status_code == 200, r.text
+    assert r.json()["back_fixes_only"] is True
+    r = _put(client, owner_a, link_id, "back", stored_back)
+    assert r.status_code == 200, r.text
     assert r.json()["back_fixes_only"] is False
 
 

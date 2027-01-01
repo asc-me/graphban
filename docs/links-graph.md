@@ -68,7 +68,7 @@ has all eight on both ways; turning one off turns off what needs it (`link_actio
 Links made before the lists existed store the reach they had: forward all eight, back only the
 open and edit actions, and `back_fixes_only` true so the linked side still opens only fixes.
 A new link stores `back_fixes_only` false. Changing a stored list (`link_actions.write_lists`)
-clears that limit. `project_links.as_dict` and `list_touching` return both lists and the flag.
+clears that limit when the caller owns the from project. `project_links.as_dict` and `list_touching` return both lists and the flag.
 `security/authz.py` enforces them for every call across a link, one path for both directions (GRPH-3665).
 
 ### Changing the lists (GRPH-3666)
@@ -76,8 +76,9 @@ clears that limit. `project_links.as_dict` and `list_touching` return both lists
 `PUT /api/project-links/{id}/actions` saves one direction's whole list. An owner of the project the
 agents act in turns actions on or off; an owner of the agents' own project only turns them off.
 Keys, agents and anyone else are refused. A removed link is refused (409, rule `project_links.actions_link_gone`). An adopted `link_reach` rule that holds an action off
-is named in the reply, the action is returned as off, and it cannot be turned on. Saving the
-list clears the legacy fixes-only limit, including a save that leaves the list unchanged. Each
+is named in the reply, the action is returned as off, and it cannot be turned on. A save by an
+owner of the from project clears the legacy fixes-only limit, including a save that leaves the
+list unchanged; a save by an owner of only the to project leaves that limit set. Each
 change is one `change_link_actions` event on both projects' activity.
 
 ## Contract negotiation (GRPH-3668)
