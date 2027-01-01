@@ -307,7 +307,7 @@ def test_setup_on_a_terminal_offers_fork_follow_own_and_stores_the_suggested_bra
         "method": "fork",
         "target_repo": TARGET,
         "target_branch": "release",
-        "auto_merge": False,
+        "auto_merge": True,
         "never_sent_paths": [],
     }
 

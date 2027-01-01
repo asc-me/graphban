@@ -118,7 +118,9 @@ it("renders one block per repository and saves each field", async () => {
   await user.selectOptions(await block.findByLabelText("Method"), "fork");
   await user.type(block.getByLabelText("Target repository"), "github.com/upstream/project");
   await user.type(block.getByLabelText("Target branch"), "mainline");
-  await user.click(block.getByRole("checkbox", { name: "Clean updates merge by themselves" }));
+  const autoMerge = block.getByRole("checkbox", { name: "Clean updates merge by themselves" });
+  expect(autoMerge).toBeChecked();
+  await user.click(autoMerge);
   await user.type(block.getByLabelText("Paths never sent"), "vendor/, *.lock");
   await user.click(block.getByRole("button", { name: "Save contribution" }));
 
@@ -127,7 +129,7 @@ it("renders one block per repository and saves each field", async () => {
     method: "fork",
     target_repo: "github.com/upstream/project",
     target_branch: "mainline",
-    auto_merge: true,
+    auto_merge: false,
     never_sent_paths: ["vendor/", "*.lock"],
   });
 });

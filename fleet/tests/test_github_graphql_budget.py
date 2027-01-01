@@ -265,6 +265,9 @@ def test_rest_shapes_read_as_gh_pr_view_printed_them():
     dirty = github_pulls.shaped(_pull(6, detail=True, mergeable=False, mergeable_state="dirty"))
     assert dirty["mergeable"] == "CONFLICTING" and dirty["mergeStateStatus"] == "DIRTY"
     assert dirty["mergeCommit"] is None and dirty["isCrossRepository"] is False
+    missing = _pull(7)
+    missing["head"]["repo"] = None
+    assert github_pulls.shaped(missing)["isCrossRepository"] is None
 
     actions = github_pulls._check_run({
         "name": "CI", "status": "in_progress", "conclusion": None,

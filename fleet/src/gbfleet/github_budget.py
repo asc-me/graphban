@@ -383,7 +383,7 @@ def _rest_row(row: dict) -> bool:
     return isinstance(head, dict) and ("ref" in head or "sha" in head)
 
 
-def _cross_repository(head: dict, base: dict) -> bool | None:
+def cross_repository(head: dict, base: dict) -> bool | None:
     """False only when both repository names were read and they are the same.
 
     None when either name is missing. A deleted fork, or a payload that never named
@@ -417,7 +417,7 @@ def _as_gh(row: dict) -> dict:
         "headRefName": head.get("ref") or row.get("headRefName"),
         "headRefOid": head.get("sha") or row.get("headRefOid"),
         "baseRefName": base.get("ref") or row.get("baseRefName"),
-        "isCrossRepository": _cross_repository(head, base),
+        "isCrossRepository": cross_repository(head, base),
         "state": state,
         "isDraft": row.get("draft") if "draft" in row else row.get("isDraft"),
         "mergeCommit": {"oid": merge_sha} if merge_sha else row.get("mergeCommit"),

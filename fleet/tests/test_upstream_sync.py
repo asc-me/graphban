@@ -1230,7 +1230,13 @@ class _FakeUpdatePRs:
             row["body"] = body
         return True, ""
 
-    def merge_update(self, repo, selector, *, head="", item_id=""):
+    def view(self, repo, selector, **kw):
+        for row in self.open_prs(repo):
+            if row["url"] == selector:
+                return row, ""
+        return None, "no such PR"
+
+    def merge_update(self, repo, selector, *, branch, base, head, item_id=""):
         from gbfleet import propose as propose_mod
 
         row = next((p for p in self.prs
@@ -1246,23 +1252,25 @@ class _FakeUpdatePRs:
     def ci_rollup(self, repo, branch):
         return self.ci
 
-    def install(self, monkeypatch):
+    def install(self, monkeypatch, *, real_proposal=False):
         from gbfleet import propose as propose_mod
 
         monkeypatch.setattr(propose_mod, "open_prs", self.open_prs)
         monkeypatch.setattr(propose_mod, "open_prs_read", self.open_prs_read)
-        monkeypatch.setattr(propose_mod, "propose", self.propose)
+        monkeypatch.setattr(propose_mod, "view", self.view)
+        if not real_proposal:
+            monkeypatch.setattr(propose_mod, "propose", self.propose)
         monkeypatch.setattr(propose_mod, "edit_pr_body", self.edit)
         monkeypatch.setattr(propose_mod, "merge_update", self.merge_update)
         monkeypatch.setattr(propose_mod, "ci_rollup", self.ci_rollup)
         return self
 
 
-def _clean_look(monkeypatch, fork: Path, target: Path) -> upstream_sync.TargetLook:
+def _clean_look(monkeypatch, fork: Path, target: Path, integration="main") -> upstream_sync.TargetLook:
     monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
     return upstream_sync.look_at_target(
         fork, repo=REPO, target_repo=TARGET, target_branch="trunk",
-        integration_branch="main",
+        integration_branch=integration,
     )
 
 
@@ -1497,12 +1505,36 @@ def test_a_clean_update_test_command_failure_does_not_merge(monkeypatch, tmp_pat
     assert "exit 1" in fake.prs[0]["body"] and "failed" in fake.prs[0]["body"]
 
 
-def test_a_restarted_watcher_continues_with_the_open_update_pr(monkeypatch, tmp_path):
+@pytest.mark.parametrize("fallback", [False, True])
+def test_a_restarted_watcher_continues_with_the_open_update_pr(monkeypatch, tmp_path, fallback):
+    from gbfleet import propose as propose_mod
+
     fork, target, origin = _update_repos(tmp_path)
-    fake = _FakeUpdatePRs(origin).install(monkeypatch)
-    look = _clean_look(monkeypatch, fork, target)
+    _git(fork, "push", "origin", "main:release/main")
+    fake = _FakeUpdatePRs(origin).install(monkeypatch, real_proposal=True)
+    look = _clean_look(monkeypatch, fork, target, "release/main")
     setting = _fork_setting(auto_merge=False)
 
+    def gh(repo, *args, **kw):
+        if args[:2] == ("pr", "create"):
+            assert "--draft" not in args
+            if fallback:
+                return subprocess.CompletedProcess(args, 1, "", "GraphQL: API rate limit exceeded")
+            branch = args[args.index("--head") + 1]
+            base = args[args.index("--base") + 1]
+            opened = fake.propose(repo, branch, base, draft=False)
+            return subprocess.CompletedProcess(args, 0, opened.url, "")
+        if args[:3] == ("api", "-X", "POST"):
+            fields = dict(arg.split("=", 1) for arg in args if "=" in arg)
+            opened = fake.propose(repo, fields["head"], fields["base"], draft=False)
+            return subprocess.CompletedProcess(args, 0, json.dumps({"html_url": opened.url}), "")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "_existing", lambda *a: ("", ""))
+    monkeypatch.setattr(propose_mod, "_existing_any", lambda *a: ({}, ""))
+    monkeypatch.setattr(propose_mod, "_listed_checked", lambda *a: ([], ""))
+    monkeypatch.setattr(propose_mod, "_gh", gh)
     first = upstream_sync.clean_update(
         None, repo=fork, directory=tmp_path / "state", setting=setting,
         look=look, test_command="exit 0", log=lambda _line: None,
@@ -1515,6 +1547,7 @@ def test_a_restarted_watcher_continues_with_the_open_update_pr(monkeypatch, tmp_
     assert first.tests_passed is True and first.waiting_for_person is True
     assert second.status == upstream_sync.UPDATE_WAITING_PERSON
     assert len(fake.prs) == 1 and len(fake.proposed) == 1
+    assert fake.prs[0]["baseRefName"] == "release/main"
     assert second.branch == first.branch == fake.prs[0]["headRefName"]
     assert second.head == first.head
     assert len(fake.edits) == 2
@@ -1704,11 +1737,46 @@ def test_push_update_branch_refuses_the_integration_branch(tmp_path):
     assert _git(origin, "rev-parse", "refs/heads/main") == before
 
 
+@pytest.mark.parametrize("change", [
+    {"baseRefName": "main"}, {"isCrossRepository": True}, {"isCrossRepository": None},
+    {"headRefName": "gbfleet/target-update-other"}, {"headRefOid": ""},
+])
+def test_existing_proposal_is_checked_before_any_edit_or_merge(monkeypatch, tmp_path, change):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    _git(fork, "push", "origin", "main:release/main")
+    look = _clean_look(monkeypatch, fork, target, "release/main")
+    fake = _FakeUpdatePRs(origin).install(monkeypatch, real_proposal=True)
+    url = "https://github.com/acme/app/pull/9"
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "_existing", lambda *a: (url, ""))
+
+    def view(repo, selector, **kw):
+        branch = upstream_sync.update_branch_name(look.target_commit)
+        return {
+            "url": url, "baseRefName": "release/main", "headRefName": branch,
+            "headRefOid": fake._remote_head(branch), "isCrossRepository": False,
+            "state": "OPEN", **change,
+        }, ""
+
+    monkeypatch.setattr(propose_mod, "view", view)
+    result = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 0",
+    )
+    assert result.status == upstream_sync.UPDATE_FAILED
+    assert not fake.edits and not fake.merged
+
+
 def test_merge_update_merges_only_the_tested_head_with_a_merge_commit(monkeypatch):
     from gbfleet import propose as propose_mod
 
     good = "a" * 40
+    refs = {"branch": "gbfleet/target-update-abc", "base": "release/main"}
     state = {"pr": {"url": "https://github.com/acme/app/pull/9", "state": "OPEN",
+                    "headRefName": refs["branch"], "baseRefName": refs["base"],
+                    "isCrossRepository": False,
                     "headRefOid": good, "isDraft": False}}
     calls: list[list[str]] = []
 
@@ -1722,19 +1790,22 @@ def test_merge_update_merges_only_the_tested_head_with_a_merge_commit(monkeypatc
 
     monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
     monkeypatch.setattr(propose_mod, "view",
-                        lambda repo, selector: (dict(state["pr"]), ""))
+                        lambda repo, selector, **kw: (dict(state["pr"]), ""))
     monkeypatch.setattr(propose_mod, "_gh", fake_gh)
-    got = propose_mod.merge_update("/repo", state["pr"]["url"], head=good)
+    got = propose_mod.merge_update("/repo", state["pr"]["url"], head=good, **refs)
     assert got.ok and got.commit == "m" * 40
     merge_args = next(c for c in calls if c[:2] == ["pr", "merge"])
     assert "--merge" in merge_args and "--match-head-commit" in merge_args
     assert good in merge_args and "--squash" not in merge_args
 
-    state["pr"] = {"url": state["pr"]["url"], "state": "OPEN",
-                   "headRefOid": "b" * 40, "isDraft": False}
+    state["pr"].update(state="OPEN", headRefOid="b" * 40)
     calls.clear()
-    moved = propose_mod.merge_update("/repo", state["pr"]["url"], head=good)
+    moved = propose_mod.merge_update("/repo", state["pr"]["url"], head=good, **refs)
     assert not moved.ok and "not the tested commit" in moved.reason
+    state["pr"].update(headRefOid=good, baseRefName="main")
+    assert not propose_mod.merge_update("/repo", state["pr"]["url"], head=good, **refs).ok
+    state["pr"].update(baseRefName=refs["base"], isCrossRepository=True)
+    assert not propose_mod.merge_update("/repo", state["pr"]["url"], head=good, **refs).ok
     assert calls == []
 
 
@@ -1742,7 +1813,10 @@ def test_merge_update_names_the_merge_commit_setting_when_github_forbids_it(monk
     from gbfleet import propose as propose_mod
 
     head = "a" * 40
+    refs = {"branch": "gbfleet/target-update-abc", "base": "release/main"}
     state = {"pr": {"url": "https://github.com/acme/app/pull/9", "state": "OPEN",
+                    "headRefName": refs["branch"], "baseRefName": refs["base"],
+                    "isCrossRepository": False,
                     "headRefOid": head, "isDraft": False}}
 
     def fake_gh(repo, *args, timeout=60.0):
@@ -1753,9 +1827,9 @@ def test_merge_update_names_the_merge_commit_setting_when_github_forbids_it(monk
 
     monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
     monkeypatch.setattr(propose_mod, "view",
-                        lambda repo, selector: (dict(state["pr"]), ""))
+                        lambda repo, selector, **kw: (dict(state["pr"]), ""))
     monkeypatch.setattr(propose_mod, "_gh", fake_gh)
-    got = propose_mod.merge_update("/repo", state["pr"]["url"], head=head)
+    got = propose_mod.merge_update("/repo", state["pr"]["url"], head=head, **refs)
     assert not got.ok and got.skipped
     assert "Allow merge commits" in got.reason
 

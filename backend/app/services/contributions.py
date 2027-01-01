@@ -158,7 +158,7 @@ def set_contribution(
     method: str = DEFAULT_METHOD,
     target_repo: str | None = None,
     target_branch: str | None = None,
-    auto_merge: bool = False,
+    auto_merge: bool | None = None,
     never_sent_paths: list[str] | None = None,
 ) -> dict:
     """Store one repository's contribution method and return its view.
@@ -198,6 +198,10 @@ def set_contribution(
 
     row = row_for(db, project_id, normalized_repo)
     previous_target = row.target_repo if row is not None else None
+    # P170 defaults new upstream updates to merging after tests pass. An omitted
+    # flag on a subsequent write must preserve a person's opt-out.
+    if auto_merge is None:
+        auto_merge = row.auto_merge if row is not None else cleaned_method != DEFAULT_METHOD
     if row is None:
         row = RepoContribution(
             id=uuid.uuid4().hex, project_id=project_id, repo=normalized_repo
@@ -212,7 +216,7 @@ def set_contribution(
         row.target_can_open_pr = None
         row.branches = []
     row.target_branch = _branch(target_branch)
-    row.auto_merge = bool(auto_merge)
+    row.auto_merge = auto_merge
     row.never_sent_paths = _paths(never_sent_paths)
     db.flush()
     return view(normalized_repo, row)

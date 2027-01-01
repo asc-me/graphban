@@ -228,8 +228,7 @@ def shaped(row: dict) -> dict:
         "headRefOid": head.get("sha") or "",
         "headRefName": head.get("ref") or "",
         "baseRefName": base.get("ref") or "",
-        "isCrossRepository": bool(head_repo and base_repo
-                                  and head_repo.get("full_name") != base_repo.get("full_name")),
+        "isCrossRepository": github_budget.cross_repository(head, base),
         "mergeCommit": {"oid": merge_sha} if merge_sha else None,
         "updatedAt": row.get("updated_at") or "",
         "createdAt": row.get("created_at") or "",

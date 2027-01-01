@@ -1440,6 +1440,13 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
     if not base:
         return Proposed(branch=branch, skipped=True,
                         reason="no base branch to propose against")
+    from .upstream_sync import UPDATE_BRANCH_PREFIX
+
+    # Update bases are already bare branch names, even for origin/release.
+    # Ordinary worktrees can pass a remote-tracking ref such as origin/main.
+    update = branch.startswith(UPDATE_BRANCH_PREFIX)
+    if not update:
+        base = base.removeprefix("origin/")
     merged_before = ""
     try:
         already, limited = _existing(repo, branch)
@@ -1464,6 +1471,10 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                     reason=f"head already merged as PR #{number}; not opening a sibling",
                 )
             if state == "CLOSED":
+                if update:
+                    pr, why = read_update_pr(repo, url, branch=branch, base=base, head=head)
+                    if pr is None or pr.get("state") != "CLOSED" or pr.get("number") != number:
+                        return Proposed(branch=branch, reason=why or "update PR changed")
                 # GRPH-1452: a PR closed as superseded, whose branch has since moved,
                 # is reopened here. Leaving it closed is "already has closed PR; not
                 # opening a sibling", and the item then sits in review with no PR.
@@ -1517,7 +1528,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
         if draft:
             create_args.append("--draft")
         create_args += ["--head", branch,
-                        "--base", base.split("/", 1)[-1], "--title", title, "--body", body]
+                        "--base", base, "--title", title, "--body", body]
         done = _gh(repo, *create_args)
     except (OSError, subprocess.SubprocessError) as exc:
         return Proposed(branch=branch, reason=f"gh could not run: {exc}")
@@ -1531,7 +1542,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                     "api", "-X", "POST", "repos/{owner}/{repo}/pulls",
                     "-f", f"title={title}",
                     "-f", f"head={branch}",
-                    "-f", f"base={base.split('/', 1)[-1]}",
+                    "-f", f"base={base}",
                     "-f", f"body={body}",
                 ]
                 if draft:
@@ -1599,7 +1610,30 @@ def edit_pr_body(repo: Path, selector: str, *, body: str = "",
     return False, f"gh pr edit failed: {tail[-1][:200] if tail else done.returncode}"
 
 
-def merge_update(repo: Path, selector: str, *, head: str = "",
+def read_update_pr(repo: Path, selector: str, *, branch: str, base: str,
+                   head: str) -> tuple[dict | None, str]:
+    """Read the exact PR in origin before a write, including after a long test run."""
+    from . import github_pulls
+    from .upstream_sync import is_our_update_pr
+
+    if not _pr_number(selector):
+        return None, "update PR has no numbered URL"
+    # A retarget can happen between the body edit, marking ready and merging.
+    github_pulls.clear()
+    pr, err = view(repo, selector, fields="number,url,state,isDraft,headRefOid,headRefName,"
+                                          "baseRefName,isCrossRepository,mergeCommit")
+    if pr is None:
+        return None, err
+    if (pr.get("url") != selector or not is_our_update_pr(pr, base)
+            or pr.get("headRefName") != branch):
+        return None, f"update PR does not match this repository's {branch} into {base}"
+    pr_head = str(pr.get("headRefOid") or "")
+    if not head or pr_head != head:
+        return None, f"PR head {pr_head[:12]} is not the tested commit {head[:12]}"
+    return pr, ""
+
+
+def merge_update(repo: Path, selector: str, *, branch: str, base: str, head: str,
                  item_id: str = "target update") -> Merged:
     """Merge one contribution update PR with a real merge commit (GRPH-3562, GRPH-3564).
 
@@ -1619,7 +1653,7 @@ def merge_update(repo: Path, selector: str, *, head: str = "",
     if not selector:
         return Merged(item=item_id, selector=selector, skipped=True,
                       reason="the update PR names no PR and no branch")
-    pr, err = view(repo, selector)
+    pr, err = read_update_pr(repo, selector, branch=branch, base=base, head=head)
     if pr is None:
         return Merged(item=item_id, selector=selector, skipped=True, reason=err)
     url = str(pr.get("url") or "")
@@ -1634,11 +1668,6 @@ def merge_update(repo: Path, selector: str, *, head: str = "",
                       checked=tuple(checked),
                       reason=f"PR is {state or 'in an unknown state'}, not open")
     checked.append("open")
-    pr_head = str(pr.get("headRefOid") or "")
-    if head and pr_head and not same_commit(pr_head, head):
-        return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
-                      reason=f"PR head {pr_head[:12]} is not the tested commit "
-                             f"{head[:12]}; not merged on an earlier test result")
     if pr.get("isDraft"):
         try:
             ready = _gh(repo, "pr", "ready", selector)
@@ -1651,24 +1680,22 @@ def merge_update(repo: Path, selector: str, *, head: str = "",
                           checked=tuple(checked),
                           reason=f"gh pr ready failed: {tail[-1][:200] if tail else ready.returncode}")
         checked.append("marked-ready")
-        pr, err = view(repo, selector)
+        pr, err = read_update_pr(repo, selector, branch=branch, base=base, head=head)
         if pr is None:
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked), reason=err)
-        pr_head = str(pr.get("headRefOid") or "")
-        if head and pr_head and not same_commit(pr_head, head):
+        if pr.get("state") != "OPEN":
             return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
-                          reason=f"PR head {pr_head[:12]} moved to a commit that was not "
-                                 f"tested ({head[:12]}); not merged")
-    pin = ["--match-head-commit", head] if head else []
+                          reason="update PR is no longer open")
     try:
-        done = _gh(repo, "pr", "merge", selector, f"--{UPDATE_MERGE_METHOD}", *pin,
+        done = _gh(repo, "pr", "merge", selector, f"--{UPDATE_MERGE_METHOD}",
+                   "--match-head-commit", head,
                    timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"gh could not run: {exc}")
     if done.returncode != 0:
-        again, _ = view(repo, selector)
+        again, _ = read_update_pr(repo, selector, branch=branch, base=base, head=head)
         if again is not None and str(again.get("state") or "").upper() == "MERGED":
             commit = _merge_commit(again)
             return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
@@ -1679,7 +1706,7 @@ def merge_update(repo: Path, selector: str, *, head: str = "",
         tail = (done.stderr or done.stdout or "").strip().splitlines()
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"gh pr merge failed: {tail[-1][:200] if tail else done.returncode}")
-    after, err = view(repo, selector)
+    after, err = read_update_pr(repo, selector, branch=branch, base=base, head=head)
     if after is not None and str(after.get("state") or "").upper() == "MERGED":
         commit = _merge_commit(after)
         return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
@@ -2421,7 +2448,7 @@ def _url_for_ref(repo: Path, selector: str) -> str:
     return str(existing_any(repo, s).get("url") or "")
 
 
-def view(repo: Path, selector: str) -> tuple[dict | None, str]:
+def view(repo: Path, selector: str, *, fields: str = _PR_FIELDS) -> tuple[dict | None, str]:
     """`(pr, error)`. `pr` is None when there is no PR for `selector` or `gh` could not say.
 
     Two Nones with different `error`s, on purpose: "no PR found for that branch" is a fact about
@@ -2438,7 +2465,7 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
         from . import gitlab_remote
         return gitlab_remote.view(repo, selector)
     try:
-        done = _pr_view(repo, selector, _PR_FIELDS)
+        done = _pr_view(repo, selector, fields)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"gh could not run: {exc}"
     if done.returncode != 0:
@@ -2453,7 +2480,7 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
             return None, rate_limit_reason("pr view", text)
         other = _url_for_ref(repo, selector)
         if other:
-            return view(repo, other)
+            return view(repo, other, fields=fields)
         tail = (done.stderr or done.stdout or "").strip().splitlines()
         return None, f"no PR for {selector}: {tail[-1][:200] if tail else done.returncode}"
     try:

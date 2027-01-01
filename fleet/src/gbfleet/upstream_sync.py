@@ -1043,7 +1043,7 @@ def _is_ancestor(repo_path: Path | str, ancestor: str, descendant: str) -> bool 
     return None
 
 
-def _is_our_update_pr(row: dict, integration_branch: str) -> bool:
+def is_our_update_pr(row: dict, integration_branch: str) -> bool:
     """A PR this repository opened for an update of `integration_branch`.
 
     All three have to hold. `isCrossRepository` is false only when the listing said so:
@@ -1055,8 +1055,7 @@ def _is_our_update_pr(row: dict, integration_branch: str) -> bool:
     branch = str(row.get("headRefName") or "")
     if not branch.startswith(UPDATE_BRANCH_PREFIX):
         return False
-    base = str(row.get("baseRefName") or "").strip()
-    return bool(integration_branch) and base == integration_branch
+    return bool(integration_branch) and row.get("baseRefName") == integration_branch
 
 
 def find_open_update_pr(repo_path: Path | str,
@@ -1076,7 +1075,7 @@ def find_open_update_pr(repo_path: Path | str,
     if rows is None:
         return None, why or "the open PR listing could not be read"
     for row in rows:
-        if isinstance(row, dict) and _is_our_update_pr(row, integration_branch):
+        if isinstance(row, dict) and is_our_update_pr(row, integration_branch):
             return row, ""
     return None, ""
 
@@ -1349,9 +1348,9 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     # when CI has already spoken for this head.
     command = (project_test_command(client) if test_command is None
                else str(test_command or "").strip())
-    auto_merge = bool(setting.get("auto_merge"))
+    auto_merge = setting.get("auto_merge") is True
     try:
-        ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, branch)
+        ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, url)
     except Exception:  # noqa: BLE001 — unreadable CI is not a pass and not "no CI"
         ci_state, ci_head, failing = "unknown", "", ""
     same_head = bool(ci_head) and propose_mod.same_commit(ci_head, head)
@@ -1412,6 +1411,15 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             status_reason = "clean updates do not merge by themselves; waiting for a person"
 
     final_body = _update_body(look, head, tests_text, status_reason)
+    pr, why = propose_mod.read_update_pr(
+        repo_path, url, branch=branch, base=integration_branch, head=head,
+    )
+    if pr is None or pr.get("state") != "OPEN":
+        return UpdateOutcome(
+            status=UPDATE_FAILED, target_commit=target_commit, branch=branch, head=head,
+            url=url, tests_passed=tests_passed, test_command=command,
+            reason=why or "update PR is no longer open",
+        )
     edited, edit_detail = propose_mod.edit_pr_body(repo_path, url, body=final_body)
     if not edited:
         return UpdateOutcome(
@@ -1420,7 +1428,10 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         )
 
     if tests_passed is True and auto_merge:
-        merged = propose_mod.merge_update(repo_path, url, head=head, item_id=repo_key or branch)
+        merged = propose_mod.merge_update(
+            repo_path, url, branch=branch, base=integration_branch, head=head,
+            item_id=repo_key or branch,
+        )
         if merged.ok:
             log(f"watcher: update PR {merged.url or url} merged for {look.target_repo} "
                 f"{look.target_branch} at {target_commit[:12]}")

@@ -571,7 +571,7 @@ def show(client, project: str, repo: str, *, cwd=None, runner=None) -> tuple[dic
 
 
 def _put(client, project: str, repo: str, *, method: str, target_repo=None,
-         target_branch=None, auto_merge=False, never_sent_paths=None) -> dict:
+         target_branch=None, auto_merge=None, never_sent_paths=None) -> dict:
     if method not in METHODS:
         raise ValueError(f"unknown contribution method {method!r}; methods are "
                          f"{', '.join(METHODS)}")
@@ -591,7 +591,7 @@ def _put(client, project: str, repo: str, *, method: str, target_repo=None,
         "method": method,
         "target_repo": target if method in TARGETED_METHODS or method == "shared" else None,
         "target_branch": (str(target_branch).strip() or None) if target_branch else None,
-        "auto_merge": bool(auto_merge),
+        "auto_merge": method != "own" if auto_merge is None else bool(auto_merge),
         "never_sent_paths": list(never_sent_paths or []),
     }
     return client.call("PUT", f"/api/projects/{project}/contributions", body)
@@ -650,10 +650,9 @@ def set_setting(client, project: str, repo: str, *, method: str, target_repo=Non
     stored = _stored_row(client, project, repo)
     kept: list[str] = []
 
-    if auto_merge is None:
-        auto_merge = bool(stored.get("auto_merge")) if stored else False
-        if stored:
-            kept.append("auto merge on" if auto_merge else "auto merge off")
+    if auto_merge is None and stored:
+        auto_merge = bool(stored.get("auto_merge"))
+        kept.append("auto merge on" if auto_merge else "auto merge off")
 
     if clear_never_sent:
         never_sent_paths = []
