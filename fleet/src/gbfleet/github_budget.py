@@ -625,6 +625,25 @@ def _usable_listing(cached, limit: int) -> dict | None:
     return cached
 
 
+def stored(repo, kind: str, fields: str) -> tuple[list[dict] | None, str]:
+    """`(rows, version)` of the listing as `listing` last stored it. Calls nothing (GRPH-3488).
+
+    The rows are what a drain on this host last read, for its own work, so they can be
+    behind GitHub. `rows` is None when nothing usable is stored. `version` is the same
+    text for as long as no read has stored the listing anew with other ETags.
+    """
+    from . import github_etags
+
+    key = (github_etags.identity(), _repo_key(repo), kind)
+    cached = _usable_listing(github_etags.load(repo, f"listing:{kind}") or _listings.get(key), 0)
+    if not cached:
+        return None, ""
+    pages = cached.get("pages") or {}
+    version = json.dumps([cached.get("etag") or "",
+                          sorted((number, page.get("etag")) for number, page in pages.items())])
+    return _project(cached["rows"], fields), version
+
+
 def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 120.0):
     """`(rows, rate-limit line)`.
 

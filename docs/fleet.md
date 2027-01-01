@@ -34,17 +34,28 @@ request still opens and the drain log prints `labels missing: <names> (<reason>)
 the drain cannot read, or a client that may not call `get_item_details`, is named in that
 same log line. Creating a label that another drain just created is treated as success.
 
-Labels then follow the task (GRPH-3488). About once a minute the drain reads the open pull
-requests it already lists (a conditional REST read that carries each one's labels) and compares
-them with the labels its task wants. The pass also runs while the drain is idle, with nothing
-to build. Only a pull request that differs costs a GitHub call: the old
-`type: x`, `area: x` or PRD label of this project is removed and the new one added. Labels of any
-other form are never touched, and a label changed by hand does not change the task. A pull request
-a person opened is labelled the same way when its `Items:` line, title or body names a task of
-this project; one that names none, or another project's, is left alone. A named task that cannot
-be read leaves the pull request's current labels in place. A label GitHub refused is
-tried again on the next pass, and each pass's log line names it and why. A label failure never
-delays proposing, reviewing or merging. Pull requests merged before this shipped are not labelled.
+Labels then follow the task (GRPH-3488). About once a minute the drain compares the labels
+each open pull request has with the labels its tasks want. The pass also runs while the drain is
+idle, with nothing to build. It reads the tasks from Graphban and reads nothing from GitHub: the
+pull requests and their labels come from the open listing the drain last read to propose or
+merge, which is kept on the host and shared by its drains. A pass where nothing differs makes no
+GitHub call. Only a pull request that differs costs one: the old `type: x`, `area: x` or PRD
+label of this project is removed and the new one added. The drain remembers what it put on, so
+the same change is not sent again before the listing is next read. Because the pass does not read
+the listing itself, a pull request a person just opened, or a label changed by hand, is seen
+after the drain's next read of the open listing (its next propose or merge), not within the
+minute.
+
+Labels of any other form are never touched, and a label changed by hand does not change the
+task. A pull request a person opened is labelled the same way when its `Items:` line, title or
+body names a task of this project; one that names none, or another project's, is left alone. On a
+pull request that names tasks of two projects, another project's PRD label is never touched, and
+`type: x` and `area: x` labels are added but not removed, because the other project's drain may
+keep its own there. A named task of this project that cannot be read leaves the pull request's
+current labels in place; a word that only looks like a task id (`UTF-8`) or another project's id
+does not. A label GitHub refused is tried again on the next pass, and each pass's log line names
+it and why. A label failure never delays proposing, reviewing or merging. Pull requests merged
+before this shipped are not labelled.
 
 ### Which key supervises a wave
 

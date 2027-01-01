@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from gbfleet import pr_labels
+from gbfleet import github_budget, pr_labels
 from gbfleet import propose as propose_mod
 from gbfleet import supervisor
 from gbfleet.client import ALLOWED_TOOLS, ToolFailed
@@ -359,7 +360,7 @@ def test_row_without_label_list_is_left_alone():
 def test_label_pass_never_raises(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("nope")
-    monkeypatch.setattr(supervisor.propose_mod, "open_prs", boom)
+    monkeypatch.setattr(supervisor.propose_mod, "open_prs_stored", boom)
     monkeypatch.setattr(supervisor, "_label_pass_at", None)
     supervisor._label_state.clear()
     supervisor._keep_pr_labels([], _Client({}))
@@ -392,12 +393,12 @@ def test_keep_pr_labels_leaves_a_readable_other_project_task(monkeypatch):
 
     def listing(repo):
         seen.append(Path(repo))
-        return [_row([], title="SA-1: other project")]
+        return [_row([], title="SA-1: other project")], "v1"
 
     client = _Counting({"SA-1": {"id": "SA-1", "kind": "fix", "prd_id": "SA-P1",
                                  "area": "web", "project_id": "super-arc"}})
     monkeypatch.setattr(supervisor.propose_mod, "on_gitlab", lambda repo: False)
-    monkeypatch.setattr(supervisor.propose_mod, "open_prs", listing)
+    monkeypatch.setattr(supervisor.propose_mod, "open_prs_stored", listing)
     monkeypatch.setattr(supervisor.propose_mod, "_gh",
                         lambda *a, **k: gh_calls.append(a) or subprocess.CompletedProcess(a, 0, "", ""))
     monkeypatch.setattr(supervisor, "_label_pass_at", None)
@@ -454,10 +455,10 @@ def test_idle_pass_with_no_children_uses_the_drain_repo(monkeypatch):
 
     def listing(repo):
         seen.append(Path(repo))
-        return []
+        return [], ""
 
     monkeypatch.setattr(supervisor.propose_mod, "on_gitlab", lambda repo: False)
-    monkeypatch.setattr(supervisor.propose_mod, "open_prs", listing)
+    monkeypatch.setattr(supervisor.propose_mod, "open_prs_stored", listing)
     monkeypatch.setattr(supervisor, "_label_pass_at", None)
     supervisor._label_state.clear()
     supervisor._keep_pr_labels([], _Counting({}), repo=Path("/drain/repo"))
@@ -468,3 +469,237 @@ def test_idle_pass_with_no_children_uses_the_drain_repo(monkeypatch):
     assert "watch_tick(" not in idle
     from gbfleet.until import hold_cycles
     assert "on_idle" in inspect.getsource(hold_cycles)
+
+
+# --- GRPH-3488, third bounce: what a pass costs GitHub, counted at `subprocess.run` --------
+
+
+def _pull(number, labels, title="GRPH-1: x"):
+    """An open pull as `GET /pulls` prints it."""
+    return {"number": number, "html_url": f"https://github.com/o/r/pull/{number}",
+            "state": "open", "title": title, "body": "", "draft": False,
+            "updated_at": "2026-12-31T00:00:00Z",
+            "head": {"ref": f"gb/w-{number}", "sha": f"{number:040d}"},
+            "labels": [{"name": n, "color": "ededed"} for n in labels]}
+
+
+class _GitHub:
+    """GitHub behind `gh`, faked at `subprocess.run` and nowhere above it.
+
+    Every `gh` call lands in `calls`, a 304 included. The open listing is served in pages
+    of 100 with an ETag each, and answers 304 to the ETag it gave. A label write changes
+    `pulls` only when `live` is set, and then moves the ETags as GitHub would.
+    """
+
+    def __init__(self, pulls, existing=("type: fix", "GRPH-P9", "area: web")):
+        self.pulls = pulls
+        self.existing = list(existing)
+        self.calls: list[list[str]] = []
+        self.generation = 1
+
+    def run(self, argv, **_kw):
+        argv = list(argv)
+        if argv[0] != "gh":
+            return subprocess.CompletedProcess(argv, 0, "https://github.com/o/r.git\n", "")
+        self.calls.append(argv)
+        line = " ".join(argv)
+        if "/pulls?" in line:
+            page = int(re.search(r"[?&]page=(\d+)", line).group(1))
+            etag = f'"g{self.generation}-p{page}"'
+            if f"If-None-Match: {etag}" in line:
+                return subprocess.CompletedProcess(
+                    argv, 1, f"HTTP/2.0 304 Not Modified\r\nETag: {etag}\r\n\r\n", "gh: HTTP 304")
+            rows = self.pulls[(page - 1) * 100: page * 100]
+            head = f"HTTP/2.0 200 OK\r\nETag: {etag}\r\n"
+            if len(self.pulls) > page * 100:
+                head += f'Link: <https://api.github.com/repositories/1/pulls?page={page + 1}>; rel="next"\r\n'
+            return subprocess.CompletedProcess(argv, 0, head + "\r\n" + json.dumps(rows), "")
+        if "labels?per_page" in line:
+            return subprocess.CompletedProcess(argv, 0, "".join(f"{n}\n" for n in self.existing), "")
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    def writes(self):
+        return [c for c in self.calls if "DELETE" in c or "POST" in c]
+
+
+def _pass(client, repo):
+    """One label pass the way the drain makes it, with the minute between passes gone."""
+    supervisor._label_pass_at = None
+    supervisor._keep_pr_labels([], client, repo=repo)
+
+
+@pytest.fixture
+def _fresh_label_state(monkeypatch):
+    monkeypatch.setattr(supervisor, "_label_pass_at", None)
+    monkeypatch.setattr(supervisor, "_label_state", {})
+
+
+@pytest.mark.parametrize("count", [1, 120], ids=["one page", "two pages"])
+def test_an_unchanged_pass_makes_no_github_call_counted_at_subprocess(
+        monkeypatch, tmp_path, _fresh_label_state, count):
+    """The clause, measured where the reviewer measured it: real `open_prs`, real
+    `_keep_pr_labels`, only `subprocess.run` faked, every `gh` call counted.
+
+    The drain reads the open listing for its own work (here `propose.open_prs`, as a
+    propose or a merge does). The label pass after it reads nothing from GitHub."""
+    hub = _GitHub([_pull(n, ["type: fix", "GRPH-P9", "area: web", "bug"])
+                   for n in range(1, count + 1)])
+    monkeypatch.setattr(subprocess, "run", hub.run)
+    assert len(propose_mod.open_prs(tmp_path)) == count
+    assert len(hub.calls) == (2 if count > 100 else 1)  # the drain's own read, not the pass's
+    hub.calls.clear()
+    client = _Counting({"GRPH-1": {**T1, "project_id": "agentledger"}})
+    for _ in range(3):
+        _pass(client, tmp_path)
+    assert hub.calls == [], "an unchanged pass called GitHub"
+    assert client.calls == [("get_item_details", "GRPH-1")] * 3
+
+
+def test_a_pass_with_no_stored_listing_calls_nothing(monkeypatch, tmp_path, _fresh_label_state):
+    """A drain that has not read the open listing yet: the pass does not read it either."""
+    hub = _GitHub([_pull(1, [])])
+    monkeypatch.setattr(subprocess, "run", hub.run)
+    client = _Counting({"GRPH-1": {**T1, "project_id": "agentledger"}})
+    _pass(client, tmp_path)
+    assert hub.calls == [] and client.calls == []
+
+
+def test_the_pass_reads_the_listing_another_drain_stored(monkeypatch, tmp_path, _fresh_label_state):
+    """The store on disk is shared by the drains of one identity on a host."""
+    monkeypatch.setenv("GH_TOKEN", "a-token-for-the-store-path")
+    hub = _GitHub([_pull(1, ["type: fix", "GRPH-P9"])])
+    monkeypatch.setattr(subprocess, "run", hub.run)
+    propose_mod.open_prs(tmp_path)
+    github_budget.reset()  # this process never read it; the file is what is left
+    hub.calls.clear()
+    client = _Counting({"GRPH-1": {**T1, "project_id": "agentledger"}})
+    _pass(client, tmp_path)
+    assert [c for c in hub.calls if "/pulls?" in " ".join(c)] == []
+    assert any("labels[]=area: web" in c for c in hub.writes()[-1])
+
+
+def test_a_changed_task_is_sent_once_not_on_every_pass(monkeypatch, tmp_path, _fresh_label_state):
+    """The pass does not read the listing back after it changed a label, so the stored
+    rows still show the old labels. It must not send the same change again each minute."""
+    hub = _GitHub([_pull(5, ["type: fix", "GRPH-P9", "area: web", "bug"])])
+    hub.existing.append("type: feature")
+    monkeypatch.setattr(subprocess, "run", hub.run)
+    propose_mod.open_prs(tmp_path)
+    hub.calls.clear()
+    client = _Counting({"GRPH-1": {**T1, "kind": "feature", "project_id": "agentledger"}})
+    _pass(client, tmp_path)
+    assert [c[-1].rsplit("/", 1)[1] for c in hub.writes() if "DELETE" in c] == ["type%3A%20fix"]
+    assert [a for c in hub.writes() if "POST" in c for a in c if a.startswith("labels[]=")] == [
+        "labels[]=type: feature"]
+    assert not any("/pulls?" in " ".join(c) for c in hub.calls)
+    hub.calls.clear()
+    _pass(client, tmp_path)
+    _pass(client, tmp_path)
+    assert hub.calls == [], "the change was sent again"
+    # The drain reads the listing again for its own work and GitHub shows the new labels.
+    hub.pulls[0] = _pull(5, ["type: feature", "GRPH-P9", "area: web", "bug"])
+    hub.generation = 2
+    propose_mod.open_prs(tmp_path)
+    hub.calls.clear()
+    _pass(client, tmp_path)
+    assert hub.calls == []
+    assert supervisor._label_state["applied"] == {}
+
+
+def test_a_newer_listing_wins_over_what_the_pass_remembers(monkeypatch, tmp_path, _fresh_label_state):
+    """A newer listing that still lacks the label (someone took it off by hand, or the write
+    never landed) is what is true: the pass puts the label on again."""
+    hub = _GitHub([_pull(5, ["GRPH-P9", "area: web"])])
+    monkeypatch.setattr(subprocess, "run", hub.run)
+    propose_mod.open_prs(tmp_path)
+    client = _Counting({"GRPH-1": {**T1, "project_id": "agentledger"}})
+    _pass(client, tmp_path)
+    assert len(hub.writes()) == 1
+    hub.generation = 2  # read again, and the pull request shows the same labels as before
+    propose_mod.open_prs(tmp_path)
+    hub.calls.clear()
+    _pass(client, tmp_path)
+    assert [a for c in hub.writes() for a in c if a.startswith("labels[]=")] == ["labels[]=type: fix"]
+
+
+def test_a_refused_label_is_the_only_one_sent_again(monkeypatch, tmp_path, _fresh_label_state):
+    """What went on stays remembered; only the refused label is tried again, and named."""
+    hub = _GitHub([_pull(5, [])], existing=("type: fix", "GRPH-P9"))
+    real = hub.run
+
+    def refusing(argv, **kw):
+        if "name=area: web" in argv:
+            hub.calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, "", "HTTP 403: Resource not accessible")
+        return real(argv, **kw)
+
+    monkeypatch.setattr(subprocess, "run", refusing)
+    propose_mod.open_prs(tmp_path)
+    client = _Counting({"GRPH-1": {**T1, "project_id": "agentledger"}})
+    out: list[str] = []
+    monkeypatch.setattr("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a))))
+    for _ in range(2):
+        hub.calls.clear()
+        del out[:]
+        _pass(client, tmp_path)
+        assert any("area: web" in line and "HTTP 403" in line for line in out)
+    added = [a for c in hub.writes() for a in c if a.startswith("labels[]=")]
+    assert added == [], "the second pass put type: fix and GRPH-P9 on again"
+    assert any("name=area: web" in c for c in hub.writes())
+
+
+def test_stored_listing_is_none_until_a_read_stored_one(tmp_path):
+    assert github_budget.stored(tmp_path, "open", "number,labels") == (None, "")
+
+
+# --- GRPH-3488, third bounce: other projects' tasks, and words that only look like ids ---
+
+
+SA1 = {"id": "SA-1", "kind": "feature", "prd_id": "SA-P1", "area": "api", "project_id": "super-arc"}
+MINE = {**T1, "project_id": "agentledger"}
+
+
+def test_another_projects_labels_stay_on_a_shared_pull_request():
+    """`GRPH-1, SA-1: both`, both readable. `SA-P1` is not a PRD of this project, and the
+    other project's drain may keep `type: feature` and `area: api` here."""
+    run, calls = _runner()
+    row = _row(["type: fix", "GRPH-P9", "area: web", "SA-P1", "type: feature", "area: api"],
+               title="GRPH-1, SA-1: both")
+    client = _Client({"GRPH-1": MINE, "SA-1": SA1})
+    assert pr_labels.reconcile(run, client, [row], "agentledger") == []
+    assert calls == []
+
+
+def test_this_projects_prd_label_still_follows_on_a_shared_pull_request():
+    run, calls = _runner(existing=["GRPH-P8"])
+    row = _row(["type: fix", "GRPH-P9", "area: web", "SA-P1", "type: feature", "area: api"],
+               title="GRPH-1, SA-1: both")
+    client = _Client({"GRPH-1": {**MINE, "prd_id": "GRPH-P8", "kind": "chore"}, "SA-1": SA1})
+    pr_labels.reconcile(run, client, [row], "agentledger")
+    assert [c[-1].rsplit("/", 1)[1] for c in calls if "DELETE" in c] == ["GRPH-P9"]
+    added = [a for c in calls if "POST" in c for a in c if a.startswith("labels[]=")]
+    assert added == ["labels[]=type: chore", "labels[]=GRPH-P8"]
+
+
+@pytest.mark.parametrize("title", ["GRPH-1: decode UTF-8 names", "GRPH-1: as GBC-755 does",
+                                   "GRPH-1: see PRD-2"])
+def test_a_word_that_is_not_this_projects_task_is_not_an_unread_task(title):
+    """The task went from feature to fix. `UTF-8` cannot be read and is no task of this
+    project: the old label goes and the log stays quiet."""
+    run, calls = _runner(existing=["type: fix"])
+    row = _row(["type: feature", "GRPH-P9", "area: web"], title=title)
+    state: dict = {}
+    notes = pr_labels.reconcile(run, _Client({"GRPH-1": MINE}), [row], "agentledger", state=state)
+    assert notes == []
+    assert [c[-1].rsplit("/", 1)[1] for c in calls if "DELETE" in c] == ["type%3A%20feature"]
+    assert [a for c in calls for a in c if a.startswith("labels[]=")] == ["labels[]=type: fix"]
+    assert state["prefixes"] == {"GRPH"}
+
+
+def test_an_unread_task_of_this_project_still_holds_the_drop_next_to_such_a_word():
+    run, calls = _runner()
+    row = _row(["type: fix", "type: feature", "GRPH-P9", "area: web"],
+               title="GRPH-1, GRPH-2: decode UTF-8")
+    notes = pr_labels.reconcile(run, _Client({"GRPH-1": MINE}), [row], "agentledger")
+    assert notes and "GRPH-2" in notes[0] and "UTF-8" not in notes[0]
+    assert calls == []

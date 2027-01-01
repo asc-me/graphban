@@ -3241,7 +3241,7 @@ def watch_tick(
         persist()
 
 
-#: GRPH-3488. Seconds between label passes: the open listing is one conditional GET.
+#: GRPH-3488. Seconds between label passes. A pass reads each named task from Graphban once.
 LABEL_PASS_S = 60.0
 #: Seconds one pass may spend on Graphban reads and GitHub writes. watch_tick also stops
 #: overrunning children, so a slow server must not hold that up.
@@ -3254,9 +3254,12 @@ def _keep_pr_labels(children: Sequence[Child], client: Graphban | None,
                     repo: Path | None = None) -> None:
     """Make the labels on each open pull request follow its tasks (GRPH-3488).
 
-    Reads the open listing once per `LABEL_PASS_S` (a 304 costs no quota), and calls GitHub
-    again only for a pull request whose labels differ. Reported in the drain log, never fatal:
-    nothing here can delay proposing, reviewing or merging.
+    Once per `LABEL_PASS_S`. It does not read GitHub: it works from the open listing the
+    drain last read to propose or merge (`propose.open_prs_stored`), and calls GitHub only
+    for a pull request whose labels differ from its tasks. A pass where nothing differs
+    makes no GitHub call at all. So a pull request is seen here after the drain's next
+    read of the open listing, not before. Reported in the drain log, never fatal: nothing
+    here can delay proposing, reviewing or merging.
 
     `repo` is the drain's `--repo`. With no children the old fallback was `Path.cwd()`, which
     may not be the repository.
@@ -3270,7 +3273,8 @@ def _keep_pr_labels(children: Sequence[Child], client: Graphban | None,
             and now - _label_pass_at < LABEL_PASS_S):
         return
     if not incomplete:
-        _label_state.clear()
+        for key in ("cache", "cursor", "done"):  # `applied` and `prefixes` outlive a pass
+            _label_state.pop(key, None)
     _label_pass_at = now
     try:
         from . import pr_labels
@@ -3280,7 +3284,7 @@ def _keep_pr_labels(children: Sequence[Child], client: Graphban | None,
             repo = _repo_of(children[0]) if children else repo_root(Path.cwd())
         if propose_mod.on_gitlab(repo):
             return
-        rows = propose_mod.open_prs(repo)
+        rows, _label_state["version"] = propose_mod.open_prs_stored(repo)
         if not rows:
             _label_state["done"] = True
             _label_state["cursor"] = 0

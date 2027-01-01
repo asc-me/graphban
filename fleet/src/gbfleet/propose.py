@@ -1116,6 +1116,18 @@ def open_prs(repo: Path) -> list[dict]:
     return _listed(repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body,labels")
 
 
+def open_prs_stored(repo: Path) -> tuple[list[dict], str]:
+    """`(rows, version)`: the open PRs as this host's drains last read them (GRPH-3488).
+
+    Calls nothing. The label pass works from this: it may not spend a GitHub call to find
+    out that nothing needs to change. [] when no open listing is stored."""
+    from . import github_budget
+
+    rows, version = github_budget.stored(
+        repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body,labels")
+    return rows or [], version
+
+
 def open_prs_for_item(repo: Path, item_id: str) -> list[str]:
     """URLs of open PRs that declare `item_id`, or [] when the list cannot be read.
 

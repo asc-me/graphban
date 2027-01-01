@@ -94,12 +94,18 @@ def apply(run: Run, number: int, labels: list[Label]) -> str:
     `run` is `gh` for the repository. Returns "" when every label is on, otherwise a
     sentence naming the labels that are not and why.
     """
+    return _put(run, number, labels)[1]
+
+
+def _put(run: Run, number: int, labels: list[Label]) -> tuple[list[str], str]:
+    """`apply`, also saying which names are now on the pull request."""
     if not labels or not number:
-        return ""
+        return [], ""
+    on: list[str] = []
     try:
         known, why = _existing(run)
         if why:
-            return _missing(labels, f"could not read the repository's labels: {why}")
+            return [], _missing(labels, f"could not read the repository's labels: {why}")
         failed: dict[str, str] = {}
         for label in labels:
             if label.name.lower() in known:
@@ -118,12 +124,13 @@ def apply(run: Run, number: int, labels: list[Label]) -> str:
                 args += ["-f", f"labels[]={label.name}"]
             done = run(*args)
             if done.returncode != 0:
-                return _missing(labels, _fail(done))
+                return [], _missing(labels, _fail(done))
+            on = [lb.name for lb in usable]
         if failed:
-            return "labels missing: " + "; ".join(f"{n} ({w})" for n, w in failed.items())
+            return on, "labels missing: " + "; ".join(f"{n} ({w})" for n, w in failed.items())
     except (OSError, subprocess.SubprocessError) as exc:
-        return _missing(labels, f"gh could not run: {exc}")
-    return ""
+        return on, _missing(labels, f"gh could not run: {exc}")
+    return on, ""
 
 
 def _missing(labels: list[Label], why: str) -> str:
@@ -148,36 +155,61 @@ def tasks_for(client: object, items: Iterable[str], *,
     ids = [str(item) for item in items if item]
     if not ids:
         return [], ""
+    read, unread, late, refused = _read_tasks(client, ids, cache=cache, fetch_titles=fetch_titles,
+                                              deadline=deadline, now=now)
+    if refused:
+        return [], f"labels missing: {', '.join(ids)} ({refused})"
+    missing = _unread_words(unread, late)
+    note = ""
+    if missing:
+        note = "labels missing: " + ", ".join(missing) + " (task could not be read)"
+    return [task for _, task in read], note
+
+
+def _unread_words(unread: list[tuple[str, str]], late: list[str]) -> list[str]:
+    """`GRPH-2 (timeout)` for each task not read, in the order the ids were named."""
+    return [f"{item} ({why})" for item, why in unread] + [f"{item} (pass time limit)" for item in late]
+
+
+def _read_tasks(client: object, ids: list[str], *, cache: dict | None, fetch_titles: bool,
+                deadline: float | None, now: Callable[[], float] | None
+                ) -> tuple[list[tuple[str, dict]], list[tuple[str, str]], list[str], str]:
+    """`(read, unread, late, refused)` for the task ids `ids`.
+
+    `read` is `(id as named, task)`. `unread` is `(id, why)` for a read that failed.
+    `late` is the ids not asked for because the pass's time was up. `refused` is set,
+    and nothing is read, when this client cannot read tasks at all.
+    """
     allowed = getattr(client, "allowed", frozenset()) or frozenset()
     if client is None or "get_item_details" not in allowed:
-        why = ("no client to read the tasks" if client is None
-               else "this credential may not call get_item_details")
-        return [], f"labels missing: {', '.join(ids)} ({why})"
+        return [], [], [], ("no client to read the tasks" if client is None
+                            else "this credential may not call get_item_details")
     clock = now or time.monotonic
     store = cache if cache is not None else {}
     titles: dict[str, str] = store.setdefault("_prd_titles", {})
-    out: list[dict] = []
-    unread: list[str] = []
+    read: list[tuple[str, dict]] = []
+    unread: list[tuple[str, str]] = []
+    late: list[str] = []
     for item in ids:
-        if deadline is not None and clock() >= deadline:
-            unread.append(f"{item} (pass time limit)")
-            continue
         if item in store and item != "_prd_titles":
             held = store[item]
             if held is None:
-                unread.append(f"{item} (cached unread)")
+                unread.append((item, "cached unread"))
                 continue
             task = dict(held)
+        elif deadline is not None and clock() >= deadline:
+            late.append(item)
+            continue
         else:
             try:
                 task = dict(client.call("get_item_details", id=item) or {})  # type: ignore[attr-defined]
             except Exception as exc:  # noqa: BLE001  # nosec B112 - a label is never worth a failed wave
                 store[item] = None
-                unread.append(f"{item} ({exc})")
+                unread.append((item, str(exc)))
                 continue
             if not task:
                 store[item] = None
-                unread.append(f"{item} (empty)")
+                unread.append((item, "empty"))
                 continue
             store[item] = dict(task)
         prd = _text(task.get("prd_id"))
@@ -189,11 +221,8 @@ def tasks_for(client: object, items: Iterable[str], *,
                 task["prd_title"] = titles[prd]
             except Exception:  # noqa: BLE001  # nosec B110 - the id still labels; the title is optional
                 pass
-        out.append(task)
-    note = ""
-    if unread:
-        note = "labels missing: " + ", ".join(unread) + " (task could not be read)"
-    return out, note
+        read.append((item, task))
+    return read, unread, late, ""
 
 
 # --- keeping labels current on every open pull request (GRPH-3488) -------------------
@@ -262,10 +291,19 @@ def reconcile(run: Run, client: object, rows: Iterable[dict], project: str = "",
     `state` is one drain's memory across passes: task reads already made this pass, and
     the row to resume from when `deadline` stops the pass early. Each task is read at
     most once per pass. A PRD title is read only when its label has to be created.
+
+    It also holds what this drain put on since the listing was read (`applied`), under
+    the listing's `version`: the listing is not read again after a change, so without it
+    the same change would be sent on every pass. And `prefixes`, the id prefixes of this
+    project's tasks as the passes meet them.
     """
     clock = now or time.monotonic
     held = state if state is not None else {}
     cache: dict = held.setdefault("cache", {})
+    version = held.get("version", "")
+    held["applied"] = {number: entry for number, entry in (held.get("applied") or {}).items()
+                       if entry.get("version") == version}
+    held.setdefault("prefixes", set())
     listing = list(rows)
     start = int(held.get("cursor") or 0)
     if start < 0 or start >= len(listing):
@@ -280,7 +318,8 @@ def reconcile(run: Run, client: object, rows: Iterable[dict], project: str = "",
             finished = False
             break
         try:
-            note = _one(run, client, row, project, cache=cache, deadline=deadline, now=clock)
+            note = _one(run, client, row, project, cache=cache, deadline=deadline, now=clock,
+                        held=held)
         except Exception as exc:  # noqa: BLE001  # nosec B112 - a label never stops the drain
             note = f"labels not checked ({exc})"
         if note:
@@ -314,46 +353,85 @@ def _prd_titles_for(client: object, labels: list[Label], cache: dict) -> list[La
     return out
 
 
+def _prefix(key: str) -> str:
+    return key.split("-")[0] if "-" in key else ""
+
+
+def _believed(held: dict, number: int, listed: list[str]) -> list[str]:
+    """The labels pull request `number` has: the listing's, or what this drain left on it
+    when it changed them after that listing was read."""
+    entry = held["applied"].get(number)
+    if entry is None:
+        return listed
+    if entry["seen"] != sorted(listed):
+        del held["applied"][number]  # the listing moved: it says what is there now
+        return listed
+    return list(entry["now"])
+
+
 def _one(run: Run, client: object, row: dict, project: str, *,
-         cache: dict, deadline: float | None, now: Callable[[], float]) -> str:
+         cache: dict, deadline: float | None, now: Callable[[], float], held: dict) -> str:
     if not isinstance(row, dict) or type(row.get("number")) is not int:
         return ""
-    current = label_names(row)
+    listed = label_names(row)
     ids = named_items(row)
-    if current is None or not ids:
+    if listed is None or not ids:
         return ""
-    tasks, note = tasks_for(client, ids, cache=cache, fetch_titles=False,
-                            deadline=deadline, now=now)
-    unread = bool(note)
-    if project:
-        tasks = [t for t in tasks if not _text(t.get("project_id")) or _text(t.get("project_id")) == project]
-    if not tasks:
+    number = row["number"]
+    current = _believed(held, number, listed)
+    read, unread, late, _refused = _read_tasks(client, ids, cache=cache, fetch_titles=False,
+                                               deadline=deadline, now=now)
+    own = [(item, task) for item, task in read
+           if not project or _text(task.get("project_id")) in ("", project)]
+    if not own:
         return ""  # names no task of this project (or none that can be read): left alone
-    prefixes = {i.split("-")[0] for i in ids}
-    wanted = labels_for(tasks)
+    # Another project's task, read: its drain may keep `type:` and `area:` labels here too.
+    shared = len(own) < len(read)
+    prefixes: set[str] = held["prefixes"]
+    for item, task in own:
+        prefixes.update(x for x in (_prefix(item), _prefix(_text(task.get("id"))),
+                                    _prefix(_text(task.get("prd_id")))) if x)
+    # `UTF-8` in a title, or another project's id this key cannot read, is not a task of
+    # this project that went unread: only an id with this project's prefix counts.
+    missing = _unread_words([(item, why) for item, why in unread if _prefix(item) in prefixes],
+                            late)
+    wanted = labels_for([task for _, task in own])
     names = {lb.name.lower() for lb in wanted}
     have = {c.lower() for c in current}
     add = [lb for lb in wanted if lb.name.lower() not in have]
     # A partial read cannot name every wanted label, so dropping from it would delete
     # the unread task's labels and the next pass would put them back.
-    drop = ([] if unread else
-            [c for c in current if managed(c, prefixes) and c.lower() not in names])
+    drop: list[str] = []
+    if not missing:
+        for name in current:
+            if name.lower() in names or not managed(name, prefixes):
+                continue
+            if shared and name.startswith(("type: ", "area: ")):
+                continue
+            drop.append(name)
     problems: list[str] = []
-    if note:
-        problems.append(note)
+    if missing:
+        problems.append("labels missing: " + ", ".join(missing) + " (task could not be read)")
     if not add and not drop:
         return "; ".join(problems)
     if add:
         add = _prd_titles_for(client, add, cache)
-    number = row["number"]
+    gone: list[str] = []
+    on: list[str] = []
     try:
         for name in drop:
             why = _delete(run, number, name)
             if why:
                 problems.append(f"labels not removed: {name} ({why})")
-        said = apply(run, number, add)
+            else:
+                gone.append(name)
+        on, said = _put(run, number, add)
         if said:
             problems.append(said)
     except (OSError, subprocess.SubprocessError) as exc:
         problems.append(f"labels not changed (gh could not run: {exc})")
+    if gone or on:
+        held["applied"][number] = {
+            "version": held.get("version", ""), "seen": sorted(listed),
+            "now": [c for c in current if c not in gone] + on}
     return "; ".join(problems)
