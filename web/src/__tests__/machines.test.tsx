@@ -54,10 +54,13 @@ describe("Settings → Machines (GRPH-1442)", () => {
       { ...base, id: "mch_2", label: "ubuntu", state: "failed", fail_count: 2 },
       { ...base, id: "mch_3", label: "old-box", last_reported_at: old },
     ]);
+    // One machine at a time: each is chosen from its tab.
     expect((await screen.findAllByText("✓ CLEAN")).length).toBe(1);
-    expect(screen.getByText(/^STALE · last seen /)).toBeTruthy();
+    await userEvent.click(screen.getByRole("tab", { name: /ubuntu/ }));
     const failed = screen.getByText("× REPORTED · 2 FAIL");
     expect(failed.className).toContain("text-danger");
+    await userEvent.click(screen.getByRole("tab", { name: /old-box/ }));
+    expect(screen.getByText(/^STALE · last seen /)).toBeTruthy();
     expect(screen.getByText(/^last seen /)).toBeTruthy();
   });
 
@@ -66,10 +69,11 @@ describe("Settings → Machines (GRPH-1442)", () => {
       { ...base, id: "mch_old", label: "vicious-apogee", last_reported_at: new Date(Date.now() - 16 * 86400_000).toISOString() },
       { ...base, id: "mch_new", label: "fresh", last_reported_at: new Date(Date.now() - 3600_000).toISOString() },
     ]);
-    const rows = await screen.findAllByTestId("machine-row");
-    expect(rows[0]).toHaveTextContent(/STALE · last seen /);
-    expect(rows[0].textContent).not.toContain("CLEAN");
-    expect(rows[1]).toHaveTextContent("✓ CLEAN");
+    const old = await screen.findByTestId("machine-row");
+    expect(old).toHaveTextContent(/STALE · last seen /);
+    expect(old.textContent).not.toContain("CLEAN");
+    await userEvent.click(screen.getByRole("tab", { name: /fresh/ }));
+    expect(screen.getByTestId("machine-row")).toHaveTextContent("✓ CLEAN");
   });
 
   it("an empty page names gban setup and gban doctor (GRPH-2766)", async () => {
@@ -104,9 +108,9 @@ describe("Settings → Machines (GRPH-1442)", () => {
 
   it("two machines with the same label are two rows, and Remove calls the API", async () => {
     renderPanel([base, { ...base, id: "mch_9", machine_id: "gbm_9" }]);
-    const rows = await screen.findAllByTestId("machine-row");
-    expect(rows).toHaveLength(2);
-    await userEvent.click(screen.getAllByRole("button", { name: "Remove laptop" })[1]);
+    expect(await screen.findAllByRole("tab")).toHaveLength(2);
+    await userEvent.click(screen.getAllByRole("tab")[1]);
+    await userEvent.click(screen.getByRole("button", { name: "Remove laptop" }));
     await waitFor(() => expect(api.removeMachine).toHaveBeenCalledWith("mch_9"));
   });
 });

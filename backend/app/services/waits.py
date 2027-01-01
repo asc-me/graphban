@@ -924,6 +924,10 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     An agent (`agent` set) must name a `source`; a person's answer carries none. `needs_person`
     records no answer: it only stamps `decision.needs_person_at` (S4 hands it to a person).
 
+    `shown_version` is the question version the person's page showed (GRPH-3660), on any answer:
+    an option, written text or Accept. It is checked under the same lock and before the answer's
+    shape, so an edit that removed the chosen option is still `QuestionChanged`. None skips it.
+
     `defer` schedules the judge and the lesson extractor that `done` triggers. A request handler
     must pass one: inline, the caller times out on an answer that was recorded (GRPH-3080).
 
@@ -968,11 +972,12 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
         accepted = rulings_svc.accept_target(db, wait, accept_ruling, agent=agent)
         choice, text = accepted.option, accepted.text
     choice, text = (choice or "").strip(), (text or "").strip()
-    if console is None:
+    if console is None and not shown_version:
         _check_answer_shape(choice, text, decision)
-    # A console answer is checked below, under the row lock and AFTER its question version
-    # (GRPH-3447): the options read here may be a later version's, and an answer to an earlier
-    # version is `QuestionChanged` whatever it chose.
+    # A console answer (GRPH-3447), or one naming the version it was read on (GRPH-3660), is
+    # checked below, under the row lock and AFTER its question version: the options read here may
+    # be a later version's, and an answer to an earlier version is `QuestionChanged` whatever it
+    # chose.
 
     dependent_ids = list(dict.fromkeys(db.scalars(
         select(Link.a).where(Link.type == "dependency", Link.b == wait.id)).all()))
@@ -1035,6 +1040,13 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
                 # row.text never treats that accept as saying the same.
                 if row is not None and _console_accept_says_the_same(row, choice, text):
                     accepted = row
+        elif shown_version:
+            now = rulings_svc.question_version(locked)
+            if shown_version != now:
+                raise rulings_svc.QuestionChanged(
+                    f"the question on {wait.key} changed since this page loaded; the new "
+                    "version is shown", now)
+            _check_answer_shape(choice, text, decision)
         if accepted is not None:
             if console is None:
                 rulings_svc.check_version(locked, accepted, shown_version)

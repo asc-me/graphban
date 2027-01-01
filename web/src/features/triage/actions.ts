@@ -176,6 +176,17 @@ export class SaysSameNeeded extends Error {
 export const QUESTION_CHANGED_COPY =
   "The question changed while you were reading. The new version is shown; read it and answer again.";
 
+/** The question version on screen when the answer was given; every answer sends it (GRPH-3660). */
+const shownVersion = (row: TriageFeedRow) => (row.kind === "blocker" ? row.decision?.question_version : undefined);
+
+const sendOption = (row: TriageFeedRow, option: string, same?: boolean) => (same === undefined
+  ? api.answerBlocker(row.id, option, shownVersion(row))
+  : api.answerBlocker(row.id, option, shownVersion(row), same));
+
+const sendText = (row: TriageFeedRow, text: string, same?: boolean) => (same === undefined
+  ? api.answerBlockerText(row.id, text, shownVersion(row))
+  : api.answerBlockerText(row.id, text, shownVersion(row), same));
+
 /** One answer call, with the says-the-same question and the receipt both handled in one place. */
 function answerRun(
   row: TriageFeedRow, label: (owner: string) => string,
@@ -207,7 +218,7 @@ export function answerTextAction(row: TriageFeedRow, text: string): TriageAction
   return {
     key: "", label: "Send answer", answers: true,
     run: answerRun(row, (owner) => `Answered "${text}" — ${owner} resumed`,
-      (same) => (same === undefined ? api.answerBlockerText(row.id, text) : api.answerBlockerText(row.id, text, same))),
+      (same) => sendText(row, text, same)),
   };
 }
 
@@ -330,7 +341,7 @@ export function actionsFor(
       const options = row.decision.options.map<TriageAction>((o, i) => ({
         key: OPTION_KEYS[i] ?? "", label: o, option: true, answers: true,
         run: answerRun(row, (who) => `Answered "${o}" — ${who} resumed`,
-          (same) => (same === undefined ? api.answerBlocker(row.id, o) : api.answerBlocker(row.id, o, same))),
+          (same) => sendOption(row, o, same)),
       }));
       const rec = acceptableRuling(row);
       // Never primary: ↵ must not answer a human decision, and Accept is the person's own press.
@@ -348,9 +359,7 @@ export function actionsFor(
       const acceptAsker: TriageAction[] = mine && !agrees ? [{
         key: "t", label: "Accept the asking agent's answer", answers: true, acceptsAsker: true,
         run: answerRun(row, (who) => `Accepted the asking agent's answer — ${who} resumed`,
-          (same) => askerRec?.option
-            ? (same === undefined ? api.answerBlocker(row.id, mine) : api.answerBlocker(row.id, mine, same))
-            : (same === undefined ? api.answerBlockerText(row.id, mine) : api.answerBlockerText(row.id, mine, same))),
+          (same) => (askerRec?.option ? sendOption(row, mine, same) : sendText(row, mine, same))),
       }] : [];
       return [...accept, ...acceptAsker, ...options, escalate, snooze];
     }
