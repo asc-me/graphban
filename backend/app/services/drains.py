@@ -21,6 +21,7 @@ What `add_to_drain` refuses, and says why:
 Only a planner may add or remove a scope; that gate is `fleet.TOOL_ROLES`, at call time. A key
 limited to one PRD adds and removes that PRD only (`authz.PRD_KEY_PRD_ARGS`).
 """
+# area: fleet
 from __future__ import annotations
 
 import re

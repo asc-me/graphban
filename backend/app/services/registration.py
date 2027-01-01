@@ -21,6 +21,7 @@ not call this module, and they get a row only if a person signs in as one and ac
 There is no setting that turns registration off (owner decision). An unreachable intake
 keeps rows `pending` with `last_error` set; nothing is dropped.
 """
+# area: accounts
 from __future__ import annotations
 
 import logging

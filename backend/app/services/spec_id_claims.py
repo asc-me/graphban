@@ -4,6 +4,7 @@ Split from ``spec_ids`` so that module, which is shared, uses no module in anoth
 This one lives in the ``cloud`` area: it asks the console for an id, renames a
 provisional id to the console's, and refuses a rewrite on an unlinked box.
 """
+# area: cloud
 from __future__ import annotations
 
 from sqlalchemy.orm import Session

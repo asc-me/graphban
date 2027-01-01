@@ -43,6 +43,7 @@ item records now (`waited_pr_url`), by number and, when the note carries its url
 repository — two repositories can share a number. The CI pull asks about that same pull
 request, so what it writes is always read back.
 """
+# area: fleet
 from __future__ import annotations
 
 import re

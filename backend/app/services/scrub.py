@@ -18,6 +18,7 @@ ordinary text is one people route around. So: URLs with credentials, IPs, and ex
 `.local`/`.internal` hosts are redacted; bare dotted words are not, and that gap is stated
 rather than papered over.
 """
+# area: shared
 from __future__ import annotations
 
 import re

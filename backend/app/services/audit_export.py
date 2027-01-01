@@ -47,6 +47,7 @@ text left anywhere in the export (a title, a predicate's detail) is withheld bef
 This export states evidence; it is not an attestation of compliance. It carries no verdict,
 total or percentage.
 """
+# area: accounts
 from __future__ import annotations
 
 import csv

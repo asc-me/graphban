@@ -7,6 +7,7 @@ port, `app.spec_store.SpecStore`.
 Conflict-safe: a per-PRD last-synced hash (SyncState) lets us tell which side changed. If
 both changed since the last sync, we flag a conflict rather than clobbering either.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

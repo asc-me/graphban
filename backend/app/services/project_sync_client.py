@@ -12,6 +12,7 @@ The credential is the deployment token (or the migrated key) from
 not written to the log. Unlink and device-sign-in relink are not calls here; see
 ``docs/project-sync.md``.
 """
+# area: cloud
 from __future__ import annotations
 
 import gzip

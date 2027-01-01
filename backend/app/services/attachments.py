@@ -1,5 +1,6 @@
 """Public feedback attachments (bug screenshots). Stored in the DB, served
 public-read by unguessable id. Validated: images only, size-capped."""
+# area: core
 from __future__ import annotations
 
 import uuid

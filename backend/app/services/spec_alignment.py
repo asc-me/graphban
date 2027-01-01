@@ -22,6 +22,7 @@ as a piece of a longer one. The compiled prompt's quote of the PRD never counts.
 This module imports no other service that reads documents, so `documents` and `design_sets`
 can both call it.
 """
+# area: rules
 from __future__ import annotations
 
 import re

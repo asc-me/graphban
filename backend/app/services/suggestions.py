@@ -7,6 +7,7 @@ and the sender never gets write access to it. By default only a person files; th
 `file` or `decline` wins, and a later or concurrent one gets `already_decided` with the stored
 outcome and changes nothing. There is no retry — a corrected suggestion is a new message.
 """
+# area: core
 from __future__ import annotations
 
 import json

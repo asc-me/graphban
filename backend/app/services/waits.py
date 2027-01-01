@@ -35,6 +35,7 @@ When the wait item reaches `done`, dependents that were `blocked` return to
 not rewritten. Moving the original to `review` or `done` while a wait dep is
 open is refused: filing a wait is not finishing the work.
 """
+# area: core
 from __future__ import annotations
 
 from contextlib import contextmanager

@@ -9,6 +9,7 @@ alone, exactly as for an item (PRD-13).
 Nothing creates the line implicitly. A create, an accept or a drain that needs a line and
 finds none is refused, and `NO_LINE` is the sentence it refuses with.
 """
+# area: core
 from __future__ import annotations
 
 from sqlalchemy import select

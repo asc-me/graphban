@@ -34,6 +34,7 @@ A resend that finds the job already finished gets `computed_seconds_ago` with th
 because nothing was read again for it. The row stays readable by the GET, by its id, for
 `RESULT_TTL_SECONDS`.
 """
+# area: core
 from __future__ import annotations
 
 import contextvars

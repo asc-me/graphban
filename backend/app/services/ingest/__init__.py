@@ -17,6 +17,7 @@ Two shapes carry the whole design:
 path that vanished mid-run is a WARN and a skip. An ingest that dies on the first bad line
 of a 40k-line transcript is an ingest nobody leaves switched on.
 """
+# area: knowledge
 from __future__ import annotations
 
 import logging

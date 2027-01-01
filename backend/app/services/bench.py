@@ -8,6 +8,7 @@ Two writes an agent key makes:
   and suite version. It never writes `AttemptTelemetry` and is never read into a natural or
   probe rate: a baseline is shown beside the grid's cells under its own label (P98 D11).
 """
+# area: fleet
 from __future__ import annotations
 
 import logging

@@ -8,6 +8,7 @@ recorded only. A finding the pipeline refuses (uncited, loosening an invariant, 
 dismissed proposal) is kept on the run with the refusal as `refused`, so one bad finding neither
 aborts the import nor leaves a half-written run behind. Adoption goes through `rule_proposals.adopt`, the pipeline's batch adoption.
 """
+# area: cloud
 from __future__ import annotations
 
 from sqlalchemy import select

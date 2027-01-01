@@ -11,6 +11,7 @@ at 1, does not reuse a version the console already stored. The primary key is wh
 makes a second row impossible, and that is what holds the outbox inside `CAP_BYTES`
 (D11): the table cannot grow by repetition.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

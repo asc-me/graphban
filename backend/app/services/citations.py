@@ -10,6 +10,7 @@ read. Each token is resolved by the same lookup the reader's batch call uses
 
 An unresolved citation never refuses the write.
 """
+# area: core
 from __future__ import annotations
 
 import logging

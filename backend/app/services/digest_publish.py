@@ -11,6 +11,7 @@ An item that closes stays, with status done, until its `done_at` leaves the wind
 `item_digests` on its `/api/config`; such a console is not sent anything, so a box linked to
 it syncs exactly as before.
 """
+# area: cloud
 from __future__ import annotations
 
 import logging

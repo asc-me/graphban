@@ -12,6 +12,7 @@ The row stays while a purge of it is still unconfirmed, so the marker has
 somewhere to live. Unlink itself is ``link_device.clear``: it drops the
 credential and the mappings and keeps the manifest.
 """
+# area: cloud
 from __future__ import annotations
 
 from datetime import datetime, timezone

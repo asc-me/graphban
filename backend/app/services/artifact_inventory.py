@@ -23,6 +23,7 @@ artifacts in FULL rather than patching, so an artifact a human has edited by han
 be re-rendered — that silently discards their edit, which is precisely the trust failure the
 propose-only boundary was built to prevent. Nothing detected that state before this.
 """
+# area: core
 from __future__ import annotations
 
 import hashlib

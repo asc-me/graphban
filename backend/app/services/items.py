@@ -1,4 +1,5 @@
 """Item (tracker) service — shared by REST routers and the MCP server."""
+# area: core
 from __future__ import annotations
 
 import base64

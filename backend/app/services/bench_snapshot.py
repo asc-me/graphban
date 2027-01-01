@@ -47,6 +47,7 @@ user or org name, and no absolute file path from the machine that ran the bench:
 
 Building a snapshot writes nothing; recording vendor terms is the one write here.
 """
+# area: fleet
 from __future__ import annotations
 
 import re

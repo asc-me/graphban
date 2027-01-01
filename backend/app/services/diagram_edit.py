@@ -6,6 +6,7 @@ and one edge per arrow. Mermaid has no text or freehand node, so those shapes be
 rectangles and the way back cannot tell them apart. A missing block is a refusal, not
 an empty diagram.
 """
+# area: core
 from __future__ import annotations
 
 import difflib

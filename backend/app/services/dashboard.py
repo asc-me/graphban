@@ -1,4 +1,5 @@
 """Dashboard aggregation (Phase 4) — one call powering all widgets."""
+# area: core
 from __future__ import annotations
 
 from sqlalchemy import func, select

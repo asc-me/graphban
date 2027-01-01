@@ -17,6 +17,7 @@ before it expires. `sync_leaf` runs at startup, whenever a new name
 is seen, the status is read, and on the leader's `TLS_SYNC_SECONDS` loop (so a name
 debounced inside the window is still covered once it passes).
 """
+# area: accounts
 from __future__ import annotations
 
 import ipaddress

@@ -8,6 +8,7 @@ comments/links, and the triage-board assignee.
 This slice owns the link record, authority flag, and per-link field mapping.
 The sync engine, adapter, and write-back paths are separate items.
 """
+# area: cloud
 from __future__ import annotations
 
 import uuid

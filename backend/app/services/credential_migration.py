@@ -40,6 +40,7 @@ deployment boot log after a restart: `projects_pointed: 2, overrides: 2` on a bo
 configured). Projects consumed once are marked `credential_migrated` — when the pointer is
 written here and by any explicit pointer edit in the console — and the flag outlives the clear.
 """
+# area: accounts
 from __future__ import annotations
 
 import logging

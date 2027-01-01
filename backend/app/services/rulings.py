@@ -21,6 +21,7 @@ The person decides through `answer_wait` (REST or MCP), exactly as before.
   "recorded"; https URLs only, bounded counts and lengths, and the server never opens a URL.
   Either is refused while the switch is off (rule `ruling.standards_need_switch`).
 """
+# area: core
 from __future__ import annotations
 
 import hashlib

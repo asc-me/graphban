@@ -23,6 +23,7 @@ taken over the MCP resource address it was issued for together with the secret. 
 presented after the address moved hashes to a row that does not exist, so a token issued for
 another address is refused without a column to compare.
 """
+# area: accounts
 from __future__ import annotations
 
 import base64

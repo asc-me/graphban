@@ -17,6 +17,7 @@ client with values in localStorage uploads them once *only* when the server has 
 second device must not read "no preferences" as "upload mine" and flatten the first device's
 layout.
 """
+# area: accounts
 from __future__ import annotations
 
 from sqlalchemy.orm import Session

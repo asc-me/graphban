@@ -7,6 +7,7 @@ declared touchpoint". Nothing checked the declaration when it was written; this 
 A WARNING, never a refusal: a new file legitimately names a path the graph has not seen yet.
 A project with no described files has nothing to judge against, so it warns about nothing.
 """
+# area: core
 
 from __future__ import annotations
 

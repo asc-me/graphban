@@ -19,6 +19,7 @@ so a crash before that commit re-delivers stored ids as no-ops.
 
 ``after_push`` is the hook a later flush calls. This module does not push.
 """
+# area: cloud
 from __future__ import annotations
 
 import logging

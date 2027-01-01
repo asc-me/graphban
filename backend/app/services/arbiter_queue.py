@@ -14,6 +14,7 @@ The statement count depends on the number of projects, never on the number of qu
 `rulings.wanted_rows` reads once for all of them, the dependants and the drain are read once
 for the covered projects and once per project respectively.
 """
+# area: fleet
 from __future__ import annotations
 
 from datetime import datetime, timezone

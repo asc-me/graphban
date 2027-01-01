@@ -8,6 +8,7 @@ sets of its project with the time each was posted.
 A notice from an older gbfleet carries no held field. That is stored as "not reported"
 (`held` NULL), never as an empty list: an empty list is a drain that said it held nothing.
 """
+# area: shared
 from __future__ import annotations
 
 import re

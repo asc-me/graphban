@@ -6,6 +6,7 @@ default. Instance-wide facts (web/api/db/email) are labelled separately from
 project-scoped ones (AI plane, Drive, Linear), so one project's model cannot read as
 the whole system.
 """
+# area: knowledge
 from __future__ import annotations
 
 import logging

@@ -6,6 +6,7 @@ project, but bugs/ideas about Graphban *itself* need to reach whoever develops i
 **always initiated** by a person (in-app action) or an agent (MCP tool) — never silent
 telemetry — and is disabled by leaving `upstream_feedback_url` blank.
 """
+# area: accounts
 from __future__ import annotations
 
 import logging

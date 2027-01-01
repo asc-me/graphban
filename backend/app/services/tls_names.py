@@ -6,6 +6,7 @@ startup, and a request `Host` the first time it is seen — but only when it is 
 resolves to one of the box's own addresses). Anything else is added only by the operator.
 Loopback (`localhost`, `127.0.0.1`, `::1`) is never a name. At most `MAX_NAMES`.
 """
+# area: accounts
 from __future__ import annotations
 
 import ipaddress

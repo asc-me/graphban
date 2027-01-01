@@ -4,6 +4,7 @@ Composes `fleet.list_agents` and `fleet.held_areas`. Does not query Agent in the
 router, does not fetch GitHub, does not invent a sixth phase. A missing
 measurement is a named third state: unreserved / unrecorded / unattributed.
 """
+# area: fleet
 from __future__ import annotations
 
 from datetime import datetime, timezone

@@ -8,6 +8,7 @@ work (the resumability guarantee, D4). Paths removed locally are pruned on the c
 staleness guard). Vectors never leave the box — the payload is summaries + hashes; the cloud
 re-embeds (D1).
 """
+# area: knowledge
 from __future__ import annotations
 
 import threading

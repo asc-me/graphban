@@ -27,6 +27,7 @@ Resolution order, first hit wins:
 Every rung is filtered by ``kind``, so asking for a PRD can never hand back an item
 that happens to share a number.
 """
+# area: accounts
 from __future__ import annotations
 
 from sqlalchemy import func, select

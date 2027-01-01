@@ -16,6 +16,7 @@ Three states, never two. **Only an approved poll writes the link**; refused and 
 nothing (a refused poll only drops the dead pending code). A network error, timeout or 5xx is `unknown`, never `refused`, because no answer is
 not a no. The token and the legacy key never leave this module in a return value.
 """
+# area: accounts
 from __future__ import annotations
 
 import json

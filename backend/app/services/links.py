@@ -1,4 +1,5 @@
 """Typed-link service (minimal — the Links graph UI lands in Phase 4)."""
+# area: core
 from __future__ import annotations
 
 import uuid

@@ -12,6 +12,7 @@ A start with no ending is given up `GIVE_UP_SECONDS` after it began, and that co
 the question's `rulings.MAX_TRIES` tries. It is settled when the wanted list is read, when a
 start is asked for, or when an ending is reported: no background job.
 """
+# area: fleet
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

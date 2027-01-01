@@ -16,6 +16,7 @@ Each live spec gets exactly one status, the first that applies:
 The commit is checked by the CLI, which has the repository (`record_commit_check`); the
 box never probes anything.
 """
+# area: core
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

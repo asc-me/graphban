@@ -16,6 +16,7 @@ but `owns`) are one block too. A unit with no symbol the graph already holds has
 to be judged by, so it joins its section's first block. A block of fewer than two pieces
 is not reported: that work stays a plain item.
 """
+# area: core
 from __future__ import annotations
 
 import json

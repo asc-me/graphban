@@ -22,6 +22,7 @@ does not mean same space: neighbours computed under the old model are meaningles
 one, and search would quietly return them. Re-indexing is a separate, deliberate action
 (GRPH-536), never a side effect of saving a form.
 """
+# area: knowledge
 from __future__ import annotations
 
 import logging

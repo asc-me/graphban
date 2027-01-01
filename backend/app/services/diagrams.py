@@ -47,6 +47,7 @@ freeform sketch, a block with no tag or a tag nobody knows (both Freeform), and 
 does not fit the drawing. Only a system spec is gated by this; a PRD body, an item or a
 reference document holds any diagram, tagged or not.
 """
+# area: core
 from __future__ import annotations
 
 import re
