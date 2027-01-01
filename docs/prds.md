@@ -45,6 +45,20 @@ is the editor below. Read shows the rendered text in one column.
 
 ## PRD editor (`/prds/:id`, Edit)
 
+- **Scroll together** (`useScrollTogether.ts`): with the Preview tab open, scrolling the
+  source brings the same section into view in the preview, and the reverse. Headings are
+  matched by order, not text; a `#` line inside a code fence or comment is not a heading; with
+  a different number on each side the unmatched ones move nothing. Heading positions in the
+  wrapped textarea are measured on a hidden copy with the same width and font, again when the
+  text or width changes (not per scroll); the scroll our own code causes is ignored. The
+  "Scroll together" switch beside the tabs is on at the start and remembered in the browser
+  (`gb.prd.scrollTogether`). On a phone, one pane shows at a time: the switch is hidden and
+  nothing follows.
+- **Assist menu:** Expand, Generate risks and Summarize are one **Assist** menu button (the
+  shared dropdown menu, so arrows and Escape work). The result is added to the text and is
+  not saved; the button names the one running. On a closed PRD it is disabled and says why.
+  Grill stays a button of its own.
+
 **`approved` is reached, never set.** It is earned by finishing the grill; a PATCH that
 tries to set it directly is refused (`services/prds.py` — "approved is reached by
 finishing the grill, not set directly"). `closed` is reached by closing the PRD out.
