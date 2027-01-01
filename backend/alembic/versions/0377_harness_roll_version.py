@@ -7,15 +7,15 @@ Harness page does not mix the old E1 meaning (failures only, ~0%) with the new
 one (every finished attempt). Reversible.
 
 Revision ID: 0376
-Revises: 0375
+Revises: 0376
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0376"
-down_revision: Union[str, None] = "0375"
+revision: str = "0377"
+down_revision: Union[str, None] = "0376"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
