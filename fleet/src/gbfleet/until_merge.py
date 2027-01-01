@@ -3860,7 +3860,7 @@ def _merge_recorded(row: dict) -> bool:
 _FORGE_NOTE = re.compile(
     r"^forge: pull request #(\d+) (?:merged|closed without merging) on GitHub at \S+")
 _PR_URL_REF = re.compile(
-    r"https?://(\S+?)/(?:-/)?(?:pull|pull-requests|merge_requests)/(\d+)", re.IGNORECASE)
+    r"https?://(\S+?)/(?:-/)?(?:pull|pull-request[s]|merge_request[s])/(\d+)", re.IGNORECASE)
 
 
 def _pr_url_ref(url: str) -> tuple[str, str] | None:
