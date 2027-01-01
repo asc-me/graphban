@@ -198,6 +198,10 @@ class Project(Base):
     # never checked, or the check failed: unknown, and unknown is treated as private.
     repo_public: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     repo_public_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Per-repository answers: `{repo: {public: bool|None, checked_at: iso}}` (GRPH-3716). A
+    # public pull request is decided from the repository in its own URL, not from `repo_url`
+    # alone. Missing or stale is unknown. Written by `services/repo_visibility`.
+    repo_visibility: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}", nullable=False)
     # Every repository this project owns, normalized, `repo_url` first (GRPH-2689). A checkout
     # whose remote is ANY of them resolves to this project. Written only through
     # services/projects.set_repos / set_repo_url, which keep `repo_url == repos[0]`. [] = never set.

@@ -50,8 +50,12 @@ The public and embedded replies show the counts and the release names. They send
 `pull_requests: []` unless the server knows the repository is public, so task titles do not
 leave the server. An empty list is counts only: the card is not presented as something to
 open. When the repository is known public, a task with `severity: security` stays off that
-list until a recorded release contains it. Visibility is `projects.repo_public`, GitHub's own answer to an unauthenticated
-`GET /repos/{owner}/{name}` (`services/repo_visibility`), recorded with `repo_public_checked_at`
-and read again after six hours, so a repository that turns private stops showing links. A
-private repository, one never checked, a failed check and a non-GitHub host all leave it
-unknown, and unknown sends an empty list.
+list until a recorded release contains it. Each pull request is decided from the repository
+in its own URL. Visibility is recorded per repository in `projects.repo_visibility` (and
+`projects.repo_public` for the primary), GitHub's own answer to an unauthenticated
+`GET /repos/{owner}/{name}` (`services/repo_visibility`), read again after six hours by a
+background pass, so a repository that turns private stops showing links. The public GET
+only reads that record and does not write. A private repository, one never checked, a
+failed check, a stale answer, a missing pull request URL and a non-GitHub host all leave
+it unknown, and unknown sends nothing for that pull request, title included. Changing the
+project's repositories drops answers for repositories it no longer owns.

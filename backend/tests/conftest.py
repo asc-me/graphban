@@ -55,6 +55,10 @@ os.environ["PROPOSAL_POLL_SECONDS"] = "0"
 # on a fake clock and a fake GitHub. A timer that reached api.github.com mid-test — or
 # wrote an attestation onto a fixture item — would be a flake.
 os.environ["CI_PULL_SECONDS"] = "0"
+# The repository-visibility refresh is OFF for the suite (GRPH-3716). Its tests drive
+# `repo_visibility.refresh` / `refresh_due` directly. A timer that reached api.github.com
+# mid-test would be a flake.
+os.environ["REPO_VISIBILITY_SECONDS"] = "0"
 # The registration sender is OFF for the suite (GRPH-2108). Its tests drive
 # `registration.send_due` with a fake intake. A live tick would post every fixture account
 # to feedback.asc-me.dev.
