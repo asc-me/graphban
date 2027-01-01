@@ -49,6 +49,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 WINDOWS = os.name == "nt"
@@ -625,27 +626,145 @@ def pid_is_zombie(pid: int) -> bool:
     return pid_zombie_status(pid) is True
 
 
+@dataclass(frozen=True)
+class CommandLookup:
+    """The answer to a command-line lookup, and why it failed when it did.
+
+    A bare None cannot tell a caller whether a lookup timed out, could not start,
+    exited non-zero, or ran and answered empty (GRPH-3724). The takeover refusal
+    has to name which happened, so the reason is kept rather than collapsed into
+    "could not read".
+    """
+
+    command: str | None
+    #: One entry per failed ask, e.g. "powershell timed out" or "wmic answered
+    #: empty". Empty when the lookup returned a command or was never asked.
+    failures: tuple[str, ...] = ()
+
+    def failure_summary(self) -> str:
+        return "; ".join(self.failures)
+
+
+def lookup_process_command(pid: int) -> CommandLookup:
+    """The command line of `pid`, or why it could not be read.
+
+    A command of None is not "this is not gbfleet". A caller that would stop the
+    process has to treat "I could not look" as a reason not to, because a
+    recycled pid is alive too and killing it on a hunch is how a lock reclaim
+    destroys an unrelated process.
+    """
+    if pid <= 0:
+        return CommandLookup(None)
+    if WINDOWS:
+        return _windows_command_lookup(pid)
+    listed = _proc_tool(["ps", "-ww", "-o", "command=", "-p", str(pid)])
+    if listed is None:
+        return CommandLookup(None)
+    text = listed.stdout.strip()
+    return CommandLookup(text or None)
+
+
 def process_command(pid: int) -> str | None:
     """The command line of `pid`, or None when it cannot be read.
 
-    None is not "this is not gbfleet". A caller that would stop the process
-    has to treat "I could not look" as a reason not to, because a recycled pid
-    is alive too and killing it on a hunch is how a lock reclaim destroys an
-    unrelated process.
+    The short form of `lookup_process_command` for callers that do not report
+    why the lookup failed. None still means "could not look", never "not gbfleet".
     """
-    if pid <= 0:
-        return None
-    if WINDOWS:
-        return _windows_process_command(pid)
-    listed = _proc_tool(["ps", "-ww", "-o", "command=", "-p", str(pid)])
-    if listed is None:
-        return None
-    text = listed.stdout.strip()
-    return text or None
+    return lookup_process_command(pid).command
 
 
-def _windows_process_command(pid: int) -> str | None:
-    """`process_command` on Windows: CIM through PowerShell, then `wmic`.
+#: What Windows's native query returned for `process_command`. The PROCESSINFOCLASS
+#: value ProcessCommandLineInformation (60) is documented in the Windows WDK/SDK
+#: headers and has been available since Windows 8.1; `NtQueryInformationProcess`
+#: fills a caller buffer with a UNICODE_STRING followed by its command-line text.
+if WINDOWS:  # pragma: no cover - exercised on the box, not on the CI host
+    class _UNICODE_STRING(ctypes.Structure):
+        _fields_ = [
+            ("Length", ctypes.c_ushort),
+            ("MaximumLength", ctypes.c_ushort),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _ProcessCommandLineInformation = 60
+    _STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+    _STATUS_BUFFER_TOO_SMALL = 0xC0000023
+    _NATIVE_LOOKUP_MAX_BYTES = 1 << 20  # a Windows command line is at most 32K chars
+
+    def _windows_native_command_line(pid: int) -> tuple[str | None, str | None]:
+        """Ask the kernel for the command line, without starting PowerShell.
+
+        Returns `(command, failure)`. `(None, None)` means the native query is
+        not available on this host, so the caller can fall back without recording
+        a failure it did not have.
+        """
+        try:
+            ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        except OSError as exc:
+            return None, f"native lookup could not start ({exc})"
+        query = ntdll.NtQueryInformationProcess
+        query.argtypes = [
+            wintypes.HANDLE, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        query.restype = ctypes.c_int32
+        _KERNEL32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        _KERNEL32.OpenProcess.restype = wintypes.HANDLE
+        _KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _KERNEL32.CloseHandle.restype = wintypes.BOOL
+
+        handle = _KERNEL32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None, f"native lookup could not open process (winerror {ctypes.get_last_error()})"
+        try:
+            required = ctypes.c_ulong(0)
+            status = query(handle, _ProcessCommandLineInformation, None, 0, ctypes.byref(required))
+            size = required.value or 4096
+            for _ in range(3):
+                if size > _NATIVE_LOOKUP_MAX_BYTES:
+                    size = _NATIVE_LOOKUP_MAX_BYTES
+                buffer = ctypes.create_string_buffer(size)
+                status = query(
+                    handle, _ProcessCommandLineInformation, buffer, size,
+                    ctypes.byref(required),
+                )
+                if (status & 0xFFFFFFFF) not in (
+                    _STATUS_INFO_LENGTH_MISMATCH, _STATUS_BUFFER_TOO_SMALL,
+                ):
+                    break
+                if required.value <= size:
+                    break
+                size = required.value
+            if status != 0:
+                return None, f"native lookup exited non-zero (status 0x{status & 0xFFFFFFFF:08x})"
+            header = ctypes.cast(buffer, ctypes.POINTER(_UNICODE_STRING)).contents
+            if not header.Length or not header.Buffer:
+                return None, "native lookup answered empty"
+            address = header.Buffer or (ctypes.addressof(buffer) + ctypes.sizeof(_UNICODE_STRING))
+            text = ctypes.wstring_at(address, header.Length // 2)
+            if not text:
+                return None, "native lookup answered empty"
+            return text, None
+        finally:
+            _KERNEL32.CloseHandle(handle)
+
+else:
+    def _windows_native_command_line(pid: int) -> tuple[str | None, str | None]:
+        """Unavailable off Windows; tests that patch WINDOWS fall through to the CLI path."""
+        return None, None
+
+
+def _windows_command_lookup(pid: int) -> CommandLookup:
+    """`lookup_process_command` on Windows: native query, then CIM and `wmic`.
+
+    The native kernel query is tried first so a live holder's command line does
+    not depend on starting a cold PowerShell within its timeout on a loaded
+    runner (GRPH-3724). PowerShell and `wmic` remain as the fallback for a host
+    where the native query fails or is unavailable.
+
+    Every failed ask keeps its reason — timed out, could not start, exited
+    non-zero, or answered empty — so the takeover refusal can say which happened
+    instead of collapsing them all into "could not read" (GRPH-3724).
 
     `wmic` alone was the first version, and it is gone from current Windows
     (removed from Windows 11 24H2 and the GitHub `windows-latest` image), so the
@@ -654,11 +773,18 @@ def _windows_process_command(pid: int) -> str | None:
     `Get-CimInstance` is the same data from a cmdlet every supported Windows
     ships. `wmic` stays as the fallback for a host where PowerShell is blocked.
     """
+    failures: list[str] = []
+    native, native_failure = _windows_native_command_line(pid)
+    if native:
+        return CommandLookup(native)
+    if native_failure:
+        failures.append(native_failure)
+
     attempts = (
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-         f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"],
-        ["wmic", "process", "where", f"ProcessId={pid}", "get", "CommandLine",
-         "/value"],
+        ("powershell", ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"]),
+        ("wmic", ["wmic", "process", "where", f"ProcessId={pid}", "get", "CommandLine",
+                  "/value"]),
     )
     # One empty answer is not "this process has no command line" (GRPH-2180).
     # The CIM query fails transiently on a loaded host (a WMI provider error
@@ -670,21 +796,28 @@ def _windows_process_command(pid: int) -> str | None:
     for round_no in range(WINDOWS_COMMAND_LOOKUP_ROUNDS):
         if round_no:
             time.sleep(WINDOWS_COMMAND_LOOKUP_PAUSE)
-        for argv in attempts:
+        for tool, argv in attempts:
             try:
                 listed = subprocess.run(
                     argv, capture_output=True, text=True, check=False, timeout=30,
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except subprocess.TimeoutExpired:
+                failures.append(f"{tool} timed out")
+                continue
+            except OSError:
+                failures.append(f"{tool} could not start")
                 continue
             if listed.returncode != 0:
+                failures.append(f"{tool} exited non-zero ({listed.returncode})")
                 continue
             text = (listed.stdout or "").strip()
-            if argv[0] == "wmic":
+            if tool == "wmic":
                 text = _wmic_value(text, "CommandLine")
-            if text:
-                return text
-    return None
+            if not text:
+                failures.append(f"{tool} answered empty")
+                continue
+            return CommandLookup(text, tuple(failures))
+    return CommandLookup(None, tuple(failures))
 
 
 def _wmic_value(text: str, key: str) -> str:
