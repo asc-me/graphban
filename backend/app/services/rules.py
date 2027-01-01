@@ -677,10 +677,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "passed on (GRPH-3111).",
          "enforced", _src("app/services/rulings.py", "AcceptNeedsPerson"), "code",
          risk="standard"),
-    Rule("ruling.accept_current_version", "build", "Accept is checked against the question as it is now",
-         "When the question or its options changed after the page loaded, Accept is refused and "
-         "the page shows the new version; the check is made when Accept is pressed, in the "
-         "transaction that records the answer.",
+    Rule("ruling.accept_current_version", "build", "An answer is checked against the question as it is now",
+         "When the question or its options changed after the page loaded, an answer that names "
+         "the version it was read on (Accept, an option or written text) is refused and the "
+         "page shows the new version; the check is made in the transaction that records the "
+         "answer. An answer that names no version is not checked.",
          "enforced", _src("app/services/rulings.py", "QuestionChanged"), "code",
          risk="standard"),
     Rule("ruling.says_same_needed", "build", "An answer-first answer says whether it matches",
