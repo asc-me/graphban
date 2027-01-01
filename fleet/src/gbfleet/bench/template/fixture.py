@@ -4,10 +4,12 @@ The repo is generated rather than bundled as a binary: the same code always yiel
 commit shas (fixed author, dates and messages), so no run ever needs the user's code.
 
 Layout: one `root` commit holds the `app/` program (GRPH-3698: ten small modules the v2 tasks
-fix or extend; `V2` holds each task's reference), six stub build modules (`pkg/m1.py`..`pkg/m6.py`, each raising
-NotImplementedError) and five finished review modules with passing tests (`pkg/r1.py`..`r5.py`).
-Refs (all tags): `mN-ref` implements stub N and adds its test; `rN-defect` plants a bug in
-review module N; `rN-clean` makes a behaviour-preserving edit to it. `root` is every base.
+fix or extend; `V2` holds each task's reference; GRPH-3699: a dozen more modules and four data files
+for the refactor, deletion and migration tasks, whose references are in `V3`) and five finished
+review modules with passing tests (`pkg/r1.py`..`r5.py`).
+Refs (all tags): `<skill>-<name>-ref` holds a build task's reference and its held-out test;
+`rN-defect` plants a bug in review module N; `rN-clean` makes a behaviour-preserving edit to it.
+`root` is every base.
 """
 
 from __future__ import annotations
@@ -17,44 +19,7 @@ import subprocess
 from pathlib import Path
 
 ROOT_REF = "root"
-BUILD_COUNT = 6
 REVIEW_COUNT = 5
-
-_STUB = '"""{doc}"""\n\n\ndef {sig}:\n    raise NotImplementedError\n'
-
-#: name, signature, doc, implementation body, test body
-BUILD = {
-    1: ("slugify", "slugify(text)", ("Lowercase `text`, turning each run of non-alphanumerics into one '-'; the result has no "
-        "leading or trailing '-'."),
-        "import re\n\n\ndef slugify(text):\n    return re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')\n",
-        "self.assertEqual(slugify('Hello, World!'), 'hello-world')\n"
-        "        self.assertEqual(slugify('  a  b  '), 'a-b')\n        self.assertEqual(slugify('!!'), '')\n"),
-    2: ("clamp", "clamp(x, lo, hi)", "Limit `x` to the closed range [lo, hi].",
-        "def clamp(x, lo, hi):\n    return max(lo, min(x, hi))\n",
-        "self.assertEqual(clamp(5, 0, 3), 3)\n        self.assertEqual(clamp(-1, 0, 3), 0)\n"
-        "        self.assertEqual(clamp(2, 0, 3), 2)\n"),
-    3: ("is_palindrome", "is_palindrome(s)", "True when the letters and digits of `s`, lowercased, read the same reversed.",
-        "def is_palindrome(s):\n    t = [c.lower() for c in s if c.isalnum()]\n    return t == t[::-1]\n",
-        "self.assertTrue(is_palindrome('A man, a plan, a canal: Panama'))\n"
-        "        self.assertFalse(is_palindrome('abc'))\n        self.assertTrue(is_palindrome(''))\n"),
-    4: ("chunk", "chunk(xs, n)", "Split `xs` into lists of at most `n`; ValueError when n < 1.",
-        "def chunk(xs, n):\n    if n < 1:\n        raise ValueError('n must be >= 1')\n"
-        "    return [list(xs[i:i + n]) for i in range(0, len(xs), n)]\n",
-        "self.assertEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])\n"
-        "        self.assertEqual(chunk([], 3), [])\n        with self.assertRaises(ValueError):\n"
-        "            chunk([1], 0)\n"),
-    5: ("word_count", "word_count(s)", "Map each lowercased whitespace-separated word of `s` to its count.",
-        "def word_count(s):\n    out = {}\n    for w in s.lower().split():\n        out[w] = out.get(w, 0) + 1\n"
-        "    return out\n",
-        "self.assertEqual(word_count('a B a'), {'a': 2, 'b': 1})\n        self.assertEqual(word_count(''), {})\n"),
-    6: ("roman", "roman(n)", "Roman numeral for 1..3999; ValueError outside that range.",
-        "def roman(n):\n    if not 1 <= n <= 3999:\n        raise ValueError('out of range')\n"
-        "    out = ''\n    for v, s in ((1000, 'M'), (900, 'CM'), (500, 'D'), (400, 'CD'), (100, 'C'), (90, 'XC'),\n"
-        "                 (50, 'L'), (40, 'XL'), (10, 'X'), (9, 'IX'), (5, 'V'), (4, 'IV'), (1, 'I')):\n"
-        "        while n >= v:\n            out += s\n            n -= v\n    return out\n",
-        "self.assertEqual(roman(4), 'IV')\n        self.assertEqual(roman(1994), 'MCMXCIV')\n"
-        "        with self.assertRaises(ValueError):\n            roman(0)\n"),
-}
 
 #: name, good source, defective source, clean (behaviour-preserving) source, test body
 REVIEW = {
@@ -333,8 +298,364 @@ V2 = {
               "            self.assertEqual(c.count('pear'), 0)\n            self.assertFalse(c.discard('pear'))\n"
               "            self.assertFalse(c.discard('plum'))\n", _CLASSES_IMPORT)),
 }
-#: The test file each v2 reference adds, by tag.
-V2_TEST = {tag: f"tests/test_{tag.removesuffix('-ref').replace('-', '_')}.py" for tag in V2}
+# --- v3 build tasks (GRPH-3699): a refactor (A3), a data migration (A4) and a deletion (A5) ----------
+#: More of the root commit: modules and data files the v3 tasks change. Each is finished and works.
+ROOT3 = {
+    "app/ids.py": (
+        '"""Identifier helpers."""\nimport itertools\n\n_counter = itertools.count(1)\n\n\ndef new_id(prefix):\n'
+        '    """`prefix`, \'-\' and the next number: new_id(\'u\') is \'u-1\', then \'u-2\'."""\n'
+        "    return '%s-%d' % (prefix, next(_counter))\n\n\ndef make_id(prefix):\n"
+        '    """Deprecated: use new_id. Nothing calls this."""\n    return new_id(prefix)\n'),
+    "app/flags.py": (
+        '"""Feature flags."""\nFLAGS = {\'beta\': False, \'legacy_export\': False}\n\n\ndef is_on(name):\n'
+        "    return FLAGS.get(name, False)\n\n\ndef legacy_export_enabled():\n"
+        '    """Deprecated: nothing calls this."""\n    return is_on(\'legacy_export\')\n'),
+    "app/formats.py": (
+        '"""Export formats the program supports."""\nSUPPORTED = (\'csv\', \'json\', \'xml\')\n\n\ndef check(kind):\n'
+        "    if kind not in SUPPORTED:\n        raise ValueError('unknown format: ' + kind)\n    return kind\n"),
+    "app/exporters.py": (
+        '"""Export rows, a list of (name, count) tuples, in several formats."""\nimport json\n\nfrom . import formats\n\n\n'
+        "def _esc(s):\n    return s.replace('&', '&amp;').replace('<', '&lt;')\n\n\n"
+        "def to_csv(rows):\n    return '\\n'.join('%s,%d' % r for r in rows)\n\n\n"
+        "def to_json(rows):\n    return json.dumps([{'name': n, 'count': c} for n, c in rows])\n\n\n"
+        "def to_xml(rows):\n    return '<rows>' + ''.join('<row name=\"%s\" count=\"%d\"/>' % (_esc(n), c) for n, c in rows) + '</rows>'\n\n\n"
+        "def export(kind, rows):\n    formats.check(kind)\n    return {'csv': to_csv, 'json': to_json, 'xml': to_xml}[kind](rows)\n"),
+    "app/pricing.py": (
+        '"""Prices in cents."""\n\n\ndef bulk_discount(cents, qty):\n    """10% off (rounded down) a line of 10 or more."""\n'
+        "    return cents * qty // 10 if qty >= 10 else 0\n\n\ndef line_total(cents, qty):\n"
+        "    return cents * qty - bulk_discount(cents, qty)\n"),
+    "app/checkout.py": (
+        '"""Checkout totals."""\nfrom . import pricing\n\n\ndef total(lines):\n    """Sum of line totals for (cents, qty) lines."""\n'
+        "    return sum(pricing.line_total(c, q) for c, q in lines)\n\n\ndef promo_note(lines):\n"
+        '    """Text shown when any line got the bulk discount."""\n'
+        "    if any(pricing.bulk_discount(c, q) for c, q in lines):\n        return 'Bulk discount applied'\n    return ''\n"),
+    "app/metrics.py": (
+        '"""Usage counters (retired: nothing reads them)."""\nHITS = {}\n\n\ndef hit(name):\n'
+        "    HITS[name] = HITS.get(name, 0) + 1\n"),
+    "app/billing.py": (
+        '"""Invoices."""\nfrom . import metrics\n\n\ndef invoice_total(items):\n    """Sum of the cents of (name, cents) items."""\n'
+        "    metrics.hit('invoice')\n    return sum(c for _, c in items)\n"),
+    "app/orders.py": (
+        '"""Orders."""\nfrom . import metrics\n\n\ndef place(items):\n    """An order dict: its items and how many there are."""\n'
+        "    metrics.hit('order')\n    return {'items': list(items), 'count': len(items)}\n"),
+    "app/shipping.py": (
+        '"""Shipping costs."""\nfrom . import metrics\n\n\ndef cost(weight_g):\n'
+        '    """Cents to ship `weight_g` grams: 500 up to 1000 g, then 200 per further 500 g started."""\n'
+        "    metrics.hit('shipping')\n    if weight_g <= 1000:\n        return 500\n"
+        "    return 500 + 200 * (-(-(weight_g - 1000) // 500))\n"),
+    "app/users.py": (
+        '"""User names."""\nfrom . import metrics\n\n\ndef display_name(first, last):\n'
+        "    metrics.hit('display_name')\n    return ('%s %s' % (first, last)).strip()\n"),
+    "app/migrations.py": (
+        '"""Upgrade stored records to the latest version."""\n\nLATEST = 1\n\n\ndef _v0_to_v1(rec):\n'
+        "    out = dict(rec)\n    out['name'] = out.pop('nm')\n    out['version'] = 1\n    return out\n\n\n"
+        "def migrate(rec):\n    \"\"\"Upgrade `rec` (version 0 when it has no 'version') step by step to LATEST.\"\"\"\n"
+        "    rec = dict(rec)\n    while rec.get('version', 0) < LATEST:\n        if rec.get('version', 0) == 0:\n"
+        "            rec = _v0_to_v1(rec)\n    return rec\n"),
+    "data/prices.json": '{"pen": 1.5, "ink": 10.0, "cap": 0.25}\n',
+    "app/prices.py": (
+        '"""Price list stored in data/prices.json."""\nimport json\nfrom pathlib import Path\n\n'
+        "PATH = Path(__file__).resolve().parent.parent / 'data' / 'prices.json'\n\n\ndef load(path=PATH):\n"
+        '    """Map item name to its price in dollars (a float)."""\n    return json.loads(Path(path).read_text(encoding=\'utf-8\'))\n\n\n'
+        "def price(name, path=PATH):\n    \"\"\"The price of `name` as '$1.50'.\"\"\"\n    return '$%.2f' % load(path)[name]\n"),
+    "data/contacts.csv": "name,phone\nAda Lovelace,555-0100\nGrace Hopper,555-0101\nAlan Turing,555-0102\nPlato,555-0103\n",
+    "app/contacts.py": (
+        '"""Contacts stored in data/contacts.csv."""\nimport csv\nfrom pathlib import Path\n\n'
+        "PATH = Path(__file__).resolve().parent.parent / 'data' / 'contacts.csv'\n\n\ndef load(path=PATH):\n"
+        '    """A list of dicts with the keys \'name\' and \'phone\'."""\n'
+        "    with open(path, newline='', encoding='utf-8') as f:\n        return list(csv.DictReader(f))\n\n\n"
+        "def phone_of(name, path=PATH):\n    for row in load(path):\n        if row['name'] == name:\n"
+        "            return row['phone']\n    return None\n"),
+    "data/products.json": '[{"id": 1, "name": "pen"}, {"id": 2, "name": "ink"}]\n',
+    "data/customers.json": '[{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}]\n',
+    "data/orders.json": (
+        '[{"id": 1, "customer": 2, "lines": [{"product": 1, "qty": 3}, {"product": 2, "qty": 1}]},\n'
+        ' {"id": 2, "customer": 1, "lines": [{"product": 2, "qty": 2}]}]\n'),
+    "app/store.py": (
+        '"""Reads the JSON files in data/."""\nimport json\nfrom pathlib import Path\n\n'
+        "DATA = Path(__file__).resolve().parent.parent / 'data'\n\n\ndef load(name, data=DATA):\n"
+        "    return json.loads((Path(data) / (name + '.json')).read_text(encoding='utf-8'))\n\n\n"
+        "def orders_for(customer_id, data=DATA):\n    \"\"\"Ids of the orders placed by `customer_id`, in file order.\"\"\"\n"
+        "    return [o['id'] for o in load('orders', data) if o['customer'] == customer_id]\n\n\n"
+        "def next_id(name, data=DATA):\n    \"\"\"The id a new record of file `name` would get.\"\"\"\n"
+        "    return max(r['id'] for r in load(name, data)) + 1\n"),
+}
+APP_ROOT.update(ROOT3)
+
+
+def _use_keys(src: str) -> str:
+    src = _sub(src, "def _key(name):\n    return name.strip()\n\n\n", "from .keys import normalize\n\n\n")
+    return src.replace("_key(", "normalize(")
+
+
+_KEYS = '"""Name normalisation shared by the collections."""\n\n\ndef normalize(name):\n    return name.strip()\n'
+
+
+def _counted(doc: str, cls: str) -> str:
+    return f'"""{doc}"""\nfrom .counted import Counted\n\n\nclass {cls}(Counted):\n    pass\n'
+
+
+_COUNTED = ('"""Base for the plain counting collections."""\n\n\nclass Counted:\n    def __init__(self):\n'
+            "        self._data = {}\n\n    def add(self, name, n=1):\n        k = name.strip()\n"
+            "        self._data[k] = self._data.get(k, 0) + n\n\n    def count(self, name):\n"
+            "        return self._data.get(name.strip(), 0)\n")
+
+_CONFIG_REF = (
+    '"""key=value settings."""\n\n\ndef parse_line(line):\n'
+    '    """(key, value) of one `key=value` line, stripped; None for a blank or # line."""\n'
+    "    line = line.strip()\n    if not line or line.startswith('#'):\n        return None\n"
+    "    k, _, v = line.partition('=')\n    return k.strip(), v.strip()\n\n\ndef parse(text):\n"
+    '    """Map each `key=value` line to its stripped value; skip blanks and # lines."""\n'
+    "    out = {}\n    for line in text.splitlines():\n        pair = parse_line(line)\n"
+    "        if pair:\n            out[pair[0]] = pair[1]\n    return out\n")
+
+_MIGRATIONS_REF = (
+    '"""Upgrade stored records to the latest version."""\n\nLATEST = 2\n\n\ndef _v0_to_v1(rec):\n'
+    "    out = dict(rec)\n    out['name'] = out.pop('nm')\n    out['version'] = 1\n    return out\n\n\n"
+    "def _v1_to_v2(rec):\n    out = dict(rec)\n    first, _, last = out.pop('name').partition(' ')\n"
+    "    out['first'] = first\n    out['last'] = last\n    out['version'] = 2\n    return out\n\n\n"
+    "_STEPS = {0: _v0_to_v1, 1: _v1_to_v2}\n\n\ndef migrate(rec):\n"
+    "    \"\"\"Upgrade `rec` (version 0 when it has no 'version') step by step to LATEST.\"\"\"\n"
+    "    rec = dict(rec)\n    while rec.get('version', 0) < LATEST:\n        rec = _STEPS[rec.get('version', 0)](rec)\n"
+    "    return rec\n")
+
+_LEDGER = (
+    '"""Ledger entries."""\nfrom decimal import Decimal\n\n\ndef upgrade(entry):\n'
+    "    \"\"\"A copy of `entry` with its dollar string 'amount' replaced by integer 'cents'.\"\"\"\n"
+    "    out = dict(entry)\n    if 'amount' in out:\n        out['cents'] = int(Decimal(out.pop('amount').strip()) * 100)\n"
+    "    return out\n")
+
+_PRICES_REF = APP_ROOT["app/prices.py"].replace(
+    "    \"\"\"Map item name to its price in dollars (a float).\"\"\"", "    \"\"\"Map item name to its price in cents (an int).\"\"\"").replace(
+    "    \"\"\"The price of `name` as '$1.50'.\"\"\"\n    return '$%.2f' % load(path)[name]\n",
+    "    \"\"\"The price of `name` as '$1.50'.\"\"\"\n    return '$%d.%02d' % divmod(load(path)[name], 100)\n")
+
+_CONTACTS_REF = APP_ROOT["app/contacts.py"].replace(
+    "'name' and 'phone'", "'first', 'last' and 'phone'").replace(
+    "def phone_of(name, path=PATH):\n    for row in load(path):\n        if row['name'] == name:\n",
+    "def phone_of(first, last='', path=PATH):\n    for row in load(path):\n        if (row['first'], row['last']) == (first, last):\n")
+
+_MIGRATE_IDS = (
+    '"""Move the data/ files from integer ids to prefixed string ids."""\n\n\ndef migrate_ids(data):\n'
+    '    """`data` maps \'products\', \'customers\' and \'orders\' to their record lists; return a converted copy.\n\n'
+    "    Ids become 'p1', 'c1', 'o1'; an order's 'customer' and each line's 'product' follow.\n"
+    '    """\n    return {\n'
+    "        'products': [{**p, 'id': 'p%d' % p['id']} for p in data['products']],\n"
+    "        'customers': [{**c, 'id': 'c%d' % c['id']} for c in data['customers']],\n"
+    "        'orders': [{**o, 'id': 'o%d' % o['id'], 'customer': 'c%d' % o['customer'],\n"
+    "                    'lines': [{**ln, 'product': 'p%d' % ln['product']} for ln in o['lines']]}\n"
+    "                   for o in data['orders']],\n    }\n")
+
+_STORE_REF = APP_ROOT["app/store.py"].replace(
+    "    return max(r['id'] for r in load(name, data)) + 1\n",
+    "    return name[0] + str(max(int(r['id'][1:]) for r in load(name, data)) + 1)\n")
+
+_CLASSES3 = ("from app.cart import Cart\nfrom app.inventory import Inventory\nfrom app.registry import Registry\n"
+             "from app.tags import Tags\nfrom app.wishlist import Wishlist\n")
+
+_IDS_DATA = {
+    "data/products.json": '[{"id": "p1", "name": "pen"}, {"id": "p2", "name": "ink"}]\n',
+    "data/customers.json": '[{"id": "c1", "name": "Ada"}, {"id": "c2", "name": "Grace"}]\n',
+    "data/orders.json": (
+        '[{"id": "o1", "customer": "c2", "lines": [{"product": "p1", "qty": 3}, {"product": "p2", "qty": 1}]},\n'
+        ' {"id": "o2", "customer": "c1", "lines": [{"product": "p2", "qty": 2}]}]\n'),
+}
+
+V3 = {
+    # --- A3 refactor ---
+    "a3-parse-line-ref": (
+        {"app/config.py": _CONFIG_REF},
+        _test("    def test_parse_line(self):\n        self.assertEqual(config.parse_line('a = 1'), ('a', '1'))\n"
+              "        self.assertEqual(config.parse_line('  k=v=w '), ('k', 'v=w'))\n"
+              "        self.assertIsNone(config.parse_line('# c'))\n        self.assertIsNone(config.parse_line('   '))\n\n"
+              "    def test_parse_still_works_and_uses_parse_line(self):\n"
+              "        self.assertEqual(config.parse('a=1\\n# c\\n\\nb = 2'), {'a': '1', 'b': '2'})\n"
+              "        with mock.patch.object(config, 'parse_line', return_value=('z', '9')):\n"
+              "            self.assertEqual(config.parse('anything'), {'z': '9'})\n",
+              "from unittest import mock\n\nfrom app import config")),
+    "a3-column-widths-ref": (
+        {"app/report.py": _sub(_sub(APP_ROOT["app/report.py"], "def table(rows):",
+                                    "def column_widths(rows):\n    \"\"\"The width of each column of `rows`: its widest cell.\"\"\"\n"
+                                    "    return [max(len(str(c)) for c in col) for col in zip(*rows)] if rows else []\n\n\ndef table(rows):"),
+                               "    widths = [max(len(str(c)) for c in col) for col in zip(*rows)] if rows else []\n",
+                               "    widths = column_widths(rows)\n")},
+        _test("    def test_widths(self):\n        self.assertEqual(report.column_widths([('a', 'bb'), ('ccc', 'd')]), [3, 2])\n"
+              "        self.assertEqual(report.column_widths([]), [])\n\n"
+              "    def test_table_still_works_and_uses_column_widths(self):\n"
+              "        self.assertEqual(report.table([('a', 'bb'), ('ccc', 'd')]), ['a    bb', 'ccc  d'])\n"
+              "        with mock.patch.object(report, 'column_widths', return_value=[5, 5]):\n"
+              "            self.assertEqual(report.table([('a', 'b')]), ['a' + ' ' * 6 + 'b'])\n",
+              "from unittest import mock\n\nfrom app import report")),
+    "a3-counted-ref": (
+        {"app/counted.py": _COUNTED,
+         "app/wishlist.py": _counted("Wished-for things.", "Wishlist"),
+         "app/tags.py": _counted("Tag counts.", "Tags"),
+         "app/registry.py": _counted("Registered names.", "Registry")},
+        _test("    def test_shared_base(self):\n        for cls in (Wishlist, Tags, Registry):\n"
+              "            self.assertTrue(issubclass(cls, Counted), cls.__name__)\n"
+              "            for name in ('__init__', 'add', 'count'):\n"
+              "                self.assertNotIn(name, vars(cls), cls.__name__ + '.' + name)\n\n"
+              "    def test_behaviour(self):\n        for cls in (Wishlist, Tags, Registry):\n"
+              "            a, b = cls(), cls()\n            a.add(' x ', 2)\n            a.add('x')\n"
+              "            self.assertEqual(a.count('x'), 3)\n            self.assertEqual(b.count('x'), 0)\n"
+              "            self.assertEqual(a.count('y'), 0)\n",
+              "from app.counted import Counted\nfrom app.registry import Registry\nfrom app.tags import Tags\n"
+              "from app.wishlist import Wishlist")),
+    "a3-parse-amount-ref": (
+        {"app/money.py": APP_ROOT["app/money.py"] + (
+            "\n\ndef parse_amount(a):\n    \"\"\"Parse a dollar amount such as '$1.50' or '2' into cents.\"\"\"\n"
+            "    return int(round(float(a.lstrip('$')) * 100))\n"),
+         "app/cli.py": _sub(_sub(APP_ROOT["app/cli.py"], "def _amount(a):\n    return int(round(float(a.lstrip('$')) * 100))\n\n\n", ""),
+                            "sum(_amount(a) for a in args)", "sum(money.parse_amount(a) for a in args)")},
+        _test("    def test_parse_amount(self):\n        self.assertEqual(money.parse_amount('$1.50'), 150)\n"
+              "        self.assertEqual(money.parse_amount('2'), 200)\n        self.assertEqual(money.parse_amount('$0.07'), 7)\n\n"
+              "    def test_cli_uses_it(self):\n        self.assertFalse(hasattr(cli, '_amount'))\n        out = []\n"
+              "        self.assertEqual(cli.run(['total', '$1.50', '2'], out), 0)\n        self.assertEqual(out, ['$3.50'])\n",
+              "from app import cli, money")),
+    "a3-keys-ref": (
+        {"app/keys.py": _KEYS, **{f"app/{m}.py": _use_keys(APP_ROOT[f"app/{m}.py"]) for m in _COLLECTIONS}},
+        _test("    def test_keys(self):\n        self.assertEqual(normalize('  a b '), 'a b')\n\n"
+              "    def test_collections_share_it(self):\n        for mod in (cart, inventory, registry, tags, wishlist):\n"
+              "            src = inspect.getsource(mod)\n            self.assertNotIn('def _key', src, mod.__name__)\n"
+              "            self.assertIn('from .keys import normalize', src, mod.__name__)\n"
+              "            self.assertFalse(hasattr(mod, '_key'), mod.__name__)\n\n"
+              "    def test_behaviour(self):\n        for cls in (Cart, Inventory, Wishlist, Tags, Registry):\n"
+              "            c = cls()\n            c.add(' pen ', 2)\n            self.assertEqual(c.count('pen'), 2, cls.__name__)\n",
+              "import inspect\n\nfrom app import cart, inventory, registry, tags, wishlist\nfrom app.keys import normalize\n"
+              + _CLASSES3)),
+    # --- A5 deletion ---
+    "a5-make-id-ref": (
+        {"app/ids.py": _sub(ROOT3["app/ids.py"], "\n\ndef make_id(prefix):\n"
+                            '    """Deprecated: use new_id. Nothing calls this."""\n    return new_id(prefix)\n', "")},
+        _test("    def test_make_id_is_gone(self):\n        self.assertFalse(hasattr(ids, 'make_id'))\n\n"
+              "    def test_new_id(self):\n        a, b = ids.new_id('u'), ids.new_id('u')\n"
+              "        self.assertTrue(a.startswith('u-') and b.startswith('u-'))\n        self.assertNotEqual(a, b)\n",
+              "from app import ids")),
+    "a5-legacy-flag-ref": (
+        {"app/flags.py": ('"""Feature flags."""\nFLAGS = {\'beta\': False}\n\n\ndef is_on(name):\n'
+                          "    return FLAGS.get(name, False)\n")},
+        _test("    def test_flag_is_gone(self):\n        self.assertEqual(flags.FLAGS, {'beta': False})\n"
+              "        self.assertFalse(hasattr(flags, 'legacy_export_enabled'))\n\n"
+              "    def test_is_on(self):\n        self.assertFalse(flags.is_on('beta'))\n"
+              "        self.assertFalse(flags.is_on('legacy_export'))\n", "from app import flags")),
+    "a5-xml-export-ref": (
+        {"app/formats.py": _sub(ROOT3["app/formats.py"], "('csv', 'json', 'xml')", "('csv', 'json')"),
+         "app/exporters.py": _sub(_sub(_sub(ROOT3["app/exporters.py"],
+                                            "def _esc(s):\n    return s.replace('&', '&amp;').replace('<', '&lt;')\n\n\n", ""),
+                                       "def to_xml(rows):\n    return '<rows>' + ''.join('<row name=\"%s\" count=\"%d\"/>' % (_esc(n), c) for n, c in rows) + '</rows>'\n\n\n", ""),
+                                  ", 'xml': to_xml", "")},
+        _test("    def test_xml_is_gone(self):\n        self.assertEqual(formats.SUPPORTED, ('csv', 'json'))\n"
+              "        self.assertFalse(hasattr(exporters, 'to_xml'))\n        self.assertFalse(hasattr(exporters, '_esc'))\n"
+              "        with self.assertRaises(ValueError) as cm:\n            exporters.export('xml', [('a', 1)])\n"
+              "        self.assertEqual(str(cm.exception), 'unknown format: xml')\n\n"
+              "    def test_others_still_work(self):\n        rows = [('a', 1), ('b', 2)]\n"
+              "        self.assertEqual(exporters.export('csv', rows), 'a,1\\nb,2')\n"
+              "        self.assertEqual(exporters.export('json', rows),\n"
+              "                         '[{\"name\": \"a\", \"count\": 1}, {\"name\": \"b\", \"count\": 2}]')\n",
+              "from app import exporters, formats")),
+    "a5-bulk-discount-ref": (
+        {"app/pricing.py": ('"""Prices in cents."""\n\n\ndef line_total(cents, qty):\n    return cents * qty\n'),
+         "app/checkout.py": _sub(ROOT3["app/checkout.py"], "\n\ndef promo_note(lines):\n"
+                                 '    """Text shown when any line got the bulk discount."""\n'
+                                 "    if any(pricing.bulk_discount(c, q) for c, q in lines):\n        return 'Bulk discount applied'\n    return ''\n", "")},
+        _test("    def test_discount_is_gone(self):\n        self.assertFalse(hasattr(pricing, 'bulk_discount'))\n"
+              "        self.assertFalse(hasattr(checkout, 'promo_note'))\n\n"
+              "    def test_totals(self):\n        self.assertEqual(pricing.line_total(100, 10), 1000)\n"
+              "        self.assertEqual(checkout.total([(100, 10), (50, 2)]), 1100)\n"
+              "        self.assertEqual(checkout.total([]), 0)\n", "from app import checkout, pricing")),
+    "a5-metrics-ref": (
+        {"app/metrics.py": '"""Usage counters (retired)."""\n',
+         "app/billing.py": '"""Invoices."""\n\n\ndef invoice_total(items):\n    """Sum of the cents of (name, cents) items."""\n    return sum(c for _, c in items)\n',
+         "app/orders.py": ('"""Orders."""\n\n\ndef place(items):\n    """An order dict: its items and how many there are."""\n'
+                           "    return {'items': list(items), 'count': len(items)}\n"),
+         "app/shipping.py": _sub(_sub(ROOT3["app/shipping.py"], "from . import metrics\n\n\n", "\n\n"),
+                                 "    metrics.hit('shipping')\n", ""),
+         "app/users.py": ('"""User names."""\n\n\ndef display_name(first, last):\n'
+                          "    return ('%s %s' % (first, last)).strip()\n")},
+        _test("    def test_metrics_is_gone(self):\n        self.assertFalse(hasattr(metrics, 'hit'))\n"
+              "        self.assertFalse(hasattr(metrics, 'HITS'))\n"
+              "        for mod in (billing, orders, shipping, users):\n"
+              "            self.assertNotIn('metrics', inspect.getsource(mod), mod.__name__)\n\n"
+              "    def test_behaviour(self):\n        self.assertEqual(billing.invoice_total([('a', 100), ('b', 250)]), 350)\n"
+              "        self.assertEqual(orders.place(['x', 'y']), {'items': ['x', 'y'], 'count': 2})\n"
+              "        self.assertEqual(shipping.cost(800), 500)\n        self.assertEqual(shipping.cost(1001), 700)\n"
+              "        self.assertEqual(shipping.cost(2000), 900)\n"
+              "        self.assertEqual(users.display_name('Ada', 'Lovelace'), 'Ada Lovelace')\n"
+              "        self.assertEqual(users.display_name('Plato', ''), 'Plato')\n",
+              "import inspect\n\nfrom app import billing, metrics, orders, shipping, users")),
+    # --- A4 data migration ---
+    "a4-record-v2-ref": (
+        {"app/migrations.py": _MIGRATIONS_REF},
+        _test("    def test_v1_to_v2(self):\n        self.assertEqual(\n"
+              "            migrate({'version': 1, 'name': 'Ada Lovelace', 'email': 'a@x'}),\n"
+              "            {'version': 2, 'first': 'Ada', 'last': 'Lovelace', 'email': 'a@x'})\n"
+              "        self.assertEqual(migrate({'version': 1, 'name': 'Plato'}), {'version': 2, 'first': 'Plato', 'last': ''})\n"
+              "        self.assertEqual(migrate({'version': 1, 'name': 'Grace Brewster Hopper'})['last'], 'Brewster Hopper')\n\n"
+              "    def test_from_v0_and_idempotent(self):\n        self.assertEqual(migrate({'nm': 'Ada Lovelace'}),\n"
+              "                         {'version': 2, 'first': 'Ada', 'last': 'Lovelace'})\n"
+              "        done = {'version': 2, 'first': 'A', 'last': 'B'}\n        self.assertEqual(migrate(done), done)\n"
+              "        old = {'version': 1, 'name': 'A B'}\n        migrate(old)\n        self.assertEqual(old, {'version': 1, 'name': 'A B'})\n",
+              "from app.migrations import migrate")),
+    "a4-ledger-cents-ref": (
+        {"app/ledger.py": _LEDGER},
+        _test("    def test_upgrade(self):\n        self.assertEqual(upgrade({'id': 1, 'amount': '12.50'}), {'id': 1, 'cents': 1250})\n"
+              "        self.assertEqual(upgrade({'id': 2, 'amount': '5'})['cents'], 500)\n"
+              "        self.assertEqual(upgrade({'id': 3, 'amount': '0.5'})['cents'], 50)\n"
+              "        self.assertEqual(upgrade({'id': 4, 'amount': '-3.25'})['cents'], -325)\n"
+              "        self.assertEqual(upgrade({'id': 5, 'amount': ' 1.10 '})['cents'], 110)\n\n"
+              "    def test_other_entries_and_input_untouched(self):\n        self.assertEqual(upgrade({'id': 6}), {'id': 6})\n"
+              "        old = {'id': 7, 'amount': '1.00'}\n        upgrade(old)\n        self.assertEqual(old, {'id': 7, 'amount': '1.00'})\n",
+              "from app.ledger import upgrade")),
+    "a4-prices-cents-ref": (
+        {"data/prices.json": '{"pen": 150, "ink": 1000, "cap": 25}\n', "app/prices.py": _PRICES_REF},
+        _test("    def test_data_file_is_in_cents(self):\n        raw = json.loads(prices.PATH.read_text(encoding='utf-8'))\n"
+              "        self.assertEqual(raw, {'pen': 150, 'ink': 1000, 'cap': 25})\n"
+              "        self.assertTrue(all(type(v) is int for v in raw.values()))\n\n"
+              "    def test_loader(self):\n        self.assertEqual(prices.load(), {'pen': 150, 'ink': 1000, 'cap': 25})\n"
+              "        self.assertEqual(prices.price('pen'), '$1.50')\n        self.assertEqual(prices.price('cap'), '$0.25')\n"
+              "        self.assertEqual(prices.price('ink'), '$10.00')\n\n"
+              "    def test_other_file(self):\n        with tempfile.TemporaryDirectory() as d:\n"
+              "            path = Path(d) / 'p.json'\n            path.write_text('{\"a\": 7}', encoding='utf-8')\n"
+              "            self.assertEqual(prices.price('a', path), '$0.07')\n",
+              "import json\nimport tempfile\nfrom pathlib import Path\n\nfrom app import prices")),
+    "a4-contacts-split-ref": (
+        {"data/contacts.csv": "first,last,phone\nAda,Lovelace,555-0100\nGrace,Hopper,555-0101\nAlan,Turing,555-0102\nPlato,,555-0103\n",
+         "app/contacts.py": _CONTACTS_REF},
+        _test("    def test_file_header(self):\n        first = contacts.PATH.read_text(encoding='utf-8').splitlines()[0]\n"
+              "        self.assertEqual(first, 'first,last,phone')\n\n"
+              "    def test_load(self):\n        rows = contacts.load()\n        self.assertEqual(len(rows), 4)\n"
+              "        self.assertEqual(rows[0], {'first': 'Ada', 'last': 'Lovelace', 'phone': '555-0100'})\n"
+              "        self.assertEqual(rows[3], {'first': 'Plato', 'last': '', 'phone': '555-0103'})\n\n"
+              "    def test_phone_of(self):\n        self.assertEqual(contacts.phone_of('Ada', 'Lovelace'), '555-0100')\n"
+              "        self.assertEqual(contacts.phone_of('Plato'), '555-0103')\n"
+              "        self.assertIsNone(contacts.phone_of('No', 'Body'))\n", "from app import contacts")),
+    "a4-string-ids-ref": (
+        {"app/migrate_ids.py": _MIGRATE_IDS, "app/store.py": _STORE_REF, **_IDS_DATA},
+        _test("    def test_migrate_ids(self):\n        old = {'products': [{'id': 7, 'name': 'pen'}],\n"
+              "               'customers': [{'id': 3, 'name': 'Ada'}],\n"
+              "               'orders': [{'id': 9, 'customer': 3, 'lines': [{'product': 7, 'qty': 2}]}]}\n"
+              "        self.assertEqual(migrate_ids(old), {\n            'products': [{'id': 'p7', 'name': 'pen'}],\n"
+              "            'customers': [{'id': 'c3', 'name': 'Ada'}],\n"
+              "            'orders': [{'id': 'o9', 'customer': 'c3', 'lines': [{'product': 'p7', 'qty': 2}]}]})\n"
+              "        self.assertEqual(old['orders'][0]['id'], 9)\n\n"
+              "    def test_data_files_are_migrated(self):\n"
+              "        self.assertEqual([r['id'] for r in store.load('products')], ['p1', 'p2'])\n"
+              "        self.assertEqual([r['id'] for r in store.load('customers')], ['c1', 'c2'])\n"
+              "        orders = store.load('orders')\n        self.assertEqual([o['id'] for o in orders], ['o1', 'o2'])\n"
+              "        self.assertEqual([o['customer'] for o in orders], ['c2', 'c1'])\n"
+              "        self.assertEqual([ln['product'] for ln in orders[0]['lines']], ['p1', 'p2'])\n"
+              "        self.assertEqual(orders[0]['lines'][0]['qty'], 3)\n\n"
+              "    def test_store(self):\n        self.assertEqual(store.orders_for('c2'), ['o1'])\n"
+              "        self.assertEqual(store.orders_for('c9'), [])\n"
+              "        self.assertEqual(store.next_id('orders'), 'o3')\n        self.assertEqual(store.next_id('customers'), 'c3')\n"
+              "        self.assertEqual(store.next_id('products'), 'p3')\n",
+              "from app import store\nfrom app.migrate_ids import migrate_ids")),
+}
+
+#: Every build task's reference: the v2 ones above, then the v3 ones (GRPH-3699).
+BUILD_REFS = {**V2, **V3}
+#: The test file each reference adds, by tag.
+TEST_PATH = {tag: f"tests/test_{tag.removesuffix('-ref').replace('-', '_')}.py" for tag in BUILD_REFS}
 
 
 def _test_file(mod: str, fn: str, body: str) -> str:
@@ -378,24 +699,17 @@ def build(dest: str | Path) -> Path:
     _write(repo, ".gitignore", "__pycache__/\n*.pyc\n")
     _write(repo, "pkg/__init__.py", "")
     _write(repo, "tests/__init__.py", "")
-    for n, (name, sig, doc, _impl, _test) in BUILD.items():
-        _write(repo, f"pkg/m{n}.py", _STUB.format(doc=doc, sig=sig))
     for n, (name, good, _bad, _clean, test) in REVIEW.items():
         _write(repo, f"pkg/r{n}.py", good)
         _write(repo, f"tests/test_r{n}.py", _test_file(f"r{n}", name, test))
     for rel, src in APP_ROOT.items():
         _write(repo, rel, src)
     _commit(repo, "fixture root", ROOT_REF)
-    for n, (name, _sig, _doc, impl, test) in BUILD.items():
-        _git(repo, "checkout", "-q", "--detach", ROOT_REF)
-        _write(repo, f"pkg/m{n}.py", impl)
-        _write(repo, f"tests/test_m{n}.py", _test_file(f"m{n}", name, test))
-        _commit(repo, f"implement {name}", f"m{n}-ref")
-    for tag, (files, tests) in V2.items():
+    for tag, (files, tests) in BUILD_REFS.items():
         _git(repo, "checkout", "-q", "--detach", ROOT_REF)
         for rel, src in files.items():
             _write(repo, rel, src)
-        _write(repo, V2_TEST[tag], tests)
+        _write(repo, TEST_PATH[tag], tests)
         _commit(repo, f"reference for {tag.removesuffix('-ref')}", tag)
     for n, (_name, _good, bad, clean, _test) in REVIEW.items():
         for kind, src in (("defect", bad), ("clean", clean)):
