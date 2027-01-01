@@ -635,16 +635,12 @@ def _check_scan(db: Session, project_id: str, category: str) -> dict:
     from app.services import stack as stack_svc
 
     head = stack_svc.project_head_sha(db, project_id) or ""
-    rows = [s for s in scans_svc._current_scans(db, project_id) if s.category == category]
-    if not head or not rows:
-        return _result(STALE, "the scan has never run, or the head is not known")
-    found = scans_svc._findings_by_scan(db, [s.id for s in rows])
-    states = [scans_svc._scan_state(s, found.get(s.id, []), head)["state"] for s in rows]
-    if "has_findings" in states:
+    state = scans_svc.category_state(db, project_id, category, head) if head else None
+    if state == "findings":
         return _result(FAILING, "the scan has findings")
-    if all(s == "clean_at_sha" for s in states):
+    if state == "clean":
         return _result(PASSING)
-    return _result(STALE, "the scan is behind the head, or did not complete")
+    return _result(STALE, "the scan has never run, is behind the head, or did not complete")
 
 
 def rule_checks(db: Session, project_id: str) -> dict:

@@ -367,6 +367,8 @@ setup -> rule_proposals | existing
 slice_pull -> governance | existing
 spec_alignment -> prds | existing
 spec_evidence -> stack | existing
+spec_evidence -> rules | a rule check reads which rules are on and at what level (GRPH-3462)
+spec_evidence -> scans | a scan check reads whether a category is clean at head (GRPH-3462)
 spec_id_claims -> code_sync | existing
 spec_id_claims -> keys | existing
 spec_id_claims -> spec_ids | existing

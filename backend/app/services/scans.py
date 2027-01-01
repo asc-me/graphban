@@ -1813,3 +1813,17 @@ def component_health(db: Session, project_id: str, *, head_sha: str = "") -> dic
         # Explicit: no single health score is fabricated.
         "scored": False,
     }
+
+
+def category_state(db: Session, project_id: str, category: str, head_sha: str) -> str | None:
+    """One word for a scan category at `head_sha` (GRPH-3462): `clean`, `findings`, `stale`
+    (never run, behind head, or did not complete), or None when nothing has scanned it.
+    Reads stored rows only."""
+    rows = [s for s in _current_scans(db, project_id) if s.category == category]
+    if not rows:
+        return None
+    found = _findings_by_scan(db, [s.id for s in rows])
+    states = [_scan_state(s, found.get(s.id, []), head_sha)["state"] for s in rows]
+    if "has_findings" in states:
+        return "findings"
+    return "clean" if all(s == "clean_at_sha" for s in states) else "stale"
