@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -436,21 +436,34 @@ def test_target_moved_is_a_watcher_event_and_a_cli_choice(tmp_path):
     assert calls == [1]
 
 
-def test_target_moved_cycle_runs_the_noticing_pass(monkeypatch, tmp_path):
+@pytest.mark.parametrize("report_fails", [False, True])
+def test_target_moved_cycle_runs_the_noticing_pass(monkeypatch, tmp_path, report_fails):
     monkeypatch.setattr(watcher, "report_target_reads", lambda *a, **kw: {"ok": True})
     seen: list[tuple[Path, str]] = []
 
-    def notice(client, *, repo, directory, project_id="", log=print):
+    class Client:
+        def post_target_report(self, **kw):
+            if report_fails:
+                raise RuntimeError("report unavailable")
+            return kw
+
+    def notice(client, *, repo, directory, project_id="", log=print, on_read):
+        on_read("core", {"repo": REPO, "target_repo": TARGET},
+                upstream_sync.TargetReading(True, NOW.isoformat(), "read"))
         seen.append((Path(directory), str(repo)))
         return []
 
     monkeypatch.setattr(upstream_sync, "notice_targets", notice)
     saved = watcher.target_report_cycle(
-        object(), repo=tmp_path, directory=tmp_path / "state", event=watcher.TARGET_MOVED)
-    assert saved == {"ok": True}
+        Client(), repo=tmp_path, directory=tmp_path / "state", event=watcher.TARGET_MOVED)
+    if report_fails:
+        assert saved is None
+    else:
+        assert saved["target_repo"] == TARGET
     assert seen == [(tmp_path / "state", str(tmp_path))]
-    watcher.target_report_cycle(
+    saved = watcher.target_report_cycle(
         object(), repo=tmp_path, directory=tmp_path / "state", event=watcher.PRD_APPROVED)
+    assert saved == {"ok": True}
     assert len(seen) == 1
 
 
@@ -558,18 +571,27 @@ def test_an_own_repository_is_never_fetched_or_reported(monkeypatch, tmp_path):
     assert looks == []
 
 
+@pytest.mark.parametrize(("status", "stdout", "readable"), [
+    (0, "trunk\n", True),
+    (0, "", True),
+    (1, "", False),
+])
 def test_a_target_with_no_branch_is_asked_about_at_most_once_every_thirty_minutes(
-        monkeypatch, tmp_path):
+        monkeypatch, tmp_path, status, stdout, readable):
     clock = [NOW]
     monkeypatch.setattr(upstream_sync, "wall_now", lambda: clock[0])
     monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
     monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
-    requested: list[str] = []
+    requested: list[list[str]] = []
 
-    def default_branch(target_repo, repo_path):
-        requested.append(str(target_repo))
-        return "trunk"
+    def gh(argv, **kw):
+        assert argv[:3] == ["gh", "api", "repos/upstream/project"]
+        requested.append(argv[3:])
+        if argv[3:] == ["--jq", ".full_name"]:
+            return subprocess.CompletedProcess(argv, status, "upstream/project\n", "")
+        return subprocess.CompletedProcess(argv, status, stdout, "")
 
+    monkeypatch.setattr(upstream_sync.subprocess, "run", gh)
     looks: list[str] = []
 
     def look(repo_path, **kw):
@@ -580,11 +602,16 @@ def test_a_target_with_no_branch_is_asked_about_at_most_once_every_thirty_minute
             failed=False, behind=1, conflict=False,
         )
 
-    monkeypatch.setattr(upstream_sync, "_target_default_branch", default_branch)
     monkeypatch.setattr(upstream_sync, "look_at_target", look)
+
+    reports = []
 
     class Client:
         project_id = "core"
+
+        def post_target_report(self, **kw):
+            reports.append(kw)
+            return kw
 
         def get_contributions(self, project, *, repo=None):
             assert project == "core" and repo == REPO
@@ -594,18 +621,32 @@ def test_a_target_with_no_branch_is_asked_about_at_most_once_every_thirty_minute
             }]}
 
     state = tmp_path / "target-moved"
-    for minutes in range(0, 26, 5):
-        clock[0] = datetime.fromtimestamp(NOW.timestamp() + minutes * 60, tz=timezone.utc)
-        upstream_sync.notice_targets(
-            Client(), repo=tmp_path, directory=state, log=lambda _line: None)
-    assert len(requested) == 1
-    assert len(looks) == 1
 
-    clock[0] = datetime.fromtimestamp(NOW.timestamp() + 31 * 60, tz=timezone.utc)
-    upstream_sync.notice_targets(
-        Client(), repo=tmp_path, directory=state, log=lambda _line: None)
+    def cycle(minutes):
+        clock[0] = NOW + timedelta(minutes=minutes)
+        return watcher.target_report_cycle(
+            Client(), repo=tmp_path, directory=state, event=watcher.TARGET_MOVED,
+            log=lambda _line: None)
+
+    first = cycle(0)
+    for minutes in (1, 5, 15, 29):
+        cycle(minutes)
+    assert len(requested) == 1
+    assert reports == [first]
+    assert first == {
+        "project_id": "core", "repo": REPO, "target_repo": TARGET,
+        "readable": readable, "checked_at": NOW.isoformat(),
+    }
+    saved = upstream_sync.load_look(state, REPO, TARGET, "")
+    assert saved["looked_at"] == NOW.isoformat()
+    assert saved["failed"] is (not stdout)
+    assert saved["behind"] == (1 if stdout else None)
+
+    second = cycle(30)
     assert len(requested) == 2
-    assert len(looks) == 2
+    assert reports == [first, second]
+    assert second["checked_at"] == clock[0].isoformat()
+    assert looks == (["trunk", "trunk"] if stdout else [])
 
 
 def test_a_conflicting_binary_file_keeps_our_version_when_target_has_the_sent_blob(tmp_path):

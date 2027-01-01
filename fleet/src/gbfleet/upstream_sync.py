@@ -11,6 +11,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 #: What `gh` says when it holds no usable credential. Lower case; matched as substrings.
 _NO_AUTH_MARKS = (
@@ -31,6 +32,7 @@ class TargetReading:
     readable: bool
     checked_at: str
     detail: str
+    default_branch: str = ""
 
 
 def wall_now() -> datetime:
@@ -69,12 +71,13 @@ def local_origin(repo_path: Path | str) -> str:
 
 
 def read_target(target_repo: str, *, repo_path: Path | str = ".",
-                timeout: float = 30.0) -> TargetReading:
+                timeout: float = 30.0, resolve_branch: bool = False) -> TargetReading:
     """Ask the local `gh` login whether the target repository can be read, and stamp when.
 
     `gh` inherits this machine's environment and stored login: no server-supplied token is
     used and the login is never returned. Any failure — refused login, no `gh`, timeout,
-    rate limit — reads as unreadable, never as an up-to-date target.
+    rate limit — reads as unreadable, never as an up-to-date target. When a branch is
+    needed, the same repository request supplies its default branch.
     """
     from . import github_token
 
@@ -82,20 +85,23 @@ def read_target(target_repo: str, *, repo_path: Path | str = ".",
     slug = _github_slug(target_repo)
     if not slug:
         return TargetReading(False, checked, "target is not a github.com repository")
-    refused = github_token.refused_gh(("api", f"repos/{slug}", "--jq", ".full_name"))
+    query = ".default_branch // empty" if resolve_branch else ".full_name"
+    args = ("api", f"repos/{slug}", "--jq", query)
+    refused = github_token.refused_gh(args)
     if refused is not None:
         done = refused
     else:
         try:
             done = subprocess.run(
-                ["gh", "api", f"repos/{slug}", "--jq", ".full_name"],
+                ["gh", *args],
                 cwd=str(repo_path), capture_output=True, text=True, timeout=timeout,
                 env=github_token.env(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return TargetReading(False, checked, f"gh could not be run: {type(exc).__name__}")
     if done.returncode == 0:
-        return TargetReading(True, checked, "read")
+        branch = (done.stdout or "").strip() if resolve_branch else ""
+        return TargetReading(True, checked, "read", default_branch=branch)
     said = f"{getattr(done, 'stderr', '') or ''}\n{getattr(done, 'stdout', '') or ''}".lower()
     if github_token.HOLDER_REFUSED in said:
         return TargetReading(False, checked, "GitHub holder refused")
@@ -435,30 +441,6 @@ def look_due(last_looked_at: str | None, *, now: datetime | None = None,
     return (current - previous).total_seconds() >= every_seconds
 
 
-def _target_default_branch(target_repo: str, repo_path: Path | str) -> str:
-    """The target repository's default branch from GitHub, or "" when it cannot be read."""
-    from . import github_token
-
-    slug = _github_slug(target_repo)
-    if not slug:
-        return ""
-    refused = github_token.refused_gh(("api", f"repos/{slug}", "--jq", ".default_branch"))
-    if refused is not None:
-        done = refused
-    else:
-        try:
-            done = subprocess.run(
-                ["gh", "api", f"repos/{slug}", "--jq", ".default_branch"],
-                cwd=str(repo_path), capture_output=True, text=True, timeout=30.0,
-                env=github_token.env(),
-            )
-        except (OSError, subprocess.SubprocessError):
-            return ""
-    if done.returncode != 0:
-        return ""
-    return (done.stdout or "").strip()
-
-
 def integration_branch_for(client, repo_path: Path | str) -> str:
     """The integration branch: the project's measured gitops base, else origin's default."""
     from . import supervisor
@@ -475,13 +457,15 @@ def integration_branch_for(client, repo_path: Path | str) -> str:
 
 def notice_targets(client, *, repo: Path | str, directory: Path | str,
                    project_id: str = "", log=print,
+                   on_read: Callable[[str, dict, TargetReading], None] | None = None,
                    now: datetime | None = None) -> list[TargetLook]:
     """One `--on target-moved` noticing pass over the checkout's contribution settings.
 
     Each tracked target is fetched at most once every `LOOK_EVERY_SECONDS`. The record keeps
     when it looked, commits behind and whether a trial merge conflicts; a failed fetch is
     recorded as a failed look with its time and unknown (None) behind, never zero. Returns
-    the looks actually taken in this pass.
+    the looks actually taken in this pass. The watcher reports readability through
+    `on_read` only when a look is due, using the same read that resolves a missing branch.
     """
     origin = local_origin(repo)
     if not origin:
@@ -510,15 +494,17 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
         if not target:
             continue
         configured_branch = str(setting.get("target_branch") or "").strip()
-        # The throttle is checked before anything asks GitHub for the default branch, so a
-        # target with no branch set costs one default-branch read per 30 minutes, not per cycle.
+        # Check the configured key before any GitHub read, including a failed lookup.
         previous = load_look(directory, origin, str(target), configured_branch)
         if previous is not None and not look_due(
                 str(previous.get("looked_at") or ""), now=current):
             continue
         branch = configured_branch
-        if not branch:
-            branch = _target_default_branch(str(target), repo)
+        if on_read is not None or not branch:
+            reading = read_target(target, repo_path=repo, resolve_branch=not branch)
+            if on_read is not None:
+                on_read(project, setting, reading)
+            branch = branch or reading.default_branch
         if not branch:
             look = TargetLook(
                 repo=origin, target_repo=str(target), target_branch="",

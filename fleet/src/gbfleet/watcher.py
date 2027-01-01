@@ -54,6 +54,7 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
+from . import upstream_sync
 from .client import (
     ArbiterKeyUnsupported,
     Graphban,
@@ -2344,8 +2345,6 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     fetched. A repository with no target reports nothing.
     Returns the saved contribution setting, or None when there was nothing to report.
     """
-    from . import upstream_sync
-
     origin = upstream_sync.local_origin(repo)
     if not origin:
         log(f"watcher: no origin under {repo}; no contribution target to report")
@@ -2367,6 +2366,12 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     if not target:
         return None
     reading = upstream_sync.read_target(target, repo_path=repo)
+    return _post_target_read(client, project, setting, reading, log)
+
+
+def _post_target_read(client: Graphban, project: str, setting: dict,
+                      reading: upstream_sync.TargetReading, log: Callable[[str], None]) -> dict:
+    target = setting["target_repo"]
     saved = client.post_target_report(
         project_id=project, repo=setting["repo"], target_repo=target,
         readable=reading.readable, checked_at=reading.checked_at,
@@ -2380,24 +2385,24 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
 def target_report_cycle(client: Graphban, *, repo: Path | str,
                         directory: Path | str | None = None, event: str = PRD_APPROVED,
                         project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
-    """The target work one watcher cycle does: report readability, and for `--on
-    target-moved` also fetch and notice a moved target branch (GRPH-3561).
-
-    A target notice that cannot run is logged and does not stop the readability report.
-    """
+    """Report readability. For `--on target-moved`, report only the reads taken during
+    the throttled noticing pass (GRPH-3561). A failed report does not prevent a look."""
     if event != TARGET_MOVED:
         return report_target_reads(client, repo=repo, project_id=project_id, log=log)
-    from . import upstream_sync
 
     saved = None
-    try:
-        saved = report_target_reads(client, repo=repo, project_id=project_id, log=log)
-    except Exception as exc:  # noqa: BLE001 — the noticing pass still runs
-        log(f"watcher: its target read did not report ({exc})")
+
+    def report(project: str, setting: dict, reading: upstream_sync.TargetReading) -> None:
+        nonlocal saved
+        try:
+            saved = _post_target_read(client, project, setting, reading, log)
+        except Exception as exc:  # noqa: BLE001 — the noticing pass still runs
+            log(f"watcher: its target read did not report ({exc})")
+
     where = Path(directory) if directory is not None else state_dir(TARGET_MOVED)
     try:
         upstream_sync.notice_targets(client, repo=repo, directory=where,
-                                     project_id=project_id, log=log)
+                                     project_id=project_id, log=log, on_read=report)
     except Exception as exc:  # noqa: BLE001 — one failed notice costs nothing
         log(f"watcher: its target notice did not report ({exc})")
     return saved
