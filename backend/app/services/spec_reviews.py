@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import SpecFinding, SpecReview
+from app.models import SpecFinding, SpecReview, SpecReviewSetting
 from app.services import documents as docs
 
 SEVERITIES = ("critical", "high", "medium", "low")
@@ -288,3 +288,112 @@ def security_review(db: Session, *, project_id: str, slug: str,
 def public_section(db: Session, *, project_id: str, slug: str) -> dict:
     """The section as exports, published specs and the console report carry it: no details."""
     return security_review(db, project_id=project_id, slug=slug, include_details=False)
+
+
+# GRPH-3465 (P165): which specs are reviewed — the `security review` setting.
+_AREAS = {
+    "sign-in": r"sign[- ]?in|log[- ]?in|authenticat|password|session|oauth|sso|\bmfa\b",
+    "permissions": r"permission|authori[sz]|\brole\b|\bacl\b|access control|admin",
+    "keys or secrets": r"\bsecrets?\b|api[- ]?keys?|\btokens?\b|credential|private key|encrypt",
+    "personal or payment data": r"personal data|\bpii\b|\bgdpr\b|email address|payment|credit card|billing",
+    "separation between organizations": r"tenan|multi[- ]?org|organi[sz]ation isolation|cross[- ]org",
+    "running outside code": r"plugin|webhook|sandbox|untrusted|third[- ]party code|\beval\b|subprocess|user[- ]supplied code",
+    "reachable from the internet": r"internet|public endpoint|public api|\bcors\b|\bhttps?://|inbound|ingress",
+}
+_MIN_WORDS = 15
+
+
+def _cited_paths(text: str) -> list[str]:
+    return [m for m in re.findall(r"`([^`\s]+)`", text) if "/" in m or "." in m]
+
+
+def _diagram_matches(text: str) -> tuple[list[str], bool]:
+    """What the spec's architecture diagrams label: sensitive data classes and whether a
+    boundary is crossed. The second value is True when a diagram could not be read."""
+    from app.services import diagrams as dg
+    matched, unreadable = [], False
+    for fence in dg._fences(text):
+        if fence.lang != "mermaid":
+            continue
+        d = dg.read_diagram(fence.inner)
+        if d.problems or d.unread:
+            unreadable = True
+            continue
+        if d.type_tag != "architecture":
+            continue
+        for box, classes in d.data.items():
+            for c in classes:
+                if c in ("personal", "credentials", "payment"):
+                    matched.append(f"data label: {c} ({box})")
+    return matched, unreadable
+
+
+def propose(db: Session, *, project_id: str, slug: str) -> dict:
+    """The proposed setting, from the spec's text, its data labels and the code it cites.
+
+    `matched` names what decided it. A spec that matches nothing is proposed as not required
+    only when it has enough text to judge; one too short or unreadable is proposed as
+    required, because Graphban cannot tell."""
+    slug = docs._spec_slug(slug)
+    rows = docs._spec_rows(db, project_id, slug)
+    if not rows:
+        raise errors.NotFound(f"system spec not found: {slug}")
+    text = docs.body_text(rows[-1]) or ""
+    matched: list[str] = []
+    lowered = text.lower()
+    for area, pattern in _AREAS.items():
+        if re.search(pattern, lowered):
+            matched.append(f"text: {area}")
+    for path in _cited_paths(text):
+        for area, pattern in _AREAS.items():
+            if re.search(pattern, path.lower()):
+                matched.append(f"cited code: {path} ({area})")
+                break
+    labelled, unreadable = _diagram_matches(text)
+    matched += labelled
+    if matched:
+        return {"required": True, "basis": "matched", "matched": matched}
+    if unreadable or len(text.split()) < _MIN_WORDS:
+        return {"required": True, "basis": "cannot tell", "matched": []}
+    return {"required": False, "basis": "none matched", "matched": []}
+
+
+def _setting_row(db: Session, project_id: str, slug: str) -> SpecReviewSetting | None:
+    return db.scalars(select(SpecReviewSetting).where(
+        SpecReviewSetting.project_id == project_id, SpecReviewSetting.slug == slug)).first()
+
+
+def review_setting(db: Session, *, project_id: str, slug: str) -> dict:
+    slug = docs._spec_slug(slug)
+    proposal = propose(db, project_id=project_id, slug=slug)
+    row = _setting_row(db, project_id, slug)
+    if row is None:
+        return {"slug": slug, "required": proposal["required"], "source": "proposed",
+                "proposal": proposal, "reason": "", "set_by": None, "set_at": None}
+    return {"slug": slug, "required": row.required, "source": "person", "proposal": proposal,
+            "reason": row.reason, "set_by": row.set_by,
+            "set_at": row.set_at.isoformat() if row.set_at else None}
+
+
+def set_review_required(db: Session, *, project_id: str, slug: str, required: bool,
+                        reason: str = "", actor: str) -> dict:
+    """A person sets the setting. Turning it off needs a reason; asking for a review
+    (required) needs none and can be done at any time."""
+    slug = docs._spec_slug(slug)
+    reason = (reason or "").strip()
+    if not required and not reason:
+        raise errors.Validation("turning the security review off needs a reason",
+                                hint="pass reason: why this spec needs no security review")
+    if not docs._spec_rows(db, project_id, slug):
+        raise errors.NotFound(f"system spec not found: {slug}")
+    row = _setting_row(db, project_id, slug)
+    if row is None:
+        row = SpecReviewSetting(id=f"SRS-{uuid.uuid4().hex[:12]}", project_id=project_id,
+                                slug=slug)
+        db.add(row)
+    row.required = bool(required)
+    row.reason = "" if required else reason
+    row.set_by = actor
+    row.set_at = datetime.now(timezone.utc)
+    db.commit()
+    return review_setting(db, project_id=project_id, slug=slug)
