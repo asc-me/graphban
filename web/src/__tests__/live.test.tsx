@@ -382,7 +382,7 @@ describe("Live board", () => {
     expect(boardEl.queryByText("unrecorded")).not.toBeInTheDocument();
   });
 
-  it("states truncation as N of M online agents, and role chips count online agents only", async () => {
+  it("states truncation as N of M online agents, and the header counts every online agent", async () => {
     board = emptyBoard({
       truncated: true,
       online_truncated: true,
@@ -400,7 +400,9 @@ describe("Live board", () => {
     });
     renderLive();
     expect(await screen.findByText(/Showing 1 of 40 online agents/)).toBeInTheDocument();
-    expect(screen.getByText("39 worker")).toBeInTheDocument();
+    expect(screen.getByTestId("live-online")).toHaveTextContent("40 online agents");
+    expect(screen.getByTestId("who-is-on")).toHaveTextContent("1 person");
+    expect(screen.queryByText(/39 worker/)).not.toBeInTheDocument();
     expect(screen.queryByText(/300 planner/)).not.toBeInTheDocument();
     expect(screen.queryByText(/reviewer/)).not.toBeInTheDocument();
   });
@@ -485,7 +487,7 @@ describe("Live board", () => {
     expect(boardEl.getByText("holds work with no area lease")).toBeInTheDocument();
     expect(boardEl.getByText("declared on item, not reserved")).toBeInTheDocument();
     expect(boardEl.queryByText(/^leased$/)).not.toBeInTheDocument();
-    expect(screen.getByText("1 worker")).toBeInTheDocument();
+    expect(screen.getByTestId("live-online")).toHaveTextContent("1 online agent");
     expect(screen.getByRole("link", { name: "Fleet" })).toHaveAttribute("href", "/fleet");
   });
 
