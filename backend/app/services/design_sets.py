@@ -7,6 +7,7 @@ to later items; this module owns the set, its staleness and its freeze.
 A set that moved under a preamble edit or a PRD baseline change is `stale`, never hidden: it
 says which hash moved, and its prompt rows stay retrievable with `stale_reason`.
 """
+# area: core
 from __future__ import annotations
 
 import re

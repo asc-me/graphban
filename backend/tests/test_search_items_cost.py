@@ -1,5 +1,6 @@
 """GRPH-2972: `search_items` loads and renders the page, not every match."""
 import json
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import event
@@ -7,7 +8,8 @@ from sqlalchemy import event
 from app import mcp_server
 from app.db import SessionLocal, engine
 from app.services import agent_calls
-from app.models import Item, Line, Link, Prd
+from app.services import items as items_svc
+from app.models import BACKPORT_TAG, Item, Line, Link, Prd
 from app.security import apikey
 from tests.test_lean_projection import _call, key  # noqa: F401 — `key` is a fixture
 
@@ -112,9 +114,10 @@ def test_a_previous_test_leaves_the_sweep_boundary_two_calls_away():
 
 
 @pytest.mark.parametrize("args", [
-    {"fields": "full"}, {}, {"hold": True}, {"fields": "full", "cross_project_waits": True}],
-    ids=["full", "lean", "hold", "waits"])
-@pytest.mark.parametrize("status", ["blocked", "done"])
+    {"fields": "full"}, {}, {"hold": True}, {"fields": "full", "cross_project_waits": True},
+    {"fields": "full", "claims": True}],
+    ids=["full", "lean", "hold", "waits", "claims"])
+@pytest.mark.parametrize("status", ["blocked", "done", "review"])
 def test_statements_do_not_grow_with_the_page(client, key, statements, args, status):  # noqa: F811
     from app.services import agent_calls
 
@@ -162,3 +165,40 @@ def test_filed_from_is_named_when_only_another_page_carries_it(client, key):  # 
     assert "filed_from" in page["fields"] and "filed_from" not in page["results"][0]
     last = _call(client, key, "search_items", {"query": "seek", "limit": 1, "offset": 3})
     assert last["results"][0]["filed_from"]["project_id"] == "core"
+
+
+def test_a_claims_read_carries_the_full_rows_values_and_loads_no_body(client, key,  # noqa: F811
+                                                                     statements):
+    """GRPH-3628: a drain's board check reads every item in the project. As a full read it
+    loaded, versioned and sent every item's evidence."""
+    _seed(40, status="review", prds=3)
+    with SessionLocal() as db:
+        item = db.get(Item, "s3")
+        item.claimed_by, item.claimed_at = "a-1", datetime(2026, 1, 2, tzinfo=timezone.utc)
+        item.branch, item.touchpoints, item.tags = "gb/x", ["a.py"], [BACKPORT_TAG]
+        db.commit()
+    args = {"fields": "full", "limit": 10_000}
+    full = _call(client, key, "search_items", args)
+    loaded: list[str] = []
+
+    def filled(target, _context, attrs=None):
+        loaded.extend(k for k in ("evidence", "description") if k in target.__dict__)
+
+    event.listen(Item, "load", filled)
+    event.listen(Item, "refresh", filled)
+    statements.clear()
+    try:
+        got = _call(client, key, "search_items", {**args, "claims": True})
+    finally:
+        event.remove(Item, "load", filled)
+        event.remove(Item, "refresh", filled)
+    assert loaded == []
+    # Auth, the match, the project, one fill of `bounce_reason`: nothing per row.
+    assert len(_without_overhead(statements)) <= 12, statements
+    assert got["fields"] == list(items_svc.CLAIM_FIELDS)
+    assert got["total"] == full["total"] >= 40
+    assert got["results"] == [
+        {k: row[k] for k in items_svc.CLAIM_FIELDS if k in row} for row in full["results"]]
+    marked = [r for r in got["results"] if r.get("branch") == "gb/x"]
+    assert len(marked) == 1 and marked[0]["backport"] and marked[0]["claimed_at"]
+    assert any(r.get("bounce_reason") == "why" for r in got["results"])

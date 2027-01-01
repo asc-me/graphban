@@ -11,6 +11,7 @@ the configured timezone. The leader's loop calls `tick` every `AUTO_UPDATE_TICK_
 
 The window math is pure (`open_occurrence`, `next_start`) so tests drive it with fixed clocks.
 """
+# area: accounts
 from __future__ import annotations
 
 import logging

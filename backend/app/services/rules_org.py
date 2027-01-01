@@ -17,6 +17,7 @@ Everything here is org-admin and premium (D11: `quotas.require_org_rules`, self-
   their age (D5). The "org already has it on" filter runs at read time, so adopting a rule
   drops it from the list at once rather than a week later. Suggestions only: nothing here turns a rule on.
 """
+# area: rules
 from __future__ import annotations
 
 import hashlib

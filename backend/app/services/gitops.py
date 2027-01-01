@@ -3,6 +3,7 @@
 Unset is unmeasured, never a default branch and never "no requirements". Linked live
 reads come from the cloud; local columns are `was` only.
 """
+# area: cloud
 from __future__ import annotations
 
 import json

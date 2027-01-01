@@ -13,6 +13,7 @@ running the backfill over live data adds nothing and running it twice adds nothi
 Recording never raises into the caller (the same contract as `events.record`): an observation
 failing to write must not fail the sign-off or refusal it describes.
 """
+# area: core
 from __future__ import annotations
 
 import hashlib

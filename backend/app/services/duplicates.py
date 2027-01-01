@@ -5,6 +5,7 @@ Embeds candidates on the fly via the configured Embedder — provider-agnostic a
 fine for the current corpus size. (For large corpora with a real provider, persist
 item/request embeddings; the interface here stays the same.)
 """
+# area: core
 from __future__ import annotations
 
 import math

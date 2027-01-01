@@ -11,6 +11,7 @@ set (``nothing_earned``), a render that failed closed (``render_failed``), an
 unreadable credential file (``no_credential``), a rule pull that is unknown
 (``rules_unknown``). No fetch runs after any of those.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

@@ -16,6 +16,7 @@ adopts, dismisses or promotes one. What this module owns is what a proposal must
   invariant of `docs/rule-candidates.md` "The line".
 - **Folded.** The same primitive and params as an open proposal appends citations to it.
 """
+# area: rules
 from __future__ import annotations
 
 import copy

@@ -6,6 +6,7 @@ first start and keeps in `vapid_keys` (GRPH-1582) — so push works with no oper
 Best-effort by construction: nothing here raises into the hand-off, and the in-app alert exists
 whether or not any push arrives.
 """
+# area: accounts
 from __future__ import annotations
 
 import base64

@@ -9,6 +9,7 @@ An empty `rows` list must never read as "nothing waiting" when a source did not 
 source is read inside its own guard and a failure is named in `failed_sources` while the other
 kinds are still returned.
 """
+# area: core
 from __future__ import annotations
 
 import logging

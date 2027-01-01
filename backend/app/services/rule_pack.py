@@ -24,6 +24,7 @@ older packs keep loading. A major change removes a primitive or adds a required 
 **Updates are offered, not applied (D10).** `offer` verifies a newer pack and returns what it
 changes in each rule and profile; `install` applies it and takes the acting `User`.
 """
+# area: rules
 from __future__ import annotations
 
 import hashlib

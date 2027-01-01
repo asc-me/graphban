@@ -4,6 +4,7 @@ Relate items by shared *touchpoints* (files / globs / modules they affect) plus 
 typed links, so an agent can pick up a whole code-neighborhood in one pass instead of
 context-switching. Also auto-populates the `code` link type from touchpoint overlap.
 """
+# area: core
 from __future__ import annotations
 
 import fnmatch

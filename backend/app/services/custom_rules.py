@@ -18,6 +18,7 @@ A custom rule is a template the project writes. It is validated by the same
   project write against it is refused naming `rule_toggles.LOCK_RULE`. The lock lives on the
   org's `RuleToggle` row for the id, as for a library rule.
 """
+# area: rules
 from __future__ import annotations
 
 import copy

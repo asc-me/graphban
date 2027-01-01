@@ -26,6 +26,7 @@ people already look:
 GitHub is reached as the App installation `ci_pull._github_token` resolves for the repository
 (the outside builder's own App, created private under their account), else the box's token.
 """
+# area: cloud
 from __future__ import annotations
 
 import re

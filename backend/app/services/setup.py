@@ -8,6 +8,7 @@ current state and tells the agent how to do it with the existing tools, so re-ru
 reflects progress (idempotent). The heavy code-graph pass is local-first (AL-134) — no hosted
 call quota. `get_context` flags an empty project and points here.
 """
+# area: core
 from __future__ import annotations
 
 from datetime import datetime, timezone

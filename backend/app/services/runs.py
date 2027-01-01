@@ -14,6 +14,7 @@ window closes on its own (`idle` for a service, `exited` for a one-off `until`) 
 waits for a PRD notice, so line runs close too. `settle` applies both rules on read and at
 every mint, which is also what folds runs opened before this change.
 """
+# area: fleet
 from __future__ import annotations
 
 import uuid

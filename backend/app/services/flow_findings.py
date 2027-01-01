@@ -29,6 +29,7 @@ would not show (no token, 403, 404, not a GitHub PR) may have merged long ago, s
 NOT MEASURED IS NOT A FINDING. A rule whose inputs are absent (no CI run read, no setup
 split reported) yields nothing; it is never evaluated against zeros.
 """
+# area: fleet
 from __future__ import annotations
 
 from collections import Counter

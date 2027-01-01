@@ -18,6 +18,7 @@ empty, or longer than the console's 128 characters) is LEFT OUT of the attempt r
 console refuses a whole push over one empty cell key, and the box must not invent a word
 for "unrecorded" that would then show up as a cell in the console's report.
 """
+# area: core
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

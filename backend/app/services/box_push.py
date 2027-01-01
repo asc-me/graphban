@@ -24,6 +24,7 @@ unmeasured) omits the field; it is never null.
 GRPH-P121: the weekly work summary (`push_work_summary`) rides the same sync, right after
 the box push, and only once that push's receipt lists `work_summary`. See its docstring.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

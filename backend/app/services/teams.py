@@ -17,6 +17,7 @@ D8 handles by refusing direct edits on a derived membership.
 refusal and for recompute, and touches no permission decision. That bound is the whole
 reason this stays administrative.
 """
+# area: accounts
 from __future__ import annotations
 
 import uuid

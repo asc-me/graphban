@@ -33,6 +33,7 @@ attempt's outcome cannot be reproduced from the item's current state once a late
 has moved it, and an `attempts` history that re-derived every row from today's item would
 say "signed off" about the attempt that bounced.
 """
+# area: fleet
 from __future__ import annotations
 
 import contextvars

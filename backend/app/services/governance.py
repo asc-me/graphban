@@ -19,6 +19,7 @@ Two independent boundaries:
    answer, not a blank or labels-derived cluster). An empty or label-derived cluster
    would read as "no collision" when nobody saw the body — that is the absence rule.
 """
+# area: rules
 from __future__ import annotations
 
 import logging

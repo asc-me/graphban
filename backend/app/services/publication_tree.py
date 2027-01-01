@@ -20,6 +20,7 @@ Rule-pull states, and only these:
 The version on a pulled record is copied and compared for equality only. It is
 not recomputed from these bytes — the ledger hashes a different shape.
 """
+# area: cloud
 from __future__ import annotations
 
 import json

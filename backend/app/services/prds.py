@@ -1,4 +1,5 @@
 """PRD tracker service (Phase 3): CRUD, version snapshots, item links, AI commands."""
+# area: core
 from __future__ import annotations
 
 import contextlib

@@ -21,11 +21,13 @@ Only FINISHED delegations keep a row (D1). A launch post whose child never claim
 swept: an attempt that never ran teaches nothing about the harness, and counting it would put
 the supervisor's failures in the harness's column.
 """
+# area: fleet
 from __future__ import annotations
 
 import logging
 import re
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from dataclasses import dataclass
@@ -1042,20 +1044,36 @@ def publish_pending(db: Session, item: Item) -> bool:
     return not _suite_green_on_branch(item)
 
 
-def _latest_launched_attempt(db: Session, item_id: str) -> AttemptTelemetry | None:
-    """The item's newest supervisor-launched attempt, by when it was launched (GRPH-3412).
+_LATEST_ATTEMPTS = "gb_latest_attempts"
+_ATTEMPT_CHUNK = 5000
 
-    Attempt ids are random strings, so sorting by id says nothing about time. The launch time
-    is the linked delegation's `created_at`; a launch post whose child has not claimed yet has
-    no delegation, so it falls back to the time of its own post (`reported_at`). Ties and rows
-    with no clock at all fall back to id, only so the choice is deterministic.
-    """
-    rows = db.execute(
+
+@contextmanager
+def batched_publish_pending(db: Session, items: list[Item]):
+    """Answer `publish_pending` for a page of rows from one read per chunk, not one per row in
+    review (GRPH-3628). The map is dropped on exit, like `flow_stages.batched_review_since`."""
+    ids = [i.id for i in items if i.status == "review"]
+    found: dict[str, list] = {i: [] for i in ids}
+    for at in range(0, len(ids), _ATTEMPT_CHUNK):
+        for pair in _launched_attempts(db, ids[at:at + _ATTEMPT_CHUNK]):
+            found[pair[0].item_id].append(pair)
+    db.info[_LATEST_ATTEMPTS] = {i: _newest(pairs) for i, pairs in found.items()}
+    try:
+        yield
+    finally:
+        db.info.pop(_LATEST_ATTEMPTS, None)
+
+
+def _launched_attempts(db: Session, item_ids: list[str]) -> list:
+    return db.execute(
         select(AttemptTelemetry, Delegation.created_at)
         .outerjoin(Delegation, Delegation.id == AttemptTelemetry.delegation_id)
-        .where(AttemptTelemetry.item_id == item_id,
+        .where(AttemptTelemetry.item_id.in_(item_ids),
                AttemptTelemetry.chosen_source.is_not(None))).all()
-    if not rows:
+
+
+def _newest(pairs: list) -> AttemptTelemetry | None:
+    if not pairs:
         return None
     floor = datetime.min.replace(tzinfo=timezone.utc)
 
@@ -1064,7 +1082,21 @@ def _latest_launched_attempt(db: Session, item_id: str) -> AttemptTelemetry | No
         launched = _aware(delegated) or _aware(att.reported_at) or floor
         return (launched, att.id)
 
-    return max(rows, key=key)[0]
+    return max(pairs, key=key)[0]
+
+
+def _latest_launched_attempt(db: Session, item_id: str) -> AttemptTelemetry | None:
+    """The item's newest supervisor-launched attempt, by when it was launched (GRPH-3412).
+
+    Attempt ids are random strings, so sorting by id says nothing about time. The launch time
+    is the linked delegation's `created_at`; a launch post whose child has not claimed yet has
+    no delegation, so it falls back to the time of its own post (`reported_at`). Ties and rows
+    with no clock at all fall back to id, only so the choice is deterministic.
+    """
+    held = db.info.get(_LATEST_ATTEMPTS)
+    if held is not None and item_id in held:
+        return held[item_id]
+    return _newest(_launched_attempts(db, [item_id]))
 
 
 def _suite_green_on_branch(item) -> bool:

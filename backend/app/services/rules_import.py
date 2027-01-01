@@ -13,6 +13,7 @@ pipeline would refuse (`rule_proposals.propose`) or that would hold nothing.
 - `nothing`: the finding would loosen a rule, or targets an invariant. Nothing is filed and
   `why` says so; loosening stays person-only.
 """
+# area: rules
 from __future__ import annotations
 
 from dataclasses import dataclass, field

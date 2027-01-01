@@ -17,6 +17,7 @@ Three rules this module holds:
   is a different answer from `not_installed` (GitHub said no), and a project with no repository
   recorded is neither. The quiet reading is always the reassuring one, so each is named.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

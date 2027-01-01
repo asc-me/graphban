@@ -15,6 +15,7 @@ A finding matches a rule on what the rule says (its primitive and params), never
 cited. Notices are shown on the run's report and never acted on: no rule changes, no proposal is
 filed. Loosening a rule whose source has gone stays a person's act.
 """
+# area: cloud
 from __future__ import annotations
 
 from sqlalchemy import select

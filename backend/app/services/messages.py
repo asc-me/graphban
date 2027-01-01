@@ -1,4 +1,5 @@
 """Messages on a PRD link's thread (GRPH-P104 S1): the kinds, their validation and rendering."""
+# area: core
 from __future__ import annotations
 
 import json

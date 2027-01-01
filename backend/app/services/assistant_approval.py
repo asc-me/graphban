@@ -10,6 +10,7 @@ it can never cause an unapproved write.
 `executor()` is the `execute` the AL-172 tool loop calls: reads run immediately, writes
 stage. AL-175 wires it into the SSE loop; the apply/reject endpoints call this too.
 """
+# area: fleet
 from __future__ import annotations
 
 import difflib

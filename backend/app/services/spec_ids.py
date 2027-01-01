@@ -16,6 +16,7 @@ that highest number as ``floor`` (GBC-630, graphban-control docs/contract.md "Sh
 specs"), so a current console answers above it in one request (GRPH-2682). An older
 console ignores the field and the refusal above still holds.
 """
+# area: core
 from __future__ import annotations
 
 import re

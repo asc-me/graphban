@@ -3,6 +3,7 @@
 Anyone who can read either PRD's project reads and posts. A pending, declined or unlinked link,
 or one whose either PRD is closed, is read-only; nothing is ever deleted.
 """
+# area: core
 from __future__ import annotations
 
 from sqlalchemy import select

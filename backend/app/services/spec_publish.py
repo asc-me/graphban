@@ -70,6 +70,7 @@ section during a rebaseline — is not pushed. That check runs before the POST. 
 console accepts the reapply, the body is stored through `update_prd` and a version note
 records which console hash it was reapplied onto.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

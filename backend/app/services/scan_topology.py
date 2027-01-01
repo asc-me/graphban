@@ -3,6 +3,7 @@
 The overlay lists boxes from the latest `AppTopology` record only — not
 `COMPONENT_PATHS`, not `own_deployables`, and not code-graph nodes.
 """
+# area: knowledge
 from __future__ import annotations
 
 from dataclasses import dataclass

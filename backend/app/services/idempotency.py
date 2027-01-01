@@ -4,6 +4,7 @@ An agent may retry a create after a timeout. If it passes the same
 ``idempotency_key``, we return the resource from the first call instead of making
 a duplicate. Keys are global (they're random tokens the agent generates).
 """
+# area: shared
 from __future__ import annotations
 
 from sqlalchemy.orm import Session

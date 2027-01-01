@@ -55,6 +55,13 @@ run = "python3 scripts/refusal_ratchet.py check"
 paths = ["backend/app/*", "scripts/refusal_ratchet.py"]
 timeout = 120
 
+# Links between server areas (GRPH-3602): a new link needs a reason in scripts/area_links.txt.
+[[prereview.check]]
+name = "area links"
+run = "python3 scripts/area_links.py check"
+paths = ["backend/app/services/*", "scripts/area_links.py", "scripts/area_links.txt"]
+timeout = 60
+
 # AGENTS.md's committed-file checks: generated files, doc coverage, recorded counts, plus
 # test_flow_stages (GRPH-3049's unlisted status writer). They read from every corner of the
 # repo (agents, skills, docs, the MCP surface), so they run on every change.

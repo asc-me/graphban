@@ -15,6 +15,7 @@ bound, a role ceiling). Those are checked locally before anything is forwarded (
 the dispatcher runs `_call_tool`'s prelude, then `require_forwardable` below refuses what can
 only fail closed once it is upstream.
 """
+# area: fleet
 from __future__ import annotations
 
 import httpx

@@ -6,6 +6,7 @@ returned as *unread* with the reason, never as empty, so a run that could not se
 protection is not reported clean. Proposals carry a `file` citation at the run's commit, so the
 pipeline's citation check (the file must exist at that commit) applies unchanged.
 """
+# area: cloud
 from __future__ import annotations
 
 import fnmatch

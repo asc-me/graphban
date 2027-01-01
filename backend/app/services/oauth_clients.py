@@ -22,6 +22,7 @@ and a time limit.
 Redirect addresses must match a registered one exactly, except that a loopback address may
 use any port (RFC 8252 §7.3: a native client picks a free port at sign-in time).
 """
+# area: accounts
 from __future__ import annotations
 
 import ipaddress

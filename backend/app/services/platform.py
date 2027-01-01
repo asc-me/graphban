@@ -8,6 +8,7 @@ GitHub/Drive here manage connection *state and config* — live OAuth/token exch
 and API sync are intentionally out of scope for the local slice (no third-party
 credentials); the inbound GitHub webhook (routers/public.py) is fully implemented.
 """
+# area: accounts
 from __future__ import annotations
 
 import hashlib

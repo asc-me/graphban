@@ -27,6 +27,7 @@ History (GRPH-1128): a report never deletes an earlier one. Every report is a ro
 reads the newest row per (scanner, path), and `scan_status` for a path returns every row
 newest first, each naming what cleared and what is new against the row before it.
 """
+# area: knowledge
 from __future__ import annotations
 
 import hashlib
