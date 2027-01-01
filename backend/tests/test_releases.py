@@ -135,6 +135,24 @@ def test_a_task_merged_after_the_newest_record_is_still_unreleased(client, auth,
     assert rows[0]["state"] == "unreleased"
 
 
+def test_recording_the_same_backfill_twice_keeps_the_rows_and_commits(client, auth, proj, db):
+    """The same earlier-release record posted twice leaves one row and the same commits."""
+    first = _post(client, auth, proj, version="2026.0.9", tag="v2026.0.9", commit=A,
+                  published_at="2025-12-01T00:00:00Z", commits=[A])
+    second = _post(client, auth, proj, version="2026.1.1")
+    assert first.status_code == 201 and second.status_code == 201
+    again_first = _post(client, auth, proj, version="2026.0.9", tag="v2026.0.9", commit=A,
+                        published_at="2025-12-01T00:00:00Z", commits=[A])
+    again_second = _post(client, auth, proj, version="2026.1.1")
+    assert again_first.status_code == 200 and again_first.json()["created"] is False
+    assert again_second.status_code == 200 and again_second.json()["created"] is False
+    db.expire_all()
+    rows = {r.version: r for r in db.query(Release).filter(Release.project_id == proj).all()}
+    assert set(rows) == {"2026.0.9", "2026.1.1"}
+    assert rows["2026.0.9"].commits == [A]
+    assert rows["2026.1.1"].commits == [A, B]
+
+
 def test_a_task_in_two_ranges_is_credited_to_the_release_published_first(client, auth, proj, db):
     t = _task(client, auth, proj, db, "both", commit=A)
     # recorded later (as a backfill is) but published first

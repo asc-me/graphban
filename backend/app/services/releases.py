@@ -129,16 +129,22 @@ class ReleaseIndex:
         return min((_aware(r.published_at) for r in self.releases), default=None)
 
 
-def predates_records(db: Session, item: Item, first_published: datetime | None) -> bool:
+_WHEN_UNSET = object()
+
+
+def predates_records(db: Session, item: Item, first_published: datetime | None, *,
+                     when: datetime | None | object = _WHEN_UNSET) -> bool:
     """True when the task merged before the first recorded release was published.
 
     Such a merge is in no recorded range, so it cannot be called unreleased: its release is
-    not known. False when no merge time is recorded (the old answer stands) or no release is."""
+    not known. False when no merge time is recorded (the old answer stands) or no release is.
+    Pass `when` from a batched `merge_times` read so a board load does not query per task."""
     from app.services import audit_export  # local: it imports a wide service graph
 
     if first_published is None:
         return False
-    when, _source = audit_export.merge_time(db, item)
+    if when is _WHEN_UNSET:
+        when, _source = audit_export.merge_time(db, item)
     return when is not None and _aware(when) < first_published
 
 
@@ -165,16 +171,21 @@ def task_releases(db: Session, project_id: str) -> list[dict]:
     `state` is `released` (in a recorded release), `unreleased` (merge commit known, in none)
     or `unknown` (no merge commit on record, or a merge older than the first recorded release's
     publish time: it is in no recorded range, so its release is not known)."""
+    from app.services import audit_export  # local: it imports a wide service graph
+
     releases = list_releases(db, project_id)
+    first_published = _first_published(releases)
+    merged = merged_tasks(db, project_id)
+    times = audit_export.merge_times(db, [item for item, _sha in merged]) if first_published else {}
     rows = []
-    for item, sha in merged_tasks(db, project_id):
+    for item, sha in merged:
         if not sha:
             state, first, inside = "unknown", None, []
         else:
             inside = [r for r in releases if _contains(r, sha)]
             first = inside[0] if inside else None
             state = "released" if first else "unreleased"
-            if not first and predates_records(db, item, _first_published(releases)):
+            if not first and predates_records(db, item, first_published, when=times.get(item.id)):
                 state = "unknown"
         rows.append({"id": item.key, "title": item.title, "merge_commit": sha,
                      "state": state,

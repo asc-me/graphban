@@ -196,7 +196,8 @@ def repo_known_public(db: Session, project_id: str | None) -> bool:
     return False
 
 
-def _delivery(db: Session, items: list, index, has_releases: bool, *, public: bool, show_prs: bool) -> dict:
+def _delivery(db: Session, items: list, index, has_releases: bool, *, public: bool, show_prs: bool,
+              merge_when: dict | None = None) -> dict:
     """Delivery of one PRD: tasks, done, released, latest release, and merged pull requests.
 
     `released` is None when the project has recorded no release: such a project shows merged
@@ -222,7 +223,9 @@ def _delivery(db: Session, items: list, index, has_releases: bool, *, public: bo
         else:
             rel = index.first(sha)
             state = "released" if rel else "unreleased"
-            if rel is None and releases_svc.predates_records(db, it, index.first_published):
+            predates_kw = {} if merge_when is None else {"when": merge_when.get(it.id)}
+            if rel is None and releases_svc.predates_records(
+                    db, it, index.first_published, **predates_kw):
                 state = "unknown"  # older than the first recorded range: release not known
         if rel is not None:
             released += 1
@@ -301,12 +304,19 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None,
             wstmt = wstmt.where(Prd.project_id == project_id)
         prds_by_id.update({p.id: p for p in db.scalars(wstmt)})
 
+    from app.services import audit_export
     from app.services import releases as releases_svc
 
     # One release read and one index for the whole board: no query per card.
     rel_rows = releases_svc.list_releases(db, project_id) if project_id else []
     index = releases_svc.ReleaseIndex(rel_rows)
     show_prs = not public or repo_known_public(db, project_id)
+    # One merge-time read for the whole board when any release is recorded.
+    merge_when = None
+    if rel_rows:
+        merged_items = [it for its in by_prd.values() for it in its
+                        if it.status == "done" and audit_export.is_merged(it)]
+        merge_when = audit_export.merge_times(db, merged_items)
 
     lanes: dict[str, list[dict]] = {k: [] for k in LANES}
     for prd in prds:
@@ -323,7 +333,8 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None,
             "drain_live": prd.id in live,
             "note": READY_TO_CLOSE if all_done else None,
             "flags": _flags(prd, items, deps, prds_by_id),
-            "delivery": _delivery(db, items, index, bool(rel_rows), public=public, show_prs=show_prs),
+            "delivery": _delivery(db, items, index, bool(rel_rows), public=public, show_prs=show_prs,
+                                 merge_when=merge_when),
         })
     # Next: a decomposed PRD with nothing started heads the lane; not-decomposed follows.
     lanes["next"].sort(key=lambda c: 0 if c["rule"] == RULE_DECOMPOSED else 1)
