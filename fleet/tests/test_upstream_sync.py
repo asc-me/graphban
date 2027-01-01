@@ -653,6 +653,65 @@ def test_a_conflicting_non_ascii_name_keeps_our_version_when_target_has_the_sent
     assert _git(repo, "rev-parse", f"{resolved.tree}:{name}") == ours
 
 
+def test_a_non_ascii_conflict_stays_kept_when_git_bytes_would_be_read_as_cp1252(
+        monkeypatch, tmp_path):
+    """The Windows ANSI code page must not decide a `-z` path (GRPH-3561).
+
+    `subprocess` `text=True` with no encoding decodes git's UTF-8 bytes as cp1252 there.
+    Both reads that compare the path — `merge-tree -z` for the sent key, and `ls-tree -z`
+    for `named != path` — go through `_git`, so this fails if either is left to the locale.
+    """
+    name = "naïve.txt"
+    raw = name.encode("utf-8")
+    blob = "cafebabe"
+    tree_id = "deadbeef"
+    merge_z = f"{tree_id}\0".encode() + raw + b"\0"
+    listed = f"100644 blob {blob}\t".encode() + raw + b"\0"
+
+    def run(argv, **kw):
+        args = list(argv)
+        cmd = args[3] if len(args) > 3 and args[0] == "git" and args[1] == "-C" else ""
+        encoding = kw.get("encoding")
+        errors = kw.get("errors") or "strict"
+        if kw.get("text") and not encoding:
+            encoding = "cp1252"
+
+        def dec(payload: bytes) -> str:
+            return payload.decode(encoding or "utf-8", errors=errors)
+
+        if cmd == "rev-parse":
+            spec = next((part for part in args if ":" in part), "")
+            if spec:
+                path = spec.split(":", 1)[1]
+                if path == name:
+                    return subprocess.CompletedProcess(argv, 0, blob + "\n", "")
+                return subprocess.CompletedProcess(argv, 1, "", "missing")
+            return subprocess.CompletedProcess(argv, 0, "abc123\n", "")
+        if cmd == "merge-tree" and "-z" in args:
+            return subprocess.CompletedProcess(argv, 1, dec(merge_z), "")
+        if cmd == "merge-tree":
+            return subprocess.CompletedProcess(argv, 1, tree_id + "\n", "")
+        if cmd == "read-tree":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if cmd == "ls-tree":
+            return subprocess.CompletedProcess(argv, 0, dec(listed), "")
+        if cmd == "update-index":
+            assert name in args
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if cmd == "write-tree":
+            return subprocess.CompletedProcess(argv, 0, "written\n", "")
+        return subprocess.CompletedProcess(argv, 1, "", f"unhandled {args}")
+
+    monkeypatch.setattr(upstream_sync.subprocess, "run", run)
+    resolved = upstream_sync.resolve_squash_conflicts(
+        tmp_path, "theirs", "ours", {name: blob})
+
+    assert resolved.checked is True
+    assert resolved.kept == (name,)
+    assert resolved.ticket == ()
+    assert resolved.tree == "written"
+
+
 def test_a_failed_read_of_our_version_never_removes_the_file_from_the_merge(
         monkeypatch, tmp_path):
     repo = _init_git(tmp_path / "failed-read", "main")
