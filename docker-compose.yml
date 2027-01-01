@@ -108,6 +108,9 @@ services:
       # How often the leader pulls GitHub check-runs. 0 disables. A head is still
       # polled at most every 60s (GRPH-1822).
       CI_PULL_SECONDS: ${CI_PULL_SECONDS:-60}
+      # How often the leader records whether each project's repositories are public.
+      # 0 disables. The public roadmap only reads the recorded answer (GRPH-3716).
+      REPO_VISIBILITY_SECONDS: ${REPO_VISIBILITY_SECONDS:-300}
       # Settings the guides and quick start tell a self-hoster to put in `.env`. None was
       # forwarded before GRPH-3370, so setting one did nothing and said nothing. Each default
       # is the one in backend/app/config.py, so an unset (or blank) value changes nothing;

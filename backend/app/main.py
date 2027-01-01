@@ -364,6 +364,13 @@ async def lifespan(app: FastAPI):
         logger.info("ci pull loop started")
         ci_pull_task = asyncio.create_task(_ci_pull_loop())
 
+    # Repository visibility (GRPH-3716): leader-only, `0` disables. The public roadmap
+    # only reads the recorded answer; this loop is what asks GitHub.
+    repo_visibility_task = None
+    if is_leader and settings.repo_visibility_seconds > 0:
+        logger.info("repo visibility loop started")
+        repo_visibility_task = asyncio.create_task(_repo_visibility_loop())
+
     # Registration sender (GRPH-2108): leader-only, `0` stops it (the suite drives
     # `registration.send_due`). There is no setting that turns registration itself off —
     # a stopped loop leaves rows pending, never drops them.
@@ -383,8 +390,8 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         for task in (retry_task, export_task, judge_task, update_task, grant_task, sweep_task,
-                     tls_task, flush_task, proposal_task, ci_pull_task, registration_task,
-                     forward_task):
+                     tls_task, flush_task, proposal_task, ci_pull_task, repo_visibility_task,
+                     registration_task, forward_task):
             if task is not None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -641,6 +648,30 @@ async def _ci_pull_loop() -> None:
         except Exception:  # noqa: BLE001 — silence here is the failure
             logger.warning("ci pull pass failed", exc_info=True)
         await asyncio.sleep(settings.ci_pull_seconds)
+
+
+async def _repo_visibility_loop() -> None:
+    """Ask GitHub whether each project's repositories are public. Same properties as
+    `_ci_pull_loop`: own session per pass, broad `except` inside, cancel re-raised."""
+    while True:
+        try:
+            await asyncio.to_thread(_repo_visibility_pass)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — silence here is the failure
+            logger.warning("repo visibility pass failed", exc_info=True)
+        await asyncio.sleep(settings.repo_visibility_seconds)
+
+
+def _repo_visibility_pass() -> int:
+    """One visibility refresh, session included. Runs inside a worker thread."""
+    from app.services import repo_visibility
+
+    db = _loop_session("repo_visibility")
+    try:
+        return repo_visibility.refresh_due(db)
+    finally:
+        db.close()
 
 
 async def _proposal_poll_loop() -> None:
