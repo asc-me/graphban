@@ -2359,14 +2359,28 @@ def _spec_by_slug(db: Session, project_id: str, slug: str, version: str) -> dict
     live_row = next((r for r in rows if r.status == LOCKED and r.spec_state == "live"), None)
     newer = [r for r in rows if r.status == LOCKED
              and _version_key(spec_label(r)) > _version_key(spec_label(doc))]
-    return _attach_public_review(db, project_id, to_dict(doc) | {
+    payload = {
         "body": body, "slug": slug, "spec_version": spec_label(doc),
         "version_state": state, "live": state == "live",
         "live_version": spec_label(live_row) if live_row is not None else None,
         "newer_approved": spec_label(newer[-1]) if newer else None,
         "diagrams": diagrams_svc.diagram_types(body),
         "alignment": spec_alignment.for_document(db, doc),
-    } | citations_svc.cited_by_document(db, doc))
+    }
+    if state == "live":
+        # GRPH-3464: the same evidence the Evidence tab shows, so an agent sent a compliance
+        # ticket can read what is missing. Reading writes nothing; failing to read never
+        # fails the spec.
+        from app.services import spec_evidence
+
+        try:
+            with db.begin_nested():
+                payload["evidence"] = spec_evidence.design_evidence(db, project_id, slug)
+        except Exception:  # noqa: BLE001
+            logger.exception("spec evidence unreadable for %s", slug)
+            payload["evidence"] = None
+    return _attach_public_review(
+        db, project_id, to_dict(doc) | payload | citations_svc.cited_by_document(db, doc))
 
 
 def _attach_public_review(db: Session, project_id: str, payload: dict) -> dict:
