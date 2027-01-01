@@ -325,6 +325,22 @@ def test_for_agent_reads_the_setting_and_reports_an_unreadable_target(db):
     assert after["target_checked_at"] is not None
 
 
+def test_for_agent_treats_an_unparseable_address_as_no_repository(db):
+    """An older address that `_key` still refuses reads as own with repo null.
+
+    Sabotage: remove the Validation catch in for_agent -> Validation is raised.
+    Loosening `_key` would let set_contribution accept "app".
+    """
+    with pytest.raises(Validation):
+        contrib.set_contribution(db, "core", "app", method="own")
+    for raw in ("app", "/Users/me/code/app"):
+        seen = contrib.for_agent(db, "core", raw)
+        assert seen["repo"] is None
+        assert seen["method"] == "own"
+        assert seen["target_state"] == "unknown"
+        assert seen["target_repo"] is None
+
+
 def test_target_state_migration_upgrade_and_downgrade_round_trip():
     import importlib.util
 

@@ -4203,12 +4203,10 @@ def tool_get_context(call: ToolCall) -> Any:
     project_repo = None
     if proj is not None:
         project_repo = proj.repo_url or next(iter(proj.repos or []), None)
-        if not project_repo:
-            # A legacy project with no repository recorded but one stored setting: report it
-            # rather than pretending it has no contribution (GRPH-3557).
-            stored = contributions_svc.list_for_project(db, pid)
-            if len(stored) == 1:
-                project_repo = stored[0]["repo"]
+    # One read. `contribution` stays the main repository (own, repo null, when none is
+    # recorded). `contributions` is every stored setting, ordered by repository, [] when
+    # there is none — a second repository's fork is not hidden behind the first (GRPH-3557).
+    stored = contributions_svc.list_for_project(db, pid) if pid else []
     return {
         "project_id": pid,
         "project_name": proj.name if proj else None,
@@ -4259,11 +4257,13 @@ def tool_get_context(call: ToolCall) -> Any:
         # First-run signal (AL-133): an empty project → call setup_project for a bootstrap.
         "empty": setup_svc.is_empty(db, pid) if pid else False,
         "gitops": gitops.for_agent(view),
-        # GRPH-3557, P170. The repository's contribution method beside the gitops process.
-        # Reply-only, like `release_channel`: the manifest is at its token ceiling and every
-        # key pays for a declared property. A project with no repository reads as `own`; an
-        # unreported or unreadable target carries `target_state`, never readable by default.
+        # GRPH-3557, P170. The main repository's contribution method beside the gitops
+        # process, and every stored setting beside it. Both reply-only, like
+        # `release_channel`: the manifest is at its token ceiling and every key pays for a
+        # declared property. A project with no repository reads `contribution` as `own`
+        # with repo null; an unreported or unreadable target carries `target_state`.
         "contribution": contributions_svc.for_agent(db, pid, project_repo),
+        "contributions": stored,
         # GRPH-1681. Null = the line has not been created, NOT "no bugs".
         "maintenance_line": lines_svc.context_field(db, pid),
         # GRPH-P104 S3. Unread PRD-link requests and thread messages for this project's
