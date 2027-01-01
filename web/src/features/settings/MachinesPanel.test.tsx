@@ -154,8 +154,7 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
     expect(installed).toHaveTextContent("Anthropic");
     expect(installed).toHaveTextContent("2.1.0");
     expect(installed).toHaveTextContent("available");
-    expect(within(installed).getByTestId("served-tier-claude")).toHaveTextContent("cheap · frontier · s");
-    expect(installed).not.toHaveTextContent("claude:opus");
+    expect(within(installed).getByTestId("served-tier-claude")).toHaveTextContent("cheap · claude:sonnet, frontier · claude:opus, s · claude:fable");
     expect(within(installed).getByRole("button", { name: "Test claude" })).toBeTruthy();
     // Claude is listed for every tier and is signed in, so a missing qwen is not a warning.
     expect(within(card).queryByTestId("tier-warning")).toBeNull();
@@ -179,7 +178,7 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
     show();
     const card = await screen.findByTestId("machine-row");
     await within(card).findByTestId("served-tier-claude");
-    expect(within(card).getByTestId("served-tier-claude")).toHaveTextContent("cheap · frontier · s");
+    expect(within(card).getByTestId("served-tier-claude")).toHaveTextContent("cheap · claude:sonnet, frontier · claude:opus, s · claude:fable");
     expect(within(card).queryByTestId("tier-warning")).toBeNull();
     expect(card.textContent).not.toMatch(/names (agy|dsh|codex|qwen-code|gbagent|cursor-agent)/);
   });
@@ -214,12 +213,12 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
       "nothing here can serve s",
     ]);
     expect(laptop).toHaveTextContent("run `claude` and type `/login`");
-    expect(within(laptop).getByTestId("served-tier-claude")).toHaveTextContent("cheap · frontier · s");
+    expect(within(laptop).getByTestId("served-tier-claude")).toHaveTextContent("cheap · claude:sonnet, frontier · claude:opus, s · claude:fable");
     // Grok is listed for frontier and s. Cheap has no signed-in harness on this card.
     expect(within(desk).getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
       "nothing here can serve cheap",
     ]);
-    expect(within(desk).getByTestId("served-tier-grok")).toHaveTextContent("frontier · s");
+    expect(within(desk).getByTestId("served-tier-grok")).toHaveTextContent("frontier · grok:grok-4.7, s · grok:grok-4.7");
     expect(desk.textContent).not.toMatch(/nothing here can serve frontier/);
   });
 
@@ -252,13 +251,13 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
       ],
     })]);
     show();
-    expect(await screen.findByTestId("served-tier-claude")).toHaveTextContent("cheap · frontier · s");
+    expect(await screen.findByTestId("served-tier-claude")).toHaveTextContent("cheap · claude:sonnet, frontier · claude:opus, s · claude:fable");
     expect(api.fleetTierMap).toHaveBeenCalledWith("core");
     await userEvent.click(screen.getByRole("button", { name: "switch-project" }));
-    await waitFor(() => expect(screen.getByTestId("served-tier-grok")).toHaveTextContent(/^cheap$/));
+    await waitFor(() => expect(screen.getByTestId("served-tier-grok")).toHaveTextContent(/^cheap · grok:fast$/));
     expect(api.fleetTierMap).toHaveBeenCalledWith("othr");
     expect(screen.getByTestId("served-tier-claude")).toHaveTextContent("serves no tier on this project");
-    expect(screen.queryByText("cheap · frontier · s")).toBeNull();
+    expect(screen.queryByText("cheap · claude:sonnet, frontier · claude:opus, s · claude:fable")).toBeNull();
   });
 
   it("an unserved tier map is not a clean 'no warnings'", async () => {
@@ -654,5 +653,63 @@ describe("Settings → Machines web Test (GRPH-2763)", () => {
     await waitFor(() => expect(api.machines.mock.calls.length).toBeGreaterThan(calls));
     expect(await screen.findByText("desk-after-focus")).toBeTruthy();
     expect(screen.queryByText("laptop")).toBeNull();
+  });
+});
+
+describe("Settings → Machines failure facts (GRPH-3648)", () => {
+  it("shows the stored detail and the last available time for a failed test", async () => {
+    const good = new Date(Date.now() - 2 * 3600_000).toISOString();
+    api.machines.mockResolvedValue([machine({
+      harness_states: [harness({ test_state: "error", detail: "401 from the provider", last_available_at: good })],
+    })]);
+    show();
+    expect(await screen.findByTestId("test-detail-claude")).toHaveTextContent("401 from the provider");
+    expect(screen.getByTestId("last-available-claude")).toHaveTextContent(/last available 2h ago/);
+  });
+
+  it("shows neither for a passing test", async () => {
+    api.machines.mockResolvedValue([machine({
+      harness_states: [harness({ detail: "fine", last_available_at: new Date().toISOString() })],
+    })]);
+    show();
+    await screen.findByTestId("harness-claude");
+    expect(screen.queryByTestId("test-detail-claude")).toBeNull();
+    expect(screen.queryByTestId("last-available-claude")).toBeNull();
+  });
+
+  it("names the model on each tier and omits a trailing colon for an empty one", async () => {
+    api.machines.mockResolvedValue([machine({
+      harness_states: [harness(), harness({ name: "qwen-code", display_name: "Qwen" })],
+    })]);
+    show();
+    expect(await screen.findByTestId("served-tier-claude")).toHaveTextContent("frontier · claude:opus");
+    const qwen = screen.getByTestId("served-tier-qwen-code");
+    expect(qwen).toHaveTextContent("cheap");
+    expect(qwen.textContent).not.toMatch(/:/);
+  });
+
+  it("draws a reachable web Test that ended in error as an alert", async () => {
+    api.machines.mockResolvedValue([machine({ harness_states: [harness()] })]);
+    api.testMachineHarness.mockResolvedValue({
+      reachable: true, name: "claude", state: "error", reply: "", detail: "quota exhausted",
+      tested_at: new Date().toISOString(), received_at: null, seconds: 1, command: "",
+    });
+    show();
+    await userEvent.click(await screen.findByRole("button", { name: "Test claude" }));
+    expect(await screen.findByRole("alert", { name: "" })).toBeTruthy();
+    expect(await screen.findByTestId("test-error-claude")).toHaveTextContent("quota exhausted");
+  });
+
+  it("explains the missing bridge once, and only when it is missing", async () => {
+    api.machines.mockResolvedValue([machine({ bridge_reachable: false, harness_states: [harness(), harness({ name: "grok" })] })]);
+    const view = show();
+    const note = await screen.findByTestId("bridge-down");
+    expect(note).toHaveTextContent("The harness bridge isn't running on this machine");
+    expect(screen.getAllByTestId("bridge-down")).toHaveLength(1);
+    view.unmount();
+    api.machines.mockResolvedValue([machine({ harness_states: [harness()] })]);
+    show();
+    await screen.findByTestId("harness-claude");
+    expect(screen.queryByTestId("bridge-down")).toBeNull();
   });
 });
