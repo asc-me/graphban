@@ -548,3 +548,128 @@ def test_sendback_on_trunk_is_dropped_as_base_not_found(tmp_path):
     git(r, "merge", "-q", "work")
     tasks, dropped = R.harvest_sendbacks(r, [{"sent_back": bad, "signed_off": fixed}], commands=CMDS)
     assert tasks == [] and dropped[0].reason == "base_not_found"
+
+
+# --- pairs from the server, their words, and the repo suite (GRPH-3725) -----------------------
+
+SPEC = "Make mod.ok true.\n\n## Acceptance\n- ok returns True\n- a test covers it\n"
+
+
+def _pair(bad, fixed, **over):
+    return {"sent_back": bad, "signed_off": fixed, "item": "it_123", "title": "Fix GRPH-77 mod (PR #9)",
+            "description": "Make mod.ok true (GRPH-77, see #9).\n\n## Acceptance\n- ok returns True\n"
+                           "- a test covers it\n", "pr_number": 9, **over}
+
+
+def test_both_tasks_of_a_pair_carry_the_same_ticket_words_and_no_way_to_look_it_up(tmp_path):
+    R, r, base, bad, fixed, *_ = _sendback_repo(tmp_path)
+    tasks, _ = R.harvest_sendbacks(r, [_pair(bad, fixed)], commands=CMDS)
+    assert [t["capabilities"] for t in tasks] == [["F1"], ["F2"]]
+    a, b = tasks
+    for key in ("title", "description", "acceptance"):
+        assert a[key] == b[key]
+    assert a["acceptance"] == ["ok returns True", "a test covers it"]
+    assert "Make mod.ok true" in a["description"] and a["title"].startswith("Fix")
+    blob = json.dumps([{k: v for k, v in t.items() if k != "pair"} for t in tasks])
+    for leak in ("GRPH-77", "it_123", "#9", "fix mod with a test"):
+        assert leak not in blob
+
+
+def test_a_commit_only_on_the_pull_requests_ref_is_fetched_and_the_clone_is_left_alone(tmp_path):
+    R, origin, base, bad, fixed, *_ = _sendback_repo(tmp_path)
+    git(origin, "update-ref", "refs/pull/9/head", fixed)
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    git(clone, "init", "-q", "-b", "main")
+    git(clone, "remote", "add", "origin", str(origin))
+    git(clone, "fetch", "-q", "origin", "main")
+    git(clone, "checkout", "-q", "-B", "main", "origin/main")
+    assert subprocess.run(["git", "-C", str(clone), "cat-file", "-e", bad]).returncode != 0
+    heads, head, status = (git(clone, "for-each-ref", "refs/heads"), git(clone, "rev-parse", "HEAD"),
+                           git(clone, "status", "--porcelain"))
+    tasks, dropped = R.harvest_sendbacks(clone, [_pair(bad, fixed)], commands=CMDS)
+    assert [t["ref"] for t in tasks] == [bad, fixed], dropped
+    assert (git(clone, "for-each-ref", "refs/heads"), git(clone, "rev-parse", "HEAD"),
+            git(clone, "status", "--porcelain")) == (heads, head, status)
+
+
+def test_a_commit_that_cannot_be_read_is_dropped_as_unknown_commit(tmp_path):
+    R, r, base, bad, fixed, *_ = _sendback_repo(tmp_path)
+    tasks, dropped = R.harvest_sendbacks(r, [_pair("0" * 40, fixed)], commands=CMDS)
+    assert tasks == [] and [d.reason for d in dropped] == ["unknown_commit"]
+
+
+def test_harvest_reviews_with_no_file_reads_the_servers_pairs_and_with_a_file_is_unchanged(
+        tmp_path, monkeypatch):
+    R, r, base, bad, fixed, *_ = _sendback_repo(tmp_path)
+    seen = {}
+
+    class Fake:
+        def __init__(self, *a, **k): pass
+
+        def list_sendback_pairs(self, project, *, limit):
+            seen["limit"] = limit
+            return [_pair(bad, fixed)]
+
+    monkeypatch.setattr(cli, "Graphban", Fake)
+    monkeypatch.setattr(R.harvest_mod, "PY_COMMAND", PYTEST)
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    assert cli.main(["bench", "harvest", "--reviews", "--repo", str(r), "--server", "http://x",
+                     "--project", "p", "--limit", "7"]) == 0
+    assert seen["limit"] == 7
+    from_server = json.loads((r / ".gbfleet" / "bench-review-tasks.json").read_text())
+    assert [t["expect"] for t in from_server] == ["bounce", "sign_off"]
+    path = tmp_path / "pairs.json"
+    path.write_text(json.dumps([_pair(bad, fixed)]))
+    assert cli.main(["bench", "harvest", "--reviews", str(path), "--repo", str(r)]) == 0
+    assert json.loads((r / ".gbfleet" / "bench-review-tasks.json").read_text()) == from_server
+
+
+def test_client_reads_pairs_from_the_server():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(200, json={"pairs": [{"sent_back": "a", "signed_off": "b"}]})
+
+    g = Graphban("http://x", "k", project_id="p")
+    g._http = httpx.Client(transport=httpx.MockTransport(handler))
+    assert g.list_sendback_pairs("p", limit=3) == [{"sent_back": "a", "signed_off": "b"}]
+    assert "/api/bench/sendback-pairs" in seen["url"] and "limit=3" in seen["url"]
+
+
+def test_adopting_one_review_task_adopts_both_and_again_posts_the_same_ids(tmp_path, monkeypatch, capsys):
+    R, r, base, bad, fixed, *_ = _sendback_repo(tmp_path)
+    tasks, _ = R.harvest_sendbacks(r, [_pair(bad, fixed)], commands=CMDS)
+    (r / ".gbfleet").mkdir()
+    (r / ".gbfleet" / "bench-review-tasks.json").write_text(json.dumps(tasks))
+    sent = []
+
+    class Fake(AdoptFake):
+        def adopt_suite(self, *, expected_version, tasks):
+            sent.append(tasks)
+            return {"version": expected_version + 1}
+
+    monkeypatch.setattr(cli, "Graphban", Fake)
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    argv = ["bench", "adopt", tasks[0]["id"], "--repo", str(r), "--server", "http://x", "--project", "p"]
+    assert cli.main(argv) == 0 and cli.main(argv) == 0
+    assert "together" in capsys.readouterr().out
+    for got in sent:
+        assert [(t["expect"], t["capabilities"]) for t in got] == [("bounce", ["F1"]), ("sign_off", ["F2"])]
+        assert all("pair" not in t for t in got)
+    assert [t["id"] for t in sent[0]] == [t["id"] for t in sent[1]]
+
+
+def test_a_suite_review_task_whose_commits_cannot_be_fetched_is_harness_error(tmp_path):
+    from gbfleet.bench import run as run_mod
+    from gbfleet.bench.suite import Check, Task
+
+    R, r, base, bad, fixed, *_ = _sendback_repo(tmp_path)
+    task = Task(id="x", kind="review", base_sha=base, title="t", description="", acceptance=(),
+                touchpoints=(), capabilities=("F1",), size_band="S", check=Check("true", ("t",)),
+                reference="", expect="bounce", ref="1" * 40, quick=False)
+    got = run_mod._run_review(task, "c", repo=r, scratch=None, start=None, limits=None,
+                              clock=lambda: 0.0, sleep=lambda s: None, cut=None, stop=None,
+                              reap=None, read_verdict=None, seat={})
+    assert got.outcome == "harness_error" and "cannot fetch" in got.detail

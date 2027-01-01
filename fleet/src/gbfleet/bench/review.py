@@ -144,6 +144,66 @@ def _resolve(repo: Path, ref: str) -> str | None:
     return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
 
 
+#: Where a commit fetched for the bench is kept reachable: a private namespace, so the user's
+#: branches, tags and working tree are never touched (GRPH-3725).
+FETCHED_REF_PREFIX = "refs/gbfleet-bench/fetched"
+FETCH_TIMEOUT_SECONDS = 120
+
+
+def _fetch(repo: Path, *args: str) -> bool:
+    try:
+        done = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "--no-tags", *args],
+                              check=False, capture_output=True, text=True,
+                              timeout=FETCH_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def fetch_commit(repo: Path, sha: str, pr_number: int | None = None) -> str | None:
+    """Make `sha` readable in `repo`, fetching it when the clone lacks it, and return the full
+    sha (None when it still cannot be read). Tried in order: the pull request's own ref
+    (`refs/pull/N/head`), then the sha itself. Either lands in `refs/gbfleet-bench/fetched/`,
+    never in a branch, so the current branch and working tree stay as they were."""
+    repo = Path(repo)
+    found = _resolve(repo, sha) if sha else None
+    if found or not sha or not all(c in "0123456789abcdefABCDEF" for c in sha):
+        return found
+    private = f"{FETCHED_REF_PREFIX}/{sha}"
+    if pr_number:
+        _fetch(repo, "origin", f"+refs/pull/{int(pr_number)}/head:{FETCHED_REF_PREFIX}/pr-{int(pr_number)}")
+        found = _resolve(repo, sha)
+        if found:
+            _git(repo, "update-ref", private, found)
+            return found
+    if _fetch(repo, "origin", f"+{sha}:{private}"):
+        return _resolve(repo, sha)
+    return None
+
+
+def ensure_task_commits(repo: Path, task: Task) -> str | None:
+    """Fetch a suite task's `base_sha` and `ref` when the clone lacks them. None when both are
+    readable, else the reason: the bench machine is often not the one that harvested."""
+    for name, sha in (("base_sha", task.base_sha), ("ref", task.ref)):
+        if sha and fetch_commit(repo, sha) is None:
+            return f"cannot fetch {name} {sha[:10]} into this clone"
+    return None
+
+
+def scrub_words(text: str, *, item: str = "", pr_number: int | None = None) -> str:
+    """`text` without the ticket's id (stored or rendered, `ABC-123`) or its pull request
+    number, so a reviewer cannot look the answer up from the task's words."""
+    import re
+
+    if item:
+        text = text.replace(item, "")
+    text = re.sub(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b", "", text)
+    if pr_number:
+        text = re.sub(rf"(?:pull/|pulls/|merge_requests/|#|\bPR\s*#?\s*|\bpull request\s*#?\s*){int(pr_number)}\b",
+                      "", text, flags=re.I)
+    return text
+
+
 def _trunk(repo: Path, pair: dict) -> str | None:
     """The trunk the branch was cut from: the pair's own `trunk`, else origin/main, main, master."""
     for name in ([str(pair["trunk"])] if pair.get("trunk") else []) + ["origin/main", "main", "master"]:
@@ -168,8 +228,24 @@ def _work_base(repo: Path, trunk: str | None, ref: str) -> str | None:
     return base
 
 
+#: The leaf each side of a pair counts for: the sent-back task is F1, the signed-off one F2.
+PAIR_CAPABILITIES = {"bounce": "F1", "sign_off": "F2"}
+
+
+def _spec_words(pair: dict, title: str) -> tuple[str, list[str]]:
+    """The ticket's description and acceptance for both tasks of a pair, with its id and pull
+    request number removed. `description` may hold the `## Acceptance` section (the server's
+    raw text); it is split the way `bench adopt` splits an item."""
+    item, pr = str(pair.get("item") or ""), pair.get("pr_number")
+    spec = harvest_mod.spec_from_item({"description": str(pair.get("description") or "")})
+    description = spec["description"] if spec else ""
+    acceptance = [str(a) for a in (pair.get("acceptance") or spec and spec["acceptance"] or [])]
+    clean = lambda t: " ".join(scrub_words(t, item=item, pr_number=pr).split())  # noqa: E731
+    return clean(description) if description.strip() else title, [c for c in map(clean, acceptance) if c]
+
+
 def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.RUNS,
-                      capability: str = "F2",
+                      capability: str | None = None,
                       commands: dict[str, str] | None = None) -> tuple[list[dict], list[Dropped]]:
     """Review-task bodies from `pairs` of `{"sent_back", "signed_off", "title"?, "item"?}`: a
     commit a reviewer sent back and the later commit that fixed it. A pair is kept only when
@@ -185,9 +261,11 @@ def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.
     dropped: list[Dropped] = []
     for pair in pairs:
         raw_bad, raw_good = str(pair.get("sent_back") or ""), str(pair.get("signed_off") or "")
-        title = str(pair.get("title") or "")
-        bad = _resolve(repo, raw_bad) if raw_bad else None
-        good = _resolve(repo, raw_good) if raw_good else None
+        title = " ".join(scrub_words(str(pair.get("title") or ""), item=str(pair.get("item") or ""),
+                                     pr_number=pair.get("pr_number") if isinstance(pair.get("pr_number"), int) else None).split())
+        pr_number = pair.get("pr_number") if isinstance(pair.get("pr_number"), int) else None
+        bad = fetch_commit(repo, raw_bad, pr_number) if raw_bad else None
+        good = fetch_commit(repo, raw_good, pr_number) if raw_good else None
         if bad is None or good is None:
             missing = raw_bad if bad is None else raw_good
             dropped.append(Dropped(raw_bad or raw_good, "unknown_commit", title,
@@ -225,14 +303,15 @@ def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.
         if drop:
             dropped.append(Dropped(bad, drop[0], title, drop[1]))
             continue
-        item = str(pair.get("item") or "")
+        words, acceptance = _spec_words(pair, title)
         for ref, expect in ((bad, "bounce"), (good, "sign_off")):
             names = _git(repo, "diff", "--name-only", bases[ref], ref).stdout.splitlines()
             tasks.append({
                 "kind": "review", "base_sha": bases[ref], "title": title[:256],
-                "description": title + (f" ({item})" if item else ""),
-                "acceptance": [], "touchpoints": [p for p in names if not harvest_mod.is_test_path(p)],
-                "capabilities": [capability], "size_band": "S",
+                "description": words,
+                "acceptance": acceptance, "touchpoints": [p for p in names if not harvest_mod.is_test_path(p)],
+                "capabilities": [capability or PAIR_CAPABILITIES[expect]], "size_band": "S",
+                "pair": f"{bad[:10]}-{good[:10]}",
                 "check": {"command": cmd, "tests": files},
                 "id": f"r-{ref[:10]}", "expect": expect, "ref": ref,
             })

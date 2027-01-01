@@ -134,6 +134,26 @@ in neither diff. A pair with no such base is dropped as `base_not_found`. Both t
 same title and description (the pair's `title`, else "Review this change"; never the fix's
 commit message), and their ids are built from the ref, so nothing says which is which.
 
+**Finding the pairs.** With no file, `gbfleet bench harvest --reviews --server URL --project ID`
+reads the pairs from the server (`GET /api/bench/sendback-pairs`): a commit a reviewer sent back
+and the commit of the newest later sign-off of the same done ticket, when the two differ. A
+send-back no reviewer made (red CI, a conflict, a delivery fault) is not a pair. `--limit` caps
+how many are tried. With a file it works as before. A commit the clone lacks is fetched from the
+pull request's own ref (`refs/pull/N/head`), else by its sha, into `refs/gbfleet-bench/fetched/`;
+your branches and working tree are not changed. One that still cannot be read is dropped as
+`unknown_commit`.
+
+**The task's words.** Both tasks carry the ticket's title, description and acceptance, the same
+in both. The ticket id, the pull request number, the send-back reason and the fix's message are
+not in them.
+
+**Adding them to the suite.** `gbfleet bench adopt IDS` takes these review task ids as well as
+build candidates, and posts them to the repo suite. Naming one adds both tasks of the pair, and
+the output says so. The sent-back task counts for F1, the signed-off task for F2. Adopting again
+replaces the same ids, so no duplicates. Before a run, `bench run` fetches a suite task's
+`base_sha` and `ref` when the clone lacks them; when they cannot be fetched the outcome is
+`harness_error`, never a wrong answer by the model.
+
 ## The validity guard
 
 A task can only measure models if it tells them apart. A task that every model fails, or that

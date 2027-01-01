@@ -1328,3 +1328,81 @@ def post_task_outcome(db: Session, *, project_id: str, request_id: str, body: di
         req.claimed_by, req.lease_expires_at = None, None
     db.flush()
     return request_dict(req)
+
+
+# --- send-back pairs for review tasks (GRPH-3725) ---------------------------------------------
+
+PAIRS_LIMIT_DEFAULT = 50
+PAIRS_LIMIT_MAX = 500
+
+
+def _pr_number(item) -> int | None:
+    """The pull request number on the item's recorded `pr` (or `github_url`), when it has one."""
+    import re
+
+    from app.services import live as live_svc
+
+    url = live_svc._pr_url(item)  # noqa: SLF001 - one rule for which URL is the PR's
+    m = re.search(r"/(?:pull|pulls|merge_requests)/(\d+)", url or "")
+    return int(m.group(1)) if m else None
+
+
+def sendback_pairs(db: Session, project_id: str, *, limit: int = PAIRS_LIMIT_DEFAULT) -> list[dict]:
+    """Pairs of a commit a reviewer sent back and the commit of the newest later sign-off of
+    the same done ticket, newest send-back first. Read from `harness_review_checks`: a bounce
+    no reviewer made (red CI, a conflict, a delivery fault) has no row there, so is no pair.
+    A sign-off at the same commit is no fix, so it is not a pair."""
+    from app.models import HarnessReviewCheck, Item
+    from app.services import fleet as fleet_svc
+
+    limit = max(1, min(int(limit), PAIRS_LIMIT_MAX))
+    rows = db.execute(
+        select(HarnessReviewCheck.item_id, HarnessReviewCheck.verdict,
+               HarnessReviewCheck.head_commit, HarnessReviewCheck.verdict_at,
+               HarnessReviewCheck.checked_at)
+        .join(Item, Item.id == HarnessReviewCheck.item_id)
+        .where(HarnessReviewCheck.project_id == project_id, Item.status == "done",
+               HarnessReviewCheck.head_commit.is_not(None), HarnessReviewCheck.head_commit != "",
+               HarnessReviewCheck.verdict.in_(("bounced", "signed_off")))
+    ).all()
+
+    def when(r):
+        return r.verdict_at or r.checked_at
+
+    def aware(d):
+        return d.replace(tzinfo=timezone.utc) if d is not None and d.tzinfo is None else d
+
+    by_item: dict[str, list] = {}
+    for r in rows:
+        by_item.setdefault(r.item_id, []).append(r)
+    found: list[tuple] = []
+    for item_id, checks in by_item.items():
+        checks.sort(key=lambda r: aware(when(r)))
+        signed = [r for r in checks if r.verdict == "signed_off"]
+        if not signed:
+            continue
+        for bad in (r for r in checks if r.verdict == "bounced"):
+            later = [s for s in signed if aware(when(s)) > aware(when(bad))]
+            if not later:
+                continue
+            good = later[-1]
+            if good.head_commit == bad.head_commit:
+                continue
+            found.append((aware(when(bad)), item_id, bad.head_commit, good.head_commit))
+    found.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    seen: set[tuple[str, str]] = set()
+    out: list[dict] = []
+    for _at, item_id, bad, good in found:
+        if (bad, good) in seen:
+            continue
+        seen.add((bad, good))
+        item = db.get(Item, item_id)
+        description = item.description or ""
+        out.append({
+            "item": item_id, "title": item.title, "description": description,
+            "acceptance": fleet_svc.extract_acceptance_clauses(description),
+            "pr_number": _pr_number(item), "sent_back": bad, "signed_off": good,
+        })
+        if len(out) >= limit:
+            break
+    return out
