@@ -1090,7 +1090,7 @@ class AttemptIn(BaseModel):
 
 
 @router.post("/attempts")
-def post_attempt(body: AttemptIn, request: Request, db: Session = Depends(get_db),
+def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
                  key: ApiKey = Depends(_fleet_key)):
     """What only the supervisor knows, posted twice per child (PRD-38 D3).
 
@@ -1143,8 +1143,7 @@ def post_attempt(body: AttemptIn, request: Request, db: Session = Depends(get_db
         if (body.instructions or "").strip():
             harness_svc.keep_instructions(
                 db, target=target, fleet_text=body.instructions,
-                secrets=[request.headers.get("x-api-key"),
-                         request.headers.get("authorization")])
+                secrets=[])
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
     # arrives before the outcome does — which a launch post always is. The runtime facts are

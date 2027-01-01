@@ -1020,7 +1020,7 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
                               "token_source exit_meaning branch_published diff_shape "
                               "tool_errors session_id last_turn_at session_host "
                               "resumed_session context_full served_model backfill "
-                              "setup_seconds test_seconds"),
+                              "setup_seconds test_seconds instructions"),
         not_found="no such attempt"),
     ("GET", "/fleet/spend-limits"): PrdKeyRoute(ids={"query:project_id": "project"}),
     ("GET", "/fleet/watcher-attempts"): PrdKeyRoute(refused=_WATCHER_RECORD),
