@@ -276,7 +276,7 @@ export function TriageView() {
   const selRowId = sel?.id ?? null;
   useEffect(() => { setNotice(null); setAsking(null); }, [selRowId]);
   const actions = useMemo(
-    () => (decisionPending || !sel ? [] : actionsFor(sel, projectId, line))
+    () => (decisionPending || !sel ? [] : actionsFor(sel, projectId, line, playing === sel.id))
       // Accept waits for the typed-out answer to finish, the key as well as the button.
       .filter((a) => !(a.acceptsRuling && playing === sel?.id)),
     [decisionPending, sel, projectId, line, playing],
@@ -420,7 +420,7 @@ export function TriageView() {
           return;
         }
       }
-      const hit = actions.find((a) => a.key === k);
+      const hit = actions.find((a) => a.key === k || a.alias === k);
       if (hit) { e.preventDefault(); trigger(hit); }
     };
     window.addEventListener("keydown", onKey);
