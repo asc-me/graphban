@@ -253,7 +253,7 @@ it("with no watcher reporting, says so, names the command, and never shows the t
     "from the repository's checkout",
   );
   expect(command).toContain(
-    "gban fleet service install --name target-moved -- --repo .",
+    "gban fleet service install --name target-moved-core -- --repo .",
   );
   expect(command).toContain("--on target-moved");
   expect(command).toContain("--server");
