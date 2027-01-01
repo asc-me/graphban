@@ -106,6 +106,14 @@ def get_suite(project_id: str | None = None, db: Session = Depends(get_db),
     return bench_svc.get_suite(db, pid)
 
 
+@router.get("/sendback-pairs")
+def sendback_pairs(project_id: str | None = None, limit: int = bench_svc.PAIRS_LIMIT_DEFAULT,
+                   db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
+    """Commits a reviewer sent back and the commit that was later signed off (GRPH-3725)."""
+    pid = _read_project(principal, project_id, db)
+    return {"pairs": bench_svc.sendback_pairs(db, pid, limit=limit)}
+
+
 @router.post("/suite/adopt")
 def adopt(body: dict, project_id: str | None = None, db: Session = Depends(get_db),
           key=Depends(get_agent_key)):

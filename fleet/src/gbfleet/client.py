@@ -77,6 +77,8 @@ SUITE_PATH = "/api/bench/suite"
 BENCH_RESULTS_PATH = "/api/bench/results"
 BENCH_SEAT_PATH = "/api/bench/seat"
 SUITE_ADOPT_PATH = "/api/bench/suite/adopt"
+#: Commits a reviewer sent back and the later commit signed off (GRPH-3725): a read.
+SENDBACK_PAIRS_PATH = "/api/bench/sendback-pairs"
 #: A baseline run (GRPH-P98 §4): open it for a scratch project and seats, post its results.
 BENCH_RUNS_PATH = "/api/bench/runs"
 BENCH_RESULTS_PATH = "/api/bench/results"
@@ -1259,6 +1261,26 @@ class Graphban:
         if not isinstance(parsed, dict):
             raise ObservationRefused(f"{SUITE_PATH}: reply was not an object")
         return parsed
+
+    def list_sendback_pairs(self, project_id: str, *, limit: int = 50, timeout: float = 30.0) -> list[dict]:
+        """Pairs of a reviewer's send-back and the later sign-off commit, newest first."""
+        url = self.base_url.rstrip("/") + SENDBACK_PAIRS_PATH
+        try:
+            reply = self._client().get(url, params={"project_id": project_id, "limit": limit},
+                                       timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{SENDBACK_PAIRS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{SENDBACK_PAIRS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            pairs = reply.json().get("pairs")
+        except (ValueError, AttributeError) as exc:
+            raise ObservationRefused(f"{SENDBACK_PAIRS_PATH}: not JSON") from exc
+        if not isinstance(pairs, list):
+            raise ObservationRefused(f"{SENDBACK_PAIRS_PATH}: reply carried no pairs list")
+        return [p for p in pairs if isinstance(p, dict)]
 
     def list_bench_results(self, project_id: str, *, timeout: float = 20.0) -> list[dict]:
         """The project's baseline records, newest first."""
