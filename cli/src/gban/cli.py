@@ -2920,6 +2920,43 @@ def _until_with_adapter(rest: list[str]) -> list[str] | None:
     return [rest[0], "--adapter", adapter, *rest[1:]]
 
 
+def _absolute_service_repo(argv: list[str]) -> list[str]:
+    """Replace a relative `--repo` after `--` with the checkout it names (GRPH-3720).
+
+    `gbfleet service install` refuses a relative `--repo` before `install_args` can
+    resolve it. A relative path stored in the unit is read later against the
+    supervisor's working directory, not the checkout this command was typed in.
+    Resolve here, while that checkout is still the process cwd, and forward the
+    absolute path. An absolute `--repo` is left as written.
+    """
+    try:
+        cut = argv.index("--")
+    except ValueError:
+        return argv
+    head, tail = argv[:cut + 1], list(argv[cut + 1:])
+    out: list[str] = []
+    i = 0
+    while i < len(tail):
+        arg = tail[i]
+        if arg == "--repo" and i + 1 < len(tail):
+            value = tail[i + 1]
+            if value and not Path(value).is_absolute():
+                value = str(Path(value).resolve())
+            out.extend((arg, value))
+            i += 2
+            continue
+        if arg.startswith("--repo="):
+            value = arg.split("=", 1)[1]
+            if value and not Path(value).is_absolute():
+                value = str(Path(value).resolve())
+            out.append(f"--repo={value}")
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return head + out
+
+
 def cmd_fleet(args) -> int:
     """A subprocess, never an import (D5).
 
@@ -2988,6 +3025,10 @@ def cmd_fleet(args) -> int:
     source, fingerprint = doctor_mod.supervisor_key_source(project, key)
     if source:
         out_mod.progress(f"{PROG}: key from {source} (fingerprint {fingerprint})")
+    # After the server flags, so the argv forwarded is the one the service plans.
+    # Only `service install`: `until --repo .` runs in this process and `.` is right.
+    if takes == "after--" and "--" in argv:
+        argv = _absolute_service_repo(argv)
     return subprocess.run(argv, env=doctor_mod.child_environment(key)).returncode
 
 

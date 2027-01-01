@@ -655,8 +655,10 @@ gbfleet until --on target-moved --repo /path/to/checkout \
     --server http://localhost:8080 --project <id>
 ```
 
-Installed as a service for the same repository (the service runs from the checkout; `gban`
-supplies the stored key and resolves `--repo .` to an absolute path):
+Installed as a service for the same repository. Run it from the checkout. `gban`
+supplies the stored key and resolves a relative `--repo` to an absolute path before
+it forwards the arguments. The service refuses a relative path, because the unit runs
+under the supervisor, whose working directory is not this checkout:
 
 ```bash
 gban fleet service install --name target-moved -- --repo . \

@@ -40,8 +40,10 @@ export const CONTRIBUTION_METHODS: { value: ContributionMethod; label: string; h
 /** The command that installs the standing watcher for this project (GRPH-3720).
  * `until --on target-moved` takes one pass and exits, so the service form is the one
  * that keeps looking; it is run from the repository's checkout. `gban` supplies the
- * stored key and resolves `--repo .` to an absolute path. `--server` is required and
- * is the server this page was served from; the project id is the active project. */
+ * stored key and resolves a relative `--repo` to an absolute path before it forwards
+ * the arguments. The service refuses a relative path: the unit runs under the
+ * supervisor, whose working directory is not this checkout. `--server` is required
+ * and is the server this page was served from; the project id is the active project. */
 export function watcherCommand(projectId: string, server: string): string {
   const base = (server || "").replace(/\/+$/, "");
   return (

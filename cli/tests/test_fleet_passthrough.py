@@ -68,6 +68,37 @@ def test_until_still_gets_both(fake):
     assert argv[argv.index("--project") + 1] == PROJECT
 
 
+def test_service_install_resolves_a_relative_repo_before_forwarding(fake, tmp_path, monkeypatch):
+    """GRPH-3720. The settings page shows `--repo .`. `gbfleet service install` refuses
+    that before `install_args` runs, so the checkout is resolved here and the absolute
+    path is what the supervisor receives. `--dry-run` sits before `--`, as a person
+    inserts it to read the plan without installing.
+
+    Sabotage: skip `_absolute_service_repo` in `cmd_fleet` and the forwarded repo is `.`.
+    """
+    monkeypatch.chdir(tmp_path)
+    argv = fake(
+        "service", "install", "--dry-run", "--name", "target-moved", "--",
+        "--repo", ".", "--server", URL, "--project", PROJECT, "--on", "target-moved",
+    )
+    cut = argv.index("--")
+    assert argv[:cut] == ["service", "install", "--dry-run", "--name", "target-moved"]
+    after = argv[cut + 1:]
+    repo = after[after.index("--repo") + 1]
+    assert repo == str(tmp_path.resolve())
+    assert repo != "."
+
+
+def test_service_install_leaves_an_absolute_repo_as_written(fake, tmp_path):
+    repo = str(tmp_path)
+    argv = fake(
+        "service", "install", "--name", "target-moved", "--",
+        "--repo", repo, "--server", URL, "--project", PROJECT, "--on", "target-moved",
+    )
+    after = argv[argv.index("--") + 1:]
+    assert after[after.index("--repo") + 1] == repo
+
+
 def test_service_install_puts_them_after_the_double_dash(fake):
     argv = fake("service", "install", "--name", "X", "--", "--prd", "P1")
     cut = argv.index("--")

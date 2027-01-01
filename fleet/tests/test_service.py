@@ -185,6 +185,43 @@ def test_a_relative_repo_is_refused(git_repo: Path):
         service.make_plan(["--repo", "."], kind="systemd", binary=BINARY)
 
 
+def test_the_settings_page_watcher_command_dry_runs(git_repo: Path, monkeypatch, capsys):
+    """The settings page shows this, run from the checkout:
+
+        gban fleet service install --name target-moved -- --repo . \\
+            --server <origin> --project <id> --on target-moved
+
+    `gban` resolves `--repo .` before forwarding. As written, with `.` still in the
+    argv, the plan refuses. With the absolute checkout `gban` forwards, `--dry-run`
+    renders the unit and exits 0. Parsing the command is not this check.
+
+    Sabotage: forward `.` unchanged and the command exits 2 with `absolute path`.
+    """
+    monkeypatch.chdir(git_repo)
+    monkeypatch.setattr(service, "_this_gbfleet", lambda: BINARY)
+    displayed = [
+        "--repo", ".", "--server", "http://localhost:8080",
+        "--project", "core", "--on", "target-moved",
+    ]
+    refused = main(["service", "install", "--dry-run", "--name", "target-moved", "--",
+                    *displayed])
+    err = capsys.readouterr().err
+    assert refused == 2
+    assert "absolute" in err
+    assert "." in err
+
+    checkout = str(Path(".").resolve())
+    forwarded = ["--repo", checkout, *displayed[2:]]
+    code = main(["service", "install", "--dry-run", "--name", "target-moved", "--",
+                 *forwarded])
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert "would write" in out.out
+    assert checkout in out.out
+    assert "--on" in out.out and "target-moved" in out.out
+    assert "--repo ." not in out.out
+
+
 def test_a_repo_that_is_not_a_git_repository_is_refused(tmp_path: Path):
     plain = tmp_path / "plain"
     plain.mkdir()
