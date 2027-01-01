@@ -190,6 +190,18 @@ it("shows a waiting request as waiting for the owner, not as no live links (GRPH
   expect(within(card).queryByText("This project has no live links.")).toBeNull();
 });
 
+it("lists a link made before owners were asked as live (GRPH-3645)", async () => {
+  const early = row({
+    id: "pjl_early", direction: "in", from_project_id: "ledger", to_project_id: "core",
+    consent: "live", made_before_owners_asked: true,
+  });
+  projectLinks.mockResolvedValue({ results: [early] });
+  renderCard();
+  const card = await screen.findByTestId("linked-projects-card");
+  expect(await within(card).findByRole("listitem", { name: "incoming Ledger (LEDG)" })).toBeInTheDocument();
+  expect(within(card).queryByText("This project has no live links.")).toBeNull();
+});
+
 it("mounts the card from project home and opens the settings dialog, not a second create path", () => {
   const card = readFileSync(join(__dirname, "LinkedProjectsCard.tsx"), "utf8");
   const home = readFileSync(join(__dirname, "../projecthome/ProjectHome.tsx"), "utf8");

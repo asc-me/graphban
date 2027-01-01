@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useNavigate } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -967,7 +967,7 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
     const user = userEvent.setup();
     await screen.findByRole("heading", { name: "Which store?" });
     await user.keyboard("c");
-    const box = await screen.findByLabelText("Your answer");
+    const box = await screen.findByLabelText("Your own answer");
     await waitFor(() => expect(box).toHaveFocus());
     await user.keyboard("a");
     expect(box).toHaveValue("a");
@@ -976,8 +976,8 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
     await user.type(box, "  {Enter}");
     expect(screen.getByText("Type an answer first. An empty answer isn't sent.")).toBeInTheDocument();
     expect(m.answerBlockerText).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Back to options" }));
-    expect(screen.queryByLabelText("Your answer")).not.toBeInTheDocument();
+    expect(screen.getByText("Or choose for yourself")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send my answer" })).toBeInTheDocument();
   });
 
   describe("question rows, state tags, tabs (GRPH-1573)", () => {
@@ -1298,7 +1298,10 @@ describe("Triage project-link request row (GRPH-3496)", () => {
       renderTriage();
       const box = await screen.findByTestId("arbiter-wait");
       expect(box).toHaveTextContent("The arbiter is looking into this");
-      expect(box).toHaveTextContent("You can answer now without waiting.");
+      // The line above the box carries the "you can answer now" sentence, once.
+      expect(screen.getByTestId("comparison-line"))
+        .toHaveTextContent("The arbiter hasn't answered yet. You can answer now without waiting.");
+      expect(screen.getAllByText(/You can answer now without waiting/)).toHaveLength(1);
     });
     it("says the arbiter is off for this project", async () => {
       m.arbiter.mockResolvedValue(arbiterState({ on: false }));
@@ -1314,6 +1317,11 @@ describe("Triage project-link request row (GRPH-3496)", () => {
     const card = await screen.findByTestId("recommendation");
     expect(within(card).getByText("Postgres")).toBeInTheDocument();
     expect(within(card).getByText("one store to run")).toBeInTheDocument();
+    const basis = within(card).getByRole("button", { name: "What it's based on" });
+    expect(basis).toHaveAttribute("aria-expanded", "false");
+    expect(within(card).queryByTestId("ruling-source")).toBeNull();
+    fireEvent.click(basis);
+    expect(basis).toHaveAttribute("aria-expanded", "true");
     expect(within(card).getByText(/What would change it: a cache-only workload/)).toBeInTheDocument();
     expect(within(card).getByRole("link", { name: "m_store" })).toBeInTheDocument();
     // The feed's completed ruling carries the model only. The harness and vendor are named as missing.
@@ -1729,6 +1737,11 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     expect(card.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "");
     expect(within(card).getByText("Postgres")).toBeInTheDocument();
     expect(within(card).getByText("one store to run")).toBeInTheDocument();
+    const basis = within(card).getByRole("button", { name: "What it's based on" });
+    expect(basis).toHaveAttribute("aria-expanded", "false");
+    expect(within(card).queryByTestId("ruling-source")).toBeNull();
+    fireEvent.click(basis);
+    expect(basis).toHaveAttribute("aria-expanded", "true");
     expect(within(card).getByText(/What would change it: a cache-only workload/)).toBeInTheDocument();
     expect(within(card).getByRole("link", { name: "m_store" })).toBeInTheDocument();
     const accept = within(card).getByRole("button", { name: /Accept recommendation/ });
@@ -1869,14 +1882,78 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
         issue: "Two stores exist.", asker_recommendation: { option: "SQLite", reason: "cheaper to run" },
         rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null }, ...extra }) as TriageFeedRow;
 
+  const follows = (a: Element, b: Element) =>
+    !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const asking = (rec: object, extra: Record<string, unknown> = {}, row: Record<string, unknown> = {}) =>
+    question({ decision: { question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      asker_recommendation: rec, rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null, ...extra }, ...row });
+  const draw = (row: TriageFeedRow, props: Record<string, unknown> = {}) => render(
+    <MemoryRouter>
+      <TriageDetail row={row} actions={actionsFor(row, "prj_core")} onAction={vi.fn()} onAnswerText={vi.fn()} {...props} />
+    </MemoryRouter>,
+  );
+  const askerButton = () => screen.queryByRole("button", { name: /Accept the asking agent's answer/ });
+  const line = () => screen.queryByTestId("comparison-line");
+
+  it.each([
+    ["the arbiter off", { rulings: [] }, { arbiterOff: true }, ""],
+    ["no recommendation coming", { rulings: [] },
+      { arbiterOff: false, arbiterNotComing: { state: "not_set_up", text: "x", resume_at: null } }, ""],
+    ["looking", { rulings: [] }, { arbiterOff: false }, "The arbiter hasn't answered yet. You can answer now without waiting."],
+    ["writing", { rulings: [], arbiter_working: { phase: "writing", model: "opus", harness: "claude" } }, {},
+      "The arbiter hasn't answered yet. You can answer now without waiting."],
+    ["declined", { rulings: [{ ...ruling, kind: "decline", reason: "yours to weigh" }] }, {}, ""],
+    ["left to the person", { rulings: [], arbiter_left_to_person: { reason: "yours to weigh" } }, {}, ""],
+  ])("with %s the asking agent's answer has its own Accept", (_, decision, props, sentence) => {
+    draw(asking({ option: "SQLite", reason: "cheap" }, decision), props);
+    expect(askerButton()).toBeInTheDocument();
+    if (sentence) expect(line()).toHaveTextContent(sentence);
+    else expect(line()?.textContent ?? "").toBe("");
+    expect(screen.getByTestId("asker-recommendation").innerHTML).not.toContain("5.5rem");
+  });
+
+  it("a decline says the arbiter left it, with why", () => {
+    draw(asking({ option: "SQLite", reason: "cheap" }, { rulings: [{ ...ruling, kind: "decline", reason: "yours to weigh" }] }));
+    expect(screen.getByTestId("arbiter-heading")).toHaveTextContent("The arbiter left this to you");
+    expect(screen.getByTestId("ruling-decline")).toHaveTextContent("yours to weigh");
+  });
+
+  it.each([
+    ["different models agree", "haiku", "Postgres", "Two different models reached the same answer."],
+    ["the same model agrees", "opus", "Postgres", "Both used the same model, so they may share the same blind spots."],
+    ["different models differ", "haiku", "SQLite", "They recommend different answers."],
+  ])("compares when %s", (_, model, option, sentence) => {
+    draw(asking({ option, reason: "r" }, {}, { agent: { id: "core-A1", vendor: "anthropic", model } }));
+    expect(line()?.textContent).toBe(sentence);
+  });
+
+  it.each([["Postgres", ""], ["SQLite", "They recommend different answers."]])(
+    "says nothing about models when one is not recorded (asker picks %s)", (option, sentence) => {
+      draw(asking({ option, reason: "r" }, {}, { agent: { id: "core-A1", vendor: "anthropic", model: "" } }));
+      expect(line()?.textContent ?? "").toBe(sentence);
+    });
+
+  it("a conflict with the app's purpose shows without opening What it's based on", () => {
+    draw(asking({ option: "SQLite", reason: "r" }, { rulings: [{ ...ruling, purpose_conflict: "widens scope" }] }));
+    expect(screen.getByTestId("ruling-purpose-conflict")).toHaveTextContent("widens scope");
+    expect(screen.queryByText(/What would change it/)).toBeNull();
+  });
+
   it("when they differ, each card has its Accept (r and t) and the page says they differ", async () => {
     m.projectTriage.mockResolvedValue(feed([question()]));
     renderTriage();
     const asker = await screen.findByTestId("asker-recommendation");
     expect(asker).toHaveTextContent("SQLite");
     expect(asker).toHaveTextContent("cheaper to run");
-    expect(within(asker).getByTestId("recommendations-differ"))
-      .toHaveTextContent("The arbiter and the asking agent recommend different answers.");
+    expect(asker).toHaveTextContent("The agent that asked recommends");
+    // Both are opus here.
+    expect(screen.getByTestId("comparison-line"))
+      .toHaveTextContent("They recommend different answers even though they used the same model.");
+    expect(follows(screen.getByTestId("comparison-line"), screen.getByTestId("recommendation"))).toBe(true);
+    expect(follows(screen.getByTestId("recommendation"), asker)).toBe(true);
+    expect(follows(asker, screen.getByTestId("answer-options"))).toBe(true);
+    expect(screen.getAllByText("The store is undecided.")).toHaveLength(1);
+    expect(screen.queryByText("Two stores exist.")).toBeNull();
     expect(within(asker).getByRole("button", { name: /Accept the asking agent's answer/ })).toBeInTheDocument();
     const arbiter = screen.getByTestId("recommendation");
     expect(within(arbiter).getByRole("button", { name: /Accept recommendation/ })).toBeInTheDocument();
@@ -1891,19 +1968,28 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     renderTriage();
     const card = await screen.findByTestId("recommendation");
     expect(screen.queryByTestId("asker-recommendation")).toBeNull();
-    expect(within(card).getByTestId("asker-agrees")).toHaveTextContent("The asking agent agrees: one store to run here too");
+    expect(within(card).getByTestId("arbiter-heading")).toHaveTextContent("The arbiter and the agent that asked agree");
+    expect(within(card).getByTestId("asker-agrees")).toHaveTextContent("The agent that asked · opus");
+    expect(within(card).getByTestId("asker-agrees")).toHaveTextContent("one store to run here too");
+    expect(card).toHaveTextContent("The arbiter · opus");
+    expect(within(card).getAllByText("Postgres")).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: /Accept/ })).toHaveLength(1);
-    expect(within(card).getByRole("button", { name: /Accept recommendation/ })).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: /Accept this answer/ })).toBeInTheDocument();
+    expect(screen.getByTestId("both-option").closest("button")).toHaveTextContent("Postgres");
+    expect(screen.queryByTestId("recommended-option")).toBeNull();
+    expect(screen.queryByTestId("asker-option")).toBeNull();
   });
 
-  it("Accept on the combined card records the arbiter's recommendation", async () => {
+  it.each(["r", "t"])("%s on the combined card records the arbiter's recommendation", async (key) => {
     m.projectTriage.mockResolvedValue(feed([question({ decision: {
       question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
       issue: "Two stores exist.", asker_recommendation: { option: "Postgres", reason: "same pick" },
       rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null } })]));
     renderTriage();
-    await userEvent.setup().click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    await screen.findByRole("button", { name: /Accept this answer/ });
+    await userEvent.setup().keyboard(key);
     await waitFor(() => expect(m.acceptRuling).toHaveBeenCalledWith("GRPH-920", 7, "v1"));
+    expect(m.answerBlocker).not.toHaveBeenCalled();
   });
 
   it("t records the asking agent's different option through answerBlocker", async () => {
@@ -1936,10 +2022,14 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     renderTriage();
     expect(await screen.findByTestId("asker-recommendation")).toHaveTextContent("Postgres");
     expect(screen.getByTestId("ruling-hidden")).toBeInTheDocument();
+    expect(screen.getByTestId("ruling-hidden")).toHaveTextContent("The arbiter has an answer. Give yours first.");
     expect(screen.queryByTestId("asker-agrees")).toBeNull();
-    expect(screen.queryByTestId("recommendations-differ")).toBeNull();
+    expect(screen.queryByTestId("comparison-line")).toBeNull();
+    expect(screen.queryByTestId("same-answer")).toBeNull();
+    expect(screen.queryByTestId("both-option")).toBeNull();
     expect(screen.queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Accept the asking agent's answer/ })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: /Accept the asking agent's answer/ }));
+    await waitFor(() => expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "Postgres"));
   });
 
   it("marks each chosen option with whose it is", async () => {
@@ -1984,6 +2074,9 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     expect(screen.getAllByRole("button", { name: /Accept/ })).toHaveLength(1);
     expect(screen.getByRole("button", { name: /Accept recommendation/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Accept the asking agent's answer/ })).toBeNull();
+    expect(screen.getByTestId("same-answer"))
+      .toHaveTextContent("Same answer as the arbiter. Accepting it above accepts both.");
+    expect(screen.getByTestId("both-option")).toBeInTheDocument();
   });
 });
 

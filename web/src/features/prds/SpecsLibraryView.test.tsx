@@ -139,7 +139,9 @@ describe("Specs PRD list (GRPH-2156)", () => {
     expect(within(header).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(
       expect.arrayContaining(["ID", "Ver", "Hash", "Status", "Sync"]),
     );
-    const sort = within(header).getByTestId("prd-sort");
+    // The control sits above the table, not in the Title column (GRPH-3646).
+    const sort = screen.getByTestId("prd-sort");
+    expect(header).not.toContainElement(sort);
     expect(sort).toHaveTextContent("Sorted by Last updated, newest first");
     expect(rowIds()).toEqual(["GRPH-P110", "GRPH-P9", "GRPH-P101"]);
 

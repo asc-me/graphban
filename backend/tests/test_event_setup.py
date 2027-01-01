@@ -85,3 +85,26 @@ def test_every_entry_point_registers_the_same_handlers(module):
     assert out.returncode == 0, out.stderr[-500:]
     expected = sorted((k, v.__module__ + "." + v.__name__) for k, v in events._HANDLERS.items())
     assert out.stdout.strip() == str(expected)
+
+
+def _refusal_project(db, target_type, target_id):
+    events.record_refusal(db, rule_id=None, surface="rest", where="GET /x", status=409,
+                          detail="no", target_type=target_type, target_id=target_id)
+    return db.scalars(select(Event).where(Event.action == "refusal_unmapped")
+                      .order_by(Event.id.desc())).first().project_id
+
+
+def test_refusal_project_for_ticket_prd_and_shard(client, auth, db):
+    """GRPH-3636: the project of a refusal's target comes through the `resolve_key` handler."""
+    from app.models import Item, LegacyEntityKey, MemoryShard, Prd
+
+    db.add_all([Item(id="T-1", project_id="core", number=1, title="t"),
+                Prd(id="PRD-7", project_id="core", number=7, title="p", body=""),
+                MemoryShard(id="s_1", project_id="core", text="x"),
+                LegacyEntityKey(old_key="OLD-1", entity_type="item", entity_id="T-1",
+                                project_id="core")])
+    db.commit()
+    assert _refusal_project(db, "item", "T-1") == "core"
+    assert _refusal_project(db, "item", "OLD-1") == "core"  # an old key
+    assert _refusal_project(db, "prd", "PRD-7") == "core"
+    assert _refusal_project(db, "shard", "s_1") == "core"
