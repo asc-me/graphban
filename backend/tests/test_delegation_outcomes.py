@@ -97,9 +97,9 @@ def test_backfill_rewrites_preempted_rows_only_and_is_idempotent(client, key, db
     assert "E1" in tel(did_b).capabilities, "an untouched release keeps its derivation"
     for did in (did_a, did_c):
         row = tel(did)
-        assert "E1" not in row.capabilities, "a verdict ending is not a protocol failure"
+        assert "E1" in row.capabilities, "E1 covers every finished attempt"
         assert row.claim_to_finish_s == 15 * 60, "the attempt ends at the verdict"
-        assert "E1" not in db.get(HarnessReviewCheck, f"hrc_mig_{'a' if did == did_a else 'c'}").capabilities
+        assert "E1" in db.get(HarnessReviewCheck, f"hrc_mig_{'a' if did == did_a else 'c'}").capabilities
     assert tel(did_a).outcome == "signed_off" and tel(did_a).bounce_category is None
     assert tel(did_c).outcome == "bounced"
     assert tel(did_c).bounce_category == harness.bounce_category("no tests for the new path")
