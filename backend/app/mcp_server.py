@@ -3271,14 +3271,6 @@ def _with_filed_from(row: dict, item) -> dict:
     return row
 
 
-def _fields_with_filing(fields: tuple[str, ...] | None, rows: list) -> tuple[str, ...] | None:
-    if fields is None or not any(isinstance(r, dict) and "filed_from" in r for r in rows):
-        return fields
-    if "filed_from" in fields:
-        return fields
-    return fields + ("filed_from",)
-
-
 def _full(args: dict) -> bool:
     return args.get("fields") == "full"
 
@@ -5103,8 +5095,18 @@ def tool_get_backlog(call: ToolCall) -> Any:
     ranking = ("ready", "blocked_by", "blocker", "unblocks", "votes", "score")
     # Reading B through a link: B's own blockers are part of that read.
     block_scope = readable if pid in readable else [*readable, pid]
+    # Named when any row of the result carries it, on this page or not.
+    fields = (LEAN_FIELDS + ranking) if lean else None
+    if fields and any(r["item"].filed_from_project_id for r in ranked):
+        fields = (*fields, "filed_from")
+    # GRPH-3630. The page is cut first and only its rows are rendered: every open item was
+    # rendered and then all but the page thrown away, so `limit=1` peaked like the board.
+    # The ranking fields are on every row whichever projection is in play, so they belong
+    # in the declaration too — a caller checking `fields` must see what it will actually
+    # get, not what the item shape alone carries.
+    page = _paginate(ranked, args, fields=fields)
     rows = []
-    for r in ranked:
+    for r in page["results"]:
         row = {**shape(r["item"]), "ready": r["ready"],
                # A blocker in a project this key cannot read is listed as a placeholder, never
                # dropped: dropped, its dependent would read as unblocked (GRPH-1063).
@@ -5113,12 +5115,8 @@ def tool_get_backlog(call: ToolCall) -> Any:
                "blocker": r["blocker"],
                "unblocks": r["unblocks"], "votes": r["votes"], "score": r["score"]}
         rows.append(_with_filed_from(row, r["item"]))
-    # The ranking fields are on every row whichever projection is in play, so they belong
-    # in the declaration too — a caller checking `fields` must see what it will actually
-    # get, not what the item shape alone carries. `filed_from` joins that list only when
-    # a row on this page was filed through a link.
-    return _paginate(rows, args, fields=_fields_with_filing(
-        (LEAN_FIELDS + ranking) if lean else None, rows))
+    page["results"] = rows
+    return page
 
 
 def tool_get_item_details(call: ToolCall) -> Any:
