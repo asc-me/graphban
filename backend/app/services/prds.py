@@ -13214,8 +13214,10 @@ def _split_file_deps(touchpoints: list[list[str]],
     later piece depends on the piece before it in the section's own text order;
     ``positions`` gives that order when it differs from the list order (the remainder is
     built last, though its text can be the earlier part of the section, GRPH-3737).
-    Pairs in ``stated`` are dependencies the text or the caller states and win over the
-    text order. Pieces that share nothing keep only the semantic split link."""
+    Pairs in ``stated`` are dependencies the text or the caller states. They choose the
+    direction between two pieces that share a file, and that direction wins over the
+    text order. A stated pair whose pieces share no file is not a link: pieces that
+    share nothing keep only the semantic split link."""
     # GRPH-2893. A bare directory is where a file will go, not a file both edit
     # (as propose_shared_file_links reads it, GRPH-2811).
     def files(paths: list[str]) -> set[str]:
@@ -13253,8 +13255,11 @@ def _split_file_deps(touchpoints: list[list[str]],
         after.setdefault(later, set()).add(earlier)
         out.append((later, earlier))
 
+    # A stated pair only picks a direction. It does not order two pieces that
+    # share no file — that link used to be the semantic one alone (GRPH-3737).
     for later, earlier in stated or ():
-        if 0 <= later < n and 0 <= earlier < n:
+        if (0 <= later < n and 0 <= earlier < n
+                and sets[later] & sets[earlier]):
             add(later, earlier)
     # GRPH-3057. A piece carrying a file another piece of the split creates builds after
     # that piece, wherever it sits. Those pairs come first, so a consecutive pair that
@@ -13272,40 +13277,15 @@ def _split_file_deps(touchpoints: list[list[str]],
     return sorted(out)
 
 
-def _piece_dep_cue(text: str, name: str) -> bool:
-    """Whether `text` states that it builds on the piece called `name`.
-
-    Extra wording over `propose_section_links` for piece headings too short for its
-    heading matcher ("One", "Two"): only an explicit dependency phrase links them.
-    """
-    words = _heading_words(name) or [
-        w for w in re.split(r"[^A-Za-z0-9]+", name or "") if w]
-    if not words or not text:
-        return False
-    inner = r"[\s\W_]*".join(re.escape(w) for w in words)
-    if re.search(
-            rf"(?<![A-Za-z0-9])(?:depends\s+(?:on|upon)|builds\s+(?:on|upon)|"
-            rf"after|needs|requires|waits\s+(?:for|on)|follows|blocked\s+by|"
-            rf"comes?\s+after|runs?\s+after|built\s+after)\s*:?\s*"
-            rf"{inner}(?![A-Za-z0-9])",
-            text, re.IGNORECASE):
-        return True
-    if re.search(
-            rf"(?<![A-Za-z0-9]){inner}\s+(?:must\s+|has\s+to\s+)?"
-            rf"(?:come|run|be\s+built|is\s+built|comes|runs)\s+"
-            rf"(?:first|before|earlier|ahead)",
-            text, re.IGNORECASE):
-        return True
-    return bool(_cited_as_heading(text, name))
-
-
 def _piece_stated_pairs(subs: list[dict],
                         extra: list[tuple[str, str]] | None = None) -> list[tuple[int, int]]:
     """`(later, earlier)` index pairs the text or the caller states between split items.
 
     A piece's own text naming another piece's heading is the same dependency
-    `propose_section_links` reads between sections (GRPH-1690). The remainder's carried
+    `propose_section_links` reads between sections (GRPH-1690): a heading cited as a
+    heading, not a bare word in prose (GRPH-2767, GRPH-2894). The remainder's carried
     text is read too. Caller pairs in `extra` name headings and are taken as stated.
+    `_split_file_deps` applies a pair only when the two pieces share a file.
     """
     if len(subs) < 2:
         return []
@@ -13326,12 +13306,6 @@ def _piece_stated_pairs(subs: list[dict],
         later, earlier = by_name.get(edge["section"]), by_name.get(edge["depends_on"])
         if later is not None and earlier is not None and later != earlier:
             out.append((later, earlier))
-    for i, name in enumerate(names):
-        text = bodies.get(name) or ""
-        for other, j in by_name.items():
-            if j == i or (i, j) in out or not _piece_dep_cue(text, other):
-                continue
-            out.append((i, j))
     for dep_name, tgt_name in extra or []:
         i, j = by_name.get(dep_name), by_name.get(tgt_name)
         if i is not None and j is not None and i != j and (i, j) not in out:
@@ -16339,8 +16313,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         _piece_text_pos(split_body, d["gbody"])
                         for d in drafts if d["heading"] in carried_heads)
                     if pos >= 0]
+                # Same string as the piece positions above. `split_body` is the text
+                # the split cuts; `body` still holds the section's own acceptance list,
+                # so an offset there is not on this scale. A clause that lives only in
+                # that list has no place in the cut text (GRPH-3737).
                 rem_pos += [
-                    pos for pos in (_piece_text_pos(body, clause) for clause in unplaced)
+                    pos for pos in (
+                        _piece_text_pos(split_body, clause) for clause in unplaced)
                     if pos >= 0]
                 rem_stated = "\n".join(part for part in (
                     split_framing,

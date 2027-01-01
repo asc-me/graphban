@@ -8,7 +8,9 @@ comes first, the part whose text comes first is built first; a dependency the te
 or the caller gives in `add_links` still wins over that order.
 
 Sabotage: pass no `positions` to `_split_file_deps` from the dry-run assembly or from
-`_file_split`; the P176 case links the remainder to the late piece again.
+`_file_split`; the P176 case links the remainder to the late piece again. Feed every
+stated pair into `_split_file_deps` whether or not the pieces share a file; the bare
+"requires review" case grows a dependency.
 """
 from sqlalchemy import select
 
@@ -190,6 +192,132 @@ def test_a_dependency_the_text_states_wins_over_text_order(client, auth):
         deps = {(l.a, l.b) for l in db.scalars(select(Link).where(
             Link.type == "dependency", Link.a.in_(ids), Link.b.in_(ids)))}
         assert deps == {(alpha.id, beta.id)}
+    finally:
+        db.close()
+
+
+def test_a_bare_word_in_prose_states_no_piece_dependency():
+    """"requires review" is not a dependency on a piece headed Review (GRPH-2767).
+
+    The same for "after tests" / Tests and "needs data" / Data. A heading has to be
+    cited as a heading. A stated pair also does not link two pieces that share no file;
+    it only chooses the direction when they do.
+    """
+    phrases = (
+        ("This requires review by a person.", "Review"),
+        ("Show the table after tests pass", "Tests"),
+        ("The page needs data from the store.", "Data"),
+    )
+    for prose, heading in phrases:
+        subs = [
+            {"heading": "Work", "_gbody": prose, "_text_pos": 0},
+            {"heading": heading, "_gbody": f"the {heading.lower()} piece", "_text_pos": 80},
+        ]
+        assert prd_svc._piece_stated_pairs(subs) == [], (prose, heading)
+    assert prd_svc._split_file_deps(
+        [["a.py"], ["b.py"]], positions=[0, 80], stated=[(0, 1)]) == []
+    # Shared file: the stated direction wins over text order (0 is earlier).
+    assert prd_svc._split_file_deps(
+        [["work.py"], ["work.py"]], positions=[0, 80], stated=[(0, 1)]) == [(0, 1)]
+    cited = [
+        {"heading": "Alpha", "_gbody": "Alpha builds on Beta.", "_text_pos": 0},
+        {"heading": "Beta", "_gbody": "do the beta", "_text_pos": 40},
+    ]
+    assert prd_svc._piece_stated_pairs(cited) == [(0, 1)]
+
+
+def test_requires_review_does_not_depend_on_a_piece_headed_review(client, auth):
+    """Prose that says "requires review" next to a piece headed Review links nothing.
+
+    The pieces share no file, so text order links nothing either. The only dependency
+    this sentence could add is the false one.
+    """
+    from app.db import SessionLocal
+    from app.models import Link
+
+    body = _body([
+        ("Cause", "This requires review by a person. Do it in `backend/app/cause.py`"),
+        ("Review", "Show the decision in `backend/app/review.py`"),
+    ])
+    prd, key = _split_prd(client, auth, body)
+    made = decompose_mcp(client, key, {
+        "prd_id": prd["id"], "create": True,
+        "splits": {"Work": ["Cause", "Review"]},
+    })["structuredContent"]
+    db = SessionLocal()
+    try:
+        rows = {r.title.split(" — ")[-1]: r for r in _items(
+            db, made["created"], "Work")}
+        cause, review = rows["Cause"], rows["Review"]
+        ids = {cause.id, review.id}
+        deps = {(l.a, l.b) for l in db.scalars(select(Link).where(
+            Link.type == "dependency", Link.a.in_(ids), Link.b.in_(ids)))}
+        assert deps == set()
+    finally:
+        db.close()
+
+
+def test_a_cited_heading_does_not_link_pieces_that_share_no_file(client, auth):
+    """A real citation chooses a direction only when the pieces share a file.
+
+    "Alpha builds on Beta" is a stated dependency. Alpha and Beta edit different
+    files, so they keep the semantic split link and no dependency.
+    """
+    from app.db import SessionLocal
+    from app.models import Link
+
+    body = _body([
+        ("Alpha", "Alpha builds on Beta. Do it in `backend/app/alpha.py`"),
+        ("Beta", "do the beta in `backend/app/beta.py`"),
+    ])
+    prd, key = _split_prd(client, auth, body)
+    made = decompose_mcp(client, key, {
+        "prd_id": prd["id"], "create": True,
+        "splits": {"Work": ["Alpha", "Beta"]},
+    })["structuredContent"]
+    db = SessionLocal()
+    try:
+        rows = {r.title.split(" — ")[-1]: r for r in _items(
+            db, made["created"], "Work")}
+        alpha, beta = rows["Alpha"], rows["Beta"]
+        ids = {alpha.id, beta.id}
+        deps = {(l.a, l.b) for l in db.scalars(select(Link).where(
+            Link.type == "dependency", Link.a.in_(ids), Link.b.in_(ids)))}
+        assert deps == set()
+        sem = {(l.a, l.b) for l in db.scalars(select(Link).where(
+            Link.type == "semantic", Link.a.in_(ids), Link.b.in_(ids)))}
+        assert sem
+    finally:
+        db.close()
+
+
+def test_requires_review_does_not_override_text_order(client, auth):
+    """The same sentence does not reverse text order when the pieces share a file.
+
+    Cause is earlier. Review waits on Cause. Reading "requires review" as a dependency
+    on the Review piece would build Cause after Review.
+    """
+    from app.db import SessionLocal
+    from app.models import Link
+
+    body = _body([
+        ("Cause", "This requires review by a person. Do it in `backend/app/work.py`"),
+        ("Review", "Show the decision in `backend/app/work.py`"),
+    ])
+    prd, key = _split_prd(client, auth, body)
+    made = decompose_mcp(client, key, {
+        "prd_id": prd["id"], "create": True,
+        "splits": {"Work": ["Cause", "Review"]},
+    })["structuredContent"]
+    db = SessionLocal()
+    try:
+        rows = {r.title.split(" — ")[-1]: r for r in _items(
+            db, made["created"], "Work")}
+        cause, review = rows["Cause"], rows["Review"]
+        ids = {cause.id, review.id}
+        deps = {(l.a, l.b) for l in db.scalars(select(Link).where(
+            Link.type == "dependency", Link.a.in_(ids), Link.b.in_(ids)))}
+        assert deps == {(review.id, cause.id)}
     finally:
         db.close()
 
