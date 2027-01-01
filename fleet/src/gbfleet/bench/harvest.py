@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .suite import Check
+from .suite import MAX_BUILD_CAPABILITIES, Check
 from .validate import FAIL, PASS, component_dir, run_check, split_by_component
 
 RUNS = 3
@@ -186,6 +186,14 @@ def harvest(repo: Path, *, branch: str = "HEAD", since: str = "180d", limit: int
         if not files:
             result.dropped.append(Dropped(sha, "no_tests", title, "no runnable test files"))
             continue
+        touch = [p for p in changed if not is_test_path(p)]
+        caps = capabilities_for_paths(touch)
+        if too_many_capabilities(caps):
+            # Never cut the labels to two: a failure could then count against the wrong one.
+            result.dropped.append(Dropped(sha, "too_many_capabilities", title,
+                                          f"labels {', '.join(caps)}; a build task claims at most "
+                                          f"{MAX_BUILD_CAPABILITIES}"))
+            continue
         # One check per component: a merge whose tests span backend/ and fleet/ is a
         # candidate only when each component's tests are red at the parent and green at it.
         parts = split_by_component(repo, Check(cmd, tuple(files)))
@@ -197,7 +205,7 @@ def harvest(repo: Path, *, branch: str = "HEAD", since: str = "180d", limit: int
         item = m.group(0) if m else ""
         result.candidates.append(Candidate(
             id=f"h-{sha[:10]}", merge_sha=sha, base_sha=parent, title=title, command=cmd,
-            tests=files, touchpoints=[p for p in changed if not is_test_path(p)], item=item,
+            tests=files, touchpoints=touch, item=item,
             sabotage=bool(item and item in red_sabotage), committed_at=ct, body=body.strip()))
     # Red-sabotage items first, then the most recent.
     result.candidates.sort(key=lambda c: (not c.sabotage, -c.committed_at))
@@ -303,6 +311,10 @@ _STATE_FILES = (
     "agents.md", "claude.md", ".gbfleet-instruction", ".gitignore", ".cursor/mcp.json",
     ".grok/config.toml", ".grok/mcp.json",
 )
+
+
+def too_many_capabilities(caps: list[str]) -> bool:
+    return len(caps) > MAX_BUILD_CAPABILITIES
 
 
 def capabilities_for_paths(paths: list[str]) -> list[str]:

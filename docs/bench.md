@@ -56,10 +56,17 @@ only reads git and runs tests. It writes nothing to the server. It saves candida
 repository's git directory and prints one line per candidate and one per dropped merge with
 the reason.
 
+A merge whose changed non-test files give more than two capability labels
+(`MAX_BUILD_CAPABILITIES`, the same limit the suite loader enforces) is dropped as
+`too_many_capabilities`, listed with its labels. Harvest never cuts the labels down to two,
+because a failure could then count against the wrong capability.
+
 `gbfleet bench adopt` posts the candidates you choose to the repo suite. A candidate needs a
 spec to become a brief: the work item it names, or failing that the merge's commit body. A
 candidate with neither is refused as `no_spec`. Adopt writes against the suite's current
-version, so two people adopting at once cannot overwrite each other.
+version, so two people adopting at once cannot overwrite each other. Adopt also refuses a saved candidate with more than two labels,
+naming it and its labels, and adopts the others. `--capability` is your own choice of one
+label, so it still adopts such a candidate with that label. Tasks already adopted are unchanged.
 
 ## Held-out tests
 
