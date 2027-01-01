@@ -519,20 +519,28 @@ def _offer_again(planner: Graphban, item: str, holder: str, why: str) -> bool:
 
 
 def _adopt_ci_waits(planner: Graphban, exited: dict[str, dict], *, prd: str | None = None,
-                    line: str | None = None) -> None:
+                    line: str | None = None, drain=None) -> None:
     """GRPH-3581. After a restart, pick the CI waits up from the ledger.
 
     One listing carries the evidence, so no item is read by name to find them: a scoped run
     must not name another scope's items (GRPH-2615).
     """
     args: dict = {"status": "in_progress", "fields": "full", "limit": 10_000}
+    # A single-scope run may have joined a wider record. Only --drain reads the union,
+    # including [] for an empty record. Omitting scopes would search the whole project.
+    if prd or line:
+        drain = None
     if prd:
         args["prd_id"] = prd
+    elif drain is not None:
+        args["scopes"] = _drain_scopes(drain)
     try:
         got = planner.call("search_items", **args)
     except (NotPermitted, ToolFailed, ServerUnreachable):
         return
     for row in (got.get("results") or []) if isinstance(got, dict) else []:
+        if drain is not None and not drain.owns(row):
+            continue
         if line and row.get("line_id") != line:
             continue
         wait = ci_wait(row) if row.get("status") == "in_progress" else None

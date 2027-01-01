@@ -28,6 +28,7 @@ from gbfleet.until import PLANNER_TOOLS, run
 from tests.test_merge_after_sign_off import _server
 from tests.test_supervisor import KEY, _factory
 from tests.test_until import _mcp
+from tests.test_until_drain_record import Board, Ledger, _drain_clients, _scope
 
 from conftest import telemetry_ack  # noqa: E402
 
@@ -293,6 +294,52 @@ def test_a_restarted_drain_waits_then_moves_the_green_item_without_a_second_buil
     moved = [a for t, a in calls if t == "update_item" and a.get("status") == "review"]
     assert moved and head[:12] in moved[0]["evidence"][0]["detail"]
     assert not [t for t, _ in calls if t in ("delegate", "release_item")]
+
+
+@pytest.mark.parametrize("scopes", [[], [_scope("GRPH-P1"), _scope("GRPH-L1", "line")]])
+def test_named_drain_restart_settles_only_its_own_waits(
+    git_repo, tmp_path, scripts, state, monkeypatch, scopes,
+):
+    """Even a server returning the whole project must not cause a foreign read or write."""
+    workspace = tmp_path / "ws"
+    planner, supervisor = _drain_clients(workspace, Board(Ledger(scopes)))
+    monkeypatch.setattr(until_merge, "_tip", lambda *a: HEAD)
+    note = _note(HEAD, int(time.time()) + 600)
+    rows = {}
+    for item, scope, passed in [
+        ("GRPH-1", {"prd_id": "GRPH-P1"}, True),
+        ("GRPH-2", {"line_id": "GRPH-L1"}, False),
+        ("GRPH-3", {"prd_id": "GRPH-P99"}, True),
+        ("GRPH-4", {"line_id": "GRPH-L99"}, False),
+    ]:
+        rows[item] = _row(id=item, branch=f"gb/{item}", **scope, evidence=[
+            {"kind": "url", "url": URL}, note, _ci(HEAD, passed, "postgres shard 2")])
+
+    searches, reads, writes = [], [], []
+    real = planner.call
+
+    def call(tool, **kw):
+        if tool == "search_items" and kw.get("status") == "in_progress":
+            searches.append(kw)
+            return {"results": list(rows.values())}
+        if tool == "get_item_details" and kw.get("id") in rows:
+            reads.append(kw["id"])
+            return rows[kw["id"]]
+        if tool in ("update_item", "release_item") and kw.get("id") in rows:
+            writes.append((kw["id"], tool, kw.get("status")))
+            return {}
+        return real(tool, **kw)
+
+    monkeypatch.setattr(planner, "call", call)
+    run(git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+        api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+        workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1, drain="main")
+
+    expected = [("GRPH-1", "update_item", "review"), ("GRPH-2", "release_item", None)]
+    assert writes == (expected if scopes else [])
+    assert set(reads) == ({"GRPH-1", "GRPH-2"} if scopes else set())
+    # Restart recovery runs before the scheduler's project-wide collision check.
+    assert searches[0]["scopes"] == [{"kind": s["kind"], "scope": s["scope"]} for s in scopes]
 
 
 def test_a_restart_adopts_only_the_wait_of_the_claim_it_names():
