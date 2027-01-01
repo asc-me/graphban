@@ -188,6 +188,12 @@ def _summary(record: dict) -> str:
 # ---- the small backend check beside full CI (GRPH-3611) ---------------------------------
 
 CLASSES = ("caught", "left_to_group", "host_fault", "migration_heads", "incomplete")
+#: A PR run counts towards the switch only when it was decided and every backend job of it
+#: finished. A run a newer push cancelled is `superseded`: its `CI` job still runs and still
+#: leaves a record, but it is not a completed run.
+DECIDED = ("passed", "caught", "left_to_group", "migration_heads")
+SUPERSEDED = "superseded"
+FINISHED = ("success", "failure")
 #: One row per head. When a head has several failed runs, the head takes the first of these
 #: any run reached: a real failure in one run outranks a machine fault in another.
 HEAD_ORDER = ("migration_heads", "caught", "left_to_group", "host_fault", "incomplete")
@@ -207,6 +213,10 @@ API = "https://api.github.com"
 LOG_TIMEOUT = 45.0
 LOG_BUDGET = 150.0
 MAX_BYTES = 200 * 1024 * 1024
+#: GitHub allows an account 5,000 requests an hour, and the owner's sessions and the fleet's
+#: drains share them. A full replay takes about that many. Reading stops while this many
+#: are left, and never uses more than six tenths of a smaller limit.
+KEEP_REQUESTS = 2000
 FAILED_TEST = re.compile(r"^(?:FAILED|ERROR)\s+(\S+?\.py(?:::\S+)?)", re.MULTILINE)
 _LOG_STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?", re.MULTILINE)
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -221,9 +231,11 @@ HOST_FAULT = re.compile(
     re.IGNORECASE)
 #: A job or step stopped by its time limit. What ran before it is still real.
 TIME_LIMIT = re.compile(
-    r"has exceeded the maximum execution time|has timed out after \d+ minutes?|"
-    r"killed by .*timeout",
+    r"has exceeded the maximum execution time|has timed out after \d+ minutes?",
     re.IGNORECASE)
+#: A failed receipt says this only when the killed job's own log named its time limit
+#: (scripts/attest_ci.py `killed_jobs`). Otherwise it says "its timeout-minutes, or a cancel".
+RECEIPT_TIME_LIMIT = re.compile(r"killed by its \d+-minute timeout-minutes")
 BACKEND_JOB = re.compile(r"^Backend tests \((SQLite|Postgres)")
 BACKEND_NEEDS = ("backend-sqlite", "backend-postgres")
 RED = ("failure", "cancelled", "timed_out")
@@ -349,7 +361,22 @@ def _backend_failed(jobs: list[dict], needs: dict | None = None) -> bool:
     return False
 
 
-def _time_limit(jobs: list[dict], log: str) -> bool:
+def backend_finished(jobs: list[dict]) -> bool:
+    """Every backend test job of the run ran to its end: none cancelled, killed or unread."""
+    rows = [j for j in backend_jobs(jobs) if _job_conclusion(j) != "skipped"]
+    return bool(rows) and all(_job_conclusion(j) in FINISHED for j in rows)
+
+
+def backend_passed(jobs: list[dict], needs: dict | None = None) -> bool:
+    """The run's own results say the backend tests passed. No result is not a pass."""
+    rows = [j for j in backend_jobs(jobs) if _job_conclusion(j) != "skipped"]
+    if rows:
+        return all(_job_conclusion(j) == "success" for j in rows)
+    return bool(needs) and all((needs.get(name) or {}).get("result") == "success"
+                               for name in BACKEND_NEEDS)
+
+
+def _stopped(jobs: list[dict], log: str) -> bool:
     """A backend job was stopped before it finished, so its list of failures is not whole."""
     if TIME_LIMIT.search(log):
         return True
@@ -366,13 +393,18 @@ def _time_limit(jobs: list[dict], log: str) -> bool:
 def classify_head(*, plan: dict | None, failed_tests: list[str], log: str = "",
                   log_complete: bool = False, recorded_total: int | None = None,
                   jobs: list[dict] | None = None, needs: dict | None = None,
-                  plan_error: str = "") -> dict:
+                  plan_error: str = "", time_limit_proved: bool = False) -> dict:
     """Put one failed run of a head in exactly one class.
 
     A named test the small check selected proves `caught`. Proving `left_to_group` needs
     every failing backend test: the log of every red backend job (`log_complete`), or a
     record that named as many tests as it counted (`recorded_total`), and no job stopped
     before it finished. Anything less is `incomplete`.
+
+    `host_fault` needs the logs too. A stopped job whose log was not read may have failed a
+    test before it was stopped, so it is `incomplete`. `time_limit_proved` is a receipt that
+    read the time limit in the killed job's own log. A run that a newer push cancelled is
+    not a failed head at all: the caller leaves it out before it gets here.
     """
     jobs = jobs or []
     text = plain_log(log)
@@ -380,7 +412,8 @@ def classify_head(*, plan: dict | None, failed_tests: list[str], log: str = "",
     from_log = failing_ids(text)
     tests = [t for t in from_log + [g for g in given if g not in from_log]
              if is_backend_test(t)]
-    killed = _time_limit(jobs, text)
+    killed = _stopped(jobs, text)
+    limit_seen = bool(TIME_LIMIT.search(text)) or time_limit_proved
     names_whole = bool(log_complete) or (
         recorded_total is not None and bool(given) and recorded_total <= len(given))
     complete = names_whole and not killed
@@ -397,9 +430,17 @@ def classify_head(*, plan: dict | None, failed_tests: list[str], log: str = "",
     if HOST_FAULT.search(text):
         return done("host_fault", "the host failed under the run: memory, disk or a lost runner")
     if not tests:
-        if killed:
+        if killed and limit_seen:
             return done("host_fault",
                         "a backend job was stopped by its time limit and named no failing test")
+        if killed and names_whole:
+            return done("host_fault",
+                        "a backend job was stopped before it finished, and the logs name no "
+                        "time limit and no failing test")
+        if killed:
+            return done("incomplete",
+                        "a backend job was stopped before it finished and its log was not "
+                        "read, so a failing test or a time limit cannot be told apart")
         if not _backend_failed(jobs, needs):
             return done("incomplete", "no backend test failure to compare")
         if names_whole:
@@ -499,13 +540,27 @@ def compare_small_check(plan: dict, *, failed_tests: list[str] | None = None, lo
                         jobs: list[dict] | None = None, needs: dict | None = None,
                         weights: dict | None = None, all_tests: list[str] | None = None,
                         recorded_total: int | None = None, log_complete: bool = False,
-                        logs: dict | None = None) -> dict:
-    """One present run: the list, the failures, and what the small check would leave."""
+                        logs: dict | None = None, run_cancelled: bool = False) -> dict:
+    """One present run: the list, the failures, and what the small check would leave.
+
+    `run_cancelled` is the run's own state (`cancelled()` in the workflow). A newer push
+    cancels a PR's older run, and the `CI` job still runs there. That run is `superseded`,
+    whatever its jobs say: it is not a completed run and not a failure of the change.
+    """
     jobs = jobs or []
     found = classify_head(plan=plan, failed_tests=list(failed_tests or []), log=log,
                           log_complete=log_complete, recorded_total=recorded_total,
                           jobs=jobs, needs=needs)
     failed = bool(found["failed"]) or _backend_failed(jobs, needs)
+    if run_cancelled:
+        klass, why = SUPERSEDED, ("the run was cancelled before it finished: a newer push "
+                                  "supersedes it, and it is not a completed run")
+    elif failed:
+        klass, why = found["class"], found["why"]
+    elif backend_passed(jobs, needs):
+        klass, why = "passed", "the full backend results passed"
+    else:
+        klass, why = "incomplete", "the backend results of this run were not read"
     return {
         "list": [row["path"] if isinstance(row, dict) else row
                  for row in (plan.get("tests") or [])],
@@ -518,8 +573,12 @@ def compare_small_check(plan: dict, *, failed_tests: list[str] | None = None, lo
         "left_to_group_is_fault": False,
         # A run is left to the group only when this says so. A run with one test caught and
         # one left out is `caught`: the small check stops that PR before any group.
-        "class": found["class"] if failed else "passed",
-        "why": found["why"] if failed else "the full backend results passed",
+        "class": klass,
+        "why": why,
+        # Only a run whose backend jobs all ran to their end is a completed run, and only
+        # such a run gives the time of one full backend run.
+        "backend_jobs_finished": backend_finished(jobs),
+        "run_cancelled": bool(run_cancelled),
         "cost": estimate_seconds(plan, jobs, weights=weights, all_tests=all_tests),
         "logs": {k: v for k, v in (logs or {}).items() if k != "text"},
         "runs_no_test": True,
@@ -557,6 +616,9 @@ def replay_heads(heads: list[dict], *, plan_for=None) -> dict:
     `plan_for(head)` returns `(backend_plan, "")`, or `(None, why)` when the list could not
     be computed, for example because the commit is not in the checkout.
     """
+    # A run that a newer push cancelled is not a failed head. It is counted, not classed.
+    superseded = sum(1 for head in heads if head.get("superseded"))
+    heads = [head for head in heads if not head.get("superseded")]
     by_commit: dict[str, list[dict]] = {}
     for n, head in enumerate(heads):
         commit = str(head.get("commit") or head.get("head") or "")
@@ -577,7 +639,8 @@ def replay_heads(heads: list[dict], *, plan_for=None) -> dict:
                 plan=mine, failed_tests=list(run.get("failed_tests") or []),
                 log=str(run.get("log") or ""), log_complete=bool(run.get("log_complete")),
                 recorded_total=run.get("recorded_total"), jobs=list(run.get("jobs") or []),
-                needs=run.get("needs"), plan_error=plan_error), mine))
+                needs=run.get("needs"), plan_error=plan_error,
+                time_limit_proved=bool(run.get("time_limit_proved"))), mine))
         best, mine = min(found, key=lambda pair: HEAD_ORDER.index(pair[0]["class"]))
         logs = [r.get("logs") or {} for r in runs]
         rows.append({"commit": "" if key.startswith("?") else key,
@@ -594,6 +657,7 @@ def replay_heads(heads: list[dict], *, plan_for=None) -> dict:
                      "selected": len(selected_files(mine or {}))})
     counts = _count_classes(rows)
     return {"since": SINCE, "heads": rows, "counts": counts,
+            "superseded_runs_left_out": superseded,
             "real_failures": counts["caught"] + counts["left_to_group"],
             "logs": {"asked": sum(r["logs_asked"] for r in rows),
                      "read": sum(r["logs_read"] for r in rows)},
@@ -701,31 +765,50 @@ def _unique_runs(present: list[dict]) -> list[dict]:
     return list(kept.values())
 
 
+def is_completed_run(row: dict) -> bool:
+    """A PR run that counts towards the switch: decided, with every backend job finished.
+
+    A run that a newer push cancelled still leaves a record, because the `CI` job runs
+    there too. It is short and it is not a completed run, so it must not count towards the
+    100 runs or pull the time of a full run down.
+    """
+    return (row.get("class") in DECIDED and row.get("backend_jobs_finished") is not False
+            and not row.get("run_cancelled"))
+
+
 def report(replay: dict | None, present: list[dict], *, trial: dict | None = None,
-           today_seconds: float | None = None) -> dict:
+           today_seconds: float | None = None, present_partial: str = "") -> dict:
     """Days, runs, failures, group estimates, and machine time with failed groups.
 
-    Every rate comes from the PR runs. The replay holds only failed heads, so it has no rate
-    of its own; its counts are reported beside the PR runs and never added to them.
+    Every rate comes from the completed PR runs (`is_completed_run`). `runs`, `days` and the
+    medians count those alone. Superseded, host-fault and incomplete runs are shown apart.
+    The replay holds only failed heads, so it has no rate of its own; its counts are
+    reported beside the PR runs and never added to them.
     """
     replay = replay or {}
     replay_counts = replay.get("counts") or _count_classes(replay.get("heads") or [])
-    runs = _unique_runs(present)
+    records = _unique_runs(present)
+    runs = [r for r in records if is_completed_run(r)]
+    apart = {SUPERSEDED: 0, "host_fault": 0, "incomplete": 0, "unfinished": 0, "other": 0}
+    for row in records:
+        if is_completed_run(row):
+            continue
+        klass = row.get("class")
+        if row.get("run_cancelled") or klass == SUPERSEDED:
+            apart[SUPERSEDED] += 1
+        elif klass in DECIDED:
+            apart["unfinished"] += 1  # decided, but a backend job did not run to its end
+        elif klass in ("host_fault", "incomplete"):
+            apart[klass] += 1
+        else:
+            apart["other"] += 1
     stamps = sorted(when for when in (_parse_time(str(r.get("at") or r.get("created_at") or ""))
                                       for r in runs) if when)
     days = (stamps[-1] - stamps[0]).days if stamps else 0
-    classes = {name: 0 for name in ("passed", *CLASSES)}
-    other = 0
-    for row in runs:
-        if row.get("class") in classes:
-            classes[row["class"]] += 1
-        else:
-            other += 1
+    classes = {name: sum(1 for r in runs if r.get("class") == name) for name in DECIDED}
     caught, left = classes["caught"], classes["left_to_group"]
     # A clash of migration heads fails a project-wide guard, which the small check runs.
-    decided = classes["passed"] + caught + left + classes["migration_heads"]
-    undecided = classes["host_fault"] + classes["incomplete"] + other
-    p_left = (left / decided) if decided else None
+    p_left = (left / len(runs)) if runs else None
     stats = _trial_stats(trial)
 
     def numbers(field: str) -> list[float]:
@@ -767,13 +850,20 @@ def report(replay: dict | None, present: list[dict], *, trial: dict | None = Non
     return {
         "days": days, "first_run": stamps[0].isoformat() if stamps else None,
         "last_run": stamps[-1].isoformat() if stamps else None,
-        "runs": len(runs), "classes": {**classes, "other": other},
+        "runs": len(runs), "records": len(records),
+        "runs_are": "completed PR runs: decided, with every backend job finished",
+        "classes": classes,
+        "not_counted": {**apart, "total": sum(apart.values())},
         "real_failures": caught + left + classes["migration_heads"],
         "caught": caught, "left_to_group": left,
         "migration_heads": classes["migration_heads"],
-        "undecided": undecided, "decided_runs": decided,
+        "undecided": apart["host_fault"] + apart["incomplete"] + apart["other"],
+        "superseded": apart[SUPERSEDED],
+        "decided_runs": len(runs),
         "p_left_to_group": None if p_left is None else round(p_left, 4),
-        "rates_come_from": "PR runs only; the replay holds failed heads and gives no rate",
+        "rates_come_from": "completed PR runs only; the replay holds failed heads and gives "
+                           "no rate",
+        "present_partial": present_partial,
         "group_fail_rate": group_fail,
         "today_machine_seconds": today, "small_check_seconds": small, "half_of_today": half,
         "machine_time_per_merged_change": machine,
@@ -794,6 +884,9 @@ def report(replay: dict | None, present: list[dict], *, trial: dict | None = Non
         "replay": {**replay_counts,
                    "real_failures": replay_counts.get("caught", 0)
                    + replay_counts.get("left_to_group", 0),
+                   "partial": bool(replay.get("partial")),
+                   "stopped": replay.get("stopped") or "",
+                   "superseded_runs_left_out": replay.get("superseded_runs_left_out", 0),
                    "logs": replay.get("logs") or {},
                    "left_out_most_often": dict(replay.get("left_out_most_often") or {})},
         "left_out_most_often": _most_often(runs),
@@ -809,6 +902,7 @@ def _small_summary(record: dict) -> str:
              "Not a check of its own. Runs no test. A failure left to the group is expected.",
              "",
              f"- class: {record.get('class')} ({record.get('why')})",
+             f"- run's job list: {(record.get('job_list') or {}).get('said')}",
              f"- selected: {len(record.get('list') or [])} test files, "
              f"{cost.get('share')} of backend test time by {cost.get('share_basis')}",
              f"- selected files without a weight: {cost.get('unweighted_selected')}",
@@ -825,8 +919,11 @@ def _small_summary(record: dict) -> str:
 def _replay_summary(replay: dict) -> str:
     counts = replay.get("counts") or {}
     logs = replay.get("logs") or {}
-    lines = ["## Small-check replay of failed heads", "",
-             f"- heads: {counts.get('heads')}, totals add up: {counts.get('totals_add_up')}"]
+    lines = ["## Small-check replay of failed heads", ""]
+    if replay.get("partial"):
+        lines.append(f"- PARTIAL, not the result: {replay.get('stopped')}")
+    lines += [f"- heads: {counts.get('heads')}, totals add up: {counts.get('totals_add_up')}",
+              f"- superseded runs left out: {replay.get('superseded_runs_left_out', 0)}"]
     lines += [f"- {name}: {counts.get(name, 0)}" for name in CLASSES]
     lines.append(f"- job logs read: {logs.get('read', 0)} of {logs.get('asked', 0)}")
     left = replay.get("left_out_most_often") or {}
@@ -839,16 +936,22 @@ def _replay_summary(replay: dict) -> str:
 def _report_summary(record: dict) -> str:
     switch = record.get("switch") or {}
     machine = record.get("machine_time_per_merged_change") or {}
-    lines = ["## Small-check measurement", "",
-             f"- days: {record.get('days')} (need {SWITCH_DAYS})",
-             f"- PR runs with backend changes: {record.get('runs')} (need {SWITCH_RUNS})",
-             f"- real failures: {record.get('real_failures')}",
-             f"- caught by the small check: {record.get('caught')}",
-             f"- left to the group: {record.get('left_to_group')}",
-             f"- undecided (host fault or incomplete): {record.get('undecided')}",
-             f"- chance a change is left to the group: {record.get('p_left_to_group')}",
-             f"- today, one full backend run: {record.get('today_machine_seconds')} s; "
-             f"half of it: {record.get('half_of_today')} s"]
+    apart = record.get("not_counted") or {}
+    lines = ["## Small-check measurement", ""]
+    if record.get("present_partial"):
+        lines.append(f"- PARTIAL, not the result: {record.get('present_partial')}")
+    lines += [f"- days: {record.get('days')} (need {SWITCH_DAYS})",
+              f"- completed PR runs with backend changes: {record.get('runs')} "
+              f"(need {SWITCH_RUNS}) of {record.get('records')} records",
+              f"- not counted: superseded by a newer push {apart.get(SUPERSEDED)}, "
+              f"host fault {apart.get('host_fault')}, incomplete {apart.get('incomplete')}, "
+              f"a backend job unfinished {apart.get('unfinished')}, other {apart.get('other')}",
+              f"- real failures: {record.get('real_failures')}",
+              f"- caught by the small check: {record.get('caught')}",
+              f"- left to the group: {record.get('left_to_group')}",
+              f"- chance a change is left to the group: {record.get('p_left_to_group')}",
+              f"- today, one full backend run: {record.get('today_machine_seconds')} s; "
+              f"half of it: {record.get('half_of_today')} s"]
     for size in (1, *GROUP_SIZES):
         rate = (record.get("group_fail_rate") or {}).get(str(size)) or {}
         lines.append(f"- group of {size}: fails {rate.get('total')}, "
@@ -858,6 +961,8 @@ def _report_summary(record: dict) -> str:
     lines.append(f"- smallest group size that is ready: {switch.get('smallest_ready_size')}")
     replay = record.get("replay") or {}
     if replay.get("heads"):
+        if replay.get("partial"):
+            lines.append(f"- the replay is PARTIAL: {replay.get('stopped')}")
         lines.append(f"- replay, kept apart: {replay.get('heads')} failed heads, totals add up: "
                      f"{replay.get('totals_add_up')}")
         lines += [f"- replay {name}: {replay.get(name, 0)}" for name in CLASSES]
@@ -881,15 +986,90 @@ def _request(url: str, token: str, accept: str) -> urllib.request.Request:
     return req
 
 
+class Budget:
+    """GitHub's request limit, as its own reply headers report it.
+
+    `spent()` is the reason to stop asking, or "". It turns true while `keep` requests are
+    still left, because the limit belongs to everything that uses the same account. A reply
+    without the headers (a download from blob storage) counts as one request used.
+    """
+
+    def __init__(self, keep: int = KEEP_REQUESTS):
+        self.keep, self.limit, self.remaining = keep, None, None
+        self.requests, self.stopped = 0, ""
+
+    def floor(self) -> int:
+        return self.keep if self.limit is None else min(self.keep, int(self.limit * 0.4))
+
+    def spent(self) -> str:
+        if not self.stopped and self.remaining is not None and self.remaining <= self.floor():
+            self.stopped = (f"GitHub's request limit: {self.remaining} of {self.limit} left "
+                            f"this hour, and {self.floor()} are kept for the other users of "
+                            "the account")
+        return self.stopped
+
+    def note(self, headers, code: int = 200) -> None:
+        self.requests += 1
+        try:
+            self.remaining = int(headers.get("x-ratelimit-remaining"))
+            self.limit = int(headers.get("x-ratelimit-limit"))
+        except (TypeError, ValueError, AttributeError):
+            if self.remaining is not None:
+                self.remaining -= 1
+        if code in (403, 429) and self.remaining == 0:
+            self.stopped = "GitHub refused the request: the account's request limit is used up"
+        elif code in (403, 429) and getattr(headers, "get", lambda key: None)("retry-after"):
+            self.stopped = "GitHub refused the request and asked for a wait (retry-after)"
+
+
+BUDGET = Budget()
+
+
+class Cache:
+    """What a replay or a collection has read, kept in a file so the next run goes on from it.
+
+    Only answers that cannot change are kept: a finished run's jobs and logs, a log that no
+    longer exists, a downloaded record. Something that was not read is never kept.
+    """
+
+    def __init__(self, path: str = ""):
+        self.path, self.dirty, self.hits = path, 0, 0
+        loaded = _load_json(path, None) if path else None
+        self.data = loaded if isinstance(loaded, dict) else {}
+
+    def get(self, kind: str, key):
+        found = (self.data.get(kind) or {}).get(str(key))
+        self.hits += found is not None
+        return found
+
+    def put(self, kind: str, key, value) -> None:
+        self.data.setdefault(kind, {})[str(key)] = value
+        self.dirty += 1
+        if self.dirty >= 25:
+            self.save()
+
+    def save(self) -> None:
+        if not self.path or not self.dirty:
+            return
+        tmp = f"{self.path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self.data, fh)
+        os.replace(tmp, self.path)
+        self.dirty = 0
+
+
 def _github_bytes(url: str, token: str = "", *, accept: str = "application/vnd.github+json",
                   timeout: float = 30.0, clock=time.monotonic) -> tuple[bytes | None, str]:
     """`(body, "")`, or `(None, why)`. Not read is never the same as empty."""
     if not url.startswith(("https://", "http://127.0.0.1:")):
         return None, "not an https address"
+    if BUDGET.spent():
+        return None, f"not asked: {BUDGET.stopped}"
     deadline = clock() + timeout
     chunks, size = [], 0
     try:
         with urllib.request.urlopen(_request(url, token, accept), timeout=timeout) as resp:  # nosec B310 — https only, checked above
+            BUDGET.note(resp.headers)
             while True:
                 chunk = resp.read(1 << 20)
                 if not chunk:
@@ -901,6 +1081,7 @@ def _github_bytes(url: str, token: str = "", *, accept: str = "application/vnd.g
                 if clock() > deadline:
                     return None, f"slower than {timeout:.0f}s"
     except urllib.error.HTTPError as e:
+        BUDGET.note(e.headers, e.code)
         return None, f"HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         return None, f"{type(e).__name__}: {getattr(e, 'reason', e)}"[:160]
@@ -917,9 +1098,15 @@ def _github_json(url: str, token: str = "") -> tuple[dict | list | None, str]:
         return None, "the reply was not JSON"
 
 
+def _fetch_log(url: str, token: str = "",
+               timeout: float = LOG_TIMEOUT) -> tuple[str | None, str]:
+    """One job log as text: `(text, "")`, or `(None, why)`."""
+    body, why = _github_bytes(url, token, timeout=timeout)
+    return (None, why) if body is None else (body.decode("utf-8", "replace"), "")
+
+
 def _github_text(url: str, token: str = "", timeout: float = LOG_TIMEOUT) -> str | None:
-    body, _why = _github_bytes(url, token, timeout=timeout)
-    return None if body is None else body.decode("utf-8", "replace")
+    return _fetch_log(url, token, timeout)[0]
 
 
 def _pages(url: str, token: str, key: str, *, stop=None,
@@ -938,6 +1125,16 @@ def _pages(url: str, token: str, key: str, *, stop=None,
         if len(batch) < 100 or (stop is not None and stop(batch)):
             return rows, ""
     return rows, f"more than {max_pages * 100} rows; the rest were not read"
+
+
+def run_conclusion(repo: str, run_id, token: str, attempt=None) -> tuple[str, str]:
+    """The run's own conclusion, or that of one attempt: `cancelled` for a superseded run."""
+    url = f"{API}/repos/{repo}/actions/runs/{run_id}" + (
+        f"/attempts/{attempt}" if attempt else "")
+    data, why = _github_json(url, token)
+    if not isinstance(data, dict):
+        return "", why or "the reply was not a run"
+    return str(data.get("conclusion") or ""), ""
 
 
 def run_jobs(repo: str, run_id, token: str, attempt=None) -> tuple[list[dict], str]:
@@ -961,9 +1158,10 @@ def fetch_job_logs(jobs: list[dict], repo: str, token: str, *, fetch=None,
     """The digest of every red backend job's log, and which logs were not read and why.
 
     `complete` is true only when every red backend job's log was read. With no red backend
-    job there is nothing to read, and that is complete.
+    job there is nothing to read, and that is complete. An unread log is `gone` when GitHub
+    says it no longer exists: asking again will not help.
     """
-    fetch = fetch or _github_text  # looked up at call time, so a test can replace it
+    fetch = fetch or _fetch_log  # looked up at call time, so a test can replace it
     out = {"asked": 0, "read": 0, "unread": [], "text": ""}
     parts: list[str] = []
     started = clock()
@@ -977,17 +1175,24 @@ def fetch_job_logs(jobs: list[dict], repo: str, token: str, *, fetch=None,
         elif clock() - started > budget:
             why = f"the {budget:.0f}s allowed for reading job logs ran out"
         else:
-            text = fetch(f"{API}/repos/{repo}/actions/jobs/{jid}/logs", token)
+            got = fetch(f"{API}/repos/{repo}/actions/jobs/{jid}/logs", token)
+            text, said = got if isinstance(got, tuple) else (got, "")
             if text is None:
-                why = "the download failed or the log no longer exists"
+                why = said or "the download failed or the log no longer exists"
             else:
                 parts.append(log_digest(text))
                 out["read"] += 1
         if why:
-            out["unread"].append({"job": _job_name(job), "why": why})
+            out["unread"].append({"job": _job_name(job), "why": why,
+                                  "gone": why.startswith(("HTTP 404", "HTTP 410"))})
     out["text"] = "\n".join(parts)
     out["complete"] = out["read"] == out["asked"]
     return out
+
+
+def _settled(logs: dict) -> bool:
+    """Nothing more can be read of these logs: each was read, or no longer exists."""
+    return all(row.get("gone") for row in logs.get("unread") or [])
 
 
 def list_runs(repo: str, token: str, *, since: str, status: str, event: str = "",
@@ -1030,36 +1235,72 @@ def _run_head(run: dict, jobs: list[dict], logs: dict) -> dict:
             "failed_tests": failing_ids(logs["text"])}
 
 
+def _read_run(run: dict, repo: str, token: str) -> dict:
+    """One listed failed run: a head, not a backend failure, or not read. `keep` to cache."""
+    jobs, why = run_jobs(repo, run.get("id"), token)
+    if why:
+        return {"state": "unread", "why": f"jobs of run {run.get('id')}: {why}"}
+    if not red_backend_jobs(jobs):
+        return {"state": "not_backend", "keep": True}
+    logs = fetch_job_logs(jobs, repo, token)
+    return {"state": "head", "head": _run_head(run, jobs, logs), "keep": _settled(logs)}
+
+
 def collect_failed_heads(repo: str, *, since: str = SINCE, limit: int = 0, token: str = "",
-                         skip_runs: set | None = None) -> dict:
+                         skip_runs: set | None = None, cache: Cache | None = None) -> dict:
     """Every failed CI run since `since` in which a backend test job failed.
 
     A failed run whose backend jobs all passed or were skipped is counted in `not_backend`
-    and is not a head. A run whose jobs could not be listed is named in `unread`.
+    and is not a head. A run that was cancelled (a newer push supersedes it) is counted in
+    `superseded` and is not a head. A run whose jobs could not be listed is named in
+    `unread`. Reading stops when GitHub's request limit is near (`BUDGET`): the runs not
+    read are counted in `not_read` and the result is `partial`. What was read is kept in
+    `cache`, so the next run asks only for the rest.
     """
-    out = {"heads": [], "runs_seen": 0, "not_backend": 0, "already_read": 0, "unread": []}
+    cache = cache if cache is not None else Cache()
+    out = {"heads": [], "runs_seen": 0, "not_backend": 0, "superseded": 0, "already_read": 0,
+           "from_cache": 0, "not_read": 0, "unread": [], "partial": False, "stopped": ""}
     seen = set(skip_runs or ())
+    listed: list[dict] = []
     for status in ("failure", "timed_out"):
         runs, problems = list_runs(repo, token, since=since, status=status)
+        listed += runs
         out["unread"] += problems
-        for run in runs:
-            rid = run.get("id")
-            if rid in seen:
-                out["already_read"] += rid in (skip_runs or ())
-                continue
-            seen.add(rid)
-            out["runs_seen"] += 1
-            jobs, why = run_jobs(repo, rid, token)
-            if why:
-                out["unread"].append(f"jobs of run {rid}: {why}")
-                continue
-            if not red_backend_jobs(jobs):
-                out["not_backend"] += 1
-                continue
-            out["heads"].append(_run_head(run, jobs, fetch_job_logs(jobs, repo, token)))
-            if limit and len(out["heads"]) >= limit:
-                out["unread"].append(f"stopped after {limit} failed backend runs (--limit)")
-                return out
+    for run in listed:
+        rid = run.get("id")
+        if rid in seen:
+            out["already_read"] += rid in (skip_runs or ())
+            continue
+        seen.add(rid)
+        out["runs_seen"] += 1
+        if str(run.get("conclusion") or "") == "cancelled":
+            out["superseded"] += 1
+            continue
+        if limit and len(out["heads"]) >= limit:
+            out["not_read"] += 1
+            continue
+        key = f"{rid}/{run.get('run_attempt') or 1}"
+        kept = cache.get("runs", key)
+        if kept is not None:
+            out["from_cache"] += 1
+        elif BUDGET.spent():
+            out["not_read"] += 1
+            continue
+        else:
+            kept = _read_run(run, repo, token)
+            if kept.pop("keep", False):
+                cache.put("runs", key, kept)
+        if kept["state"] == "head":
+            out["heads"].append(kept["head"])
+        elif kept["state"] == "not_backend":
+            out["not_backend"] += 1
+        else:
+            out["unread"].append(kept["why"])
+    cache.save()
+    if limit and len(out["heads"]) >= limit and out["not_read"]:
+        out["unread"].append(f"stopped after {limit} failed backend runs (--limit)")
+    out["partial"] = bool(out["unread"] or out["not_read"])
+    out["stopped"] = BUDGET.stopped or (out["unread"][0] if out["unread"] else "")
     return out
 
 
@@ -1110,6 +1351,9 @@ def _receipt_head(item: str, entry: dict, detail: str, repo: pathlib.Path | None
             "source": f"receipt on {item}" if item else "receipt",
             "failed_tests": names, "recorded_total": recorded_total,
             "failing_jobs": failing,
+            # The receipt read the time limit in the killed backend job's own log.
+            "time_limit_proved": any(BACKEND_JOB.search(k) and RECEIPT_TIME_LIMIT.search(k)
+                                     for k in killed),
             "needs": {j: {"result": "failure"} for j in failing},
             "jobs": [{"name": k, "conclusion": "cancelled"} for k in killed
                      if BACKEND_JOB.search(k)]}
@@ -1158,20 +1402,55 @@ def heads_from_records(data, *, since: str = SINCE,
     return heads, stats
 
 
-def read_recorded_logs(head: dict, repo: str, token: str) -> None:
-    """Read the job logs of a recorded head's run, where GitHub still has them."""
-    if not head.get("run_id") or head.get("log"):
-        return
-    jobs, why = run_jobs(repo, head["run_id"], token, head.get("run_attempt"))
-    if why or not red_backend_jobs(jobs):
-        head["logs"] = {"asked": 0, "read": 0,
-                        "unread": [{"job": f"run {head['run_id']}",
-                                    "why": why or "the run lists no failed backend job"}]}
-        return
+def _read_recorded(head: dict, repo: str, token: str) -> dict:
+    """What GitHub still holds of a recorded head's run. `keep` when it cannot change."""
+    run_id, attempt = head["run_id"], head.get("run_attempt")
+    jobs, why = run_jobs(repo, run_id, token, attempt)
+    if why:
+        return {"logs": {"asked": 0, "read": 0,
+                         "unread": [{"job": f"run {run_id}", "why": why}]},
+                "keep": why.startswith(("HTTP 404", "HTTP 410"))}
+    settled = True
+    if any(_job_conclusion(j) in TIMEOUT_CONCLUSIONS for j in backend_jobs(jobs)) \
+            and not head.get("time_limit_proved"):
+        # A stopped backend job is a time limit, or a run that a newer push cancelled. The
+        # `CI` job of a cancelled run fails and posts a failed receipt, so only the run's
+        # own conclusion tells the two apart.
+        conclusion, why = run_conclusion(repo, run_id, token, attempt)
+        if conclusion == "cancelled":
+            return {"superseded": True, "keep": True}
+        settled = not why
+    if not red_backend_jobs(jobs):
+        return {"logs": {"asked": 0, "read": 0,
+                         "unread": [{"job": f"run {run_id}",
+                                     "why": "the run lists no failed backend job"}]},
+                "keep": settled}
     logs = fetch_job_logs(jobs, repo, token)
-    head.update(jobs=_slim_jobs(jobs), log=logs["text"],
-                log_complete=bool(logs["complete"] and logs["asked"]),
-                logs={k: v for k, v in logs.items() if k != "text"})
+    return {"jobs": _slim_jobs(jobs), "log": logs["text"],
+            "log_complete": bool(logs["complete"] and logs["asked"]),
+            "logs": {k: v for k, v in logs.items() if k != "text"},
+            "keep": settled and _settled(logs)}
+
+
+def read_recorded_logs(head: dict, repo: str, token: str, cache: Cache | None = None) -> str:
+    """Read the run of a recorded head, where GitHub still has it. "" or why it was not read.
+
+    Sets `superseded` on a head whose run was cancelled. Stops, and says so, when GitHub's
+    request limit is near.
+    """
+    if not head.get("run_id") or head.get("log"):
+        return ""
+    cache = cache if cache is not None else Cache()
+    key = f"{head['run_id']}/{head.get('run_attempt') or 'latest'}"
+    kept = cache.get("recorded", key)
+    if kept is None:
+        if BUDGET.spent():
+            return BUDGET.stopped
+        kept = _read_recorded(head, repo, token)
+        if kept.pop("keep", False):
+            cache.put("recorded", key, kept)
+    head.update({k: v for k, v in kept.items() if k != "keep"})
+    return ""
 
 
 class Planner:
@@ -1239,15 +1518,19 @@ def _record_from_zip(body: bytes) -> dict | None:
 
 
 def collect_small_checks(repo: str, token: str, *, since: str = "",
-                         today: _dt.date | None = None) -> dict:
+                         today: _dt.date | None = None, cache: Cache | None = None) -> dict:
     """Download every run's `small-check` artifact and join them: one record per head and run.
 
     `expired` artifacts can no longer be downloaded. `missing` counts finished pull request
     runs whose backend test jobs ran and that left no artifact. Without `since`, runs are
-    counted from the day of the oldest artifact.
+    counted from the day of the oldest artifact. Reading stops when GitHub's request limit
+    is near: what was not read is counted in `not_read`, the result is `partial`, and the
+    `cache` lets the next run ask only for the rest.
     """
+    cache = cache if cache is not None else Cache()
     counts = {"artifacts": 0, "expired": 0, "unreadable": 0, "duplicates": 0, "records": 0,
-              "pr_runs": 0, "missing": 0, "no_backend_change": 0}
+              "pr_runs": 0, "missing": 0, "no_backend_change": 0, "from_cache": 0,
+              "not_read": 0}
     unread: list[str] = []
     artifacts, why = _pages(
         f"{API}/repos/{repo}/actions/artifacts?name={ARTIFACT}", token, "artifacts",
@@ -1265,14 +1548,23 @@ def collect_small_checks(repo: str, token: str, *, since: str = "",
         if artifact.get("expired"):
             counts["expired"] += 1
             continue
-        body, why = _github_bytes(str(artifact.get("archive_download_url") or ""), token,
-                                  timeout=LOG_TIMEOUT)
-        record = _record_from_zip(body) if body is not None else None
-        if record is None:
-            counts["unreadable"] += 1
-            unread.append(f"artifact {artifact.get('id')} of run {run.get('id')}: "
-                          f"{why or 'not a small-check record'}")
+        record = cache.get("artifacts", artifact.get("id"))
+        if record is not None:
+            counts["from_cache"] += 1
+        elif BUDGET.spent():
+            counts["not_read"] += 1
             continue
+        else:
+            body, why = _github_bytes(str(artifact.get("archive_download_url") or ""), token,
+                                      timeout=LOG_TIMEOUT)
+            record = _record_from_zip(body) if body is not None else None
+            if record is None:
+                counts["unreadable"] += 1
+                unread.append(f"artifact {artifact.get('id')} of run {run.get('id')}: "
+                              f"{why or 'not a small-check record'}")
+                continue
+            cache.put("artifacts", artifact.get("id"), record)
+        record = dict(record)
         record["commit"] = record.get("commit") or run.get("head_sha") or ""
         record["run_id"] = record.get("run_id") or run.get("id")
         pair = (record["commit"], str(record["run_id"]))
@@ -1291,14 +1583,25 @@ def collect_small_checks(repo: str, token: str, *, since: str = "",
                 counts["pr_runs"] += 1
                 if run.get("id") in with_artifact:
                     continue
-                jobs, why = run_jobs(repo, run.get("id"), token)
-                if why:
-                    unread.append(f"jobs of run {run.get('id')}: {why}")
-                elif any(_job_conclusion(j) != "skipped" for j in backend_jobs(jobs)):
-                    counts["missing"] += 1
+                state = cache.get("pr_runs", run.get("id"))
+                if state is not None:
+                    counts["from_cache"] += 1
+                elif BUDGET.spent():
+                    counts["not_read"] += 1
+                    continue
                 else:
-                    counts["no_backend_change"] += 1
-    return {"since": first, "counts": counts, "unread": unread,
+                    jobs, why = run_jobs(repo, run.get("id"), token)
+                    if why:
+                        unread.append(f"jobs of run {run.get('id')}: {why}")
+                        continue
+                    state = "missing" if any(_job_conclusion(j) != "skipped"
+                                             for j in backend_jobs(jobs)) else "no_backend_change"
+                    cache.put("pr_runs", run.get("id"), state)
+                counts[state] += 1
+    cache.save()
+    partial = bool(unread or counts["not_read"])
+    return {"since": first, "counts": counts, "unread": unread, "partial": partial,
+            "stopped": BUDGET.stopped or (unread[0] if unread else ""),
             "records": sorted(records.values(), key=lambda r: str(r.get("at") or ""))}
 
 
@@ -1357,6 +1660,24 @@ def _fleet_main(args: argparse.Namespace) -> int:
     return 0  # advisory: the record is the output, never the exit code
 
 
+def _cache(args: argparse.Namespace) -> Cache:
+    """The cache file: `--cache`, or beside `--out`. `--cache none` keeps nothing."""
+    if args.cache == "none":
+        return Cache()
+    return Cache(args.cache or (f"{args.out}.cache" if args.out else ""))
+
+
+def _notice(record: dict) -> str:
+    """One line for the run's annotations, which anyone who can see the run can read."""
+    cost, logs = record.get("cost") or {}, record.get("logs") or {}
+    line = (f"class {record.get('class')}; the run's job list: "
+            f"{(record.get('job_list') or {}).get('said')}; job logs read "
+            f"{logs.get('read', 0)} of {logs.get('asked', 0)}; full backend jobs "
+            f"{cost.get('full_backend_seconds')} s, small check about "
+            f"{cost.get('small_check_seconds')} s")
+    return " ".join(line.replace("%", " percent ").split())
+
+
 def _small_main(args: argparse.Namespace) -> int:
     plan = _load_json(args.plan_file, {})
     if not isinstance(plan, dict) or not plan:
@@ -1369,11 +1690,13 @@ def _small_main(args: argparse.Namespace) -> int:
         needs = {}
     token = _token(args)
     github_repo = args.github_repo or os.environ.get("GITHUB_REPOSITORY") or ""
+    cancelled = str(args.run_cancelled).strip().lower() == "true"
     jobs: list[dict] = []
-    jobs_note = ""
+    jobs_note = "not asked for: no run was named"
     if args.jobs_file:
         loaded = _load_json(args.jobs_file, {})
         jobs = loaded.get("jobs") or [] if isinstance(loaded, dict) else []
+        jobs_note = "" if jobs else f"{args.jobs_file} held no jobs"
     elif args.run_id and github_repo:
         jobs, jobs_note = run_jobs(github_repo, args.run_id, token, args.run_attempt or None)
     log, logs = "", {"asked": 0, "read": 0, "unread": [], "complete": True}
@@ -1383,11 +1706,9 @@ def _small_main(args: argparse.Namespace) -> int:
                                                                    errors="replace"))
         except OSError:
             log = ""
-    if not log:
+    if not log and not cancelled:  # a cancelled run's logs decide nothing
         logs = fetch_job_logs(jobs, github_repo, token)
         log = logs["text"]
-    if jobs_note:
-        logs["unread"] = [*logs["unread"], {"job": "the run's job list", "why": jobs_note}]
     # Whole only when every red backend job's log was read. A red backend result with no
     # job to read (the job list failed) is not whole. A log that was read and names no test
     # is whole: the jobs failed outside their tests.
@@ -1396,13 +1717,20 @@ def _small_main(args: argparse.Namespace) -> int:
     record = compare_small_check(plan, log=log, jobs=_slim_jobs(jobs), needs=needs,
                                  weights=read_weights(repo, args.weights_file),
                                  all_tests=backend_test_files(repo), log_complete=whole,
-                                 logs=logs)
+                                 logs=logs, run_cancelled=cancelled)
+    found = len(backend_jobs(jobs))
+    record["job_list"] = {
+        "read": not jobs_note, "jobs": len(jobs), "backend_jobs": found, "why": jobs_note,
+        "said": f"not read ({jobs_note})" if jobs_note
+        else f"read, {len(jobs)} jobs, {found} of them backend test jobs"}
     record["commit"] = args.head
     record["base"] = args.base
     record["run_id"] = args.run_id
     record["run_attempt"] = args.run_attempt
     record["at"] = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     _write(args.out, record)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::notice title=Small check beside full CI::{_notice(record)}")
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as fh:
             fh.write(_small_summary(record))
@@ -1413,8 +1741,11 @@ def _replay_main(args: argparse.Namespace) -> int:
     repo = pathlib.Path(args.repo).resolve()
     token = _token(args)
     since = args.since or SINCE
+    BUDGET.keep = args.keep_requests
+    cache = _cache(args)
     heads: list[dict] = []
     collection: dict = {}
+    stopped = ""
     if args.records:
         data = _load_json(args.records, None)
         if data is None:
@@ -1422,16 +1753,32 @@ def _replay_main(args: argparse.Namespace) -> int:
         else:
             heads, collection["records"] = heads_from_records(data, since=since, repo=repo)
     if args.github_repo:
+        not_read = 0
         for head in heads:
-            read_recorded_logs(head, args.github_repo, token)
+            why = read_recorded_logs(head, args.github_repo, token, cache)
+            not_read += bool(why)
+        if "records" in collection:
+            collection["records"]["runs_not_read"] = not_read
+            collection["records"]["superseded"] = sum(1 for h in heads if h.get("superseded"))
         got = collect_failed_heads(args.github_repo, since=since, limit=args.limit, token=token,
-                                   skip_runs={h["run_id"] for h in heads if h.get("run_id")})
+                                   skip_runs={h["run_id"] for h in heads if h.get("run_id")},
+                                   cache=cache)
         heads += got.pop("heads")
         collection["github"] = got
+        if got["partial"] or not_read:
+            stopped = got["stopped"] or BUDGET.stopped or "a recorded run was not read"
+    cache.save()
     replay = replay_heads(heads, plan_for=Planner(repo, main_ref=args.main_ref,
                                                   fetch_missing=args.fetch_missing))
     replay["since"] = since
     replay["collection"] = collection
+    # Said first and plainly: a partial replay's counts are not the result.
+    replay["partial"] = bool(stopped)
+    replay["stopped"] = stopped
+    replay["superseded_runs_left_out"] += (collection.get("github") or {}).get("superseded", 0)
+    replay["requests"] = {"made": BUDGET.requests, "left": BUDGET.remaining,
+                          "kept_for_others": BUDGET.floor(), "cache": cache.path,
+                          "answers_from_cache": cache.hits}
     _write(args.out, replay, show={k: v for k, v in replay.items() if k != "heads"}
            if args.out else None)
     if args.summary:
@@ -1445,7 +1792,12 @@ def _collect_main(args: argparse.Namespace) -> int:
     if not github_repo:
         print("--collect needs --github-repo owner/name", file=sys.stderr)
         return 2
-    joined = collect_small_checks(github_repo, _token(args), since=args.since)
+    BUDGET.keep = args.keep_requests
+    cache = _cache(args)
+    joined = collect_small_checks(github_repo, _token(args), since=args.since, cache=cache)
+    joined["requests"] = {"made": BUDGET.requests, "left": BUDGET.remaining,
+                          "kept_for_others": BUDGET.floor(), "cache": cache.path,
+                          "answers_from_cache": cache.hits}
     _write(args.out, joined, show={k: v for k, v in joined.items() if k != "records"}
            if args.out else None)
     return 0
@@ -1454,12 +1806,16 @@ def _collect_main(args: argparse.Namespace) -> int:
 def _report_main(args: argparse.Namespace) -> int:
     replay = _load_json(args.replay_file, {}) if args.replay_file else {}
     present = _load_json(args.present_file, []) if args.present_file else []
+    partial = ""
     if isinstance(present, dict):
+        if present.get("partial"):
+            partial = str(present.get("stopped") or "the collection did not read everything")
         present = present.get("records") or present.get("runs") or [present]
     if not isinstance(present, list):
         present = []
     trial = _load_json(args.trial_file, None) if args.trial_file else None
-    record = report(replay if isinstance(replay, dict) else {}, present, trial=trial)
+    record = report(replay if isinstance(replay, dict) else {}, present, trial=trial,
+                    present_partial=partial)
     _write(args.out, record)
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as fh:
@@ -1493,6 +1849,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--head", default="")
     ap.add_argument("--run-id", default="", help="the Actions run this record is for")
     ap.add_argument("--run-attempt", default="")
+    ap.add_argument("--run-cancelled", default="",
+                    help="`true` when the run was cancelled: the workflow's `cancelled()`")
+    ap.add_argument("--cache", default="",
+                    help="file that keeps what was read, so the next run continues; default "
+                         "<out>.cache, `none` for no cache")
+    ap.add_argument("--keep-requests", type=int, default=KEEP_REQUESTS,
+                    help="stop reading GitHub while this many requests are left this hour")
     ap.add_argument("--weights-file", default="", help=f"default: {WEIGHTS}")
     ap.add_argument("--records", default="",
                     help="saved `search_items fields=full` reply, or a JSON list of heads")

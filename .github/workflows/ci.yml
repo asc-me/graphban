@@ -1340,6 +1340,9 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          # A newer push cancels this PR's older run, and this job still runs there. That
+          # run is recorded as superseded, so it never counts as a completed run.
+          RUN_CANCELLED: ${{ cancelled() }}
           NEEDS_JSON: ${{ toJSON(needs) }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -1351,6 +1354,7 @@ jobs:
             --needs-json "$NEEDS_JSON" \
             --github-repo "$GITHUB_REPOSITORY" \
             --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --run-cancelled "$RUN_CANCELLED" \
             --base "$BASE_SHA" --head "$HEAD_SHA" \
             --out "$RUNNER_TEMP/small-check.json" \
             --summary "$GITHUB_STEP_SUMMARY"

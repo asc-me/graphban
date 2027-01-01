@@ -226,7 +226,13 @@ that run already produced. It is a step, not a job: a new check on the PR would 
 while it was pending, and a failed advisory job would read as red. The step continues on
 error, runs no test, and cannot change the `CI` verdict. It reads the log of each failed
 backend job, stops reading after 150 seconds, and has a 5-minute limit. The `CI` job asks for
-`actions: read` so that it can read those logs. No other job has it.
+`actions: read` so that it can read those logs. No other job has it. The step writes a
+notice on the run, "Small check beside full CI", that gives the class and says whether it
+could read the run's job list.
+
+A newer push cancels the older run of a pull request, and the `CI` job still runs there. The
+step knows that from `cancelled()` and writes the class **superseded**. It reads no log in
+that run.
 
 Each record names the head, the run and the attempt, the list, the reasons, the tests that
 failed, which of them the small check would have left to the group, how many logs it read,
@@ -251,10 +257,26 @@ artifacts that have expired, the ones it could not read, and the finished pull r
 whose backend tests ran and that left no record. It needs a token that can read Actions, in
 `GITHUB_TOKEN` or `--token`.
 
+**The request limit.** GitHub allows an account 5,000 requests an hour, and the owner's
+sessions and the fleet share them. A replay of the full history takes about 4,700. So
+`--collect` and `--replay` read the count GitHub sends with each reply, and stop asking
+while 2,000 are left (`--keep-requests`). With a smaller limit they keep 40% of it. What
+they read goes to a cache file, `<out>.cache` unless `--cache` names another, and the next
+run asks only for the rest. An answer that can still change is not kept: a run that could
+not be read is asked for again. Output that stopped early says `partial` and why, and its
+summary starts with "PARTIAL, not the result". Run it again after the hour to finish it.
+
 **Replay the past.** `--replay` puts every failed backend head since 17 December in exactly
 one class: caught by the small check, left to the group, host fault or time limit, clashing
 migration heads, or incomplete. There is one row per head, however many runs failed on it,
 and the class totals add up to the number of heads.
+
+A run that a newer push cancelled is not a failed head. Its `CI` job ends in failure and can
+post a failed receipt, so the replay asks for the run's own conclusion, leaves a cancelled
+run out, and counts it in `superseded_runs_left_out`. A backend job that was stopped and
+named no failing test is a host fault only when its log was read. Where the log was not
+read, the job may have failed a test first, and the head is incomplete. The reason says
+"time limit" only where the log or the receipt named one.
 
 ```
 python3 scripts/fleet_shadow.py --replay --records items.json \
@@ -279,8 +301,15 @@ caught and how many it left to the group.
 
 Every rate comes from the pull request runs. The replay holds only failed heads, so it has
 no rate of its own. Its counts are shown beside the others and never added to them. The
-chance that a change is left to the group is the left-to-group runs divided by the runs
-that were decided. Host faults and incomplete runs are not decided, and are counted apart.
+chance that a change is left to the group is the left-to-group runs divided by the
+completed runs.
+
+A **completed run** is one whose backend jobs all finished and that was decided: passed,
+caught, left to the group, or clashing migration heads. Only completed runs count towards
+the 100, the days, today's machine time and the small check's time. A superseded run is
+short and leaves a record too, so counting it would reach 100 early and make today's time
+look small. The report shows the records it did not count, by kind: superseded, host fault,
+incomplete, and decided runs with a backend job that did not finish.
 
 For a change alone and for groups of 2, 3, 4 and 5 the report estimates how often the group
 fails, and the machine time per merged change:
