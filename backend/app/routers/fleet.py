@@ -180,6 +180,9 @@ class FleetKeyIn(BaseModel):
     machine: str = ""
     model: str = ""
     harness: str = ""
+    # GRPH-3503. A BUILD-ONLY key: a worker key that builds and is refused review.
+    # Not with `review_seat` or `arbiter_seat`.
+    build_only: bool = False
 
 
 @router.get("/presence")
@@ -252,7 +255,8 @@ def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get
             session_id=session_id, asking_key=asking_key,
             review_seat=body.review_seat, review_item=body.item,
             arbiter_seat=body.arbiter_seat, question=body.question,
-            machine=body.machine, model=body.model, harness=body.harness)
+            machine=body.machine, model=body.model, harness=body.harness,
+            build_only=body.build_only)
     except ValueError as e:
         raise HTTPException(422, str(e))
     except fleet_svc.FleetMintRefused as e:
@@ -266,11 +270,13 @@ def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get
            target_id=row.id, project_id=body.project_id,
            meta={"role": body.role, "wave": body.wave,
                  **({"review_seat": row.review_seat_id} if row.review_seat_id else {}),
-                 **({"arbiter_seat": row.arbiter_seat_id} if row.arbiter_seat_id else {})})
+                 **({"arbiter_seat": row.arbiter_seat_id} if row.arbiter_seat_id else {}),
+                 **({"build_only": True} if row.build_only else {})})
     return {"id": row.id, "plaintext": plaintext, "role": body.role, "roles": row.roles or [],
             "wave": body.wave,
             "review_seat": row.review_seat_id, "item": body.item.strip() or None,
             "arbiter_seat": row.arbiter_seat_id, "question": row.arbiter_question_id,
+            "build_only": bool(row.build_only),
             "expires_at": row.expires_at, "prefix": row.prefix,
             "tool_tiers": row.tool_tiers or []}
 

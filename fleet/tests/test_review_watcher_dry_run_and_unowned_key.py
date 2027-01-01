@@ -100,7 +100,7 @@ class DryClient:
 
 @pytest.mark.parametrize("prd,kind", [
     (None, "a review-only seat and a key limited to this item"),
-    ("GRPH-P7", "a review-only seat scoped to PRD GRPH-P7"),
+    ("GRPH-P7", "a review-only seat scoped to PRD GRPH-P7, with a key limited to this item"),
 ])
 def test_dry_run_says_the_item_and_seat_and_touches_nothing(tmp_path, monkeypatch, capsys,
                                                             prd, kind):

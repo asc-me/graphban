@@ -3858,6 +3858,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         authz.require_arbiter_key_call(db, key, name, args,
                                        _agent_for_call(db, key, args, session_id))
         args = authz.arbiter_key_args(db, key, name, args)
+    # GRPH-3503. A builder key builds and does not review. The tool names live in
+    # authz so this dispatcher still names no tool (GRPH-2813).
+    authz.require_build_only_key_call(key, name)
     # Authority: a key's declared scopes ∩ its owner's memberships bound every call
     # (a key never out-ranks the user who minted it). `project_id` args can select
     # among in-scope projects but can no longer escape the scope.

@@ -1079,7 +1079,12 @@ class ServerRecord:
 
     def _identity(self) -> str:
         if not self.agent_id:
-            got = self.client.call("register_agent", label=self.label, role_hint="planner")
+            from . import __version__ as fleet_version
+            caps = {"review_keys": True}
+            if fleet_version:
+                caps["gbfleet"] = str(fleet_version)
+            got = self.client.call("register_agent", label=self.label, role_hint="planner",
+                                   capabilities=caps)
             off = set(got.get("tools_off_limits") or [])
             if "add_to_drain" in off:
                 raise ToolFailed("register_agent", "forbidden",
@@ -3081,7 +3086,8 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
         # GRPH-3626. A key bound to this one item reaches nothing else, whatever is refused.
         # An outside reviewer's container always holds one.
         unscoped = not seat_scope(row)
-        bound = (unscoped and not contained and seat_key is not None
+        # GRPH-3503. Every in-repo reviewer gets a key limited to its item, scoped or not.
+        bound = (not contained and seat_key is not None
                  and start_bound is not None and not seat_key.cannot)
         if reach and not bound and not (unscoped and contained):
             other, why = reach[0]
@@ -3095,8 +3101,11 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             if contained:
                 kind = ("an outside reviewer in a container, on a review-only seat scoped to "
                         f"{seat_label(row)}, with a key limited to this item")
-            elif bound:
+            elif bound and unscoped:
                 kind = "a review-only seat and a key limited to this item"
+            elif bound:
+                kind = (f"a review-only seat scoped to {seat_label(row)}, "
+                        "with a key limited to this item")
             else:
                 kind = f"a review-only seat scoped to {seat_label(row)}"
             log(f"watcher: {iid} would be reviewed (dry run: nothing minted or started): {kind}")
@@ -3500,7 +3509,12 @@ class Minter:
 
     def register(self) -> str:
         if not self.agent_id:
+            from . import __version__ as fleet_version
+            caps = {"review_keys": True}
+            if fleet_version:
+                caps["gbfleet"] = str(fleet_version)
             got = self.client.call("register_agent", label=self.label, role_hint="planner",
+                                   capabilities=caps,
                                    **({"worktree": self.worktree} if self.worktree else {}))
             if "mint_enrolment" in set(got.get("tools_off_limits") or []):
                 raise ToolFailed("register_agent", "forbidden",

@@ -2929,6 +2929,11 @@ class ApiKey(Base):
     #: expires or idles out, and reaches only `/api/arbiter` (`deps.ARBITER_WATCHER_KEY_ROUTES`).
     arbiter_watcher: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                                   nullable=False)
+    #: A BUILD-ONLY key (GRPH-3503): a drain mints one per builder. It builds as an
+    #: ordinary worker key and is refused `claim_review`, `sign_off` and `bounce`.
+    #: False is every key minted before this change.
+    build_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
+                                             nullable=False)
     last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Where the deployment using this credential says it can be reached (PRD-21 D6).
     #

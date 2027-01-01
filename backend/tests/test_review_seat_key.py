@@ -173,14 +173,12 @@ def test_claim_review_hands_out_its_own_item_or_nothing(client, bound, watcher_k
     me = _register(client, bound)
     got = _ok(client, bound["key"], "claim_review", {"agent_id": me})
     assert got["item"]["id"] == bound["mine"], "the item ahead in the queue was handed out"
-    # Once its item leaves review, nothing — never the item still waiting ahead of it.
+    # Once its item leaves review the key authenticates no one, so it cannot be
+    # handed the item still waiting ahead of it (GRPH-3503).
     _ok(client, bound["key"], "bounce", {"id": bound["mine"], "agent_id": me,
                                          "reason": "the test for it fails"})
-    again = _ok(client, bound["key"], "claim_review", {"agent_id": me})
-    assert again["claimed"] is False, again
-    assert again.get("item") is None
-    # Nor is it told what else waits in the queue.
-    assert "ahead in the queue" not in str(again)
+    r = _rpc(client, bound["key"], "claim_review", {"agent_id": me})
+    assert r.status_code == 401, r.text
 
 
 def test_sign_off_and_bounce_on_another_item_are_refused(client, bound):
@@ -266,6 +264,30 @@ def test_a_seat_that_is_not_review_only_cannot_be_bound(client, proj, bound, wat
     r = _mint(client, proj, seat_id=seat_id, item=bound["mine"], key=watcher_key)
     assert r.status_code == 422, r.text
     assert "review-only" in r.text
+
+
+def test_the_review_key_is_refused_after_the_review_ends(client, bound):
+    me = _register(client, bound)
+    _ok(client, bound["key"], "claim_review", {"agent_id": me})
+    _ok(client, bound["key"], "sign_off", {
+        "id": bound["mine"], "agent_id": me, "commit": _SHA,
+        "evidence": [{"kind": "test", "detail": "it works"}]})
+    r = _rpc(client, bound["key"], "get_item_details", {"id": bound["mine"]})
+    assert r.status_code == 401, r.text
+
+
+def test_the_review_key_is_refused_after_one_day(client, bound, db):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import ApiKey
+
+    me = _register(client, bound)
+    assert _ok(client, bound["key"], "get_item_details", {"id": bound["mine"], "agent_id": me})
+    row = db.get(ApiKey, bound["key_id"])
+    row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db.commit()
+    r = _rpc(client, bound["key"], "get_item_details", {"id": bound["mine"]})
+    assert r.status_code == 401, r.text
 
 
 def test_the_key_dies_with_its_seat(client, bound, db):
@@ -357,3 +379,76 @@ def test_a_read_write_key_cannot_mint_a_review_seat_key(client, auth, proj, flee
     r = _mint(client, proj, seat_id=seat2, item=item, key=rw)
     assert r.status_code == 403, r.text
     assert "gate scope" in r.text and "fleet_mint_within_asking_key" in r.text
+
+
+def test_every_writing_tool_is_classified_for_a_review_seat_key():
+    """A new writing tool on neither list fails here, so it cannot slip through unnamed."""
+    from app.mcp_server import TOOLS, _READ_ONLY
+    from app.security import authz
+
+    writes = {t["name"] for t in TOOLS} - set(_READ_ONLY)
+    both = authz.REVIEW_SEAT_KEY_ALLOWED_WRITES & authz.REVIEW_SEAT_KEY_REFUSED_WRITES
+    assert not both, f"on both lists: {sorted(both)}"
+    unlisted = writes - authz.REVIEW_SEAT_KEY_ALLOWED_WRITES - authz.REVIEW_SEAT_KEY_REFUSED_WRITES
+    assert not unlisted, f"a writing tool on neither review-seat list: {sorted(unlisted)}"
+    extra = (authz.REVIEW_SEAT_KEY_ALLOWED_WRITES | authz.REVIEW_SEAT_KEY_REFUSED_WRITES) - writes
+    assert not extra, f"classified as a write but not a writing tool: {sorted(extra)}"
+
+
+def test_the_review_key_reads_the_rules_the_code_graph_and_the_notes(client, bound):
+    me = _register(client, bound)
+    assert _ok(client, bound["key"], "get_rule_toggles", {"agent_id": me}) is not None
+    assert "results" in _ok(client, bound["key"], "search_code",
+                            {"query": "review", "top_k": 1, "agent_id": me})
+    assert "results" in _ok(client, bound["key"], "search_memory",
+                            {"query": "review", "top_k": 1, "agent_id": me})
+    # Control: a writing tool outside the review is still refused.
+    err = _refused(client, bound["key"], "update_item",
+                   {"id": bound["mine"], "agent_id": me, "status": "review"})
+    assert err.get("rule_id") == RULE, err
+
+
+@pytest.mark.parametrize("tool", sorted([
+    "create_item", "claim_next", "update_item", "describe_code", "add_memory",
+]))
+def test_a_classified_writing_tool_is_refused(client, bound, tool):
+    me = _register(client, bound)
+    args = {"agent_id": me, "title": "x", "id": bound["mine"], "query": "x",
+            "text": "x", "scope": "global"}
+    err = _refused(client, bound["key"], tool, args)
+    assert err.get("rule_id") == RULE, err
+    assert tool in err["message"], err
+
+
+def test_a_build_and_its_review_hold_different_keys_and_each_is_refused_the_other_job(
+        client, bound, watcher_key, fleet, proj):
+    """GRPH-3503. The builder's key is refused `claim_review` and `sign_off`; the reviewer's
+    key is refused every building tool."""
+    minted = client.post("/api/fleet/keys", json={
+        "project_id": proj, "role": "worker", "wave": "build-1",
+        "label": "builder", "build_only": True}, headers={"X-API-Key": watcher_key})
+    assert minted.status_code == 201, minted.text
+    body = minted.json()
+    assert body["build_only"] is True
+    builder_key = body["plaintext"]
+    assert builder_key != bound["key"] != watcher_key
+
+    builder = _ok(client, builder_key, "register_agent",
+                  {"label": "builder", "role_hint": "worker",
+                   "capabilities": {"vendor": "anthropic"}})["agent_id"]
+    item = _in_review(client, builder_key, builder, "built on a builder key")
+    err = _refused(client, builder_key, "claim_review", {"agent_id": builder})
+    assert err.get("rule_id") == "keys.build_only", err
+    err = _refused(client, builder_key, "sign_off",
+                   {"id": item, "agent_id": builder, "commit": _SHA})
+    assert err.get("rule_id") == "keys.build_only", err
+    err = _refused(client, builder_key, "bounce",
+                   {"id": item, "agent_id": builder, "reason": "no"})
+    assert err.get("rule_id") == "keys.build_only", err
+
+    me = _register(client, bound)
+    for tool, args in (("create_item", {"title": "planted"}), ("claim_next", {}),
+                       ("claim_cluster", {}),
+                       ("update_item", {"id": bound["mine"], "status": "review"})):
+        err = _refused(client, bound["key"], tool, {**args, "agent_id": me})
+        assert err.get("rule_id") == RULE, (tool, err)

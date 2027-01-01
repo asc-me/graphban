@@ -982,7 +982,7 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
     ("POST", "/fleet/keys"): PrdKeyRoute(
         ids={"body:project_id": "project", "body:review_seat": "seat_id",
              "body:item": "item", "body:arbiter_seat": "seat_id", "body:question": "item"},
-        plain=_fields("body", "role also[] wave label machine model harness")),
+        plain=_fields("body", "role also[] wave label machine model harness build_only")),
     ("POST", "/fleet/merger-lease"): PrdKeyRoute(
         ids=_DRAIN_HOST_IDS, plain=_fields("body", "agent_id release"),
         needs=("body:drain", "body:scope")),
@@ -1407,11 +1407,42 @@ REVIEW_SEAT_KEY_ROSTER = frozenset({"fleet_status", "propose_allocation"})
 REVIEW_SEAT_KEY_STARTUP = REVIEW_SEAT_KEY_ROSTER | {"get_context"}
 #: A reviewer's reads, each limited to its own item (or that item's PRD).
 REVIEW_SEAT_KEY_READS = frozenset({"get_item_details", "get_prd"})
+#: Project reads an ordinary reviewer needs: the rules, the code graph, and the notes
+#: (GRPH-3503). No writing tool is added with them.
+REVIEW_SEAT_KEY_PROJECT_READS = frozenset({
+    "get_rule_toggles",
+    "get_code_map", "code_neighbors", "search_code", "graph_query",
+    "scan_status", "scans_due",
+    "search_memory", "get_lessons", "related_work",
+})
 #: A reviewer's acts. Each needs the agent this key registered on its seat.
 REVIEW_SEAT_KEY_ACTS = frozenset({"claim_review", "heartbeat", "sign_off", "bounce",
                                   "report_entitlement_event"})
 REVIEW_SEAT_KEY_TOOLS = (REVIEW_SEAT_KEY_STARTUP | REVIEW_SEAT_KEY_READS
+                         | REVIEW_SEAT_KEY_PROJECT_READS
                          | REVIEW_SEAT_KEY_ACTS | {"register_agent"})
+#: Writing tools a review-seat key may call. `propose_allocation` is a start-up write
+#: `gbfleet up` makes; it is not in `_READ_ONLY`.
+REVIEW_SEAT_KEY_ALLOWED_WRITES = REVIEW_SEAT_KEY_ACTS | {
+    "register_agent", "propose_allocation"}
+#: Every other writing tool, named so a new one nobody classified fails the suite
+#: rather than being refused only because it is missing from the allowlist.
+REVIEW_SEAT_KEY_REFUSED_WRITES = frozenset({
+    "add_memory", "add_to_drain", "answer_grill", "answer_wait", "assign_role",
+    "bench", "claim_cluster", "claim_next", "close_prd", "collision_clusters",
+    "compile_prompts", "confirm_tier", "create_item", "create_line", "create_prd",
+    "create_project", "create_project_link", "decide_prd_link", "decompose_prd",
+    "delegate", "describe_code", "extract_lessons", "file_finding",
+    "file_suggested_item", "get_design_set", "get_document", "link_code",
+    "link_items", "mint_enrolment", "next_cluster", "open_design", "post_comment",
+    "propose_rule", "publish_memory", "put_canvas", "put_contract", "put_document",
+    "put_preamble", "put_set_constraints", "recommend_ruling", "record_scan",
+    "reject_memory", "release_item", "remove_from_drain", "remove_project_link",
+    "report_graphban_issue", "report_utilization", "request_prd_link",
+    "request_rebaseline", "request_review", "resolve_finding", "retire_wave",
+    "review_recommendation", "search_docs", "set_entitlement", "submit_verdict",
+    "unlink_code", "unlink_items", "update_item", "update_prd",
+})
 
 
 def _review_refused(key: ApiKey, why: str, hint: str | None = None) -> NoReturn:
@@ -1429,6 +1460,21 @@ def review_seat_agent(db: Session, key: ApiKey, agent_id: str | None) -> Agent |
             or agent.enrolment_id != key.review_seat_id):
         return None
     return agent
+
+
+#: Review acts a build-only key may not make (GRPH-3503). Named here so `_call_tool`
+#: still names no tool (GRPH-2813).
+BUILD_ONLY_KEY_REFUSED = frozenset({"claim_review", "sign_off", "bounce"})
+
+
+def require_build_only_key_call(key: ApiKey, tool: str) -> None:
+    """Refuse a review act on a builder key. An ordinary key returns at once."""
+    if not getattr(key, "build_only", False) or tool not in BUILD_ONLY_KEY_REFUSED:
+        return
+    from app.services.fleet import BUILD_ONLY_REFUSAL, BUILD_ONLY_RULE
+
+    raise Refused(403, BUILD_ONLY_REFUSAL, rule_id=BUILD_ONLY_RULE,
+                  hint="review on a review key, not the builder's key")
 
 
 def require_review_seat_key_call(db: Session, key: ApiKey, tool: str, args: dict,
@@ -1471,6 +1517,8 @@ def require_review_seat_key_call(db: Session, key: ApiKey, tool: str, args: dict
                   if item is not None and isinstance(ref, str) and ref else None)
         if item is None or not item.prd_id or stored != item.prd_id:
             _review_refused(key, "get_prd reads only the PRD of the item this key reviews")
+        return
+    if tool in REVIEW_SEAT_KEY_PROJECT_READS:
         return
     if tool in REVIEW_SEAT_KEY_ACTS and review_seat_agent(db, key, agent_id) is None:
         _review_refused(key, f"{tool} needs the agent this key registered on its seat",

@@ -923,6 +923,57 @@ def _scope_on_drain(scope: dict, drain: Drain, keys: dict[str, str]) -> str | No
     return None
 
 
+REVIEW_KEYS_CAPABILITY = "review_keys"
+
+
+def _declares_review_keys(caps: dict) -> bool:
+    """True only when the run said it can mint review keys. Version is never consulted."""
+    raw = caps.get(REVIEW_KEYS_CAPABILITY)
+    if raw is True:
+        return True
+    if isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes"}:
+        return True
+    listed = caps.get("capabilities")
+    if isinstance(listed, list) and REVIEW_KEYS_CAPABILITY in listed:
+        return True
+    return False
+
+
+def _looks_like_drain(*, caps: dict, label: str) -> bool:
+    """A drain or `gbfleet until` run. A worker that happens to stamp a version is not one."""
+    if caps.get("drain") or caps.get("scope"):
+        return True
+    return "gbfleet until" in (label or "").lower()
+
+
+def stale_review_key_drains(agents: Iterable[dict]) -> list[dict]:
+    """Live drains that cannot mint a review key, named with the version they reported.
+
+    Reads the roster rows `fleet_status` already built, so this look does not load the
+    project's agent table a second time. The server decides from the `review_keys`
+    capability, never from the version number. A drain that reports no version is named
+    `unknown`. `[]` means it looked and found none.
+    """
+    out = []
+    for agent in agents:
+        if agent.get("state") == "offline":
+            continue
+        caps = agent.get("capabilities") if isinstance(agent.get("capabilities"), dict) else {}
+        label = agent.get("label") or ""
+        if not _looks_like_drain(caps=caps, label=label):
+            continue
+        if _declares_review_keys(caps):
+            continue
+        agent_id = agent.get("id") or agent.get("agent_id") or ""
+        out.append({
+            "agent_id": agent_id,
+            "name": label or agent_id,
+            "version": _gbfleet_version(caps),
+        })
+    out.sort(key=lambda r: (r["name"], r["agent_id"]))
+    return out
+
+
 def _gbfleet_version(caps: dict) -> str:
     """The version the run declared, or `unknown` when it declared none.
 
