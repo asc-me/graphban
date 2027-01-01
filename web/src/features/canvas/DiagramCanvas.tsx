@@ -49,6 +49,15 @@ import {
   canvasMoveToGroup,
   canvasRemoveBox,
   canvasRenameBox,
+  DATA_CLASSES,
+  LINK_AUTH,
+  LINK_TRANSIT,
+  linkLabelOf,
+  linkLabelText,
+  readSecurityLabels,
+  setBoundary,
+  setDataClasses,
+  setLinkLabel,
 } from "@/lib/diagram-edit";
 
 const ZOOM_STEP = 1.25;
@@ -501,6 +510,7 @@ export function DiagramCanvas({
     onSource(next);
   };
   const diagram = React.useMemo(() => readCanvasDiagram(source), [source]);
+  const labels = React.useMemo(() => readSecurityLabels(source), [source]);
   const other = React.useMemo(
     () => (compareWith === undefined ? null : readCanvasDiagram(compareWith)),
     [compareWith],
@@ -955,14 +965,94 @@ export function DiagramCanvas({
           </p>
           <ul aria-label="Connections">
             {(scene.connections.filter((edge) => edge.from === selected || edge.to === selected)).map(
-              (edge, i) => (
+              (edge, i) => {
+                const marked = linkLabelOf(labels, edge.from, edge.to);
+                const words = linkLabelText(marked);
+                return (
                 <li key={`${edge.from}->${edge.to}-${i}`}>
                   {edge.from} → {edge.to}
                   {edge.label ? ` (${edge.label})` : ""}
+                  {words ? ` ${words}` : ""}
+                  {editable ? (
+                    <span className="ml-2 inline-flex flex-wrap items-center gap-1">
+                      <select
+                        aria-label={`Auth ${edge.from} to ${edge.to}`}
+                        data-testid={`canvas-link-auth-${edge.from}-${edge.to}`}
+                        value={marked?.auth ?? ""}
+                        onChange={(event) => {
+                          const auth = event.target.value || undefined;
+                          commit(setLinkLabel(source, edge.from, edge.to, {
+                            auth,
+                            transit: marked?.transit,
+                          }));
+                        }}
+                        className="rounded border border-control bg-surface px-1 py-0.5 text-fg"
+                      >
+                        <option value="">auth…</option>
+                        {LINK_AUTH.map((value) => (
+                          <option key={value} value={value}>{value}</option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label={`Transit ${edge.from} to ${edge.to}`}
+                        data-testid={`canvas-link-transit-${edge.from}-${edge.to}`}
+                        value={marked?.transit ?? ""}
+                        onChange={(event) => {
+                          const transit = event.target.value || undefined;
+                          commit(setLinkLabel(source, edge.from, edge.to, {
+                            auth: marked?.auth,
+                            transit,
+                          }));
+                        }}
+                        className="rounded border border-control bg-surface px-1 py-0.5 text-fg"
+                      >
+                        <option value="">transit…</option>
+                        {LINK_TRANSIT.map((value) => (
+                          <option key={value} value={value}>{value}</option>
+                        ))}
+                      </select>
+                    </span>
+                  ) : null}
                 </li>
-              ),
+                );
+              },
             )}
           </ul>
+          {editable && diagram.groups[selected] ? (
+            <label className="mt-2 flex items-center gap-2">
+              <input
+                type="checkbox"
+                data-testid="canvas-boundary"
+                checked={labels.boundaries.has(selected)}
+                onChange={(event) => commit(setBoundary(source, selected, event.target.checked))}
+              />
+              Trust boundary
+            </label>
+          ) : null}
+          {editable && diagram.boxes[selected]
+            && (diagram.boxes[selected]!.shape === "cylinder" || labels.data[selected]) ? (
+            <fieldset data-testid="canvas-data-classes" className="mt-2 flex flex-wrap gap-2">
+              <legend className="text-muted">Data classes</legend>
+              {DATA_CLASSES.map((name) => {
+                const held = labels.data[selected] ?? [];
+                return (
+                  <label key={name} className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={held.includes(name)}
+                      onChange={(event) => {
+                        const next = event.target.checked
+                          ? [...held, name]
+                          : held.filter((item) => item !== name);
+                        commit(setDataClasses(source, selected, next));
+                      }}
+                    />
+                    {name}
+                  </label>
+                );
+              })}
+            </fieldset>
+          ) : null}
           {editable && diagram.boxes[selected] ? (
             <div data-testid="canvas-box-edit" className="mt-2 flex flex-wrap items-center gap-2">
               <input
@@ -1161,11 +1251,16 @@ export function DiagramCanvas({
                   data-canvas-id={box.id}
                   data-canvas-group={box.id}
                   data-lane={box.lane ? box.id : undefined}
+                  data-boundary={labels.boundaries.has(box.id) ? "true" : undefined}
                   data-closed="false"
                   data-dimmed={faded ? "true" : undefined}
                   data-selected={selected === box.id ? "true" : undefined}
                   data-focused={kb.focusId === box.id ? "true" : undefined}
                   opacity={faded ? DIMMED : 1}
+                  onClick={editable ? (event) => {
+                    event.stopPropagation();
+                    setSelected(box.id);
+                  } : undefined}
                 >
                   <rect
                     x={laid.x}
@@ -1177,6 +1272,8 @@ export function DiagramCanvas({
                     // A style, not the attribute: the fill class would win over an attribute.
                     style={word ? { fill: colorOf(word) } : undefined}
                     fillOpacity={word ? TINT : undefined}
+                    strokeDasharray={labels.boundaries.has(box.id) ? "6 4" : undefined}
+                    strokeWidth={labels.boundaries.has(box.id) ? 2 : undefined}
                   />
                   <text
                     x={laid.x + 10}
@@ -1191,6 +1288,17 @@ export function DiagramCanvas({
                   >
                     {box.label}
                   </text>
+                  {labels.boundaries.has(box.id) ? (
+                    <text
+                      x={laid.x + 10}
+                      y={laid.y + (word ? 42 : 28)}
+                      fontSize={10}
+                      className="fill-fg font-sans"
+                      data-boundary-word=""
+                    >
+                      boundary
+                    </text>
+                  ) : null}
                   {word ? (
                     <text
                       x={laid.x + 10}
@@ -1220,13 +1328,18 @@ export function DiagramCanvas({
             ))}
           </g>
           <g data-canvas-labels="">
-            {drawnConnections.map(({ edge, i, faded, onStep, labelBox, ground }) => (
+            {drawnConnections.map(({ edge, i, faded, onStep, labelBox, ground }) => {
+              const marked = linkLabelOf(labels, edge.from, edge.to);
+              const words = linkLabelText(marked);
+              return (
               <g
                 key={`${i}:${edge.from}->${edge.to}`}
                 data-canvas-connection=""
                 data-from={edge.from}
                 data-to={edge.to}
                 data-joined={edge.joined}
+                data-link-auth={marked?.auth}
+                data-link-transit={marked?.transit}
                 data-dimmed={faded ? "true" : undefined}
                 data-flow-step={onStep ? String(step!.number) : undefined}
                 opacity={faded ? DIMMED : 1}
@@ -1264,6 +1377,18 @@ export function DiagramCanvas({
                     </text>
                   </>
                 ) : null}
+                {words ? (
+                  <text
+                    x={edge.labelX}
+                    y={edge.labelY + (edge.label ? 12 : 0)}
+                    textAnchor={edge.labelAnchor}
+                    fontSize={10}
+                    className="fill-fg font-sans"
+                    data-security-label=""
+                  >
+                    {words}
+                  </text>
+                ) : null}
                 {onStep ? (
                   <text
                     x={edge.labelX}
@@ -1277,7 +1402,8 @@ export function DiagramCanvas({
                   </text>
                 ) : null}
               </g>
-            ))}
+              );
+            })}
           </g>
           {scene.boxes
             .filter((box) => box.kind === "box" || box.closed)
@@ -1316,6 +1442,12 @@ export function DiagramCanvas({
                   data-shape={box.kind === "box" ? shape : undefined}
                   data-canvas-group={closedGroup ? box.id : undefined}
                   data-lane={closedGroup && box.lane ? box.id : undefined}
+                  data-boundary={closedGroup && labels.boundaries.has(box.id) ? "true" : undefined}
+                  data-data-classes={
+                    box.kind === "box" && (labels.data[box.id] || shape === "cylinder")
+                      ? (labels.data[box.id] ?? []).join(",")
+                      : undefined
+                  }
                   data-closed={closedGroup ? "true" : undefined}
                   data-box-count={closedGroup ? box.count : undefined}
                   data-dimmed={faded ? "true" : undefined}
@@ -1359,6 +1491,30 @@ export function DiagramCanvas({
                       className="fill-muted font-sans"
                     >
                       {box.count} {box.count === 1 ? "box" : "boxes"}
+                    </text>
+                  ) : null}
+                  {closedGroup && labels.boundaries.has(box.id) ? (
+                    <text
+                      x={laid.x + laid.w / 2}
+                      y={laid.y + laid.h / 2 + 24}
+                      textAnchor="middle"
+                      fontSize={10}
+                      className="fill-fg font-sans"
+                      data-boundary-word=""
+                    >
+                      boundary
+                    </text>
+                  ) : null}
+                  {box.kind === "box" && labels.data[box.id]?.length ? (
+                    <text
+                      x={laid.x + laid.w / 2}
+                      y={laid.y + laid.h - 8}
+                      textAnchor="middle"
+                      fontSize={10}
+                      className="fill-fg font-sans"
+                      data-data-word=""
+                    >
+                      {labels.data[box.id].join(", ")}
                     </text>
                   ) : null}
                   {word ? (

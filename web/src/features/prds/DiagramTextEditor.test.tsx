@@ -282,3 +282,22 @@ describe("GRPH-3460 stack links", () => {
     expect(text).not.toContain("%% stack");
   });
 });
+
+describe("security labels (GRPH-3461)", () => {
+  it("writes and removes the boundary, data and link lines", async () => {
+    const { setBoundary, setDataClasses, setLinkLabel } = await import("@/lib/diagram-edit");
+    let t = "flowchart LR\na --> b";
+    t = setBoundary(t, "edge", true);
+    t = setBoundary(t, "edge", true);
+    expect(t.match(/%% boundary edge/g)).toHaveLength(1);
+    t = setDataClasses(t, "db", ["personal", "credentials"]);
+    t = setLinkLabel(t, "a", "b", { auth: "session", transit: "tls" });
+    t = setLinkLabel(t, "a", "b", { auth: "none", transit: "tls" });
+    expect(t).toContain("%% data db: personal, credentials");
+    expect(t).toContain("%% link a > b: auth=none, transit=tls");
+    expect(t.match(/%% link a > b/g)).toHaveLength(1);
+    t = setLinkLabel(setBoundary(setDataClasses(t, "db", []), "edge", false), "a", "b", {});
+    expect(t).toBe("flowchart LR\na --> b");
+  });
+});
+
