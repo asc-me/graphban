@@ -61,6 +61,10 @@ class _Planner:
         self.calls.append((tool, args))
         return {}
 
+    def post_observation(self, **payload):
+        self.calls.append(("post_observation", payload))
+        return {"recorded": True}
+
 
 # --- reading the ledger -------------------------------------------------------------------
 
@@ -221,8 +225,16 @@ def _commit(repo: Path, name: str, msg: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
+def _origin_at(repo: Path, tmp_path: Path, branch: str, sha: str) -> Path:
+    """A bare `origin` whose `branch` ends at `sha`: the head the PR and CI know."""
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-q", "origin", "main", f"{sha}:refs/heads/{branch}")
+    return bare
+
 def test_a_bounced_heads_green_starts_no_reviewer_while_the_rework_is_local(
-        git_repo: Path, monkeypatch):
+        git_repo: Path, tmp_path: Path, monkeypatch):
     """The incident: the item bounced at a head with a passing `suite_green`; the rework
     child committed locally and moved the item to review while GitHub still named the
     bounced head. The gate read that head's old green and started a reviewer against work
@@ -230,24 +242,32 @@ def test_a_bounced_heads_green_starts_no_reviewer_while_the_rework_is_local(
 
     Sabotage: drop the moved-past check in `_ledger_gate` (let `ledger != "waiting"`
     return the green unchanged) and this fails: the row is spawnable.
+
+    The drain publishes the rework itself now (GRPH-3623). GitHub still names the
+    bounced head until CI answers the push, and that is the window this covers.
     """
     _git(git_repo, "checkout", "-qb", "gb/x")
     bounced = _commit(git_repo, "first.py", "the bounced build")
     rework = _commit(git_repo, "fix.py", "the rework, local only")
+    bare = _origin_at(git_repo, tmp_path, "gb/x", bounced)
     _rollup(monkeypatch, "green", head=bounced)
     seen = _events(monkeypatch)
     row = _row(_att([{"name": "ci_in_progress", "passed": True}], commit=bounced),
                _att([{"name": "suite_green", "passed": True}], commit=bounced),
                head_commit=bounced)
     logged: set = set()
-    assert _ci_attested([row], git_repo, logged, planner=_Planner()) == ([], [row], [])
-    (event, kw), = seen
+    assert _ci_attested([row], git_repo, logged, planner=_Planner(),
+                        base="main") == ([], [row], [])
+    assert _git(bare, "rev-parse", "refs/heads/gb/x") == rework
+    (pushed, _), (event, kw) = seen
+    assert pushed == "review_head_pushed"
     assert event == "review_waits_on_ci" and kw["commit"] == rework
     assert bounced[:12] in kw["detail"]
     # However often it is polled, the old green never releases it, and it says so once.
     for _ in range(20):
-        assert _ci_attested([row], git_repo, logged, planner=_Planner()) == ([], [row], [])
-    assert len(seen) == 1
+        assert _ci_attested([row], git_repo, logged, planner=_Planner(),
+                            base="main") == ([], [row], [])
+    assert len(seen) == 2
     # The push and CI's answer on the rework are what release it.
     _rollup(monkeypatch, "green", head=rework)
     row["evidence"].append(_att([{"name": "suite_green", "passed": True}], commit=rework))

@@ -1084,9 +1084,10 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
 def _push_review_head(repo: Path, branch: str, base: str, item: str, head: str) -> str:
     """Push `head`, the head under review, when the remote lacks it (GRPH-3623).
 
-    "" when the remote holds it, this call put it there, or there is nothing to say (no
-    remote, or the commits past it are another item's). A remote that did not answer
-    is reported with the lookup's reason and `head`. Else why it is unpushed.
+    "" when the remote holds it, this call put it there, or every commit the remote
+    lacks is another item's. Anything else is why it is unpushed, naming `head`: a
+    remote that did not answer (with the lookup's reason), no remote to push to, or a
+    branch that is not pushed because it also carries another item's commits.
     Never forced.
     """
     from .supervisor import _carries_another_item
@@ -1099,8 +1100,11 @@ def _push_review_head(repo: Path, branch: str, base: str, item: str, head: str) 
             why = (remote.reason or "ls-remote failed").strip()
             named = remote.remote or "the remote"
             return f"{named} lookup failed: {why}; the head under review is {head}"
+        # No remote is not "published" either: the rework is local and no CI can
+        # answer it. Say so rather than wait on the older head.
         if not remote.remote:
-            return ""
+            return ("this repository has no remote (or several and no `origin`) to push "
+                    f"{branch} to; the head under review is {head}")
         if remote.exists:
             if not _tip(repo, f"{remote.sha}^{{commit}}"):
                 _fetch_remote_branch(repo, remote.remote, branch)
@@ -1112,8 +1116,14 @@ def _push_review_head(repo: Path, branch: str, base: str, item: str, head: str) 
         if not tip or not (_same_tip(tip, head) or wt_mod.is_ancestor(repo, head, tip)):
             return f"this clone's {branch} does not hold it"
         # A batch's first branch also carries the later items' commits (GRPH-1407). Those
-        # are not this item's to publish, and not what it is under review for.
-        if _carries_another_item(repo, branch, base, [item]):
+        # are not this item's to publish, and not what it is under review for. A commit
+        # the remote lacks that is this item's (or names no item) is: say it is unpushed.
+        if mixed := _carries_another_item(repo, branch, base, [item]):
+            # A remote tip this clone could not fetch is no range to read: use the base.
+            since = remote.sha if _tip(repo, f"{remote.sha}^{{commit}}") else base
+            lacking = wt_mod.attributed_commits(repo, branch, since, [item])
+            if any(not ids or item in ids for _sha, ids in lacking):
+                return f"{branch} is not pushed: {mixed}; the head under review is {head}"
             return ""
         pushed = wt_mod.push_branch(repo, branch, base)
     except (OSError, subprocess.SubprocessError, wt_mod.GitError) as exc:
@@ -2124,6 +2134,11 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
             if key not in logged:
                 logged.add(key)
                 detail = f"{item}: the head under review, {newer[:12]}, is unpushed: {why}"
+                if head and not _same_tip(head, newer):
+                    # The verdict read is another head's: not a wait for CI, and not
+                    # charged to this one (GRPH-2920).
+                    detail += (f" — CI's answer at {head[:12]} ({state}) is that head's "
+                               "and is not charged to this item")
                 observe.emit("review_head_unpushed", item=item, commit=newer, detail=detail)
                 if planner is not None:
                     try:

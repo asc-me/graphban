@@ -983,3 +983,93 @@ def test_a_failed_remote_lookup_names_the_newer_head(
     assert reported[0]["commit"] == rework
     assert rework in detail
     assert "offline" in detail
+
+
+def test_a_missing_remote_names_the_newer_head(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """A clone with no remote cannot publish the rework, and says so.
+
+    Sabotage: `_push_review_head` returns "" when the clone has no remote. The only
+    event is `review_waits_on_ci` for the old SHA, and the item records nothing.
+    """
+    from gbfleet import observe, until_merge
+
+    bare, _tree, nxt, _child, _ledger = _mate_with_a_pr(git_repo, tmp_path, running=True)
+    old = _remote_sha(bare, nxt)
+    rework = _git(git_repo, "rev-parse", nxt)
+    _git(git_repo, "remote", "remove", "origin")
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(observe, "emit", lambda event, **kw: events.append((event, kw)))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda _r, _b: ("pending", old, ""))
+    monkeypatch.setattr(until_merge, "_release_if_ci_will_not_run", lambda *_a, **_k: False)
+    rows = [{"id": "GRPH-2", "branch": nxt, "evidence": []}]
+    planner = _Ledger()
+
+    ready, waiting, blocked = until_merge._ci_attested(
+        rows, git_repo, set(), planner=planner, base="origin/main")
+
+    assert _remote_sha(bare, nxt) == old
+    # Held back, not handed to a reviewer and not bounced.
+    assert (ready, waiting, blocked) == ([], rows, [])
+    names = [name for name, _kw in events]
+    assert "review_waits_on_ci" not in names, events
+    reported = [kw for name, kw in events if name == "review_head_unpushed"]
+    assert len(reported) == 1, events
+    detail = reported[0]["detail"]
+    assert reported[0]["commit"] == rework
+    assert rework in detail
+    assert "no remote" in detail
+    notes = [o for o in planner.posts if o.get("kind") == "unpushed"]
+    assert len(notes) == 1, planner.posts
+    assert "no remote" in notes[0]["reason"]
+
+
+@pytest.mark.parametrize("own_rework", [True, False], ids=["with-own-rework", "others-only"])
+def test_a_branch_carrying_another_items_commit_names_its_own_unpushed_rework(
+    git_repo: Path, tmp_path: Path, monkeypatch, own_rework: bool,
+):
+    """A branch that also carries another item's commit is not pushed. Its own rework
+    that the remote lacks is named as unpushed. When every commit the remote lacks is
+    the other item's, the head under review is the one on the remote, and CI is waited on.
+
+    Sabotage: `_push_review_head` returns "" whenever the branch carries another item's
+    commit. With the item's own rework local, the only event is `review_waits_on_ci`
+    for the old SHA.
+    """
+    from gbfleet import observe, until_merge
+
+    bare, tree, nxt, _child, _ledger = _mate_with_a_pr(git_repo, tmp_path, running=True)
+    if not own_rework:
+        _git(git_repo, "push", "-q", "origin", nxt)
+    on_remote = _remote_sha(bare, nxt)
+    _git(tree.path, "switch", "-q", nxt)
+    _commit(tree.path, "stray.py", "GRPH-1: a commit for the first item")
+    _git(tree.path, "switch", "-q", tree.branch)
+    tip = _git(git_repo, "rev-parse", nxt)
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(observe, "emit", lambda event, **kw: events.append((event, kw)))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda _r, _b: ("pending", on_remote, ""))
+    monkeypatch.setattr(until_merge, "_release_if_ci_will_not_run", lambda *_a, **_k: False)
+    rows = [{"id": "GRPH-2", "branch": nxt, "evidence": []}]
+    planner = _Ledger()
+
+    ready, waiting, blocked = until_merge._ci_attested(
+        rows, git_repo, set(), planner=planner, base="origin/main")
+
+    # Another item's commit is never published under this item's branch.
+    assert _remote_sha(bare, nxt) == on_remote
+    assert (ready, waiting, blocked) == ([], rows, [])
+    names = [name for name, _kw in events]
+    if not own_rework:
+        assert names == ["review_waits_on_ci"], events
+        assert events[0][1]["commit"] == on_remote
+        assert planner.posts == []
+        return
+    assert "review_waits_on_ci" not in names, events
+    reported = [kw for name, kw in events if name == "review_head_unpushed"]
+    assert len(reported) == 1, events
+    assert reported[0]["commit"] == tip
+    assert tip in reported[0]["detail"] and "GRPH-1" in reported[0]["detail"]
+    notes = [o for o in planner.posts if o.get("kind") == "unpushed"]
+    assert len(notes) == 1 and "GRPH-1" in notes[0]["reason"], planner.posts

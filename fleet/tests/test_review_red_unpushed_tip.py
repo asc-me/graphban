@@ -39,10 +39,15 @@ def _att(preds, commit, adapter="ci"):
 class _Planner:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
+        self.posts: list[dict] = []
 
     def call(self, tool, /, **args):
         self.calls.append((tool, args))
         return {}
+
+    def post_observation(self, **payload):
+        self.posts.append(payload)
+        return {"recorded": True}
 
 
 def _quiet(monkeypatch):
@@ -59,40 +64,83 @@ def _branch(repo: Path) -> tuple[str, str]:
     new = _commit(repo, "merge.py", "origin/main merged before the respawn; unpushed")
     return old, new
 
+def _origin_at(repo: Path, tmp_path: Path, branch: str, sha: str) -> Path:
+    """A bare `origin` whose `branch` ends at `sha`: the head the PR and CI know."""
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-q", "origin", "main", f"{sha}:refs/heads/{branch}")
+    return bare
+
 
 def _row(old: str, *evidence):
     return {"id": "GRPH-1", "branch": "gb/x", "head_commit": old,
             "evidence": list(evidence)}
 
 
-def test_github_red_on_the_old_head_waits_for_the_unpushed_tip(git_repo: Path, monkeypatch):
+def test_github_red_on_the_old_head_waits_for_the_unpushed_tip(
+        git_repo: Path, tmp_path: Path, monkeypatch):
+    """The remote holds the red head. The drain publishes the tip (GRPH-3623) and waits
+    for CI on it. GitHub still names the old head, and its red is not charged."""
+    old, new = _branch(git_repo)
+    bare = _origin_at(git_repo, tmp_path, "gb/x", old)
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", old, "fleet-tests"))
+    seen = _quiet(monkeypatch)
+    planner = _Planner()
+    row = _row(old)
+    logged: set = set()
+    assert _ci_attested([row], git_repo, logged, planner=planner,
+                        base="main") == ([], [row], [])
+    assert planner.calls == []  # neither bounced nor reopened
+    assert _git(bare, "rev-parse", "refs/heads/gb/x") == new
+    (pushed, _), (event, kw) = seen
+    assert pushed == "review_head_pushed"
+    assert event == "review_waits_on_ci" and kw["commit"] == new
+    assert old[:12] in kw["detail"] and "not charged" in kw["detail"]
+    for _ in range(5):
+        assert _ci_attested([row], git_repo, logged, planner=planner,
+                            base="main") == ([], [row], [])
+    assert len(seen) == 2 and planner.calls == [] and planner.posts == []
+
+
+def test_a_red_on_the_old_head_with_no_remote_names_the_tip_as_unpushed(
+        git_repo: Path, monkeypatch):
+    """No remote to publish to (GRPH-3623): the tip is named as unpushed, once, with the
+    head the red is on. That is not a wait for CI, and the red is still not charged."""
     old, new = _branch(git_repo)
     monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", old, "fleet-tests"))
     seen = _quiet(monkeypatch)
     planner = _Planner()
     row = _row(old)
     logged: set = set()
-    assert _ci_attested([row], git_repo, logged, planner=planner) == ([], [row], [])
+    for _ in range(5):
+        assert _ci_attested([row], git_repo, logged, planner=planner,
+                            base="main") == ([], [row], [])
     assert planner.calls == []  # neither bounced nor reopened
     (event, kw), = seen
-    assert event == "review_waits_on_ci" and kw["commit"] == new
+    assert event == "review_head_unpushed" and kw["commit"] == new
+    assert "no remote" in kw["detail"]
     assert old[:12] in kw["detail"] and "not charged" in kw["detail"]
-    for _ in range(5):
-        assert _ci_attested([row], git_repo, logged, planner=planner) == ([], [row], [])
-    assert len(seen) == 1 and planner.calls == []
+    (note,) = planner.posts
+    assert note["kind"] == "unpushed" and note["item_id"] == "GRPH-1"
 
 
-def test_ledger_red_on_the_old_head_waits_for_the_unpushed_tip(git_repo: Path, monkeypatch):
+def test_ledger_red_on_the_old_head_waits_for_the_unpushed_tip(
+        git_repo: Path, tmp_path: Path, monkeypatch):
     old, new = _branch(git_repo)
+    bare = _origin_at(git_repo, tmp_path, "gb/x", old)
     monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("green", old, ""))
     seen = _quiet(monkeypatch)
     planner = _Planner()
     red = _att([{"name": "suite_green", "passed": False,
                  "detail": "failing jobs: fleet-tests; run 51633753188"}], commit=old)
     row = _row(old, red)
-    assert _ci_attested([row], git_repo, set(), planner=planner) == ([], [row], [])
+    assert _ci_attested([row], git_repo, set(), planner=planner,
+                        base="main") == ([], [row], [])
     assert planner.calls == []
-    assert seen[0][0] == "review_waits_on_ci" and seen[0][1]["commit"] == new
+    assert _git(bare, "rev-parse", "refs/heads/gb/x") == new
+    assert [ev for ev, _kw in seen] == ["review_head_pushed", "review_waits_on_ci"]
+    assert seen[1][1]["commit"] == new
 
 
 def test_red_on_the_head_under_review_still_sends_it_back(git_repo: Path, monkeypatch):
@@ -164,7 +212,9 @@ def test_other_clone_waits_for_the_rework_the_item_records(git_repo: Path, monke
         row = {**_row(RED, *evidence), "bounce_reason": OLD_BOUNCE}
         split, calls, seen = _gate(git_repo, monkeypatch, row, ("red", RED, "CI"))
         assert split == ([], [row], []) and calls == []
-        assert seen[0][0] == "review_waits_on_ci" and seen[0][1]["commit"] == REWORK
+        # This clone has no remote to ask whether the rework was published (GRPH-3623),
+        # so it is named as unpushed. Not charged, and not a wait for CI on the red head.
+        assert seen[0][0] == "review_head_unpushed" and seen[0][1]["commit"] == REWORK
 
 
 def test_other_clone_with_a_ledger_red_waits_for_the_recorded_rework(
