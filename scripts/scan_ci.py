@@ -46,10 +46,15 @@ credential wrote is not evidence this run checked anything.
 
 The separate --fleet-plan mode prints a proposed set of backend test files for a shadow
 comparison. It runs no scans or tests and writes no attestation. Required CI stays in force.
+
+The small backend check (GRPH-3610) has two modes, neither of which scans, runs a test or
+attests: --backend-plan prints the test files a diff selects, with a reason for each, and
+--backend-history replays that on recent commits.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import fnmatch
 import json
 import os
@@ -334,6 +339,245 @@ def fleet_diff_plan(repo: pathlib.Path, *, base: str, head: str) -> dict:
         return fleet_plan(repo, changed_files(repo, base, head))
     except DiffError as e:
         return _full_plan(f"diff not computed: {e}")
+
+
+# ---- the small backend check (GRPH-3610, spec GRPH-P172) --------------------------------
+# This only produces the list. It does not change which tests a PR runs. The list is meant
+# to miss things: the full run on the group catches them before anything merges.
+
+BACKEND_ENGINES = ["sqlite", "postgres"]
+#: An app file that more test files than this import directly adds none of them.
+MAX_DIRECT_IMPORTERS = 60
+# A test that walks a list of everything. `PROJECT_GUARD_FILES` in conftest must name it.
+# Routes, tables, migrations, tools, locks, docs and generated files — the kinds GRPH-P172
+# names. A new test of any of those kinds that lacks the marker fails `unmarked_guards`.
+GUARD_SHAPE = re.compile(
+    r"for \w+ in [^:]*\.routes\b|\.routes\)|sorted_tables|for \w+ in [^:]*metadata\.tables"
+    r"|\.metadata\.tables\b.*(?:for|sorted|set\()|versions.*(?:glob|iterdir)"
+    r"|for \w+ in TOOLS\b|LIVE_TOOL_COUNT|TOOL_HANDLERS"
+    r"|uv\.lock"
+    r"|docs/completeness-baseline|Path\([\"']docs[\"']\)|[\"']docs[\"']\s*/"
+    r"|docs\.glob|docs.*(?:listdir|iterdir|rglob)"
+    r"|gen_playbooks\.py|gen_subagents\.py")
+# A test that runs alembic or reads a migration file. A path such as
+# "backend/alembic/versions/0400_x.py" used as test data does not match.
+MIGRATION_TEST_SHAPE = re.compile(
+    r"^\s*(?:from alembic\b|import alembic\b)|ScriptDirectory"
+    r"|[\"']alembic[\"']\s*/\s*[\"']versions[\"']|alembic\.ini|versions.*(?:glob|iterdir)",
+    re.MULTILINE)
+# Changes the small check says little about. They get the same list as any other change;
+# the plan names them so the reviewer knows their full run is the one on the group.
+_GROUP_RULES = (  # (kind, predicate on a repo path)
+    ("dependencies", lambda p: p in ("backend/pyproject.toml", "backend/uv.lock")),
+    ("shared test setup", lambda p: p.startswith("backend/tests/") and not _is_test(p)),
+    ("selection", lambda p: p in ("scripts/scan_ci.py", "backend/tests/test_scan_ci.py")),
+    ("ci workflow", lambda p: p.startswith(".github/workflows/")),
+)
+
+
+def _is_test(path: str) -> bool:
+    return (path.startswith("backend/tests/") and path.endswith(".py")
+            and pathlib.PurePosixPath(path).name.startswith("test_"))
+
+
+def _is_migration(path: str) -> bool:
+    return path.startswith("backend/alembic/") or path == "backend/alembic.ini"
+
+
+def guard_files(repo: pathlib.Path) -> set[str]:
+    """`PROJECT_GUARD_FILES` read from conftest.py as a literal, no import."""
+    tree = ast.parse((repo / "backend/tests/conftest.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "PROJECT_GUARD_FILES" for t in node.targets):
+            return set(ast.literal_eval(node.value.args[0])) if node.value.args else set()
+    raise DiffError("PROJECT_GUARD_FILES not found in backend/tests/conftest.py")
+
+
+def unmarked_guards(repo: pathlib.Path) -> list[str]:
+    """Project-wide-shaped test files the guard marker does not cover."""
+    marked = guard_files(repo)
+    return sorted(
+        t.name for t in (repo / "backend/tests").glob("test_*.py")
+        if t.name not in marked and GUARD_SHAPE.search(t.read_text(encoding="utf-8")))
+
+
+def migration_tests(repo: pathlib.Path) -> list[str]:
+    """The test files that run alembic or read a migration file."""
+    found = []
+    for t in (repo / "backend/tests").glob("test_*.py"):
+        try:
+            text = t.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        # test_scan_ci.py holds the shape as test data and runs no migration. It is on the
+        # guard list, so every plan holds it anyway.
+        if t.name != "test_scan_ci.py" and MIGRATION_TEST_SHAPE.search(text):
+            found.append(t.relative_to(repo).as_posix())
+    return sorted(found)
+
+
+def _module_name(rel: str) -> str:
+    parts = pathlib.PurePosixPath(rel).with_suffix("").parts[1:]  # drop 'backend'
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+
+def import_graph(repo: pathlib.Path) -> dict[str, set[str]]:
+    """file -> repo files it imports (any import, lazy ones included), for app and tests."""
+    files = {}
+    for sub in ("app", "tests"):
+        for f in (repo / "backend" / sub).rglob("*.py"):
+            rel = f.relative_to(repo).as_posix()
+            files[_module_name(rel)] = rel
+    graph: dict[str, set[str]] = {}
+    for mod, rel in files.items():
+        try:
+            tree = ast.parse((repo / rel).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, SyntaxError):
+            graph[rel] = set()
+            continue
+        pkg = mod if rel.endswith("__init__.py") else mod.rpartition(".")[0]
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    up = pkg.split(".")
+                    up = up[:len(up) - (node.level - 1)]
+                    base = ".".join([*up, *([base] if base else [])])
+                names.add(base)
+                names.update(f"{base}.{a.name}" for a in node.names)
+        graph[rel] = {files[n] for n in names if n in files and files[n] != rel}
+    return graph
+
+
+def direct_importers(graph: dict[str, set[str]]) -> dict[str, list[str]]:
+    """App file -> the test files that import it themselves, not through another module."""
+    found: dict[str, list[str]] = {}
+    for src in sorted(graph):
+        if _is_test(src):
+            for target in graph[src]:
+                if target.startswith("backend/app/"):
+                    found.setdefault(target, []).append(src)
+    return found
+
+
+@dataclass
+class BackendTree:
+    """What a plan reads from the checkout. Read once, so a replay can reuse it."""
+    guards: list[str]
+    migration_tests: list[str]
+    importers: dict[str, list[str]]
+
+    @classmethod
+    def read(cls, repo: pathlib.Path) -> "BackendTree":
+        return cls(guards=sorted(f"backend/tests/{n}" for n in guard_files(repo)),
+                   migration_tests=migration_tests(repo),
+                   importers=direct_importers(import_graph(repo)))
+
+
+def backend_plan(repo: pathlib.Path, files: list[str], *,
+                 tree: BackendTree | None = None) -> dict:
+    """The small backend check for a diff: each test file with the reasons it is there.
+
+    Every test runs on both engines. The list is the union of every project-wide guard, the
+    test files the diff changes, the test files that directly import a changed app file,
+    and the migration tests when the diff touches a migration. No change selects the full
+    suite. `left_out` names each changed app file that too many tests import to narrow
+    down. `full_run_in_group` names each change the small check says little about.
+    """
+    tree = BackendTree.read(repo) if tree is None else tree
+    picked: dict[str, list[str]] = {}
+
+    def add(test: str, reason: str) -> None:
+        if (repo / test).is_file():
+            reasons = picked.setdefault(test, [])
+            if reason not in reasons:
+                reasons.append(reason)
+
+    left_out = []
+    in_group = []
+    for path in sorted(set(files)):
+        if _is_test(path):
+            add(path, "changed in this diff")
+        elif path.startswith("backend/app/") and path.endswith(".py"):
+            tests = tree.importers.get(path, [])
+            if len(tests) > MAX_DIRECT_IMPORTERS:
+                left_out.append({
+                    "path": path, "importers": len(tests),
+                    "reason": f"{len(tests)} test files import {path} directly, more than "
+                              f"{MAX_DIRECT_IMPORTERS}: too central to narrow down, so it "
+                              "adds none; the full run on the group covers it"})
+            else:
+                for test in tests:
+                    add(test, f"imports {path} directly")
+        if _is_migration(path):
+            for test in tree.migration_tests:
+                add(test, f"migration test; the diff touches {path}")
+        for kind, hit in _GROUP_RULES:
+            if hit(path):
+                in_group.append({
+                    "kind": kind, "path": path,
+                    "reason": f"{kind}: the small check says little about a change to "
+                              f"{path}; its full run is in the group"})
+    for test in tree.guards:
+        add(test, "project-wide guard, always selected")
+    return {"mode": "small", "engines": BACKEND_ENGINES,
+            "tests": [{"path": t, "engines": BACKEND_ENGINES, "reasons": r}
+                      for t, r in sorted(picked.items())],
+            "reasons": [f"{t}: {'; '.join(r)}" for t, r in sorted(picked.items())],
+            "left_out": left_out, "full_run_in_group": in_group}
+
+
+def backend_history(repo: pathlib.Path, *, limit: int = 150, ref: str = "HEAD") -> dict:
+    """Replay `backend_plan` on the last `limit` commits of `ref`.
+
+    Each commit's own changed files, against the guard list, the migration tests and the
+    imports of the tree that is checked out now. It counts test files, not test time.
+    """
+    shas = [s for s in _git(repo, "log", f"-n{limit}", "--format=%H", ref).splitlines() if s]
+    tree = BackendTree.read(repo)
+    rows = []
+    sizes: list[int] = []
+    kinds: dict[str, int] = {}
+    central: dict[str, int] = {}
+    for sha in shas:
+        try:
+            parent = _git(repo, "rev-parse", f"{sha}^").strip()
+            files = changed_files(repo, parent, sha)
+        except DiffError:
+            continue
+        plan = backend_plan(repo, files, tree=tree)
+        backend = bool(touched(files).components.get("backend/"))
+        row = {"commit": sha, "backend": backend, "n_tests": len(plan["tests"]),
+               "migration": any(_is_migration(p) for p in files),
+               "kinds": sorted({g["kind"] for g in plan["full_run_in_group"]}),
+               "left_out": [entry["path"] for entry in plan["left_out"]]}
+        rows.append(row)
+        if not backend:
+            continue
+        sizes.append(row["n_tests"])
+        for kind in row["kinds"]:
+            kinds[kind] = kinds.get(kind, 0) + 1
+        for path in row["left_out"]:
+            central[path] = central.get(path, 0) + 1
+    sizes.sort()
+    on_backend = [r for r in rows if r["backend"]]
+    return {"ref": ref, "limit": limit, "commits": len(rows),
+            "touched_backend": len(on_backend),
+            "test_files": len(list((repo / "backend/tests").glob("test_*.py"))),
+            "guards": len(tree.guards), "migration_tests": len(tree.migration_tests),
+            # Of the commits that touch the backend by CI's path rules:
+            "median_selected": sizes[len(sizes) // 2] if sizes else 0,
+            "max_selected": sizes[-1] if sizes else 0,
+            "migrations": sum(1 for r in on_backend if r["migration"]),
+            "full_run_in_group": sum(1 for r in on_backend if r["kinds"]),
+            "full_run_in_group_kinds": dict(sorted(kinds.items())),
+            "left_out": sum(1 for r in on_backend if r["left_out"]),
+            "left_out_files": dict(sorted(central.items(), key=lambda kv: (-kv[1], kv[0]))[:10]),
+            "rows": rows}
 
 
 # ---- the tools --------------------------------------------------------------------------
@@ -706,7 +950,7 @@ def _attest_error(item_key: str, exc: BaseException, *, scans_passed: bool) -> s
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--base", default="", help="pull_request.base.sha")
-    ap.add_argument("--head", required=True, help="pull_request.head.sha")
+    ap.add_argument("--head", default="", help="pull_request.head.sha")
     ap.add_argument("--branch", default="")
     ap.add_argument("--text", default="",
                     help="legacy: text in which EVERY item key binds (see attest_ci.bound_keys)")
@@ -721,13 +965,41 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo", default=".")
     ap.add_argument("--fleet-plan", action="store_true",
                     help="print shadow selection JSON only, without scanning or attesting")
+    ap.add_argument("--backend-plan", action="store_true",
+                    help="print the small backend check for --base..--head as JSON only")
+    ap.add_argument("--backend-history", action="store_true",
+                    help="replay the small backend check on recent commits and print the summary")
+    ap.add_argument("--history-limit", type=int, default=150)
+    ap.add_argument("--history-ref", default="HEAD")
     ap.add_argument("--timeout", type=float, default=TOOL_TIMEOUT)
     args = ap.parse_args(argv)
+
+    if args.backend_history:
+        summary = backend_history(pathlib.Path(args.repo).resolve(), limit=args.history_limit,
+                                  ref=args.history_ref)
+        summary.pop("rows", None)
+        print(json.dumps(summary))
+        return 0
+
+    if args.backend_plan:
+        repo = pathlib.Path(args.repo).resolve()
+        try:
+            plan = backend_plan(repo, changed_files(repo, args.base, args.head))
+        except (DiffError, OSError, SyntaxError) as e:
+            # No list at all. There is no full-suite plan to fall back to, so say so and fail.
+            print(f"small backend check not computed: {e}", file=sys.stderr)
+            return 1
+        print(json.dumps(plan))
+        return 0
 
     if args.fleet_plan:
         print(json.dumps(fleet_diff_plan(pathlib.Path(args.repo).resolve(),
                                          base=args.base, head=args.head)))
         return 0
+
+    if not args.head:
+        print("--head is required to scan and attest", file=sys.stderr)
+        return 2
 
     verdict = evaluate(pathlib.Path(args.repo).resolve(), base=args.base, head=args.head,
                        timeout=args.timeout)

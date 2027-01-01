@@ -68,7 +68,7 @@ def test_a_green_behind_clean_branch_keeps_its_head_when_the_child_exits(
     _git(tree.path, "push", "-q", "origin", tree.branch)
     head = _git(tree.path, "rev-parse", "HEAD").strip()
     _trunk_moves(origin, tmp_path, {"a.txt": TRUNK_EDIT}, "edit line 3")
-    monkeypatch.setattr(propose_mod, "ci_green", lambda *_a: True)
+    monkeypatch.setattr(propose_mod, "ci_rollup", lambda *_a: ("green", head, ""))
 
     child = Child(adapter="fake", worktree=tree.path, branch=tree.branch, base=tree.base,
                   seat_path=tmp_path / "ws" / "seat.json", process=_Exited(),

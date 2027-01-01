@@ -17,7 +17,7 @@ import { useReducedMotion } from "@/components/kit/shapes";
 import "@/components/kit/kit.css";
 import { NEEDS_YOU_GROUP_LABEL, NO_FILTERS, SaysSameNeeded, VIEWS, WORK_WORD, acceptableRuling, actionsFor, answerTextAction, answeredMetaCopy, askerAnswer, askerDiffers, duplicateHintCopy, filtersActive, formatAge, inView, matchesFilters, rowTitle, type TriageAction, type TriageFilters, type Undo } from "./actions";
 import { DrainNote } from "./DrainNote";
-import { TriageBot, askerMove, leaveMs, type LeaveMode } from "./motion";
+import { TriageBot, workFace, askerMove, leaveMs, type LeaveMode } from "./motion";
 import { RulingsSummary } from "./RulingsSummary";
 import { OPEN_ANSWER_EVENT, TriageDetail, sourceHref } from "./TriageDetail";
 import type { TriageView as TriageViewId } from "@/lib/types";
@@ -734,7 +734,7 @@ export function TriageView() {
                       <div className="mt-0.5 flex items-center gap-1.5 pl-[18px] font-mono text-meta text-faint-2">
                         {r.agent?.model && (
                           <TriageBot hop={on} move={askerMove(leaving[r.id]?.mode)}>
-                            <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} />
+                            <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} eyes {...workFace(r.work)} />
                           </TriageBot>
                         )}
                         <span>{WORK_WORD[r.work ?? ""] ?? "Not recorded"}{r.prd ? ` · ${r.prd.id}` : ""}</span>
