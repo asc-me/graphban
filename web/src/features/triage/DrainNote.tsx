@@ -33,7 +33,7 @@ export function DrainNote({
   return (
     <div data-testid="drain-block" data-status={s} className={compact ? "mt-1" : "mt-1.5"}>
       {!compact && (
-        <div className="flex items-center gap-2 font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
+        <div className="flex items-center gap-2 font-mono text-small uppercase tracking-[0.07em] text-faint-2">
           <span>DRAIN</span>
           {tag && (
             <span data-testid="drain-tag" className="rounded border border-line px-1.5 py-px text-muted">{tag}</span>
@@ -57,7 +57,7 @@ export function DrainNote({
             <>
               <p className="mt-1.5 text-small text-muted">To start one, run this in a terminal:</p>
               <div className="mt-1 flex items-center gap-2">
-                <code className="select-all rounded-[5px] border border-line bg-bg px-1.5 py-px font-mono text-meta text-fg-2">
+                <code className="select-all rounded-[5px] border border-line bg-bg px-1.5 py-px font-mono text-small text-fg-2">
                   {`$ ${command}`}
                 </code>
                 <button

@@ -207,6 +207,33 @@ test("at 1380px the first row, the list, the detail and the divider meet the mea
   await shot(page, "triage-1380");
 });
 
+for (const width of [390, 1380]) {
+  test(`answered question at ${width}px: drain text is at least 11px`, async ({ page }) => {
+    await open(page, width);
+    await page.getByRole("tab", { name: /^All/ }).click();
+    await selectRow(page, "Which cache should we use?");
+    const drain = page.getByTestId("drain-block");
+    await expect(drain.getByTestId("drain-tag")).toHaveText("PROJECT-WIDE · NO PRD");
+    await expect(drain.locator("code")).toHaveText("$ gban fleet until");
+
+    const undersized = await drain.evaluate((block) => {
+      const text = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+      const bad: string[] = [];
+      while (text.nextNode()) {
+        const node = text.currentNode;
+        const label = node.textContent?.trim();
+        if (!label || !node.parentElement) continue;
+        const size = getComputedStyle(node.parentElement).fontSize;
+        if (parseFloat(size) < 11) bad.push(`${label} (${size})`);
+      }
+      return bad;
+    });
+    expect(undersized).toEqual([]);
+    expect(await overflow(page)).toEqual({ page: 0, detail: 0 });
+    await shot(page, `answered-${width}`);
+  });
+}
+
 test("bug detail at phone width: no sideways scroll and sections in order", async ({ page }) => {
   await open(page, 375);
   await selectRow(page, "Export to CSV drops the last row");
