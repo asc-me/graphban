@@ -1011,6 +1011,14 @@ def test_events_name_pid_and_program_only_never_arguments_or_environment(
             d.pop(uncertain_proc.pid, None)
             return d
 
+        # The sweep names every own process whose cwd cannot be read, including
+        # host processes this test did not start. CI failed `assert entry["name"]`
+        # with None when one of those had no readable program name, while the
+        # planted secret was still absent from the event.
+        monkeypatch.setattr(
+            hostos, "own_live_pids",
+            lambda: [stopped_leak.pid, uncertain_proc.pid],
+        )
         monkeypatch.setattr(hostos, "process_cwds", unreadable)
         heard: list = []
         with observe.listening(lambda e, f: heard.append((e, f))):
