@@ -2318,20 +2318,48 @@ def committed_by(evidence, agent_id: str) -> bool:
     return False
 
 
+#: The tail `divert_branch` appends: `--<item>--late` or `--<item>--late-<sha>`.
+_LATE_DIVERT_BRANCH = re.compile(
+    r"--[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*--late(?:-[0-9a-f]{8,40})?$")
+
+
+def _late_divert_outcome(detail: str, item_branch: str) -> bool:
+    """Whether `detail` is a build outcome naming a `--late` branch other than the item's.
+
+    GRPH-3713. A salvage diverted onto `<branch>--<item>--late` is a side ref, not the
+    branch under review. Its note still names that branch and commit, but its
+    `gbfleet: head is` must not become the item branch's newest pushed head after a later
+    push names the branch's own green head.
+    """
+    from app.services.fleet import BUILD_OUTCOME_MARKER
+    text = (detail or "").strip()
+    if not text.startswith(BUILD_OUTCOME_MARKER):
+        return False
+    named = _outcome_branch(text)
+    if not named or named == item_branch:
+        return False
+    return bool(_LATE_DIVERT_BRANCH.search(named))
+
+
 def newest_pushed_head(item) -> str:
     """The last supervisor-observed push that is not the branch's cut-from base (GRPH-2637).
 
     A lease writes `COMMITTED_MARKER` and a reap writes `HEAD_MARKER`. Neither is the
     column CI last stored. The newest of those shas, skipping a cut-from base, is the
-    commit the builder actually pushed.
+    commit the builder actually pushed. A build outcome naming a `--late` divert of the
+    item's branch (GRPH-3713) is a side ref, not a push of the branch under review.
     """
     evidence = getattr(item, "evidence", None)
     bases = cut_from_commits(evidence)
+    branch = (getattr(item, "branch", None) or "").strip()
     found = ""
     for e in evidence or []:
         if not isinstance(e, dict):
             continue
-        sha = _detail_push_sha(str(e.get("detail") or ""))
+        detail = str(e.get("detail") or "")
+        if _late_divert_outcome(detail, branch):
+            continue
+        sha = _detail_push_sha(detail)
         if sha and not any(same_commit(sha, base) for base in bases):
             found = sha
     return found

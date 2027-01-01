@@ -5739,3 +5739,93 @@ def test_failed_lines_and_a_cancel_keep_their_notes(monkeypatch):
     _forge_red_job(monkeypatch, "##[group]Run pytest\n##[endgroup]\n...\n", verdict="TIMED_OUT")
     out = until.failed_test_summary(Path("."), "gb/x")
     assert out.startswith("Fleet tests (Windows) (3/3): timed out") and "failed step:" not in out
+
+
+# --- GRPH-3713: a finished build keeps its own branch head, not the workbook's --late ---
+
+def _outcome_branches(tmp_path: Path):
+    """A repo where `gb/item` is the item branch and its `--late` divert holds `late.txt`.
+
+    Returns `(repo, base, item_branch, late_branch, late_sha)`. The caller decides whether
+    `gb/item` carries the divert commit on to a newer head or stays behind it.
+    """
+    repo = _git_repo(tmp_path)
+    def git(*a: str) -> str:
+        return _sp.run(["git", *a], cwd=repo, capture_output=True,
+                       text=True, check=True).stdout.strip()
+    _sp.run(["git", "config", "user.email", "t@t.t"], cwd=repo, check=True)
+    _sp.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    base = git("rev-parse", "main")
+    git("checkout", "-q", "-b", "gb/item")
+    (repo / "late.txt").write_text("salvage\n")
+    git("add", "-A")
+    git("commit", "-qm", "WIP: salvaged by gbfleet")
+    late_sha = git("rev-parse", "HEAD")
+    late = "gb/item--GRPH-1--late"
+    git("branch", late, late_sha)
+    return repo, base, "gb/item", late, late_sha, git
+
+
+def test_build_outcome_names_item_branch_when_it_contains_the_late_commit(tmp_path):
+    """GRPH-3713. A child resumes the branch whose work a previous salvage diverted.
+
+    The item branch contains the `--late` commit and has moved past it, so the stale
+    `diverted` entry must not name the side ref or its old commit. Sabotage: drop
+    `_divert_superseded` from `_record_build_outcome`; this names `--late` at `late_sha`.
+    """
+    from unittest.mock import MagicMock
+    from gbfleet.supervisor import Wave, _record_build_outcome
+    from gbfleet.worktree import Disposition, Reaped, Worktree
+
+    repo, base, branch, late, late_sha, git = _outcome_branches(tmp_path)
+    (repo / "further.txt").write_text("resumed work\n")
+    git("add", "-A")
+    git("commit", "-qm", "GRPH-1: further")
+    pushed = git("rev-parse", "HEAD")
+
+    client = MagicMock()
+    client.post_observation = MagicMock(return_value={"recorded": True})
+    wave = Wave()
+    wave.diverted[branch] = (late, "salvage commit sits on top of earlier work")
+    tree = Worktree(path=repo, branch=branch, repo=repo, base=base)
+    _record_build_outcome(
+        wave, client, tree, ["GRPH-1"],
+        Reaped(disposition=Disposition.CLEAN, branch=branch))
+
+    posted = [c.kwargs for c in client.post_observation.call_args_list
+              if c.kwargs.get("kind") == "build_outcome"]
+    assert posted[0]["branch"] == branch, posted
+    assert posted[0]["commit"] == pushed, posted
+    assert posted[0]["commit"] != late_sha
+
+
+def test_build_outcome_keeps_the_late_branch_when_it_holds_an_extra_commit(tmp_path):
+    """GRPH-3713. If the `--late` branch still holds a commit the item branch does not,
+    the note keeps naming the late branch and its head. Sabotage: always use
+    `tree.branch` when the diverted entry is present; this drops the salvage."""
+    from unittest.mock import MagicMock
+    from gbfleet.supervisor import Wave, _record_build_outcome
+    from gbfleet.worktree import Disposition, Reaped, Worktree
+
+    repo, base, branch, late, late_sha, git = _outcome_branches(tmp_path)
+    git("checkout", "-q", late)
+    (repo / "extra.txt").write_text("only on late\n")
+    git("add", "-A")
+    git("commit", "-qm", "salvage beyond item branch")
+    late_ahead = git("rev-parse", "HEAD")
+
+    client = MagicMock()
+    client.post_observation = MagicMock(return_value={"recorded": True})
+    wave = Wave()
+    wave.diverted[branch] = (late, "salvage commit sits on top of earlier work")
+    tree = Worktree(path=repo, branch=branch, repo=repo, base=base)
+    _record_build_outcome(
+        wave, client, tree, ["GRPH-1"],
+        Reaped(disposition=Disposition.CLEAN, branch=branch))
+
+    posted = [c.kwargs for c in client.post_observation.call_args_list
+              if c.kwargs.get("kind") == "build_outcome"]
+    assert posted[0]["branch"] == late, posted
+    assert posted[0]["commit"] == late_ahead, posted
+    assert git("rev-parse", branch) == late_sha
+    assert late_ahead != late_sha
