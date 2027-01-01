@@ -101,6 +101,36 @@ The refusal is not fussiness. A version number on PyPI **can never be reused**: 
 published once is published forever, and the only remedy is another number. Everything the
 workflow does before uploading exists to make that impossible.
 
+## A release needs a full CI pass (GRPH-3613)
+
+`publish` refuses a CalVer cut unless CI passed in full on the commit it packs, or on the commit
+below it when this one differs only by the version stamp (the four files `stamp` writes, nothing
+else). Required, from the commit's check runs: every Backend SQLite shard (3) and Postgres shard
+(4), the web tests + build, the CLI tests, the fleet supervisor tests, the Windows fleet shards (3)
+and Windows CLI tests, and the `CI` gate. A suite that is missing, failed or skipped makes the
+refusal list it by name. This runs under `--dry-run` too, before anything is tagged.
+
+CI skips an area when nothing in it changed. A skipped suite counts only if you name an earlier
+commit whose green run of it covers it. That commit must be an ancestor of the commit whose run
+counts, and no file in that suite's area (the `changes` filters in `.github/workflows/ci.yml`)
+may have changed between the two. A named pass is refused for a suite that did not run unless
+GitHub reported the job as skipped. It is also refused when that suite's filter cannot be read
+from `ci.yml` (renamed, empty, or written in a form the script does not parse): an area that
+cannot be compared is not treated as unchanged. The refusal has one entry for each skipped suite,
+with a ready `--prior-pass` argument for the newest earlier commit that qualifies, or a statement
+that none does:
+
+```bash
+python3 scripts/graphban_release.py publish --prior-pass 'CLI tests=<commit>' --prior-pass 'Windows CLI tests=<commit>'
+```
+
+The suite is one of the labels printed in the refusal. Named passes are printed and written into
+the release notes. To publish without a full pass, an owner passes `--override-by <name>
+--override-reason "<why>"`. Both are required; the release notes end with
+`Full CI pass overridden by <name>: <why>`. Uploading onto an existing release appends that
+line to the notes already on GitHub. Those notes are read first; if `gh` cannot read them,
+`publish` stops before uploading anything, because editing would replace them with the one line.
+
 ## Recording a release with Graphban
 
 `publish` records each box release it publishes (GRPH-3489): after the GitHub Release exists it sends

@@ -196,6 +196,35 @@ describe("Live side panel (GRPH-2941)", () => {
     expect(list.className).toContain("flex-1");
   });
 
+  it("the panel height follows the space below its top edge and changes when the window does", async () => {
+    renderLive();
+    const panel = await screen.findByRole("complementary", { name: "Side panel" });
+    expect(panel).toHaveClass("live-side-panel");
+    expect(panel.className).not.toContain("h-[calc(100vh-10rem)]");
+    const height = vi.spyOn(window, "innerHeight", "get").mockReturnValue(700);
+    const rect = vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({
+      top: 179, left: 0, right: 340, bottom: 500, width: 340, height: 321, x: 0, y: 179,
+      toJSON: () => ({}),
+    } as DOMRect);
+    try {
+      fireEvent(window, new Event("resize"));
+      await waitFor(() =>
+        expect(panel.style.getPropertyValue("--live-side-panel-height")).toBe("505px"),
+      );
+      rect.mockReturnValue({
+        top: 219, left: 0, right: 340, bottom: 500, width: 340, height: 281, x: 0, y: 219,
+        toJSON: () => ({}),
+      } as DOMRect);
+      fireEvent(window, new Event("resize"));
+      await waitFor(() =>
+        expect(panel.style.getPropertyValue("--live-side-panel-height")).toBe("465px"),
+      );
+    } finally {
+      rect.mockRestore();
+      height.mockRestore();
+    }
+  });
+
   it("the tabs move with the arrow keys and report the selected tab", async () => {
     const user = userEvent.setup();
     renderLive();

@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from app.models import Event, Item
 from app.services import fleet as fleet_svc
+from app.services import items as items_svc
 from app.services import rules as rules_svc
 
 
@@ -230,6 +231,44 @@ def test_a_return_that_is_not_a_reviewers_bounce_drops_the_last_kind(
     assert row.bounce_kind is None
     detail = _mcp(client, key, "get_item_details", {"id": item_id})["structuredContent"]
     assert "bounce_kind" not in detail and "bounce_risk" not in detail, detail
+    # GRPH-3544: the earlier reviewer is not left named on a machine's return.
+    expected = None if reason_after == "" else {"kind": "program", "agent": None}
+    assert row.bounced_by == expected
+    assert detail.get("bounced_by") == expected, detail
+
+
+# ---- the item names who bounced it (GRPH-3544) -----------------------------------------------
+
+def test_a_reviewers_bounce_names_them_and_survives_the_re_claim(client, auth, db, proj, key):
+    """Sabotage: drop `item.bounced_by = ...` in `fleet.bounce`, or the `bounced_by` lines in
+    `items.bounce_fields`, and this fails."""
+    item_id = _in_review(client, auth, db, proj)
+    fleet_svc.bounce(db, item_id=item_id, agent_id="reviewer-7",
+                     reason="acceptance point 2 is not met")
+    expected = {"kind": "reviewer", "agent": "reviewer-7"}
+
+    detail = _mcp(client, key, "get_item_details", {"id": item_id})["structuredContent"]
+    assert detail["bounced_by"] == expected, detail
+
+    assert items_svc.claim_item(db, item_id, "builder-1") is not None
+    db.commit()
+    detail = _mcp(client, key, "get_item_details", {"id": item_id})["structuredContent"]
+    assert detail["status"] == "in_progress" and detail["bounced_by"] == expected, detail
+    found = _mcp(client, key, "search_items",
+                 {"query": "built, waiting on review", "fields": "full"})["structuredContent"]
+    rows = [r for r in found["results"] if r["title"] == "built, waiting on review"]
+    assert rows and rows[0]["bounced_by"] == expected, found
+
+
+def test_a_delivery_bounce_is_returned_as_a_programs(client, auth, db, proj, key):
+    """Sabotage: ignore `failure_class` when setting `bounced_by` and this fails."""
+    item_id = _in_review(client, auth, db, proj)
+
+    fleet_svc.bounce(db, item_id=item_id, agent_id="drain-1", reason="gbfleet CI red: x",
+                     failure_class="delivery")
+
+    detail = _mcp(client, key, "get_item_details", {"id": item_id})["structuredContent"]
+    assert detail["bounced_by"] == {"kind": "program", "agent": "drain-1"}, detail
 
 
 # ---- a block's bounce names its pieces (GRPH-2839) -------------------------------------------
