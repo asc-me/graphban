@@ -69,7 +69,7 @@ Links made before the lists existed store the reach they had: forward all eight,
 open and edit actions, and `back_fixes_only` true so the linked side still opens only fixes.
 A new link stores `back_fixes_only` false. Changing a stored list (`link_actions.write_lists`)
 clears that limit. `project_links.as_dict` and `list_touching` return both lists and the flag.
-Nothing enforces them yet; `security/authz.py` still decides.
+`security/authz.py` enforces them for every call across a link, one path for both directions (GRPH-3665).
 
 ## Contract negotiation (GRPH-3668)
 
@@ -80,3 +80,15 @@ whose turn it is (`from` or `to`), needs an answer to every clause waiting for t
 locks the negotiation row so two turns sent together store one. A clause is agreed when both
 sides accepted the same text; when every clause is agreed the state is `ready_to_sign`.
 Removing the link stops the open negotiation and keeps its rows. No agent, key or page yet.
+
+## Signing a contract (GRPH-3673)
+
+When a negotiation is `ready_to_sign`, a signed-in owner of each project signs the hash of
+the whole contract text (`services/contract_signing.py`); one person who owns both signs
+once. An API key or agent cannot. The negotiation row is locked while signing, and any clause
+change clears the signatures in its own transaction (rows are marked, not deleted). An owner
+may send it back with a note. Reading a negotiation returns, per earlier signer, the clauses
+added, removed and reworded since. The last signature stores the next contract version
+through `project_links.put_contract`, so builders get it with their tickets; until then the
+earlier version stays in force. A contract from before signing stays in force, `signed: false`.
+Each owner has a Triage row (`contract_signature`) until they sign or the contract changes.
