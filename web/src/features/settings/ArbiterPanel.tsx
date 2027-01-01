@@ -12,7 +12,7 @@ import {
   keys, useArbiterKeys, useArbiterSetting, useArbiterStatus, useChangeArbiterSetting, useMakeArbiterKey,
   useRevokeArbiterKey, useSetArbiterMode,
 } from "@/lib/queries";
-import type { ArbiterMachine, ArbiterMode, ArbiterProjectRow, ArbiterStatus } from "@/lib/types";
+import type { ArbiterMachine, ArbiterMode, ArbiterProjectRow, ArbiterSetting, ArbiterStatus } from "@/lib/types";
 
 const timeOf = (iso: string | null | undefined) =>
   iso ? new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
@@ -26,6 +26,15 @@ const TONE: Record<string, string> = {
 };
 
 type Box = { tone: "neutral" | "good" | "warning"; title: string; text: string; running: boolean };
+
+/** The Running sentence for a server admin: what is being looked at now, and what waits. */
+function runningText(looking: number, waiting: number): string {
+  const questions = (n: number) => `${n} question${n === 1 ? "" : "s"}`;
+  if (!looking) {
+    return waiting ? `${questions(waiting)} waiting for a recommendation.` : "No question is waiting for a recommendation.";
+  }
+  return `Looking into ${questions(looking)} now, with ${waiting ? `${waiting} more` : "none"} waiting.`;
+}
 
 /** The state box's words for one state, for a server admin or for anyone else. */
 export function stateBox(opts: {
@@ -47,11 +56,9 @@ export function stateBox(opts: {
       text: "Projects set to On still use it if a machine is running. The rest get no recommendations." };
   }
   if (status.state === "running") {
-    const covered = status.projects.filter((p) => p.on);
-    const waiting = covered.reduce((n, p) => n + p.waiting, 0);
     return { tone: "good", title: "Running", running: true,
       text: admin
-        ? `${waiting ? `${waiting} question${waiting === 1 ? "" : "s"} waiting for a recommendation.` : "No question is waiting for a recommendation."}`
+        ? runningText(status.server?.looking_into ?? 0, status.server?.waiting ?? 0)
         : "Questions in your projects get a recommendation." };
   }
   if (status.state === "paused") {
@@ -113,11 +120,12 @@ function ServerSetting({ projectsFollowing }: { projectsFollowing: number }) {
       <h2 className="text-[15px] font-semibold">Server setting</h2>
       <div className="mt-2 flex flex-wrap items-center gap-3">
         <button type="button" role="switch" aria-checked={s.on} disabled={change.isPending}
-          aria-label="Use the arbiter on this server"
+          aria-labelledby="arbiter-switch-label"
           onClick={() => (s.on ? change.mutate({ on: false }) : setAsking(true))}
-          className="h-7 rounded-[6px] border border-control bg-surface-2 px-2 text-[12px] text-fg-2 hover:text-fg disabled:opacity-60">
-          Use the arbiter on this server: <strong>{s.on ? "on" : "off"}</strong>
+          className={`relative h-5 w-9 shrink-0 rounded-full border border-control disabled:opacity-50 ${s.on ? "bg-accent" : "bg-line"}`}>
+          <span aria-hidden className={`absolute top-0.5 h-3.5 w-3.5 rounded-full bg-surface transition-all ${s.on ? "left-[18px]" : "left-0.5"}`} />
         </button>
+        <span id="arbiter-switch-label" className="text-body font-medium text-fg-2">Use the arbiter on this server</span>
         <span className="text-small text-muted">Covers every project set to follow the server, including new ones.</span>
       </div>
       {asking && (
@@ -174,13 +182,13 @@ function machineWords(m: ArbiterMachine): string {
   return "Hasn't checked in";
 }
 
-function MachineRow({ m, keyId }: { m: ArbiterMachine; keyId: string | undefined }) {
+function MachineRow({ m, keyId, modelName }: { m: ArbiterMachine; keyId: string | undefined; modelName: string }) {
   const revoke = useRevokeArbiterKey();
   const [confirming, setConfirming] = useState(false);
   return (
     <li data-testid="arbiter-machine" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-line px-3 py-2">
       <span className="font-medium">{m.machine}</span>
-      <span className="text-small text-muted">{m.model}</span>
+      <span className="text-small text-muted">{modelName}</span>
       <span className="flex items-center gap-1.5 text-small">
         <span aria-hidden className={`inline-block size-2 rounded-full ${DOT[m.state]}`} />
         {machineWords(m)}
@@ -255,7 +263,7 @@ function Setup({ hasMachine, machineCount }: { hasMachine: boolean; machineCount
   );
 }
 
-function Machines({ status }: { status: ArbiterStatus }) {
+function Machines({ status, choices }: { status: ArbiterStatus; choices: ArbiterSetting["choices"] }) {
   const machines = status.machines ?? [];
   const keysQ = useArbiterKeys(true, 10_000);
   const keyFor = (machine: string) =>
@@ -266,7 +274,10 @@ function Machines({ status }: { status: ArbiterStatus }) {
       <p className="text-small text-muted">The arbiter runs on a machine you choose. A second one keeps it going if the first stops.</p>
       {machines.length > 0 && (
         <ul className="mt-2 space-y-2">
-          {machines.map((m) => <MachineRow key={m.machine} m={m} keyId={keyFor(m.machine)} />)}
+          {machines.map((m) => (
+            <MachineRow key={m.machine} m={m} keyId={keyFor(m.machine)}
+              modelName={choices.find((c) => c.model === m.model)?.name ?? m.model} />
+          ))}
         </ul>
       )}
       <Setup hasMachine={machines.length > 0} machineCount={machines.length} />
@@ -371,7 +382,7 @@ export function ArbiterPanel() {
       </p>
       <div className="mt-4"><StateBox box={box} /></div>
       {admin && <ServerSetting projectsFollowing={following} />}
-      {admin && <Machines status={status} />}
+      {admin && <Machines status={status} choices={setting.data.choices} />}
       <section className="mt-6" data-testid="arbiter-projects">
         <h2 className="text-[15px] font-semibold">{admin ? "Projects" : "Your projects"}</h2>
         <p className="text-small text-muted">

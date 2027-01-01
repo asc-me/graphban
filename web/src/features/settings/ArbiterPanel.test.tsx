@@ -41,7 +41,8 @@ const machine = (over = {}) => ({
 });
 const status = (over = {}) => ({
   state: "running", projects: [project()], machines: [machine()],
-  server: { on: true, model: "claude:opus", max_running: 2, agreement, resume_at: null }, last_failure: null, ...over,
+  server: { on: true, model: "claude:opus", max_running: 2, agreement, resume_at: null,
+    looking_into: 1, waiting: 2 }, last_failure: null, ...over,
 });
 
 function renderPanel() {
@@ -87,7 +88,33 @@ describe("the state box", () => {
   });
 });
 
+describe("the Running text", () => {
+  const text = async (looking_into: number, waiting: number) => {
+    api.arbiterStatus.mockResolvedValue(status({
+      server: { on: true, model: "claude:opus", max_running: 2, agreement, resume_at: null, looking_into, waiting } }));
+    const { unmount } = renderPanel();
+    const got = (await screen.findByTestId("arbiter-state-text")).textContent;
+    unmount();
+    return got;
+  };
+  it("reads both numbers correctly for 0 and 1 of each", async () => {
+    expect(await text(0, 0)).toBe("No question is waiting for a recommendation.");
+    expect(await text(0, 1)).toBe("1 question waiting for a recommendation.");
+    expect(await text(1, 0)).toBe("Looking into 1 question now, with none waiting.");
+    expect(await text(1, 1)).toBe("Looking into 1 question now, with 1 more waiting.");
+    expect(await text(1, 2)).toBe("Looking into 1 question now, with 2 more waiting.");
+    expect(await text(2, 0)).toBe("Looking into 2 questions now, with none waiting.");
+  });
+});
+
 describe("the server setting", () => {
+  it("is drawn as a switch that says its state, not as a button with words", async () => {
+    renderPanel();
+    const sw = await screen.findByRole("switch", { name: "Use the arbiter on this server" });
+    expect(sw).toHaveAttribute("aria-checked", "true");
+    expect(sw.textContent).toBe("");
+  });
+
   it("asks first when turning on, naming the projects and the model; Cancel changes nothing", async () => {
     api.arbiterSetting.mockResolvedValue(setting({ on: false }));
     renderPanel();
@@ -129,6 +156,16 @@ describe("the server setting", () => {
 });
 
 describe("machines", () => {
+  it("names a machine's model as the server offers it, and by id only when it no longer does", async () => {
+    api.arbiterStatus.mockResolvedValue(status({
+      machines: [machine(), machine({ machine: "old-box", model: "claude:gone" })] }));
+    renderPanel();
+    const [first, second] = await screen.findAllByTestId("arbiter-machine");
+    expect(first).toHaveTextContent("Claude Opus");
+    expect(first).not.toHaveTextContent("claude:opus");
+    expect(second).toHaveTextContent("claude:gone");
+  });
+
   it("revoking takes two presses; the first revokes nothing", async () => {
     api.revokeArbiterKey.mockResolvedValue(undefined);
     renderPanel();
