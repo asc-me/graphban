@@ -2048,6 +2048,22 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-920", "neither, use a file", "v1"));
   });
 
+  it("t while the arbiter's same free text is still appearing sends the asker's text as an ordinary answer for the server to count as agreement", async () => {
+    // GRPH-3661: the page cannot yet say the two agree, so it claims nothing (no says_same);
+    // the server compares the texts and records the outcome.
+    const row = question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      issue: "Two stores exist.", asker_recommendation: { text: "neither, use a file", reason: "tiny" },
+      rulings: [{ ...ruling, option: undefined, text: "neither, use a file" }],
+      arbiter_tries: [], arbiter_left_to_person: null } });
+    const t = actionsFor(row, "prj_core", undefined, true).find((a) => a.key === "t");
+    expect(t).toBeDefined();
+    m.answerBlockerText.mockClear();
+    await t!.run();
+    expect(m.answerBlockerText).toHaveBeenCalledTimes(1);
+    expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-920", "neither, use a file");
+  });
+
   it("a held-back ruling does not reveal whether the two agree", async () => {
     const hidden = { ...ruling, answer_first: true, hidden: true, option: undefined, reason: undefined,
       would_change: undefined, sources: undefined, model: undefined };
