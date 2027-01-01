@@ -2311,7 +2311,8 @@ def test_branching_measures_first_and_changes_nothing_without_a_yes(tmp_path):
     assert '"Keep what you have" is a full answer' in body
     assert "ask before you delete" in body
     assert "It may be the only copy of the work." in body
-    assert "`graphban-ci-audit`" in body and "`graphban-ship`" in body
+    assert "`graphban-ci-audit`" in body and "`graphban-ci-speed`" in body
+    assert "`graphban-ship`" in body
     assert "graphban-branching" in setup_mod.shipped_slugs()
     names = _built_wheel_names(tmp_path)
     assert any(n.endswith("skills/graphban-branching/SKILL.md") for n in names), names[:20]

@@ -25,7 +25,7 @@ Read the last 200 merged pull requests, or say how many there were. Read every o
 6. **Releases.** How often, from which branch, and whether an older version still gets fixes.
 7. **Rules in force.** Required checks, whether a branch must be up to date, allowed merge methods, and who owns the repo. Some hosts offer a merge queue only on some plans. Check the host's current documentation.
 
-If waiting for CI is the largest loss, run `graphban-ci-audit`, then come back. A model cannot fix a slow suite.
+If waiting for CI is the largest loss, run `graphban-ci-audit` to find where the time goes and `graphban-ci-speed` to cut it, then come back. A model cannot fix a slow suite.
 
 ## Compare
 
