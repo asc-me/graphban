@@ -39,6 +39,17 @@ async function open(page: import("@playwright/test").Page, width: number) {
   await expect(page.getByTestId("served-tier-claude")).toBeVisible();
 }
 
+test("a day-old result uses the muted row colour for both the label and the dot", async ({ page }) => {
+  await open(page, 1216);
+  await page.getByRole("tab", { name: /desk/i }).click();
+  const state = page.getByTestId("harness-state-claude");
+  const label = state.getByText("available · not tested recently");
+  await expect(label).toBeVisible();
+  const muted = await page.getByTestId("harness-claude").evaluate((row) => getComputedStyle(row).color);
+  await expect(label).toHaveCSS("color", muted);
+  await expect(state.locator("[aria-hidden]")).toHaveCSS("background-color", muted);
+});
+
 test("at 1216px tier, state and action start at the same x in every installed row", async ({ page }) => {
   await open(page, 1216);
   const lefts = async (name: string) => ({

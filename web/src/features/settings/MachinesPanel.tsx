@@ -477,6 +477,7 @@ function HarnessRow({
   const tiers = read === "ready" ? tiersListedFor(h.name, cells) : "";
   const when = shownAt ? relTime(shownAt) : null;
   const state = rowState(h);
+  const colour = stale ? { text: "text-muted", dot: "bg-muted" } : STATE_COLOUR[state];
   const failedTest = h.test_state === "error" || h.test_state === "not_signed_in";
   const failureDetail = failedTest && !notice ? (h.detail ?? "").trim() : "";
   const lastGood = failedTest && h.last_available_at ? relTime(h.last_available_at) : null;
@@ -512,9 +513,9 @@ function HarnessRow({
           <div
             data-testid={`harness-state-${h.name}`}
             data-state={state}
-            className={`flex items-center gap-1.5 font-mono text-small uppercase tracking-wide ${STATE_COLOUR[state].text}`}
+            className={`flex items-center gap-1.5 font-mono text-small uppercase tracking-wide ${colour.text}`}
           >
-            <span aria-hidden className={`inline-block h-2 w-2 shrink-0 rounded-full ${STATE_COLOUR[state].dot}`} />
+            <span aria-hidden className={`inline-block h-2 w-2 shrink-0 rounded-full ${colour.dot}`} />
             <span>{harnessStateLabel(h)}</span>
           </div>
           {tested ? <div className="text-small text-muted">tested {tested}</div> : null}

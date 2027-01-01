@@ -237,7 +237,11 @@ describe("Settings → Machines harnesses (GRPH-2765)", () => {
     await screen.findAllByTestId("tier-warning");
     expect(row).toHaveAttribute("data-freshness", "not_tested_recently");
     expect(row.className).toContain("text-muted");
-    expect(row).toHaveTextContent("available · not tested recently");
+    const state = within(row).getByTestId("harness-state-claude");
+    expect(state).toHaveAttribute("data-state", "available");
+    expect(state).toHaveTextContent("available · not tested recently");
+    expect(state).toHaveClass("text-muted");
+    expect(state.querySelector("[aria-hidden]")).toHaveClass("bg-muted");
     expect(screen.getAllByTestId("tier-warning").map((n) => n.textContent)).toEqual([
       "nothing here can serve cheap",
       "nothing here can serve frontier",

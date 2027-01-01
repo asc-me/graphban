@@ -236,7 +236,13 @@ const MACHINES = [
     id: "mch_b", machine_id: "gbm_b", label: "desk", os: "Linux 6", gban_version: "0.8.45",
     gbfleet_version: "0.18.78", harnesses: [], state: "clean", fail_count: 0, projects: {},
     first_reported_at: new Date().toISOString(), last_reported_at: new Date().toISOString(),
-    bridge_reachable: false, harness_states: [hs("claude", { test_state: "not_signed_in" })],
+    bridge_reachable: false,
+    harness_states: [
+      hs("claude", {
+        freshness: "not_tested_recently",
+        tested_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+      }),
+    ],
   },
 ];
 
