@@ -187,6 +187,7 @@ function ExistingPrd({ id }: { id: string }) {
           </Button>
         )}
       </ReaderHeader>
+      {/* Edit has the facts above the text; Read shows them under it (`PrdReadView`). */}
       <PrdBands prd={prd} body={body} saveErr={saveErr} broken={broken} refresh={refresh} factsAboveText={view === "edit"} />
       {view === "edit" ? (
         <PrdEditorView prd={prd} body={body} setBody={setBody} closed={closed} />

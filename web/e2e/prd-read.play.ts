@@ -52,11 +52,32 @@ for (const width of [1440, 1000, 390]) {
 
 test("at 1440px the first heading starts within 160px of the top of the page", async ({ page }) => {
   await open(page, 1440);
-  await expect(page.getByTestId("spec-facts")).toHaveCount(0);
-  await expect(page.getByTestId("prd-specs")).toHaveCount(0);
   const box = (await page.locator("#problem").boundingBox())!;
   expect(box.y).toBeLessThanOrEqual(160);
 });
+
+for (const width of [1440, 1000, 390]) {
+  test(`at ${width}px the facts and the specs are under the text, in its column`, async ({ page }) => {
+    await open(page, width);
+    // Read is the only view a closed PRD or a person who cannot write has, so they stay on it.
+    const facts = page.getByTestId("prd-read").getByTestId("spec-facts");
+    const specs = page.getByTestId("prd-read").getByTestId("prd-specs");
+    await expect(facts).toHaveCount(1);
+    await expect(specs).toHaveCount(1);
+    await expect(page.getByTestId("spec-facts")).toHaveCount(1);
+    await expect(facts.getByTestId("no-baseline")).toHaveText("no baseline");
+    const text = (await page.getByTestId("prd-read-text").boundingBox())!;
+    const last = (await page.locator("#section-12").boundingBox())!;
+    for (const band of [facts, specs]) {
+      const b = (await band.boundingBox())!;
+      expect(b.y).toBeGreaterThan(last.y + last.height);
+      expect(b.x).toBeGreaterThanOrEqual(text.x);
+      expect(b.x + b.width).toBeLessThanOrEqual(text.x + text.width + 0.5);
+    }
+    await facts.scrollIntoViewIfNeeded();
+    await expect(facts).toBeInViewport();
+  });
+}
 
 test("at 390px the outline is a menu that closes after a choice", async ({ page }) => {
   await open(page, 390);

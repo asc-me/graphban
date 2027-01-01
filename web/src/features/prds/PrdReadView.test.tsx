@@ -21,6 +21,7 @@ function Where() {
   return <div data-testid="where">{l.hash}</div>;
 }
 
+// No project: the facts under the text ask the server nothing here. `PrdView.test.tsx` reads them.
 const prd = { id: "P1" } as never;
 
 function show(body: string) {

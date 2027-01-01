@@ -69,7 +69,7 @@ export function PrdOutline({ prdId, body, scroller }: { prdId: string; body: str
               aria-current={current === h.id ? "location" : undefined}
               data-testid="prd-outline-link"
               className={cn(
-                "flex items-baseline justify-between gap-2 rounded-md px-2 py-1 text-[12.5px] [overflow-wrap:anywhere]",
+                "flex items-baseline justify-between gap-2 rounded-md px-2 py-1 text-body [overflow-wrap:anywhere]",
                 current === h.id ? "bg-surface-4 text-fg" : "text-muted hover:text-fg",
               )}
             >

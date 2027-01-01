@@ -158,7 +158,7 @@ describe("PRD document", () => {
   it("does not claim a baseline on an approved PRD that never froze one", async () => {
     mocks.prd.mockResolvedValue(prd("approved"));
     mocks.specPrd.mockResolvedValue(facts("approved", false));
-    show("/prds/GRPH-P9?view=edit");
+    show("/prds/GRPH-P9");
     expect(await screen.findByTestId("no-baseline")).toBeInTheDocument();
     expect(screen.queryByTestId("hash-baseline")).not.toBeInTheDocument();
     expect(screen.queryByTestId("approved-line")).not.toBeInTheDocument();
@@ -183,7 +183,7 @@ describe("PRD document", () => {
     mocks.specPrd.mockResolvedValue(facts("review", false));
     show("/prds/GRPH-P9");
     const user = userEvent.setup();
-    await screen.findByTestId("prd-read");
+    await screen.findByTestId("spec-facts");
     await user.click(screen.getByRole("button", { name: /Review/ }));
     const approved = await screen.findByTestId("status-refused-approved");
     expect(approved).toHaveAttribute("data-disabled");
@@ -195,7 +195,7 @@ describe("PRD document", () => {
     mocks.prd.mockResolvedValue(prd("approved"));
     mocks.specPrd.mockResolvedValue(facts("approved", true, set(true, "stale")));
     mocks.specDesignSet.mockResolvedValue(set(true, "stale"));
-    show("/prds/GRPH-P9?view=edit");
+    show("/prds/GRPH-P9");
     expect(await screen.findByTestId("prd-design-set-counts")).toHaveTextContent("0 accepted · 1 stale · 0 no prompt yet");
     await userEvent.setup().click(screen.getByRole("button", { name: "Open design set" }));
     expect(await screen.findByTestId("constraints-reader")).toBeInTheDocument();

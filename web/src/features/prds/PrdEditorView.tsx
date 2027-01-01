@@ -237,9 +237,9 @@ export function useRefreshPrd(id: string, projectId: string) {
 }
 
 /** The bands over both views: facts, specs, the closed PRD's live question, the rebaseline
- *  action, renumber and watcher notices, and what the last save said. Read leaves the facts
- *  and specs bands out: they sit above the text today, and the facts column is a later ticket
- *  (GRPH-3682, GRPH-3683). */
+ *  action, renumber and watcher notices, and what the last save said. Edit keeps the facts
+ *  and specs above the text. Read shows the same two under its text (`PrdFacts`), so the
+ *  text starts near the top of the page and no reader loses them (GRPH-3682). */
 export function PrdBands({ prd, body, saveErr, broken, refresh, factsAboveText = true }: {
   prd: import("@/lib/types").Prd; body: string; saveErr: string; broken: BrokenCitation[]; refresh: () => void;
   factsAboveText?: boolean;
@@ -253,8 +253,7 @@ export function PrdBands({ prd, body, saveErr, broken, refresh, factsAboveText =
   const hasDiagram = diagramFenceSignature(body) !== "";
   return (
     <>
-      {factsAboveText && <SpecFactsBand status={prd.status} facts={facts} closed={closed} />}
-      {factsAboveText && <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />}
+      {factsAboveText && <PrdFacts prd={prd} />}
       {closed && <SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} />}
       {diagramLocked && <RebaselineAction prdId={id} hasDiagram={hasDiagram} onDone={refresh} />}
       <RenumberNotice
@@ -277,6 +276,19 @@ export function PrdBands({ prd, body, saveErr, broken, refresh, factsAboveText =
         </div>
       )}
 
+    </>
+  );
+}
+
+/** What the server says about this PRD: its status line, baseline and live hashes, design set,
+ *  and the specs it changes, relies on and mentions. Edit shows it above the text and Read
+ *  under it. It reads the stored PRD, not the text being edited. */
+export function PrdFacts({ prd }: { prd: import("@/lib/types").Prd }) {
+  const { data: facts } = useSpecPrd(prd.project_id, prd.id);
+  return (
+    <>
+      <SpecFactsBand status={prd.status} facts={facts} closed={prd.status === "closed"} />
+      <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />
     </>
   );
 }

@@ -47,8 +47,11 @@ is the editor below. Read shows the rendered text in one column.
 
 At 1100 px and wider: the outline (about 220 px) and the text (at most about 75 characters a
 line); a facts column (about 300 px) is a later ticket and is left out until it has
-something. Read does not show the facts or specs bands above the text (those stay in Edit).
-The title wraps and is never cut.
+something. Until then Read shows the facts and the specs (`PrdFacts`: the status line, the
+baseline and live hashes, the design set, and the specs the PRD changes, relies on and
+mentions) under the text at every width, so the text starts near the top of the page. Edit
+keeps them above the text. A closed PRD and a person who cannot write have only Read, so
+Read never drops them. The title wraps and is never cut.
 
 - **Outline** (`PrdOutline.tsx`): every `##` heading in order, staying in view while the
   text scrolls. The heading being read has `aria-current`. Choosing one scrolls to it,
