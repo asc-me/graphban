@@ -464,7 +464,7 @@ def test_the_pr_and_branch_migration_upgrade_and_downgrade_round_trip():
     _run(eng, mod.downgrade)
     cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
     assert "target_can_open_pr" not in cols and "branches" not in cols
-    assert mod.down_revision == "0380"
+    assert mod.down_revision == "0381"
 
 
 def test_the_new_migration_follows_its_previous_revision():

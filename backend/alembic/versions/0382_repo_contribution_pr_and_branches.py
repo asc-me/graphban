@@ -5,16 +5,16 @@ Adds `repo_contributions.target_can_open_pr` (true | false | null) and
 most 20), both reported by the watcher with the time it read the target. A report that
 omits them is accepted; a changed target clears them. Reversible.
 
-Revision ID: 0381
-Revises: 0380
+Revision ID: 0382
+Revises: 0381
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0381"
-down_revision: Union[str, None] = "0380"
+revision: str = "0382"
+down_revision: Union[str, None] = "0381"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
