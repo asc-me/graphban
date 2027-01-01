@@ -214,6 +214,37 @@ the list on recent commits and counts test files, not test time. On the 150 comm
 was 212. 90 of those are guards. `test_scan_ci.py` is one of them, because it holds the check
 for a guard that is missing from the list.
 
+## Measuring what the small check leaves to the group
+
+The small check is meant to miss failures. The full run on the group catches them. GRPH-3611
+measures how often that happens, and what it would cost, without changing which tests a PR
+runs.
+
+`scripts/fleet_shadow.py --replay` classifies every recorded failed head since 17 December
+into exactly one of: caught by the small check, left to the group, host fault or time limit,
+clashing migration heads, or incomplete. Records keep only the first few test names, so the
+replay reads the job log when a token can fetch it and marks the rest incomplete. The class
+totals add up to the number of heads.
+
+On every pull request that touches the backend, a step of the existing `CI` job computes the
+same list and compares it with the full results that run already produced. It is a step, not
+a job: a new check on the PR would hold review while it was pending, and a failed advisory
+job would read as red. The step continues on error, runs no test, and cannot change the
+`CI` verdict. Each record names the list, the reasons, the tests that failed, which of them
+the small check would have left to the group, and the estimated machine time.
+
+`scripts/fleet_shadow.py --report` reads the replay and those records. It shows days, runs,
+real failures, how many the small check would have caught and how many it left to the group,
+how often a group of 2, 3, 4 or 5 would fail, and the estimated machine time per merged
+change with failed groups and their splits included. Where the grouped trial has recorded
+group sizes and a failure rate, the report prints those too. A failure left to the group is
+expected and is not a fault. The tests left out most often are listed so a person can decide
+whether one of them should always run.
+
+The switch is ready for the owner's decision after at least 7 days and 100 completed PR runs
+with backend changes, when that estimated machine time is half of today's or less. This step
+builds the measurement. The 7 days of results are collected afterwards.
+
 ## A ledger box behind NAT
 
 This repository's own CI can post `suite_green` to `127.0.0.1` because the runner and the

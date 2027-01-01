@@ -1784,3 +1784,171 @@ def test_a_kernel_log_that_cannot_be_read_is_not_reported_as_no_oom(err, code, t
     said = _run_oom_step("backend-postgres", tmp_path, err=err, code=code)
     assert "could not be read" in said and err.strip() in said, said
     assert "::warning" not in said, said
+
+
+# ---- the small check beside full CI (GRPH-3611, GRPH-P172 v1.1) -------------------------
+
+_SMALL_PLAN = {
+    "mode": "small",
+    "tests": [{"path": "backend/tests/test_guard.py", "reasons": ["project-wide guard"]}],
+    "reasons": ["backend/tests/test_guard.py: project-wide guard"],
+    "left_out": [],
+    "full_run_in_group": [],
+}
+
+
+def test_the_replay_puts_every_failed_head_in_exactly_one_class():
+    """Acceptance: every recorded failed head is in one class, and the totals add up.
+
+    Sabotage: drop a class from CLASSES, or leave a head unclassified, and the totals
+    no longer equal the number of heads.
+    """
+    heads = [
+        {"commit": "aaa", "plan": _SMALL_PLAN, "log_complete": True,
+         "log": "FAILED tests/test_guard.py::test_g - boom\n",
+         "failed_tests": ["tests/test_guard.py::test_g"]},
+        {"commit": "bbb", "plan": _SMALL_PLAN, "log_complete": True,
+         "log": "FAILED tests/test_other.py::test_o - boom\n",
+         "failed_tests": ["tests/test_other.py::test_o"]},
+        {"commit": "ccc", "plan": _SMALL_PLAN,
+         "jobs": [{"name": "Backend tests (SQLite) (1/3)", "conclusion": "cancelled"}],
+         "log": "The job has exceeded the maximum execution time of 15 minutes\n"},
+        {"commit": "ddd", "plan": _SMALL_PLAN, "log_complete": True,
+         "log": "FAILED tests/test_migrate.py::test_heads - Multiple head revisions are present\n"},
+        {"commit": "eee", "plan": _SMALL_PLAN, "failed_tests": ["tests/test_other.py::test_o"],
+         "recorded_total": 4, "log_complete": False},
+    ]
+    replay = fleet_shadow.replay_heads(heads)
+    classes = [row["class"] for row in replay["heads"]]
+    assert classes == ["caught", "left_to_group", "host_fault", "migration_heads", "incomplete"]
+    assert set(classes) <= set(fleet_shadow.CLASSES)
+    counts = replay["counts"]
+    assert counts["totals_add_up"] is True
+    assert counts["total"] == counts["heads"] == 5
+    assert sum(counts[name] for name in fleet_shadow.CLASSES) == 5
+    left = next(row for row in replay["heads"] if row["class"] == "left_to_group")
+    assert left["left_to_group"] == ["tests/test_other.py::test_o"]
+
+
+def test_a_partial_name_list_without_a_log_is_incomplete_unless_a_named_test_was_selected():
+    """Records keep only the first few names. Without the log, left-to-group cannot be proved."""
+    incomplete = fleet_shadow.classify_head(
+        plan=_SMALL_PLAN, failed_tests=["tests/test_other.py::test_o"],
+        recorded_total=6, log_complete=False)
+    assert incomplete["class"] == "incomplete"
+    unread = fleet_shadow.classify_head(
+        plan=_SMALL_PLAN, failed_tests=[], log="", log_complete=False,
+        jobs=[{"name": "Backend tests (SQLite) (1/3)", "conclusion": "failure"}])
+    assert unread["class"] == "incomplete"
+    assert "job log was not read" in unread["why"]
+    caught = fleet_shadow.classify_head(
+        plan=_SMALL_PLAN, failed_tests=["tests/test_guard.py::test_g"],
+        recorded_total=6, log_complete=False)
+    assert caught["class"] == "caught"
+
+
+def test_the_small_check_comparison_is_a_step_of_the_gate_and_adds_no_job():
+    """Acceptance: no new check on the PR, and the comparison cannot change its result.
+
+    A new job would appear in the fleet's check rollup. A pending advisory job holds the
+    PR; a failed one reads as red. The comparison is a step of `CI`, continues on error,
+    and runs no test.
+    """
+    jobs = _workflow()["jobs"]
+    assert "small-check" not in jobs
+    assert set(jobs) == set(_workflow()["jobs"])
+    gate = jobs["ci"]
+    step = next(s for s in gate["steps"]
+                if s.get("name") == "Compare the small check with this run's full results")
+    assert step.get("continue-on-error") is True
+    assert "always()" in str(step.get("if"))
+    assert "pull_request" in str(step.get("if"))
+    run = step.get("run") or ""
+    assert "pytest" not in run
+    assert "scan_ci.py --backend-plan" in run
+    assert "fleet_shadow.py --small-check" in run
+    assert "attest_ci" not in run
+    upload = next(s for s in gate["steps"] if s.get("uses") == "actions/upload-artifact@v4"
+                  and (s.get("with") or {}).get("name") == "small-check")
+    assert upload.get("continue-on-error") is True
+    text = yaml.safe_dump(gate)
+    assert "GRAPHBAN_GATE_KEY" not in (step.get("env") or {})
+
+
+def test_the_small_check_record_never_fails_its_step(tmp_path):
+    out = tmp_path / "record.json"
+    code = fleet_shadow.main(["--small-check", "--plan-file", str(tmp_path / "absent.json"),
+                              "--needs-json", "not json", "--out", str(out)])
+    assert code == 0
+    record = json.loads(out.read_text())
+    assert record["runs_no_test"] is True
+    assert record["left_to_group_is_fault"] is False
+    assert record["suite_green"] == "never emitted by this comparison"
+
+
+def test_a_failure_left_to_the_group_is_recorded_and_is_not_a_fault():
+    record = fleet_shadow.compare_small_check(
+        _SMALL_PLAN,
+        log="FAILED tests/test_other.py::test_o - boom\n",
+        log_complete=True, test_files=10,
+        jobs=[{"name": "Backend tests (SQLite) (1/3)", "conclusion": "failure",
+               "started_at": "2027-01-01T00:00:00Z", "completed_at": "2027-01-01T00:10:00Z"}])
+    assert record["failed"] == ["tests/test_other.py::test_o"]
+    assert record["left_to_group"] == ["tests/test_other.py::test_o"]
+    assert record["caught"] == []
+    assert record["left_to_group_is_fault"] is False
+    assert record["list"] == ["backend/tests/test_guard.py"]
+    assert record["reasons"]
+    assert record["cost"]["small_check_seconds"] == 60.0
+
+
+def test_the_report_shows_the_switch_progress_and_group_estimates():
+    """Acceptance: days, runs, real failures, caught, left to the group, machine time."""
+    replay = fleet_shadow.replay_heads([
+        {"commit": "aaa", "plan": _SMALL_PLAN, "log_complete": True,
+         "log": "FAILED tests/test_guard.py::test_g - boom\n"},
+        {"commit": "bbb", "plan": _SMALL_PLAN, "log_complete": True,
+         "log": "FAILED tests/test_other.py::test_o - boom\n"},
+    ])
+    present = []
+    for i in range(3):
+        rec = fleet_shadow.compare_small_check(
+            _SMALL_PLAN, log="", log_complete=True, test_files=10,
+            jobs=[{"name": "Backend tests (SQLite) (1/3)", "conclusion": "success",
+                   "started_at": "2027-01-01T00:00:00Z",
+                   "completed_at": "2027-01-01T00:10:00Z"}])
+        rec["at"] = f"2027-01-0{i+1}T00:00:00Z"
+        present.append(rec)
+    present[0]["failed"] = ["tests/test_other.py::test_o"]
+    present[0]["left_to_group"] = ["tests/test_other.py::test_o"]
+    present[0]["caught"] = []
+    present[0]["class"] = "left_to_group"
+    report = fleet_shadow.report(replay, present, trial={
+        "results": [{"size": 3, "conclusion": "success"},
+                    {"size": 3, "conclusion": "failure"}]})
+    for key in ("days", "runs", "real_failures", "caught", "left_to_group",
+                "machine_time_per_merged_change", "group_fail_rate"):
+        assert key in report, key
+    assert report["runs"] == 3
+    assert report["caught"] >= 1
+    assert report["left_to_group"] >= 1
+    assert set(report["group_fail_rate"]) == {"2", "3", "4", "5"}
+    assert report["trial"]["recorded"] is True
+    assert report["trial"]["fail_rate"] == 0.5
+    assert report["switch"]["days_needed"] == 7
+    assert report["switch"]["runs_needed"] == 100
+    assert report["switch"]["ready"] is False
+    assert report["left_to_group_is_fault"] is False
+    assert "tests/test_other.py::test_o" in report["left_out_most_often"]
+
+
+def test_dropping_a_replay_class_makes_the_totals_fail():
+    """Sabotage of the caller: a head whose class is missing must not look like a clean total."""
+    replay = fleet_shadow.replay_heads([
+        {"commit": "aaa", "plan": _SMALL_PLAN, "log_complete": True,
+         "log": "FAILED tests/test_guard.py::test_g - boom\n"},
+    ])
+    replay["heads"][0]["class"] = "not-a-class"
+    counts = fleet_shadow._count_classes(replay["heads"])
+    assert counts["totals_add_up"] is False
+    assert counts["total"] != counts["heads"]

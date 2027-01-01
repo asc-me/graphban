@@ -1316,6 +1316,43 @@ jobs:
         with:
           ref: ${{ inputs.checkout_sha }}
           fetch-depth: 0  # `git rev-list base..head` for the receipt's range (GRPH-1411)
+      # GRPH-3611. A STEP of this job, not a job of its own: a new Actions job on a pull
+      # request is a check the fleet's rollup would wait on, and a pending or failed
+      # advisory job would hold the PR. This step computes the small-check list, compares
+      # it with the full results this run already produced, and always exits 0. It runs
+      # no test. `continue-on-error` keeps a broken comparison from changing the gate.
+      - name: Compare the small check with this run's full results
+        if: always() && github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true' && needs.changes.outputs.stamp_only != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 scripts/scan_ci.py --backend-plan --base "$BASE_SHA" --head "$HEAD_SHA" \
+            > "$RUNNER_TEMP/small-plan.json" || echo '{"mode":"unknown","tests":[],"reasons":["plan not computed"]}' > "$RUNNER_TEMP/small-plan.json"
+          # `gh run view --log-failed` refuses a run that is still in progress, and this
+          # step is part of that run. The script reads each finished red job's own log.
+          gh run view "$RUN_ID" --json jobs > "$RUNNER_TEMP/small-jobs.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/small-jobs.json"
+          python3 scripts/fleet_shadow.py --small-check \
+            --plan-file "$RUNNER_TEMP/small-plan.json" \
+            --needs-json "$NEEDS_JSON" \
+            --jobs-file "$RUNNER_TEMP/small-jobs.json" \
+            --github-repo "$GITHUB_REPOSITORY" \
+            --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --out "$RUNNER_TEMP/small-check.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true'
+        continue-on-error: true
+        with:
+          name: small-check
+          path: ${{ runner.temp }}/small-check.json
+          if-no-files-found: warn
+          retention-days: 30
       # GRPH-2771. A step, not a job: a new job would have to join `ci.needs` to satisfy
       # `test_ci_gate_covers_every_job`. Main's unweighted count must not fail the suite,
       # so the script exits 0 and this step continues on error. Values cross through env,
