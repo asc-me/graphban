@@ -342,6 +342,8 @@ def request_review(
                    "requested_by": _requesters(item, submitted_by)}
         if submitted_by and not item.built_by:
             item.built_by = submitted_by
+        from app.services import fleet as fleet_svc
+        fleet_svc.record_item_author_keys(db, item)
         _record_pr_url(item, url)
         if reopened and unreviewed:
             _restart(db, item, submitted_by)
@@ -369,6 +371,8 @@ def request_review(
     # (`fleet.item_authors`).
     if submitted_by:
         item.built_by = submitted_by
+    from app.services import fleet as fleet_svc
+    fleet_svc.record_item_author_keys(db, item)
     _record_pr_url(item, url)
     db.commit()
     return item, {"created": True, "added": deduped, "reopened": False,

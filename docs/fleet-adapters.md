@@ -1141,6 +1141,13 @@ the seat file, ignores the project's config (its `AGENTS.md` is still read), and
 which outranks the seat file. Settings an administrator manages outrank all of these and are
 not changed. If `opencode debug config` cannot be read, the spawn is refused.
 
+Providers a child keeps come from three places: the global config, `OPENCODE_CONFIG_CONTENT`,
+and the `provider` block of the file the operator's own `OPENCODE_CONFIG` names. The child's
+`OPENCODE_CONFIG` is the seat file, so the last one is copied into it; a file that cannot be read
+as a JSON object refuses the spawn and the message names `OPENCODE_CONFIG`. Other keys in that
+file are not kept. The model check (`opencode models`) runs with the same MCP servers off, so it
+starts none of the operator's servers, and lists the same providers the child will have.
+
 The binary can update itself between spawns. The version is checked at each one.
 
 ## `codex` — measured on 0.174.0, 2026-12-08 (GRPH-2324)

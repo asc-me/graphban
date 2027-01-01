@@ -302,13 +302,32 @@ describe("StackView", () => {
     expect(screen.getByTestId("place-header-tag")).toHaveTextContent("CORE");
   });
 
-  it("downloads the current map as Markdown and as JSON", async () => {
+  it("one Export menu downloads the current map as Markdown and as JSON", async () => {
     wrap(<StackView />);
-    expect(await screen.findByTestId("stack-export-markdown")).toBeInTheDocument();
+    const menu = await screen.findByTestId("stack-export-menu");
+    expect(screen.queryByTestId("stack-export-markdown")).not.toBeInTheDocument();
+    await userEvent.click(menu);
+    expect(screen.getByTestId("stack-export-print")).toBeInTheDocument();
     await userEvent.click(screen.getByTestId("stack-export-markdown"));
     await waitFor(() => expect(api.downloadStackExport).toHaveBeenCalledWith("core", "markdown"));
+    await userEvent.click(screen.getByTestId("stack-export-menu"));
     await userEvent.click(screen.getByTestId("stack-export-json"));
     await waitFor(() => expect(api.downloadStackExport).toHaveBeenCalledWith("core", "json"));
+  });
+
+  it("a failed download still shows its error", async () => {
+    vi.mocked(api.downloadStackExport).mockRejectedValueOnce(new Error("boom"));
+    wrap(<StackView />);
+    await userEvent.click(await screen.findByTestId("stack-export-menu"));
+    await userEvent.click(screen.getByTestId("stack-export-markdown"));
+    expect(await screen.findByTestId("stack-export-error")).toHaveTextContent("export failed: boom");
+  });
+
+  it("the identity strip shows the project's tag, not its id", async () => {
+    wrap(<StackView />);
+    const strip = await screen.findByTestId("stack-identity");
+    expect(strip).toHaveTextContent("project CORE");
+    expect(strip).not.toHaveTextContent("project core");
   });
 
   // GRPH-2154: the bundle knows its own release; "web unknown" beside a known api was false.

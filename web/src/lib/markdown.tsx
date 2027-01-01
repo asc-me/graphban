@@ -1,4 +1,5 @@
 import * as React from "react";
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   FLOW_SHAPES,
   STATE_SHAPES,
@@ -35,13 +36,16 @@ import { MindMapReader } from "@/features/canvas/MindMapReader";
 import { SequenceReader } from "@/features/canvas/SequenceReader";
 import type { FlowSource } from "@/features/canvas/StartFlowControl";
 import { readMindMap, readSequenceDiagram, sequenceUnreadableReason } from "@/lib/canvas";
-import { useLocation } from "react-router-dom";
+import { useInRouterContext, useLocation } from "react-router-dom";
 
-import type { DiagramCitationBatch } from "@/lib/api";
+import type { DiagramCitationBatch, SpecStackId } from "@/lib/api";
 import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
-import { useDiagramCitations, useProjects } from "@/lib/queries";
+import { useDiagramCitations, useProjects, useSpecStackIds } from "@/lib/queries";
 import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
+
+/** Bare ids (`redis`) a `%% stack` line may write for an infrastructure map entry. */
+const InfraIdsContext = React.createContext<ReadonlySet<string> | undefined>(undefined);
 
 /** Markdown renderer for PRD bodies, spec documents and item descriptions.
  *  Supports: # to ###### headings, - lists (nested and wrapped), 1. ordered lists,
@@ -1350,6 +1354,7 @@ function MermaidDiagram({
   citations?: CitationView[];
   flowSource?: FlowSource;
 }) {
+  const infraIds = React.useContext(InfraIdsContext);
   const reactId = React.useId();
   const seq = React.useRef(0);
   const prepared = React.useMemo(() => withCitationMarkers(source), [source]);
@@ -1427,6 +1432,7 @@ function MermaidDiagram({
           source={source}
           citationVerdicts={citationVerdicts}
           header={<UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />}
+          infraIds={infraIds}
         />
       </>
     );
@@ -1662,6 +1668,7 @@ function MermaidBlock({
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
   citations?: CitationView[];
 }) {
+  const infraIds = React.useContext(InfraIdsContext);
   const parsed = visualEditorParse(body);
   const [mode, setMode] = React.useState<"text" | "visual" | "canvas">(parsed.ok ? "visual" : "text");
   const visual = mode === "visual" && parsed.ok;
@@ -1703,7 +1710,7 @@ function MermaidBlock({
         ) : null}
       </div>
       {canvas ? (
-        <DiagramCanvas source={body} onSource={onBody} locked={locked} citationVerdicts={citationVerdicts} />
+        <DiagramCanvas source={body} onSource={onBody} locked={locked} citationVerdicts={citationVerdicts} infraIds={infraIds} />
       ) : visual ? (
         <MermaidVisual body={body} onBody={onBody} citationVerdicts={citationVerdicts} citations={citations} />
       ) : (
@@ -2072,6 +2079,34 @@ function useCitationProjectId(): { projectId: string; pending: boolean } {
   return { projectId: fallback?.id ?? "", pending: false };
 }
 
+/** Bare written ids (`redis`) for infrastructure entries of the project's map. */
+function bareInfraIds(rows: readonly SpecStackId[] | undefined): ReadonlySet<string> | undefined {
+  if (!rows) return undefined;
+  const out = new Set<string>();
+  for (const row of rows) {
+    if (row.id.startsWith("infra:") && row.id.length > "infra:".length) {
+      out.add(row.id.slice("infra:".length));
+    }
+  }
+  return out;
+}
+
+/** Loads the project's infra ids when a QueryClient and a router are present.
+ *  Markdown tests that render without those keep drawing, with no bare-id stores. */
+function MarkdownInfraIds({ children }: { children: React.ReactNode }) {
+  const client = React.useContext(QueryClientContext);
+  const inRouter = useInRouterContext();
+  if (!client || !inRouter) return <>{children}</>;
+  return <MarkdownInfraIdsReady>{children}</MarkdownInfraIdsReady>;
+}
+
+function MarkdownInfraIdsReady({ children }: { children: React.ReactNode }) {
+  const { projectId } = useCitationProjectId();
+  const { data } = useSpecStackIds(projectId || undefined);
+  const ids = React.useMemo(() => bareInfraIds(data?.ids), [data]);
+  return <InfraIdsContext.Provider value={ids}>{children}</InfraIdsContext.Provider>;
+}
+
 function stateFor(
   token: string,
   projectId: string,
@@ -2159,24 +2194,28 @@ export function Markdown({
   // without a request and without looking up the project.
   if (citationVerdicts || tokens.length === 0) {
     return (
-      <MarkdownBody
+      <MarkdownInfraIds>
+        <MarkdownBody
+          source={source}
+          citationVerdicts={citationVerdicts}
+          onChange={onChange}
+          diagramLocked={diagramLocked}
+          flowSource={flowSource}
+          boardMoves={boardMoves}
+        />
+      </MarkdownInfraIds>
+    );
+  }
+  return (
+    <MarkdownInfraIds>
+      <MarkdownResolving
         source={source}
-        citationVerdicts={citationVerdicts}
+        tokens={tokens}
         onChange={onChange}
         diagramLocked={diagramLocked}
         flowSource={flowSource}
         boardMoves={boardMoves}
       />
-    );
-  }
-  return (
-    <MarkdownResolving
-      source={source}
-      tokens={tokens}
-      onChange={onChange}
-      diagramLocked={diagramLocked}
-      flowSource={flowSource}
-      boardMoves={boardMoves}
-    />
+    </MarkdownInfraIds>
   );
 }
