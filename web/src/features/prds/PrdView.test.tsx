@@ -12,7 +12,7 @@ vi.mock("@/features/assistant/AssistantPanel", () => ({ AssistantPanel: () => <d
 vi.mock("@/features/prds/GrillPanel", () => ({ GrillPanel: () => <div>grill panel</div> }));
 vi.mock("@/features/prds/ApprovalEval", () => ({ ApprovalEval: () => <div>approval eval</div> }));
 
-const mocks = vi.hoisted(() => ({ prd: vi.fn(), myMemberships: vi.fn(), specPrd: vi.fn() }));
+const mocks = vi.hoisted(() => ({ prd: vi.fn(), myMemberships: vi.fn(), specPrd: vi.fn(), prdVersions: vi.fn(), intentDiff: vi.fn() }));
 
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
@@ -20,9 +20,9 @@ vi.mock("@/lib/api", () => ({
     projects: vi.fn(async () => [{ id: "core", name: "Core", tag: "GRPH" }]),
     platform: vi.fn(async () => ({ effective_chat_provider: "anthropic" })),
     prd: mocks.prd,
-    prdVersions: vi.fn(async () => []),
+    prdVersions: mocks.prdVersions,
     grillState: vi.fn(async () => null),
-    intentDiff: vi.fn(async () => null),
+    intentDiff: mocks.intentDiff,
     prdRequests: vi.fn(async () => []),
     prdRenumbers: vi.fn(async () => []),
     items: vi.fn(async () => []),
@@ -93,6 +93,8 @@ afterEach(async () => {
 
 beforeEach(() => {
   Object.values(mocks).forEach((m) => m.mockReset());
+  mocks.prdVersions.mockResolvedValue([]);
+  mocks.intentDiff.mockResolvedValue(null);
 });
 
 describe("which view opens", () => {
@@ -224,6 +226,18 @@ describe("the facts in Read", () => {
     const read = screen.getByTestId("prd-read");
     expect(await within(read).findByTestId("no-baseline")).toBeInTheDocument();
     expect(within(read).queryByTestId("hash-baseline")).toBeNull();
+  });
+
+  it("keeps the facts on the approved version's text, which is not the Read layout", async () => {
+    mocks.intentDiff.mockResolvedValue({ governed: true, baseline_version: "1.0", pending: null, sections: [] });
+    mocks.prdVersions.mockResolvedValue([{ id: 1, version: "1.0", date: "", note: "", body: "## Approved text", created_at: "" }]);
+    await show("draft", "write", "?view=read", facts("draft"));
+    await userEvent.setup().click(await screen.findByTestId("prd-open-approved"));
+    const pane = screen.getByTestId("prd-approved-text");
+    expect(screen.queryByTestId("prd-read")).toBeNull();
+    expect(follows(await screen.findByTestId("hash-baseline"), pane)).toBe(true);
+    expect(screen.getAllByTestId("spec-facts")).toHaveLength(1);
+    expect(screen.getAllByTestId("prd-specs")).toHaveLength(1);
   });
 
   it("keeps the facts above the text in Edit", async () => {

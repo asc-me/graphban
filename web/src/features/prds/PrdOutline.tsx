@@ -103,7 +103,7 @@ export function PrdOutline({ prdId, body, scroller }: { prdId: string; body: str
           onClick={() => setOpen((o) => !o)}
           aria-expanded={open}
           data-testid="prd-outline-toggle"
-          className="rounded-md border border-line-2 px-3 py-1 text-[12px] text-muted"
+          className="rounded-md border border-control px-3 py-1 text-[12px] text-muted"
         >
           Sections
         </button>
