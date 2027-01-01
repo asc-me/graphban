@@ -91,6 +91,17 @@ def test_dependent_actions_drop_and_fixes_only_clears(client, auth):
     assert r.status_code == 200
     assert r.json()["forward_actions"] == ["read_prds"]
     assert r.json()["back_fixes_only"] is False
+    s = SessionLocal()
+    try:
+        row = s.get(links_svc.ProjectLink, link_id)
+        row.back_fixes_only = True
+        s.commit()
+    finally:
+        s.close()
+    r = _put(client, owner_b, link_id, "forward", ["read_prds"])
+    assert r.status_code == 200
+    assert r.json()["forward_actions"] == ["read_prds"]
+    assert r.json()["back_fixes_only"] is False
 
 
 def test_rule_holds_an_action_off_and_turning_it_on_is_refused(client, auth, monkeypatch):
@@ -103,6 +114,10 @@ def test_rule_holds_an_action_off_and_turning_it_on_is_refused(client, auth, mon
     assert "rule_no_reads" in r.json()["detail"]
     got = client.get(f"/api/projects/{target}/links", headers=owner_b).json()["results"][0]
     rows = {x["action"]: x for x in got["actions"]["forward"]}
+    assert rows["read_prds"]["held_off_by_rule"] == "rule_no_reads"
+    assert rows["read_prds"]["on"] is False
+    assert rows["read_prds"]["can_turn_on"] is False
+    assert rows["read_prds"]["can_turn_off"] is False
     assert rows["read_tickets"]["held_off_by_rule"] == "rule_no_reads"
     assert rows["read_tickets"]["on"] is False
     assert rows["read_tickets"]["can_turn_on"] is False

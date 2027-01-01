@@ -1023,6 +1023,7 @@ def put_link_actions(
     link = _link_for_person(db, user, link_id)
     if link.removed_at is not None:
         raise HTTPException(409, project_links_svc.filing_state(link))
+    flag_was_set = bool(link.back_fixes_only)
     try:
         added, removed = project_links_svc.change_actions(
             db, link, user_id=user.id, direction=body.direction, actions=body.actions)
@@ -1030,13 +1031,14 @@ def put_link_actions(
         raise Refused(403, str(e), rule_id="project_links.actions_owner_only") from e
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
-    if added or removed:
+    if added or removed or (flag_was_set and not link.back_fixes_only):
         db.commit()
-        events_svc.record_project_link(
-            db, link, surface="rest", user=user, action="change_link_actions",
-            project_ids=(link.from_project_id, link.to_project_id),
-            extra={"changed_by_user_id": user.id, "direction": body.direction,
-                   "turned_on": added, "turned_off": removed})
+        if added or removed:
+            events_svc.record_project_link(
+                db, link, surface="rest", user=user, action="change_link_actions",
+                project_ids=(link.from_project_id, link.to_project_id),
+                extra={"changed_by_user_id": user.id, "direction": body.direction,
+                       "turned_on": added, "turned_off": removed})
     out = project_links_svc.as_dict(link)
     out["actions"] = project_links_svc.action_state(db, link, user.id)
     return out

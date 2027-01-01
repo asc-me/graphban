@@ -399,7 +399,13 @@ def _held_by_rule(db: Session, link: ProjectLink, direction: str, action: str) -
 
 def action_state(db: Session, link: ProjectLink, user_id: str | None) -> dict:
     """For each direction and action: on or off, whether this person may turn
-    it on or off, and the rule that holds it off."""
+    it on or off, and the rule that holds it off.
+
+    An action an adopted `link_reach` rule holds off is reported off even when
+    it is still in the stored list. It cannot be turned on, and it cannot be
+    turned off from the list while the rule holds it: the stored value stays
+    until an owner saves a list without it after the rule is gone.
+    """
     from app.services import link_actions as la
 
     out = {}
@@ -412,7 +418,7 @@ def action_state(db: Session, link: ProjectLink, user_id: str | None) -> dict:
         rows = []
         for a in la.ALL_ACTIONS:
             rule = _held_by_rule(db, link, direction, a)
-            on = a in stored
+            on = a in stored and rule is None
             rows.append({
                 "action": a, "words": la.words(a), "on": on,
                 "can_turn_on": bool(live and owns_target and not on and rule is None),
@@ -430,7 +436,8 @@ def change_actions(db: Session, link: ProjectLink, *, user_id: str, direction: s
     The owner of the project the agents act in may turn anything on or off;
     the owner of the agents' own project may only turn off. Raises
     `PermissionError` for a person who may not, `ValueError` for a bad list or
-    an action an adopted link rule holds off.
+    an action an adopted link rule holds off. Saving writes the list even when
+    it did not change, so the legacy fixes-only limit clears on every save.
     """
     from app.services import link_actions as la
 
@@ -440,6 +447,8 @@ def change_actions(db: Session, link: ProjectLink, *, user_id: str, direction: s
     if unknown:
         raise ValueError(f"unknown link action: {', '.join(unknown)}")
     agents_in, acts_in = _homes(link, direction)
+    if not (_owns(db, user_id, acts_in) or _owns(db, user_id, agents_in)):
+        raise PermissionError("only an owner of either project can change what agents can do")
     old = list(getattr(link, f"{direction}_actions") or [])
     new = la.normalise(actions)
     added = [a for a in new if a not in old]
@@ -453,8 +462,7 @@ def change_actions(db: Session, link: ProjectLink, *, user_id: str, direction: s
         rule = _held_by_rule(db, link, direction, a)
         if rule:
             raise ValueError(f"{rule} holds {la.words(a)} off on this link")
-    if added or removed:
-        la.write_lists(link, **{direction: new})
+    la.write_lists(link, **{direction: new})
     return added, removed
 
 

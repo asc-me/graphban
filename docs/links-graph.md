@@ -76,8 +76,9 @@ Nothing enforces them yet; `security/authz.py` still decides.
 `PUT /api/project-links/{id}/actions` saves one direction's whole list. An owner of the project the
 agents act in turns actions on or off; an owner of the agents' own project only turns them off.
 Keys, agents and anyone else are refused. An adopted `link_reach` rule that holds an action off
-is named in the reply and the action cannot be turned on. Each change is one `change_link_actions`
-event on both projects' activity.
+is named in the reply, the action is returned as off, and it cannot be turned on. Saving the
+list clears the legacy fixes-only limit, including a save that leaves the list unchanged. Each
+change is one `change_link_actions` event on both projects' activity.
 
 ## Contract negotiation (GRPH-3668)
 
