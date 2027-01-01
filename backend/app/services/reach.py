@@ -282,6 +282,15 @@ _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
 _CARRIED_CONTEXT = re.compile(r"^(?i:context\s+from)\s+[A-Z][A-Z0-9]*-[A-Z]?\d+\b")
 _SABOTAGE_LINE = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?sabotage(?:\*\*)?\s*:", re.I)
 
+#: A QUOTED sabotage line inside framing prose (GRPH-1382). A line that starts `Sabotage:` is
+#: already skipped, but an item reporting a false alarm quotes it mid-sentence:
+#: `an acceptance line read "Sabotage: revoke the key and ③ leaves ✓"`. The quote is a test
+#: fixture described in words, so the quoted span is blanked before any rule reads the line.
+#: Only a span that opens with `Sabotage:` is blanked; framing around it is still read, and
+#: unquoted `rotate the production key` still fires. Delete the scrub in `signals` and the
+#: quoted line fires.
+_QUOTED_SABOTAGE = re.compile(r"([\"“`'])\s*sabotage\s*:[^\"”`]*?(?:[\"”`']|$)", re.I)
+
 #: How many signals a caller is shown. Enough to judge, few enough to read. A description that
 #: trips nine rules is not nine times more informative than one that trips three.
 MAX_SIGNALS = 3
@@ -332,6 +341,7 @@ def signals(text: str | None) -> list[dict]:
         # item's text (GRPH-2220).
         if in_carried or in_acceptance or _SABOTAGE_LINE.match(stripped):
             continue
+        stripped = _QUOTED_SABOTAGE.sub(_blank, stripped)
         for name, pattern, means in _RULES:
             if name in seen:
                 # One example per rule. Three quotes of the same reading are one piece of
