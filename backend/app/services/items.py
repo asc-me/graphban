@@ -4525,6 +4525,9 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     if (fields.get("status") == "review" and prev_status != "review"
             and not item.built_by and submitted_by):
         item.built_by = submitted_by
+    if fields.get("status") == "review" and prev_status != "review" and item.built_by:
+        from app.services import fleet as fleet_svc
+        fleet_svc.record_item_author_keys(db, item)
     # The branch, derived the way `claim_item` derives it (GRPH-752): an item built inline
     # and sent to review by an agent that registered a branch lands on THAT branch. Never
     # over an existing one, for the same reason `claim_item` never clears it (GRPH-946).
@@ -5252,6 +5255,18 @@ def item_dict(item: Item) -> dict:
         "built_by": item.built_by,
         "reviewed_by": item.reviewed_by,
     }
+    from app.services.fleet import item_authors as _item_authors
+    if _item_authors(item):
+        from app.services.fleet import (
+            AUTHOR_KEY_NOT_RECORDED, author_key_kept, author_key_unrecorded)
+        missing = author_key_unrecorded(item)
+        out["author_keys"] = {
+            author: ((item.author_keys or {}).get(author)
+                     if author_key_kept(item, author) else None)
+            for author in _item_authors(item)
+        }
+        if missing:
+            out["author_key"] = AUTHOR_KEY_NOT_RECORDED
     holder = item.holder
     if holder:
         # GRPH-2942. The holder's vendor and model, so a row can draw the holder's face.
@@ -7151,6 +7166,7 @@ def _try_claim(db: Session, cand: Item, agent_id: str) -> Item | None:
         # row, so the stage recorder's flush hook cannot see it. Recorded here at the claim's
         # own time instead.
         flow_stages_svc.record(db, item, at=now)
+        fleet_svc.record_item_author_keys(db, item)
         db.commit()
         stamp_baseline_at_start(db, item)
         # PRD-35 D7: every claim path ends here, so this is the one place a delegation is
@@ -7633,6 +7649,8 @@ def release_item(db: Session, item_id: str, agent_id: str, to_status: str = "nex
             and item.updated_at <= item.claimed_at and not reserved
             and not committed_by(item.evidence, agent_id)):
         item.built_by = None
+        from app.services import fleet as fleet_svc
+        fleet_svc.record_item_author_keys(db, item)
     # AFTER the authorship decision, never before: a handback note is a write to `evidence`, so
     # it moves `updated_at`, and the test above reads `updated_at` to decide whether this agent
     # wrote anything at all. Recording first would let an agent that claimed, typed a reason and

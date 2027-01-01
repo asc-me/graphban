@@ -2697,6 +2697,8 @@ REVIEW_KEY_REFUSAL = (
     "a review must run on a different API key than the build (this project's review-key "
     "rule is at enforce). Get a review key: a drain mints one per reviewer, or ask the "
     "project owner for a key that did not do the build")
+#: Shown when an author has no key kept on the item. Never reported as a different key.
+AUTHOR_KEY_NOT_RECORDED = "author's key not recorded"
 
 
 def review_key_rule(db: Session, project_id: str | None) -> str:
@@ -2729,11 +2731,97 @@ def key_lineage(db: Session, key_id: str | None) -> set[str]:
     return seen
 
 
-def _author_key_ids(db: Session, author: str) -> set[str]:
+def _live_author_key_ids(db: Session, author: str) -> set[str]:
     if is_credential(author):
         return credential_key_ids(db, author)
     agent = db.get(Agent, author)
     return {agent.api_key_id} if agent is not None and agent.api_key_id else set()
+
+
+def recorded_author_key(item: Item, author: str) -> str | None | object:
+    """The key kept on `item` for `author`.
+
+    Returns the key id, `None` when the item recorded that this author had no key, or
+    `_UNRECORDED` when the item never kept one. Callers must not treat `_UNRECORDED` as a
+    different key.
+    """
+    stored = item.author_keys if isinstance(item.author_keys, dict) else None
+    if stored is None or author not in stored:
+        return _UNRECORDED
+    kid = stored[author]
+    return kid if kid else None
+
+
+_UNRECORDED = object()
+
+
+def _author_key_ids(db: Session, author: str, item: Item | None = None) -> set[str]:
+    """Keys that count as `author`'s: the one kept on the item, else the live registration.
+
+    A kept key wins even after the agent row is gone or the live key has moved, so the
+    check still works after renewal or revocation. A missing snapshot falls back to the
+    live key for the CHECK only; reporting still says the key was not recorded.
+    """
+    if item is not None:
+        kept = recorded_author_key(item, author)
+        if isinstance(kept, str) and kept:
+            return {kept}
+    return _live_author_key_ids(db, author)
+
+
+def author_key_kept(item: Item, author: str) -> bool:
+    """True when the item kept a key id for `author`."""
+    kept = recorded_author_key(item, author)
+    return isinstance(kept, str) and bool(kept)
+
+
+def author_key_unrecorded(item: Item) -> str | None:
+    """The first author whose key the item did not keep, else None.
+
+    Display and counting use this: a missing snapshot is `not recorded`, never a
+    different key. The enforce gate uses `author_key_unknown` so an older item whose
+    live registration is still readable is not stalled.
+    """
+    for author in item_authors(item):
+        if not author_key_kept(item, author):
+            return author
+    return None
+
+
+def author_key_unknown(db: Session, item: Item) -> str | None:
+    """The first author with neither a kept key nor a live registration key."""
+    for author in item_authors(item):
+        if not _author_key_ids(db, author, item):
+            return author
+    return None
+
+
+def review_key_relation(db: Session, key_id: str | None, item: Item) -> str:
+    """How `key_id` relates to the item's authors: `same`, `different`, or `not_recorded`.
+
+    `not_recorded` is counted apart from `different`. A missing snapshot is never reported
+    as a different key, even when a live lookup would find one.
+    """
+    if not item_authors(item):
+        return "not_recorded"
+    if key_id and shares_author_key(db, key_id, item) is not None:
+        return "same"
+    if author_key_unrecorded(item) is not None:
+        return "not_recorded"
+    return "different"
+
+
+def record_item_author_keys(db: Session, item: Item) -> None:
+    """Keep each current author's registered key on the item. First write wins."""
+    prev = dict(item.author_keys) if isinstance(item.author_keys, dict) else {}
+    kept: dict[str, str | None] = {}
+    for author in item_authors(item):
+        if author in prev and prev[author]:
+            kept[author] = prev[author]
+            continue
+        live = _live_author_key_ids(db, author)
+        kept[author] = next(iter(live)) if len(live) == 1 else None
+    item.author_keys = kept
 
 
 def key_rule_blocks(db: Session, key_id: str | None, item: Item) -> bool:
@@ -2748,7 +2836,7 @@ def shares_author_key(db: Session, key_id: str | None, item: Item) -> str | None
         return None
     mine = key_lineage(db, key_id)
     for author in item_authors(item):
-        if any(key_lineage(db, k) & mine for k in _author_key_ids(db, author)):
+        if any(key_lineage(db, k) & mine for k in _author_key_ids(db, author, item)):
             return author
     return None
 
@@ -2762,6 +2850,8 @@ def dependent_author(db: Session, reviewer: Agent, item: Item) -> str | None:
     if review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE:
         if (same := shares_author_key(db, reviewer.api_key_id, item)) is not None:
             return same
+        if (missing := author_key_unknown(db, item)) is not None:
+            return missing
     for author in item_authors(item):
         if author == reviewer.id or not independent_of_built_by(db, reviewer, author):
             return author
@@ -2822,6 +2912,8 @@ def _dependent_author(db: Session, item: Item, agent_id: str, *, api_key=None) -
     if review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE:
         if (same := shares_author_key(db, key_id, item)) is not None:
             return same
+        if (missing := author_key_unknown(db, item)) is not None:
+            return missing
     for name in item_authors(item):
         # A `key:` author (GRPH-848): the bare caller usually IS that string and was caught
         # above, but a renamed key stamps a different name for the same credential, so the
@@ -3324,6 +3416,9 @@ def review_withholding(db: Session, it: Item, *, agent_id: str, me: Agent | None
         # make a reviewer independent, so the old remedies would be wrong advice.
         if key_rule_blocks(db, me.api_key_id, it):
             return WITHHELD_NOT_INDEPENDENT, REVIEW_KEY_REFUSAL
+        if (review_key_rule(db, it.project_id) == REVIEW_KEY_ENFORCE
+                and author_key_unknown(db, it) is not None):
+            return WITHHELD_NOT_INDEPENDENT, AUTHOR_KEY_NOT_RECORDED
         whose = "its builder" if dep == it.built_by else "a requester of its review,"
         return WITHHELD_NOT_INDEPENDENT, (
             f"you are not independent of {whose} {dep}: "
@@ -5506,6 +5601,9 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
         # so those remedies stay on the advise path only.
         if key_rule_blocks(db, reviewer_key, item):
             raise SelfReview(REVIEW_KEY_REFUSAL)
+        if (review_key_rule(db, item.project_id) == REVIEW_KEY_ENFORCE
+                and author_key_unknown(db, item) is not None):
+            raise SelfReview(AUTHOR_KEY_NOT_RECORDED)
         if is_credential(agent_id):
             # The unidentified caller. Named separately because the fix is different: there is
             # no instance to distinguish and no seat to redeem — the caller has to say who it
@@ -5783,12 +5881,14 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
                            f"{reviewer['vendor']}, model {reviewer['model']})"
                            + (" under danger mode — no independent agent was available"
                               if danger
-                              else f", independent of {item.built_by}" if item.built_by
-                              # A receipt must not claim a comparison that was not made
-                              # (GRPH-848): with no author there was nobody to be
-                              # independent of, and "the author" read as if there were.
-                              else "; author unrecorded — the item reached review with no "
-                                   "built_by, so independence was not compared"),
+                              else (f"; {AUTHOR_KEY_NOT_RECORDED}"
+                                    if item.built_by and author_key_unrecorded(item)
+                                    else f", independent of {item.built_by}" if item.built_by
+                                    # A receipt must not claim a comparison that was not made
+                                    # (GRPH-848): with no author there was nobody to be
+                                    # independent of, and "the author" read as if there were.
+                                    else "; author unrecorded — the item reached review with no "
+                                         "built_by, so independence was not compared")),
                     waived=waived),
                 {"name": "adversarial_evidence",
                  "passed": True,

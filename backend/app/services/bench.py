@@ -139,6 +139,7 @@ def open_run(db: Session, *, project_id: str, user_id: str, body: dict, asking_k
             # A review task is work someone else built: attributed to the run's planner agent,
             # branch = the task's ref, so `claim_review` hands it to the reviewer child.
             item.built_by = agent.id
+            fleet_svc.record_item_author_keys(db, item)
             item.branch = t["ref"].strip()
             item.github_url = t["pr"].strip()
         db.flush()
