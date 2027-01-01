@@ -1641,6 +1641,53 @@ def require_spec_review_key_call(db: Session, key: ApiKey, tool: str, args: dict
                     f"({key.spec_review_slug})")
 
 
+# ── Negotiation keys (GRPH-3670, P174 "Two agents agree the contract") ─────────────────
+#
+# A key bound to ONE negotiation and ONE side. It reads like a normal read key of its own
+# project — and, in the other project, only what the link's action list allows, through the
+# same check every other call goes through (it is pinned to nothing here) — and its one write
+# is `take_turn` for its own side. Every other tool, one added to the manifest later included,
+# is refused by name. It is never granted `gate` or a fleet role. Once its turn is stored, the
+# negotiation stops or 20 minutes pass it authenticates no one (`apikey.negotiation_key_alive`).
+
+NEGOTIATION_KEY_RULE = "keys.negotiation_limited"
+
+#: Reads. In the other project the link's action list decides, as for any key.
+NEGOTIATION_KEY_READS = frozenset({
+    "get_negotiation", "get_item_details", "related_work", "search_items", "get_backlog",
+    "get_prd", "get_contract"})
+#: The one write: its own side's turn.
+NEGOTIATION_KEY_ACTS = frozenset({"take_turn"})
+NEGOTIATION_KEY_TOOLS = NEGOTIATION_KEY_READS | NEGOTIATION_KEY_ACTS
+#: The two tools only this key is shown.
+NEGOTIATION_ONLY_TOOLS = frozenset({"get_negotiation", "take_turn"})
+
+
+def _negotiation_refused(key: ApiKey, why: str, hint: str | None = None) -> NoReturn:
+    raise Refused(403, f"api key {key.name!r} can only take its own side's turn; {why}",
+                  rule_id=NEGOTIATION_KEY_RULE,
+                  hint=hint or "this key reads, get_negotiation shows the turn and "
+                               "take_turn is its only write")
+
+
+def require_negotiation_key_call(db: Session, key: ApiKey, tool: str, args: dict) -> None:
+    """Refuse any MCP call a negotiation key may not make. An ordinary key returns at once;
+    so does one of these tools called by an ordinary key, which the handler refuses."""
+    if not key.negotiation_id:
+        return
+    if tool not in NEGOTIATION_KEY_TOOLS:
+        _negotiation_refused(key, f"{tool} is not a call this key makes")
+    named = args.get("negotiation_id")
+    if named not in (None, "", key.negotiation_id):
+        _negotiation_refused(key, "it reaches its own negotiation only")
+    side = args.get("side")
+    if side not in (None, "", key.negotiation_side):
+        _negotiation_refused(key, f"it speaks for the {key.negotiation_side} side only")
+    agent = args.get("agent_id")
+    if agent not in (None, ""):
+        _negotiation_refused(key, "it registers no agent; leave agent_id out")
+
+
 # ── Arbiter keys (GRPH-3109, P153 "The arbiter's key") ─────────────────────────────────
 #
 # Each arbiter child holds a key limited to ONE question (a decision wait). The key is an
