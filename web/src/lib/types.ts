@@ -1669,6 +1669,8 @@ export interface ArbiterNotComing {
   state: "not_set_up" | "not_checking_in" | "paused";
   text: string;
   resume_at: string | null;
+  /** The newest check-in of any machine; set only when `not_checking_in`. */
+  last_checked_at?: string | null;
 }
 
 export type ArbiterWatcherState = "not_set_up" | "running" | "not_checking_in" | "paused";
@@ -1719,7 +1721,13 @@ export interface ArbiterStatus {
   state: ArbiterWatcherState;
   projects: ArbiterProjectRow[];
   machines: ArbiterMachine[] | null;
-  server: (Pick<ArbiterSetting, "on" | "model" | "max_running"> & { agreement: ArbiterAgreement; resume_at: string | null }) | null;
+  server: (Pick<ArbiterSetting, "on" | "model" | "max_running"> & {
+    agreement: ArbiterAgreement;
+    resume_at: string | null;
+    /** Questions an arbiter is on now (an expired start is not counted), and those still waiting. */
+    looking_into: number;
+    waiting: number;
+  }) | null;
   last_failure: { what: string; do: string } | null;
 }
 
