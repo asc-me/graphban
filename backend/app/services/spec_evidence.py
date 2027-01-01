@@ -321,6 +321,7 @@ NO_MAP = "no_map"
 MAP_STALE = "map_stale"
 INCOMPLETE = "incomplete"
 MATCH_STATUSES = (MEASURED, NO_MAP, MAP_STALE, INCOMPLETE)
+_AGE_UNKNOWN = "map_age_unknown"   # internal: reads as MAP_STALE, with its own reason
 _APP_PREFIXES = ("app:", "infra:", "ext:", "unresolved:")
 
 
@@ -333,6 +334,8 @@ def _app_map(db: Session, project_id: str) -> tuple[str, dict, dict]:
     fresh = exported.get("freshness") or "unmapped"
     if fresh == "unmapped":
         return NO_MAP, {}, {}
+    if fresh == "freshness_unknown":
+        return _AGE_UNKNOWN, {}, {}
     if fresh != "mapped":
         return MAP_STALE, {}, {}
     nodes = {str(b["id"]): b for b in exported.get("boxes") or []
@@ -409,9 +412,13 @@ def match(db: Session, project_id: str) -> dict:
     ends match, either way round; a protocol difference is shown, not failed."""
     state, nodes, edges = _app_map(db, project_id)
     if state != MEASURED:
-        return {"status": state, "reason": (
-            "the project has no Stack map" if state == NO_MAP
-            else "the Stack map is behind the project's head")}
+        if state == NO_MAP:
+            reason = "the project has no Stack map"
+        elif state == _AGE_UNKNOWN:
+            state, reason = MAP_STALE, "the Stack map's age could not be confirmed"
+        else:
+            reason = "the Stack map is behind the project's head"
+        return {"status": state, "reason": reason}
     diagrams, unreadable = _architecture_diagrams(db, project_id)
     if unreadable:
         return {"status": INCOMPLETE,
@@ -444,7 +451,7 @@ def match(db: Session, project_id: str) -> dict:
     excepted_ids = {resolve_stack_id(w, nodes) for w in undrawn} - {None}
     recorded = sorted(n for n in nodes if not n.startswith("unresolved:"))
     map_unresolved = sorted(n for n in nodes if n.startswith("unresolved:"))
-    matched = sorted(n for n in recorded if n in linked)
+    matched = sorted(n for n in recorded if n in linked and n not in excepted_ids)
     not_drawn = [n for n in recorded if n not in linked and n not in excepted_ids]
     # Connections: by the ids the boxes are linked to.
     drawn_pairs: dict[frozenset, str] = {}
