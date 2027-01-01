@@ -14,6 +14,7 @@ Rules:
 - Removing the link stops an open negotiation and keeps its rows (`stop_for_link`).
 - `rounds` counts stored turns, for the limits a later ticket sets.
 """
+# area: core
 from __future__ import annotations
 
 import uuid

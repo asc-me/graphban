@@ -244,7 +244,6 @@ pieces -> harness | existing
 plan_grant -> code_sync | existing
 platform -> delegation | existing
 platform -> embedder | existing
-project_links -> negotiations | removing a link stops its open negotiation
 platform -> failover | existing
 platform -> machines | existing
 platform -> setup | existing
