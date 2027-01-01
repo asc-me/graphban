@@ -105,6 +105,28 @@ def required_servers(binary: Path) -> set[str]:
     return servers
 
 
+def operator_providers() -> dict:
+    """`provider` from the file the operator's own `OPENCODE_CONFIG` names, or {}.
+
+    The child's `OPENCODE_CONFIG` is the seat file, so a provider defined only in the
+    operator's file would be gone. It is copied into the seat file. A file that cannot be
+    read as a JSON object refuses, naming the variable; the message never quotes it.
+    """
+    named = os.environ.get("OPENCODE_CONFIG", "").strip()
+    if not named:
+        return {}
+    try:
+        config = json.loads(Path(named).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        config = None
+    if not isinstance(config, dict):
+        raise AdapterUnavailable(
+            "adapter 'opencode': OPENCODE_CONFIG names a file that cannot be read as a plain "
+            "JSON object, so its providers cannot be kept for the child. Fix or unset it.")
+    providers = config.get("provider")
+    return providers if isinstance(providers, dict) else {}
+
+
 def project_instructions(tree: Path) -> list[str]:
     """The project's own agent guide, `AGENTS.md` before `CLAUDE.md` as OpenCode picks it."""
     for name in ("AGENTS.md", "CLAUDE.md"):
@@ -148,21 +170,40 @@ class OpenCode(Adapter):
 
     def known_models(self, binary: Path) -> frozenset[str] | None:
         """`opencode models`: one `provider/model` per line, for the providers signed in here."""
-        from . import _run_version
-
-        lines = _run_version(binary, ("models", "--standalone")).splitlines()
+        # Listing models loads the config, and loading it can start MCP servers. Run it
+        # with the same servers off, and the same providers, a child gets.
+        config = self.seat_config(None, required_servers(binary))
+        config["provider"] = operator_providers()
+        inline = inline_without_mcp(os.environ.get(INLINE, ""))
+        fd, name = tempfile.mkstemp(prefix="gbfleet-opencode-models-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(config, handle)
+            env = {**os.environ, "OPENCODE_CONFIG": name, "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+            env.pop(INLINE, None)
+            if inline:
+                env[INLINE] = inline
+            try:
+                proc = subprocess.run([str(binary), "models", "--standalone"], env=env,
+                                      capture_output=True, text=True, timeout=CONFIG_TIMEOUT,
+                                      check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise AdapterUnavailable(f"{binary}: could not run models: {exc}") from exc
+        finally:
+            Path(name).unlink(missing_ok=True)
+        lines = (proc.stdout or proc.stderr or "").strip().splitlines()
         return frozenset(x.strip() for x in lines if "/" in x and " " not in x.strip()) or None
 
     def check_catalog(self, binary: Path, model: str, tuning: Tuning | None = None) -> str:
         required_servers(binary)
         return super().check_catalog(binary, model, tuning)
 
-    def seat_config(self, seat: Seat, inherited: set[str] | None = None) -> dict:
+    def seat_config(self, seat: Seat | None, inherited: set[str] | None = None) -> dict:
         servers: dict[str, dict] = {}
         for name in sorted(inherited or ()):
             # The type and command are placeholders the schema wants; it is never started.
             servers[name] = {"type": "local", "command": ["true"], "disabled": True}
-        for name, spec in seat.mcp_config()["mcpServers"].items():
+        for name, spec in (seat.mcp_config()["mcpServers"].items() if seat else ()):
             if "url" in spec:
                 servers[name] = {"type": "remote", "url": spec["url"], "oauth": False,
                                  "headers": dict(spec.get("headers") or {})}
@@ -216,12 +257,15 @@ class OpenCode(Adapter):
         # Both can refuse, so both run before the seat file exists.
         inherited = required_servers(binary)
         inline = inline_without_mcp(os.environ.get(INLINE, ""))
+        providers = operator_providers()
         seat_file = self.seat_path(tree.path)
         env = {"OPENCODE_CONFIG": str(seat_file), "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
         if inline:
             env[INLINE] = inline
         config = self.seat_config(seat, inherited)
         config["instructions"] = project_instructions(tree.path)
+        if providers:
+            config["provider"] = providers
         return Launch(
             adapter=self.name,
             model=model,

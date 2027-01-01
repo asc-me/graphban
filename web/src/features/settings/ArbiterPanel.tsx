@@ -10,8 +10,9 @@ import { copyText } from "@/lib/clipboard";
 import { errorDetail } from "@/lib/errors";
 import {
   keys, useArbiterKeys, useArbiterSetting, useArbiterStatus, useChangeArbiterSetting, useMakeArbiterKey,
-  useRevokeArbiterKey, useSetArbiterMode,
+  useProjects, useRevokeArbiterKey, useSetArbiterMode,
 } from "@/lib/queries";
+import { rememberProjectTag } from "@/lib/routes";
 import type { ArbiterMachine, ArbiterMode, ArbiterProjectRow, ArbiterStatus } from "@/lib/types";
 
 const timeOf = (iso: string | null | undefined) =>
@@ -285,6 +286,10 @@ function ProjectRow({ p, admin, serverOn }: { p: ArbiterProjectRow; admin: boole
   const applied = mode === "follow" ? serverOn : mode === "on";
   const a = p.agreement;
   const answered = a.accepted + a.answered_differently;
+  // The preamble page shows the selected project, so following the link selects this row's
+  // first. No tag, no link: it would open another project's preamble.
+  const tag = useProjects().data?.find((x) => x.id === p.id)?.tag;
+  const select = () => { if (tag) rememberProjectTag(tag); };
   return (
     <li data-testid="arbiter-project" className="rounded-md border border-line px-3 py-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -313,8 +318,13 @@ function ProjectRow({ p, admin, serverOn }: { p: ArbiterProjectRow; admin: boole
       {set.isError && <p role="alert" className="text-small text-red-500">{errorDetail(set.error, "Could not save")}</p>}
       {p.on && !p.has_preamble && (
         <p className="mt-1 text-small text-amber-500" data-testid="arbiter-no-preamble">
-          No purpose written down, so its recommendations have less to go on.{" "}
-          <Link className="underline" to="/specs">Add one</Link>
+          No purpose written down, so its recommendations have less to go on.
+          {tag && (
+            <>
+              {" "}
+              <Link className="underline" to="/prds/preamble" onClick={select} onAuxClick={select}>Add one</Link>
+            </>
+          )}
         </p>
       )}
       {admin && p.own_watcher && (
