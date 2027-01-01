@@ -1475,19 +1475,25 @@ export const api = {
       body: JSON.stringify({ action_id: actionId }),
     }),
   /** Blocker actions (GRPH-1137). `undoBlocker` reverses the newest one on the item. */
+  /** `questionVersion` is the version this page showed; the server refuses an answer to an edited question. */
   /** `saysSame` answers "do you say the same as the recommendation?" on a question to be answered first. */
-  answerBlocker: (itemId: string, option: string, saysSame?: boolean) =>
+  answerBlocker: (itemId: string, option: string, questionVersion?: string, saysSame?: boolean) =>
     request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
       method: "POST",
-      body: JSON.stringify({ option, ...(saysSame === undefined ? {} : { says_same: saysSame }) }),
+      body: JSON.stringify({
+        option, question_version: questionVersion,
+        ...(saysSame === undefined ? {} : { says_same: saysSame }),
+      }),
     }),
-  answerBlockerText: (itemId: string, text: string, saysSame?: boolean) =>
+  answerBlockerText: (itemId: string, text: string, questionVersion?: string, saysSame?: boolean) =>
     request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
       method: "POST",
-      body: JSON.stringify({ text, ...(saysSame === undefined ? {} : { says_same: saysSame }) }),
+      body: JSON.stringify({
+        text, question_version: questionVersion,
+        ...(saysSame === undefined ? {} : { says_same: saysSame }),
+      }),
     }),
-  /** Accept an arbiter's recommendation as the person's own answer (GRPH-3111). `questionVersion`
-   *  is the version this page showed; the server checks it when Accept is pressed. */
+  /** Accept an arbiter's recommendation as the person's own answer (GRPH-3111). */
   acceptRuling: (itemId: string, rulingId: number, questionVersion: string | undefined) =>
     request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
       method: "POST",

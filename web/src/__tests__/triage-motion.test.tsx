@@ -192,7 +192,7 @@ describe("answering", () => {
     m.answerBlocker.mockReturnValue(new Promise((r) => { done = r; }));
     renderView();
     fireEvent.click(await screen.findByRole("button", { name: /SQLite/ }));
-    expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "SQLite");
+    expect(m.answerBlocker).toHaveBeenCalledWith("GRPH-920", "SQLite", "v1");
     expect(rowBots()[0]).toHaveAttribute("data-move", "run");
     expect(bot(screen.getByTestId("context-fields"))).toHaveClass("triage-run");
     expect(rowBots()[1]).not.toHaveAttribute("data-move");
