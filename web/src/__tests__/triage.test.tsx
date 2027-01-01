@@ -110,6 +110,7 @@ const m = vi.hoisted(() => ({
   me: vi.fn(async () => ({ id: "u1", name: "Alex Smith", handle: "alex", email: "", avatar: "", initials: "AS" })),
   arbiter: vi.fn(),
   setArbiter: vi.fn(),
+  setArbiterMode: vi.fn(),
   setArbiterStandards: vi.fn(),
   rulingsSummary: vi.fn(),
 }));
@@ -162,17 +163,17 @@ const arbiterState = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("Arbiter switch (GRPH-3110)", () => {
-  it("is off by default and an owner or admin turns it on", async () => {
-    m.arbiter.mockResolvedValue(arbiterState());
-    m.setArbiter.mockResolvedValue(arbiterState({ on: true }));
+  it("is off by default and an owner or admin sets it: Follow server, On or Off", async () => {
+    m.arbiter.mockResolvedValue(arbiterState({ mode: "follow" }));
+    m.setArbiterMode.mockResolvedValue(arbiterState({ on: true, mode: "on" }));
     renderTriage();
-    const sw = await screen.findByRole("switch", { name: /Arbiter recommends answers/ });
-    expect(sw).toHaveAttribute("aria-checked", "false");
-    expect(sw).toHaveTextContent("Arbiter: off");
-    await userEvent.click(sw);
-    await waitFor(() => expect(m.setArbiter).toHaveBeenCalledWith("prj_core", true));
-    await waitFor(() => expect(sw).toHaveAttribute("aria-checked", "true"));
-    expect(sw).toHaveTextContent("Arbiter: on");
+    const group = await screen.findByRole("group", { name: /Arbiter recommends answers/ });
+    expect(within(group).getByTestId("arbiter-now")).toHaveTextContent("off");
+    expect(within(group).getByRole("button", { name: "Follow server" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(within(group).getByRole("button", { name: "On" }));
+    await waitFor(() => expect(m.setArbiterMode).toHaveBeenCalledWith("prj_core", "on"));
+    await waitFor(() => expect(within(group).getByRole("button", { name: "On" })).toHaveAttribute("aria-pressed", "true"));
+    expect(within(group).getByTestId("arbiter-now")).toHaveTextContent("on");
   });
 
   it("is not shown to a member who cannot change it", async () => {
@@ -185,9 +186,10 @@ describe("Arbiter switch (GRPH-3110)", () => {
 
   it("says why when the server refuses the change", async () => {
     m.arbiter.mockResolvedValue(arbiterState());
-    m.setArbiter.mockRejectedValue(new Error("turning the arbiter on or off requires the project owner or an admin"));
+    m.setArbiterMode.mockRejectedValue(new Error("turning the arbiter on or off requires the project owner or an admin"));
     renderTriage();
-    await userEvent.click(await screen.findByRole("switch", { name: /Arbiter recommends answers/ }));
+    const group = await screen.findByRole("group", { name: /Arbiter recommends answers/ });
+    await userEvent.click(within(group).getByRole("button", { name: "On" }));
     expect(await screen.findByText(/requires the project owner or an admin/)).toBeInTheDocument();
   });
 });
@@ -211,7 +213,7 @@ describe("Look up industry standards switch (GRPH-3200)", () => {
     await userEvent.click(sw);
     await waitFor(() => expect(m.setArbiterStandards).toHaveBeenCalledWith("prj_core", true));
     await waitFor(() => expect(sw).toHaveAttribute("aria-checked", "true"));
-    expect(m.setArbiter).not.toHaveBeenCalled();
+    expect(m.setArbiterMode).not.toHaveBeenCalled();
   });
 
   it("is not shown to a member who cannot change it, and says why a change is refused", async () => {
@@ -1275,6 +1277,36 @@ describe("Triage project-link request row (GRPH-3496)", () => {
       question_state: "response_needed", decision: {
       question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
       rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null, ...extra } }) as TriageFeedRow;
+
+  describe("the arbiter's box on a question with no recommendation yet (GRPH-3435)", () => {
+    const waiting = () => withRuling({ rulings: [] });
+    it("says no recommendation is coming, and why, when no machine is set up", async () => {
+      m.arbiter.mockResolvedValue(arbiterState({ on: true }));
+      m.projectTriage.mockResolvedValue({
+        ...feed([waiting()]),
+        arbiter_not_coming: { state: "not_set_up", text: "x", resume_at: null },
+      });
+      renderTriage();
+      const box = await screen.findByTestId("arbiter-wait");
+      expect(box).toHaveTextContent("No recommendation is coming yet");
+      expect(box).toHaveTextContent("The arbiter isn't set up on a machine.");
+      expect(box).toHaveTextContent("You can answer now.");
+    });
+    it("says it is looking into it when a recommendation is coming", async () => {
+      m.arbiter.mockResolvedValue(arbiterState({ on: true }));
+      m.projectTriage.mockResolvedValue(feed([waiting()]));
+      renderTriage();
+      const box = await screen.findByTestId("arbiter-wait");
+      expect(box).toHaveTextContent("The arbiter is looking into this");
+      expect(box).toHaveTextContent("You can answer now without waiting.");
+    });
+    it("says the arbiter is off for this project", async () => {
+      m.arbiter.mockResolvedValue(arbiterState({ on: false }));
+      m.projectTriage.mockResolvedValue(feed([waiting()]));
+      renderTriage();
+      expect(await screen.findByTestId("arbiter-wait")).toHaveTextContent("The arbiter is off for this project");
+    });
+  });
 
   it("shows the recommendation, why, what would change it, each source, and that an agent made it", async () => {
     m.projectTriage.mockResolvedValue(feed([withRuling()]));

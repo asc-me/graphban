@@ -7,7 +7,7 @@ import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
-import type { TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageRuling } from "@/lib/types";
+import type { ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageRuling } from "@/lib/types";
 
 import { DrainNote } from "./DrainNote";
 import { TriageBot, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
@@ -313,8 +313,14 @@ export function TriageDetail({
   onOpenRow,
   leaving,
   onPlaying,
+  arbiterNotComing,
+  arbiterOff,
 }: {
   row: TriageFeedRow;
+  /** GRPH-3433: why no recommendation is coming, from the feed; null when one is or the arbiter is off. */
+  arbiterNotComing?: ArbiterNotComing | null;
+  /** The arbiter is off for this project; undefined until that is known. */
+  arbiterOff?: boolean;
   actions: TriageAction[];
   onAction: (a: TriageAction) => void;
   onAnswerText?: (text: string) => void;
@@ -433,6 +439,9 @@ export function TriageDetail({
           )}
           <AskerCard row={row} askerAction={askerAction} onAction={onAction} collapseAgree={combinedAgree}
             holdHeight={watched} leaving={leaving} />
+          {!row.decision.rulings?.length && !row.decision.arbiter_left_to_person && !row.decision.arbiter_working && arbiterOff !== undefined && (
+            <ArbiterWaitBox notComing={arbiterNotComing ?? null} off={arbiterOff} />
+          )}
           <Recommendation decision={row.decision} acceptAction={playing ? undefined : acceptAction} onAction={onAction}
             agreedWith={combinedAgree ? row.decision.asker_recommendation : undefined}
             holdHeight={watched} typed={playing ? played.shown : undefined} leaving={leaving}
@@ -707,6 +716,35 @@ function AskerCard({ row, askerAction, onAction, collapseAgree, holdHeight, leav
         </button>
       )}
       </div>
+    </div>
+  );
+}
+
+const timeAt = (iso: string | null | undefined) =>
+  iso ? new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+
+/** What the arbiter's box says on a question still waiting for a recommendation (GRPH-3435). */
+export function ArbiterWaitBox({ notComing, off }: { notComing: ArbiterNotComing | null; off: boolean }) {
+  let title: string, text: string;
+  if (off) {
+    title = "The arbiter is off for this project"; text = "You can answer now.";
+  } else if (notComing) {
+    title = "No recommendation is coming yet";
+    const reason = notComing.state === "not_set_up" ? "The arbiter isn't set up on a machine."
+      : notComing.state === "paused"
+        ? `The arbiter is out of quota${notComing.resume_at ? ` until ${timeAt(notComing.resume_at)}` : ""}.`
+        : "The arbiter hasn't checked in lately.";
+    text = `${reason} You can answer now.`;
+  } else {
+    title = "The arbiter is looking into this"; text = "You can answer now without waiting.";
+  }
+  const looking = !off && !notComing;
+  return (
+    <div data-testid="arbiter-wait" data-kind={off ? "off" : notComing ? "none-coming" : "looking"} aria-live="polite"
+      className="mt-3 rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5">
+      <div className="font-mono text-micro uppercase tracking-[0.07em] text-purple">{title}</div>
+      <p className="mt-1 text-small text-fg-2">{text}</p>
+      {looking && <div aria-hidden data-testid="arbiter-wait-line" className="triage-shimmer mt-2 h-1 w-40 rounded bg-purple/40" />}
     </div>
   );
 }
