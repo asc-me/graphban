@@ -520,6 +520,28 @@ def test_sendback_main_merged_between_commits_stays_out_of_both_diffs(tmp_path):
         assert "only_main.py" not in git(r, "diff", "--name-only", t["base_sha"], t["ref"])
 
 
+def test_sendback_main_merged_between_commits_does_not_use_trunk_tests(tmp_path):
+    """Trunk tests that arrived with a merge must not make a green-at-parent pair look red-then-green."""
+    from gbfleet.bench import review as R
+
+    r = tmp_path / "mm-tests"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    _commit(r, {"README": "x"}, "base")
+    git(r, "checkout", "-q", "-b", "work")
+    bad = _commit(r, {"mod.py": "def ok():\n    return True\n"}, "add mod")
+    git(r, "checkout", "-q", "main")
+    _commit(r, {"feat.py": "def feat():\n    return 1\n",
+                "tests/test_feat.py": "import feat\n\n\ndef test_feat():\n    assert feat.feat() == 1\n"},
+            "main adds feat")
+    git(r, "checkout", "-q", "work")
+    git(r, "merge", "-q", "--no-edit", "main")
+    fixed = _commit(r, {"tests/test_mod.py": "import mod\n\n\ndef test_it():\n    assert mod.ok()\n"},
+                    "add a test that was already green")
+    tasks, dropped = R.harvest_sendbacks(r, [{"sent_back": bad, "signed_off": fixed}], commands=CMDS)
+    assert tasks == [] and dropped[0].reason == "green_at_parent"
+
+
 def test_sendback_on_trunk_is_dropped_as_base_not_found(tmp_path):
     R, r, base, bad, fixed, untested, green = _sendback_repo(tmp_path)
     git(r, "checkout", "-q", "main")

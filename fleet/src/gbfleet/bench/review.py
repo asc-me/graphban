@@ -205,8 +205,12 @@ def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.
             continue
         if not title:
             title = NEUTRAL_TITLE
+        # bad..good includes files a merge of trunk brought in. Keep only tests the
+        # signed-off work itself changed versus its trunk base, so a trunk test that
+        # is red on the sent-back commit cannot stand in for the fix's own check.
         changed = _git(repo, "diff", "--name-only", "--diff-filter=AM", bad, good).stdout.splitlines()
-        test_files = [p for p in changed if harvest_mod.is_test_path(p)]
+        own = set(_git(repo, "diff", "--name-only", bases[good], good).stdout.splitlines())
+        test_files = [p for p in changed if p in own and harvest_mod.is_test_path(p)]
         if not test_files:
             dropped.append(Dropped(bad, "no_tests", title))
             continue

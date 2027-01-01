@@ -117,7 +117,9 @@ everything would look perfect.
 fixed it with a test.
 
 A pair is kept only when the tests the fix changed are red on the sent-back commit and green on
-the signed-off one, each run 3 times. A kept pair becomes two review tasks: the sent-back commit
+the signed-off one, each run 3 times. Those tests are the ones the branch's own work changed
+versus its trunk base: a test that arrived unchanged when trunk was merged in is not the fix's
+check. A kept pair becomes two review tasks: the sent-back commit
 expects a `bounce`, the signed-off commit expects a `sign_off`. Tasks are written to
 `.gbfleet/bench-review-tasks.json`; nothing is sent to the server.
 
