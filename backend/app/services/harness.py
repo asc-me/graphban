@@ -1240,7 +1240,7 @@ CELL_KEYS = ("vendor", "model", "binary_version", "capability", "size_band")
 
 #: Bumped when a rollup cell's meaning changes. `_roll_if_stale_on` re-rolls any week
 #: whose stored `roll_version` is behind, so a page cannot mix two definitions of E1.
-ROLL_VERSION = 2
+ROLL_VERSION = 3
 
 
 def week_of(when: datetime) -> str:
@@ -1274,6 +1274,21 @@ def _median(values: list[float]) -> float | None:
     return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
 
 
+def _count_attempt(cell: dict, capability: str, row: AttemptTelemetry) -> None:
+    """Keep the ticket verdict and the E1 result independent in both rollups and samples."""
+    signed_off = row.outcome == "signed_off"
+    cell["finished"] += 1
+    cell["signed_off"] += signed_off
+    if capability == "E1":
+        cell["protocol_passed"] = cell.get("protocol_passed", 0) + e1_passed(
+            row.outcome, row.tool_errors)
+    if row.tokens_in is not None or row.tokens_out is not None:
+        cell["tokens_in"] += row.tokens_in or 0
+        cell["tokens_out"] += row.tokens_out or 0
+        cell["tokens_reported"] += 1
+        cell["signed_off_reported"] += signed_off
+
+
 def roll(db: Session, project_id: str, *, weeks: set[str] | None = None) -> int:
     """Recompute `harness_rollups` from the raw rows. Returns the number of rows written.
 
@@ -1300,20 +1315,10 @@ def roll(db: Session, project_id: str, *, weeks: set[str] | None = None) -> int:
                 "tokens_in": 0, "tokens_out": 0, "tokens_reported": 0, "signed_off_reported": 0,
                 "first_choice": 0, "fallback": 0, "explicit": 0, "unknown": 0, "probe": 0,
                 "turns_used": 0, "turns_reported": 0, "budget_hits": 0})
-            cell["finished"] += 1
-            passed = _cell_passed(key[3], row.outcome, row.tool_errors)
-            cell["signed_off"] += 1 if passed else 0
+            _count_attempt(cell, key[3], row)
             cell["bounced"] += 1 if row.outcome == "bounced" else 0
             if row.claim_to_finish_s is not None:
                 cell["seconds"].append(float(row.claim_to_finish_s))
-            # Tokens are SUMMED over the attempts that reported, with the count of those attempts
-            # beside them. No average is stored, which is what keeps "not reported" from becoming
-            # a zero the moment a week is aggregated.
-            if row.tokens_in is not None or row.tokens_out is not None:
-                cell["tokens_in"] += row.tokens_in or 0
-                cell["tokens_out"] += row.tokens_out or 0
-                cell["tokens_reported"] += 1
-                cell["signed_off_reported"] += 1 if passed else 0
             if row.turns_used is not None:
                 cell["turns_used"] += int(row.turns_used)
                 cell["turns_reported"] += 1
@@ -1334,6 +1339,7 @@ def roll(db: Session, project_id: str, *, weeks: set[str] | None = None) -> int:
             project_id=project_id, week=week, vendor=vendor, model=model,
             binary_version=version, capability=capability, size_band=band,
             finished=cell["finished"], signed_off=cell["signed_off"],
+            protocol_passed=cell.get("protocol_passed"),
             bounced=cell["bounced"],
             median_seconds=(int(_median(cell["seconds"])) if cell["seconds"] else None),
             tokens_in=cell["tokens_in"] or None, tokens_out=cell["tokens_out"] or None,
@@ -1502,15 +1508,20 @@ def _is_budget_hit(exit_meaning: str | None) -> bool:
     return "turn budget spent" in text or "budget exhaust" in text
 
 
-def _side(finished: int, signed_off: int) -> dict:
-    """One sampling side of a cell. Never added to the other side's rate."""
+def _score(finished: int, signed_off: int, protocol_passed: int | None = None) -> dict:
+    numerator = signed_off if protocol_passed is None else protocol_passed
     return {
-        "n": finished,
         "finished": finished,
         "signed_off": signed_off,
-        "rate": round(signed_off / finished, 3) if finished else None,
+        "rate": round(numerator / finished, 3) if finished else None,
+        **({"protocol_passed": protocol_passed} if protocol_passed is not None else {}),
         "below_floor": finished < FLOOR,
     }
+
+
+def _side(finished: int, signed_off: int, protocol_passed: int | None = None) -> dict:
+    """One sampling side of a cell. Never added to the other side's rate."""
+    return {"n": finished, **_score(finished, signed_off, protocol_passed)}
 
 
 def report(db: Session, project_id: str, *, window_days: int | None = None,
@@ -2213,8 +2224,12 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
                                                  {"finished": 0, "signed_off": 0})
             seen["finished"] += row.finished
             seen["signed_off"] += row.signed_off
+            if row.protocol_passed is not None:
+                seen["protocol_passed"] = seen.get("protocol_passed", 0) + row.protocol_passed
         cell["finished"] += row.finished
         cell["signed_off"] += row.signed_off
+        if row.protocol_passed is not None:
+            cell["protocol_passed"] = cell.get("protocol_passed", 0) + row.protocol_passed
         cell["bounced"] += row.bounced
         cell["tokens_in"] += row.tokens_in or 0
         cell["tokens_out"] += row.tokens_out or 0
@@ -2225,12 +2240,10 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
         if row.median_seconds is not None:
             cell["medians"].append(float(row.median_seconds))
         cell["series"].append({
-            "week": row.week, "finished": row.finished, "signed_off": row.signed_off,
-            "rate": round(row.signed_off / row.finished, 3) if row.finished else None,
+            "week": row.week, **_score(row.finished, row.signed_off, row.protocol_passed),
             # Every point carries its own floor verdict. A thin week is drawn grey and left
             # unconnected rather than dropped, because dropping it would let a reader join two
             # solid points across a gap that was never measured.
-            "below_floor": row.finished < FLOOR,
             "median_seconds": row.median_seconds,
         })
 
@@ -2260,11 +2273,8 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
             continue
         leaf = {
             "key": dict(zip(CELL_KEYS, key)),
-            "finished": cell["finished"],
-            "signed_off": cell["signed_off"],
+            **_score(cell["finished"], cell["signed_off"], cell.get("protocol_passed")),
             "bounced": cell["bounced"],
-            "rate": round(cell["signed_off"] / cell["finished"], 3) if cell["finished"] else None,
-            "below_floor": cell["finished"] < FLOOR,
             "sampling": cell["sampling"],
             "skew": _skew(cell["sampling"]),
             "median_seconds": (int(_median(cell["medians"])) if cell["medians"] else None),
@@ -2389,6 +2399,10 @@ def _as_grid(leaves: list[dict]) -> list[dict]:
             out.append({**cell, "kind": "other", "family": FAMILY_OTHER, "label": "other",
                         "leaves": []})
             continue
+        # E1 overlaps every work leaf. In a mixed E family only E2/E3 contribute
+        # to the work totals. When E1 stands alone, show its actual ticket verdicts.
+        leaves_in_family = members
+        members = [m for m in members if m["key"]["capability"] != "E1"] or members
         finished = sum(m["finished"] for m in members)
         signed_off = sum(m["signed_off"] for m in members)
         bounced = sum(m["bounced"] for m in members)
@@ -2441,7 +2455,7 @@ def _as_grid(leaves: list[dict]) -> list[dict]:
             "by_project": [{"project_id": pid, **counts}
                            for pid, counts in sorted(by_project.items())],
             "leaves": [{**m, "kind": "leaf", "family": family,
-                        "label": m["key"]["capability"]} for m in members],
+                        "label": m["key"]["capability"]} for m in leaves_in_family],
         }
         if any("samples" in m for m in members):
             nat_f = sum((m.get("samples") or {}).get("natural", {}).get("finished", 0)
@@ -2865,13 +2879,13 @@ def _apply_fact(leaf: dict, fact: dict) -> None:
     """Overwrite the pooled totals with the natural side; keep probe beside it, never summed."""
     natural = fact["natural"]
     probe = fact["probe"]
-    leaf["samples"] = {"natural": _side(natural["finished"], natural["signed_off"]),
-                       "probe": _side(probe["finished"], probe["signed_off"])}
     # The number on the cell is the natural rate. Summing the two is criterion 8's sabotage.
-    leaf["finished"] = natural["finished"]
-    leaf["signed_off"] = natural["signed_off"]
-    leaf["rate"] = leaf["samples"]["natural"]["rate"]
-    leaf["below_floor"] = natural["finished"] < FLOOR
+    score = _score(natural["finished"], natural["signed_off"], natural.get("protocol_passed"))
+    leaf.update(score)
+    leaf["samples"] = {
+        "natural": {"n": natural["finished"], **score},
+        "probe": _side(probe["finished"], probe["signed_off"], probe.get("protocol_passed")),
+    }
     leaf["utilization"] = fact["utilization"]
     leaf["build_cost"] = fact["build_cost"]
     leaf["review_cost"] = fact["review_cost"]
@@ -2903,16 +2917,7 @@ def cell_facts(db: Session, project_ids: list[str], cutoff: str) -> dict[tuple, 
                 "turns": [], "budgets": [], "turns_reported": 0,
                 "budget_hits": 0, "exit_reported": 0,
             })
-            bucket = cell[side]
-            bucket["finished"] += 1
-            passed = _cell_passed(key[3], row.outcome, row.tool_errors)
-            if passed:
-                bucket["signed_off"] += 1
-            if row.tokens_in is not None or row.tokens_out is not None:
-                bucket["tokens_in"] += row.tokens_in or 0
-                bucket["tokens_out"] += row.tokens_out or 0
-                bucket["tokens_reported"] += 1
-                bucket["signed_off_reported"] += 1 if passed else 0
+            _count_attempt(cell[side], key[3], row)
             if side == "natural":
                 if row.turns_used is not None:
                     cell["turns"].append(float(row.turns_used))

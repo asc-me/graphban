@@ -4343,6 +4343,8 @@ class HarnessRollup(Base):
 
     finished: Mapped[int] = mapped_column(Integer, default=0)
     signed_off: Mapped[int] = mapped_column(Integer, default=0)
+    #: E1 alone scores protocol compliance independently of the ticket verdict.
+    protocol_passed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     bounced: Mapped[int] = mapped_column(Integer, default=0)
     median_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_in: Mapped[int | None] = mapped_column(Integer, nullable=True)

@@ -1221,10 +1221,10 @@ def _cell_out(vendor: str, model: str, capability: str, layer: str, cell: dict) 
                 "reason": f"not comparable: {reported} of {finished} attempts reported tokens"}
     out = {
         "vendor": vendor, "model": model, "capability": capability, "layer": layer,
-        "quality": {"value": round(cell["signed_off"] / finished, 3) if finished else 0.0,
+        "quality": {"value": round(cell["passed"] / finished, 3) if finished else 0.0,
                     "n": finished},
         "latency": latency,
-        "bands": {name: {"value": round(v["signed_off"] / v["n"], 3), "n": v["n"]}
+        "bands": {name: {"value": round(v["passed"] / v["n"], 3), "n": v["n"]}
                   for name, v in sorted((cell.get("bands") or {}).items())},
         "cost": cost,
     }
@@ -1237,13 +1237,13 @@ def _cell_out(vendor: str, model: str, capability: str, layer: str, cell: dict) 
     return out
 
 
-def _add_attempt(cell: dict, *, signed_off: bool, band: str, duration: float | None,
+def _add_attempt(cell: dict, *, passed: bool, signed_off: bool, band: str, duration: float | None,
                  tokens_in: int | None, tokens_out: int | None) -> None:
     cell["finished"] += 1
-    cell["signed_off"] += 1 if signed_off else 0
-    b = cell["bands"].setdefault(band, {"n": 0, "signed_off": 0})
+    cell["passed"] += int(passed)
+    b = cell["bands"].setdefault(band, {"n": 0, "passed": 0})
     b["n"] += 1
-    b["signed_off"] += 1 if signed_off else 0
+    b["passed"] += int(passed)
     if duration is not None:
         cell["durations"].append(duration)
     if tokens_in is not None or tokens_out is not None:
@@ -1255,7 +1255,7 @@ def _add_attempt(cell: dict, *, signed_off: bool, band: str, duration: float | N
 
 
 def _empty_cell() -> dict:
-    return {"finished": 0, "signed_off": 0, "durations": [], "bands": {},
+    return {"finished": 0, "passed": 0, "durations": [], "bands": {},
             "tokens_in": 0, "tokens_out": 0, "tokens_reported": 0, "signed_off_reported": 0}
 
 
@@ -1439,14 +1439,12 @@ def _measured_uncached(db: Session, project_id: str | None, *,
             versions.setdefault((vendor, model), [])
             if version not in versions[(vendor, model)]:
                 versions[(vendor, model)].append(version)
-        signed = row.outcome == "signed_off"
         for cap in harness_svc.with_e1(cap_list):
             key = (vendor, model, version, cap)
             cell = cells.setdefault(key, _empty_cell())
-            ok = (harness_svc.e1_passed(row.outcome, tel.tool_errors if tel is not None else None)
-                  if cap == "E1" else signed)
-            _add_attempt(cell, signed_off=ok, band=band, duration=duration,
-                         tokens_in=tin, tokens_out=tout)
+            passed = harness_svc._cell_passed(cap, row.outcome, tel.tool_errors if tel else None)
+            _add_attempt(cell, passed=passed, signed_off=row.outcome == "signed_off",
+                         band=band, duration=duration, tokens_in=tin, tokens_out=tout)
             if version:
                 cell["binary_version"] = version
     for tel in _piece_attempts(db, project_id, cutoff):
@@ -1454,8 +1452,8 @@ def _measured_uncached(db: Session, project_id: str | None, *,
             _add_attempt(
                 cells.setdefault((tel.vendor or UNDECLARED, tel.model or "", "", cap),
                                  _empty_cell()),
-                signed_off=(harness_svc.e1_passed(tel.outcome, tel.tool_errors) if cap == "E1"
-                            else tel.outcome == "signed_off"), band=tel.size_band or "M",
+                passed=harness_svc._cell_passed(cap, tel.outcome, tel.tool_errors),
+                signed_off=tel.outcome == "signed_off", band=tel.size_band or "M",
                 duration=tel.claim_to_finish_s, tokens_in=tel.tokens_in,
                 tokens_out=tel.tokens_out)
     out = [_cell_out(v, m, c, "project", cell)
@@ -1479,15 +1477,18 @@ def _measured_uncached(db: Session, project_id: str | None, *,
                     key = (roll.vendor, roll.model, roll.capability)
                     cell = org_cells.setdefault(key, _empty_cell())
                     natural = roll.finished - (getattr(roll, "probe", 0) or 0)
+                    passed = roll.protocol_passed if roll.capability == "E1" else roll.signed_off
+                    if passed is None:
+                        continue
                     cell["finished"] += max(natural, 0)
-                    cell["signed_off"] += min(roll.signed_off, max(natural, 0))
+                    cell["passed"] += min(passed, max(natural, 0))
                     cell["tokens_in"] += roll.tokens_in or 0
                     cell["tokens_out"] += roll.tokens_out or 0
                     cell["tokens_reported"] += roll.tokens_reported
                     cell["signed_off_reported"] += roll.signed_off_reported or 0
-                    b = cell["bands"].setdefault(roll.size_band, {"n": 0, "signed_off": 0})
+                    b = cell["bands"].setdefault(roll.size_band, {"n": 0, "passed": 0})
                     b["n"] += max(natural, 0)
-                    b["signed_off"] += min(roll.signed_off, max(natural, 0))
+                    b["passed"] += min(passed, max(natural, 0))
                     if roll.median_seconds is not None:
                         cell["durations"].extend([float(roll.median_seconds)] * max(roll.finished, 1))
                 out.extend(_cell_out(v, m, c, "org", cell)
@@ -1499,10 +1500,10 @@ def _measured_uncached(db: Session, project_id: str | None, *,
         key = (roll.vendor, roll.model, roll.capability)
         cell = plat_cells.setdefault(key, _empty_cell())
         cell["finished"] += roll.finished
-        cell["signed_off"] += roll.signed_off
-        b = cell["bands"].setdefault(roll.size_band, {"n": 0, "signed_off": 0})
+        cell["passed"] += roll.signed_off
+        b = cell["bands"].setdefault(roll.size_band, {"n": 0, "passed": 0})
         b["n"] += roll.finished
-        b["signed_off"] += roll.signed_off
+        b["passed"] += roll.signed_off
     out.extend(_cell_out(v, m, c, "platform", cell)
                for (v, m, c), cell in sorted(plat_cells.items()) if cell["finished"])
 
@@ -1514,7 +1515,7 @@ def _measured_uncached(db: Session, project_id: str | None, *,
             n = _n_from_band(prior.n_band)
             cell = _empty_cell()
             cell["finished"] = n
-            cell["signed_off"] = int(round((prior.rate or 0.0) * n)) if n else 0
+            cell["passed"] = int(round((prior.rate or 0.0) * n)) if n else 0
             item = _cell_out(prior.vendor, prior.model, prior.capability, "platform", cell)
             item["n_band"] = prior.n_band
             item["snapshot_at"] = prior.snapshot_at

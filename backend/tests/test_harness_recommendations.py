@@ -142,16 +142,36 @@ def test_r1_fires_on_an_unverified_row_that_is_good_enough_and_drafts_its_eviden
     planner = _agent(client, key, "planner")
     _ten_good(client, key, db, planner)
     cards = _by_rule(_cards(client, auth, proj), "R1")
-    # E1 is on every finished attempt, so family E also crosses the promote floor.
-    assert {c["key"].rsplit(":", 1)[-1] for c in cards} == {"other/S", "E/S"}, cards
-    card = next(c for c in cards if c["key"].endswith(":other/S"))
+    assert len(cards) == 1
+    card = cards[0]
+    assert card["key"].endswith(":other/S")
     assert card["draft"]["status"] == "verified"
     assert card["draft"]["target"] == "gbagent:qwen3.6"
     assert "10/10" in card["draft"]["evidence_line"] or "10 of 10" in card["detail"]
     assert card["thresholds"] == {"min_finished": 10, "min_rate": 0.8}
-    e1 = next(c for c in cards if c["key"].endswith(":E/S"))
-    assert e1["draft"]["target"] == "gbagent:qwen3.6"
-    assert "10/10" in e1["draft"]["evidence_line"]
+
+
+def test_protocol_passes_on_all_bounced_attempts_cannot_verify_a_matrix_row(
+        client, key, db, proj, auth):
+    planner = _agent(client, key, "planner")
+    _ten_good(client, key, db, planner, wins=0)
+    assert _by_rule(_cards(client, auth, proj), "R1") == []
+    report = client.get(f"/api/harness?project_id={proj}", headers=auth).json()
+    family = next(c for c in report["cells"] if c["key"]["capability"] == "E")
+    assert (family["finished"], family["signed_off"], family["rate"]) == (10, 0, 0.0)
+    e1 = family["leaves"][0]
+    assert (e1["protocol_passed"], e1["signed_off"], e1["rate"]) == (10, 0, 1.0)
+    assert e1["cost"]["comparable"] is False
+
+
+def test_pooled_e_evidence_only_counts_work_signoffs(client, key, db, proj, auth):
+    planner = _agent(client, key, "planner")
+    _ten_good(client, key, db, planner, wins=8, touchpoints=["docs/guide.md"])
+    _ten_good(client, key, db, planner, lane="frontend", wins=0)
+    cards = _by_rule(_cards(client, auth, proj), "R1")
+    assert len(cards) == 1
+    assert cards[0]["key"].endswith(":E/S")
+    assert cards[0]["draft"]["evidence_line"] == "verified: 8/10 signed off in E/S"
 
 
 def test_r1_does_not_fire_at_nine_finished_or_at_a_rate_just_under(client, key, db, proj, auth):
@@ -164,8 +184,7 @@ def test_r1_does_not_fire_at_nine_finished_or_at_a_rate_just_under(client, key, 
     # 10 attempts, 7 signed off = 0.7, under 0.8.
     _ten_good(client, key, db, planner2, n=10, wins=7, lane="frontend",
               touchpoints=["web/src/features/a.tsx"])
-    assert [c for c in _by_rule(_cards(client, auth, proj), "R1")
-            if c["cells"][0]["cell"]["capability"] == "B"] == []
+    assert _by_rule(_cards(client, auth, proj), "R1") == []
 
 
 def test_r1_does_not_fire_on_bands_that_only_pass_when_pooled(client, key, db, proj, auth):
@@ -218,8 +237,8 @@ def test_r1_can_fire_on_a_harness_that_is_only_ever_spawned_explicitly(
                  resolution=named)
 
     cards = _by_rule(_cards(client, auth, proj), "R1")
-    assert {c["key"].rsplit(":", 1)[-1] for c in cards} == {"other/S", "E/S"}, cards
-    card = next(c for c in cards if c["key"].endswith(":other/S"))
+    assert len(cards) == 1
+    card = cards[0]
     assert card["draft"]["target"] == "qwen-code:"
     # And its replay says the honest thing: one candidate, so nothing to re-rank.
     assert card["replay"]["changed"] == 0

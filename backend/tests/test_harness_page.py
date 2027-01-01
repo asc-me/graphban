@@ -141,7 +141,8 @@ def test_a_week_of_attempts_rolls_to_one_row_per_cell_and_rerolling_is_idempoten
     assert set(rows) == {"other", "E1"}
     assert (rows["other"].finished, rows["other"].signed_off, rows["other"].bounced) == (3, 2, 1)
     # E1 scores protocol, not the ticket: the bounce still reached a verdict.
-    assert (rows["E1"].finished, rows["E1"].signed_off, rows["E1"].bounced) == (3, 3, 1)
+    assert (rows["E1"].finished, rows["E1"].signed_off, rows["E1"].bounced) == (3, 2, 1)
+    assert rows["E1"].protocol_passed == 3
     assert rows["other"].median_seconds is not None
 
     assert hsvc.roll(db, proj) == 2
@@ -150,7 +151,8 @@ def test_a_week_of_attempts_rolls_to_one_row_per_cell_and_rerolling_is_idempoten
     again = {r.capability: r for r in db.scalars(select(HarnessRollup)).all()}
     assert set(again) == {"other", "E1"}
     assert (again["other"].finished, again["other"].signed_off, again["other"].bounced) == (3, 2, 1)
-    assert (again["E1"].finished, again["E1"].signed_off, again["E1"].bounced) == (3, 3, 1)
+    assert (again["E1"].finished, again["E1"].signed_off, again["E1"].bounced) == (3, 2, 1)
+    assert again["E1"].protocol_passed == 3
 
 
 def test_two_cells_in_one_week_roll_to_two_rows(client, key, db, proj):

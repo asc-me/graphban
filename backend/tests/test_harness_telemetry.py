@@ -745,11 +745,15 @@ def test_ten_attempts_two_released_read_E1_n10_at_80_percent(client, key, db, pr
     db.commit()
     rolled = db.scalar(select(HarnessRollup).where(HarnessRollup.capability == "E1"))
     assert rolled is not None
-    assert rolled.finished == 10 and rolled.signed_off == 8
+    assert (rolled.finished, rolled.protocol_passed, rolled.signed_off) == (10, 8, 5)
 
     report = hsvc.report(db, proj)
     e1_leaf = _e1_report_leaf(report)
     assert e1_leaf["finished"] == 10 and e1_leaf["rate"] == 0.8
+    assert e1_leaf["protocol_passed"] == 8 and e1_leaf["signed_off"] == 5
+    assert e1_leaf["series"][0]["rate"] == 0.8
+    family = next(c for c in report["cells"] if c["key"]["capability"] == "E")
+    assert (family["finished"], family["signed_off"], family["rate"]) == (10, 5, 0.5)
 
     other = [c for c in dsvc.measured(db, proj)
              if c.get("capability") == "other" and c.get("layer") == "project"]
@@ -771,6 +775,7 @@ def test_a_bounced_protocol_pass_and_a_tool_error_fail_E1(client, key, db, proj)
     tel = _telemetry(db, did)
     assert tel is not None and tel.outcome == "bounced"
     tel.tool_errors = 0
+    tel.tokens_in = 100
     db.commit()
     dsvc.forget_measured_cache()
     assert _e1_measured(dsvc.measured(db, proj))["quality"] == {"value": 1.0, "n": 1}
@@ -780,13 +785,20 @@ def test_a_bounced_protocol_pass_and_a_tool_error_fail_E1(client, key, db, proj)
     _sign_off(client, key, item2, child2, label="signed-err")
     tel2 = _telemetry(db, did2)
     tel2.tool_errors = 2
+    tel2.tokens_in = 200
     db.commit()
     dsvc.forget_measured_cache()
-    assert _e1_measured(dsvc.measured(db, proj))["quality"] == {"value": 0.5, "n": 2}
+    measured = _e1_measured(dsvc.measured(db, proj))
+    assert measured["quality"] == {"value": 0.5, "n": 2}
+    assert measured["cost"]["tokens_to_signoff"] == 300
+    leaf = _e1_report_leaf(hsvc.report(db, proj))
+    assert leaf["cost"]["tokens_per_signed_off"] == 300
 
 
-def test_rollups_written_before_E1_rescoring_are_recomputed(client, key, db, proj):
-    """Old E1 cells counted failures only. A fresh rolled_at must not keep that meaning."""
+@pytest.mark.parametrize("version, finished, signed_off, bounced", [(1, 2, 0, 0), (2, 10, 8, 3)])
+def test_rollups_written_before_E1_rescoring_are_recomputed(
+        client, key, db, proj, version, finished, signed_off, bounced):
+    """Version 1 counted failures only. Version 2 stored protocol passes as sign-offs."""
     planner = _agent(client, key, "planner")
     _finish_ten(client, key, db, planner)
     hsvc.roll(db, proj)
@@ -794,11 +806,11 @@ def test_rollups_written_before_E1_rescoring_are_recomputed(client, key, db, pro
 
     e1 = db.scalar(select(HarnessRollup).where(HarnessRollup.capability == "E1"))
     assert e1 is not None
-    # Pre-change meaning: only the two released attempts, none signed off.
-    e1.finished = 2
-    e1.signed_off = 0
-    e1.bounced = 0
-    e1.roll_version = 1
+    e1.finished = finished
+    e1.signed_off = signed_off
+    e1.protocol_passed = None
+    e1.bounced = bounced
+    e1.roll_version = version
     db.commit()
 
     report = hsvc.report(db, proj)
@@ -807,7 +819,7 @@ def test_rollups_written_before_E1_rescoring_are_recomputed(client, key, db, pro
     db.expire_all()
     again = db.scalar(select(HarnessRollup).where(HarnessRollup.capability == "E1"))
     assert again.roll_version == hsvc.ROLL_VERSION
-    assert again.finished == 10 and again.signed_off == 8
+    assert (again.finished, again.protocol_passed, again.signed_off) == (10, 8, 5)
 
 
 # ---- GRPH-3687: real reasons, and the stored categories -----------------------------------

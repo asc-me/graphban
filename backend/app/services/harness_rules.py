@@ -333,6 +333,15 @@ def cards(db: Session, project_id: str | None = None, *, org_id: str | None = No
                                     overlay=True)
         project_ids = [project_id]
         scope_id = project_id
+    # E1 measures the same attempts as the work cells. It cannot supply a second
+    # independent family for R3 or a matrix recommendation of its own.
+    work_cells = []
+    for cell in report["cells"]:
+        leaves = cell.get("leaves") or [cell]
+        work = [leaf for leaf in leaves if leaf["key"]["capability"] != "E1"]
+        if work:
+            work_cells.append({**cell, "leaves": work} if cell.get("leaves") else cell)
+    report = {**report, "cells": work_cells}
     rows = _rows_in_window(db, project_ids, window_days)
     statuses = _status_seen(rows)
     out: list[Card] = []
