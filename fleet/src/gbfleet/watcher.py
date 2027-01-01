@@ -2332,13 +2332,17 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     """
     from . import upstream_sync
 
-    project = project_id or getattr(client, "project_id", "")
-    if not project:
-        return None
     origin = upstream_sync.local_origin(repo)
     if not origin:
         log(f"watcher: no origin under {repo}; no contribution target to report")
         return None
+    project = project_id or client.project_id
+    if not project:
+        # Without --project, use the same key-scoped project as the watcher report.
+        # Both watcher paths can read it from the spend limits without posting a notice.
+        project = client.get_spend_limits().get("project_id")
+        if not project:
+            raise ObservationRefused("spend limits did not name the watcher's project")
     got = client.get_contributions(project, repo=origin)
     rows = got.get("contributions") or []
     if not rows:

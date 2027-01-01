@@ -18,9 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
+import pytest
 
-from gbfleet import upstream_sync, watcher
-from gbfleet.client import Graphban
+from gbfleet import cli, upstream_sync, watcher
+from gbfleet.client import Graphban, SPEND_LIMITS_PATH
 
 NOW = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
 REPO = "github.com/acme/app"
@@ -55,7 +56,8 @@ def test_a_readable_target_is_reported_as_readable(monkeypatch):
     assert reading.checked_at == NOW.isoformat()
 
 
-def test_a_refused_login_reports_unreadable_and_never_sends_the_login(monkeypatch, tmp_path):
+@pytest.mark.parametrize("event", [None, "prd-approved", "review-ready"])
+def test_a_refused_login_reports_unreadable_and_never_sends_the_login(monkeypatch, tmp_path, event):
     monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
     monkeypatch.setattr(upstream_sync, "local_origin", lambda repo: REPO)
     monkeypatch.setenv("GH_TOKEN", SECRET)
@@ -71,11 +73,14 @@ def test_a_refused_login_reports_unreadable_and_never_sends_the_login(monkeypatc
     setting = {
         "repo": REPO, "method": "fork", "target_repo": TARGET, "target_branch": "trunk",
         "auto_merge": False, "never_sent_paths": [],
-        "target_state": "unknown", "target_checked_at": None,
+        "target_state": "readable", "target_checked_at": "2026-12-31T12:00:00+00:00",
     }
 
     def handle(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        if request.url.path == SPEND_LIMITS_PATH:
+            assert event and request.method == "GET" and not request.url.params
+            return httpx.Response(200, json={"project_id": "core", "deployment": None, "org": None})
         if request.method == "GET":
             assert request.url.path == "/api/projects/core/contributions"
             assert request.url.params.get("repo") == REPO
@@ -88,12 +93,34 @@ def test_a_refused_login_reports_unreadable_and_never_sends_the_login(monkeypatc
         return httpx.Response(200, json={**setting, "target_state": "unreadable",
                                          "target_checked_at": NOW.isoformat()})
 
-    client = Graphban("http://graphban.invalid", "gbk_watcher", project_id="core",
-                      transport=httpx.MockTransport(handle))
-    saved = watcher.report_target_reads(client, repo=tmp_path)
+    transport = httpx.MockTransport(handle)
+    if event:
+        argv = ["until", "--on", event, "--adapter", "claude", "--server",
+                "http://graphban.invalid", "--repo", str(tmp_path)]
+        args = cli.build_parser().parse_args(argv)
+        args._argv = argv[1:]
+        assert args.project == ""
+        monkeypatch.setenv(cli.API_KEY_ENV, "gbk_watcher")
+        monkeypatch.setattr(cli, "_adopt_service_key", lambda args, key: key)
+        monkeypatch.setattr(cli, "Graphban", lambda **kw: Graphban(**kw, transport=transport))
+        monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+        monkeypatch.setattr(watcher, "reviewer_up_args", lambda *a, **kw: ("anthropic", "", ["up"]))
+        results = []
+
+        def cycle(view, *, targets, **kw):
+            results.append(targets())
+
+        monkeypatch.setattr(watcher, "watch", cycle)
+        monkeypatch.setattr(watcher, "watch_reviews", cycle)
+        assert cli._until(args) == 0
+        saved, = results
+    else:
+        client = Graphban("http://graphban.invalid", "gbk_watcher", project_id="core",
+                          transport=transport)
+        saved = watcher.report_target_reads(client, repo=tmp_path)
 
     assert saved is not None and saved["target_state"] == "unreadable"
-    assert len(seen) == 2
+    assert len(seen) == (3 if event else 2)
     for request in seen:
         blob = (str(request.url) + json.dumps(dict(request.headers))
                 + request.content.decode("utf-8", "replace"))
