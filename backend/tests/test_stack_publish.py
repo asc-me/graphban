@@ -1342,3 +1342,47 @@ def test_unmeasured_design_labels_send_status_and_no_counts(db, monkeypatch):
     doc = pub.build_report(db, "core", head_sha="h1",
                            advertised=frozenset({"design_labels"}))
     assert doc["health"]["design"]["labels"] == {"status": "no_design"}
+
+
+def test_design_results_follow_their_own_capability_and_carry_no_names(db, monkeypatch):
+    from app.services import spec_evidence as ev
+
+    monkeypatch.setattr(ev, "_architecture_diagrams", lambda _db, _pid: ([("SECRET-slug", "b", None)], False))
+    monkeypatch.setattr(ev, "labels_sent", lambda _db, _pid: {"status": "no_design"})
+    monkeypatch.setattr(ev, "live_specs", lambda _db, _pid: [
+        {"slug": "SECRET-slug", "status": "verified", "approver": "SECRET-person",
+         "currency": {"status": "changed", "added": ["SECRET-id"], "removed": []}}])
+    monkeypatch.setattr(ev, "match", lambda _db, _pid: {
+        "status": "measured", "components": {"matched": ["SECRET-id"]},
+        "counts": {k: 1 for k in ev.MATCH_SENT_COUNTS}})
+    monkeypatch.setattr(ev, "rule_checks", lambda _db, _pid: {
+        "rules": [{"rule": "SECRET-rule"}],
+        "counts": {"rules": 4, "passing": 1, "failing": 1, "stale": 1, "unchecked": 1}})
+    plain = pub.build_report(db, "core", head_sha="h1", advertised=frozenset())
+    assert "design" not in plain["health"]
+    one = pub.build_report(db, "core", head_sha="h1", advertised=frozenset({"design_rules"}))
+    assert set(one["health"]["design"]) == {"rules"}
+    assert one["health"]["design"]["rules"]["counts"] == {
+        "rules": 4, "passing": 1, "failing": 1, "stale": 1, "unchecked": 1}
+    every = pub.build_report(db, "core", head_sha="h1",
+                             advertised=frozenset(ev.DESIGN_CAPABILITIES.values()))
+    design = every["health"]["design"]
+    assert set(design) == {"approval", "currency", "match", "rules", "labels"}
+    assert design["approval"]["counts"]["verified"] == 1
+    assert design["currency"]["counts"]["changed"] == 1
+    assert "SECRET" not in json.dumps(every)
+
+
+def test_design_results_are_no_design_without_a_live_architecture_spec(db):
+    from app.services import spec_evidence as ev
+
+    got = ev.design_sent(db, "core", ["approval", "currency", "match", "rules"])
+    assert got == {k: {"status": "no_design"} for k in ("approval", "currency", "match", "rules")}
+
+
+def test_unmeasured_match_is_sent_with_status_and_no_counts(db, monkeypatch):
+    from app.services import spec_evidence as ev
+
+    monkeypatch.setattr(ev, "_architecture_diagrams", lambda _db, _pid: ([("s", "b", None)], False))
+    monkeypatch.setattr(ev, "match", lambda _db, _pid: {"status": "map_stale", "reason": "x"})
+    assert ev.design_sent(db, "core", ["match"]) == {"match": {"status": "map_stale"}}
