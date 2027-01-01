@@ -32,6 +32,36 @@ function isWaiting(t: RoomTicket, state: TicketStatusState | typeof PLAIN_BLOCKE
   return !t.held || state === "next" || state === "queued" || state === "loaded";
 }
 
+/** The dashed ring a waiting ticket draws instead of a face. Colour comes from the parent
+ *  (`border-current`); the legend passes the same blue the stage mark uses. */
+export function WaitingMark({ className }: { className?: string }) {
+  return (
+    <span
+      data-testid="ticket-pill-waiting"
+      aria-hidden="true"
+      className={cn(
+        "inline-block h-3 w-3 shrink-0 rounded-full border border-dashed border-current bg-transparent",
+        className,
+      )}
+    />
+  );
+}
+
+/** The bounce count a pill draws: mono, in the review colour, with the same glyph. */
+export function BounceCount({ count }: { count: number }) {
+  return (
+    <span
+      data-testid="ticket-chip-bounces"
+      title={`Bounced ${count} ${count === 1 ? "time" : "times"}`}
+      className="whitespace-nowrap font-mono text-st-review"
+    >
+      <span aria-hidden="true">↺</span>
+      {count}
+      <span className="sr-only"> {count === 1 ? "bounce" : "bounces"}</span>
+    </span>
+  );
+}
+
 export interface TicketPillProps {
   t: RoomTicket;
   /** The ticket changed stage on the last poll; travel unless reduced motion is on. */
@@ -100,11 +130,7 @@ export function TicketPill({ t, travel, onTicket, fitId = false }: TicketPillPro
     <>
       <span className="live-pill-main flex max-w-full flex-wrap items-center justify-center">
         {waiting ? (
-          <span
-            data-testid="ticket-pill-waiting"
-            aria-hidden="true"
-            className="inline-block h-3 w-3 shrink-0 rounded-full border border-dashed border-current"
-          />
+          <WaitingMark />
         ) : (
           <ThemedAgentFace
             vendor={t.vendor}
@@ -119,17 +145,7 @@ export function TicketPill({ t, travel, onTicket, fitId = false }: TicketPillPro
         <span ref={idRef} data-testid="ticket-chip-id" className="whitespace-nowrap font-mono text-fg">
           {t.id}
         </span>
-        {t.bounces > 0 && (
-          <span
-            data-testid="ticket-chip-bounces"
-            title={`Bounced ${t.bounces} ${t.bounces === 1 ? "time" : "times"}`}
-            className="whitespace-nowrap font-mono text-st-review"
-          >
-            <span aria-hidden="true">↺</span>
-            {t.bounces}
-            <span className="sr-only"> {t.bounces === 1 ? "bounce" : "bounces"}</span>
-          </span>
-        )}
+        {t.bounces > 0 && <BounceCount count={t.bounces} />}
       </span>
       {t.stage === "review" && (
         <HandOff
