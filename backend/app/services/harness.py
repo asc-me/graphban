@@ -286,6 +286,25 @@ def _outcome_dict(outcome) -> dict:
     return dict(outcome)
 
 
+def e1_passed(outcome: str | None, tool_errors) -> bool:
+    """E1 (protocol compliance) on its own signal: a verdict and no malformed tool calls.
+
+    A bounced attempt that followed the protocol passes; released or expired does not.
+    """
+    if outcome not in ("signed_off", "bounced"):
+        return False
+    return not (tool_errors is not None and int(tool_errors) > 0)
+
+
+def with_e1(caps) -> list[str]:
+    """Stored capability sets written before E1 was tagged on every attempt gain it here, so
+    a read never mixes the two meanings."""
+    out = list(caps or [FAMILY_OTHER])
+    if "E1" not in out:
+        out.append("E1")
+    return out
+
+
 def capabilities(item, diff_shape: dict | None = None, outcome=None) -> list[str]:
     """The set of §5 ids this attempt exercised (D1, D2).
 
@@ -389,15 +408,6 @@ def capabilities(item, diff_shape: dict | None = None, outcome=None) -> list[str
     ending = outc.get("outcome") or ""
     tool_errors = outc.get("tool_errors")
     has_branch = outc.get("has_branch")
-    # Signed-off/bounced attempts in tests often have no branch; that is not a protocol
-    # failure. E1 is released/expired, a missing branch on a non-verdict ending, or
-    # malformed tool calls the adapter counted.
-    if ending in ("released", "expired"):
-        add("E1")
-    elif has_branch is False and ending not in ("signed_off", "bounced"):
-        add("E1")
-    if tool_errors is not None and int(tool_errors) > 0:
-        add("E1")
     if any(_norm_path(p).lower() in _STATE_FILES or _norm_path(p).lower().endswith(s)
            for p in paths for s in _STATE_FILES):
         add("E2")
@@ -411,7 +421,9 @@ def capabilities(item, diff_shape: dict | None = None, outcome=None) -> list[str
         if bounced and bounce_cat and bounce_cat != "other":
             add("F3")
 
-    return hits or [FAMILY_OTHER]
+    # E1 covers every finished attempt (scored by `e1_passed`), and is orthogonal to the
+    # family: an attempt matching nothing else still lands in `other`.
+    return (hits or [FAMILY_OTHER]) + ["E1"]
 
 
 def _declared(db: Session, row: Delegation) -> tuple[str, str]:
@@ -1192,9 +1204,9 @@ def _caps_of(row: AttemptTelemetry) -> list[str]:
     derived before S1 still lands somewhere rather than vanishing from the grid."""
     caps = [c for c in (row.capabilities or []) if isinstance(c, str) and c]
     if caps:
-        return caps
+        return with_e1(caps)
     mapped = TASK_CLASS_TO_CAPABILITY.get(row.task_class or "", FAMILY_OTHER)
-    return [mapped]
+    return with_e1([mapped])
 
 
 def _cell_keys_of(row: AttemptTelemetry) -> list[tuple]:
@@ -1239,7 +1251,10 @@ def roll(db: Session, project_id: str, *, weeks: set[str] | None = None) -> int:
                 "first_choice": 0, "fallback": 0, "explicit": 0, "unknown": 0, "probe": 0,
                 "turns_used": 0, "turns_reported": 0, "budget_hits": 0})
             cell["finished"] += 1
-            cell["signed_off"] += 1 if row.outcome == "signed_off" else 0
+            if key[3] == "E1":
+                cell["signed_off"] += 1 if e1_passed(row.outcome, row.tool_errors) else 0
+            else:
+                cell["signed_off"] += 1 if row.outcome == "signed_off" else 0
             cell["bounced"] += 1 if row.outcome == "bounced" else 0
             if row.claim_to_finish_s is not None:
                 cell["seconds"].append(float(row.claim_to_finish_s))

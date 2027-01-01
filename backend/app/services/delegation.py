@@ -1440,19 +1440,22 @@ def _measured_uncached(db: Session, project_id: str | None, *,
             if version not in versions[(vendor, model)]:
                 versions[(vendor, model)].append(version)
         signed = row.outcome == "signed_off"
-        for cap in cap_list:
+        for cap in harness_svc.with_e1(cap_list):
             key = (vendor, model, version, cap)
             cell = cells.setdefault(key, _empty_cell())
-            _add_attempt(cell, signed_off=signed, band=band, duration=duration,
+            ok = (harness_svc.e1_passed(row.outcome, tel.tool_errors if tel is not None else None)
+                  if cap == "E1" else signed)
+            _add_attempt(cell, signed_off=ok, band=band, duration=duration,
                          tokens_in=tin, tokens_out=tout)
             if version:
                 cell["binary_version"] = version
     for tel in _piece_attempts(db, project_id, cutoff):
-        for cap in tel.capabilities or [harness_svc.FAMILY_OTHER]:
+        for cap in harness_svc.with_e1(tel.capabilities):
             _add_attempt(
                 cells.setdefault((tel.vendor or UNDECLARED, tel.model or "", "", cap),
                                  _empty_cell()),
-                signed_off=tel.outcome == "signed_off", band=tel.size_band or "M",
+                signed_off=(harness_svc.e1_passed(tel.outcome, tel.tool_errors) if cap == "E1"
+                            else tel.outcome == "signed_off"), band=tel.size_band or "M",
                 duration=tel.claim_to_finish_s, tokens_in=tel.tokens_in,
                 tokens_out=tel.tokens_out)
     out = [_cell_out(v, m, c, "project", cell)

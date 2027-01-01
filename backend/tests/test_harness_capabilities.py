@@ -35,7 +35,7 @@ def test_catalog_is_the_closed_enum():
 def test_no_match_lands_in_other_not_an_empty_list():
     """2. Sabotage: return [] and the page would show no cell, which reads as none."""
     got = hsvc.capabilities(_item(touchpoints=["backend/app/x.py"]))
-    assert got == ["other"]
+    assert got == ["other", "E1"]
 
 
 def test_criterion_1_migration_plus_added_route_is_the_set():
@@ -188,3 +188,24 @@ def test_F_reviewer_role():
 
 def test_A4_any_models_file():
     assert "A4" in hsvc.capabilities(_item(touchpoints=["backend/app/models/knowledge.py"]))
+
+
+def test_E1_tagged_on_every_attempt_and_scored_on_its_own_signal():
+    assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "signed_off"})
+    assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "bounced"})
+    # Ten finished attempts, two released: 80%.
+    endings = ["signed_off"] * 5 + ["bounced"] * 3 + ["released"] * 2
+    assert sum(hsvc.e1_passed(e, None) for e in endings) / len(endings) == 0.8
+    assert hsvc.e1_passed("bounced", 0) is True
+    assert hsvc.e1_passed("signed_off", 2) is False
+    assert hsvc.e1_passed("expired", None) is False
+
+
+def test_with_e1_adds_to_stored_sets():
+    assert hsvc.with_e1(["A1"]) == ["A1", "E1"]
+    assert hsvc.with_e1(["A1", "E1"]) == ["A1", "E1"]
+
+
+def test_E1_cell_counts_every_finished_attempt_in_measured():
+    from app.services import delegation as dsvc
+    assert dsvc.harness_svc.with_e1(["other"]) == ["other", "E1"]

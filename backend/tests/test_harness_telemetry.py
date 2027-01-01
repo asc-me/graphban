@@ -131,7 +131,7 @@ def test_a_finished_delegation_produces_exactly_one_row_with_the_work_and_the_ru
     assert row.lane == "backend" and row.tier_requested == "cheap"
     assert row.vendor == "anthropic" and row.model == "sonnet"
     assert row.task_class == "general" and row.size_band == "S"
-    assert row.capabilities == ["other"]
+    assert row.capabilities == ["other", "E1"]
     assert row.attempt_no == 1 and row.outcome == "signed_off"
     assert row.bounce_category is None
     assert row.claim_to_finish_s is not None and row.claim_to_finish_s >= 0
@@ -620,7 +620,7 @@ def test_measured_counts_only_the_window_and_carries_the_band(client, key, db):
     item, did, child = _linked(client, key, db, planner, "recent", vendor="gbagent",
                                model="qwen3.6")
     _sign_off(client, key, item, child)
-    cells = dsvc.measured(db, None)
+    cells = [c for c in dsvc.measured(db, None) if c["capability"] != "E1"]
     assert len(cells) == 1 and cells[0]["quality"]["n"] == 1
     assert cells[0]["bands"] == {"S": {"value": 1.0, "n": 1}}
     assert cells[0]["layer"] == "project"
@@ -645,7 +645,7 @@ def test_the_bands_split_a_cell_without_splitting_its_key(client, key, db):
                                   model="qwen3.6", touchpoints=big)
     _bounce(client, key, large, child2, "wrong", label="big")
 
-    cells = dsvc.measured(db, None)
+    cells = [c for c in dsvc.measured(db, None) if c["capability"] != "E1"]
     # Two size bands, possibly two capabilities (H4 on the L item). Quality is per
     # capability; the S item and the L item must not be silently pooled into one
     # number that hides the split.
