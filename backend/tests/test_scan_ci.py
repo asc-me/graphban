@@ -1031,6 +1031,30 @@ def test_every_project_wide_test_carries_the_guard_marker():
     assert scan_ci.unmarked_guards(REPO) == []
 
 
+@pytest.mark.parametrize("diff", [
+    ["backend/tests/test_brand_new_routes.py"],     # a PR that adds a test file
+    ["scripts/scan_ci.py"],                         # a PR that changes the selection
+])
+def test_the_check_for_unmarked_guards_is_itself_in_every_plan(diff):
+    """`test_every_project_wide_test_carries_the_guard_marker` reads the list of every test
+    file, so this file is a project-wide guard. Without it in the list, a PR that adds an
+    unmarked guard, or breaks the selection, passes its small check and fails in the group.
+
+    Sabotage: take "test_scan_ci.py" out of `PROJECT_GUARD_FILES`.
+    """
+    assert "test_scan_ci.py" in scan_ci.guard_files(REPO)
+    by = _by_path(scan_ci.backend_plan(REPO, diff))
+    assert by[_TESTS + "test_scan_ci.py"]["reasons"] == ["project-wide guard, always selected"]
+
+
+def test_taking_this_file_off_the_guard_list_fails_the_check(tmp_path):
+    """The unmarked-guard check has no exemption for its own file."""
+    _git_repo(tmp_path)
+    (tmp_path / _TESTS / "test_scan_ci.py").write_text(
+        "def test_all():\n    for r in app.routes:\n        pass\n")
+    assert scan_ci.unmarked_guards(tmp_path) == ["test_scan_ci.py"]
+
+
 def test_a_new_route_listing_test_without_the_marker_fails_the_check(tmp_path):
     _git_repo(tmp_path)
     (tmp_path / "backend/tests/test_new_routes.py").write_text(
@@ -1055,7 +1079,8 @@ def test_a_new_project_wide_test_of_each_kind_without_the_marker_fails(tmp_path,
 def test_committed_file_checks_are_on_the_guard_list():
     marked = scan_ci.guard_files(REPO)
     for name in ("test_playbooks.py", "test_subagent_fleet.py", "test_docs_completeness.py",
-                 "test_docs_sync.py", "test_tool_tiers.py", "test_refusals.py"):
+                 "test_docs_sync.py", "test_tool_tiers.py", "test_refusals.py",
+                 "test_scan_ci.py"):
         assert name in marked
 
 

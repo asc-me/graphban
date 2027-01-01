@@ -210,8 +210,9 @@ until it is.
 
 `scripts/scan_ci.py --backend-history --history-ref origin/main --history-limit 150` replays
 the list on recent commits and counts test files, not test time. On the 150 commits up to
-`ddd43070c`, 112 touched the backend. The median list was 97 of 857 test files and the largest
-was 211. 89 of those are guards.
+`b1c6f8fdd`, 112 touched the backend. The median list was 98 of 857 test files and the largest
+was 212. 90 of those are guards. `test_scan_ci.py` is one of them, because it holds the check
+for a guard that is missing from the list.
 
 ## A ledger box behind NAT
 

@@ -399,7 +399,7 @@ def unmarked_guards(repo: pathlib.Path) -> list[str]:
     marked = guard_files(repo)
     return sorted(
         t.name for t in (repo / "backend/tests").glob("test_*.py")
-        if t.name not in marked and t.name != "test_scan_ci.py" and GUARD_SHAPE.search(t.read_text(encoding="utf-8")))
+        if t.name not in marked and GUARD_SHAPE.search(t.read_text(encoding="utf-8")))
 
 
 def migration_tests(repo: pathlib.Path) -> list[str]:
@@ -410,7 +410,8 @@ def migration_tests(repo: pathlib.Path) -> list[str]:
             text = t.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             continue
-        # This file holds the shape as test data; it is selected by the `selection` rule.
+        # test_scan_ci.py holds the shape as test data and runs no migration. It is on the
+        # guard list, so every plan holds it anyway.
         if t.name != "test_scan_ci.py" and MIGRATION_TEST_SHAPE.search(text):
             found.append(t.relative_to(repo).as_posix())
     return sorted(found)

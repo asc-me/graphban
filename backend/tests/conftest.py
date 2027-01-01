@@ -224,15 +224,12 @@ def _kind_gate_marker(config):
         "markers", "kind_gate: run the GRPH-3485 check (a type before `next`) as production does")
 
 
-#: GRPH-3485. Test files of the internal paths that create a task or promote one to `next`.
-#: Every test in them runs with the check ON, so a path that starts failing on it fails
-#: here. A fixture in one of these files that puts a task in `next` gives it a type. A new
-#: internal path's test file belongs on this list.
 # Project-wide guards: tests that walk ALL routes, columns, tools, locks, docs, migrations or
 # generated files. A diff can break one without touching anything the test imports, so the
 # small backend check (scripts/scan_ci.py `backend_plan`) always selects them (GRPH-P172). A new
 # test matching `scan_ci.GUARD_SHAPE` and missing here fails
-# `test_every_project_wide_test_carries_the_guard_marker`. Keep this a plain literal:
+# `test_every_project_wide_test_carries_the_guard_marker`. That test reads the list of every
+# test file, so its own file, test_scan_ci.py, is on this list too. Keep this a plain literal:
 # scan_ci reads it without importing.
 PROJECT_GUARD_FILES = frozenset({
     "test_acceptance_mcp_surface.py", "test_agent_calls.py",
@@ -261,7 +258,8 @@ PROJECT_GUARD_FILES = frozenset({
     "test_project_sync_outbox.py", "test_question_subjects.py", "test_refusals.py",
     "test_release_channels.py", "test_release_cut.py", "test_review_only_seat.py",
     "test_rule_pack.py", "test_rule_toggles.py", "test_rules_import_buckets.py",
-    "test_scans.py", "test_schema_teardown.py", "test_signup_email_domains.py",
+    "test_scan_ci.py", "test_scans.py", "test_schema_teardown.py",
+    "test_signup_email_domains.py",
     "test_spec_alignment.py",
     "test_spec_guidance.py", "test_stack_app_record.py", "test_stack_publish.py",
     "test_stack_topology.py", "test_stamp_only.py", "test_subagent_fleet.py",
@@ -269,6 +267,10 @@ PROJECT_GUARD_FILES = frozenset({
     "test_user_preferences.py", "test_wait_autolink.py",
 })
 
+#: GRPH-3485. Test files of the internal paths that create a task or promote one to `next`.
+#: Every test in them runs with the check ON, so a path that starts failing on it fails
+#: here. A fixture in one of these files that puts a task in `next` gives it a type. A new
+#: internal path's test file belongs on this list.
 KIND_GATE_FILES = frozenset({
     "test_assistant_approval.py",       # the in-app assistant's update_item / create_item
     "test_assistant_tools.py",
