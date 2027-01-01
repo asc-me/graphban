@@ -106,8 +106,8 @@ function SelfHostSettings() {
         <h1 className="text-[18px] font-semibold tracking-tight">Settings</h1>
         <p className="mt-0.5 text-body text-muted">This project and this box.</p>
       </div>
-      <div className="grid min-h-0 flex-1 grid-cols-[200px_1fr]">
-        <div className="flex flex-col gap-0.5 overflow-y-auto border-r border-line p-3">
+      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[200px_1fr] md:grid-rows-none">
+        <div className="flex max-h-[36vh] flex-col gap-0.5 overflow-y-auto border-b border-line p-3 md:max-h-none md:border-b-0 md:border-r">
           {SELF_HOST_NAV.map((g) => (
             <div key={g.group} className="mb-2">
               <div className="mb-1 px-3 font-mono text-[10px] uppercase tracking-wide text-faint">
@@ -226,8 +226,8 @@ function HostedSettingsTabs() {
         <h1 className="text-[18px] font-semibold tracking-tight">Settings</h1>
         <p className="mt-0.5 text-body text-muted">Providers, integrations, project config, members, and API keys.</p>
       </div>
-      <div className="grid min-h-0 flex-1 grid-cols-[200px_1fr]">
-        <div className="flex flex-col gap-0.5 border-r border-line p-3">
+      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[200px_1fr] md:grid-rows-none">
+        <div className="flex max-h-[36vh] flex-col gap-0.5 overflow-y-auto border-b border-line p-3 md:max-h-none md:border-b-0 md:border-r">
           {HOSTED_NAV.map((it) => (
             <NavLink
               key={it.to}
