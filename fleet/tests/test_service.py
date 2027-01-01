@@ -185,7 +185,8 @@ def test_a_relative_repo_is_refused(git_repo: Path):
         service.make_plan(["--repo", "."], kind="systemd", binary=BINARY)
 
 
-def test_the_settings_page_watcher_command_dry_runs(git_repo: Path, monkeypatch, capsys):
+def test_the_settings_page_watcher_command_dry_runs(git_repo: Path, tmp_path: Path,
+                                                     monkeypatch, capsys):
     """The settings page shows this, run from the checkout:
 
         gban fleet service install --name target-moved -- --repo . \\
@@ -195,10 +196,16 @@ def test_the_settings_page_watcher_command_dry_runs(git_repo: Path, monkeypatch,
     argv, the plan refuses. With the absolute checkout `gban` forwards, `--dry-run`
     renders the unit and exits 0. Parsing the command is not this check.
 
+    `host()` is stubbed. On a Linux runner `systemctl --user` fails before the
+    absolute-path check, and that refusal is a different one.
+
     Sabotage: forward `.` unchanged and the command exits 2 with `absolute path`.
     """
     monkeypatch.chdir(git_repo)
     monkeypatch.setattr(service, "_this_gbfleet", lambda: BINARY)
+    monkeypatch.setattr(service, "host", lambda: service.Host("systemd"))
+    monkeypatch.setattr(service, "unit_path_for",
+                        lambda name, kind: tmp_path / f"{name}.{kind}")
     displayed = [
         "--repo", ".", "--server", "http://localhost:8080",
         "--project", "core", "--on", "target-moved",
