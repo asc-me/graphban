@@ -225,3 +225,7 @@ The Specs storage panel names the adapter and, for `s3`, the endpoint and bucket
 | POST | `/api/prds/{id}/ai` | Run an AI command (`{command}`) |
 | GET | `/api/prds/{id}/evaluate` | Mechanical pre-approval quality (no chat call) |
 | POST | `/api/prds/{id}/evaluate` | Mechanical + LLM; advisory, never mutates status |
+
+## Linking a design to the Stack map (GRPH-3460)
+
+Two `%%` lines in an `architecture` diagram tie it to the project's Stack map. `%% stack web: web/` links the box `web` to a map id (a component's directory, or an `infra:` or `ext:` id); two boxes may link to one id, one box links to one id. `%% off-map courier: "a person carries the backup drive"` declares a box that is real and will never be in the map. A Stack component that is deliberately not drawn is declared `%% undrawn infra:db: "reason"`. Both declarations need a reason and are counted as exceptions, never as matched. A box with no `stack` line is unlinked even when its label equals a component's name. `GET /api/specs/match` reports the comparison (see the API reference); the diagram editor offers the project's Stack ids for a box the person picks.

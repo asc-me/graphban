@@ -3,8 +3,10 @@ import * as React from "react";
 import { BoardReader } from "@/features/canvas/BoardReader";
 import { moveNote } from "@/lib/canvas";
 import { cn } from "@/lib/cn";
+import { useSpecStackIds } from "@/lib/queries";
 import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
 import { Markdown, parseSketch, serialiseSketch } from "@/lib/markdown";
+import { addStackLink, boxIds } from "@/lib/diagram-edit";
 
 /** A fenced diagram in a document body. Offsets cover the fence's inner text only,
  *  so a replacement leaves every other byte of the body as it was. */
@@ -194,6 +196,39 @@ function DiagramPreview({
   return <MermaidTextPreview text={text} />;
 }
 
+/** Offers the project's Stack ids for one box. Writes a `%% stack` line only when a person
+ *  picks both the box and the id: nothing is linked by name (GRPH-3460). */
+function StackLinkPicker({ projectId, text, onText }: { projectId: string; text: string; onText: (t: string) => void }) {
+  const { data } = useSpecStackIds(projectId);
+  const [box, setBox] = React.useState("");
+  const [link, setLink] = React.useState("");
+  const ids = data?.ids ?? [];
+  const boxes = boxIds(text);
+  if (ids.length === 0 || boxes.length === 0) return null;
+  return (
+    <div data-testid="stack-link-picker" className="flex flex-none items-center gap-2 px-5 py-2 text-[12px] text-muted">
+      <span>Link a box to the Stack map</span>
+      <select aria-label="Box" value={box} onChange={(e) => setBox(e.target.value)} className="rounded border border-control bg-surface-2 px-1 py-0.5">
+        <option value="">box…</option>
+        {boxes.map((b) => <option key={b} value={b}>{b}</option>)}
+      </select>
+      <select aria-label="Stack id" value={link} onChange={(e) => setLink(e.target.value)} className="rounded border border-control bg-surface-2 px-1 py-0.5">
+        <option value="">Stack id…</option>
+        {ids.map((i) => <option key={i.id} value={i.link}>{i.label} ({i.id})</option>)}
+      </select>
+      <button
+        type="button"
+        disabled={!box || !link}
+        data-testid="stack-link-add"
+        onClick={() => { onText(addStackLink(text, box, link)); setBox(""); setLink(""); }}
+        className="rounded-lg border border-control bg-surface-2 px-2 py-0.5 text-fg-2 disabled:opacity-50"
+      >
+        Add link
+      </button>
+    </div>
+  );
+}
+
 function DiagramTextEditor({
   block,
   readOnly,
@@ -201,7 +236,9 @@ function DiagramTextEditor({
   onText,
   onClose,
   diagramLocked,
+  projectId,
 }: {
+  projectId?: string;
   block: DiagramBlock;
   readOnly?: boolean;
   inset?: boolean;
@@ -229,6 +266,9 @@ function DiagramTextEditor({
           {block.lang} text beside its preview. The preview redraws as the text changes. Save still writes the whole document.
         </span>
       </div>
+      {projectId && block.lang === "mermaid" && !readOnly && !diagramLocked && (
+        <StackLinkPicker projectId={projectId} text={block.text} onText={onText} />
+      )}
       <div className={cn("grid min-h-0 flex-1 grid-cols-2", inset && "min-h-[50vh]")}>
         <textarea
           value={block.text}
@@ -263,8 +303,11 @@ export function DiagramTextSlot({
   readOnly,
   inset,
   diagramLocked,
+  projectId,
   children,
 }: {
+  /** With a project, an open mermaid diagram offers that project's Stack ids (GRPH-3460). */
+  projectId?: string;
   body: string;
   onBody: (body: string) => void;
   readOnly?: boolean;
@@ -319,6 +362,7 @@ export function DiagramTextSlot({
           readOnly={readOnly}
           inset={inset}
           diagramLocked={diagramLocked}
+          projectId={projectId}
           onText={(text) => {
             if (readOnly || diagramLocked) return;
             onBody(replaceDiagramText(body, open.index, text));
