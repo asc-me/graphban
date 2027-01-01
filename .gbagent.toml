@@ -20,7 +20,13 @@ cwd = "backend"
 [setup]
 commands = [
     "uv venv --python 3.12 backend/.venv",
-    "uv pip install --python backend/.venv/bin/python -e backend[dev]",
+    # Under the lock, like CI, the Dockerfile and the docs (GRPH-3624): a bare install floats to
+    # the newest versions pyproject allows (SQLAlchemy 2.1.10 against the lock's 2.0.51), so
+    # builders and reviewers tested on versions CI never runs. The constraints file lives in
+    # the venv, which git ignores. The strict check is CI's own, run after the install.
+    "python3 backend/scripts/lock_constraints.py write backend/uv.lock backend/.venv/lock-constraints.txt",
+    "uv pip install --python backend/.venv/bin/python -e backend[dev] -c backend/.venv/lock-constraints.txt",
+    "backend/.venv/bin/python backend/scripts/lock_constraints.py check backend/uv.lock --strict",
     # A fresh `git worktree` has no `web/node_modules`, and the frontend half of the
     # operating loop is `pnpm test && pnpm typecheck` with no install step in front of it.
     # Without this a frontend child either fails its own verification or — the outcome
