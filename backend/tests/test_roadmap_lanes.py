@@ -596,6 +596,36 @@ def test_fetch_covers_github_answers(monkeypatch):
     assert called == []
 
 
+def test_refresh_asks_again_before_the_recorded_answer_expires(client, auth, db, monkeypatch):
+    from app.models import Project
+    from app.services import repo_visibility
+
+    _set_repo(db, [True], monkeypatch)
+    pid = _prd(db, items=["backlog"])
+    num = _n[0] * 10 + 5
+    _merged(db, pid, num, SHA_A, url=PR_URL)
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert _card(r.json(), pid)["delivery"]["pull_requests"][0]["url"] == PR_URL
+
+    p = db.get(Project, PROJ)
+    aged = utcnow() - repo_visibility.REFRESH_AFTER - timedelta(minutes=1)
+    vis = dict(p.repo_visibility or {})
+    vis["github.com/acme/app"] = {"public": True, "checked_at": aged.isoformat()}
+    p.repo_visibility = vis
+    p.repo_public_checked_at = aged
+    db.commit()
+
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert _card(r.json(), pid)["delivery"]["pull_requests"][0]["url"] == PR_URL
+    assert repo_visibility.recorded_public(db.get(Project, PROJ), "github.com/acme/app")
+    assert repo_visibility.refresh_due(db) >= 1
+    p = db.get(Project, PROJ)
+    checked = p.repo_visibility["github.com/acme/app"]["checked_at"]
+    assert repo_visibility._parse_checked(checked) > aged
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert _card(r.json(), pid)["delivery"]["pull_requests"][0]["url"] == PR_URL
+
+
 def test_security_task_stays_off_public_list_until_released_when_repo_public(client, auth, db, monkeypatch):
     _set_repo(db, [True], monkeypatch)
     pid = _prd(db, items=["backlog"])

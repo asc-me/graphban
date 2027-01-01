@@ -7,7 +7,9 @@ known public. Each owned repository's answer is recorded on the project and read
 
 The public roadmap only reads the recorded answer. A missing or stale answer is unknown, and
 unknown is treated as private. The GitHub check itself runs in the background loop, never on
-an anonymous GET.
+an anonymous GET. The loop asks again at `REFRESH_AFTER`, an hour before `RECHECK_AFTER`
+expires the answer, so a still-public repository does not lose its links while the next
+pass is due.
 """
 # area: core
 from __future__ import annotations
@@ -21,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.models import Project, utcnow
 
 RECHECK_AFTER = timedelta(hours=6)
+REFRESH_AFTER = timedelta(hours=5)
 
 
 def _fetch(repo_url: str) -> bool | None:
@@ -109,7 +112,7 @@ def _needs_check(project: Project, repo: str) -> bool:
     if not entry:
         return True
     checked = _parse_checked(entry.get("checked_at"))
-    return checked is None or utcnow() - checked >= RECHECK_AFTER
+    return checked is None or utcnow() - checked >= REFRESH_AFTER
 
 
 def refresh(db: Session, project: Project) -> dict[str, bool | None]:
