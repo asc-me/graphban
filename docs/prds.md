@@ -43,6 +43,22 @@ is the editor below. Read shows the rendered text in one column.
   Read. **Snapshot** shows in Edit; **Save** shows in Edit, and in Read when there is
   unsaved text.
 
+### Read layout
+
+At 1100 px and wider: the outline (about 220 px) and the text (at most about 75 characters a
+line); a facts column (about 300 px) is a later ticket and is left out until it has
+something. The title wraps and is never cut.
+
+- **Outline** (`PrdOutline.tsx`): every `##` heading in order, staying in view while the
+  text scrolls. The heading being read has `aria-current`. Choosing one scrolls to it,
+  moves focus there and puts it in the address (reduced motion: it jumps). A `##` inside a
+  code block is not a heading. A section with open work shows how many, from the coverage
+  call. Below 768 px the outline is a menu at the top that closes after a choice.
+- **Anchors:** two headings with the same words: the first keeps `sectionAnchor`'s id, the
+  second and later get `-2`, `-3` (`uniqueAnchors` in `lib/markdown.tsx`).
+- **Comments:** an HTML comment in the body is not shown, except inside code (a fence or an
+  inline code span), where it is part of the text.
+
 ## PRD editor (`/prds/:id`, Edit)
 
 **`approved` is reached, never set.** It is earned by finishing the grill; a PATCH that
