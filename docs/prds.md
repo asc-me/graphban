@@ -319,3 +319,20 @@ A bullet in a spec's `## Rules` section may end with one `[check: ...]`:
 `failing`, `stale` (source behind head, missing or never run) or `unchecked` (no check, or one
 that cannot be read). A missing source is never passing. `spec_evidence.rule_checks` reads what
 the box holds, runs nothing and reports only.
+
+### Work per section and Acceptance in Read (GRPH-3684)
+
+On an approved or closed PRD each `##` heading that needs work has a chip at its right, from
+the coverage call the Coverage tab uses (`prdCoverage`, matched by the section name the server
+returns, and `implementable` decides framing, not the text): "3 of 5 done", or "no items yet"
+when nothing was filed. A framing section and a draft or in-review PRD show nothing. While the
+call runs, or after it fails, there are no chips and one line in the facts says coverage is
+loading or could not be read, with Retry. `Markdown` takes an optional `headingAside(text)` for
+this. Selecting a chip opens that section's items (id, title, status, a link to the tracker) at
+the side over the facts, without moving the text. Escape or Close returns focus to the chip;
+selecting another chip changes the panel. On a phone it covers the lower part of the screen and
+the text behind it is `inert` until it closes (`PrdSectionWork.tsx`).
+
+The facts carry an **Acceptance** link for an approved or closed PRD. It opens
+`AcceptancePanel` at `prds/:id/acceptance` with a link back to the text; it only reads. The
+Coverage and Acceptance tabs stay in Edit.

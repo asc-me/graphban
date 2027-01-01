@@ -102,6 +102,40 @@ def read(db: Session, project_id: str, repo: str) -> dict:
     return view(repo, row_for(db, project_id, repo))
 
 
+def _no_repository() -> dict:
+    """What an agent reads when there is no repository to report."""
+    return {
+        "repo": None,
+        "method": DEFAULT_METHOD,
+        "target_repo": None,
+        "target_branch": None,
+        "auto_merge": False,
+        "never_sent_paths": [],
+        "target_state": TARGET_UNKNOWN,
+        "target_checked_at": None,
+    }
+
+
+def for_agent(db: Session, project_id: str | None, repo: str | None) -> dict:
+    """The contribution setting as `get_context` hands it to an agent (GRPH-3557, P170).
+
+    A project with no repository, or a repository with no stored row, reads as `own`.
+    `target_state` carries the last watcher report — `unknown` until one reports — so an
+    unreadable target is reported as unreadable, never as a readable or current fork.
+
+    An address that does not parse is the same answer. Writes normalize addresses now, so
+    this is an older row (`"app"`, a local path). `_key` still refuses it; this read must
+    not, because `get_context` is every agent's first call.
+    """
+    if not project_id or not repo:
+        return _no_repository()
+    try:
+        _key(repo)
+    except Validation:
+        return _no_repository()
+    return read(db, project_id, repo)
+
+
 def list_for_project(db: Session, project_id: str) -> list[dict]:
     """Every stored setting for the project, ordered by repository."""
     rows = db.scalars(

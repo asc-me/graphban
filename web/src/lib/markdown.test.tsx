@@ -1613,3 +1613,16 @@ describe("GRPH-3264 @spec: citations", () => {
     expect(container.textContent).toContain("unresolved: no link to that project");
   });
 });
+
+describe("GRPH-3684 heading aside", () => {
+  afterEach(cleanup);
+  it("draws what the prop returns beside a ## heading and nothing for a null or a ### heading", () => {
+    render(
+      <MemoryRouter>
+        <Markdown source={"## Build\n\ntext\n\n## Plain\n\n### Build"} headingAside={(t) => (t === "Build" ? <button>chip</button> : null)} />
+      </MemoryRouter>,
+    );
+    expect(screen.getAllByRole("button", { name: "chip" })).toHaveLength(1);
+    expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.id)).toEqual(["build", "plain"]);
+  });
+});

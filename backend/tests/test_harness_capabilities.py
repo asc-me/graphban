@@ -175,8 +175,9 @@ def test_H5_has_a_spec():
 
 def test_E1_released_or_tool_errors():
     assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "released"})
-    assert "E1" in hsvc.capabilities(_item(), None, {"tool_errors": 3})
-    assert "E1" in hsvc.capabilities(_item(branch=""), None, {"has_branch": False})
+    assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "signed_off", "tool_errors": 3})
+    assert "E1" not in hsvc.capabilities(_item())
+    assert "E1" not in hsvc.capabilities(_item(branch=""), None, {"has_branch": False})
 
 
 def test_E2_instruction_file():
@@ -197,3 +198,25 @@ def test_F_reviewer_role():
 
 def test_A4_any_models_file():
     assert "A4" in hsvc.capabilities(_item(touchpoints=["backend/app/models/knowledge.py"]))
+
+
+def test_E1_tagged_on_every_finished_attempt_and_scored_on_its_own_signal():
+    assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "signed_off"})
+    assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "bounced"})
+    assert "E1" not in hsvc.capabilities(_item())
+    assert hsvc.e1_passed("bounced", 0) is True
+    assert hsvc.e1_passed("signed_off", 2) is False
+    assert hsvc.e1_passed("expired", None) is False
+    assert hsvc.e1_passed("released", None) is False
+
+
+def test_with_e1_adds_to_stored_sets():
+    assert hsvc.with_e1(["A1"]) == ["A1", "E1"]
+    assert hsvc.with_e1(["A1", "E1"]) == ["A1", "E1"]
+
+
+def test_capabilities_of_stays_touchpoints_only():
+    from app.services import delegation as dsvc
+    item = _item(touchpoints=["web/src/features/fleet/FleetView.tsx"])
+    assert dsvc.capabilities_of(item) == ["B5"]
+    assert "E1" not in dsvc.capabilities_of(item)
