@@ -53,9 +53,20 @@ pull request that names tasks of two projects, another project's PRD label is ne
 `type: x` and `area: x` labels are added but not removed, because the other project's drain may
 keep its own there. A named task of this project that cannot be read leaves the pull request's
 current labels in place; a word that only looks like a task id (`UTF-8`) or another project's id
-does not. A label GitHub refused is tried again on the next pass, and each pass's log line names
-it and why. A label failure never delays proposing, reviewing or merging. Pull requests merged
+does not. A label failure never delays proposing, reviewing or merging. Pull requests merged
 before this shipped are not labelled.
+
+A pull request whose labels fail, for any reason but a rate limit, waits before the next try:
+5 minutes, then twice as long each time, up to an hour. The drain log names the label and why
+on each try. A changed task (its type, PRD or area) or a new push is tried on the next pass.
+
+Drains on one machine that work on the same repository, server and project share the pass,
+through files under `~/.graphban/pr-labels` (`GRAPHBAN_HOME`): one of them does it and the
+others read and write nothing. Another takes over about two minutes after it stops.
+
+To turn labels off for a drain, set `GBFLEET_PR_LABELS=off` (or `0`, `false`, `no`) in its
+environment. That drain then puts no label on a pull request it opens or on an open one, and
+reads no task for labels. Labels already on a pull request stay.
 
 ### Which key supervises a wave
 
