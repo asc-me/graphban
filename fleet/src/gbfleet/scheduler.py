@@ -635,9 +635,13 @@ def _under(path: str, area: str) -> bool:
 
 
 def shadow_exclusions(inputs: Iterable[ShadowInput], *,
-                      hard_areas: Iterable[str] = SHADOW_HARD_AREAS) -> dict[str, str]:
+                      hard_areas: Iterable[str] = SHADOW_HARD_AREAS,
+                      allow_shared: bool = False) -> dict[str, str]:
     """Why each excluded input cannot join a group: hard-held paths, coupled changes and
-    ambiguous dependencies. An input absent from the answer is eligible."""
+    ambiguous dependencies. An input absent from the answer is eligible.
+
+    `allow_shared` (GRPH-3612 trial) lets inputs that touch one file stay eligible: whether
+    they merge cleanly is asked of git when the group is replayed."""
     rows = list(inputs)
     hards = tuple(hard_areas)
     keys = {r.item for r in rows}
@@ -661,7 +665,7 @@ def shadow_exclusions(inputs: Iterable[ShadowInput], *,
             if dep in keys and dep not in out:
                 out[dep] = f"{r.item} depends on it"
     # Two eligible inputs on one file are coupled: their combination is not independent.
-    eligible = [r for r in rows if r.item not in out]
+    eligible = [r for r in rows if r.item not in out] if not allow_shared else []
     for i, r in enumerate(eligible):
         for other in eligible[:i]:
             shared = sorted(set(r.paths or ()) & set(other.paths or ()))
@@ -700,7 +704,7 @@ def shadow_budget(free_runners, required_demand, *, max_runs: int) -> int:
 
 def evaluate_group(repo, base: str, group: list[ShadowInput], *, verify, read_head,
                    budget: int, replay=None, clock=time.monotonic,
-                   now: float | None = None) -> dict:
+                   now: float | None = None, read_base=None) -> dict:
     """Replay `group` on `base`, verify it, split a failure, and report — in shadow only.
 
     `verify(commit)` runs the checks on a dangling commit: True passed, False failed, None
@@ -731,7 +735,11 @@ def evaluate_group(repo, base: str, group: list[ShadowInput], *, verify, read_he
         return step
 
     def moved() -> list[str]:
-        return [m.item for m in group if not same_commit(read_head(m.item) or "", m.head)]
+        out = [m.item for m in group if not same_commit(read_head(m.item) or "", m.head)]
+        # GRPH-3612: main moving under a run discards it just as a member moving does.
+        if read_base is not None and not same_commit(read_base() or "", base):
+            out.append("main")
+        return out
 
     result = {"group": [m.item for m in group], **SHADOW_ONLY}
     if len(group) not in SHADOW_GROUP_SIZES:
@@ -807,3 +815,88 @@ def shadow_report(results: Iterable[dict], excluded: dict[str, str] | None = Non
         "wait_to_form_seconds": total("wait_to_form_seconds"),
         "isolate_seconds": total("isolate_seconds", only_where_run=True),
     }
+
+
+# ---------------------------------------------------------------------------------------------
+# Grouped full runs on signed-off PRs (GRPH-3612, spec GRPH-P172 "Try grouped full runs
+# without merging"). Reuses the replay above; still shadow only.
+# ---------------------------------------------------------------------------------------------
+
+
+def shadow_trial_plan(inputs: Iterable[ShadowInput], *, size: int = 2,
+                      hard_areas: Iterable[str] = SHADOW_HARD_AREAS,
+                      merges_cleanly=None) -> dict:
+    """Group whatever is ready, never waiting for a partner (GRPH-3612).
+
+    Inputs that share no file form `groups` exactly as `shadow_groups` does. Inputs that share
+    a file are grouped separately, in `shared_groups`, and only when `merges_cleanly(heads)`
+    says the combination merges; a False or unknown answer leaves them in `ungrouped` with the
+    reason. `ungrouped` names every ready PR in no group, and why, so the report can count
+    them. A remainder smaller than a group is ungrouped, not held for a partner."""
+    if size not in SHADOW_GROUP_SIZES:
+        raise ValueError(f"a shadow group is {SHADOW_GROUP_SIZES}, not {size}")
+    rows = list(inputs)
+    groups, strict_excluded = shadow_groups(rows, size=size, hard_areas=hard_areas)
+    used = {m.item for g in groups for m in g}
+    ungrouped = dict(strict_excluded)
+    loose = shadow_exclusions(rows, hard_areas=hard_areas, allow_shared=True)
+    # Inputs excluded only for sharing a file are the shared pool; the rest stay excluded.
+    pool = sorted((r for r in rows if r.item in strict_excluded and r.item not in loose),
+                  key=lambda r: natural(r.item))
+    for r in rows:
+        if r.item not in used and r.item not in ungrouped:
+            ungrouped[r.item] = "no partner ready"
+    shared_groups: list[list[ShadowInput]] = []
+    pending = list(pool)
+    while len(pending) >= size:
+        group, pending = pending[:size], pending[size:]
+        ok = merges_cleanly([m.head for m in group]) if merges_cleanly else None
+        if ok is True:
+            shared_groups.append(group)
+            for m in group:
+                ungrouped.pop(m.item, None)
+        else:
+            why = "conflicts on a shared file" if ok is False else "merge could not be asked"
+            for m in group:
+                ungrouped[m.item] = why
+    for m in pending:
+        ungrouped[m.item] = "shares a file, no partner ready"
+    return {"groups": groups, "shared_groups": shared_groups,
+            "ungrouped": dict(sorted(ungrouped.items(), key=lambda kv: natural(kv[0])))}
+
+
+def trial_may_start(*, required_waiting, free_runners, required_demand=0,
+                    max_runs: int = 1) -> int:
+    """Runs the trial may start now. Only a measured "nothing required is waiting" allows any;
+    a required check waiting, or an unmeasured answer, gives zero (GRPH-3612)."""
+    if required_waiting is not False:
+        return 0
+    return shadow_budget(free_runners, required_demand, max_runs=max_runs)
+
+
+def trial_report(results: Iterable[dict], plan: dict | None = None, *,
+                 shared: Iterable[list[str]] = (), main_moved: int = 0, cycles: int = 0) -> dict:
+    """What the trial records: group size, machine time, split time, failure rate, how often
+    main moved, and ready PRs that could not be grouped, with the reason. Groups of shared-file
+    PRs (`shared`, as item lists) are reported apart from the rest."""
+    rows = list(results)
+    shared_set = {tuple(g) for g in shared}
+    own = [r for r in rows if tuple(r["group"]) not in shared_set]
+    mixed = [r for r in rows if tuple(r["group"]) in shared_set]
+    ungrouped = dict((plan or {}).get("ungrouped") or {})
+    reasons: dict[str, int] = {}
+    for why in ungrouped.values():
+        reasons[why] = reasons.get(why, 0) + 1
+
+    def block(part):
+        ran = [r for r in part if r.get("outcome") != "stale"]
+        failed = [r for r in ran if r.get("outcome") in ("failed", "conflict")]
+        return {**shadow_report(part),
+                "group_sizes": sorted(len(r["group"]) for r in part),
+                "failure_rate": round(len(failed) / len(ran), 4) if ran else None}
+
+    return {**SHADOW_ONLY, "independent": block(own), "shared_file": block(mixed),
+            "main_moved": main_moved,
+            "main_moved_rate": round(main_moved / cycles, 4) if cycles else None,
+            "ungrouped": ungrouped, "ungrouped_count": len(ungrouped),
+            "ungrouped_reasons": dict(sorted(reasons.items()))}

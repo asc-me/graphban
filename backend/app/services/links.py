@@ -177,6 +177,35 @@ def delete_link(
     return removed
 
 
+def depends_on_keys(db: Session, items: list[Item]) -> dict[str, list[str]]:
+    """Rendered keys each item depends on, keyed by stored item id (GRPH-3612).
+
+    A dependency link runs from the dependent (`a`) to the item it needs (`b`). Every
+    asked item is in the answer: an empty list means this read looked and found none,
+    which is not the same as a payload that never carried the field."""
+    out: dict[str, list[str]] = {item.id: [] for item in items}
+    if not items:
+        return out
+    ids = list(out)
+    rows = list(db.scalars(select(Link).where(Link.type == "dependency", Link.a.in_(ids))))
+    far_ids = {link.b for link in rows}
+    # Only the columns the rendered key needs. Loading the far Item would pull evidence
+    # onto a one-row search page (test_one_row_costs_one_row).
+    far: dict[str, str] = {}
+    if far_ids:
+        from app.tagging import render
+        for item_id, number, tag in db.execute(
+                select(Item.id, Item.number, Project.tag)
+                .join(Project, Project.id == Item.project_id)
+                .where(Item.id.in_(far_ids))):
+            far[item_id] = render(tag, "item", number)
+    for link in rows:
+        out[link.a].append(far.get(link.b, link.b))
+    for key in out:
+        out[key] = sorted(set(out[key]))
+    return out
+
+
 def list_links(db: Session, project_id: str | None = None) -> list[Link]:
     """Links touching `project_id` — by either ENDPOINT, not by the row's own project, so a
     cross-project edge shows on both sides (GRPH-1063). Request-endpoint links still match on
