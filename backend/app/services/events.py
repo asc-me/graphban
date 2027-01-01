@@ -123,7 +123,8 @@ def record_user(db: Session, user: User, *, action: str, target_type: str = "",
 
 def record_project_link(db: Session, link, *, surface: str, project_ids,
                         key: ApiKey | None = None, user: User | None = None,
-                        action: str = "create_project_link") -> None:
+                        action: str = "create_project_link",
+                        extra: dict | None = None) -> None:
     """One event on each project the caller names.
 
     The ledger is read per project, so a link that is written only on the source
@@ -150,6 +151,8 @@ def record_project_link(db: Session, link, *, surface: str, project_ids,
         meta["removed_by_agent_id"] = link.removed_by_agent_id
         meta["removed_by_key_id"] = link.removed_by_key_id
         meta["removed_by_user_id"] = link.removed_by_user_id
+    if extra:
+        meta.update(extra)
     target_id = link.id
     for project_id in project_ids:
         if surface == "mcp" and key is not None:

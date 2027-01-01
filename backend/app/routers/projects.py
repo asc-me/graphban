@@ -24,6 +24,7 @@ from app.security.deps import get_agent_key, get_current_user
 from app.services import areas as areas_svc
 from app.services import audit_export as audit_export_svc
 from app.services import code_sync
+from app.services import contract_signing as contract_signing_svc
 from app.services import contributions as contributions_svc
 from app.services import events as events_svc
 from app.services import gitops
@@ -211,7 +212,7 @@ def list_project_links(
     authz.require_readable(db, user.id, project_id)
     if db.get(Project, project_id) is None:
         raise HTTPException(404, "project not found")
-    rows = project_links_svc.list_touching(db, project_id)
+    rows = project_links_svc.list_touching(db, project_id, user_id=user.id)
     # Only the signed-in owner of the linked project answers a request (GRPH-3496).
     owner = authz.project_role(db, user.id, project_id) == "owner"
     for row in rows:
@@ -961,6 +962,87 @@ class ContractIn(BaseModel):
     body: str
 
 
+class SignIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    contract_hash: str
+
+
+class SendBackIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str
+
+
+def _negotiation_for_person(db: Session, user: User, link_id: str):
+    """The link's open negotiation, or the latest one; 404 when there is none."""
+    from sqlalchemy import select
+
+    from app.models import ContractNegotiation
+
+    link = _link_for_person(db, user, link_id)
+    neg = db.scalar(select(ContractNegotiation).where(
+        ContractNegotiation.link_id == link.id).order_by(
+        ContractNegotiation.created_at.desc(), ContractNegotiation.id.desc()).limit(1))
+    if neg is None:
+        raise HTTPException(404, "no negotiation on this link")
+    return link, neg
+
+
+def _signing_call(db: Session, user: User, link_id: str, action: str, fn):
+    link, neg = _negotiation_for_person(db, user, link_id)
+    try:
+        out = fn(neg.id)
+    except contract_signing_svc.NotOwner as e:
+        raise HTTPException(403, str(e)) from e
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except Validation as e:
+        raise HTTPException(409, str(e)) from e
+    for pid in (link.from_project_id, link.to_project_id):
+        events_svc.record_user(
+            db, user, action=action, target_type="project_link", target_id=link.id,
+            project_id=pid, meta={"negotiation_id": neg.id, "state": out["state"]})
+    return out
+
+
+@links_router.get("/{link_id}/negotiation")
+def get_link_negotiation(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The negotiation's clauses, state, signatures and what changed since an owner signed."""
+    _, neg = _negotiation_for_person(db, user, link_id)
+    return contract_signing_svc.read(db, neg.id)
+
+
+@links_router.post("/{link_id}/negotiation/sign")
+def sign_link_contract(
+    link_id: str,
+    body: SignIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """A signed-in owner signs the contract text they were shown (its hash)."""
+    return _signing_call(
+        db, user, link_id, "sign_contract",
+        lambda nid: contract_signing_svc.sign(
+            db, negotiation_id=nid, user_id=user.id, contract_hash_shown=body.contract_hash))
+
+
+@links_router.post("/{link_id}/negotiation/send-back")
+def send_back_link_contract(
+    link_id: str,
+    body: SendBackIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """A signed-in owner opens the negotiation again, with a note both agents get."""
+    return _signing_call(
+        db, user, link_id, "send_back_contract",
+        lambda nid: contract_signing_svc.send_back(
+            db, negotiation_id=nid, user_id=user.id, note=body.note))
+
+
 def _decide_link(db: Session, user: User, link_id: str, accept: bool):
     """Only a signed-in person who owns the linked project answers (GRPH-3496).
 
@@ -1002,6 +1084,47 @@ def decline_project_link(
 ):
     """The owner of the linked project declines; the asker may ask again after 7 days."""
     return _decide_link(db, user, link_id, False)
+
+
+class LinkActionsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    direction: str
+    actions: list[str]
+
+
+@links_router.put("/{link_id}/actions")
+def put_link_actions(
+    link_id: str,
+    body: LinkActionsIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Save the whole list of actions for one direction (GRPH-3666). Only a signed-in
+    person: the owner of the project the agents act in turns actions on or off, the
+    owner of the agents' own project only off. Keys and agents never reach this route."""
+    link = _link_for_person(db, user, link_id)
+    if link.removed_at is not None:
+        raise Refused(409, project_links_svc.filing_state(link),
+                      rule_id="project_links.actions_link_gone")
+    flag_was_set = bool(link.back_fixes_only)
+    try:
+        added, removed = project_links_svc.change_actions(
+            db, link, user_id=user.id, direction=body.direction, actions=body.actions)
+    except PermissionError as e:
+        raise Refused(403, str(e), rule_id="project_links.actions_owner_only") from e
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    if added or removed or (flag_was_set and not link.back_fixes_only):
+        db.commit()
+        if added or removed:
+            events_svc.record_project_link(
+                db, link, surface="rest", user=user, action="change_link_actions",
+                project_ids=(link.from_project_id, link.to_project_id),
+                extra={"changed_by_user_id": user.id, "direction": body.direction,
+                       "turned_on": added, "turned_off": removed})
+    out = project_links_svc.as_dict(link)
+    out["actions"] = project_links_svc.action_state(db, link, user.id)
+    return out
 
 
 @links_router.get("/{link_id}/contract")

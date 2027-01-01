@@ -6342,6 +6342,8 @@ class ContractNegotiation(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     stop_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The note an owner wrote when sending the negotiation back (GRPH-3673).
+    send_back_note: Mapped[str] = mapped_column(Text, default="", server_default="")
 
     __table_args__ = (
         Index("ix_contract_negotiations_link_id", "link_id"),
@@ -6393,6 +6395,29 @@ class ContractTurn(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     __table_args__ = (Index("ix_contract_turns_negotiation", "negotiation_id", "round"),)
+
+
+class ContractSignature(Base):
+    """One owner's signature on the whole contract text of a negotiation (GRPH-3673).
+
+    `contract_hash` is the hash of the text signed; `clauses` is a snapshot
+    `{clause_id: text}` of it, for what changed since. A cleared signature is marked
+    (`cleared_at`, `cleared_reason`), never deleted.
+    """
+
+    __tablename__ = "contract_signatures"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    negotiation_id: Mapped[str] = mapped_column(ForeignKey("contract_negotiations.id"))
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    user_id: Mapped[str] = mapped_column(String)
+    contract_hash: Mapped[str] = mapped_column(String)
+    clauses: Mapped[dict] = mapped_column(JSON, default=dict)
+    signed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cleared_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+
+    __table_args__ = (Index("ix_contract_signatures_negotiation", "negotiation_id"),)
 
 
 class Installation(Base):

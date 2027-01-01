@@ -41,6 +41,7 @@ RACED = {
     "services/rulings.py": "test_recording_an_arbiter_try_locks_the_wait_it_writes",
     "services/registration.py": "test_two_first_registration_ids_agree_on_the_locked_row",
     "services/negotiations.py": "test_a_turn_locks_the_negotiation_it_passes",
+    "services/contract_signing.py": "test_a_signature_locks_the_negotiation_it_signs",
     "services/rules_org.py": "test_two_rule_pulls_that_add_the_same_rule_queue_on_the_pull_row",
 }
 
@@ -625,3 +626,30 @@ def test_a_turn_locks_the_negotiation_it_passes(org):
         lambda v: negotiations.take_turn(
             v, negotiation_id=neg_id, side="from", new_clauses=["one"]),
     ), "the turn never contended for the negotiation row — the lock is absent"
+
+
+@postgres_only
+def test_a_signature_locks_the_negotiation_it_signs(org):
+    """GRPH-3673: `sign` reads the negotiation FOR UPDATE, so a signature and a change made
+    together queue on the row and the second sees the first."""
+    from app.models import Membership, Project, ProjectLink, User
+    from app.services import contract_signing, negotiations
+
+    s = SessionLocal()
+    try:
+        s.add(Project(id="lk_sg2", name="Other", tag="LS", org_id=org["org"]))
+        s.add(ProjectLink(id="pjl_sg", from_project_id=org["project"], to_project_id="lk_sg2"))
+        s.add(User(id="lk_signer", name="s", handle="lk_signer", email="s@x.test",
+                   password_hash="x"))
+        s.flush()
+        s.add(Membership(user_id="lk_signer", project_id=org["project"], role="owner",
+                         access="write"))
+        s.commit()
+        neg_id = negotiations.start(s, link_id="pjl_sg").id
+    finally:
+        s.close()
+
+    assert _blocks_while_row_is_locked(
+        f"SELECT id FROM contract_negotiations WHERE id = '{neg_id}' FOR KEY SHARE",
+        lambda v: contract_signing.send_back(
+            v, negotiation_id=neg_id, user_id="lk_signer", note="n"))

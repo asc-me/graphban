@@ -191,9 +191,13 @@ def test_rest_create_writes_both_ledgers_and_lists_direction(client, auth):
 
     outgoing = client.get(f"/api/projects/{source}/links", headers=auth)
     assert outgoing.status_code == 200
-    assert outgoing.json()["results"] == [{**link, "direction": "out", "can_answer": False}]
+    got = outgoing.json()["results"]
+    assert set(got[0].pop("actions")) == {"forward", "back"}  # GRPH-3666
+    assert got == [{**link, "direction": "out", "can_answer": False}]
     incoming = client.get(f"/api/projects/{target}/links", headers=auth)
-    assert incoming.json()["results"] == [{**link, "direction": "in", "can_answer": False}]
+    got = incoming.json()["results"]
+    assert set(got[0].pop("actions")) == {"forward", "back"}
+    assert got == [{**link, "direction": "in", "can_answer": False}]
 
 
 def test_reach_is_the_direct_target_only(client, auth):
