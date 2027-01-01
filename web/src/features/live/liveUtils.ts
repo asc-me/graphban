@@ -1,7 +1,7 @@
 import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import type { TicketStatusState } from "@/components/kit/TicketStatus";
 import { LIVE_STAGES } from "@/lib/types";
-import type { LiveUnheld, FleetOverview, LiveAgent, LiveBoard, LiveDelegationRow, LiveFeedRow, LiveFileKind, LiveFileState, LiveStage, LiveUser } from "@/lib/types";
+import type { LiveUnheld, FleetOverview, LiveAgent, LiveBoard, LiveDelegationRow, LiveFeedRow, LiveFileKind, LiveFileState, LiveRoomProgress, LiveRoomPrd, LiveStage, LiveUser } from "@/lib/types";
 
 /** Same mapping as Fleet: role colour is the status that role produces. */
 export const ROLE_TONE: Record<string, string> = {
@@ -744,4 +744,64 @@ export function ticketsByPrd(tickets: RoomTicket[]): { key: string; tickets: Roo
   return [...groups.entries()]
     .sort(([a], [b]) => (a === MAINTENANCE ? 1 : b === MAINTENANCE ? -1 : a.localeCompare(b)))
     .map(([key, ts]) => ({ key, tickets: ts }));
+}
+
+/** A room's at most five PRD lanes, ordered by most recent activity, plus the maintenance lane
+ *  last (GRPH-3521). Tickets with neither a PRD nor a line stay visible on the maintenance
+ *  lane. PRD titles and done/total counts come from the rooms read; absent read progress is
+ *  reported as unknown, never as 0 of 0. */
+export const MAX_PRD_LANES = 5;
+
+export interface PrdLane {
+  key: string;
+  kind: "prd" | "maintenance";
+  title: string | null;
+  done: number | null;
+  total: number | null;
+  lastActivity: string | null;
+  tickets: RoomTicket[];
+}
+
+export function prdLanes(
+  tickets: RoomTicket[],
+  prds: LiveRoomPrd[] | undefined,
+  maintenance: LiveRoomProgress | null | undefined,
+): { lanes: PrdLane[]; morePrds: number } {
+  const groups = ticketsByPrd(tickets);
+  const info = new Map((prds ?? []).map((p) => [p.key, p]));
+  const prd: PrdLane[] = groups
+    .filter((g) => g.key !== MAINTENANCE)
+    .map((g): PrdLane => {
+      const p = info.get(g.key);
+      return {
+        key: g.key,
+        kind: "prd",
+        title: p?.title ?? null,
+        done: p?.done ?? null,
+        total: p?.total ?? null,
+        lastActivity: p?.last_activity_at ?? null,
+        tickets: g.tickets,
+      };
+    })
+    .sort((a, b) => {
+      const aa = a.lastActivity ?? "";
+      const bb = b.lastActivity ?? "";
+      if (aa !== bb) return aa < bb ? 1 : -1;
+      return a.key.localeCompare(b.key);
+    });
+  const morePrds = Math.max(0, prd.length - MAX_PRD_LANES);
+  const lanes = prd.slice(0, MAX_PRD_LANES);
+  const maint = groups.find((g) => g.key === MAINTENANCE);
+  if (maint || (maintenance !== null && maintenance !== undefined)) {
+    lanes.push({
+      key: MAINTENANCE,
+      kind: "maintenance",
+      title: "Fixes with no PRD",
+      done: maintenance?.done ?? null,
+      total: maintenance?.total ?? null,
+      lastActivity: maintenance?.last_activity_at ?? null,
+      tickets: maint?.tickets ?? [],
+    });
+  }
+  return { lanes, morePrds };
 }
