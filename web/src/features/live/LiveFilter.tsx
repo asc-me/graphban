@@ -20,7 +20,7 @@ export function LiveFilter({
 }) {
   const listed = projects.filter((p) => showBenchmark || !p.is_benchmark || p.id === value);
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
       <label className="flex items-center gap-1.5 text-[12px] text-muted">
         <span>Show</span>
         <select

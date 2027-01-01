@@ -336,7 +336,7 @@ export function LiveView() {
               Who is on this project right now, what they hold, and whether a PR was recorded.
             </p>
           </div>
-          <div className="flex flex-none flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {view !== "agents" && (
               <LiveFilter
                 value={filterId}
