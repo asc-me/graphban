@@ -49,7 +49,8 @@ comparison. It runs no scans or tests and writes no attestation. Required CI sta
 
 The small backend check (GRPH-3610) has two modes, neither of which scans, runs a test or
 attests: --backend-plan prints the test files a diff selects, with a reason for each, and
---backend-history replays that on recent commits.
+--backend-history replays that on recent commits. GRPH-3611 reads that list and compares it
+with the full results CI already produced; this script still runs no test for that.
 """
 from __future__ import annotations
 

@@ -1634,7 +1634,13 @@ def _recorded_head_past(repo: Path, row: dict, head: str) -> str:
     if not newest or _same_tip(newest, head):
         return ""
     if _tip(repo, f"{head}^{{commit}}") and _tip(repo, f"{newest}^{{commit}}"):
-        return newest if wt_mod.is_ancestor(repo, head, newest) else ""
+        if wt_mod.is_ancestor(repo, head, newest):
+            return newest
+        if wt_mod.is_ancestor(repo, newest, head):
+            return ""  # `head` descends from the newest recorded head: it is the later one
+        # GRPH-3659. A rebase replaces a head: the old one is not an ancestor of the new
+        # one. The record's order still says which came later, so a red (or cancelled) run
+        # on the replaced head is not charged to the item.
     at = [i for i, sha in enumerate(heads) if _same_tip(sha, head)]
     new = [i for i, sha in enumerate(heads) if _same_tip(sha, newest)]
     return newest if at and new and at[0] < new[0] else ""
