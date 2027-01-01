@@ -2180,6 +2180,44 @@ describe("Triage list rows say each fact once (GRPH-3640)", () => {
     expect(questionRow).not.toHaveTextContent("needs a decision");
   });
 
+  it("names the blocked dependency once, keeping the explanation and the rank", async () => {
+    const waiting: TriageFeedRow = {
+      ...blocker, id: "CP-905", work: "maintenance", outpost: "Host not recorded",
+      waiting_on: { id: "CP-898", title: "Credentials panel", status: "blocked" },
+      next_step: "Waiting on CP-898, which is also blocked",
+    };
+    m.projectTriage.mockResolvedValue(feed([waiting]));
+    renderTriage();
+    await openAll();
+    const row = await within(await screen.findByRole("listbox")).findByRole("option");
+    factsOnceInOrder(row, ["Waiting on CP-898, which is also blocked", "CP-905", "waiting on other work", "worker-3"]);
+    expect(row.textContent?.match(/CP-898/g)).toHaveLength(1);
+  });
+
+  it("keeps the immediate dependency when the next step names a different ticket down the chain", async () => {
+    const waiting: TriageFeedRow = {
+      ...blocker, next_step: "Waiting on GRPH-8981, which is also blocked",
+    };
+    m.projectTriage.mockResolvedValue(feed([waiting]));
+    renderTriage();
+    await openAll();
+    const row = await within(await screen.findByRole("listbox")).findByRole("option");
+    expect(within(row).getByTestId("row-next-step")).toHaveTextContent("Waiting on GRPH-8981, which is also blocked");
+    expect(within(row).getByTestId("row-meta")).toHaveTextContent("waiting on GRPH-898");
+  });
+
+  it("shows Your step once when the rank repeats the next step with different casing", async () => {
+    const step: TriageFeedRow = {
+      ...blocker, view: "needs_you", group: "other", waiting_on: undefined,
+      next_step: "Your step", rank_reason: "your step",
+    };
+    m.projectTriage.mockResolvedValue(feed([step]));
+    renderTriage();
+    const row = await within(await screen.findByRole("listbox")).findByRole("option");
+    factsOnceInOrder(row, ["Your step", "GRPH-905", "worker-3"]);
+    expect(row.textContent?.match(/your step/gi)).toHaveLength(1);
+  });
+
   it("nobody alerted, a question, and the PRD link, project link and answered facts stay on the row", async () => {
     const alerted: TriageFeedRow = {
       ...blocker, id: "GRPH-A", title: "Nobody was told", owner: "worker-3",
@@ -2228,6 +2266,7 @@ describe("Triage list rows say each fact once (GRPH-3640)", () => {
     expect(text("plk_abc123")).toHaveTextContent("PAA-P1 → PBB-P2 · asked by agent-a (Ann)");
     expect(text("pjl_abc123")).toHaveTextContent("ledger → prj_core · asked by GRPH-A1");
     expect(text("GRPH-907")).toHaveTextContent("answered by GRPH-A7 (agent)");
+    expect(within(text("GRPH-907")).getByTestId("row-meta")).toHaveTextContent(/^GRPH-907 · answered by GRPH-A7 \(agent\)$/);
   });
 
   it("the group count follows the filters", async () => {

@@ -156,9 +156,12 @@ function repeatsRank(part: string, rank: string | undefined): boolean {
 }
 
 /** The last line of a row, facts said once: what the row is, then its own particulars. */
-function metaOf(r: TriageFeedRow): ReactNode {
+function metaOf(r: TriageFeedRow, step: string): ReactNode {
   if (r.kind === "blocker") {
-    const state = r.question_state ? null : r.decision ? "needs a decision" : r.waiting_on ? `waiting on ${r.waiting_on.id}` : null;
+    // The next step names the end of the chain. Keep the immediate dependency if it differs.
+    // Compare the whole ticket key before the optional ", which is also blocked" suffix.
+    let state = r.question_state ? null : r.decision ? "needs a decision" : r.waiting_on ? `waiting on ${r.waiting_on.id}` : null;
+    if (state?.toLowerCase() === step.split(",", 1)[0]) state = null;
     const claim = r.agent?.model ? null : (r.owner ?? "unclaimed");
     const blocks = r.blocks ? `blocks ${r.blocks.id}${r.blocks_more ? ` +${r.blocks_more}` : ""}` : null;
     return [blocks, claim, state].filter((p): p is string => !!p && !repeatsRank(p, r.rank_reason)).join(" · ");
@@ -710,6 +713,10 @@ export function TriageView() {
               shown.map((r, i) => {
                 const on = r.id === sel?.id;
                 const tag = tagOf(r);
+                const nextStep = leaving[r.id]?.ok ? "Answered" : (r.next_step ?? "Not recorded");
+                const step = nextStep.trim().toLowerCase();
+                const rank = r.rank_reason?.trim().toLowerCase() === step ? null : r.rank_reason;
+                const meta = metaOf(r, step);
                 // Needs you is grouped (the approved design); the server orders the rows, the
                 // page names each group at its first row.
                 const header = tab === "needs_you" && (i === 0 || shown[i - 1].group !== r.group)
@@ -739,7 +746,7 @@ export function TriageView() {
                           bot, type of work and PRD; id and why it is ranked here. Each is one
                           line of text, so it wraps as text and not as columns. */}
                       <div className="mt-0.5 pl-[18px] text-small text-fg-2" data-testid="row-next-step">
-                        {leaving[r.id]?.ok ? <span className="text-st-done">Answered</span> : (r.next_step ?? "Not recorded")}
+                        {leaving[r.id]?.ok ? <span className="text-st-done">{nextStep}</span> : nextStep}
                       </div>
                       <div className="mt-0.5 pl-[18px] font-mono text-meta text-faint-2" data-testid="row-work">
                         {r.agent?.model && (
@@ -754,9 +761,10 @@ export function TriageView() {
                         {r.outpost ? ` · ${r.outpost}` : ""}
                       </div>
                       <div className="mt-0.5 pl-[18px] font-mono text-meta text-faint-2" data-testid="row-meta">
-                        <span className={tag.text}>{tag.word}</span> · {r.id}
-                        {r.rank_reason ? ` · ${r.rank_reason}` : ""}
-                        {metaOf(r) ? <> · {metaOf(r)}</> : null}
+                        {tag.word.toLowerCase() !== step && <><span className={tag.text}>{tag.word}</span> · </>}
+                        {r.id}
+                        {rank ? ` · ${rank}` : ""}
+                        {meta ? <> · {meta}</> : null}
                         {r.kind === "blocker" && r.nobody_alerted && <span className="text-st-blocked"> · nobody alerted</span>}
                         {r.kind === "blocker" && r.also_questions?.length ? " · + a question" : ""}
                       </div>
