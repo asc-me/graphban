@@ -482,7 +482,7 @@ export function TriageView() {
       <div className="flex max-w-full flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-6 py-3" data-testid="place-header">
         <h1 className="flex items-baseline gap-2.5 text-[21px] font-semibold leading-none text-fg" title="Decide what's waiting on you: blockers, bugs, requests, collisions.">
           Triage
-          <span className="font-mono text-[12.5px] font-normal text-muted" data-testid="place-header-tag">{active?.tag ?? "—"}</span>
+          <span className="font-mono text-body font-normal text-muted" data-testid="place-header-tag">{active?.tag ?? "—"}</span>
         </h1>
         <span className="sr-only">Decide what's waiting on you: blockers, bugs, requests, collisions.</span>
         <button
@@ -717,7 +717,7 @@ export function TriageView() {
                       className={`m-1.5 cursor-pointer relative rounded-lg border px-3 py-2 ${on ? "border-control bg-surface-3" : "border-transparent hover:bg-surface-2"}`}
                     >
                                       <div className="flex items-start gap-2.5">
-                        <span className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${on ? "text-fg" : "text-fg-2"}`}>{rowTitle(r)}</span>
+                        <span className={`min-w-0 flex-1 text-lead font-medium leading-snug ${on ? "text-fg" : "text-fg-2"}`}>{rowTitle(r)}</span>
                         <span className="shrink-0 font-mono text-[11.5px] text-faint-2">{formatAge(r.age_seconds)}</span>
                       </div>
                       {/* The approved design's four lines: title and age (above); next step;
@@ -726,7 +726,7 @@ export function TriageView() {
                       <div className="mt-0.5 text-[13px] text-fg-2" data-testid="row-next-step">
                         {leaving[r.id]?.ok ? <span className="text-st-done">{nextStep}</span> : r.view === "needs_you" ? <span className="text-st-review">{nextStep}</span> : nextStep}
                       </div>
-                      <div className="mt-0.5 text-[12.5px] text-muted" data-testid="row-work">
+                      <div className="mt-0.5 text-body text-muted" data-testid="row-work">
                         {r.agent?.model && (
                           <span className="mr-1.5 inline-block align-middle">
                             <TriageBot hop={on} move={askerMove(leaving[r.id]?.mode)}>
@@ -893,5 +893,5 @@ function ClearCard({ processed }: { processed: number }) {
 }
 
 function Kbd({ children }: { children: ReactNode }) {
-  return <kbd className="rounded border border-control bg-surface-3 px-1 font-mono text-[11px] text-muted">{children}</kbd>;
+  return <kbd className="rounded border border-control bg-surface-3 px-1 font-mono text-small text-muted">{children}</kbd>;
 }

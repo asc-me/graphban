@@ -59,17 +59,17 @@ function AnswerOptions({
       {a.key && <kbd className="rounded bg-surface-3 px-1 font-mono text-[11.5px] text-muted">{a.key.toUpperCase()}</kbd>}
       <span className="min-w-0 flex-1 break-words text-left">{a.label}</span>
       {bothRecommend && a.label === bothRecommend && (
-        <span data-testid="both-option" className="ml-auto shrink-0 text-[12.5px] text-purple">
+        <span data-testid="both-option" className="ml-auto shrink-0 text-body text-purple">
           Both recommend this
         </span>
       )}
       {!bothRecommend && recommendedOption && a.label === recommendedOption && (
-        <span data-testid="recommended-option" className="ml-auto shrink-0 text-[12.5px] text-purple">
+        <span data-testid="recommended-option" className="ml-auto shrink-0 text-body text-purple">
           Arbiter's answer
         </span>
       )}
       {!bothRecommend && askerOption && a.label === askerOption && (
-        <span data-testid="asker-option" className="ml-auto shrink-0 text-[12.5px] text-accent">
+        <span data-testid="asker-option" className="ml-auto shrink-0 text-body text-accent">
           Asking agent's answer
         </span>
       )}
@@ -157,7 +157,7 @@ function Paths({ label, paths }: { label: string; paths: string[] }) {
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[12.5px] text-muted">{label}</dt>
+      <dt className="text-body text-muted">{label}</dt>
       <dd className="mt-0.5 break-words text-[13.5px] text-fg-2">{children}</dd>
     </div>
   );
@@ -757,7 +757,7 @@ function AskerCard({ row, askerAction, onAction, collapseAgree, agrees, leaving 
       <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg-2">
         The agent that asked recommends
         {row.agent && recorded(row.agent.model) && (
-          <span className="ml-auto inline-flex items-center gap-1.5 text-[12.5px] font-normal text-muted">
+          <span className="ml-auto inline-flex items-center gap-1.5 text-body font-normal text-muted">
             <TriageBot hop move={askerMove(leaving)}>
               <ThemedAgentFace size={12} vendor={faceVendor(row.agent.harness, row.agent.vendor)} model={row.agent.model} eyes {...workFace(row.work)} />
             </TriageBot>
@@ -883,7 +883,7 @@ function Recommendation({ decision, acceptAction, onAction, agreedWith, holdHeig
             {[0, 1, 2].map((i) => <span key={i} className="triage-dot" style={{ animationDelay: `${i * 0.2}s` }}>.</span>)}
           </span>
         )}
-        {!combined && <span className="ml-auto inline-flex items-center gap-1.5 text-[12.5px] font-normal text-muted">{arbiterBot}{arbiterModel}</span>}
+        {!combined && <span className="ml-auto inline-flex items-center gap-1.5 text-body font-normal text-muted">{arbiterBot}{arbiterModel}</span>}
       </div>
       <div className={holdHeight ? "min-h-0 flex-1 overflow-y-auto" : undefined}>
         {busyWord && (
