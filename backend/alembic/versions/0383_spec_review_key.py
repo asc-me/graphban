@@ -1,15 +1,15 @@
 """spec-review keys: the seat and the spec a reviewer's key is bound to (GRPH-3467).
 
-Revision ID: 0382
-Revises: 0381
+Revision ID: 0383
+Revises: 0382
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0382"
-down_revision: Union[str, None] = "0381"
+revision: str = "0383"
+down_revision: Union[str, None] = "0382"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
