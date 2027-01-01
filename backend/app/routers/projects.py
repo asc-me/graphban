@@ -870,6 +870,50 @@ def set_contribution(
     return saved
 
 
+class ContributionTargetReport(BaseModel):
+    """What the watcher read of a target, and when. Never the GitHub login.
+
+    `target_repo` is the target that read happened against. A report about a different
+    target than the one now stored is refused, so a late report cannot mark the new target.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    target_repo: str
+    readable: bool
+    checked_at: datetime | None = None
+
+
+@router.post("/{project_id}/contributions/target-report")
+def report_contribution_target(
+    project_id: str,
+    body: ContributionTargetReport,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """A watcher reports whether it could read a repository's target (GRPH-3556, P170).
+
+    The target is read on the watcher's machine with that person's GitHub login; the request
+    carries the target that was read, the outcome and its time, never the login. A report
+    whose target is not the one now stored is 422 and leaves the stored state and time.
+    An API key with write reach for the project may report, as may a signed-in writer.
+    The reply is the stored setting.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        saved = contributions_svc.record_target_report(
+            db, project_id, body.repo, target_repo=body.target_repo,
+            readable=body.readable, checked_at=body.checked_at,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
 @router.get("/{project_id}/areas")
 def get_areas(project_id: str, db: Session = Depends(get_db),
               user: User = Depends(get_current_user)):

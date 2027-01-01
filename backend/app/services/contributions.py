@@ -15,18 +15,29 @@ behaves exactly as before. This module is the only writer of those rows.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.errors import Validation
-from app.models import RepoContribution
+from app.models import RepoContribution, utcnow
 from app.services.projects import normalize_repo_url
 
 METHODS = ("own", "fork", "follow", "shared")
 DEFAULT_METHOD = "own"
 #: Methods that track a different target repository.
 TARGETED_METHODS = ("fork", "follow")
+#: What a watcher last read of the target (GRPH-3556). Unknown until a watcher reports, so
+#: an unreported target is never shown as readable.
+TARGET_UNKNOWN = "unknown"
+TARGET_READABLE = "readable"
+TARGET_UNREADABLE = "unreadable"
+TARGET_STATES = (TARGET_UNKNOWN, TARGET_READABLE, TARGET_UNREADABLE)
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 def _key(raw: str, *, field: str = "repository") -> str:
@@ -72,6 +83,7 @@ def row_for(db: Session, project_id: str, repo: str) -> RepoContribution | None:
 
 def view(repo: str, row: RepoContribution | None = None) -> dict:
     """The public shape of a setting. A missing row is `own`."""
+    checked = row.target_checked_at if row is not None else None
     return {
         "repo": _key(repo),
         "method": row.method if row is not None else DEFAULT_METHOD,
@@ -79,6 +91,9 @@ def view(repo: str, row: RepoContribution | None = None) -> dict:
         "target_branch": row.target_branch if row is not None else None,
         "auto_merge": bool(row.auto_merge) if row is not None else False,
         "never_sent_paths": list(row.never_sent_paths or []) if row is not None else [],
+        "target_state": (row.target_state if row is not None else TARGET_UNKNOWN)
+        or TARGET_UNKNOWN,
+        "target_checked_at": _aware(checked).isoformat() if checked else None,
     }
 
 
@@ -144,6 +159,7 @@ def set_contribution(
         normalized_target = normalized_repo
 
     row = row_for(db, project_id, normalized_repo)
+    previous_target = row.target_repo if row is not None else None
     if row is None:
         row = RepoContribution(
             id=uuid.uuid4().hex, project_id=project_id, repo=normalized_repo
@@ -151,9 +167,53 @@ def set_contribution(
         db.add(row)
     row.method = cleaned_method
     row.target_repo = normalized_target
+    if normalized_target != previous_target or not normalized_target:
+        # A different target has not been read yet; the old report was about another repo.
+        row.target_state = TARGET_UNKNOWN
+        row.target_checked_at = None
     row.target_branch = _branch(target_branch)
     row.auto_merge = bool(auto_merge)
     row.never_sent_paths = _paths(never_sent_paths)
+    db.flush()
+    return view(normalized_repo, row)
+
+
+def record_target_report(
+    db: Session,
+    project_id: str,
+    repo: str,
+    *,
+    target_repo: str,
+    readable: bool,
+    checked_at: datetime | None = None,
+) -> dict:
+    """Store what a watcher read of this repository's target, and when it read it.
+
+    `target_repo` is the target the watcher actually read. It is normalized with `_key` and
+    must be the stored target: a report about a target the row no longer names is refused,
+    and the stored state and time stay as they were. The person's GitHub login stays on the
+    watcher's machine and is never stored or passed here. A repository without a stored
+    target cannot be reported and is refused rather than silently creating a setting.
+    """
+    normalized_repo = _key(repo)
+    row = row_for(db, project_id, normalized_repo)
+    if row is None:
+        raise Validation(
+            f"no contribution setting is stored for {normalized_repo}; the watcher reports "
+            "only a repository with a target"
+        )
+    if not row.target_repo:
+        raise Validation(
+            f"contribution method {row.method!r} has no target to read for {normalized_repo}"
+        )
+    reported = _key(target_repo, field="target repository")
+    if reported != row.target_repo:
+        raise Validation(
+            f"this report read {reported}, and the stored target is {row.target_repo}"
+        )
+    at = _aware(checked_at or utcnow()).astimezone(timezone.utc)
+    row.target_state = TARGET_READABLE if readable else TARGET_UNREADABLE
+    row.target_checked_at = at
     db.flush()
     return view(normalized_repo, row)
 
