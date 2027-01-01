@@ -298,6 +298,37 @@ def test_dry_run_lists_everything_and_spawns_nothing(repo, monkeypatch, capsys):
     assert spawned == []
 
 
+def test_describe_multiplies_estimated_spend_by_repeats(repo):
+    plan = R.build_plan([task(repo, "t1")], adapter="fake:m", model="m",
+                        suite_id="s", suite_version="1")
+    plan.repeats = 3
+    text = "\n".join(plan.describe())
+    assert "estimated spend ~180000 tokens over 1 task(s) x 3 repeats" in text
+
+
+def test_with_no_repeats_flag_a_full_run_uses_3_and_a_quick_run_uses_1(repo, monkeypatch, capsys):
+    """`run_cli` injects `--repeats 1`, so this calls `cli.main` with no flag.
+    Sabotage: change `(1 if plan.quick else 3)` and this fails."""
+    spawned: list = []
+    patch_cli(monkeypatch, [row(repo)], spawned)
+    assert cli.main(["bench", "run", "--server", "http://x", "--project", "p",
+                     "--suite", "repo", "--adapter", "claude:haiku", "--dry-run"]) == 0
+    full = capsys.readouterr().out
+    assert "each task runs 3 times" in full
+    assert "estimated spend ~180000 tokens over 1 task(s) x 3 repeats" in full
+
+    assert cli.main(["bench", "run", "--server", "http://x", "--project", "p",
+                     "--suite", "template", "--quick", "--adapter", "claude:haiku",
+                     "--dry-run"]) == 0
+    quick = capsys.readouterr().out
+    assert "each task runs" not in quick
+    quick_tasks = [t for t in R.template_suite().tasks if t.quick]
+    spend = sum(R.estimate_tokens(t) for t in quick_tasks)
+    assert f"estimated spend ~{spend} tokens over {len(quick_tasks)} task(s)" in quick
+    assert "x 3 repeats" not in quick
+    assert spawned == []
+
+
 def test_repo_suite_with_no_tasks_exits_2(monkeypatch, capsys):
     patch_cli(monkeypatch, [], [])
     assert run_cli("--suite", "repo", "--adapter", "claude") == 2

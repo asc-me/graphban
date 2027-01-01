@@ -27,7 +27,10 @@ from app.services.harness import CAPABILITY_LEAVES, FAMILIES, AttemptRefused
 OUTCOMES = ("never_registered", "no_branch", "check_red", "check_green", "timed_out",
             "harness_error", "bounce", "sign_off", "vendor_refused")
 PLUMBING = ("never_registered", "harness_error", "vendor_refused")
-MAX_TASKS = 1000
+#: Live limit for `open_run` and `adopt_tasks`. The request block below used to rebind
+#: this name to 500, so a change here never took effect; that limit is now
+#: `MAX_REQUEST_TASKS`. 500 is the value those two functions have actually enforced.
+MAX_TASKS = 500
 #: The column widths in `bench_runs` / `bench_baselines`: a longer value is refused by name
 #: rather than reaching Postgres as a truncation error.
 FIELD_MAX = {"vendor": 32, "model": 64, "binary_version": 32, "suite_id": 64,
@@ -825,7 +828,9 @@ PAIR_STATES = ("pending", "running") + PAIR_SETTLED
 DEFAULT_LEASE_SECONDS = 300
 MAX_LEASE_SECONDS = 3600
 MAX_PAIRS = 200
-MAX_TASKS = 500
+#: Bench-request task-id lists. Named apart from `MAX_TASKS` so a run-limit edit is not
+#: overwritten at import (GRPH-3700 bounce).
+MAX_REQUEST_TASKS = 500
 TASK_SETTLED = ("done", "skipped")
 
 
@@ -1146,8 +1151,9 @@ def _pair(raw) -> dict:
     out["vendor"] = canonical_vendor(out["vendor"])
     ids = raw.get("tasks")
     if ids is not None:
-        if not isinstance(ids, list) or len(ids) > MAX_TASKS:
-            raise AttemptRefused(f"tasks must be a list of at most {MAX_TASKS} task ids", status=422)
+        if not isinstance(ids, list) or len(ids) > MAX_REQUEST_TASKS:
+            raise AttemptRefused(
+                f"tasks must be a list of at most {MAX_REQUEST_TASKS} task ids", status=422)
         out["task_ids"] = [str(i["task_id"] if isinstance(i, dict) else i) for i in ids]
     return out
 

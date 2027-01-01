@@ -235,6 +235,17 @@ def test_a_run_number_must_be_a_positive_integer(client, env):
     assert r.status_code == 422
 
 
+def test_open_run_limit_is_max_tasks_not_the_request_limit(client, env, monkeypatch):
+    """The request block used to rebind MAX_TASKS, so a run-limit edit never took effect."""
+    monkeypatch.setattr(bench_svc, "MAX_TASKS", 1)
+    r = _open(client, env)
+    assert r.status_code == 422 and "1 to 1" in r.text
+    monkeypatch.setattr(bench_svc, "MAX_TASKS", 500)
+    monkeypatch.setattr(bench_svc, "MAX_REQUEST_TASKS", 1)
+    r = _open(client, env)
+    assert r.status_code == 200, r.text
+
+
 def _mcp(client, key, name, args):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": name, "arguments": args}}

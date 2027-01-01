@@ -3545,6 +3545,7 @@ def _bench_run(args: argparse.Namespace) -> int:
     if repeats < 1:
         print("gbfleet bench run: --repeats must be at least 1", file=sys.stderr)
         return 2
+    plan.repeats = repeats
     for line in plan.describe():
         print(line)
     if repeats > 1:

@@ -97,6 +97,8 @@ class Plan:
     #: The run plans the suite's fixed quick sample (`--quick`): posted as `quick`, so the box
     #: labels the baseline quick and never lets it stand in for a full one (GRPH-P113).
     quick: bool = False
+    #: How many times each task runs (`--repeats`). The dry-run spend line multiplies by this.
+    repeats: int = 1
 
     @property
     def estimated_tokens(self) -> int:
@@ -111,7 +113,12 @@ class Plan:
             lines.append(f"  {p.task.id} [{p.task.size_band}] ~{p.tokens} tokens")
         for s in self.skipped:
             lines.append(f"  skipped {s.task_id}: {s.reason}")
-        lines.append(f"estimated spend ~{self.estimated_tokens} tokens over {len(self.tasks)} task(s)")
+        repeats = max(1, int(self.repeats))
+        spend = self.estimated_tokens * repeats
+        line = f"estimated spend ~{spend} tokens over {len(self.tasks)} task(s)"
+        if repeats > 1:
+            line += f" x {repeats} repeats"
+        lines.append(line)
         return lines
 
 

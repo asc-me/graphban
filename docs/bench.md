@@ -270,7 +270,9 @@ gbfleet bench run --suite repo --adapter claude:opus --repo . --server https://g
 ```
 
 `--dry-run` lists the tasks, the adapter, the model and the estimated spend, and spawns
-nothing. Run it before a full run. Add `--quick` to run only the quick sample, and `--repeats N` to set how many times each task runs.
+nothing. The estimate multiplies each task's tokens by `--repeats` (3 on a full run, 1
+on `--quick`, unless you set N). Run it before a full run. Add `--quick` to run only
+the quick sample, and `--repeats N` to set how many times each task runs.
 
 Compare two of your runs side by side:
 
