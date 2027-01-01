@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Rooms } from "@/features/live/Rooms";
@@ -302,4 +303,149 @@ describe("Room movement (GRPH-3520)", () => {
       expect(reduced).toMatch(new RegExp(`${cls.replace(".", "\\.")}\\s*\\{\\s*animation:\\s*none`));
     }
   });
+
+  it("starts from the pill centre just before the change, after the page has moved", () => {
+    setReducedMotion(false);
+    const offset = { x: 0, y: 0 };
+    const layout = installPillLayout(offset);
+    try {
+      const view = render(<TravelHarness phase="review" />);
+      // The last poll has happened. Scroll and a wider room both move the pill before the next one.
+      offset.x = 173;
+      offset.y = -150;
+      view.rerender(<TravelHarness phase="build" />);
+      const flight = layout.calls.find((c) => c.id === "CORE-104");
+      expect(flight).toBeTruthy();
+      const start = centre(pillBox("review", offset));
+      const landed = centre(pillBox("build", offset));
+      const stale = centre(pillBox("review", { x: 0, y: 0 }));
+      const first = translateOf(flight!.frames[0]!);
+      expect(Math.abs(first.x - (start.x - landed.x))).toBeLessThan(1);
+      expect(Math.abs(first.y - (start.y - landed.y))).toBeLessThan(1);
+      expect(Math.abs(first.y - (stale.y - landed.y))).toBeGreaterThan(100);
+      const station = centre(stationBox("review", offset));
+      expect(Math.abs(first.x - (station.x - landed.x))).toBeGreaterThan(4);
+      expect(flight!.duration).toBe(1100);
+    } finally {
+      layout.restore();
+    }
+  });
+
+  it("a click during a trip does not restart it, and a later click does not replay it", () => {
+    setReducedMotion(false);
+    const offset = { x: 0, y: 0 };
+    const layout = installPillLayout(offset);
+    try {
+      const view = render(<TravelHarness phase="review" />);
+      view.rerender(<TravelHarness phase="build" />);
+      expect(layout.calls.map((c) => c.id)).toEqual(["CORE-104"]);
+      fireEvent.click(ticketEl("Core", "CORE-101"));
+      expect(screen.getByTestId("travel-clicks")).toHaveTextContent("1");
+      fireEvent.click(ticketEl("Core", "CORE-102"));
+      expect(screen.getByTestId("travel-clicks")).toHaveTextContent("2");
+      expect(layout.calls.map((c) => c.id)).toEqual(["CORE-104"]);
+      view.rerender(<TravelHarness phase="merge" />);
+      expect(layout.calls.map((c) => c.id)).toEqual(["CORE-104", "CORE-104"]);
+    } finally {
+      layout.restore();
+    }
+  });
 });
+
+const TOP_STAGES = ["spec", "plan", "build", "review"];
+const BOTTOM_STAGES = ["merge", "release", "learn"];
+
+function domRect(left: number, top: number, width: number, height: number): DOMRect {
+  return {
+    x: left, y: top, left, top, width, height,
+    right: left + width, bottom: top + height,
+    toJSON() { return {}; },
+  } as DOMRect;
+}
+
+function stationBox(stage: string, offset: { x: number; y: number }): DOMRect {
+  const top = TOP_STAGES.indexOf(stage);
+  if (top >= 0) return domRect(40 + top * 140 + offset.x, 80 + offset.y, 110, 112);
+  const bottom = BOTTOM_STAGES.indexOf(stage);
+  return domRect(320 - bottom * 140 + offset.x, 280 + offset.y, 110, 112);
+}
+
+/** A pill sits inside its station, not on the station centre, so a missing fromPoint cannot pass. */
+function pillBox(stage: string, offset: { x: number; y: number }): DOMRect {
+  const station = stationBox(stage, offset);
+  return domRect(station.left + 8, station.top + 36, 48, 22);
+}
+
+function centre(rect: DOMRect): { x: number; y: number } {
+  return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+}
+
+function translateOf(frame: Keyframe): { x: number; y: number } {
+  const transform = typeof frame.transform === "string" ? frame.transform : "";
+  const match = transform.match(/translate\(([-\d.]+)px,\s*([-\d.]+)px\)/);
+  return { x: Number(match?.[1]), y: Number(match?.[2]) };
+}
+
+function installPillLayout(offset: { x: number; y: number }) {
+  const prevRect = HTMLElement.prototype.getBoundingClientRect;
+  const animateDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "animate");
+  const calls: { id: string; frames: Keyframe[]; duration: number }[] = [];
+  HTMLElement.prototype.getBoundingClientRect = function () {
+    const el = this as HTMLElement;
+    const kind = el.getAttribute("data-testid");
+    const stage = kind === "station"
+      ? el.getAttribute("data-stage")
+      : kind === "room-ticket"
+        ? el.closest("[data-testid='station']")?.getAttribute("data-stage") ?? null
+        : null;
+    if (kind === "station" && stage) return stationBox(stage, offset);
+    if (kind === "room-ticket" && stage) return pillBox(stage, offset);
+    return prevRect.call(this);
+  };
+  HTMLElement.prototype.animate = function (frames, options) {
+    const timing = typeof options === "number" ? { duration: options } : options ?? {};
+    calls.push({
+      id: (this as HTMLElement).getAttribute("data-ticket") ?? "",
+      frames: Array.isArray(frames) ? frames : [],
+      duration: Number(timing.duration ?? 0),
+    });
+    return { cancel() {}, finished: Promise.resolve() } as unknown as Animation;
+  };
+  return {
+    calls,
+    restore() {
+      HTMLElement.prototype.getBoundingClientRect = prevRect;
+      if (animateDesc) Object.defineProperty(HTMLElement.prototype, "animate", animateDesc);
+      else delete (HTMLElement.prototype as { animate?: unknown }).animate;
+    },
+  };
+}
+
+/** Clicks bump local state so Rooms redraws without a new poll, which is what replayed a trip. */
+function TravelHarness({ phase }: { phase: "review" | "build" | "merge" }) {
+  const [clicks, setClicks] = useState(0);
+  const kept = useRef<{ phase: string; rooms: LiveRoom[] } | null>(null);
+  if (!kept.current || kept.current.phase !== phase) {
+    kept.current = {
+      phase,
+      rooms: [roomWith([
+        { id: "CORE-104", stage: phase },
+        { id: "CORE-101", stage: "spec", held: false },
+        { id: "CORE-102", stage: "plan", held: false },
+      ])],
+    };
+  }
+  return (
+    <div>
+      <span data-testid="travel-clicks">{clicks}</span>
+      <Rooms
+        rooms={kept.current.rooms}
+        initialView="stage"
+        hidden={new Set()}
+        onHide={() => {}}
+        onShow={() => {}}
+        onTicket={() => setClicks((n) => n + 1)}
+      />
+    </div>
+  );
+}

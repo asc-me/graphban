@@ -22,19 +22,53 @@ interface RoomMotion {
   latest: Map<string, TicketMove>;
 }
 
+const NO_MOVED: Set<string> = new Set();
+const NO_TRAVEL: Map<string, TicketMove> = new Map();
+
+/** Pill centres in viewport pixels, while the DOM still shows the previous poll. */
+function pillCentres(root: HTMLElement): Map<string, { x: number; y: number }> {
+  const seated = new Map<string, { x: number; y: number }>();
+  for (const roomEl of root.querySelectorAll<HTMLElement>('[data-testid="live-room"]')) {
+    const project = roomEl.dataset.project;
+    if (!project) continue;
+    for (const pill of roomEl.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+      const id = pill.dataset.ticket;
+      if (!id) continue;
+      const rect = pill.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) continue;
+      seated.set(`${project}:${id}`, {
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+      });
+    }
+  }
+  return seated;
+}
+
 /** Which tickets changed stage since the previous poll of the rooms, and the latest change
  *  in each room. The first read moves nothing: there is no earlier stage to travel from.
  *  Held and unheld tickets are both watched; only the latest polled stage counts. Each moved
- *  ticket carries its previous pill centre so it travels from the old station, not its
- *  destination. */
+ *  ticket carries the pill centre from just before this commit, so a scroll or a layout
+ *  change since the last poll is included. A viewport point saved at that poll is not. */
 function useMovedTickets(
   rooms: LiveRoom[],
   rootRef: React.RefObject<HTMLDivElement | null>,
 ): RoomMotion {
   const prev = React.useRef<Map<string, SeenTicket> | null>(null);
   const positions = React.useRef<Map<string, { x: number; y: number }>>(new Map());
+  const measuredFor = React.useRef<LiveRoom[] | null>(null);
   const kept = React.useRef<Map<string, TicketMove>>(new Map());
   const settle = React.useRef<number | null>(null);
+  // Render still sees the previous commit's pills. Read them now, before this commit
+  // moves a ticket into its new station. The next poll is about 50s later; the page may
+  // have scrolled or a room may have been hidden since the centres were last needed.
+  if (measuredFor.current !== rooms) {
+    measuredFor.current = rooms;
+    if (rootRef.current) {
+      const fresh = pillCentres(rootRef.current);
+      if (fresh.size > 0) positions.current = fresh;
+    }
+  }
   const [motion, setMotion] = React.useState<RoomMotion>(() => ({
     moved: new Set(),
     changes: new Map(),
@@ -84,26 +118,6 @@ function useMovedTickets(
     }
     prev.current = now;
     kept.current = latest;
-    // Remember where every pill sits now, for the next poll's travel start.
-    const seated = new Map<string, { x: number; y: number }>();
-    const root = rootRef.current;
-    if (root) {
-      for (const roomEl of root.querySelectorAll<HTMLElement>('[data-testid="live-room"]')) {
-        const project = roomEl.dataset.project;
-        if (!project) continue;
-        for (const pill of roomEl.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
-          const id = pill.dataset.ticket;
-          if (!id) continue;
-          const rect = pill.getBoundingClientRect();
-          if (rect.width === 0 && rect.height === 0) continue;
-          seated.set(`${project}:${id}`, {
-            x: rect.left + rect.width / 2,
-            y: rect.top + rect.height / 2,
-          });
-        }
-      }
-    }
-    positions.current = seated;
     setMotion({ moved: next, changes, latest });
     // A poll that repeats the same read does not re-render through React Query's structural
     // sharing, so clear the travel style and landing ring once they have both finished.
@@ -193,6 +207,35 @@ export function Rooms({
   const reduced = useReducedMotion();
   const rootRef = React.useRef<HTMLDivElement>(null);
   const { moved, changes, latest } = useMovedTickets(rooms, rootRef);
+  // One map per poll. A fresh Map on every render restarts a trip that is already flying,
+  // because the flight effect would see a new prop when the reader clicks a ticket.
+  const motionByRoom = React.useMemo(() => {
+    const travel = new Map<string, Map<string, TicketMove>>();
+    const movedIds = new Map<string, Set<string>>();
+    const splitKey = (key: string) => {
+      const at = key.indexOf(":");
+      return [key.slice(0, at), key.slice(at + 1)] as const;
+    };
+    for (const key of moved) {
+      const [project, id] = splitKey(key);
+      let set = movedIds.get(project);
+      if (!set) {
+        set = new Set();
+        movedIds.set(project, set);
+      }
+      set.add(id);
+    }
+    for (const [key, move] of changes) {
+      const [project, id] = splitKey(key);
+      let map = travel.get(project);
+      if (!map) {
+        map = new Map();
+        travel.set(project, map);
+      }
+      map.set(id, move);
+    }
+    return { travel, movedIds };
+  }, [moved, changes]);
   const [soloId, setSoloId] = React.useState<string | null>(null);
   const lastReveal = React.useRef(0);
   const marked = React.useRef<{ el: HTMLElement; timer: number } | null>(null);
@@ -281,15 +324,8 @@ export function Rooms({
       )}
       <div className="live-rooms-grid">
         {visible.map((r) => {
-          const prefix = `${r.project_id}:`;
-          const roomMoved = new Set(
-            [...moved].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length)),
-          );
-          const roomTravel = new Map(
-            [...changes]
-              .filter(([k]) => k.startsWith(prefix))
-              .map(([k, move]) => [k.slice(prefix.length), move] as const),
-          );
+          const roomMoved = motionByRoom.movedIds.get(r.project_id) ?? NO_MOVED;
+          const roomTravel = motionByRoom.travel.get(r.project_id) ?? NO_TRAVEL;
           return (
             <Room
               key={r.project_id}

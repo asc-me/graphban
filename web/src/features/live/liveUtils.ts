@@ -711,7 +711,7 @@ export interface TicketMove {
   to: LiveStage | null;
   bounced: boolean;
   escalated: boolean;
-  /** The pill's centre before the move, in viewport pixels, so it can travel from there. */
+  /** Pill centre in viewport pixels just before this commit, so travel starts there. */
   fromPoint?: { x: number; y: number } | null;
 }
 

@@ -85,6 +85,18 @@ function travelPoints(
   return pts;
 }
 
+/** One string per distinct trip. A new Map with the same moves must not count as a new trip. */
+function flightKey(travel: Map<string, TicketMove> | undefined): string {
+  if (!travel || travel.size === 0) return "";
+  const parts: string[] = [];
+  for (const [id, move] of travel) {
+    if (!move.from || !move.to || move.from === move.to) continue;
+    parts.push(`${id}:${move.from}>${move.to}`);
+  }
+  parts.sort();
+  return parts.join("|");
+}
+
 interface StationsProps {
   tickets: RoomTicket[];
   unheld?: LiveRoom["unheld"];
@@ -129,6 +141,10 @@ export function Stations({
   const routeRef = useRef<HTMLDivElement>(null);
   const [route, setRoute] = useState("");
   const flights = useRef<{ anim: Animation; pill: HTMLElement }[]>([]);
+  const travelKey = flightKey(travel);
+  const travelRef = useRef(travel);
+  travelRef.current = travel;
+  const flownKey = useRef("");
   const stopFlights = () => {
     for (const flight of flights.current) {
       flight.anim.cancel();
@@ -140,13 +156,22 @@ export function Stations({
 
   // A moved ticket travels from its old station to its new one along the walkway waypoints,
   // over --duration-travel. Only the new pill is in the DOM; its transform starts at the old
-  // centre and follows the route to its own place. Reduced motion (or a stale room) skips it.
+  // centre and follows the route to its own place. Each trip starts once: a later render
+  // (a click, a poll that repeats the same move) must not cancel it and play it again.
+  // Reduced motion (or a stale room) skips it.
   useEffect(() => {
     if (reduced) {
       stopFlights();
+      if (travelKey) flownKey.current = travelKey;
       return;
     }
-    if (!travel || travel.size === 0) return;
+    if (!travelKey) {
+      flownKey.current = "";
+      return;
+    }
+    if (flownKey.current === travelKey) return;
+    const travelNow = travelRef.current;
+    if (!travelNow || travelNow.size === 0) return;
     const wrap = routeRef.current;
     if (!wrap) return;
     const raw = getComputedStyle(wrap).getPropertyValue("--duration-travel").trim();
@@ -171,9 +196,10 @@ export function Stations({
     const review = boxes.review;
     const merge = boxes.merge;
     if (!review || !merge) return;
+    flownKey.current = travelKey;
     const bendX = Math.min(Math.max(review.cx, merge.right + 6), review.right - 4);
     stopFlights();
-    for (const [id, move] of travel) {
+    for (const [id, move] of travelNow) {
       if (!move.from || !move.to || move.from === move.to) continue;
       const pill = [...wrap.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')].find(
         (el) => el.dataset.ticket === id,
@@ -210,7 +236,7 @@ export function Stations({
       };
       anim.finished.then(restore).catch(restore);
     }
-  }, [travel, reduced]);
+  }, [travelKey, reduced]);
 
   // The walkway is drawn from the measured station boxes so every segment touches the two
   // stations it joins: In -> Spec ... Review -> Merge (the bend at the right) ... -> Learn ->

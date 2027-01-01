@@ -814,6 +814,264 @@ test("after three missed polls no element in the room has a running animation (G
   expect(moving).toEqual({ running: 0, css: 0 });
 });
 
+/** Hold later room polls until the test has scrolled or hidden a room, then let one through. */
+async function armCore104(page: Page) {
+  await page.addInitScript(() => {
+    const gate = {
+      go: false,
+      armed: false,
+      opened: false,
+      waiters: [] as (() => void)[],
+    };
+    (window as unknown as { __core104: typeof gate }).__core104 = gate;
+    let actual: ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | null = null;
+    Object.defineProperty(window, "fetch", {
+      configurable: true,
+      get() {
+        return async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (!actual) return new Response("{}", { status: 200 });
+          const response = await actual(input, init);
+          if (!url.includes("/live/rooms")) return response;
+          if (gate.armed && !gate.opened) {
+            await new Promise<void>((resolve) => {
+              gate.waiters.push(resolve);
+            });
+          }
+          const body = await response.clone().json() as {
+            rooms?: {
+              project_id: string;
+              board: { users?: { agents?: { holdings?: { id: string; stage: string | null }[] }[] }[]; heartbeat_interval_seconds: number };
+            }[];
+          };
+          for (const room of body.rooms ?? []) {
+            if (room.board) room.board.heartbeat_interval_seconds = gate.go ? 60 : 1;
+            if (room.project_id !== "core") continue;
+            for (const user of room.board?.users ?? []) {
+              for (const agent of user.agents ?? []) {
+                for (const holding of agent.holdings ?? []) {
+                  if (holding.id === "CORE-104") holding.stage = gate.go ? "build" : "review";
+                }
+              }
+            }
+          }
+          return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
+        };
+      },
+      set(fn: typeof actual) {
+        actual = fn;
+      },
+    });
+  });
+}
+
+async function pillCentre(page: Page) {
+  return page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]').evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+}
+
+/** Scroll one scroller by `dy`. The shell and the Live pane can both scroll; moving both shifts the pill by more than `dy`. */
+async function scrollPill(page: Page, dy: number) {
+  return page.evaluate((amount) => {
+    const pill = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!pill) return { delta: 0, room: 0 };
+    const before = pill.getBoundingClientRect().top;
+    const roomOf = (el: HTMLElement) => Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+    const scrollers: HTMLElement[] = [];
+    let el: HTMLElement | null = pill.parentElement;
+    while (el) {
+      const style = getComputedStyle(el);
+      if ((style.overflowY === "auto" || style.overflowY === "scroll") && roomOf(el) > 20) scrollers.push(el);
+      el = el.parentElement;
+    }
+    const doc = (document.scrollingElement || document.documentElement) as HTMLElement;
+    if (roomOf(doc) > 20) scrollers.push(doc);
+    const pick = scrollers.find((s) => roomOf(s) >= amount) ?? scrollers[0];
+    if (!pick) return { delta: 0, room: 0 };
+    const room = roomOf(pick);
+    if (pick === doc) window.scrollBy(0, amount);
+    else pick.scrollTop += amount;
+    return { delta: pill.getBoundingClientRect().top - before, room };
+  }, dy);
+}
+
+async function releaseCore104(page: Page) {
+  await page.evaluate(() => {
+    const gate = (window as unknown as { __core104: { go: boolean; opened: boolean; waiters: (() => void)[] } }).__core104;
+    gate.go = true;
+    gate.opened = true;
+    for (const resume of gate.waiters) resume();
+    gate.waiters.length = 0;
+  });
+}
+
+for (const { width, height } of [
+  // At 1568×900 the floor fits. At 640 the pane has only ~128px of room, short of 150.
+  { width: 1568, height: 560 },
+  { width: 800, height: 900 },
+]) {
+  test(`Review to Build starts where the pill is after a 150px scroll at ${width}px (GRPH-3520)`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await armCore104(page);
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const pill = page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    await pill.waitFor({ timeout: 120_000 });
+    await expect(pill.locator("xpath=ancestor::*[@data-testid='station']")).toHaveAttribute("data-stage", "review");
+    await page.evaluate(() => {
+      (window as unknown as { __core104: { armed: boolean } }).__core104.armed = true;
+    });
+    const scrolled = await scrollPill(page, 150);
+    expect(Math.abs(scrolled.delta + 150), JSON.stringify(scrolled)).toBeLessThan(8);
+    const expected = await pillCentre(page);
+    await releaseCore104(page);
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="room-ticket"][data-ticket="CORE-104"]')
+        ?.closest("[data-testid='station']")?.getAttribute("data-stage") === "build",
+      { timeout: 15_000 },
+    );
+    const gap = await page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+      if (!el) return { error: "no pill" };
+      const anim = el.getAnimations().find((a) =>
+        (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+      );
+      if (!anim) return { error: "no path animation" };
+      anim.pause();
+      anim.currentTime = 0;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    expect(gap).not.toHaveProperty("error");
+    const start = gap as { x: number; y: number };
+    expect(Math.abs(start.x - expected.x)).toBeLessThan(4);
+    expect(Math.abs(start.y - expected.y)).toBeLessThan(4);
+  });
+}
+
+test("Review to Build starts where the pill is after another room is hidden (GRPH-3520)", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await armCore104(page);
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const pill = page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+  await pill.waitFor({ timeout: 120_000 });
+  await page.evaluate(() => {
+    (window as unknown as { __core104: { armed: boolean } }).__core104.armed = true;
+  });
+  const hide = page.getByRole("button", { name: "Hide Web Console" });
+  await hide.scrollIntoViewIfNeeded();
+  const before = await pillCentre(page);
+  await hide.click();
+  const expected = await pillCentre(page);
+  expect(Math.abs(expected.x - before.x)).toBeGreaterThan(4);
+  await releaseCore104(page);
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="room-ticket"][data-ticket="CORE-104"]')
+      ?.closest("[data-testid='station']")?.getAttribute("data-stage") === "build",
+    { timeout: 15_000 },
+  );
+  const start = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!el) return null;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    if (!anim) return null;
+    anim.pause();
+    anim.currentTime = 0;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+  expect(start).not.toBeNull();
+  expect(Math.abs(start!.x - expected.x)).toBeLessThan(4);
+  expect(Math.abs(start!.y - expected.y)).toBeLessThan(4);
+});
+
+test("clicking another ticket does not restart or replay a trip (GRPH-3520)", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await armCore104(page);
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const pill = page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+  await pill.waitFor({ timeout: 120_000 });
+  await page.evaluate(() => {
+    (window as unknown as { __core104: { armed: boolean } }).__core104.armed = true;
+  });
+  await releaseCore104(page);
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="room-ticket"][data-ticket="CORE-104"]')
+      ?.closest("[data-testid='station']")?.getAttribute("data-stage") === "build",
+    { timeout: 15_000 },
+  );
+  const changedAt = Date.now();
+  const origin = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!el) return null;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    if (!anim) return null;
+    const at = Number(anim.currentTime);
+    anim.pause();
+    anim.currentTime = 0;
+    const r = el.getBoundingClientRect();
+    const start = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    anim.currentTime = at;
+    anim.play();
+    return start;
+  });
+  expect(origin).not.toBeNull();
+  await page.waitForFunction(
+    () => {
+      const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+      const anim = el?.getAnimations().find((a) =>
+        (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+      );
+      return !!anim && Number(anim.currentTime) >= 500;
+    },
+    { timeout: 5_000 },
+  );
+  const mid = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]')!;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, t: Number(anim?.currentTime ?? 0) };
+  });
+  await page.locator('[data-testid="live-room"][data-project="core"]').getByRole("button", { name: "Filter the stream to CORE-101" }).click();
+  const afterClick = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]')!;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    const r = el.getBoundingClientRect();
+    return {
+      x: r.left + r.width / 2,
+      y: r.top + r.height / 2,
+      t: Number(anim?.currentTime ?? -1),
+      state: anim?.playState ?? "missing",
+    };
+  });
+  const toStart = Math.hypot(afterClick.x - origin!.x, afterClick.y - origin!.y);
+  const toMid = Math.hypot(afterClick.x - mid.x, afterClick.y - mid.y);
+  expect(afterClick.t).toBeGreaterThan(400);
+  expect(toStart).toBeGreaterThan(toMid);
+  const waitMs = Math.max(0, 1400 - (Date.now() - changedAt));
+  if (waitMs > 0) await page.waitForTimeout(waitMs);
+  await page.locator('[data-testid="live-room"][data-project="core"]').getByRole("button", { name: "Filter the stream to CORE-102" }).click();
+  const replayed = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!el) return 1;
+    return el.getAnimations().filter((a) => {
+      const frames = a.effect?.getKeyframes?.() ?? [];
+      const path = frames.some((k) => "transform" in k && String(k.transform).includes("translate"));
+      return path && a.playState === "running" && Number(a.currentTime) < 300;
+    }).length;
+  });
+  expect(replayed).toBe(0);
+});
+
 test("refuses a folder inside the repo, directly or through a symlink, and writes nothing", async ({ page }) => {
   const running = { page, origin: LAYOUT_ORIGIN };
   const before = readdirSync(E2E).sort();
