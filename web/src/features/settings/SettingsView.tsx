@@ -26,6 +26,7 @@ import { AuditExportPanel } from "@/features/settings/AuditExportPanel";
 import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
 import { ProjectAreasPanel } from "@/features/settings/ProjectAreasPanel";
 import { ProjectReposPanel } from "@/features/settings/ProjectReposPanel";
+import { ContributionPanel } from "@/features/settings/ContributionPanel";
 import { CloudTag } from "@/components/shell/CloudTag";
 import { ArbiterPanel } from "@/features/settings/ArbiterPanel";
 import { useProjectCtx } from "@/features/ProjectContext";
@@ -1148,6 +1149,7 @@ function ProjectPanel() {
       <RetagRow />
       <div className="mb-3"><CloudTag projectId={active.id} /></div>
       <ProjectReposPanel />
+      <ContributionPanel />
       <ProjectAreasPanel />
       <PublishToOrgPanel />
       <ProjectLinksPanel />

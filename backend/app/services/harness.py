@@ -99,10 +99,14 @@ def said_reason(reason: str | None) -> str:
     return _RED_HEAD_NOTE.sub("", reason or "").strip()
 
 
-#: D2's size band. Touchpoints and description length are the only difficulty proxies the
-#: server has; both are what the delegator wrote, not a judgement the server invented.
-SIZE_S_TOUCHPOINTS, SIZE_S_CHARS = 2, 600
-SIZE_L_TOUCHPOINTS, SIZE_L_CHARS = 6, 2400
+#: D2's size band, from touchpoints alone (GRPH-3688). Description length is not a
+#: difficulty measure: a PRD's framing text, or a delegator writing every rule down, is not a
+#: bigger job.
+SIZE_S_TOUCHPOINTS, SIZE_L_TOUCHPOINTS = 2, 6
+
+#: `rolled_at` that migration 0374 puts on a week whose rows changed band. Older than any
+#: attempt, so the week reads as stale; `reroll_rebanded` finds it by this value.
+REBAND_PENDING = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 #: D9. The resolver reads a trailing window so a stale cell ages out instead of anchoring a
 #: choice forever. A constant, not a setting: every explanation would otherwise carry a
@@ -164,16 +168,13 @@ def bounce_category(reason: str | None) -> str:
 
 
 def size_band(item: Item | None) -> str:
-    """`S`, `M` or `L` from what the delegator wrote down. A proxy, and named as one."""
+    """`S`, `M` or `L` from how many files the delegator named. A proxy, and named as one."""
     if item is None:
         return "M"
     touchpoints = len(item.touchpoints or [])
-    chars = len(item.description or "")
-    if touchpoints >= SIZE_L_TOUCHPOINTS or chars >= SIZE_L_CHARS:
+    if touchpoints >= SIZE_L_TOUCHPOINTS:
         return "L"
-    if touchpoints <= SIZE_S_TOUCHPOINTS and chars <= SIZE_S_CHARS:
-        return "S"
-    return "M"
+    return "S" if touchpoints <= SIZE_S_TOUCHPOINTS else "M"
 
 
 # ---- PRD-41 S1: the capability set (D1–D4) ---------------------------------------------------
@@ -1464,6 +1465,22 @@ def roll_if_stale(db: Session, project_id: str) -> int:
         _expire_rollups(db)
         return written
     return _roll_if_stale_on(db, project_id, commit=False)
+
+
+def reroll_rebanded(db: Session) -> int:
+    """Rebuild the weeks migration 0374 marked, without waiting for someone to open the page.
+
+    The org, platform and sibling-project reads take `harness_rollups` as they find it, so a
+    marked week left for a lazy re-roll would serve the old bands to them. Returns rows
+    written; zero once nothing is marked.
+    """
+    pending = sorted({r.project_id for r in db.scalars(select(HarnessRollup)).all()
+                      if _aware(r.rolled_at) == REBAND_PENDING})
+    written = 0
+    for project_id in pending:
+        written += roll_if_stale(db, project_id)
+        db.commit()
+    return written
 
 
 def _version_key(version: str) -> tuple:

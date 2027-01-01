@@ -14,7 +14,7 @@ from gbfleet.bench.suite import LEAF_FLOOR, TEMPLATE_ID, load, parse
 from gbfleet.bench.template import fixture
 from gbfleet.cli import main
 
-COVERED = {"A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5", "F1", "F2"}
+COVERED = {"A1", "C2", "F1", "F2"}
 NOT_COVERED = ["A2", "A4", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "H1", "H2", "H3", "H4",
                "C3", "E3", "F3"]
 
@@ -29,7 +29,7 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "1.0.4" and len(tpl.tasks) >= 16
+    assert tpl.version == "1.1.0" and len(tpl.tasks) >= 16
 
 
 def test_template_claims_only_covered_leaves_with_floor():
