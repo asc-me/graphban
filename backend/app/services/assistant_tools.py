@@ -10,6 +10,7 @@ Writes execute here; the AL-177 approve/apply flow wraps `dispatch` (using `tool
 to STAGE a write as a proposed-action instead of running it. The registry makes adding
 the remaining PRD tools (link_items, decompose_prd, grill-apply) a one-entry change.
 """
+# area: fleet
 from __future__ import annotations
 
 import json

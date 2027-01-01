@@ -33,6 +33,7 @@ protobuf encoding itself needs `opentelemetry-proto`, which is not a dependency 
 proto stubs, so it is refused with a SPECIFIC answer rather than silently downgraded —
 `protocol_support` publishes that, so the panel can say it before anyone presses a button.
 """
+# area: accounts
 from __future__ import annotations
 
 import gzip

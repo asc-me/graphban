@@ -4,6 +4,7 @@ After the seeded ``core`` project went away, no write may assume a fixed project
 id. These helpers pick a sensible project so single-project deploys "just work"
 while multi-project callers can still be explicit.
 """
+# area: core
 from __future__ import annotations
 
 import re

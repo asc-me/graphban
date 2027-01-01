@@ -14,6 +14,7 @@ blank body. An approved PRD whose file does not match the ledger stays a conflic
 export does not roll the ledger back — both are `drive_sync`'s rules, which this module reads
 through `drive_sync.classify` rather than restating.
 """
+# area: cloud
 from __future__ import annotations
 
 import os

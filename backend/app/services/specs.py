@@ -15,6 +15,7 @@ matches the row — including an empty body), `pending` (the row exists, its bod
 landed), and `unreadable` (what is held does not hash to the row). A pending or unreadable
 body is never returned as an empty string, because a blank reader reads as an empty spec.
 """
+# area: core
 from __future__ import annotations
 
 from sqlalchemy import or_, select

@@ -19,6 +19,7 @@ registered agent whose `entitlement_ids` names it; otherwise any worker in the o
 is that same holder reporting `registered` once its own vendor session works again (D5: the
 reset is never parsed here, so the server cannot lift it on a clock).
 """
+# area: fleet
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

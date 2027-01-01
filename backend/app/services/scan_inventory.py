@@ -20,6 +20,7 @@ A producer (`gban scan`, wrapping syft) sends the components it read with a comp
 - The console gets two totals only: `components` and `no_licence` (decision 11). A change in
   what either means needs a new advertised capability, not a new field here.
 """
+# area: knowledge
 from __future__ import annotations
 
 import json

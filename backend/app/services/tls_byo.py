@@ -15,6 +15,7 @@ renews it.
 Redirect: available (and on by default) only while a tier 2/3 certificate is active. The target
 is the stored box address, never the request's Host.
 """
+# area: accounts
 from __future__ import annotations
 
 import ipaddress

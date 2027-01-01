@@ -1,5 +1,6 @@
 """Roadmap service — PRD lanes built from lifecycle state (`list_lanes`), and the legacy
 hand-entered milestones grouped into phases (`list_roadmap`)."""
+# area: core
 from __future__ import annotations
 
 from sqlalchemy import select

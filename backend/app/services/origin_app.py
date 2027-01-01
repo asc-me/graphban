@@ -42,6 +42,7 @@ A rejection — Origin answered and said no — is `origin_refused` or `origin_e
 Origin's own error text. The two never share a sentence, so a person who reads "try again"
 is not being told their key was refused.
 """
+# area: accounts
 from __future__ import annotations
 
 import hashlib

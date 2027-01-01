@@ -26,6 +26,7 @@ second invocation with nothing new spends zero provider calls — deliberately, 
 scheduled job that bills for re-deriving yesterday's answers is a scheduled job somebody
 turns off.
 """
+# area: knowledge
 from __future__ import annotations
 
 import logging

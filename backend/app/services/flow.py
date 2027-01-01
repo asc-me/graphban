@@ -32,6 +32,7 @@ Every compared value carries both sides, the difference, and both item counts.
 NOT MEASURED IS NOT ZERO. A period with no merged item has no median, no 90th percentile and
 no share (None), not zeros; a comparison difference is None when either side is.
 """
+# area: fleet
 from __future__ import annotations
 
 import math

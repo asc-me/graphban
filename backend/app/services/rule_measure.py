@@ -31,6 +31,7 @@ Scopes: a project, an org (team/enterprise — D11), and the platform (opt-in, h
 PRD-38 D13 terms: `Organization.telemetry_share`, three orgs, `PLATFORM_MIN_N`, a 60% top-org cap,
 n as a band, rates to two decimals, no ids or text).
 """
+# area: rules
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

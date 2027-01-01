@@ -23,6 +23,7 @@ A key resolves to the user who owns it whether or not that person is still activ
 key, or a person who left the project, still names who acted then. A result that cannot be
 worked out is never reported as a pass. That is the "absence reads as clean" defect class.
 """
+# area: rules
 from __future__ import annotations
 
 import re

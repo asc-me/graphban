@@ -4,6 +4,7 @@ Order: the PRD owner, else the project owners. Only users with read access to th
 are ever returned. Pure: it reads, never writes, and never raises for an owner it cannot
 resolve.
 """
+# area: core
 from types import SimpleNamespace
 
 from sqlalchemy import select

@@ -26,6 +26,7 @@ Grill turns are text-only by model (`GrillTurn {seq, role, text}`), so the artif
 re-enters by REFERENCE — the public attachment URL inside the turn text, which
 `classify_grill`'s citation rules can point a reader at.
 """
+# area: core
 from __future__ import annotations
 
 from sqlalchemy.orm import Session

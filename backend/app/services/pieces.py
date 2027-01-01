@@ -26,6 +26,7 @@ A finished attempt writes one `AttemptTelemetry` row, so the measured cells come
 A number nobody reported stays null. A parent's own piece has no token count: its tokens are
 on the block's attempt, and no record splits them between its pieces.
 """
+# area: core
 from __future__ import annotations
 
 import logging

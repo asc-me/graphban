@@ -12,6 +12,7 @@ endpoints, and the hosted per-org agent-call cap. Two backends:
 
 All current limits are per-minute, matching the in-process window.
 """
+# area: shared
 from __future__ import annotations
 
 import logging

@@ -238,6 +238,7 @@ jobs:
         with:
           ref: ${{ inputs.checkout_sha }}
       - run: python3 scripts/refusal_ratchet.py check
+      - run: python3 scripts/area_links.py check
 
   # Every suite job below bounds itself with `timeout-minutes` (GRPH-1928). Before this the
   # only limit was GitHub's own default — 360 minutes, and longer on a self-hosted runner —

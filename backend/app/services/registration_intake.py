@@ -25,6 +25,7 @@ row is not the latest — the opposite event arrived after it — the post is a 
 row is refreshed (`received_at` now, `forwarded_at` cleared so it is forwarded again) and the
 post counts as created. Still one row per key.
 """
+# area: accounts
 from __future__ import annotations
 
 import json

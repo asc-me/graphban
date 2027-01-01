@@ -9,6 +9,7 @@ The client sends *facts*, not edges. It cannot know what other projects exist in
 so it pushes the manifest dependency names it parsed and the server resolves each against
 ``Project.provides`` within the pushing key's org.
 """
+# area: core
 from __future__ import annotations
 
 import uuid

@@ -91,6 +91,7 @@ A person or a project-write key saves the current map as the next snapshot (GRPH
 
 Absence is never reported as clean: an empty default search says drafts were excluded.
 """
+# area: core
 from __future__ import annotations
 
 import hashlib

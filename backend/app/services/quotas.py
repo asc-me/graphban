@@ -12,6 +12,7 @@ on MCP traffic when ``hosted_mode`` is on.
 Public / unauthenticated surfaces (feedback intake, public roadmap) are deliberately
 NOT metered or gated.
 """
+# area: accounts
 from __future__ import annotations
 
 from dataclasses import dataclass

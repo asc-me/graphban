@@ -22,6 +22,7 @@ answer the question.
 resident together, sharing compute rather than evicting each other; chat latency under flat-out
 embed load was measured at 1.37x. A slow afternoon, not a maintenance window.
 """
+# area: knowledge
 from __future__ import annotations
 
 import logging

@@ -28,6 +28,7 @@ unclaimed and unscheduled. If the probe then fails, nothing more needs writing: 
 is already on the row. That ordering is why a crash between claiming and probing costs one
 attempt from the budget and nothing else.
 """
+# area: accounts
 from __future__ import annotations
 
 import logging

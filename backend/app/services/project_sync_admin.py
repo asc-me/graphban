@@ -3,6 +3,7 @@
 The router is the gate. This module reads the outbox and calls the services
 from S1–S6. It does not decide who is an admin.
 """
+# area: cloud
 from __future__ import annotations
 
 from datetime import datetime, timezone

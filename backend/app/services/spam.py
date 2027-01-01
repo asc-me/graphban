@@ -6,6 +6,7 @@ Three layers, cheapest first:
 3. Optional Cloudflare Turnstile — verified only when a project configures a secret
    (so the app stays fully offline by default).
 """
+# area: shared
 from __future__ import annotations
 
 import json

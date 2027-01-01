@@ -7,6 +7,7 @@ are applied at the router boundary. This module owns the *rules* of an invite â€
 single-use, email-bound, time-bounded â€” and raises :class:`HTTPException` for the
 ones a caller can trip, so the router stays thin.
 """
+# area: accounts
 from __future__ import annotations
 
 import secrets

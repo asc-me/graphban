@@ -12,6 +12,7 @@ Sending never raises into the caller: a failed invite email must not 500 the
 invite creation — the invite row (and its link) already exist, so delivery is
 best-effort and logged, and the owner can always copy the link manually.
 """
+# area: accounts
 from __future__ import annotations
 
 import logging

@@ -24,6 +24,7 @@ The transport is not `project_sync_client._call`: this contract puts the facts t
 branches on in the status code and in sibling fields (`revision`, `holder`, `reset_at`), and
 `SyncResult` keeps neither.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

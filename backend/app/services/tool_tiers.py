@@ -40,6 +40,7 @@ never granted because no agent is told it exists. So `get_context` — which is 
 every agent calls first — reports the tiers this key does NOT have and how to get them. The
 saving is worth nothing if it costs an agent a capability it cannot discover.
 """
+# area: fleet
 from __future__ import annotations
 
 import re

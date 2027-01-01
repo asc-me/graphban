@@ -10,6 +10,7 @@ entity whose manifest hash is still the body's hash. A timeout, a ``429``, a
 ``5xx``, or a per-entity refusal leaves no matching manifest row, so the entity
 stays unconfirmed.
 """
+# area: cloud
 from __future__ import annotations
 
 import logging

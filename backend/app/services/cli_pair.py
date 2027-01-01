@@ -5,6 +5,7 @@ and a short `user_code` (shown to the human). A signed-in human `approve`s the u
 binds the row to THEIR user id. The CLI `redeem`s with its device_code and receives that user —
 the identity comes from the approving session, never from anything the CLI sent.
 """
+# area: accounts
 from __future__ import annotations
 
 import hashlib

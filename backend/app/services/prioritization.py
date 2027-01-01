@@ -5,6 +5,7 @@ item it depends on is done), not just the free-text `blocker`. Ready items are r
 a composite score: status, dependency fan-out (unblocks-many first), demand (request
 votes rolled onto the linked item), effort, and staleness.
 """
+# area: core
 from __future__ import annotations
 
 from dataclasses import dataclass, field

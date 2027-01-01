@@ -20,6 +20,7 @@ Templates reach `LIBRARY` through `register` — the signed pack loader (GRPH-12
 until a pack is loaded the library is empty and so is every read, which `library_loaded` says
 rather than leaving an empty list to read as "no rules".
 """
+# area: rules
 from __future__ import annotations
 
 import copy

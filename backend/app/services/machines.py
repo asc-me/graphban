@@ -6,6 +6,7 @@ report proves only what its lines say: it is `clean` only when it has lines and 
 that could not run) makes it `unknown` — never a pass. A report that never arrived leaves
 nothing here, so "never reported" stays its own state, and only `clean` is proof for step ③.
 """
+# area: fleet
 from __future__ import annotations
 
 import ipaddress

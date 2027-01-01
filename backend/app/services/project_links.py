@@ -9,6 +9,7 @@ Removal sets `removed_at`. That row is still the link: reach ignores it, and a
 list returns it with `filing` saying it is gone. No row is a different fact
 (`filing_block` says there is no link). A live link's `filing` is `open`.
 """
+# area: core
 from __future__ import annotations
 
 import uuid

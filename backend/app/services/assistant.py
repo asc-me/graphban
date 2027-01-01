@@ -5,6 +5,7 @@ context-assembly that grounds each turn in the entity + its linked memory. The
 tool-calling loop (AL-172), the SSE surface + endpoints (AL-175), and the approve/apply
 flow (AL-177) build on this — here we only store the conversation and assemble grounding.
 """
+# area: fleet
 from __future__ import annotations
 
 import hashlib

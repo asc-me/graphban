@@ -8,6 +8,7 @@ derives a stage of its own.
 Seven stages. No item is placed at Release: tracked projects have no release record, so
 the stage exists for the strip to show empty, and nothing here can return it.
 """
+# area: fleet
 from __future__ import annotations
 
 from sqlalchemy import select

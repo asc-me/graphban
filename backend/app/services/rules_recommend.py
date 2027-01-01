@@ -6,6 +6,7 @@ ADVISORY when saved. Computed when the panel opens, cached briefly per project; 
 live in the database and outlive the cache. A source that could not be read is reported in
 `sources` — an empty list must never read as "nothing to suggest".
 """
+# area: rules
 from __future__ import annotations
 
 import contextlib

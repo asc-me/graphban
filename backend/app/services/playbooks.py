@@ -4,6 +4,7 @@ The bodies are baked at build time into `app/data/playbooks.json` (image and nat
 a dev checkout reads the checked-in `backend/scripts/gban_playbooks.json`. The route stamps
 the running `git_sha` on it — the same value `/health` reports.
 """
+# area: core
 from __future__ import annotations
 
 import hashlib

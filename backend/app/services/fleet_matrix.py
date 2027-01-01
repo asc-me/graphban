@@ -21,6 +21,7 @@ catalog does not already name for that harness and tier. Nothing here can add a 
 nothing here can score a cell — grading is read off measured attempts and a cell with nothing
 above `GRADE_FLOOR` says `not measured` rather than borrowing the packaged default.
 """
+# area: fleet
 from __future__ import annotations
 
 from uuid import uuid4
