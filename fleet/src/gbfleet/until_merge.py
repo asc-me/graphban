@@ -394,6 +394,10 @@ def _note_swept_ci_end(planner: Graphban, item: str, row: dict, why: str,
     return True
 
 
+#: GRPH-3693: once-per-head guard for the PR `_settle_exited` records for passed work.
+_PR_FOR_PASSED_LOGGED: set = set()
+
+
 def _settle_exited(planner: Graphban, exited: dict[str, dict], wave: Wave, repo: Path,
                    agent_id: str) -> tuple[list[str], bool]:
     """GRPH-1919. `(wait lines, CI still running)` for items an exited child left in_progress.
@@ -463,6 +467,12 @@ def _settle_exited(planner: Graphban, exited: dict[str, dict], wave: Wave, repo:
                                  detail=f"{item}: {why}; offered again")
                     lines.append(f"{item}: {why}; offered again")
                     continue
+            if green and not url:
+                # GRPH-3693. CI passed and no PR is recorded: find the branch's open PR,
+                # or open one, and record it. Without a link the row waits forever.
+                if _open_pr_for_uncovered_head(repo, row, branch, tip, "", planner,
+                                               _PR_FOR_PASSED_LOGGED):
+                    url = _linked_pr(row)
             if not (green and url):
                 pending = pending or not over
                 lines.append(f"{item}: in_progress after its child {seen['child']} exited; "
@@ -1557,9 +1567,11 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
     if wt_mod.gh_logged_in(repo) is not True:
         return False
     base = (base or "").strip()
-    if not base:
-        for ref in ("origin/HEAD", "origin/main", "main"):
-            if _ref_readable(repo, ref):
+    if not base or base == "origin/HEAD":
+        # The forge needs a branch name, even though Git can read origin/HEAD.
+        base = ""
+        for ref in (wt_mod.default_ref(repo, "origin"), "origin/main", "main"):
+            if ref and _ref_readable(repo, ref):
                 base = ref
                 break
     if not base:
