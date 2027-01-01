@@ -46,7 +46,7 @@ def resolve(here: Path, projects: dict[str, dict] | None = None) -> tuple[str, s
     known = config.supervisor_projects() if projects is None else projects
     if not known:
         raise Unresolved(f"no project has been set up on this machine. {_adopt_hint(here)}")
-    remotes = setup_mod.git_remotes(here)
+    remotes = setup_mod.git_remotes(here, for_matching=True)
     by_remote = sorted(p for p, row in known.items()
                        if set(remotes) & {str(r) for r in row.get("remotes") or []})
     if len(by_remote) > 1:

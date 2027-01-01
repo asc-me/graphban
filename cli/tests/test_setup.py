@@ -1962,6 +1962,32 @@ def test_a_matching_remote_picks_the_project_even_when_names_differ(tmp_path):
     assert pid == "core" and "git remote" in how
 
 
+def test_legacy_mixed_case_suffix_beats_a_competing_directory_name(tmp_path):
+    here = _checkout(tmp_path / "app", "https://github.com/Acme/App.GIT")
+    rows = [
+        {"id": "intended", "name": "intended", "repo_url": "github.com/acme/app.git"},
+        {"id": "app", "name": "app", "repo_url": "github.com/other/app"},
+    ]
+
+    assert setup_mod.resolve_rows(rows, here) == (
+        "intended", "matched the git remote 'github.com/acme/app.git'",
+    )
+    assert setup_mod.match(rows, here)[0] == {"intended": here}
+    assert setup_mod.git_remotes(here) == ["github.com/acme/app"]
+
+
+def test_mixed_case_suffix_matching_both_stored_keys_is_ambiguous(tmp_path):
+    here = _checkout(tmp_path / "app", "git@github.com:Acme/App.Git/")
+    rows = [
+        {"id": "legacy", "repo_url": "github.com/acme/app.git"},
+        {"id": "app", "repo_url": "github.com/acme/app"},
+    ]
+
+    with pytest.raises(setup_mod.Unresolved, match="several projects"):
+        setup_mod.resolve_rows(rows, here)
+    assert setup_mod.match(rows, here)[0] == {}
+
+
 def test_no_matching_remote_falls_back_to_the_name(tmp_path):
     here = _checkout(tmp_path / "super-arc", "git@github.com:acme/unrelated.git")
     rows = [{"id": "super-arc", "name": "Super Arc", "repo_url": "github.com/acme/app"}]

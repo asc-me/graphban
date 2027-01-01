@@ -111,6 +111,22 @@ def test_checkout_matches_the_stored_key_without_stripping_a_second_suffix(
     assert mcp.resolve_project(client, git_repo)[0] == expected
 
 
+def test_legacy_mixed_case_suffix_beats_a_competing_directory_name(git_repo, fake):
+    _remote(git_repo, "https://github.com/Acme/App.GIT")
+    fake.projects = [
+        {"id": "intended", "name": "Intended", "repo_url": "github.com/acme/app.git"},
+        {"id": "repo", "name": "Repo", "repo_url": "github.com/other/repo"},
+    ]
+    client = fake("", "", allowed=mcp.RESOLVE_READS)
+    assert mcp.resolve_project(client, git_repo) == (
+        "intended", "matched the git remote 'github.com/acme/app.git'",
+    )
+
+    fake.projects[1]["repo_url"] = "github.com/acme/app"
+    with pytest.raises(mcp.Unresolved, match="several projects"):
+        mcp.resolve_project(client, git_repo)
+
+
 def test_the_directory_name_resolves_when_no_remote_matches(git_repo, fake, monkeypatch):
     fake.projects = [{"id": "repo", "name": "Repo", "repo_url": None},
                      {"id": "other", "name": "Other", "repo_url": None}]

@@ -1976,7 +1976,7 @@ def match(projects: list[dict], here: Path) -> tuple[dict, list[dict]]:
     anybody notices quickly.
     """
     repos = [p for p in candidates(here) if is_repo(p)]
-    remotes = {r: git_remotes(r) for r in repos}
+    remotes = {r: git_remotes(r, for_matching=True) for r in repos}
     by_project, notes = {}, []
     claimed: dict[Path, list[str]] = {}
     by_remote: set[str] = set()      # projects decided by remote, matched or refused
@@ -2049,9 +2049,13 @@ def in_checkout(here: Path) -> bool:
     return got.returncode == 0 and got.stdout.strip() == "true"
 
 
-def git_remotes(here: Path) -> list[str]:
+def git_remotes(here: Path, *, for_matching: bool = False) -> list[str]:
     """Normalized URLs of every remote of the checkout at `here`, `origin` first. [] when it is
-    not a checkout or git is absent — which is "no signal", and falls through to the name match."""
+    not a checkout or git is absent — which is "no signal", and falls through to the name match.
+
+    Older projects stripped only lowercase .git before lowercasing the remote. For matching,
+    include that old key too so a conflict reaches the existing multiple-project refusal.
+    The canonical key comes first for adoption, and only canonical keys are stored."""
     try:
         names_out = subprocess.run(["git", "-C", str(here), "remote"], capture_output=True,
                                    text=True, timeout=10)
@@ -2061,9 +2065,16 @@ def git_remotes(here: Path) -> list[str]:
         for name in sorted(names_out.stdout.split(), key=lambda n: n != "origin"):
             got = subprocess.run(["git", "-C", str(here), "remote", "get-url", name],
                                  capture_output=True, text=True, timeout=10)
-            norm = normalize_remote(got.stdout) if got.returncode == 0 else ""
-            if norm and norm not in out:
+            raw = got.stdout.strip().rstrip("/") if got.returncode == 0 else ""
+            norm = normalize_remote(raw)
+            if not norm:
+                continue
+            if norm not in out:
                 out.append(norm)
+            if for_matching and raw.lower().endswith(".git") and not raw.endswith(".git"):
+                legacy = norm + ".git"
+                if legacy not in out:
+                    out.append(legacy)
         return out
     except (OSError, subprocess.SubprocessError):
         return []
@@ -2149,7 +2160,7 @@ def archived_match(client, here: Path) -> tuple[str, str] | None:
                 if isinstance(p, dict) and p.get("archived_at")]
     if not projects:
         return None
-    remotes = git_remotes(here)
+    remotes = git_remotes(here, for_matching=True)
     by_remote = [p for p in projects if _remote_hit(p, remotes)]
     if len(by_remote) == 1:
         return (str(by_remote[0].get("id") or ""),
@@ -2287,7 +2298,7 @@ def match_directory(rows, here: Path, stored: str = "") -> tuple[str, str]:
     a key gets its rows over MCP and is held to the same rule (GRPH-2892)."""
     projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
     # The git remote is the stronger signal: a directory can be renamed, a remote names the repo.
-    remotes = git_remotes(here)
+    remotes = git_remotes(here, for_matching=True)
     # Any of a project's repositories (GRPH-2689): `web` and `api` checkouts both resolve to it.
     by_remote = [p for p in projects if _remote_hit(p, remotes)]
     if len(by_remote) == 1:

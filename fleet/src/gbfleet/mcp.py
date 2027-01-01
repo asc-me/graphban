@@ -1141,8 +1141,9 @@ def normalize_remote(raw: str, *, accept_key: bool = False) -> str:
 
 
 def git_remotes(here: Path) -> list[str]:
-    """Normalized URLs of every remote of the checkout at `here`, `origin` first. [] when
-    there is none — "no signal", which falls through to the name match."""
+    """Keys to match against project repositories, `origin` first, as in gban.setup.
+    Older projects stripped only lowercase .git before lowercasing the remote. Include
+    that old key too so a conflict reaches the existing multiple-project refusal."""
     try:
         listed = subprocess.run(["git", "-C", str(here), "remote"], capture_output=True,
                                 text=True, timeout=10)
@@ -1152,9 +1153,16 @@ def git_remotes(here: Path) -> list[str]:
         for name in sorted(listed.stdout.split(), key=lambda n: n != "origin"):
             got = subprocess.run(["git", "-C", str(here), "remote", "get-url", name],
                                  capture_output=True, text=True, timeout=10)
-            norm = normalize_remote(got.stdout) if got.returncode == 0 else ""
-            if norm and norm not in out:
+            raw = got.stdout.strip().rstrip("/") if got.returncode == 0 else ""
+            norm = normalize_remote(raw)
+            if not norm:
+                continue
+            if norm not in out:
                 out.append(norm)
+            if raw.lower().endswith(".git") and not raw.endswith(".git"):
+                legacy = norm + ".git"
+                if legacy not in out:
+                    out.append(legacy)
         return out
     except (OSError, subprocess.SubprocessError):
         return []
