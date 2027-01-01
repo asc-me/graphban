@@ -4060,6 +4060,7 @@ export interface HarnessPoint {
   week: string;
   finished: number;
   signed_off: number;
+  protocol_passed?: number;
   rate: number | null;
   /** Below the sample floor: drawn grey and never joined to a solid neighbour. */
   below_floor: boolean;
@@ -4075,6 +4076,7 @@ export interface HarnessSampleSide {
   n: number;
   finished: number;
   signed_off: number;
+  protocol_passed?: number;
   rate: number | null;
   below_floor: boolean;
 }
@@ -4141,6 +4143,7 @@ export interface HarnessCell {
   label?: string;
   finished: number;
   signed_off: number;
+  protocol_passed?: number;
   bounced: number;
   rate: number | null;
   below_floor: boolean;
@@ -4153,7 +4156,7 @@ export interface HarnessCell {
   is_current_version: boolean;
   series: HarnessPoint[];
   /** Which of an org's projects this cell came from. Empty at project scope. */
-  by_project?: { project_id: string; finished: number; signed_off: number }[];
+  by_project?: { project_id: string; finished: number; signed_off: number; protocol_passed?: number }[];
   platform?: HarnessPlatformCell | null;
   leaves?: HarnessCell[];
   /** Natural and probe sides. Never summed into `rate` (PRD-41 D7). */

@@ -12,6 +12,8 @@ Sabotage:
     -> the no-row-is-own test fails.
 (d) skip the trailing suffix loop in _key -> the address round trips and self-target
     checks fail for stored project keys, uppercase suffixes and repeated suffixes.
+(e) drop the reported-target comparison in `record_target_report` -> a report about the
+    previous target is stored against the new one.
 """
 from __future__ import annotations
 
@@ -66,6 +68,8 @@ def test_no_row_reads_as_own(db):
         "target_branch": None,
         "auto_merge": False,
         "never_sent_paths": [],
+        "target_state": "unknown",
+        "target_checked_at": None,
     }
 
 
@@ -221,3 +225,139 @@ def test_contribution_migration_follows_previous_revision():
     script = ScriptDirectory(str(_BACKEND / "alembic"))
     revision = script.get_revision(_migration().revision)
     assert revision.down_revision == f"{int(revision.revision) - 1:04d}"
+
+
+def test_a_target_report_records_state_and_time_without_a_login(db):
+    from datetime import datetime, timezone
+
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    at = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=False, checked_at=at)
+    assert saved["target_state"] == "unreadable"
+    assert saved["target_checked_at"] == at.isoformat()
+    # A later readable read replaces both the state and its time.
+    later = datetime(2027, 1, 1, 12, 30, tzinfo=timezone.utc)
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True, checked_at=later)
+    assert saved["target_state"] == "readable"
+    assert saved["target_checked_at"] == later.isoformat()
+    assert set(saved) == {"repo", "method", "target_repo", "target_branch", "auto_merge",
+                          "never_sent_paths", "target_state", "target_checked_at"}
+
+
+def test_a_changed_target_forgets_the_old_read(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=True)
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo="github.com/other/project")
+    assert saved["target_state"] == "unknown"
+    assert saved["target_checked_at"] is None
+
+
+def test_a_target_report_needs_a_stored_target(db):
+    with pytest.raises(Validation):
+        contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=False)
+    contrib.set_contribution(db, "core", REPO, method="own")
+    with pytest.raises(Validation):
+        contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=False)
+    with pytest.raises(Validation):
+        contrib.record_target_report(
+            db, "core", REPO + "/missing", target_repo=TARGET, readable=False)
+
+
+def test_a_report_about_the_previous_target_is_refused(db):
+    """A late report about target A must not mark target B, which nobody has read."""
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo="github.com/other/place")
+    assert saved["target_state"] == "unknown"
+    assert saved["target_checked_at"] is None
+    with pytest.raises(Validation) as raised:
+        contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=True)
+    assert TARGET in str(raised.value)
+    assert "github.com/other/place" in str(raised.value)
+    again = contrib.read(db, "core", REPO)
+    assert again["target_state"] == "unknown"
+    assert again["target_checked_at"] is None
+    assert again["target_repo"] == "github.com/other/place"
+
+
+def test_a_report_spelled_with_git_or_ssh_matches_the_stored_target(db):
+    from datetime import datetime, timezone
+
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    at = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    for spelling in (TARGET + ".git", "git@github.com:upstream/project"):
+        saved = contrib.record_target_report(
+            db, "core", REPO, target_repo=spelling, readable=True, checked_at=at)
+        assert saved["target_state"] == "readable"
+        assert saved["target_repo"] == TARGET
+        assert saved["target_checked_at"] == at.isoformat()
+
+
+def test_for_agent_reads_the_setting_and_reports_an_unreadable_target(db):
+    """GRPH-3557: an agent reads method, target and branch; unknown is not readable.
+
+    Sabotage: return the default `own` view from `for_agent` regardless of the row -> the
+    method/target assertions fail; drop `target_state` -> the unreadable assertion fails.
+    """
+    assert contrib.for_agent(db, "core", None) == {
+        "repo": None,
+        "method": "own",
+        "target_repo": None,
+        "target_branch": None,
+        "auto_merge": False,
+        "never_sent_paths": [],
+        "target_state": "unknown",
+        "target_checked_at": None,
+    }
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    before = contrib.for_agent(db, "core", REPO)
+    assert before["method"] == "fork"
+    assert before["target_repo"] == TARGET
+    assert before["target_branch"] == "trunk"
+    assert before["target_state"] == "unknown"
+    contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=False)
+    after = contrib.for_agent(db, "core", REPO)
+    assert after["target_state"] == "unreadable"
+    assert after["target_checked_at"] is not None
+
+
+def test_for_agent_treats_an_unparseable_address_as_no_repository(db):
+    """An older address that `_key` still refuses reads as own with repo null.
+
+    Sabotage: remove the Validation catch in for_agent -> Validation is raised.
+    Loosening `_key` would let set_contribution accept "app".
+    """
+    with pytest.raises(Validation):
+        contrib.set_contribution(db, "core", "app", method="own")
+    for raw in ("app", "/Users/me/code/app"):
+        seen = contrib.for_agent(db, "core", raw)
+        assert seen["repo"] is None
+        assert seen["method"] == "own"
+        assert seen["target_state"] == "unknown"
+        assert seen["target_repo"] is None
+
+
+def test_target_state_migration_upgrade_and_downgrade_round_trip():
+    import importlib.util
+
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_repo_contribution_target_state.py")
+    spec = importlib.util.spec_from_file_location("mig_target_state", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE repo_contributions (id VARCHAR PRIMARY KEY, project_id VARCHAR, "
+            "repo VARCHAR, method VARCHAR)"))
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert {"target_state", "target_checked_at"} <= cols
+    _run(eng, mod.downgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert not ({"target_state", "target_checked_at"} & cols)
+    _run(eng, mod.upgrade)

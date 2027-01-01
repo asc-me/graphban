@@ -14,7 +14,7 @@ type Effort = (typeof EFFORTS)[number];
 interface Agg {
   cells: HarnessCell[];
   finished: number;
-  signed_off: number;
+  passed: number;
   below_floor: boolean;
   skew: boolean;
   probe: number;
@@ -75,13 +75,17 @@ export function leafCells(cells: HarnessCell[]): HarnessCell[] {
   return cells.flatMap((c) => (c.kind === "family" && c.leaves && c.leaves.length > 0 ? c.leaves : [c]));
 }
 
+function successes(counts: { signed_off: number; protocol_passed?: number }) {
+  return counts.protocol_passed ?? counts.signed_off;
+}
+
 function aggregate(cells: HarnessCell[], floor: number, leafTicks: Agg["leafTicks"] = null): Agg {
   const finished = cells.reduce((s, c) => s + c.finished, 0);
-  const signed_off = cells.reduce((s, c) => s + c.signed_off, 0);
+  const passed = cells.reduce((s, c) => s + successes(c), 0);
   return {
     cells,
     finished,
-    signed_off,
+    passed,
     below_floor: finished < floor,
     skew: cells.some((c) => c.skew !== null),
     probe: cells.reduce((s, c) => s + (c.sampling.probe ?? 0), 0),
@@ -169,7 +173,8 @@ function BaselineLine({ cells, family }: { cells: HarnessCell[]; family: boolean
   );
 }
 
-const rateOf = (a: Agg) => (a.finished ? a.signed_off / a.finished : null);
+const resultLabel = (capability: string) => capability === "E1" ? "passed protocol checks" : "signed off";
+const rateOf = (a: Agg) => (a.finished ? a.passed / a.finished : null);
 
 /**
  * The design's harness : model × function grid. Rows are vendor + model exactly as the payload
@@ -214,7 +219,7 @@ export function PerformanceGrid({
       }
     }
     for (const c of leafCells(data.cells)) {
-      if (keep(c)) rowMap.get(rowKeyOf(c))!.runs += c.finished;
+      if (keep(c) && c.key.capability !== "E1") rowMap.get(rowKeyOf(c))!.runs += c.finished;
     }
 
     // Bucket the payload: family rollups (with their leaves) and loose cells (other, older shapes).
@@ -630,8 +635,8 @@ export function PerformanceGrid({
                         data-rollup={isFam ? "true" : "false"}
                         data-tier={tier}
                         aria-pressed={isSel}
-                        aria-label={`${[row.vendor, row.model].filter(Boolean).join(" ") || "Unattributed"} ${col.id}${isFam ? " family rollup" : ""}: ${a.signed_off} of ${a.finished} signed off${a.below_floor ? ", below the floor" : ""}`}
-                        title={`${rowName(row)} · ${name} · ${a.signed_off}/${a.finished} signed off`}
+                        aria-label={`${[row.vendor, row.model].filter(Boolean).join(" ") || "Unattributed"} ${col.id}${isFam ? " family rollup" : ""}: ${a.passed} of ${a.finished} ${resultLabel(col.id)}${a.below_floor ? ", below the floor" : ""}`}
+                        title={`${rowName(row)} · ${name} · ${a.passed}/${a.finished} ${resultLabel(col.id)}`}
                         onClick={() => setSelected(isSel ? null : { row: row.key, col: col.id })}
                         className={cn(
                           "m-[5px] flex min-h-16 w-[calc(100%-10px)] flex-col gap-1.5 rounded-[8px] border px-[9px] py-2 text-left transition-colors hover:border-control-hover",
@@ -644,7 +649,7 @@ export function PerformanceGrid({
                           <>
                             <span className="flex items-baseline justify-between gap-1.5">
                               <span className={cn("font-mono text-[15px] font-medium tracking-[-0.01em]", t.text)}>{pct(rate)}</span>
-                              <span className="whitespace-nowrap font-mono text-[10px] text-faint">{a.signed_off}/{a.finished}</span>
+                              <span className="whitespace-nowrap font-mono text-[10px] text-faint">{a.passed}/{a.finished}</span>
                             </span>
                             <RateBar rate={rate} tier={tier} />
                             {a.leafTicks && a.leafTicks.length > 0 && (
@@ -673,7 +678,7 @@ export function PerformanceGrid({
                           <>
                             <span className="flex flex-col gap-px">
                               <span className={cn("font-mono text-body font-medium", t.text)}>{pct(rate)}</span>
-                              <span className="whitespace-nowrap font-mono text-[10px] text-faint">{a.signed_off}/{a.finished}</span>
+                              <span className="whitespace-nowrap font-mono text-[10px] text-faint">{a.passed}/{a.finished}</span>
                             </span>
                             <RateBar rate={rate} tier={tier} />
                             <span className="flex min-h-3 gap-1">
@@ -790,18 +795,18 @@ function CellPanel({
   }, [onClose]);
 
   const rate = rateOf(agg);
-  const bands = new Map<string, { finished: number; signed_off: number }>();
-  const weeks = new Map<string, { finished: number; signed_off: number }>();
+  const bands = new Map<string, { finished: number; passed: number }>();
+  const weeks = new Map<string, { finished: number; passed: number }>();
   const mix: HarnessSampling = { first_choice: 0, fallback: 0, explicit: 0, unknown: 0, probe: 0 };
   for (const c of agg.cells) {
-    const b = bands.get(c.key.size_band) ?? { finished: 0, signed_off: 0 };
+    const b = bands.get(c.key.size_band) ?? { finished: 0, passed: 0 };
     b.finished += c.finished;
-    b.signed_off += c.signed_off;
+    b.passed += successes(c);
     bands.set(c.key.size_band, b);
     for (const p of c.series) {
-      const w = weeks.get(p.week) ?? { finished: 0, signed_off: 0 };
+      const w = weeks.get(p.week) ?? { finished: 0, passed: 0 };
       w.finished += p.finished;
-      w.signed_off += p.signed_off;
+      w.passed += successes(p);
       weeks.set(p.week, w);
     }
     mix.first_choice += c.sampling.first_choice;
@@ -817,18 +822,18 @@ function CellPanel({
   const util = agg.cells.find((c) => c.utilization)?.utilization;
   const seen = [...new Set(agg.cells.flatMap((c) => c.versions_seen))];
   const notCurrent = agg.cells.some((c) => !c.is_current_version);
-  const byProject = new Map<string, { finished: number; signed_off: number }>();
+  const byProject = new Map<string, { finished: number; passed: number }>();
   for (const c of agg.cells) for (const p of c.by_project ?? []) {
-    const v = byProject.get(p.project_id) ?? { finished: 0, signed_off: 0 };
+    const v = byProject.get(p.project_id) ?? { finished: 0, passed: 0 };
     v.finished += p.finished;
-    v.signed_off += p.signed_off;
+    v.passed += successes(p);
     byProject.set(p.project_id, v);
   }
   const sum = (side: "natural" | "probe") => samples.reduce(
-    (a, s) => ({ n: a.n + s[side].n, signed_off: a.signed_off + s[side].signed_off }), { n: 0, signed_off: 0 });
+    (a, s) => ({ n: a.n + s[side].n, passed: a.passed + successes(s[side]) }), { n: 0, passed: 0 });
 
   const facts: { k: string; v: string; testid: string }[] = [
-    { k: "by band", v: [...bands.entries()].map(([b, v]) => `${b} ${v.signed_off}/${v.finished}`).join(" · "), testid: "harness-panel-bands" },
+    { k: "by band", v: [...bands.entries()].map(([b, v]) => `${b} ${v.passed}/${v.finished}`).join(" · "), testid: "harness-panel-bands" },
     {
       k: "sampling",
       v: `first choice ${mix.first_choice} · fallback ${mix.fallback} · explicit ${mix.explicit} · unknown ${mix.unknown}${mix.probe ? ` · probe ${mix.probe}` : ""}`,
@@ -852,7 +857,7 @@ function CellPanel({
     const pr = sum("probe");
     facts.push({
       k: "natural · probe",
-      v: `natural ${nat.signed_off}/${nat.n} · probe ${pr.signed_off}/${pr.n}${pr.n > 0 && pr.n < floor ? " — probe below the floor" : ""}`,
+      v: `natural ${nat.passed}/${nat.n} · probe ${pr.passed}/${pr.n}${pr.n > 0 && pr.n < floor ? " — probe below the floor" : ""}`,
       testid: "harness-samples",
     });
   }
@@ -870,7 +875,7 @@ function CellPanel({
     facts.push({ k: "versions", v: `${seen.join(", ")}${notCurrent ? " — includes a build that is not current" : ""}`, testid: "harness-versions-seen" });
   }
   if (byProject.size) {
-    facts.push({ k: "projects", v: [...byProject.entries()].map(([p, v]) => `${p} ${v.signed_off}/${v.finished}`).join(" · "), testid: "harness-by-project" });
+    facts.push({ k: "projects", v: [...byProject.entries()].map(([p, v]) => `${p} ${v.passed}/${v.finished}`).join(" · "), testid: "harness-by-project" });
   }
 
   const who = rowName(row);
@@ -905,7 +910,7 @@ function CellPanel({
           {pct(rate)}
         </span>
         <span className="font-mono text-small text-muted" data-testid="harness-panel-xy">
-          {agg.signed_off}/{agg.finished} signed off
+          {agg.passed}/{agg.finished} {resultLabel(col.id)}
         </span>
       </div>
       <div className="flex flex-wrap gap-1.5">
@@ -929,11 +934,11 @@ function CellPanel({
               // The same rule the payload applies to a week: under the floor is not a measurement.
               const thin = v.finished < floor;
               return (
-                <div key={w} className="flex h-full flex-1 flex-col justify-end" title={`${w}: ${v.signed_off}/${v.finished} signed off${thin ? " — below the floor" : ""}`}>
+                <div key={w} className="flex h-full flex-1 flex-col justify-end" title={`${w}: ${v.passed}/${v.finished} ${resultLabel(col.id)}${thin ? " — below the floor" : ""}`}>
                   <div
                     className={cn("rounded-[2px]", thin ? "bg-line" : "bg-st-done")}
                     data-thin={thin ? "true" : "false"}
-                    style={{ height: `${6 + Math.round((v.finished ? v.signed_off / v.finished : 0) * 36)}px` }}
+                    style={{ height: `${6 + Math.round((v.finished ? v.passed / v.finished : 0) * 36)}px` }}
                   />
                 </div>
               );

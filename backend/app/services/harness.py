@@ -99,10 +99,14 @@ def said_reason(reason: str | None) -> str:
     return _RED_HEAD_NOTE.sub("", reason or "").strip()
 
 
-#: D2's size band. Touchpoints and description length are the only difficulty proxies the
-#: server has; both are what the delegator wrote, not a judgement the server invented.
-SIZE_S_TOUCHPOINTS, SIZE_S_CHARS = 2, 600
-SIZE_L_TOUCHPOINTS, SIZE_L_CHARS = 6, 2400
+#: D2's size band, from touchpoints alone (GRPH-3688). Description length is not a
+#: difficulty measure: a PRD's framing text, or a delegator writing every rule down, is not a
+#: bigger job.
+SIZE_S_TOUCHPOINTS, SIZE_L_TOUCHPOINTS = 2, 6
+
+#: `rolled_at` that migration 0374 puts on a week whose rows changed band. Older than any
+#: attempt, so the week reads as stale; `reroll_rebanded` finds it by this value.
+REBAND_PENDING = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 #: D9. The resolver reads a trailing window so a stale cell ages out instead of anchoring a
 #: choice forever. A constant, not a setting: every explanation would otherwise carry a
@@ -164,16 +168,13 @@ def bounce_category(reason: str | None) -> str:
 
 
 def size_band(item: Item | None) -> str:
-    """`S`, `M` or `L` from what the delegator wrote down. A proxy, and named as one."""
+    """`S`, `M` or `L` from how many files the delegator named. A proxy, and named as one."""
     if item is None:
         return "M"
     touchpoints = len(item.touchpoints or [])
-    chars = len(item.description or "")
-    if touchpoints >= SIZE_L_TOUCHPOINTS or chars >= SIZE_L_CHARS:
+    if touchpoints >= SIZE_L_TOUCHPOINTS:
         return "L"
-    if touchpoints <= SIZE_S_TOUCHPOINTS and chars <= SIZE_S_CHARS:
-        return "S"
-    return "M"
+    return "S" if touchpoints <= SIZE_S_TOUCHPOINTS else "M"
 
 
 # ---- PRD-41 S1: the capability set (D1–D4) ---------------------------------------------------
@@ -321,6 +322,44 @@ def _outcome_dict(outcome) -> dict:
     return dict(outcome)
 
 
+def e1_passed(outcome: str | None, tool_errors) -> bool:
+    """E1 (protocol compliance) on its own signal: a verdict and no malformed tool calls.
+
+    A bounced attempt that followed the protocol passes; released or expired does not.
+    """
+    if outcome not in ("signed_off", "bounced"):
+        return False
+    return not (tool_errors is not None and int(tool_errors) > 0)
+
+
+def _cell_passed(capability: str, outcome: str | None, tool_errors) -> bool:
+    """Ticket sign-off for every work cell; E1 on its own protocol signal."""
+    if capability == "E1":
+        return e1_passed(outcome, tool_errors)
+    return outcome == "signed_off"
+
+
+def rollup_passed(row) -> int | None:
+    """The numerator a stored rollup row is scored on, at every layer that reads one.
+
+    E1 is scored on protocol passes, every other cell on ticket sign-offs. `None` means the
+    row is an E1 row written before protocol passes were stored. It counted failures only,
+    so a reader leaves the whole row out instead of scoring it as sign-off.
+    """
+    if row.capability == "E1":
+        return row.protocol_passed
+    return row.signed_off
+
+
+def with_e1(caps) -> list[str]:
+    """Stored capability sets written before E1 was tagged on every attempt gain it here, so
+    a read never mixes the two meanings."""
+    out = list(caps or [FAMILY_OTHER])
+    if "E1" not in out:
+        out.append("E1")
+    return out
+
+
 def capabilities(item, diff_shape: dict | None = None, outcome=None) -> list[str]:
     """The set of §5 ids this attempt exercised (D1, D2).
 
@@ -422,17 +461,6 @@ def capabilities(item, diff_shape: dict | None = None, outcome=None) -> list[str
         add("H5")
 
     ending = outc.get("outcome") or ""
-    tool_errors = outc.get("tool_errors")
-    has_branch = outc.get("has_branch")
-    # Signed-off/bounced attempts in tests often have no branch; that is not a protocol
-    # failure. E1 is released/expired, a missing branch on a non-verdict ending, or
-    # malformed tool calls the adapter counted.
-    if ending in ("released", "expired"):
-        add("E1")
-    elif has_branch is False and ending not in ("signed_off", "bounced"):
-        add("E1")
-    if tool_errors is not None and int(tool_errors) > 0:
-        add("E1")
     if any(_norm_path(p).lower() in _STATE_FILES or _norm_path(p).lower().endswith(s)
            for p in paths for s in _STATE_FILES):
         add("E2")
@@ -446,7 +474,13 @@ def capabilities(item, diff_shape: dict | None = None, outcome=None) -> list[str
         if bounced and bounce_cat and bounce_cat != "other":
             add("F3")
 
-    return hits or [FAMILY_OTHER]
+    out = hits or [FAMILY_OTHER]
+    # E1 is a finished-attempt fact, scored by `e1_passed`. Pre-delegation
+    # `capabilities(item)` stays touchpoints-only (D5): tagging E1 there would put
+    # a verdict-rate cell on every brief and on `capabilities_at_delegate`.
+    if ending:
+        return list(out) + ["E1"]
+    return list(out)
 
 
 def _declared(db: Session, row: Delegation) -> tuple[str, str]:
@@ -1217,6 +1251,10 @@ COST_COVERAGE = 0.8
 
 CELL_KEYS = ("vendor", "model", "binary_version", "capability", "size_band")
 
+#: Bumped when a rollup cell's meaning changes. `_roll_if_stale_on` re-rolls any week
+#: whose stored `roll_version` is behind, so a page cannot mix two definitions of E1.
+ROLL_VERSION = 3
+
 
 def week_of(when: datetime) -> str:
     """ISO year-week, e.g. `2026-W37`. The week a rollup row is a fact about."""
@@ -1229,9 +1267,9 @@ def _caps_of(row: AttemptTelemetry) -> list[str]:
     derived before S1 still lands somewhere rather than vanishing from the grid."""
     caps = [c for c in (row.capabilities or []) if isinstance(c, str) and c]
     if caps:
-        return caps
+        return with_e1(caps)
     mapped = TASK_CLASS_TO_CAPABILITY.get(row.task_class or "", FAMILY_OTHER)
-    return [mapped]
+    return with_e1([mapped])
 
 
 def _cell_keys_of(row: AttemptTelemetry) -> list[tuple]:
@@ -1247,6 +1285,21 @@ def _median(values: list[float]) -> float | None:
     ordered = sorted(values)
     mid = len(ordered) // 2
     return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def _count_attempt(cell: dict, capability: str, row: AttemptTelemetry) -> None:
+    """Keep the ticket verdict and the E1 result independent in both rollups and samples."""
+    signed_off = row.outcome == "signed_off"
+    cell["finished"] += 1
+    cell["signed_off"] += signed_off
+    if capability == "E1":
+        cell["protocol_passed"] = cell.get("protocol_passed", 0) + e1_passed(
+            row.outcome, row.tool_errors)
+    if row.tokens_in is not None or row.tokens_out is not None:
+        cell["tokens_in"] += row.tokens_in or 0
+        cell["tokens_out"] += row.tokens_out or 0
+        cell["tokens_reported"] += 1
+        cell["signed_off_reported"] += signed_off
 
 
 def roll(db: Session, project_id: str, *, weeks: set[str] | None = None) -> int:
@@ -1275,19 +1328,10 @@ def roll(db: Session, project_id: str, *, weeks: set[str] | None = None) -> int:
                 "tokens_in": 0, "tokens_out": 0, "tokens_reported": 0, "signed_off_reported": 0,
                 "first_choice": 0, "fallback": 0, "explicit": 0, "unknown": 0, "probe": 0,
                 "turns_used": 0, "turns_reported": 0, "budget_hits": 0})
-            cell["finished"] += 1
-            cell["signed_off"] += 1 if row.outcome == "signed_off" else 0
+            _count_attempt(cell, key[3], row)
             cell["bounced"] += 1 if row.outcome == "bounced" else 0
             if row.claim_to_finish_s is not None:
                 cell["seconds"].append(float(row.claim_to_finish_s))
-            # Tokens are SUMMED over the attempts that reported, with the count of those attempts
-            # beside them. No average is stored, which is what keeps "not reported" from becoming
-            # a zero the moment a week is aggregated.
-            if row.tokens_in is not None or row.tokens_out is not None:
-                cell["tokens_in"] += row.tokens_in or 0
-                cell["tokens_out"] += row.tokens_out or 0
-                cell["tokens_reported"] += 1
-                cell["signed_off_reported"] += 1 if row.outcome == "signed_off" else 0
             if row.turns_used is not None:
                 cell["turns_used"] += int(row.turns_used)
                 cell["turns_reported"] += 1
@@ -1308,6 +1352,7 @@ def roll(db: Session, project_id: str, *, weeks: set[str] | None = None) -> int:
             project_id=project_id, week=week, vendor=vendor, model=model,
             binary_version=version, capability=capability, size_band=band,
             finished=cell["finished"], signed_off=cell["signed_off"],
+            protocol_passed=cell.get("protocol_passed"),
             bounced=cell["bounced"],
             median_seconds=(int(_median(cell["seconds"])) if cell["seconds"] else None),
             tokens_in=cell["tokens_in"] or None, tokens_out=cell["tokens_out"] or None,
@@ -1317,7 +1362,7 @@ def roll(db: Session, project_id: str, *, weeks: set[str] | None = None) -> int:
             explicit=cell["explicit"], unknown=cell["unknown"], probe=cell["probe"],
             turns_used=cell["turns_used"], turns_reported=cell["turns_reported"],
             budget_hits=cell["budget_hits"],
-            rolled_at=now))
+            rolled_at=now, roll_version=ROLL_VERSION))
     db.flush()
     return len(buckets)
 
@@ -1364,16 +1409,22 @@ def _roll_if_stale_on(db: Session, project_id: str, *, commit: bool) -> int:
     _lock_project_roll(db, project_id)
     nested = db.begin_nested()
     try:
+        rolled_rows = db.scalars(select(HarnessRollup).where(
+            HarnessRollup.project_id == project_id)).all()
         rolled: dict[str, datetime] = {
-            r.week: _aware(r.rolled_at) for r in db.scalars(select(HarnessRollup).where(
-                HarnessRollup.project_id == project_id)).all()}
+            r.week: _aware(r.rolled_at) for r in rolled_rows}
+        roll_ver: dict[str, int] = {}
+        for r in rolled_rows:
+            seen_ver = int(r.roll_version or 1)
+            roll_ver[r.week] = min(roll_ver.get(r.week, seen_ver), seen_ver)
         stale: set[str] = set()
         for row in db.scalars(select(AttemptTelemetry).where(
                 AttemptTelemetry.project_id == project_id,
                 AttemptTelemetry.derived_at.is_not(None))).all():
             week = week_of(row.derived_at)
             seen = max(t for t in (_aware(row.derived_at), _aware(row.reported_at)) if t)
-            if week not in rolled or rolled[week] is None or rolled[week] < seen:
+            if (week not in rolled or rolled[week] is None or rolled[week] < seen
+                    or roll_ver.get(week, 0) < ROLL_VERSION):
                 stale.add(week)
         # A week whose raw rows are all gone (retention) leaves a rollup nothing refreshes;
         # that is correct — the rollup is the surviving fact — so `stale` only ever names
@@ -1414,6 +1465,22 @@ def roll_if_stale(db: Session, project_id: str) -> int:
         _expire_rollups(db)
         return written
     return _roll_if_stale_on(db, project_id, commit=False)
+
+
+def reroll_rebanded(db: Session) -> int:
+    """Rebuild the weeks migration 0374 marked, without waiting for someone to open the page.
+
+    The org, platform and sibling-project reads take `harness_rollups` as they find it, so a
+    marked week left for a lazy re-roll would serve the old bands to them. Returns rows
+    written; zero once nothing is marked.
+    """
+    pending = sorted({r.project_id for r in db.scalars(select(HarnessRollup)).all()
+                      if _aware(r.rolled_at) == REBAND_PENDING})
+    written = 0
+    for project_id in pending:
+        written += roll_if_stale(db, project_id)
+        db.commit()
+    return written
 
 
 def _version_key(version: str) -> tuple:
@@ -1470,15 +1537,20 @@ def _is_budget_hit(exit_meaning: str | None) -> bool:
     return "turn budget spent" in text or "budget exhaust" in text
 
 
-def _side(finished: int, signed_off: int) -> dict:
-    """One sampling side of a cell. Never added to the other side's rate."""
+def _score(finished: int, signed_off: int, protocol_passed: int | None = None) -> dict:
+    numerator = signed_off if protocol_passed is None else protocol_passed
     return {
-        "n": finished,
         "finished": finished,
         "signed_off": signed_off,
-        "rate": round(signed_off / finished, 3) if finished else None,
+        "rate": round(numerator / finished, 3) if finished else None,
+        **({"protocol_passed": protocol_passed} if protocol_passed is not None else {}),
         "below_floor": finished < FLOOR,
     }
+
+
+def _side(finished: int, signed_off: int, protocol_passed: int | None = None) -> dict:
+    """One sampling side of a cell. Never added to the other side's rate."""
+    return {"n": finished, **_score(finished, signed_off, protocol_passed)}
 
 
 def report(db: Session, project_id: str, *, window_days: int | None = None,
@@ -2155,7 +2227,10 @@ def _coverage(db: Session, project_ids: list[str], cutoff: str) -> dict:
         AttemptTelemetry.derived_at.is_not(None))).all()
             if in_a_cell(r) and week_of(r.derived_at) >= cutoff]
     attempts = len(rows)
-    with_leaf = sum(1 for r in rows if any(c in CAPABILITY_LEAVES for c in _caps_of(r)))
+    # E1 is tagged on every finished attempt, so counting it as a leaf would make
+    # coverage always 100% and hide a rotting work-shape heuristic (criterion 2).
+    with_leaf = sum(1 for r in rows
+                    if any(c in CAPABILITY_LEAVES and c != "E1" for c in _caps_of(r)))
     return {"attempts": attempts, "with_leaf": with_leaf,
             "rate": round(with_leaf / attempts, 3) if attempts else None}
 
@@ -2178,8 +2253,12 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
                                                  {"finished": 0, "signed_off": 0})
             seen["finished"] += row.finished
             seen["signed_off"] += row.signed_off
+            if row.protocol_passed is not None:
+                seen["protocol_passed"] = seen.get("protocol_passed", 0) + row.protocol_passed
         cell["finished"] += row.finished
         cell["signed_off"] += row.signed_off
+        if row.protocol_passed is not None:
+            cell["protocol_passed"] = cell.get("protocol_passed", 0) + row.protocol_passed
         cell["bounced"] += row.bounced
         cell["tokens_in"] += row.tokens_in or 0
         cell["tokens_out"] += row.tokens_out or 0
@@ -2190,12 +2269,10 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
         if row.median_seconds is not None:
             cell["medians"].append(float(row.median_seconds))
         cell["series"].append({
-            "week": row.week, "finished": row.finished, "signed_off": row.signed_off,
-            "rate": round(row.signed_off / row.finished, 3) if row.finished else None,
+            "week": row.week, **_score(row.finished, row.signed_off, row.protocol_passed),
             # Every point carries its own floor verdict. A thin week is drawn grey and left
             # unconnected rather than dropped, because dropping it would let a reader join two
             # solid points across a gap that was never measured.
-            "below_floor": row.finished < FLOOR,
             "median_seconds": row.median_seconds,
         })
 
@@ -2225,11 +2302,8 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
             continue
         leaf = {
             "key": dict(zip(CELL_KEYS, key)),
-            "finished": cell["finished"],
-            "signed_off": cell["signed_off"],
+            **_score(cell["finished"], cell["signed_off"], cell.get("protocol_passed")),
             "bounced": cell["bounced"],
-            "rate": round(cell["signed_off"] / cell["finished"], 3) if cell["finished"] else None,
-            "below_floor": cell["finished"] < FLOOR,
             "sampling": cell["sampling"],
             "skew": _skew(cell["sampling"]),
             "median_seconds": (int(_median(cell["medians"])) if cell["medians"] else None),
@@ -2316,7 +2390,10 @@ def _vendor_groups(cells: list[dict]) -> list[dict]:
         if member not in row["members"]:
             row["members"].append(member)
         counted = cell.get("leaves") or [cell]
-        row["runs"] += sum(c["finished"] for c in counted)
+        # E1 sits on every finished attempt; summing it with the work cells would
+        # double the runs the group shows.
+        work = [c for c in counted if c["key"]["capability"] != "E1"]
+        row["runs"] += sum(c["finished"] for c in work)
     out = []
     for vendor in sorted(groups, key=lambda v: (not v, v.lower())):
         rows = sorted(groups[vendor].values(), key=lambda r: (not r["model"], r["model"].lower()))
@@ -2351,6 +2428,10 @@ def _as_grid(leaves: list[dict]) -> list[dict]:
             out.append({**cell, "kind": "other", "family": FAMILY_OTHER, "label": "other",
                         "leaves": []})
             continue
+        # E1 overlaps every work leaf. In a mixed E family only E2/E3 contribute
+        # to the work totals. When E1 stands alone, show its actual ticket verdicts.
+        leaves_in_family = members
+        members = [m for m in members if m["key"]["capability"] != "E1"] or members
         finished = sum(m["finished"] for m in members)
         signed_off = sum(m["signed_off"] for m in members)
         bounced = sum(m["bounced"] for m in members)
@@ -2403,7 +2484,7 @@ def _as_grid(leaves: list[dict]) -> list[dict]:
             "by_project": [{"project_id": pid, **counts}
                            for pid, counts in sorted(by_project.items())],
             "leaves": [{**m, "kind": "leaf", "family": family,
-                        "label": m["key"]["capability"]} for m in members],
+                        "label": m["key"]["capability"]} for m in leaves_in_family],
         }
         if any("samples" in m for m in members):
             nat_f = sum((m.get("samples") or {}).get("natural", {}).get("finished", 0)
@@ -2662,12 +2743,15 @@ def attach_platform(db: Session, report_out: dict) -> None:
     rows = db.scalars(select(PlatformRollup)).all()
     by_key: dict[tuple, dict] = {}
     for row in rows:
+        passed = rollup_passed(row)
+        if passed is None:
+            continue
         key = (row.vendor, row.model, row.binary_version, row.capability, row.size_band)
-        seen = by_key.setdefault(key, {"orgs": 0, "finished": 0, "signed_off": 0,
+        seen = by_key.setdefault(key, {"orgs": 0, "finished": 0, "passed": 0,
                                        "top_share": 0.0})
         seen["orgs"] = max(seen["orgs"], row.orgs_contributing)
         seen["finished"] += row.finished
-        seen["signed_off"] += row.signed_off
+        seen["passed"] += passed
         seen["top_share"] = max(seen["top_share"], row.top_org_share or 0.0)
     served = 0
     cells = []
@@ -2685,6 +2769,8 @@ def attach_platform(db: Session, report_out: dict) -> None:
 
 
 def _platform_cell(agg: dict | None) -> dict | None:
+    """Serve one platform cell or the floor it failed. `agg["passed"]` is `rollup_passed`
+    summed: protocol passes for E1, ticket sign-offs for every other cell."""
     if agg is None:
         return None
     if agg["orgs"] < PLATFORM_MIN_ORGS:
@@ -2696,7 +2782,7 @@ def _platform_cell(agg: dict | None) -> dict | None:
     if agg["top_share"] > PLATFORM_MAX_ORG_SHARE:
         return {"rate": None, "reason": "no platform average: one organisation holds most of "
                                         "the attempts, so an average would be about them"}
-    return {"rate": round(agg["signed_off"] / agg["finished"], 2),
+    return {"rate": round(agg["passed"] / agg["finished"], 2),
             "n": _band_n(agg["finished"]), "orgs": agg["orgs"]}
 
 
@@ -2720,22 +2806,33 @@ def platform_roll(db: Session) -> int:
     if projects:
         for row in db.scalars(select(HarnessRollup).where(
                 HarnessRollup.project_id.in_(list(projects)))).all():
+            # An E1 row rolled before protocol passes were stored holds failures only.
+            # It stays out whole until its project re-rolls (GRPH-3686).
+            if row.capability == "E1" and row.protocol_passed is None:
+                continue
             key = (row.week, row.vendor, row.model, row.binary_version, row.capability,
                    row.size_band)
             cell = buckets.setdefault(key, {"per_org": {}})
             org = projects[row.project_id]
-            seen = cell["per_org"].setdefault(org, {"finished": 0, "signed_off": 0})
+            seen = cell["per_org"].setdefault(
+                org, {"finished": 0, "signed_off": 0, "protocol_passed": 0})
             # Natural only: probe traffic is a labelled sample, not an org's production
             # mix (S3 residual / S4 org re-key).
             natural = row.finished - (getattr(row, "probe", 0) or 0)
             seen["finished"] += max(natural, 0)
             seen["signed_off"] += min(row.signed_off, max(natural, 0))
+            seen["protocol_passed"] += min(row.protocol_passed or 0, max(natural, 0))
     for row in db.scalars(select(PlatformContributionCell)).all():
+        # The D11 field set carries ticket sign-offs and no protocol passes, so a
+        # contributed E1 cell cannot be scored. Left out, never read as sign-off.
+        if row.capability == "E1":
+            continue
         key = (row.week, row.vendor, row.model, row.binary_version, row.capability,
                row.size_band)
         cell = buckets.setdefault(key, {"per_org": {}})
         org = f"instance:{row.instance_id}"
-        seen = cell["per_org"].setdefault(org, {"finished": 0, "signed_off": 0})
+        seen = cell["per_org"].setdefault(
+            org, {"finished": 0, "signed_off": 0, "protocol_passed": 0})
         natural = row.finished - (getattr(row, "probe", 0) or 0)
         seen["finished"] += max(natural, 0)
         seen["signed_off"] += min(row.signed_off, max(natural, 0))
@@ -2755,10 +2852,13 @@ def platform_roll(db: Session) -> int:
         signed_off = sum(v["signed_off"] for v in cell["per_org"].values())
         top = max((v["finished"] for v in cell["per_org"].values()), default=0)
         week, vendor, model, version, capability, band = key
+        protocol_passed = (sum(v["protocol_passed"] for v in cell["per_org"].values())
+                           if capability == "E1" else None)
         db.add(PlatformRollup(
             week=week, vendor=vendor, model=model, binary_version=version,
             capability=capability, size_band=band,
             orgs_contributing=len(counting), finished=finished, signed_off=signed_off,
+            protocol_passed=protocol_passed,
             top_org_share=(top / finished) if finished else None, rolled_at=now))
         written += 1
     db.flush()
@@ -2827,13 +2927,13 @@ def _apply_fact(leaf: dict, fact: dict) -> None:
     """Overwrite the pooled totals with the natural side; keep probe beside it, never summed."""
     natural = fact["natural"]
     probe = fact["probe"]
-    leaf["samples"] = {"natural": _side(natural["finished"], natural["signed_off"]),
-                       "probe": _side(probe["finished"], probe["signed_off"])}
     # The number on the cell is the natural rate. Summing the two is criterion 8's sabotage.
-    leaf["finished"] = natural["finished"]
-    leaf["signed_off"] = natural["signed_off"]
-    leaf["rate"] = leaf["samples"]["natural"]["rate"]
-    leaf["below_floor"] = natural["finished"] < FLOOR
+    score = _score(natural["finished"], natural["signed_off"], natural.get("protocol_passed"))
+    leaf.update(score)
+    leaf["samples"] = {
+        "natural": {"n": natural["finished"], **score},
+        "probe": _side(probe["finished"], probe["signed_off"], probe.get("protocol_passed")),
+    }
     leaf["utilization"] = fact["utilization"]
     leaf["build_cost"] = fact["build_cost"]
     leaf["review_cost"] = fact["review_cost"]
@@ -2865,15 +2965,7 @@ def cell_facts(db: Session, project_ids: list[str], cutoff: str) -> dict[tuple, 
                 "turns": [], "budgets": [], "turns_reported": 0,
                 "budget_hits": 0, "exit_reported": 0,
             })
-            bucket = cell[side]
-            bucket["finished"] += 1
-            if row.outcome == "signed_off":
-                bucket["signed_off"] += 1
-            if row.tokens_in is not None or row.tokens_out is not None:
-                bucket["tokens_in"] += row.tokens_in or 0
-                bucket["tokens_out"] += row.tokens_out or 0
-                bucket["tokens_reported"] += 1
-                bucket["signed_off_reported"] += 1 if row.outcome == "signed_off" else 0
+            _count_attempt(cell[side], key[3], row)
             if side == "natural":
                 if row.turns_used is not None:
                     cell["turns"].append(float(row.turns_used))
@@ -3244,8 +3336,11 @@ def _snapshot_payload(db: Session) -> dict:
     rows = db.scalars(select(PlatformRollup)).all()
     cells = []
     for row in rows:
+        passed = rollup_passed(row)
+        if passed is None:
+            continue
         agg = {"orgs": row.orgs_contributing, "finished": row.finished,
-               "signed_off": row.signed_off, "top_share": row.top_org_share or 0.0}
+               "passed": passed, "top_share": row.top_org_share or 0.0}
         served = _platform_cell(agg)
         if not served or served.get("rate") is None:
             continue
@@ -3256,7 +3351,25 @@ def _snapshot_payload(db: Session) -> dict:
             "rate": served["rate"], "n": served["n"],
         })
     return {"snapshot_at": _now().date().isoformat(), "cells": cells,
-            "cell_count": len(cells), "savings": savings_aggregate(db)}
+            "cell_count": len(cells), "savings": savings_aggregate(db),
+            "roll_version": ROLL_VERSION}
+
+
+def _snapshot_cells(snapshot: dict) -> list:
+    """A snapshot's cells in today's meaning.
+
+    A snapshot published before `ROLL_VERSION` 3 carries no `roll_version`, and its E1
+    cells are ticket sign-off over failed attempts. Those are dropped instead of being
+    read as protocol compliance (GRPH-3686). Every other cell means what it always did.
+    """
+    cells = [c for c in (snapshot.get("cells") or []) if isinstance(c, dict)]
+    try:
+        version = int(snapshot.get("roll_version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if version >= ROLL_VERSION:
+        return cells
+    return [c for c in cells if c.get("capability") != "E1"]
 
 
 def publish_snapshot(db: Session) -> dict:
@@ -3293,10 +3406,12 @@ def served_snapshot(db: Session) -> dict:
     if snap is None:
         return _snapshot_payload(db)
     payload = snap.payload if isinstance(snap.payload, dict) else {}
+    cells = _snapshot_cells(payload)
     return {"snapshot_at": snap.snapshot_at,
-            "cells": list(payload.get("cells") or []),
-            "cell_count": snap.cell_count,
-            "savings": payload.get("savings") or savings_aggregate(db)}
+            "cells": cells,
+            "cell_count": len(cells),
+            "savings": payload.get("savings") or savings_aggregate(db),
+            "roll_version": ROLL_VERSION}
 
 
 def replace_priors(db: Session, snapshot: dict) -> int:
@@ -3308,9 +3423,7 @@ def replace_priors(db: Session, snapshot: dict) -> int:
     db.flush()
     stamp = str(snapshot.get("snapshot_at") or "")
     written = 0
-    for cell in snapshot.get("cells") or []:
-        if not isinstance(cell, dict):
-            continue
+    for cell in _snapshot_cells(snapshot):
         db.add(CapabilityPrior(
             vendor=str(cell.get("vendor") or ""),
             model=str(cell.get("model") or ""),

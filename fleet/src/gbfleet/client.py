@@ -183,6 +183,19 @@ ARBITER_STARTS_PATH = "/api/arbiter/starts"
 ARBITER_SERVER_TRIES_PATH = "/api/arbiter/tries"
 ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
 
+#: A repository's contribution setting and the watcher's target-read report (GRPH-3556, P170).
+#: The project id is part of the path, so `_post` admits the report by its shape, like the
+#: arbiter's /tries route. The report names the target it read, the outcome and the time,
+#: never the login.
+CONTRIBUTIONS_PATH = "/api/projects/{project}/contributions"
+CONTRIBUTION_TARGET_REPORT_PATH = CONTRIBUTIONS_PATH + "/target-report"
+_CONTRIBUTION_TARGET_REPORT_RE = re.compile(
+    r"^/api/projects/[^/]+/contributions/target-report$")
+
+
+def _is_contribution_target_report(path: str) -> bool:
+    return bool(_CONTRIBUTION_TARGET_REPORT_RE.match(path))
+
 
 def _is_bench_request_act(path: str) -> bool:
     """`/api/bench/requests/<id>/heartbeat|progress`: the id is part of the path (GRPH-2090)."""
@@ -1745,6 +1758,43 @@ class Graphban:
             raise ObservationRefused(f"{WATCHER_REPORT_PATH}: empty reply")
         return got
 
+    def get_contributions(self, project_id: str = "", *, repo: str | None = None,
+                          timeout: float = 20.0) -> dict:
+        """A project repository's contribution setting (GRPH-3556, P170), read with the
+        watcher's own key. Raises ObservationRefused on any failure."""
+        project = project_id or self.project_id
+        path = CONTRIBUTIONS_PATH.format(project=project)
+        params = {"repo": repo} if repo else None
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path, params=params,
+                                       timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{path}: reply was not an object")
+        return parsed
+
+    def post_target_report(self, *, repo: str, target_repo: str, readable: bool,
+                           checked_at: str, project_id: str = "", timeout: float = 10.0) -> dict:
+        """Report whether the local GitHub login could read `target_repo` and when
+        (GRPH-3556, P170). The body names that target and carries no login. Raises
+        ObservationRefused when it did not land."""
+        project = project_id or self.project_id
+        path = CONTRIBUTION_TARGET_REPORT_PATH.format(project=project)
+        got = self._post(path, {"repo": repo, "target_repo": target_repo,
+                                "readable": bool(readable), "checked_at": checked_at},
+                         timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{path}: empty reply")
+        return got
+
     def post_model_inventory(self, *, timeout: float = 10.0, **payload: Any) -> dict:
         """One harness's model listing on this machine (GRPH-2279).
 
@@ -1762,6 +1812,7 @@ class Graphban:
                 and not _is_review_seat_key_mint(path, payload)
                 and not _is_arbiter_key_mint(path, payload)
                 and not _is_build_key_mint(path, payload) and not _is_arbiter_try(path)
+                and not _is_contribution_target_report(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "

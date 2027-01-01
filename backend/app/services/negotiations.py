@@ -179,6 +179,10 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
         else:
             neg.state, neg.turn_side = "running", _other(side)
         neg.updated_at = now
+        # A change to any clause clears the signatures in this same transaction (GRPH-3673).
+        from app.services import contract_signing
+
+        contract_signing.clear(db, neg, "a clause changed")
         db.commit()
         return neg
     except Exception:

@@ -281,6 +281,9 @@ def test_the_proxy_door_holds_no_credential_and_the_supervisor_never_serves_it()
 #: those and nothing else. Claim nothing.
 #: `post_seat_launch` (GRPH-3117) POSTs the fixed SEAT_LAUNCHES_PATH through the checked `_post`:
 #: the vendor, model and tier about to run on a seat this key minted.
+#: `get_contributions` GETs /api/projects/<project>/contributions with the watcher key and
+#: `post_target_report` POSTs its /target-report through the checked `_post` by path shape
+#: (GRPH-3556): the target's read outcome and time, never the GitHub login.
 NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_seat_launch", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "bench_task_seat", "post_drain_notice", "post_model_inventory",
@@ -288,7 +291,8 @@ NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_
                  "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
                  "bench_task_outcome", "read_bench_request", "mint_review_seat_key",
                  "mint_arbiter_key", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
-                 "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher"}
+                 "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher",
+                 "get_contributions", "post_target_report"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -333,7 +337,8 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                               "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
                               "read_bench_request", "mint_review_seat_key",
                               "mint_arbiter_key", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
-                 "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher"}
+                 "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher",
+                 "get_contributions", "post_target_report"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():

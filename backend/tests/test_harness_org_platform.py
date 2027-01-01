@@ -9,8 +9,10 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import select
 
-from app.models import (HarnessRollup, Organization, OrgMembership, PlatformRollup, Project,
-                        User)
+from app.models import (AttemptTelemetry, CapabilityPrior, CapabilitySnapshot, HarnessRollup,
+                        Organization, OrgMembership, PlatformContributionCell, PlatformRollup,
+                        Project, User)
+from app.services import delegation as dsvc
 from app.services import harness as hsvc
 
 
@@ -152,7 +154,7 @@ def test_a_cell_with_two_contributing_orgs_is_not_served(client, auth, db, hoste
     db.commit()
     row = db.scalars(select(PlatformRollup)).all()[0]
     assert row.orgs_contributing == 2
-    assert hsvc._platform_cell({"orgs": 2, "finished": 40, "signed_off": 30,
+    assert hsvc._platform_cell({"orgs": 2, "finished": 40, "passed": 30,
                                 "top_share": 0.3})["rate"] is None
 
 
@@ -164,7 +166,7 @@ def test_three_orgs_and_enough_attempts_are_served_as_a_band_never_a_count(
     db.commit()
     row = db.scalars(select(PlatformRollup)).all()[0]
     assert row.orgs_contributing == 3 and row.finished == 30
-    served = hsvc._platform_cell({"orgs": 3, "finished": 30, "signed_off": 24,
+    served = hsvc._platform_cell({"orgs": 3, "finished": 30, "passed": 24,
                                   "top_share": 0.34})
     assert served["rate"] == 0.8
     assert served["n"] == "20–49"
@@ -179,7 +181,7 @@ def test_a_cell_one_org_dominates_is_not_served(client, auth, db, hosted):
     row = db.scalars(select(PlatformRollup)).all()[0]
     assert row.top_org_share is not None and row.top_org_share > hsvc.PLATFORM_MAX_ORG_SHARE
     assert hsvc._platform_cell({"orgs": 3, "finished": row.finished,
-                                "signed_off": row.signed_off,
+                                "passed": row.signed_off,
                                 "top_share": row.top_org_share})["rate"] is None
 
 
@@ -283,3 +285,205 @@ def test_the_operator_sees_the_platform_view_whole_with_its_skew(client, auth, d
     cell = r.json()["cells"][0]
     assert cell["orgs_contributing"] == 3
     assert cell["top_org_share"] > 0.6 and cell["served"] is False
+
+
+# ---- GRPH-3686: E1 means protocol compliance at the platform layer too -------------------------
+
+def _attempts(db, project_id: str, *, bounced=0, released=0, tool_errors=0):
+    """Stored attempts, written as `derive` leaves them. `tool_errors` bounced attempts also
+    made a malformed tool call. None is signed off, so a sign-off rate reads 0%."""
+    endings = ((["bounced"] * bounced) + (["released"] * released)
+               + (["bounced"] * tool_errors))
+    for i, outcome in enumerate(endings):
+        db.add(AttemptTelemetry(
+            id=f"at-{project_id}-{i}", project_id=project_id, vendor="gbagent",
+            model="qwen3.6", binary_version="1.0.0", capabilities=["other"], size_band="M",
+            outcome=outcome, tool_errors=(2 if i >= bounced + released else 0),
+            derived_at=hsvc._now()))
+    db.commit()
+
+
+def _e1_orgs(db, client, auth, **attempts) -> str:
+    """Three opted-in orgs with the same stored attempts each. Returns the project the
+    session can read, in org_1."""
+    _org(db, "org_1", share=True, admin=_user(db, "alex@ascme-labs.com"))
+    mine = _owned_project(client, auth, "Mine")
+    db.expire_all()
+    db.get(Project, mine).org_id = "org_1"
+    db.commit()
+    projects = [mine]
+    for i in (2, 3):
+        _org(db, f"org_{i}", share=True)
+        projects.append(_project(db, f"proj_{i}", f"org_{i}", f"PRJ{i}"))
+    for project_id in projects:
+        _attempts(db, project_id, **attempts)
+        hsvc.roll_if_stale(db, project_id)
+        db.commit()
+    return mine
+
+
+def _leaf(report, capability):
+    hits = []
+    for cell in report["cells"]:
+        for c in [cell, *(cell.get("leaves") or [])]:
+            if c["key"]["capability"] == capability:
+                hits.append(c)
+    assert len(hits) == 1, (capability, [c["key"] for c in report["cells"]])
+    return hits[0]
+
+
+def _platform_measured(rows, capability):
+    hits = [c for c in rows if c["layer"] == "platform" and c["capability"] == capability]
+    assert len(hits) == 1, rows
+    return hits[0]
+
+
+def test_a_bounced_compliant_attempt_reads_the_same_e1_rate_at_project_and_platform(
+        client, auth, db, hosted):
+    """Eight bounced attempts that followed the protocol and two released, in each of three
+    orgs. Nothing was signed off. E1 reads 80% in the project column and in the platform
+    overlay beside it, in `measured` and in the exported snapshot.
+
+    Sabotage: sum `signed_off` into the platform E1 cell and it reads 0% next to 80%.
+    """
+    mine = _e1_orgs(db, client, auth, bounced=8, released=2)
+    hsvc.platform_roll(db)
+    db.commit()
+
+    stored = {r.capability: r for r in db.scalars(select(PlatformRollup)).all()}
+    assert (stored["E1"].finished, stored["E1"].signed_off,
+            stored["E1"].protocol_passed) == (30, 0, 24)
+    assert stored["other"].protocol_passed is None, "only E1 stores protocol passes"
+
+    report = client.get(f"/api/harness?project_id={mine}", headers=auth).json()
+    e1 = _leaf(report, "E1")
+    assert e1["finished"] == 10 and e1["rate"] == 0.8
+    assert e1["platform"]["rate"] == e1["rate"] == 0.8
+    other = _leaf(report, "other")
+    assert other["rate"] == 0.0 and other["platform"]["rate"] == 0.0, (
+        "a work cell is still ticket sign-off at both layers")
+
+    rows = dsvc._measured_uncached(db, mine, window_days=None)
+    assert _platform_measured(rows, "E1")["quality"] == {"value": 0.8, "n": 30}
+    assert _platform_measured(rows, "E1")["bands"]["M"] == {"value": 0.8, "n": 30}
+    assert _platform_measured(rows, "other")["quality"] == {"value": 0.0, "n": 30}
+
+    snapshot = hsvc.publish_snapshot(db)
+    db.commit()
+    rates = {c["capability"]: c["rate"] for c in snapshot["cells"]}
+    assert rates == {"E1": 0.8, "other": 0.0}
+    assert snapshot["roll_version"] == hsvc.ROLL_VERSION
+
+
+def test_a_tool_error_fails_e1_at_the_platform_layer_as_it_does_in_the_project(
+        client, auth, db, hosted):
+    """Six compliant bounces and four bounces with a malformed tool call: 60% at both."""
+    mine = _e1_orgs(db, client, auth, bounced=6, tool_errors=4)
+    hsvc.platform_roll(db)
+    db.commit()
+    report = client.get(f"/api/harness?project_id={mine}", headers=auth).json()
+    e1 = _leaf(report, "E1")
+    assert e1["rate"] == 0.6 and e1["platform"]["rate"] == 0.6
+
+
+def test_the_operator_view_scores_e1_on_protocol_passes(client, auth, db, operator):
+    mine = _e1_orgs(db, client, auth, bounced=8, released=2)
+    assert mine
+    hsvc.platform_roll(db)
+    db.commit()
+    r = client.get("/api/admin/harness/platform", headers=operator)
+    assert r.status_code == 200, r.text
+    by_cap = {c["cell"]["capability"]: c for c in r.json()["cells"]}
+    assert by_cap["E1"]["rate"] == 0.8 and by_cap["E1"]["protocol_passed"] == 24
+    assert by_cap["E1"]["signed_off"] == 0
+    assert by_cap["other"]["rate"] == 0.0 and "protocol_passed" not in by_cap["other"]
+
+
+def test_an_e1_rollup_from_before_protocol_passes_were_stored_stays_out_of_the_platform(
+        client, auth, db, hosted):
+    """An old E1 row holds failed attempts only and no protocol passes. Its attempts are
+    past retention, so nothing re-rolls it. It is left out, never read as sign-off."""
+    for i in (1, 2, 3):
+        _org(db, f"org_{i}", share=True)
+        _project(db, f"proj_{i}", f"org_{i}", f"PRJ{i}")
+        db.add(HarnessRollup(
+            project_id=f"proj_{i}", week=_this_week(), vendor="gbagent", model="qwen3.6",
+            binary_version="1.0.0", capability="E1", size_band="M", finished=10,
+            signed_off=0, bounced=0, tokens_reported=0, signed_off_reported=0,
+            first_choice=10, fallback=0, explicit=0, unknown=0))
+        db.commit()
+    assert hsvc.platform_roll(db) == 0
+    db.commit()
+    assert db.scalars(select(PlatformRollup)).all() == []
+
+
+def test_a_platform_e1_row_from_before_the_change_is_not_served_anywhere(
+        client, auth, db, hosted):
+    """The platform table still holds the old E1 row until the next roll. No reader scores
+    it: the overlay, `measured`, the snapshot and the operator view all leave it out."""
+    _org(db, "org_1", share=False, admin=_user(db, "alex@ascme-labs.com"))
+    mine = _owned_project(client, auth, "Mine")
+    _roll(db, mine)
+    db.add(HarnessRollup(
+        project_id=mine, week=_this_week(), vendor="gbagent", model="qwen3.6",
+        binary_version="1.0.0", capability="E1", size_band="M", finished=10, signed_off=8,
+        protocol_passed=9, bounced=2, tokens_reported=0, signed_off_reported=0,
+        first_choice=10, fallback=0, explicit=0, unknown=0, roll_version=hsvc.ROLL_VERSION))
+    for capability in ("E1", "other"):
+        db.add(PlatformRollup(
+            week=_this_week(), vendor="gbagent", model="qwen3.6", binary_version="1.0.0",
+            capability=capability, size_band="M", orgs_contributing=3, finished=30,
+            signed_off=3, top_org_share=0.34))
+    db.commit()
+
+    report = client.get(f"/api/harness?project_id={mine}", headers=auth).json()
+    assert _leaf(report, "E1")["platform"] is None
+    assert _leaf(report, "other")["platform"]["rate"] == 0.1
+    rows = dsvc._measured_uncached(db, mine, window_days=None)
+    assert [c["capability"] for c in rows if c["layer"] == "platform"] == ["other"]
+    assert [c["capability"] for c in hsvc._snapshot_payload(db)["cells"]] == ["other"]
+
+
+def test_a_contributed_e1_cell_is_left_out_because_it_carries_no_protocol_passes(
+        client, auth, db, hosted):
+    """A self-hosted instance sends the D11 field set: ticket sign-offs, no protocol passes.
+    Its E1 cell cannot be scored, so it is not in the platform E1. Its work cells are."""
+    for n in (1, 2, 3):
+        for capability in ("E1", "other"):
+            db.add(PlatformContributionCell(
+                instance_id=f"inst_{n}", week=_this_week(), vendor="gbagent",
+                model="qwen3.6", binary_version="1.0.0", capability=capability,
+                size_band="M", finished=10, signed_off=5, first_choice=10))
+    db.commit()
+    hsvc.platform_roll(db)
+    db.commit()
+    rows = db.scalars(select(PlatformRollup)).all()
+    assert [(r.capability, r.finished, r.signed_off) for r in rows] == [("other", 30, 15)]
+
+
+def test_a_snapshot_published_before_the_change_loses_its_e1_cells_on_the_way_out(
+        client, auth, db, hosted):
+    """A stored or fetched snapshot with no `roll_version` scored E1 as sign-off. Its E1
+    cells are dropped when it is served and when it is loaded as priors."""
+    cell = {"vendor": "gbagent", "model": "qwen3.6", "binary_version": "1.0.0",
+            "size_band": "M", "week": _this_week(), "n": "20–49"}
+    old = {"snapshot_at": "2026-12-30",
+           "cells": [{**cell, "capability": "E1", "rate": 0.0},
+                     {**cell, "capability": "other", "rate": 0.7}]}
+    db.add(CapabilitySnapshot(snapshot_at=old["snapshot_at"], cell_count=2,
+                              payload={"cells": old["cells"]}))
+    db.commit()
+    served = hsvc.served_snapshot(db)
+    assert [c["capability"] for c in served["cells"]] == ["other"]
+    assert served["cell_count"] == 1 and served["roll_version"] == hsvc.ROLL_VERSION
+
+    assert hsvc.replace_priors(db, old) == 1
+    db.commit()
+    assert [p.capability for p in db.scalars(select(CapabilityPrior)).all()] == ["other"]
+
+    current = {**old, "roll_version": hsvc.ROLL_VERSION,
+               "cells": [{**cell, "capability": "E1", "rate": 0.8}]}
+    assert hsvc.replace_priors(db, current) == 1
+    db.commit()
+    prior = db.scalars(select(CapabilityPrior)).one()
+    assert (prior.capability, prior.rate) == ("E1", 0.8)

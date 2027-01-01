@@ -373,7 +373,10 @@ describe("PrdEditorView approved PRD and phone panes", () => {
     await show("approved", "", { body: PLAIN });
     await waitFor(() => expect(screen.getByTestId("prd-source")).toHaveValue(PLAIN));
     expect(screen.queryByText(/This diagram is part of/)).toBeNull();
-    expect(screen.getByTestId("request-rebaseline")).toHaveTextContent("Request a rebaseline to change this approved PRD.");
+    // GRPH-3683: the form is no longer a bar above the text; a button in the Reference block opens it.
+    expect(screen.queryByLabelText("Rebaseline reason")).toBeNull();
+    await userEvent.setup().click(await screen.findByTestId("request-rebaseline-open"));
+    expect(screen.getByTestId("request-rebaseline-dialog")).toHaveTextContent("Request a rebaseline to change this approved PRD.");
   });
 
   it("names the diagram when an approved PRD has one, indented like the source", async () => {
@@ -383,13 +386,15 @@ describe("PrdEditorView approved PRD and phone panes", () => {
     const line = await within(source).findByTestId("diagram-baseline-refusal");
     expect(line).toHaveTextContent("This diagram is part of");
     expect(line).toHaveClass("px-5");
-    expect(screen.getByTestId("request-rebaseline")).toHaveTextContent("change a diagram in this approved PRD.");
+    await userEvent.setup().click(await screen.findByTestId("request-rebaseline-open"));
+    expect(screen.getByTestId("request-rebaseline-dialog")).toHaveTextContent("change a diagram in this approved PRD.");
   });
 
   it("requests a rebaseline for an approved PRD with no diagram", async () => {
     mocks.requestRebaseline.mockResolvedValue({});
     await show("approved", "", { body: PLAIN });
     const user = userEvent.setup();
+    await user.click(await screen.findByTestId("request-rebaseline-open"));
     await user.type(screen.getByLabelText("Rebaseline reason"), "wrong number");
     await user.click(screen.getByRole("button", { name: "Request rebaseline" }));
     expect(mocks.requestRebaseline).toHaveBeenCalledWith("GRPH-P103", { reason_type: "correction", reason: "wrong number" });

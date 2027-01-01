@@ -279,3 +279,45 @@ def test_a_cut_from_base_is_not_a_declarable_head(client, auth, db):
     assert err and "head_commit" in err["message"] and "not on" in err["message"]
     db.refresh(item)
     assert item.head_commit == "d" * 40
+
+
+def test_the_notes_in_grph_3503_order_move_to_review_on_the_item_branch_head(db, mode):
+    """GRPH-3713. A late-branch build outcome written after the item branch's push note
+    must not become the head the gate waits on.
+
+    The notes are in the order GRPH-3503 recorded them: the item branch's merge push note
+    names the green head, the build outcome then names the leftover `--late` branch at
+    its older salvage commit, and CI's passing `suite_green` names the item branch's head.
+    """
+    mode("agent_targeted")
+    from app.services.fleet import _build_outcome_receipt
+
+    item_branch = "gb/watch-prd-approved-shared-f128ed48a1fa34d338c4b437fb3d0087-5"
+    late_branch = f"{item_branch}--GRPH-3503--late"
+    green = "31345364a9f0d5e964a640745f81432ed1378eec"
+    late = "3404c6cb0cb423ec16accc7136898135830eae88"
+    local = "d0e2fa9498956ebd7ddd8501e0cedf665f9b2115"
+    evidence = [
+        {"kind": "note", "detail": (
+            f"gbfleet: `{item_branch}`: merged origin/main@7a199c28a56a into the branch "
+            "before proposing (2 behind; shared files: docs/prds.md, "
+            f"web/e2e/prd-read.play.ts); gbfleet: head is {green}")},
+        _build_outcome_receipt(
+            branch=late_branch, commit=late, outcome="committed",
+            reason="salvage commit sits on top of earlier work"),
+        _ci(green),
+    ]
+    item = items_svc.create_item(db, project_id="core", title="late head")
+    items_svc.update_item(
+        db, item.id, touchpoints=MIGRATION, branch=item_branch,
+        head_commit=local, evidence=evidence)
+    item.status = "in_progress"
+    item.claimed_by = "GRPH-A1"
+    item.claimed_at = utcnow()
+    db.commit()
+    db.refresh(item)
+
+    out = items_svc.update_item(db, item.id, status="review")
+
+    assert out.status == "review"
+    assert items_svc.review_commit(item) == green

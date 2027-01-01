@@ -1,6 +1,8 @@
 import { AlertTriangle, Check, CircleDashed, FileWarning, Minus, ShieldQuestion } from "lucide-react";
 
-import { useAuditCoverage, useCloseReport, usePrdCompleteness, usePrdEvidence } from "@/lib/queries";
+import { Link, useParams } from "react-router-dom";
+
+import { useAuditCoverage, useCloseReport, usePrd, usePrdCompleteness, usePrdEvidence } from "@/lib/queries";
 import type { BlockingFix, CloseReport, CloseReportSection, EvidenceRollup } from "@/lib/types";
 
 /** Did we build what we said? — on one screen (GRPH-328 / PRD-12).
@@ -255,6 +257,28 @@ function BlockingFixes({ fixes }: { fixes: BlockingFix[] | undefined }) {
           </ul>
         </>
       )}
+    </div>
+  );
+}
+
+/** Acceptance on a page of its own, reached from the reading page (GRPH-3684). It only reads:
+ *  a closed PRD has nothing to change and an approved one is checked from here, not edited. */
+export function PrdAcceptanceView() {
+  const { id = "" } = useParams();
+  const { data: prd } = usePrd(id);
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto p-5" data-testid="prd-acceptance-page" data-prd={id}>
+      <div className="mx-auto flex max-w-3xl flex-col gap-3">
+        <div className="flex items-center gap-3">
+          <Link to={`/prds/${encodeURIComponent(id)}?view=read`} className="text-small text-accent underline" data-testid="prd-acceptance-back">
+            Back to the text
+          </Link>
+          <h1 className="min-w-0 flex-1 text-[15px] font-semibold [overflow-wrap:anywhere]">
+            Acceptance{prd ? ` — ${prd.title}` : ""}
+          </h1>
+        </div>
+        <AcceptancePanel prdId={id} />
+      </div>
     </div>
   );
 }

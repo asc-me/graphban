@@ -3,16 +3,16 @@
 One boolean on `api_keys`. False is every key minted before this change, and such a
 key behaves as it did. No backfill.
 
-Revision ID: 0376
-Revises: 0375
+Revision ID: 0380
+Revises: 0379
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0376"
-down_revision: Union[str, None] = "0375"
+revision: str = "0380"
+down_revision: Union[str, None] = "0379"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
