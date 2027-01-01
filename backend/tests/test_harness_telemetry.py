@@ -629,8 +629,8 @@ def test_the_reband_migration_rebuilds_bands_tags_and_rollups(client, key, db):
     hsvc.roll(db, project_id)
     db.commit()
 
-    path = Path(__file__).parents[1] / "alembic/versions/0372_size_band_from_touchpoints.py"
-    spec = importlib.util.spec_from_file_location("m0372", path)
+    path = Path(__file__).parents[1] / "alembic/versions/0373_size_band_from_touchpoints.py"
+    spec = importlib.util.spec_from_file_location("m0373", path)
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)
     assert migration.backfill(db.connection()) >= 1
@@ -759,7 +759,7 @@ def test_a_later_derive_keeps_the_attempts_own_reason(client, key, db):
 def test_the_stored_categories_are_recomputed_from_the_reasons_that_were_kept(client, key, db):
     path = (Path(__file__).parent.parent / "alembic" / "versions"
             / "0372_recompute_bounce_categories.py")
-    spec = importlib.util.spec_from_file_location("m0372", path)
+    spec = importlib.util.spec_from_file_location("m0373", path)
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)
 

@@ -104,7 +104,7 @@ def said_reason(reason: str | None) -> str:
 #: bigger job.
 SIZE_S_TOUCHPOINTS, SIZE_L_TOUCHPOINTS = 2, 6
 
-#: `rolled_at` that migration 0372 puts on a week whose rows changed band. Older than any
+#: `rolled_at` that migration 0373 puts on a week whose rows changed band. Older than any
 #: attempt, so the week reads as stale; `reroll_rebanded` finds it by this value.
 REBAND_PENDING = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -1418,7 +1418,7 @@ def roll_if_stale(db: Session, project_id: str) -> int:
 
 
 def reroll_rebanded(db: Session) -> int:
-    """Rebuild the weeks migration 0372 marked, without waiting for someone to open the page.
+    """Rebuild the weeks migration 0373 marked, without waiting for someone to open the page.
 
     The org, platform and sibling-project reads take `harness_rollups` as they find it, so a
     marked week left for a lazy re-roll would serve the old bands to them. Returns rows

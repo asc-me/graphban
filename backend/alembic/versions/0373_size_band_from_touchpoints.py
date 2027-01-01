@@ -1,6 +1,6 @@
 """Re-band stored attempts now that description length no longer counts (GRPH-3688).
 
-Revision ID: 0372
+Revision ID: 0373
 Revises: 0371
 
 `harness.size_band` used to call a ticket L at 2,400 description characters. It now reads
@@ -23,8 +23,8 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0372"
-down_revision: Union[str, None] = "0371"
+revision: str = "0373"
+down_revision: Union[str, None] = "0372"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
