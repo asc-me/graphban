@@ -144,6 +144,38 @@ def test_e2e_two_tasks_outcomes_match_the_fake_adapter(repo, tmp_path):
     assert seen["good"]["code"] == "C-good"
 
 
+def test_repeats_record_one_outcome_per_run_of_each_task(repo, tmp_path):
+    server = FakeServer(["good", "idle", "good#r2", "idle#r2", "good#r3", "idle#r3"])
+    tasks = [task(repo, "good"), task(repo, "idle")]
+    plan = R.build_plan(tasks, adapter="fake:m", model="m", suite_id="s", suite_version="1")
+    made = []
+
+    def cut(t):
+        wt = tmp_path / f"wt-{len(made)}"
+        git(repo, "worktree", "add", "-q", "-b", f"b-{len(made)}", str(wt), t.base_sha)
+        made.append(wt)
+        return SimpleNamespace(path=wt, branch=f"b-{len(made) - 1}", repo=repo, base=t.base_sha)
+
+    def start(tree, code, t, scratch):
+        if t.id == "good":
+            solve(tree, t)
+        return SimpleNamespace(running=False)
+
+    def reap(tree):
+        subprocess.run(["git", "-C", str(tree.path), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(tree.path), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty-message", "-m", "salvage"], check=False)
+        git(repo, "worktree", "remove", "--force", str(tree.path))
+
+    R.run_plan(plan, repo=repo, client=server, open_scratch=lambda run: None, start=start, cut=cut,
+               limits=SimpleNamespace(child_wall_clock=60.0), reap=reap, repeats=3)
+    assert [t["id"] for t in server.opened["tasks"]] == [
+        "good", "idle", "good#r2", "idle#r2", "good#r3", "idle#r3"]
+    got = [(o["task_id"], o["run"], o["outcome"]) for o in server.posted["outcomes"]]
+    assert got == [(t, r, "check_green" if t == "good" else "no_branch")
+                   for r in (1, 2, 3) for t in ("good", "idle")]
+
+
 def test_a_wrong_solution_is_check_red(repo, tmp_path):
     server = FakeServer(["t1"])
     drive(repo, tmp_path, [task(repo)], server,
@@ -252,7 +284,8 @@ def patch_cli(monkeypatch, rows, spawned):
 
 
 def run_cli(*extra):
-    return cli.main(["bench", "run", "--server", "http://x", "--project", "p", *extra])
+    repeats = () if "--repeats" in extra else ("--repeats", "1")
+    return cli.main(["bench", "run", "--server", "http://x", "--project", "p", *repeats, *extra])
 
 
 def test_dry_run_lists_everything_and_spawns_nothing(repo, monkeypatch, capsys):

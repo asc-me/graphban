@@ -217,6 +217,24 @@ def test_review_outcomes_score_green_when_verdict_matches_expect(client, env):
     assert out["outcomes"][0]["kind"] == "review" and out["outcomes"][0]["expect"] == "bounce"
 
 
+def test_repeated_runs_of_a_task_are_kept_and_rolled_up_by_task_and_run(client, env):
+    def o(tid, outcome, run):
+        return {"task_id": tid, "run": run, "outcome": outcome, "capabilities": ["A1"]}
+    r = _post(client, env, outcomes=[
+        o("a", "check_green", 1), o("a", "check_red", 2), o("a", "check_green", 3),
+        o("b", "harness_error", 1), o("b", "harness_error", 2), o("b", "harness_error", 3)])
+    assert r.status_code == 201, r.text
+    out = r.json()
+    assert len(out["outcomes"]) == 6
+    assert out["rollups"]["A1"] == {"n": 1, "green": 2, "excluded": 3, "runs": 3, "mixed": 1}
+
+
+def test_a_run_number_must_be_a_positive_integer(client, env):
+    r = _post(client, env, outcomes=[{"task_id": "a", "run": 0, "outcome": "check_green",
+                                      "capabilities": ["A1"]}])
+    assert r.status_code == 422
+
+
 def _mcp(client, key, name, args):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": name, "arguments": args}}

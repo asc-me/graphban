@@ -19,9 +19,8 @@ version; results recorded on version 1 are still shown under that version.
 ## Leaves covered
 
 - A1 — the check goes green (5 tasks).
-- A2 — the check goes green (5 tasks; no predicate scores A2 yet, so it is reported unscored).
-- A3, A4, A5 — the check goes green: a refactor, a data migration and a deletion (5 tasks each;
-  no predicate scores them yet, so they are reported unscored).
+- A2, A3, A4, A5 — the check goes green: a feature across files, a refactor, a data migration and a deletion (5 tasks each;
+  the held-out check scores each, as it does A1).
 - C1 — the child's own test fails when its non-test change is reverted (5 tasks).
 - F1 — planted-defect review tasks (5).
 - F2 — clean review tasks (5).

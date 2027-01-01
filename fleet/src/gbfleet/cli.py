@@ -955,6 +955,8 @@ def build_parser() -> argparse.ArgumentParser:
                            help="plan only the suite's fixed quick sample and post it as a quick "
                                 "baseline (GRPH-P113): template tasks marked quick = true and "
                                 "repo-suite rows adopted with quick: true")
+    bench_run.add_argument("--repeats", type=int, default=None, metavar="N",
+                           help="run each task N times (default 3 for a full run, 1 for --quick)")
     bench_run.add_argument("--dry-run", action="store_true",
                            help="list tasks, adapter, model and estimated spend; spawn nothing")
     bench_run.add_argument("--repo", default=".", help="the git repository (default: here)")
@@ -3539,8 +3541,14 @@ def _bench_run(args: argparse.Namespace) -> int:
         if not plan.tasks:
             print(f"gbfleet bench run: no task {args.task} in the {args.suite} suite", file=sys.stderr)
             return 2
+    repeats = args.repeats if getattr(args, "repeats", None) is not None else (1 if plan.quick else 3)
+    if repeats < 1:
+        print("gbfleet bench run: --repeats must be at least 1", file=sys.stderr)
+        return 2
     for line in plan.describe():
         print(line)
+    if repeats > 1:
+        print(f"each task runs {repeats} times")
     if args.dry_run:
         print("dry run: nothing was spawned")
         return 0
@@ -3585,10 +3593,15 @@ def _bench_run(args: argparse.Namespace) -> int:
     limits = Limits(max_workers=1, child_wall_clock=args.child_wall_clock,
                     registration_window=args.registration_window)
 
+    cuts: dict[str, int] = {}
+
     def cut(task, base=None):
         # `base` is a review task's ref: its reviewer reads the change at that commit.
+        # A repeat of the same task gets its own branch and worktree.
+        cuts[task.id] = cuts.get(task.id, 0) + 1
+        again = f"-r{cuts[task.id]}" if cuts[task.id] > 1 else ""
         return sup._tree_for(repo_for(task), workspace, wave, run_tag + "-" + "".join(
-            c if c.isalnum() else "-" for c in task.id), base=base or task.base_sha,
+            c if c.isalnum() else "-" for c in task.id) + again, base=base or task.base_sha,
             host=sup.saved_host_id())
 
     def start(tree, code, task, scratch, review_skip=()):
@@ -3633,7 +3646,7 @@ def _bench_run(args: argparse.Namespace) -> int:
         open_scratch=lambda run: Graphban(args.server, run_mod.scratch_credential(run),
                                           project_id=run["project_id"]),
         start=start, cut=cut, limits=limits, stop=stop, reap=reap, wave=wave, repo_for=repo_for,
-        binary_version=getattr(factory, "binary_version", "") or "")
+        binary_version=getattr(factory, "binary_version", "") or "", repeats=repeats)
     return run_mod.finish_bench(posted.get("results", []), adapter=args.adapter)
 
 

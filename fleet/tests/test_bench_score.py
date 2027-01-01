@@ -31,7 +31,7 @@ def test_plumbing_only_run_has_no_score():
 def test_uncovered_leaf_is_not_covered_and_not_in_n():
     s = score_run([b(1, "check_green")], suite_leaves={"A1"})
     nc = {c.leaf: c.suite for c in s.not_covered}
-    assert nc["A2"] == "repo" and nc["A3"] == "template"
+    assert nc["C3"] == "repo" and nc["A3"] == "template"
     assert "A1" not in nc
     assert all(c.key != "A2" for c in s.cells)
     assert s.n == 1
@@ -101,3 +101,39 @@ def test_excluded_leaf_is_out_of_that_leaf_n():
 
     rec = TaskOutcome("t", "build", ("H5",), "check_green", leaves={"H5": ("excluded", "none")})
     assert {c.key: c.n for c in score_run([rec]).cells}["H5"] == 0
+
+
+def rep(i, outcome, run, caps=("A1",)):
+    return TaskOutcome(f"b{i}", "build", caps, outcome, run=run)
+
+
+def test_repeats_show_passes_runs_and_mixed_tasks():
+    s = score_run([rep(1, "check_green", 1), rep(1, "check_red", 2), rep(1, "check_green", 3),
+                   rep(2, "check_green", 1), rep(2, "check_green", 2), rep(2, "check_green", 3)])
+    assert (s.n, s.runs, s.green, s.mixed) == (2, 6, 5, 1)
+    cell = next(c for c in s.cells if c.key == "A1")
+    assert (cell.n, cell.runs, cell.passes, cell.mixed) == (2, 6, 5, 1)
+
+
+def test_three_runs_of_two_tasks_is_not_enough_data():
+    s = score_run([rep(i, "check_green", r) for i in (1, 2) for r in (1, 2, 3)])
+    cell = next(c for c in s.cells if c.key == "A1")
+    assert cell.n == 2 and cell.runs == 6 and cell.below_floor
+
+
+def test_a_task_of_three_harness_errors_is_out_of_the_score_and_the_floor():
+    s = score_run([rep(1, "harness_error", r) for r in (1, 2, 3)]
+                  + [rep(i, "check_green", 1) for i in range(2, 7)])
+    assert s.excluded == 3 and s.n == 5
+    cell = next(c for c in s.cells if c.key == "A1")
+    assert cell.n == 5 and not cell.below_floor
+
+
+def test_one_timed_out_run_counts_as_a_failed_run():
+    s = score_run([rep(1, "check_green", 1), rep(1, "timed_out", 2)])
+    assert (s.runs, s.green, s.excluded, s.mixed) == (2, 1, 0, 1)
+
+
+def test_a_record_of_one_run_per_task_scores_as_before():
+    s = score_run([b(1, "check_green"), b(2, "check_red")])
+    assert (s.n, s.runs, s.green, s.mixed, s.score) == (2, 2, 1, 0, 0.5)

@@ -29,7 +29,7 @@ PLUMBING = ("never_registered", "harness_error", "vendor_refused")
 #: PRD-41's floor: a cell under this many scored tasks is grey.
 FLOOR = 5
 #: Leaves the shipped template suite claims (PRD-98 section 2). Others need the repo suite.
-TEMPLATE_LEAVES = frozenset({"A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5", "F1", "F2"})
+TEMPLATE_LEAVES = frozenset({"A1", "A2", "A3", "A4", "A5", "C2", "C1", "E1", "E2", "H5", "F1", "F2"})
 NOT_REPORTED = "not reported"
 
 
@@ -47,16 +47,23 @@ class TaskOutcome:
     #: build only: leaf -> (verdict, reason), verdict pass | fail | excluded. None means the
     #: record carries none and every leaf is scored on the check.
     leaves: dict[str, tuple[str, str]] | None = None
+    #: Which run of the task this is. Records stored before repeats carry one run per task.
+    run: int = 1
 
 
 @dataclass(frozen=True)
 class Cell:
     key: str
+    #: tasks with at least one counted run; the sample floor counts these, not runs.
     n: int
     below_floor: bool
     #: share correct (or precision / recall for F1 / F2); None when n is 0.
     value: float | None
     family: bool = False
+    #: counted runs, passing runs, and tasks whose counted runs disagree.
+    runs: int = 0
+    passes: int = 0
+    mixed: int = 0
 
 
 @dataclass(frozen=True)
@@ -67,8 +74,11 @@ class NotCovered:
 
 @dataclass(frozen=True)
 class RunScore:
+    #: tasks with at least one counted build run.
     n: int
+    #: runs left out of the score (plumbing), not tasks.
     excluded: int
+    #: passing build runs.
     green: int
     #: share of scored build tasks at check_green; None when n is 0.
     score: float | None
@@ -81,6 +91,9 @@ class RunScore:
     tokens: int | None = None
     wall_seconds: float | None = None
     by_outcome: dict[str, int] = field(default_factory=dict)
+    #: counted build runs, and build tasks whose counted runs disagree.
+    runs: int = 0
+    mixed: int = 0
 
 
 def render_reported(value: int | float | None) -> str:
@@ -122,7 +135,26 @@ def _sum(values: Iterable[int | float | None]):
 
 
 def _cell(key: str, n: int, hits: int, *, family: bool = False) -> Cell:
-    return Cell(key, n, n < FLOOR, hits / n if n else None, family)
+    return Cell(key, n, n < FLOOR, hits / n if n else None, family, runs=n, passes=hits)
+
+
+def _runs_cell(key: str, rs: list[TaskOutcome], hit, *, family: bool = False) -> Cell:
+    """A cell over runs: `n` counts the tasks, the value is passes over runs."""
+    per_task: dict[str, list[bool]] = defaultdict(list)
+    for r in rs:
+        per_task[r.task_id].append(bool(hit(r)))
+    n = len(per_task)
+    passes = sum(sum(v) for v in per_task.values())
+    mixed = sum(1 for v in per_task.values() if 0 < sum(v) < len(v))
+    return Cell(key, n, n < FLOOR, passes / len(rs) if rs else None, family,
+                runs=len(rs), passes=passes, mixed=mixed)
+
+
+def _mixed(rs: list[TaskOutcome]) -> int:
+    per_task: dict[str, list[bool]] = defaultdict(list)
+    for r in rs:
+        per_task[r.task_id].append(r.outcome == "check_green")
+    return sum(1 for v in per_task.values() if 0 < sum(v) < len(v))
 
 
 def score_run(
@@ -163,14 +195,14 @@ def score_run(
             cell = _cell("F2", len(planted), f2_hits)
         else:
             rs = [r for r in by_leaf.get(leaf, []) if _leaf_scored(r, leaf)]
-            cell = _cell(leaf, len(rs), sum(_correct(r, leaf) for r in rs))
+            cell = _runs_cell(leaf, rs, lambda r, leaf=leaf: _correct(r, leaf))
         cells.append(cell)
         if cell.below_floor:
             grey_families.add(leaf[0])
     for fam in sorted(grey_families):
         seen = {id(r): r for leaf, rs in by_leaf.items() if leaf[0] == fam for r in rs}
         rs = list(seen.values())
-        cells.append(_cell(fam, len(rs), sum(_correct(r) for r in rs), family=True))
+        cells.append(_runs_cell(fam, rs, _correct, family=True))
 
     not_covered = tuple(
         NotCovered(leaf, "template" if leaf in TEMPLATE_LEAVES else "repo")
@@ -180,7 +212,8 @@ def score_run(
     for r in recs:
         by_outcome[r.outcome] += 1
     return RunScore(
-        n=len(builds), excluded=excluded, green=green,
+        n=len({r.task_id for r in builds}), excluded=excluded, green=green,
+        runs=len(builds), mixed=_mixed(builds),
         score=green / len(builds) if builds else None,
         f1=f1_hits / len(bounces) if bounces else None, f1_n=len(bounces),
         f2=f2_hits / len(planted) if planted else None, f2_n=len(planted),

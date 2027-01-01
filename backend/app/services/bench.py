@@ -27,7 +27,7 @@ from app.services.harness import CAPABILITY_LEAVES, FAMILIES, AttemptRefused
 OUTCOMES = ("never_registered", "no_branch", "check_red", "check_green", "timed_out",
             "harness_error", "bounce", "sign_off", "vendor_refused")
 PLUMBING = ("never_registered", "harness_error", "vendor_refused")
-MAX_TASKS = 200
+MAX_TASKS = 1000
 #: The column widths in `bench_runs` / `bench_baselines`: a longer value is refused by name
 #: rather than reaching Postgres as a truncation error.
 FIELD_MAX = {"vendor": 32, "model": 64, "binary_version": 32, "suite_id": 64,
@@ -264,22 +264,30 @@ def _is_green(o: dict) -> bool:
 
 
 def _rollups(outcomes: list[dict]) -> dict:
-    """Per capability: scored `n`, `green`, and the plumbing excluded. Server-computed.
+    """Per capability: `n` scored tasks, `runs` scored runs, `green` passing runs, `mixed` tasks
+    whose scored runs disagree, and the plumbing runs `excluded`. Server-computed.
 
-    A task that posted per-leaf `leaves` is scored on each leaf's own verdict (GRPH-1877); a
+    A task may carry several runs (`--repeats`), each its own entry. The sample floor counts
+    `n` tasks, not runs; a task with no scored run is not in `n`. A rollup stored before
+    repeats has no `runs` and reads as one run per task.
+
+    A run that posted per-leaf `leaves` is scored on each leaf's own verdict (GRPH-1877); a
     leaf it claims but has no verdict for, or whose verdict is `excluded`, leaves that leaf's
-    n with the reason. A task that posted none (an older client) is scored on its check.
+    n with the reason. A run that posted none (an older client) is scored on its check.
     """
     out: dict[str, dict] = {}
+    seen: dict[str, dict[str, list[bool]]] = {}
     for o in outcomes:
         leaves = o.get("leaves")
         for cap in o["capabilities"] or ["uncategorised"]:
             cell = out.setdefault(cap, {"n": 0, "green": 0, "excluded": 0})
+            hits = seen.setdefault(cap, {})
             if o["outcome"] in PLUMBING:
                 cell["excluded"] += 1
             elif leaves is None:
-                cell["n"] += 1
+                cell["runs"] = cell.get("runs", 0) + 1
                 cell["green"] += _is_green(o)
+                hits.setdefault(o["task_id"], []).append(bool(_is_green(o)))
             else:
                 v = leaves.get(cap)
                 if v is None or v["verdict"] == "excluded":
@@ -288,9 +296,23 @@ def _rollups(outcomes: list[dict]) -> dict:
                     cell.setdefault("excluded_reasons", []).append(
                         {"task_id": o["task_id"], "reason": reason})
                 else:
-                    cell["n"] += 1
+                    cell["runs"] = cell.get("runs", 0) + 1
                     cell["green"] += v["verdict"] == "pass"
+                    hits.setdefault(o["task_id"], []).append(v["verdict"] == "pass")
+    for cap, cell in out.items():
+        per_task = seen.get(cap, {})
+        cell["n"] = len(per_task)
+        runs = cell.pop("runs", 0)
+        if runs != cell["n"]:
+            # Repeats: one run per task is the shape every older record has, and it is left bare.
+            cell["runs"] = runs
+            cell["mixed"] = sum(1 for v in per_task.values() if 0 < sum(v) < len(v))
     return out
+
+
+def cell_runs(roll: dict) -> int:
+    """Scored runs of a rollup cell; a cell stored before repeats is one run per task."""
+    return int(roll["runs"]) if "runs" in roll else int(roll.get("n", 0))
 
 
 def _leaves(task_id: str, raw) -> dict | None:
@@ -391,8 +413,13 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         for name, v in (("tokens", tokens), ("wall_seconds", wall)):
             if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):
                 raise AttemptRefused(f"{name} must be a non-negative number or null", status=422)
+        run_no = o.get("run", 1)
+        if isinstance(run_no, bool) or not isinstance(run_no, int) or run_no < 1:
+            raise AttemptRefused(f"run for {o['task_id']} must be a positive integer", status=422)
         entry = {"task_id": o["task_id"], "outcome": o["outcome"], "capabilities": caps,
                  "tokens": tokens, "wall_seconds": wall}
+        if run_no > 1 or o.get("run") is not None:
+            entry["run"] = run_no
         leaves = _leaves(o["task_id"], o.get("leaves"))
         if leaves is not None:
             entry["leaves"] = leaves
@@ -535,7 +562,8 @@ def attach_baselines(db: Session, project_id: str, cells: list[dict], *,
             latest.setdefault((canonical_vendor(r.vendor), r.model, r.binary_version, cap), {
                 "suite_id": r.suite_id, "suite_version": r.suite_version,
                 "binary_version": r.binary_version, "n": roll["n"], "green": roll["green"],
-                "rate": round(roll["green"] / roll["n"], 3) if roll["n"] else None,
+                **({"runs": cell_runs(roll), "mixed": roll.get("mixed", 0)} if "runs" in roll else {}),
+                "rate": round(roll["green"] / cell_runs(roll), 3) if cell_runs(roll) else None,
                 "below_floor": roll["n"] < FLOOR,
                 "excluded": roll.get("excluded", 0),
                 "excluded_reasons": (roll.get("excluded_reasons") or [])[:3]})
