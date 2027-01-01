@@ -273,6 +273,7 @@ export type TierRead = "no-project" | "loading" | "error" | "unserved" | "ready"
 export interface TierFact {
   harness: string;
   tier: string;
+  model?: string;
 }
 
 export interface TierGap {
@@ -332,9 +333,10 @@ export function tiersListedFor(name: string, cells: TierFact[]): string {
   for (const cell of cells) {
     if (cell.harness !== name || !cell.tier || seen.has(cell.tier)) continue;
     seen.add(cell.tier);
-    tiers.push(cell.tier);
+    // `tier · harness:model`; an empty model is the tier alone, never a trailing colon.
+    tiers.push(cell.model ? `${cell.tier} · ${name}:${cell.model}` : cell.tier);
   }
-  return tiers.join(" · ");
+  return tiers.join(", ");
 }
 
 /**
@@ -382,7 +384,7 @@ export function warningText(w: { tier: string }): string {
 }
 
 function tierFacts(cells: FleetTierCell[] | undefined): TierFact[] {
-  return (cells ?? []).map((c) => ({ harness: c.harness, tier: c.tier }));
+  return (cells ?? []).map((c) => ({ harness: c.harness, tier: c.tier, model: c.effective_model }));
 }
 
 function TierMapNote({ read }: { read: TierRead }) {
@@ -451,6 +453,9 @@ function HarnessRow({
   const stale = installed && h.freshness === "not_tested_recently";
   const tiers = read === "ready" ? tiersListedFor(h.name, cells) : "";
   const when = shownAt ? relTime(shownAt) : null;
+  const failedTest = installed && (h.test_state === "error" || h.test_state === "not_signed_in");
+  const failureDetail = failedTest && !notice ? (h.detail ?? "").trim() : "";
+  const lastGood = failedTest && h.last_available_at ? relTime(h.last_available_at) : null;
   return (
     <li
       data-testid={`harness-${h.name}`}
@@ -498,6 +503,16 @@ function HarnessRow({
       {notice ? (
         <span role="alert" data-testid={`test-error-${h.name}`} className="basis-full pl-9 text-[12px] text-danger">
           {notice}
+        </span>
+      ) : null}
+      {failureDetail ? (
+        <span data-testid={`test-detail-${h.name}`} className="basis-full pl-9 text-[12px] text-danger">
+          Last report said: {failureDetail}
+        </span>
+      ) : null}
+      {lastGood ? (
+        <span data-testid={`last-available-${h.name}`} className="basis-full pl-9 text-[12px] text-muted">
+          last available {lastGood}
         </span>
       ) : null}
       {installed && h.test_state === "not_signed_in" && h.sign_in ? (
@@ -671,7 +686,9 @@ export function MachinesPanel() {
       const result = await test.mutateAsync({ id: machineId, name });
       setLive((prev) => ({
         ...prev,
-        [key]: result.reachable
+        [key]: result.reachable && result.state !== "available"
+          ? { error: result.detail || result.reply || `the test ended ${result.state || "in error"}`, reply: "", testedAt: result.tested_at }
+          : result.reachable
           ? { error: "", reply: result.reply || result.detail, testedAt: result.tested_at }
           : { error: result.detail || "the harness bridge refused the connection", reply: "", testedAt: null },
       }));
@@ -771,6 +788,11 @@ export function MachinesPanel() {
                     </Button>
                   </div>
                 </div>
+                {m.bridge_reachable !== true ? (
+                  <p data-testid="bridge-down" className="mt-2 text-[13px] text-muted">
+                    The harness bridge isn&apos;t running on this machine, so Test runs there, not from here. Run the command on a row, or start the bridge with <code className="font-mono text-fg-2">gban harness install</code>.
+                  </p>
+                ) : null}
                 <MachineHarnesses
                   machine={m}
                   cells={cells}
