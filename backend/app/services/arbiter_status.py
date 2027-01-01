@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (ApiKey, ArbiterPause, ArbiterStart, ArbiterWatcherReport, Document,
                         Project, utcnow)
-from app.services import arbiter_config, arbiter_pause, rulings
+from app.services import arbiter_config, arbiter_pause, arbiter_starts, rulings
 
 NOT_SET_UP = "not_set_up"
 RUNNING = "running"
@@ -52,14 +52,15 @@ def _machines(db: Session, now: datetime) -> list[dict]:
             ArbiterWatcherReport.machine, ArbiterWatcherReport.key_id)).all():
         late = _aware(r.last_checked_at) < now - _late_after(r)
         pause = pauses.get(r.machine)
-        row = {"machine": r.machine, "model": r.model, "last_checked_at": r.last_checked_at,
+        row = {"machine": r.machine, "model": r.model,
+               "last_checked_at": _aware(r.last_checked_at),
                "check_every_seconds": r.check_every_seconds, "paused_reason": None,
                "resume_at": None}
         if late:
             row["state"] = NOT_CHECKING_IN
         elif pause is not None:
             row["state"] = PAUSED
-            row.update(paused_reason=pause.reason, resume_at=pause.resume_at)
+            row.update(paused_reason=pause.reason, resume_at=_aware(pause.resume_at))
         else:
             row["state"] = RUNNING
         out.append(row)
@@ -88,23 +89,28 @@ def watcher_state(db: Session, now: datetime | None = None) -> dict:
 
 def not_coming(db: Session, project: Project | None, now: datetime | None = None) -> dict | None:
     """Why no recommendation is coming for `project` while the arbiter is on for it, for the
-    Triage feed: `{state, text, resume_at}`. None when the arbiter is off for the project or
+    Triage feed: `{state, text, resume_at, last_checked_at}` (the latter the newest check-in of
+    any machine, only when `not_checking_in`). None when the arbiter is off for the project or
     the watcher is running. Never names a machine."""
     if project is None or not arbiter_config.arbiter_is_on(db, project):
         return None
     now = now or utcnow()
-    whole = watcher_state(db, now)
+    machines = _machines(db, now)
+    whole = _overall(machines)
+    last = None
     if whole["state"] == RUNNING:
         return None
     if whole["state"] == NOT_SET_UP:
         text = "No recommendation is coming: no arbiter machine is set up"
     elif whole["state"] == NOT_CHECKING_IN:
+        last = max(m["last_checked_at"] for m in machines)
         text = "No recommendation is coming: no arbiter machine has checked in lately"
     else:
         at = _aware(whole["resume_at"]).strftime("%Y-%m-%d %H:%M UTC")
         text = (f"No recommendation is coming: the arbiter's model is "
                 f"{_WHY.get(whole['reason'], whole['reason'])}; it tries again at {at}")
-    return {"state": whole["state"], "text": text, "resume_at": whole["resume_at"]}
+    return {"state": whole["state"], "text": text, "resume_at": whole["resume_at"],
+            "last_checked_at": last}
 
 
 def _last_failure(db: Session, whole: dict) -> dict | None:
@@ -133,6 +139,18 @@ def _totals(summaries) -> dict:
                 out[o] += k[o]
     out["agreement"] = rulings._share(out["accepted"], out["answered_differently"])
     return out
+
+
+def _looking_into(db: Session, project_ids: list[str], now: datetime) -> set[str]:
+    """Questions an arbiter is on now: a start with no ending that has not run past
+    `arbiter_starts.GIVE_UP_SECONDS` (an expired one is not yet settled, and not looked at)."""
+    if not project_ids:
+        return set()
+    cutoff = now - timedelta(seconds=arbiter_starts.GIVE_UP_SECONDS)
+    return {q for q, at in db.execute(select(
+        ArbiterStart.question_id, ArbiterStart.started_at).where(
+        ArbiterStart.project_id.in_(project_ids), ArbiterStart.open_slot.is_not(None)))
+        if _aware(at) > cutoff}
 
 
 def _own_watchers(db: Session, project_ids: list[str], now: datetime) -> set[str]:
@@ -171,7 +189,8 @@ def status(db: Session, user, *, is_admin: bool, readable_ids: list[str],
 
     covered = [p for p in projects if on(p)]
     waiting: dict[str, int] = {}
-    for item, _row in rulings.wanted_rows(db, [p.id for p in covered]):
+    wanted = rulings.wanted_rows(db, [p.id for p in covered])
+    for item, _row in wanted:
         waiting[item.project_id] = waiting.get(item.project_id, 0) + 1
     preambles = set(db.scalars(select(Document.project_id).where(
         Document.project_id.in_(ids), Document.kind == "preamble", Document.set_id == "",
@@ -186,7 +205,10 @@ def status(db: Session, user, *, is_admin: bool, readable_ids: list[str],
            "last_failure": None}
     if is_admin:
         out["machines"] = machines
+        looking = _looking_into(db, ids, now)
         out["server"] = {**arbiter_config.read(db), "agreement": _totals(summaries.values()),
+                         "looking_into": len(looking),
+                         "waiting": sum(item.id not in looking for item, _row in wanted),
                          "resume_at": whole["resume_at"]}
         out["last_failure"] = _last_failure(db, whole)
     return out
