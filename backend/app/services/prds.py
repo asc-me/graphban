@@ -5274,24 +5274,69 @@ _MARKER_TOKEN = re.compile(r"\\.|(?P<comment><!--.*?-->)|(?P<ticks>`+)", re.DOTA
 _MARKER_FENCE = re.compile(r"\s*(?P<fence>`{3,}(?=[^`]*$)|~{3,})")
 #: A line that starts a new block, which an inline code span cannot reach across.
 _BLOCK_START = re.compile(r"\s*(?:$|<!--|#{1,6}\s|[-*+]\s|\d+[.)]\s|[>|])")
+#: One CommonMark blockquote marker: up to three spaces, `>`, then an optional space.
+_BLOCKQUOTE_MARK = re.compile(r" {0,3}> ?")
+#: A line whose block start is an HTML comment. It still belongs to an open code span
+#: when that span's closer sits on the same line (`Example \`a` / `<!-- framing -->\``).
+_HTML_BLOCK_LINE = re.compile(r"\s*<!--")
+
+
+def _without_blockquote(line: str) -> str:
+    """Drop leading blockquote markers so a fence written as `> ``` ` is visible."""
+    rest = line
+    while mark := _BLOCKQUOTE_MARK.match(rest):
+        rest = rest[mark.end():]
+    return rest
+
+
+def _span_closes_on(block_lines: list[str], line: str) -> bool:
+    """True when `line` holds the closer of a backtick span opened above it.
+
+    Cutting the line off at `_BLOCK_START` would leave the opener unclosed, so a marker
+    on this line would read as a declaration. A closer that is not on this line still
+    does not reach back: a run with no closer in the block is literal text.
+    """
+    if not block_lines:
+        return False
+    before = "\n".join(block_lines)
+    text = before + "\n" + line
+    boundary = len(before)
+    pos = 0
+    while token := _MARKER_TOKEN.search(text, pos):
+        pos = token.end()
+        if ticks := token.group("ticks"):
+            closer = re.compile(rf"(?<!`){ticks}(?!`)").search(text, pos)
+            if closer:
+                if token.start() < boundary < closer.end():
+                    return True
+                pos = closer.end()
+    return False
 
 
 def _marker_blocks(body: str) -> list[str]:
-    """`body` without its fenced code, cut where an inline code span has to end."""
+    """`body` without its fenced code, cut where an inline code span has to end.
+
+    A fence inside a blockquote is still a fence. A `<!--` line that closes an open
+    code span stays in that span; one that does not still starts a new block.
+    """
     blocks: list[list[str]] = [[]]
     fence = ""
     for line in body.splitlines():
+        content = _without_blockquote(line)
         if fence:
-            closer = line.strip()
+            closer = content.strip()
             if closer.startswith(fence) and not closer.strip(fence[0]):
                 fence = ""
             continue
-        opened = _MARKER_FENCE.match(line)
+        opened = _MARKER_FENCE.match(content)
         if opened:
             fence = opened.group("fence")
             blocks.append([])
             continue
-        if _BLOCK_START.match(line):
+        starts_block = _BLOCK_START.match(line) is not None
+        if starts_block and _HTML_BLOCK_LINE.match(line) and _span_closes_on(blocks[-1], line):
+            starts_block = False
+        if starts_block:
             blocks.append([])
         blocks[-1].append(line)
     return ["\n".join(lines) for lines in blocks]
@@ -5301,6 +5346,8 @@ def _section_marker(body: str) -> str | None:
     """The first real marker in a section: "framing", "buildable" or None (GRPH-3663).
 
     A marker quoted in inline code or a fenced block is an example, not a declaration.
+    A fence inside a blockquote is still a fence, and a code span may close on the
+    marker's own line.
     """
     for block in _marker_blocks(body):
         pos = 0

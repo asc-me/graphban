@@ -8,9 +8,14 @@ from tests.decompose_call import decompose
 
 INLINE = "HTML comments such as `<!-- framing -->` are not shown."
 FENCED = "An example:\n\n```markdown\n<!-- framing -->\n```"
+# A fence whose every line is quoted, and a span whose closer shares the marker's line.
+QUOTED_FENCE = "> ```markdown\n> <!-- framing -->\n> ```"
+SPLIT_SPAN = "Example `a\n<!-- framing -->`"
+QUOTED = [INLINE, FENCED, QUOTED_FENCE, SPLIT_SPAN]
+QUOTED_IDS = ["inline", "fenced", "quoted-fence", "split-span"]
 
 
-@pytest.mark.parametrize("mention", [INLINE, FENCED], ids=["inline", "fenced"])
+@pytest.mark.parametrize("mention", QUOTED, ids=QUOTED_IDS)
 def test_a_quoted_framing_marker_leaves_the_section_buildable(client, auth, mention):
     prd = client.post("/api/prds", json={
         "title": "Reader",
@@ -25,15 +30,34 @@ def test_a_quoted_framing_marker_leaves_the_section_buildable(client, auth, ment
     assert cov["gaps"] == ["The reading page"]
 
 
-@pytest.mark.parametrize("mention", [INLINE, FENCED], ids=["inline", "fenced"])
+@pytest.mark.parametrize("mention", QUOTED, ids=QUOTED_IDS)
 def test_a_quoted_framing_marker_does_not_count_without_a_real_one(mention):
     assert classify_section("The reading page", mention)[0] is True
+
+
+@pytest.mark.parametrize("mention", QUOTED, ids=QUOTED_IDS)
+def test_a_quoted_framing_marker_alone_still_proposes_the_section(client, auth, mention):
+    """The quoted marker is the whole body. A real `<!-- buildable -->` above it would
+    hide a false framing read, because the first marker wins."""
+    prd = client.post("/api/prds", json={
+        "title": "Reader",
+        "body": f"# Reader\n\n## The reading page\n\n{mention}\n",
+    }, headers=auth).json()
+
+    dry = decompose(client, auth, prd["id"])
+    assert [p["section"] for p in dry["proposals"]] == ["The reading page"]
+
+    cov = client.get(f"/api/prds/{prd['id']}/coverage", headers=auth).json()
+    assert cov["implementable_sections"] == 1
+    assert cov["gaps"] == ["The reading page"]
 
 
 @pytest.mark.parametrize("mention", [
     "Never write `<!-- buildable -->` here.",
     "```\n<!-- buildable -->\n```",
-], ids=["inline", "fenced"])
+    "> ```markdown\n> <!-- buildable -->\n> ```",
+    "Example `a\n<!-- buildable -->`",
+], ids=QUOTED_IDS)
 @pytest.mark.parametrize("framing_first", [True, False], ids=["marker-first", "quote-first"])
 def test_a_real_framing_marker_survives_a_quoted_buildable_one(mention, framing_first):
     parts = ["<!-- framing -->", mention]
@@ -57,7 +81,11 @@ def test_the_first_real_marker_wins(first, second, buildable):
     "```not a fence``` but a span\n<!-- framing -->",
     "<!-- framing --> `code`",
     "````\n```\n````\n<!-- framing -->",
-], ids=["next-line", "paragraphs", "escaped", "triple-span", "before-span", "nested-fence"])
+    "> <!-- framing -->",
+    "Example `a\n` <!-- framing -->",
+    "Example `a\n<!-- buildable -->` <!-- framing -->",
+], ids=["next-line", "paragraphs", "escaped", "triple-span", "before-span", "nested-fence",
+        "blockquote", "closer-then-marker", "marker-after-closer"])
 def test_a_real_marker_near_code_still_counts(body):
     assert classify_section("Anything", body)[0] is False
 
@@ -68,6 +96,11 @@ def test_a_real_marker_near_code_still_counts(body):
     "- item\n\n  ```\n  <!-- framing -->\n  ```",
     "~~~\n<!-- framing -->\n~~~",
     "````\n```\n<!-- framing -->\n````",
-], ids=["double-tick", "two-lines", "indented-fence", "tilde", "longer-fence"])
+    "> ```markdown\n> <!-- framing -->\n> ```",
+    "Example `a\n<!-- framing -->`",
+    "> ~~~\n> <!-- framing -->\n> ~~~",
+    ">   ```\n>   <!-- framing -->\n>   ```",
+], ids=["double-tick", "two-lines", "indented-fence", "tilde", "longer-fence",
+        "quoted-fence", "split-span", "quoted-tilde", "quoted-indented"])
 def test_other_shapes_of_code_are_ignored(body):
     assert classify_section("Anything", body)[0] is True
