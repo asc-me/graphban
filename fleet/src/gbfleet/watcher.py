@@ -2877,6 +2877,10 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
 
     A row skipped for the same reason for over an hour says in its log line how long.
 
+    GRPH-3691. A seat the server refuses for one row skips that row and the next is tried;
+    the row is asked for again every cycle, and its refusal is logged once until it changes.
+    A server that cannot be reached still raises and ends the cycle.
+
     GRPH-3654. `dry_run` reads and logs only: it names the item it would review and the kind
     of seat, and mints no seat or key, starts nothing and writes nothing on disk or the
     server."""
@@ -3025,9 +3029,13 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             # GRPH-3691. A seat the server refuses for this task (a key limited to a PRD may
             # not review a task with none) skips it; the rest of the list is still tried, and
             # the next cycle asks again. A server that cannot be reached is not a ToolFailed
-            # and still ends the cycle.
-            log(f"watcher: {iid} skipped: the server refused a seat for {seat_label(row)}: "
-                f"{str(exc)[:300]}{waits.note(iid, 'seat_refused')}")
+            # and still ends the cycle. The refusal is the server's own words, the same every
+            # cycle, so it is logged when it is first given and when it changes, not each poll.
+            said = str(exc)[:300]
+            if waits.first(iid, f"seat_refused: {said}"):
+                log(f"watcher: {iid} skipped: the server refused a seat for "
+                    f"{seat_label(row)}: {said}; it is asked again every cycle, and this is "
+                    "logged again only if the refusal changes")
             skipped += 1
             continue
         key = ""
@@ -3087,6 +3095,13 @@ class SkipAges:
             return ""
         hours, minutes = divmod(int(waited // 60), 60)
         return f" (skipped for this reason for {hours}h {minutes:02d}m)"
+
+    def first(self, item: str, reason: str) -> bool:
+        """Whether this is the first cycle in a row that skips `item` for `reason` (GRPH-3691):
+        a skip whose line would read the same every poll is logged only then."""
+        was = self.since.get(item)
+        self.note(item, reason)
+        return not was or was[0] != reason
 
     def save(self, started: list[str]) -> None:
         for item in started:
