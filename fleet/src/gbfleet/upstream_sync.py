@@ -106,7 +106,7 @@ def read_target(target_repo: str, *, repo_path: Path | str = ".",
             return TargetReading(False, checked, f"gh could not be run: {type(exc).__name__}")
     if done.returncode == 0:
         if include_metadata:
-            metadata = _repository_metadata(done.stdout)
+            metadata = _repository_metadata(done.stdout) or {}
             branch = str(metadata.get("default_branch") or "")
             return TargetReading(True, checked, "read", default_branch=branch, metadata=metadata)
         branch = (done.stdout or "").strip() if resolve_branch else ""
@@ -426,6 +426,12 @@ def load_look(directory: Path | str, repo: str, target_repo: str,
     import json
 
     path = record_path(directory, repo, target_repo, target_branch)
+    try:
+        got = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) else None
+
 
 # ---- What a read says about opening a PR and the target's branches (GRPH-3717, P170) --------
 #
@@ -483,14 +489,14 @@ def read_repository(target_repo: str, *, repo_path: Path | str = ".",
     return _repository_metadata(done.stdout)
 
 
-def _repository_metadata(stdout: str) -> dict:
+def _repository_metadata(stdout: str) -> dict | None:
     import json
 
     try:
         data = json.loads(stdout or "{}")
     except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def can_open_pr(target_repo: str, *, repo_path: Path | str = ".",
@@ -1010,11 +1016,12 @@ def target_capabilities(target_repo: str, *, repo_path: Path | str = ".",
     without one they are read now. The source `repo` does not partition that cache.
     Either answer is None when it could not be told.
     """
+    supplied = metadata is not None
     if metadata is None:
-        metadata = read_repository(target_repo, repo_path=repo_path, timeout=timeout) or {}
+        metadata = read_repository(target_repo, repo_path=repo_path, timeout=timeout)
     can = can_open_pr(target_repo, repo_path=repo_path, metadata=metadata, timeout=timeout)
-    default_branch = str(metadata.get("default_branch") or "")
-    if not default_branch:
+    default_branch = str((metadata or {}).get("default_branch") or "")
+    if supplied and not default_branch:
         # A missing default is an unanswered check. Do not ask again inside the look window.
         return can, None
     if directory is None:

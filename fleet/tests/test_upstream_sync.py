@@ -455,7 +455,7 @@ def test_target_moved_cycle_runs_the_noticing_pass(monkeypatch, tmp_path, report
 
     def notice(client, *, repo, directory, project_id="", log=print, on_read):
         on_read("core", {"repo": REPO, "target_repo": TARGET},
-                upstream_sync.TargetReading(True, NOW.isoformat(), "read"))
+                upstream_sync.TargetReading(True, NOW.isoformat(), "read", metadata={}))
         seen.append((Path(directory), str(repo)))
         return []
 
@@ -861,13 +861,18 @@ def test_target_moved_starts_without_an_adapter(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cli, "Graphban", lambda **_kw: FakeClient())
     seen: dict = {}
+    shared = tmp_path / "target-branches"
+    monkeypatch.setattr(upstream_sync, "branch_counts_cache_dir", lambda: shared)
+    monkeypatch.setattr(watcher, "target_report_cycle", lambda *a, **kw: seen.update(kw))
 
     def watch(*_a, **kw):
-        seen["event"] = kw.get("event")
+        kw["targets"]()
 
     monkeypatch.setattr(watcher, "watch", watch)
     assert cli._until(args) == 0
     assert seen["event"] == "target-moved"
+    assert seen["counts_directory"] == shared
+    assert seen["directory"] == tmp_path / watcher.TARGET_MOVED
 
 # ---- PR answer and target branch counts (GRPH-3717, P170) -----------------------------------
 
