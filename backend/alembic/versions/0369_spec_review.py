@@ -1,15 +1,15 @@
 """spec review: a person's "still correct" on a live version (GRPH-3459).
 
 Revision ID: 0367
-Revises: 0366
+Revises: 0368
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0367"
-down_revision: Union[str, None] = "0366"
+revision: str = "0369"
+down_revision: Union[str, None] = "0368"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
