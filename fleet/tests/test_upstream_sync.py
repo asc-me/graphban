@@ -9,6 +9,8 @@ Sabotage:
 (b) send the `gh` environment/token in the report body -> the no-login test fails.
 (c) drop the `targets()` call from `watch` -> the wiring test fails.
 (d) post a target other than the one `read_target` was given -> the posted-body test fails.
+(e) put the source repo back into `_target_cache_key` -> distinct sources refresh again.
+(f) pass the watcher state directory from `_watch` / `_watch_reviews` -> each event refreshes.
 """
 from __future__ import annotations
 
@@ -344,6 +346,64 @@ def test_branch_counts_are_refreshed_at_most_every_six_hours(monkeypatch, tmp_pa
     upstream_sync.target_branch_counts(
         state, REPO, TARGET, repo_path=tmp_path, default_branch="main", now=after)
     assert len(calls) == 2
+
+
+def test_distinct_sources_share_one_refresh_for_the_same_target(monkeypatch, tmp_path):
+    """The six-hour limit is per target. A second source, and another spelling of the
+    same target, reuse the refresh; a different target does not."""
+    calls: list[str] = []
+
+    def counts(target, **kw):
+        calls.append(target)
+        return []
+
+    monkeypatch.setattr(upstream_sync, "read_branch_merge_counts", counts)
+    state = tmp_path / "shared"
+    reads: list[int] = []
+    asks = (
+        ("a/fork", "upstream/project"),
+        ("a/fork", "upstream/project"),
+        ("b/fork", "upstream/project"),
+        ("b/fork", "github.com/upstream/project"),
+        ("b/fork", "https://github.com/upstream/project.git"),
+        ("a/fork", "upstream/other"),
+    )
+    for repo, target in asks:
+        upstream_sync.target_branch_counts(state, repo, target, now=NOW)
+        reads.append(len(calls))
+    assert reads == [1, 1, 1, 1, 1, 2]
+    assert calls == ["upstream/project", "upstream/other"]
+
+
+@pytest.mark.parametrize("event", ["prd-approved", "review-ready"])
+def test_every_watcher_refreshes_branch_counts_from_one_directory(monkeypatch, tmp_path, event):
+    """Both watcher commands pass the shared cache, not `state_dir(event)`."""
+    shared = tmp_path / "target-branches"
+    seen: list[Path] = []
+
+    def record(client, *, repo, directory=None, **kw):
+        seen.append(Path(directory) if directory is not None else Path())
+        return {"target_state": "readable"}
+
+    monkeypatch.setattr(upstream_sync, "branch_counts_cache_dir", lambda: shared)
+    monkeypatch.setattr(watcher, "report_target_reads", record)
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / "watchers" / name)
+    monkeypatch.setattr(watcher, "reviewer_up_args", lambda *a, **kw: ("anthropic", "", ["up"]))
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_watcher")
+    monkeypatch.setattr(cli, "_adopt_service_key", lambda args, key: key)
+    argv = ["until", "--on", event, "--adapter", "claude", "--server",
+            "http://graphban.invalid", "--repo", str(tmp_path)]
+    args = cli.build_parser().parse_args(argv)
+    args._argv = argv[1:]
+
+    def cycle(view, *, targets, **kw):
+        targets()
+
+    monkeypatch.setattr(watcher, "watch", cycle)
+    monkeypatch.setattr(watcher, "watch_reviews", cycle)
+    assert cli._until(args) == 0
+    assert seen == [shared]
+    assert seen[0] != tmp_path / "watchers" / event
 
 
 def test_a_readable_report_sends_the_pr_answer_and_branch_counts_without_the_login(

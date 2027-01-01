@@ -2335,7 +2335,9 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     The request names the target `read_target` was given, plus readable/unreadable, the
     PR answer and branch counts when they can be told (GRPH-3717). The login and GitHub's
     reply text stay on this machine. `directory` is where branch counts are cached so they
-    refresh at most every six hours per target. A repository with no target reports
+    refresh at most every six hours per target. Production passes one directory shared by
+    every watcher (`upstream_sync.branch_counts_cache_dir`); a watcher-specific directory
+    would count the same target once per watcher. A repository with no target reports
     nothing. Returns the saved contribution setting, or None when there was nothing to
     report.
     """

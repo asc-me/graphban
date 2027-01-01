@@ -115,7 +115,9 @@ def read_target(target_repo: str, *, repo_path: Path | str = ".",
 # the last 30 days, counted by base branch, busiest first, at most 20.
 
 #: How often branch counts are refreshed per target (GRPH-3717). The login is shared with
-#: every drain on the machine, so branch counting has its own slower pace than the read check.
+#: every drain on the machine, so one target is counted at most once in this window no
+#: matter which source or which watcher asks. Branch counting has its own slower pace
+#: than the read check.
 BRANCH_COUNTS_REFRESH_SECONDS = 6 * 3600
 MERGE_WINDOW_DAYS = 30
 LISTED_BRANCHES = 20
@@ -297,23 +299,47 @@ def read_branch_merge_counts(target_repo: str, *, repo_path: Path | str = ".",
     return rows[:limit]
 
 
-def _target_cache_key(repo: str, target_repo: str) -> str:
+def _target_identity(target_repo: str) -> str:
+    """`owner/name` for one GitHub target, so its spellings share one cache entry."""
+    slug = _github_slug(target_repo)
+    if slug:
+        return slug
+    parts = [part for part in (target_repo or "").strip().lower().split("/") if part]
+    if len(parts) == 2:
+        return f"{parts[0]}/{parts[1]}"
+    if len(parts) >= 3 and parts[0] == "github.com":
+        return f"{parts[1]}/{parts[2]}"
+    return (target_repo or "").strip().lower()
+
+
+def _target_cache_key(target_repo: str) -> str:
+    """The cache name for one target. The source repository is not part of it."""
     import hashlib
 
-    raw = f"{repo}\n{target_repo}".encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:24]
+    return hashlib.sha256(_target_identity(target_repo).encode("utf-8")).hexdigest()[:24]
 
 
-def branch_counts_cache_path(directory: Path | str, repo: str, target_repo: str) -> Path:
+def branch_counts_cache_dir() -> Path:
+    """The one directory every watcher on this machine caches target branch counts in.
+
+    A watcher state directory (`watchers/<event>`) would let each watcher refresh the
+    same target. The GitHub login is shared, so the file lives beside those directories,
+    not inside one of them.
+    """
+    from .service import CONFIG_DIR
+
+    return CONFIG_DIR / "target-branches"
+
+
+def branch_counts_cache_path(directory: Path | str, target_repo: str) -> Path:
     """Where one target's branch counts and refresh time are kept on this machine."""
-    return Path(directory) / f"target-branches-{_target_cache_key(repo, target_repo)}.json"
+    return Path(directory) / f"target-branches-{_target_cache_key(target_repo)}.json"
 
 
-def load_branch_counts_cache(directory: Path | str, repo: str,
-                             target_repo: str) -> dict | None:
+def load_branch_counts_cache(directory: Path | str, target_repo: str) -> dict | None:
     import json
 
-    path = branch_counts_cache_path(directory, repo, target_repo)
+    path = branch_counts_cache_path(directory, target_repo)
     try:
         got = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -338,21 +364,24 @@ def branch_counts_due(fetched_at: str | None, *, now: datetime | None = None,
     return (current - previous).total_seconds() >= every_seconds
 
 
-def target_branch_counts(directory: Path | str, repo: str, target_repo: str, *,
+def target_branch_counts(directory: Path | str, _repo: str, target_repo: str, *,
                          repo_path: Path | str = ".", default_branch: str = "",
                          now: datetime | None = None, timeout: float = 30.0) -> list[dict] | None:
     """Cached branch counts for one target, refreshed at most once every 6 hours.
 
-    A failure is cached too, with its time, so a broken read is not retried on every watcher
-    cycle. Returns the list of `{name, merged_count}` rows (busiest first, at most 20) or
-    None when the last refresh could not read them.
+    The second argument is the source checkout that asked. It does not select the cache:
+    two sources that pass the same `directory` share one refresh for the target, and
+    every watcher passes `branch_counts_cache_dir()` so they share it too. A failure is
+    cached with its time, so a broken read is not retried on every watcher cycle.
+    Returns the list of `{name, merged_count}` rows (busiest first, at most 20) or None
+    when the last refresh could not read them.
     """
     import json
 
     current = now or wall_now()
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
-    cached = load_branch_counts_cache(directory, repo, target_repo)
+    cached = load_branch_counts_cache(directory, target_repo)
     if cached is not None and not branch_counts_due(
             cached.get("fetched_at") if isinstance(cached.get("fetched_at"), str) else None,
             now=current):
@@ -363,7 +392,7 @@ def target_branch_counts(directory: Path | str, repo: str, target_repo: str, *,
         now=current, timeout=timeout)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    path = branch_counts_cache_path(directory, repo, target_repo)
+    path = branch_counts_cache_path(directory, target_repo)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps({
         "target_repo": target_repo,
@@ -382,7 +411,9 @@ def target_capabilities(target_repo: str, *, repo_path: Path | str = ".",
 
     One repository read supplies the PR answer and the target's default branch. Branch
     counts are refreshed at most every six hours per target when a cache `directory` is
-    given; without one they are read now. Either answer is None when it could not be told.
+    given (callers pass `branch_counts_cache_dir()`, one directory for every watcher);
+    without one they are read now. The source `repo` does not partition that cache.
+    Either answer is None when it could not be told.
     """
     metadata = read_repository(target_repo, repo_path=repo_path, timeout=timeout)
     can = can_open_pr(target_repo, repo_path=repo_path, metadata=metadata, timeout=timeout)
