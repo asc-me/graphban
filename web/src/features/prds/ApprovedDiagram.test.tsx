@@ -36,6 +36,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
   api: {
+    myMemberships: vi.fn(async () => [{ project_id: "core", project_name: "Core", accent: "", role: "member", access: "write" }]),
     projects: vi.fn(async () => [{ id: "core", name: "Core", tag: "GRPH" }]),
     platform: vi.fn(async () => ({ effective_chat_provider: "anthropic" })),
     prd: mocks.prd,
@@ -88,7 +89,7 @@ vi.mock("@/lib/api", () => ({
 
 vi.mock("@/lib/publicApi", () => ({ publicApi: { uploadAttachment: vi.fn() } }));
 
-const { PrdEditorView } = await import("@/features/prds/PrdEditorView");
+const { PrdView } = await import("@/features/prds/PrdView");
 
 async function bodyHash(body: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
@@ -124,10 +125,10 @@ describe("approved diagrams", () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
-        <MemoryRouter initialEntries={["/prds/GRPH-P2"]}>
+        <MemoryRouter initialEntries={["/prds/GRPH-P2?view=edit"]}>
           <ProjectProvider>
             <Routes>
-              <Route path="/prds/:id" element={<PrdEditorView />} />
+              <Route path="/prds/:id" element={<PrdView />} />
             </Routes>
           </ProjectProvider>
         </MemoryRouter>

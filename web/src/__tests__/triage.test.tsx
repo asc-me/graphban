@@ -2048,6 +2048,68 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-920", "neither, use a file", "v1"));
   });
 
+  it("t during playback of the same free text records an agreement", async () => {
+    // GRPH-3661: press T on the rendered page while the recommendation is still typing.
+    // The answer path is an ordinary text answer; the recorded outcome on the receipt is accepted.
+    const same = "neither, use a file stored next to the process so every reader sees the same bytes without a second service to run";
+    const reason = "one file is enough for this workload and nothing else is already running here";
+    const looking = question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      issue: "Two stores exist.", asker_recommendation: { text: same, reason: "tiny" },
+      rulings: [], arbiter_tries: [], arbiter_left_to_person: null,
+      arbiter_working: { phase: "looking", model: "opus", harness: "claude" } } });
+    const appearingRuling = { ...ruling, option: undefined, text: same, reason };
+    const appearing = question({ decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      issue: "Two stores exist.", asker_recommendation: { text: same, reason: "tiny" },
+      rulings: [appearingRuling], arbiter_tries: [], arbiter_left_to_person: null } });
+    let outcome: "accepted" | "answered_differently" | "" = "";
+    const receipt = (): TriageAnsweredRow => ({
+      id: "GRPH-920", kind: "answered", title: "which store?", age_seconds: 120, paths: [],
+      question: "Which store?", answer: same,
+      by: { agent: null, user: "alex" }, source: null, quote: null,
+      answered_by: "answered by alex",
+      drain: { status: "not_live", prd: null, message: "" },
+      rulings: [{ ...appearingRuling, outcome }],
+      view: "receipt",
+    });
+    m.arbiter.mockResolvedValue(arbiterState({ on: true }));
+    let calls = 0;
+    m.projectTriage.mockImplementation(async () => {
+      if (outcome) return feed([receipt()]);
+      calls += 1;
+      return feed([calls === 1 ? looking : appearing]);
+    });
+    m.answerBlockerText.mockImplementation(async (...[, answer, questionVersion, saysSame]: unknown[]) => {
+      const text = String(answer ?? "");
+      expect(questionVersion).toBe("v1");
+      expect(saysSame).toBeUndefined();
+      const given = text.split(/\s+/).join(" ");
+      outcome = given === same.split(/\s+/).join(" ") ? "accepted" : "answered_differently";
+      return {};
+    });
+    vi.stubGlobal("matchMedia", (q: string) => ({
+      matches: false, media: q, addEventListener() {}, removeEventListener() {},
+    }));
+    try {
+      renderTriage();
+      await screen.findByText("The arbiter is looking", { selector: '[data-testid="arbiter-heading"]' });
+      await screen.findByTestId("arbiter-typing", {}, { timeout: 8000 });
+      expect(screen.queryByRole("button", { name: /Accept recommendation/ })).toBeNull();
+      expect(screen.getByRole("button", { name: /Accept the asking agent's answer/ })).toBeInTheDocument();
+      await userEvent.setup().keyboard("t");
+      await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-920", same, "v1"));
+      expect(m.acceptRuling).not.toHaveBeenCalled();
+      await userEvent.setup().keyboard("4");
+      expect(await screen.findByTestId("answered-by", {}, { timeout: 5000 })).toBeInTheDocument();
+      const card = await screen.findByTestId("recommendation");
+      expect(card).toHaveTextContent("This recommendation was accepted.");
+      expect(card).not.toHaveTextContent("The answer given was different.");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }, 15_000);
+
   it("a held-back ruling does not reveal whether the two agree", async () => {
     const hidden = { ...ruling, answer_first: true, hidden: true, option: undefined, reason: undefined,
       would_change: undefined, sources: undefined, model: undefined };

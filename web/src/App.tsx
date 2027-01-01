@@ -30,7 +30,7 @@ import { RunsView } from "@/features/runs/RunsView";
 import { RunDetailView } from "@/features/runs/RunDetail";
 import { MemoryReviewView } from "@/features/memory/MemoryReviewView";
 import { InviteAcceptPage } from "@/features/onboarding/InviteAcceptPage";
-import { PrdEditorView } from "@/features/prds/PrdEditorView";
+import { PrdView } from "@/features/prds/PrdView";
 import { ConflictRecordView } from "@/features/prds/ConflictRecordView";
 import { SpecsLibraryView } from "@/features/prds/SpecsLibraryView";
 import {
@@ -115,7 +115,7 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["prds/constraints/:setId", <SetConstraintsReaderView />],
   ["prds/documents/:docId", <ReferenceReaderView />],
   ["prds/contracts/:linkId", <ContractReaderView />],
-  ["prds/:id", <PrdEditorView />],
+  ["prds/:id", <PrdView />],
   ["feedback-kit", <FeedbackKitView />],
 ];
 
