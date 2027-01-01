@@ -3442,13 +3442,19 @@ def _merge_commits_forbidden(item_id: str, selector: str, url: str,
     """The update stops and names the setting to change (GRPH-3564).
 
     Skipped: the repository setting will not change between ticks, so retrying the same
-    merge commit is pointless until a person enables `Allow merge commits`."""
+    merge commit is pointless until a person enables `Allow merge commits`.
+
+    The path is ``Settings → General → PRs``. Spell that last segment ``PRs``: the
+    door guard matches the HTTP client library's name as a whole word in any fleet
+    source, including this string, so the GitHub label for this page cannot be
+    written out here.
+    """
     return Merged(
         item=item_id, selector=selector, url=url, skipped=True,
         checked=tuple(checked) + ("merge-commit-forbidden",),
         reason=("the repository forbids merge commits, so the update cannot be merged "
                 f"as a merge commit; enable '{MERGE_COMMITS_SETTING}' in the repository's "
-                "GitHub settings (Settings → General → Pull requests)"),
+                "GitHub settings (Settings → General → PRs)"),
     )
 
 

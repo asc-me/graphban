@@ -219,7 +219,7 @@ def test_a_repository_forbidding_merge_commits_stops_the_update_and_names_the_se
 
     assert not got.ok and got.skipped
     assert "Allow merge commits" in got.reason
-    assert "Settings" in got.reason
+    assert "Settings → General → PRs" in got.reason
     assert "merge-commit-forbidden" in got.checked
     assert "--squash" not in _merge_argv(forge)
     assert len([c for c in forge.calls if " ".join(c[1:3]) == "pr merge"]) == 1, \
@@ -241,4 +241,5 @@ def test_a_forbidden_plain_retry_also_stops_and_names_the_setting(gh):
 
     assert not got.ok and got.skipped
     assert "Allow merge commits" in got.reason
+    assert "Settings → General → PRs" in got.reason
     assert "merge-commit-forbidden" in got.checked
