@@ -87,7 +87,33 @@ def test_inline_config_keeps_providers_and_loses_servers(git_repo, tmp_path, mon
     """Measured: it outranks the seat file, so disabling its servers by name did nothing."""
     monkeypatch.setenv(INLINE, json.dumps({"provider": {"openscale": {"x": 1}}, "mcp": {"mail": {}}}))
     launch, _ = _launch(git_repo, tmp_path, _binary(tmp_path))
-    assert json.loads(launch.env[INLINE]) == {"provider": {"openscale": {"x": 1}}}
+    assert json.loads(launch.env[INLINE]) == {"provider": {"openscale": {"x": 1}},
+                                              "websearch": False}
+
+
+def test_the_config_turns_web_search_off_even_when_the_inline_config_turns_it_on(
+        git_repo, tmp_path, monkeypatch):
+    """GRPH-3721. Web search asks a question a headless run cannot answer; webfetch stays."""
+    monkeypatch.setenv(INLINE, json.dumps({"websearch": True, "mcp": {"mail": {}}}))
+    launch, _ = _launch(git_repo, tmp_path, _binary(tmp_path))
+    assert launch.config["websearch"] is False
+    assert json.loads(launch.env[INLINE])["websearch"] is False
+    assert launch.config.get("webfetch") is not False
+
+
+def test_the_instruction_says_ending_a_turn_ends_the_run(git_repo, tmp_path):
+    """GRPH-3721. `opencode run` ends when the model ends its turn, so background work must
+    be waited for and the ticket moved to review before stopping."""
+    launch, tree = _launch(git_repo, tmp_path, _binary(tmp_path))
+    text = launch.stdin_file.read_text(encoding="utf-8")
+    assert text.startswith("build it")
+    assert "OpenCode ends this run when your turn ends" in text
+    assert "wait for background work" in text
+    assert "move the ticket to review" in text
+    # A second launch on the same file must not stack the clause.
+    ADAPTERS["opencode"].launch(SEAT, tree, launch.stdin_file, _binary(tmp_path))
+    assert launch.stdin_file.read_text(encoding="utf-8").count(
+        "OpenCode ends this run when your turn ends") == 1
 
 
 def test_unreadable_inline_config_is_refused_without_quoting_it():
@@ -159,6 +185,49 @@ def test_the_exit_names_opencodes_own_error():
     line = json.dumps({"type": "error", "error": {
         "type": "provider.no-route", "message": "Model unavailable: a/b"}})
     assert ADAPTERS["opencode"].exit_detail(1, line) == "provider.no-route: Model unavailable: a/b"
+    assert ADAPTERS["opencode"].exit_meaning(1, line) == (
+        "could not run (exit 1: the JSON `error` event says why)")
+
+
+def test_a_cancelled_request_for_input_names_what_was_cancelled():
+    """GRPH-3721. A question a headless run cannot answer is not 'could not run'."""
+    line = json.dumps({"type": "error", "error": {
+        "type": "unknown",
+        "message": "Cancelled a request for input this run cannot answer: Web Search"}})
+    adapter = ADAPTERS["opencode"]
+    assert adapter.exit_meaning(1, line) == "cancelled a request for input: Web Search"
+    assert "could not run" not in adapter.exit_meaning(1, line)
+    assert adapter.exit_detail(1, line) == ""
+    # Any other error event keeps today's meaning.
+    other = json.dumps({"type": "error", "error": {
+        "type": "provider.no-route", "message": "Model unavailable: a/b"}})
+    for stdout in (line + "\n" + other, other):
+        assert adapter.exit_meaning(1, stdout) == (
+            "could not run (exit 1: the JSON `error` event says why)")
+    # No error event at all also keeps today's meaning.
+    assert adapter.exit_meaning(1, "") == (
+        "could not run (exit 1: the JSON `error` event says why)")
+
+
+def test_the_supervisor_reports_the_cancelled_input_not_could_not_run():
+    from gbfleet import supervisor
+
+    line = json.dumps({"type": "error", "error": {
+        "type": "unknown",
+        "message": "Cancelled a request for input this run cannot answer: Web Search"}})
+
+    class FakeChild:
+        adapter = "opencode"
+        stopped_because = None
+
+        @staticmethod
+        def stdout_text() -> str:
+            return line
+
+    meaning = supervisor._exit_meaning(FakeChild(), 1)
+    assert meaning == "cancelled a request for input: Web Search"
+    assert "could not run" not in meaning
+
 
 def test_the_company_of_an_opencode_child_comes_from_its_model():
     want = {"openscale/deepseek/deepseek-v4.1-flash": "deepseek", "xai/grok-4.7": "xai",
