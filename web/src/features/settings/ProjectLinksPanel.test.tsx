@@ -7,7 +7,6 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
-import { directionWord } from "@/features/settings/ProjectLinksPanel";
 import { SettingsView } from "@/features/settings/SettingsView";
 import type { ProjectLinkView } from "@/lib/api";
 import { settingsPath } from "@/lib/routes";
@@ -121,84 +120,134 @@ beforeEach(() => {
 
 afterEach(() => cleanup());
 
-it("lists an outgoing, an incoming and a removed link on project settings", async () => {
+it("groups live links into Outgoing and Incoming and folds a removed link away", async () => {
   renderSettings();
   expect(await screen.findByText(
-    "An outgoing link lets this project's agents read the other project, file items there, and add a dependency from their own item.",
+    "A link lets this project's agents work with another project on this box, with no person relaying tickets. It runs one way: each project that needs to reach the other creates its own link.",
   )).toBeInTheDocument();
+  expect(await screen.findByText("Projects CORE's agents can reach.")).toBeInTheDocument();
+  expect(screen.getByText("Projects whose agents can reach CORE. A person here can remove one.")).toBeInTheDocument();
 
-  const out = await screen.findByRole("listitem", { name: "outgoing Other (OTHR)" });
-  expect(within(out).getByText("outgoing")).toBeInTheDocument();
-  expect(within(out).getByText("Other (OTHR)")).toBeInTheDocument();
-  expect(within(out).getByText("Created by user user_ada")).toBeInTheDocument();
-  expect(within(out).getByText("2026-12-01")).toBeInTheDocument();
-  expect(within(out).getByText("live")).toBeInTheDocument();
+  const outGroup = await screen.findByTestId("links-outgoing");
+  const out = within(outGroup).getByRole("listitem", { name: "outgoing Other (OTHR)" });
+  expect(within(out).getByText("CORE → OTHR")).toBeInTheDocument();
+  expect(within(out).getByText("OTHR")).toBeInTheDocument();
+  expect(within(out).getByText(/Linked by a person/)).toBeInTheDocument();
+  expect(within(out).getByText("Dec 1")).toBeInTheDocument();
 
-  const inc = screen.getByRole("listitem", { name: "incoming Ledger (LEDG)" });
-  expect(within(inc).getByText("incoming")).toBeInTheDocument();
-  expect(within(inc).getByText("Ledger (LEDG)")).toBeInTheDocument();
-  expect(within(inc).getByText("Created by agent GRPH-A1")).toBeInTheDocument();
-  expect(within(inc).getByText("2026-11-02")).toBeInTheDocument();
-  expect(within(inc).getByText("live")).toBeInTheDocument();
-  expect(within(inc).getByRole("button", { name: "Remove incoming link" })).toBeInTheDocument();
+  const inGroup = screen.getByTestId("links-incoming");
+  const inc = within(inGroup).getByRole("listitem", { name: "incoming Ledger (LEDG)" });
+  expect(within(inc).getByText("LEDG → CORE")).toBeInTheDocument();
+  expect(within(inc).getByText(/Linked by GRPH-A1/)).toBeInTheDocument();
+  expect(within(inc).getByRole("button", { name: "Remove" })).toBeInTheDocument();
 
-  const gone = screen.getByRole("listitem", { name: "outgoing Old (OLD)" });
-  expect(within(gone).getByText("Old (OLD)")).toBeInTheDocument();
-  expect(within(gone).getByText("Created by key key_1")).toBeInTheDocument();
-  expect(within(gone).getByText("2026-10-03")).toBeInTheDocument();
-  expect(within(gone).getByText("removed 2026-12-10")).toBeInTheDocument();
+  // The removed link is only in the folded list.
+  const fold = screen.getByTestId("links-removed") as HTMLDetailsElement;
+  expect(within(fold).getByText("1 removed link")).toBeInTheDocument();
+  expect(fold.open).toBe(false);
+  expect(within(outGroup).queryByText("Old")).toBeNull();
+  expect(within(inGroup).queryByText("Old")).toBeNull();
+  await userEvent.click(within(fold).getByText("1 removed link"));
+  expect(fold.open).toBe(true);
+  const gone = within(fold).getByRole("listitem", { name: "outgoing Old (OLD)" });
+  expect(within(gone).getByText(/removed 2026-12-10/)).toBeInTheDocument();
   expect(within(gone).queryByRole("button", { name: /Remove/ })).toBeNull();
+});
+
+it("leaves out an empty group", async () => {
+  projectLinks.mockResolvedValue({ results: [outgoing] });
+  renderSettings();
+  expect(await screen.findByTestId("links-outgoing")).toBeInTheDocument();
+  expect(screen.queryByTestId("links-incoming")).toBeNull();
+  expect(screen.queryByTestId("links-waiting")).toBeNull();
+  expect(screen.queryByTestId("links-removed")).toBeNull();
+});
+
+it("shows no raw user or key id in any row", async () => {
+  renderSettings();
+  await screen.findByTestId("links-outgoing");
+  const text = screen.getByTestId("project-links").textContent ?? "";
+  expect(text).not.toContain("user_ada");
+  expect(text).not.toContain("key_1");
+  expect(text).toContain("Linked by an API key");
+});
+
+it("shows the dashed box with no links, and its button opens the link dialog", async () => {
+  projectLinks.mockResolvedValue({ results: [] });
+  renderSettings();
+  const box = await screen.findByTestId("links-empty");
+  expect(within(box).getByText("Not linked to any project")).toBeInTheDocument();
+  expect(within(box).getByText(/CORE's agents can only reach CORE/)).toBeInTheDocument();
+  await userEvent.click(within(box).getByRole("button", { name: "Link to another project" }));
+  expect(await screen.findByTestId("create-project-link-dialog")).toBeInTheDocument();
 });
 
 it("adds an outgoing link to a project this person can write, and shows a refusal", async () => {
   renderSettings();
+  const user = userEvent.setup();
+  await screen.findByTestId("links-outgoing");
+  await user.click(screen.getAllByRole("button", { name: "Link to another project" })[0]!);
   const select = await screen.findByLabelText("Project to link");
   expect(within(select).getByRole("option", { name: "Other (OTHR)" })).toBeInTheDocument();
   expect(within(select).queryByRole("option", { name: "Read only (RO)" })).toBeNull();
   expect(within(select).queryByRole("option", { name: "Core (CORE)" })).toBeNull();
 
-  const user = userEvent.setup();
-  await user.selectOptions(select, "other");
-  await user.click(screen.getByRole("button", { name: "Add outgoing link" }));
-  expect(createProjectLink).toHaveBeenCalledWith("core", "other");
-
   createProjectLink.mockRejectedValue(new Error(JSON.stringify({
     detail: "missing membership: write on project secret",
     rule_id: "project_links.write",
   })));
+  await user.selectOptions(select, "other");
   await user.click(screen.getByRole("button", { name: "Add outgoing link" }));
+  expect(createProjectLink).toHaveBeenCalledWith("core", "other");
   expect(await screen.findByText("missing membership: write on project secret")).toBeInTheDocument();
 });
 
-it("asks before removing a link, then calls delete", async () => {
+it("asks in a dialog before removing: Keep link sends nothing, Remove link deletes", async () => {
   renderSettings();
   const out = await screen.findByRole("listitem", { name: "outgoing Other (OTHR)" });
   const user = userEvent.setup();
-  await user.click(within(out).getByRole("button", { name: "Remove outgoing link" }));
-  expect(screen.getByText(/New filing through it will stop/)).toBeInTheDocument();
-  expect(screen.getByText(/Items already filed stay/)).toBeInTheDocument();
+  await user.click(within(out).getByRole("button", { name: "Remove" }));
+  const dialog = await screen.findByTestId("remove-project-link-dialog");
+  expect(within(dialog).getByText("Remove the link CORE → OTHR?")).toBeInTheDocument();
+  expect(within(dialog).getByText(/New filing through it stops right away/)).toBeInTheDocument();
+  await user.click(within(dialog).getByRole("button", { name: "Keep link" }));
   expect(removeProjectLink).not.toHaveBeenCalled();
-  await user.click(screen.getByRole("button", { name: "Confirm remove" }));
+  expect(screen.queryByTestId("remove-project-link-dialog")).toBeNull();
+
+  await user.click(within(out).getByRole("button", { name: "Remove" }));
+  await user.click(within(await screen.findByTestId("remove-project-link-dialog")).getByRole("button", { name: "Remove link" }));
   expect(removeProjectLink).toHaveBeenCalledWith("core", "pjl_out");
+});
+
+it("shows a failed removal's error in the dialog", async () => {
+  removeProjectLink.mockRejectedValue(new Error(JSON.stringify({ detail: "cannot remove this link" })));
+  renderSettings();
+  const out = await screen.findByRole("listitem", { name: "outgoing Other (OTHR)" });
+  const user = userEvent.setup();
+  await user.click(within(out).getByRole("button", { name: "Remove" }));
+  const dialog = await screen.findByTestId("remove-project-link-dialog");
+  await user.click(within(dialog).getByRole("button", { name: "Remove link" }));
+  expect(await within(dialog).findByText("cannot remove this link")).toBeInTheDocument();
 });
 
 it("does not read a failed links load as no links", async () => {
   projectLinks.mockRejectedValue(new Error(JSON.stringify({ detail: "links unavailable" })));
   renderSettings();
   expect(await screen.findByText("links unavailable")).toBeInTheDocument();
-  expect(screen.queryByText("This project has no links.")).toBeNull();
+  expect(screen.queryByText("Not linked to any project")).toBeNull();
 });
 
 it("does not read a links reply with no results list as no links", async () => {
   projectLinks.mockResolvedValue({} as { results: ProjectLinkView[] });
   renderSettings();
   expect(await screen.findByText("The links reply did not say whether any links exist.")).toBeInTheDocument();
-  expect(screen.queryByText("This project has no links.")).toBeNull();
+  expect(screen.queryByText("Not linked to any project")).toBeNull();
 });
 
 it("does not say there is nothing to link when memberships failed", async () => {
   myMemberships.mockRejectedValue(new Error(JSON.stringify({ detail: "memberships unavailable" })));
   renderSettings();
+  await userEvent.click((await screen.findAllByRole("button", { name: "Link to another project" }))[0]!);
   expect(await screen.findByText("memberships unavailable")).toBeInTheDocument();
   expect(screen.queryByText("You have write access on no other project.")).toBeNull();
 });
@@ -219,6 +268,7 @@ it("shows \"no contract\" for a link without one and links to the reader for a l
   // The owning end of a live link with no contract can start one in the reader.
   expect(within(inc).getByRole("link", { name: "Write one" })).toHaveAttribute("href", "/prds/contracts/pjl_in");
 
+  await userEvent.click(screen.getByText("1 removed link"));
   const gone = screen.getByRole("listitem", { name: "outgoing Old (OLD)" });
   expect(within(gone).getByTestId("link-contract")).toHaveTextContent("no contract");
   expect(within(gone).queryByRole("link")).toBeNull();
@@ -266,8 +316,8 @@ it.each(["out", "in"] as const)(
     const item = await screen.findByRole("listitem", {
       name: direction === "out" ? "outgoing Other (OTHR)" : "incoming Ledger (LEDG)",
     });
-    expect(within(item).getByText("live — made before owners were asked")).toBeInTheDocument();
-    expect(within(item).getByRole("button", { name: `Remove ${directionWord(direction)} link` })).toBeInTheDocument();
+    expect(within(item).getByText(/live — made before owners were asked/)).toBeInTheDocument();
+    expect(within(item).getByRole("button", { name: "Remove" })).toBeInTheDocument();
     expect(within(item).getByRole("link", { name: "Read the contract" }))
       .toHaveAttribute("href", "/prds/contracts/pjl_early");
   },
