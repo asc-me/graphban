@@ -112,6 +112,17 @@ def _clients(
     pinned_left = [pinned_ticks]
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/fleet/keys":
+            body = json.loads(request.content)
+            if body.get("build_only"):
+                return httpx.Response(201, json={
+                    "plaintext": "BUILD-KEY", "build_only": True, "role": "worker",
+                    "roles": ["worker"]})
+            if body.get("review_seat"):
+                return httpx.Response(201, json={
+                    "plaintext": "REVIEW-KEY", "review_seat": body.get("review_seat"),
+                    "item": body.get("item"), "role": "worker", "roles": ["worker"]})
+            return httpx.Response(422, json={"detail": "unexpected fleet key mint"})
         if request.url.path == "/api/fleet/observations":
             body = json.loads(request.content)
             # GRPH-1346. The supervisor's receipts and the start-up probe land here.

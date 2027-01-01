@@ -1809,6 +1809,8 @@ export interface ApiKey {
   revoked: boolean;
   /** Set when Fleet minted this for a wave. Null/absent = hand-minted, never swept. */
   fleet_wave?: string | null;
+  /** Bound to one review seat and one item. The key list groups these together. */
+  review_seat_id?: string | null;
   /** Which surface minted it. Null/absent = unknown (an older gban), NOT `web`. */
   origin?: ApiKeyOrigin | null;
   /** Who owns it (GRPH-2720). Null = minted before owners. */
@@ -3383,6 +3385,9 @@ export interface FleetOverview {
   /** The project's drain records (GRPH-2394); each names the hosts serving it (GRPH-2411).
    *  Absent from a server that predates drains — not "no drains". */
   drains?: FleetDrain[];
+  /** Live drains that cannot mint a review key (GRPH-3503). `[]` looked and found none.
+   *  Absent on an older server — not "every drain is current". */
+  stale_review_key_drains?: { agent_id: string; name: string; version: string }[];
   review_queue: {
     id: string; key: string; title: string; branch: string;
     built_by: string | null; built_by_label: string | null; reviewed_by: string | null;

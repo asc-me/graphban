@@ -440,6 +440,8 @@ def _snapshot(client, auth, db, seeded):
     # GRPH-2394 added the project's drain records after the snapshot; the fixture has none.
     # Their shape is covered in test_drains.py.
     assert status.pop("drains") == []
+    # GRPH-3503: live drains that cannot mint a review key. The fixture has none.
+    assert status.pop("stale_review_key_drains") == []
     # GRPH-2427: dependency deadlocks, added after the snapshot; the fixture has none.
     assert status.pop("deadlocks") == []
     # GRPH-2675: ids the offline sweep released on this call. The settle call above already
@@ -549,6 +551,8 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
         assert got[part].pop("routing_guidance").startswith("# gbfleet routing guidance")
         # GRPH-2394: the drain records, added after this snapshot; the fixture has none.
         assert got[part].pop("drains") == []
+        # GRPH-3503: live drains that cannot mint a review key. The fixture has none.
+        assert got[part].pop("stale_review_key_drains") == []
         # GRPH-2427: dependency deadlocks, added after this snapshot; the fixture has none.
         assert got[part].pop("deadlocks") == []
         # GRPH-2675: ids the offline sweep released on this call. The settle call above
