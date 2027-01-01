@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -47,12 +48,28 @@ from . import Adapter, AdapterUnavailable, Support, Tuning, default_exit_meaning
 INLINE = "OPENCODE_CONFIG_CONTENT"
 CONFIG_TIMEOUT = 30
 
+#: Appended to the instruction on stdin (GRPH-3721). `opencode run` ends when the model ends
+#: its turn, so a child that leaves background work running and stops has left the item
+#: unfinished and nothing will wake it. The marker keeps a repeated launch from stacking it.
+TURN_CLAUSE_MARKER = "OpenCode ends this run when your turn ends"
+TURN_CLAUSE = (
+    "\n\n" + TURN_CLAUSE_MARKER + ": any background command still running when you stop is "
+    "lost. Run tests in the foreground, or wait for background work before ending your turn, "
+    "and move the ticket to review with its evidence before you stop. CI's run is the "
+    "Postgres proof, so the full suite is not needed locally.\n"
+)
+
 
 def inline_without_mcp(text: str) -> str:
-    """`OPENCODE_CONFIG_CONTENT` with every MCP server removed and the rest kept.
+    """`OPENCODE_CONFIG_CONTENT` with every MCP server removed, web search off, rest kept.
 
     Raises when it is not a JSON object: it may hold servers, and it cannot be passed on
     unread. The message never quotes the value, which can hold an API key.
+
+    `websearch` is forced off here too because this inline config outranks the seat file:
+    an operator who turned web search on there would otherwise turn it back on for the
+    child, and a headless run cannot answer the question OpenCode asks before searching.
+    `webfetch` is left alone.
     """
     if not text.strip():
         return ""
@@ -65,6 +82,7 @@ def inline_without_mcp(text: str) -> str:
             f"adapter 'opencode': {INLINE} is not a plain JSON object, so its MCP servers "
             "cannot be removed for the child. Fix or unset it.")
     config.pop("mcp", None)
+    config["websearch"] = False
     return json.dumps(config)
 
 
@@ -135,6 +153,18 @@ def project_instructions(tree: Path) -> list[str]:
     return []
 
 
+def with_turn_clause(path: Path) -> Path:
+    """`path` with the OpenCode turn clause appended once, returned for chaining."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return path
+    if TURN_CLAUSE_MARKER in text:
+        return path
+    path.write_text(text + TURN_CLAUSE, encoding="utf-8")
+    return path
+
+
 #: Providers that sell other companies' models, so the model's family says whose it is.
 RESELLERS = frozenset({"opencode", "opencode-go", "openscale", "openrouter", "github-copilot"})
 #: Model-name prefix to company. A family not listed here is not guessed.
@@ -174,6 +204,35 @@ def _events(stdout: str) -> list[dict]:
         if isinstance(event, dict):
             found.append(event)
     return found
+
+
+_CANCELLED_INPUT = re.compile(r"^cancelled a request for input\b[^:]*:\s*(.+)$",
+                              re.IGNORECASE)
+
+
+def cancelled_input_name(stdout: str) -> str:
+    """What a headless OpenCode run waited for, when every error event says it was cancelled.
+
+    OpenCode asks a question a headless run cannot answer (web search is the measured one)
+    and emits an `error` event with `Cancelled a request for input this run cannot answer:
+    Web Search` before exiting 1. That is not a run that could not start, so return the
+    name after the colon. Any other error event, or none, returns "".
+    """
+    seen = False
+    name = ""
+    for event in _events(stdout):
+        if event.get("type") != "error":
+            continue
+        error = event.get("error")
+        if not isinstance(error, dict):
+            return ""
+        message = " ".join(str(error.get("message") or "").split())
+        match = _CANCELLED_INPUT.match(message)
+        if not match:
+            return ""
+        seen = True
+        name = match.group(1).strip()
+    return name if seen else ""
 
 
 class OpenCode(Adapter):
@@ -243,7 +302,8 @@ class OpenCode(Adapter):
                 servers[name] = {"type": "local",
                                  "command": [spec["command"], *(spec.get("args") or [])],
                                  "environment": dict(spec.get("env") or {})}
-        return {"$schema": "https://opencode.ai/config.json", "mcp": {"servers": servers}}
+        return {"$schema": "https://opencode.ai/config.json", "websearch": False,
+                "mcp": {"servers": servers}}
 
     @staticmethod
     def result_facts(stdout: str) -> dict:
@@ -269,15 +329,24 @@ class OpenCode(Adapter):
         return {"tokens_in": tokens_in, "tokens_out": tokens_out, "turns_used": turns} if turns else {}
 
     def exit_detail(self, code: int, stdout: str) -> str:
-        """The last `error` event: `provider.no-route: Model unavailable: ...` on exit 1."""
+        """The last `error` event: `provider.no-route: Model unavailable: ...` on exit 1.
+
+        Empty when `exit_meaning` already named the cancelled input, so the attempt does not
+        say the same thing twice.
+        """
+        if code == 1 and cancelled_input_name(stdout):
+            return ""
         for event in reversed(_events(stdout)):
             error = event.get("error")
             if event.get("type") == "error" and isinstance(error, dict):
                 return ": ".join(str(error[k]) for k in ("type", "message") if error.get(k))[:300]
         return ""
 
-    def exit_meaning(self, code: int) -> str:
+    def exit_meaning(self, code: int, stdout: str = "") -> str:
         if code == 1:
+            cancelled = cancelled_input_name(stdout)
+            if cancelled:
+                return f"cancelled a request for input: {cancelled}"
             return "could not run (exit 1: the JSON `error` event says why)"
         return default_exit_meaning(code)
 
@@ -307,6 +376,6 @@ class OpenCode(Adapter):
             debug_path=debug_file,
             config=config,
             instruction="",
-            stdin_file=instruction_file,
+            stdin_file=with_turn_clause(instruction_file),
             env=env,
         )

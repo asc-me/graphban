@@ -481,11 +481,14 @@ class Adapter:
         """
         return ""
 
-    def exit_meaning(self, code: int) -> str:
+    def exit_meaning(self, code: int, stdout: str = "") -> str:
         """What a non-zero exit means for THIS vendor.
 
         Default: exit 0 is the normal end of a worker's life (D-c) and anything else is
-        the adapter's business to explain. Vendors that overload specific codes say so.
+        the adapter's business to explain. Vendors that overload specific codes say so,
+        and an adapter whose exit code needs its printed record to say why reads `stdout`
+        (GRPH-3721: OpenCode exits 1 when it cancels a request for input a headless run
+        cannot answer, which is not a run that could not start).
 
         A status the OS imposed is reported as such rather than as a number the program
         chose. On Windows the graceful half of `stop()` is CTRL_BREAK, so a child that
@@ -871,13 +874,17 @@ def same_model(adapter: str, asked: str | None, answered: str | None) -> bool:
     return asked == answered
 
 
-def explain_exit(adapter: str, code: int | None) -> str | None:
-    """What the supervisor records: the vendor's words, not the raw status."""
+def explain_exit(adapter: str, code: int | None, stdout: str = "") -> str | None:
+    """What the supervisor records: the vendor's words, not the raw status.
+
+    `stdout` is the child's printed record, for an adapter whose exit code means one thing
+    with one error event and another with a different one (GRPH-3721).
+    """
     if code is None:
         return None
     impl = ADAPTERS.get(adapter)
     if impl is not None:
-        return impl.exit_meaning(code)
+        return impl.exit_meaning(code, stdout)
     return default_exit_meaning(code)
 
 

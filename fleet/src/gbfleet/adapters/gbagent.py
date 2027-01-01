@@ -222,7 +222,7 @@ class GbAgent(Adapter):
             instruction="",
         )
 
-    def exit_meaning(self, code: int) -> str:
+    def exit_meaning(self, code: int, stdout: str = "") -> str:
         """AC-7's other half: the supervisor tells surrender from failure without reading
         stderr. The words come from `gbagent.loop`, so there is one definition of what 75
         means rather than two that can drift.

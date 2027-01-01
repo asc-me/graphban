@@ -8107,12 +8107,16 @@ def _exit_meaning(child: Child, code: int | None, *,
     elif code is None:
         meaning = ""
     else:
-        meaning = explain_exit(child.adapter, code) or ("ok" if code == 0 else f"exit {code}")
-        # GRPH-2787. The CLI's own reason, read off its exit record: a grok child whose
-        # model API refused a request exits 1 with the whole run's usage beside the
-        # refusal. "exited 1" alone read as a failed build, and the retry escalated.
+        # GRPH-2787/GRPH-3721. The CLI's own reason, read off its exit record: a grok child
+        # whose model API refused a request exits 1 with the whole run's usage beside the
+        # refusal, and an OpenCode child exits 1 when a headless run cancels its request for
+        # input. "exited 1" or "could not run" alone read as a failed build, and the retry
+        # escalated, so the adapter sees the record in both the meaning and the detail.
         read = getattr(child, "stdout_text", None)
-        detail = adapters.exit_detail(child.adapter, code, read() if callable(read) else "")
+        stdout = read() if callable(read) else ""
+        meaning = explain_exit(child.adapter, code, stdout) or (
+            "ok" if code == 0 else f"exit {code}")
+        detail = adapters.exit_detail(child.adapter, code, stdout)
         if detail:
             meaning = f"{meaning}: {detail}"
     if unreadable:
@@ -8693,7 +8697,9 @@ def _record_reaped(wave: Wave, child: Child, reaped: Reaped) -> None:
             else NEVER_REGISTERED
         ),
         exit_code=code,
-        exit_meaning=explain_exit(child.adapter, code),
+        exit_meaning=explain_exit(
+            child.adapter, code,
+            child.stdout_text() if callable(getattr(child, "stdout_text", None)) else ""),
         stopped_because=child.stopped_because.value if child.stopped_because else None,
         reap=reaped.disposition.value,
         salvage_commit=reaped.salvage.commit if reaped.salvage else None,
