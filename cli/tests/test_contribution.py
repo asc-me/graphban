@@ -68,13 +68,22 @@ class Gh:
         page = available[cursor:cursor + contribution.SEARCH_PAGE]
         next_off = cursor + len(page)
         has_next = next_off < len(available) and next_off < total and next_off < contribution.SEARCH_CAP
+        query = fields["query"]
+        nodes = []
+        for name in page:
+            node = {}
+            if "baseRefName" in query:
+                node["baseRefName"] = name
+            if "baseRef { name }" in query:
+                node["baseRef"] = {"name": name} if name in self.branches else None
+            nodes.append(node)
         body = {"data": {"search": {
             "issueCount": total,
             "pageInfo": {
                 "hasNextPage": has_next,
                 "endCursor": str(next_off) if has_next else None,
             },
-            "nodes": [{"baseRefName": name} for name in page],
+            "nodes": nodes,
         }}}
         return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
 
@@ -99,8 +108,7 @@ class Gh:
         if branch_arg:
             name = unquote(branch_arg.split("/branches/", 1)[1])
             self.branch_lookups.append(name)
-            known = set(self.branches) | set(self.counts)
-            if name in known:
+            if name in self.branches:
                 return subprocess.CompletedProcess(argv, 0, name + "\n", "")
             return subprocess.CompletedProcess(argv, 1, "", "gh: Not Found (HTTP 404)")
         if "--jq" in args and ".default_branch" in args:
@@ -304,6 +312,30 @@ def test_setup_on_a_terminal_offers_fork_follow_own_and_stores_the_suggested_bra
     }
 
 
+@pytest.mark.parametrize("interactive", [True, False])
+def test_setup_skips_a_deleted_busiest_base(fork_repo, monkeypatch, home, capsys, interactive):
+    fake = Gh(branches=["main"], counts={"main": 1}, pr_bases=["retired", "retired", "main"])
+    _patch_gh(monkeypatch, fake)
+    client = Client()
+    answers = iter(["", ""] if interactive else [])
+    lines = setup_mod.contribution_step(
+        client, "core", fork_repo, url=URL, interactive=interactive,
+        ask=lambda _prompt: next(answers))
+
+    puts = [call[2] for call in client.calls if call[0] == "PUT"]
+    if interactive:
+        assert lines[0]["status"] == PASS
+        assert [put["target_branch"] for put in puts] == ["main"]
+        assert "retired" not in capsys.readouterr().err
+    else:
+        assert lines[0]["status"] == UNKNOWN
+        assert not puts
+        assert "--branch main" in lines[0]["detail"]
+    assert "retired" not in lines[0]["detail"]
+    assert fake.graphql_calls == 1
+    assert not fake.branch_lookups
+
+
 def test_setup_without_git_on_path_reports_unknown_and_does_not_crash(tmp_path, monkeypatch):
     """No git binary is not "this is not a fork", and it must not traceback out of setup."""
     monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
@@ -489,7 +521,7 @@ def _stored(**overrides):
 
 def test_two_hundred_branches_are_one_search_not_one_per_branch():
     """200 branches, 25 of them with merges: one search page, 20 listed, default kept at 0."""
-    branches = [f"b{i:03d}" for i in range(200)]
+    branches = [f"b{i:03d}" for i in range(199)] + ["main"]
     counts = {f"b{i:03d}": (50 if i == 0 else 1) for i in range(25)}
     fake = Gh(branches=branches, counts=counts, default="main")
     census = contribution.branch_merge_counts(
@@ -499,12 +531,13 @@ def test_two_hundred_branches_are_one_search_not_one_per_branch():
     assert fake.graphql_calls == 1
     assert fake.rest_searches == 0
     assert fake.branch_lists == 0
+    assert not fake.branch_lookups
     assert census.capped is False
     assert len(census.counts) == 21
     assert census.counts[0].name == "b000" and census.counts[0].merged == 50
     assert any(branch.name == "main" and branch.merged == 0 for branch in census.counts)
     listed = {branch.name for branch in census.counts}
-    assert len(listed & set(branches)) == 20
+    assert len(listed & set(branches)) == 21
 
 
 def test_over_a_thousand_merged_prs_says_the_cap():

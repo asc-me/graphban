@@ -51,7 +51,7 @@ query($q: String!, $cursor: String) {
   search(query: $q, type: ISSUE, first: PAGE, after: $cursor) {
     issueCount
     pageInfo { hasNextPage endCursor }
-    nodes { ... on PullRequest { baseRefName } }
+    nodes { ... on PullRequest { baseRef { name } } }
   }
 }
 """.strip().replace("PAGE", str(SEARCH_PAGE))
@@ -262,7 +262,7 @@ def branch_merge_counts(target: str, *, default_branch: str = "",
     """Branches to list, counted from one paged search of PRs merged in the last `days` days.
 
     GitHub search allows 30 requests a minute on the shared login, so this is one query
-    paged at 100 (`baseRefName` on each pull request), not one search per branch. The
+    paged at 100 (`baseRef` on each pull request), not one search per branch. The
     search stops at 1,000 results; `capped` then says the counts cover only the most
     recent 1,000. There is no merged-date sort, so `sort:updated-desc` asks for the most
     recently updated merged pull requests. A GitHub call that fails raises GitHubError
@@ -306,9 +306,12 @@ def branch_merge_counts(target: str, *, default_branch: str = "",
             if scanned >= SEARCH_CAP:
                 break
             scanned += 1
-            if not isinstance(node, dict):
+            # baseRefName survives deletion. Count only refs that still exist, before
+            # limiting the list, so deleted branches can't displace a live candidate.
+            ref = node.get("baseRef") if isinstance(node, dict) else None
+            if not isinstance(ref, dict):
                 continue
-            name = str(node.get("baseRefName") or "").strip()
+            name = str(ref.get("name") or "").strip()
             if name:
                 by_base[name] = by_base.get(name, 0) + 1
         page = search.get("pageInfo") if isinstance(search.get("pageInfo"), dict) else {}
