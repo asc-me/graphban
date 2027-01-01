@@ -94,6 +94,8 @@ CANNOT_REACH = {
         "settings.arbiter_person_only refuses every API key before any project check",
     ("PUT", "/api/projects/{project_id}/arbiter"):
         "project.arbiter_person_only refuses keys before looking up the project",
+    ("PUT", "/api/projects/{project_id}/contributions"):
+        "project.contribution_owner_or_admin refuses keys before looking up the project",
     ("POST", "/api/projects/{project_id}/archive"):
         "project.archive_person_only refuses keys before looking up the project",
     ("POST", "/api/projects/{project_id}/unarchive"):
