@@ -78,6 +78,8 @@ def test_owner_sets_and_reads_a_contribution_method(client, auth):
         "target_branch": "trunk",
         "auto_merge": True,
         "never_sent_paths": ["vendor/", "*.lock"],
+        "target_state": "unknown",
+        "target_checked_at": None,
     }
 
     one = client.get("/api/projects/core/contributions", params={"repo": REPO}, headers=auth)
@@ -154,6 +156,8 @@ def test_no_row_reads_as_own_over_http(client, auth):
         "target_branch": None,
         "auto_merge": False,
         "never_sent_paths": [],
+        "target_state": "unknown",
+        "target_checked_at": None,
     }]}
 
 
@@ -223,3 +227,115 @@ def test_service_still_owns_method_validation():
     assert "fast-forward" not in contrib.METHODS
     with pytest.raises(Validation):
         contrib.set_contribution(None, "core", REPO, method="fast-forward")
+
+
+def test_a_watcher_reports_an_unreadable_target_and_its_time(client, auth):
+    """Acceptance: a refused GitHub login reports the target unreadable, with the time."""
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    checked = "2027-01-01T12:00:00+00:00"
+    r = client.post("/api/projects/core/contributions/target-report",
+                    json={"repo": REPO, "target_repo": TARGET, "readable": False,
+                          "checked_at": checked},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    saved = r.json()
+    assert saved["target_state"] == "unreadable"
+    assert saved["target_checked_at"] == checked
+
+    read = client.get("/api/projects/core/contributions", params={"repo": REPO}, headers=auth)
+    assert read.status_code == 200, read.text
+    assert read.json()["contributions"][0]["target_state"] == "unreadable"
+    assert read.json()["contributions"][0]["target_checked_at"] == checked
+
+    later = "2027-01-01T12:30:00+00:00"
+    r = client.post("/api/projects/core/contributions/target-report",
+                    json={"repo": REPO, "target_repo": TARGET, "readable": True,
+                          "checked_at": later},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    assert r.json()["target_state"] == "readable"
+    assert r.json()["target_checked_at"] == later
+
+
+def test_a_target_report_cannot_carry_a_login(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    r = client.post("/api/projects/core/contributions/target-report",
+                    json={"repo": REPO, "target_repo": TARGET, "readable": True,
+                          "login": "person", "token": "secret"},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 422, r.text
+
+
+def test_a_target_report_needs_write_reach_and_a_target(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    read_key = _key(client, auth, scopes=("read",))
+    r = client.post("/api/projects/core/contributions/target-report",
+                    json={"repo": REPO, "target_repo": TARGET, "readable": False},
+                    headers={"X-API-Key": read_key})
+    assert r.status_code == 404, r.text
+
+    other = client.post("/api/projects", json={"name": "Other report"}, headers=auth)
+    assert other.status_code == 201, other.text
+    other_key = client.post("/api/api-keys", json={
+        "name": "other-agent", "project_id": other.json()["id"], "scopes": ["read", "write"],
+    }, headers=auth).json()["plaintext"]
+    r = client.post("/api/projects/core/contributions/target-report",
+                    json={"repo": REPO, "target_repo": TARGET, "readable": False},
+                    headers={"X-API-Key": other_key})
+    assert r.status_code == 404, r.text
+
+    own = client.put("/api/projects/core/contributions", json={"repo": REPO,
+                                                              "method": "own"},
+                     headers=auth)
+    assert own.status_code == 200, own.text
+    key = _key(client, auth)
+    r = client.post("/api/projects/core/contributions/target-report",
+                    json={"repo": REPO, "target_repo": TARGET, "readable": False},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 422, r.text
+
+
+def test_a_late_report_about_the_old_target_is_refused(client, auth):
+    """PUT target A, change it to B, then a report about A is 422 and B stays unread."""
+    other = "github.com/other/place"
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    changed = client.put("/api/projects/core/contributions",
+                         json={**_fork_body(), "target_repo": other}, headers=auth)
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["target_state"] == "unknown"
+    assert changed.json()["target_checked_at"] is None
+    key = _key(client, auth)
+    r = client.post("/api/projects/core/contributions/target-report",
+                    json={"repo": REPO, "target_repo": TARGET, "readable": True},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 422, r.text
+    assert TARGET in r.text
+    assert other in r.text
+    read = client.get("/api/projects/core/contributions", params={"repo": REPO}, headers=auth)
+    assert read.status_code == 200, read.text
+    row = read.json()["contributions"][0]
+    assert row["target_repo"] == other
+    assert row["target_state"] == "unknown"
+    assert row["target_checked_at"] is None
+
+
+def test_a_report_about_the_stored_target_accepts_git_and_ssh_spellings(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    checked = "2027-01-01T12:00:00+00:00"
+    for spelling in (TARGET + ".git", "git@github.com:upstream/project"):
+        r = client.post("/api/projects/core/contributions/target-report",
+                        json={"repo": REPO, "target_repo": spelling, "readable": True,
+                              "checked_at": checked},
+                        headers={"X-API-Key": key})
+        assert r.status_code == 200, (spelling, r.text)
+        assert r.json()["target_repo"] == TARGET
+        assert r.json()["target_state"] == "readable"
+        assert r.json()["target_checked_at"] == checked
