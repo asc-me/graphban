@@ -99,6 +99,12 @@ SCAN_CATEGORY_CAPABILITIES = {
     "inventory": "scan_inventory",
     "config": "scan_config",
     "branch_protection": "scan_branch_protection",
+    # GRPH-3463: the design results of `health.design`, one capability each.
+    "design_approval": "design_approval",
+    "design_currency": "design_currency",
+    "design_match": "design_match",
+    "design_labels": "design_labels",
+    "design_rules": "design_rules",
 }
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the

@@ -44,6 +44,22 @@ describe("Stage row", () => {
     expect(c.el.className).toContain("bg-st-needs_you");
   });
 
+  it.each(["backlog", "next", "in_progress", "review", "blocked"])(
+    "an open question on a %s ticket that is not blocked still reads (GRPH-3639)",
+    (status) => {
+      const asks = ticket({ status, questionState: "response_needed" });
+      expect(ticketStatusState(asks)).toBe("blocked_needs_you");
+      expect(cell([asks]).phrase).toBe("1 needs you");
+      expect(ticketStatusState(ticket({ status, questionState: "checking" }))).toBe("blocked_unstick");
+    },
+  );
+
+  it("a done ticket never reads needs you, and one with no question reads as before", () => {
+    expect(ticketStatusState(ticket({ status: "done", questionState: "response_needed" }))).toBe("done");
+    expect(ticketStatusState(ticket({ status: "next" }))).toBe("next");
+    expect(ticketStatusState(ticket({ status: "review" }))).toBe("in_review");
+  });
+
   it("only waiting tickets read queued", () => {
     const c = cell([ticket({ status: "next" }), ticket({ status: "next" })]);
     expect(c.phrase).toBe("queued");

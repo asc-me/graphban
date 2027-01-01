@@ -5,7 +5,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import "@fontsource/ibm-plex-sans/400.css";
 import { AppFrame } from "@/components/shell/AppFrame";
 import { AuthProvider } from "@/features/auth/AuthContext";
-import { PrdEditorView } from "@/features/prds/PrdEditorView";
+import { PrdView } from "@/features/prds/PrdView";
 import "@/index.css";
 
 /**
@@ -38,6 +38,7 @@ function answer(path: string): unknown {
   if (path === "/api/config") return { hosted_mode: false };
   if (path === "/api/auth/me/onboarding") return { onboarding: { quickstart_finished_at: "2026-01-01T00:00:00Z", tour_completed_at: "2026-01-01T00:00:00Z", tour_offered_at: "2026-01-01T00:00:00Z" } };
   if (path === "/api/projects") return [PROJECT];
+  if (path === "/api/auth/me/memberships") return [{ project_id: PROJECT.id, project_name: PROJECT.name, accent: "", role: "member", access: "write" }];
   if (path === `/api/prds/${PRD.id}`) return PRD;
   if (path === `/api/specs/prds/${PRD.id}`) {
     return { prd_id: PRD.id, status: PRD.status, version: PRD.version, content_hash: HASH, baseline_hash: HASH, baseline_version: "v1.0", design_set: null, specs: [] };
@@ -62,11 +63,11 @@ localStorage.setItem("al_refresh", "stub");
 
 createRoot(document.getElementById("root")!).render(
   <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-    <MemoryRouter initialEntries={[`/prds/${PRD.id}`]}>
+    <MemoryRouter initialEntries={[`/prds/${PRD.id}?view=edit`]}>
       <AuthProvider>
         <Routes>
           <Route element={<AppFrame />}>
-            <Route path="/prds/:id" element={<PrdEditorView />} />
+            <Route path="/prds/:id" element={<PrdView />} />
           </Route>
         </Routes>
       </AuthProvider>

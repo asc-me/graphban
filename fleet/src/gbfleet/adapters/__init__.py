@@ -235,6 +235,13 @@ class Adapter:
     #: with no tools and no error (GRPH-575).
     seat_format: ClassVar[str] = seat_mod.JSON
 
+    def company_of(self, model: str) -> str:
+        """The company behind `model`, for a harness that fronts several (GRPH-3689).
+
+        "" means the model does not decide it, and `vendor` is the answer.
+        """
+        return ""
+
     def model_argv(self, model: str) -> list[str]:
         """The flag this vendor spells `--model`, or nothing when none was named.
 
@@ -1124,6 +1131,13 @@ def canonical_vendor(name: str) -> str:
     return company if company is not None else name
 
 
+def model_company(harness: str, model: str) -> str:
+    """The company `harness` running `model` declares, or "" when the harness decides it."""
+    # A stand-in adapter without the method decides nothing from the model.
+    company_of = getattr(ADAPTERS.get(harness), "company_of", None)
+    return company_of(model) if company_of is not None and model else ""
+
+
 def checked_tuning(adapter: "str | Adapter | None", tuning: "Tuning") -> "Tuning":
     """The tuning, once the adapter has agreed it can spawn with it (GRPH-813, GRPH-831).
 
@@ -1146,7 +1160,7 @@ def checked_tuning(adapter: "str | Adapter | None", tuning: "Tuning") -> "Tuning
 
 __all__ = [
     "ADAPTERS", "Adapter", "AdapterError", "AdapterUnavailable", "Resolved", "Support",
-    "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
+    "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning", "model_company",
     "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
     "session_facts",
     "exit_detail",

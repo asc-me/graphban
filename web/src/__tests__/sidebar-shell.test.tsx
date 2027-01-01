@@ -75,7 +75,7 @@ vi.mock("@/features/memory/MemoryReviewView", stub("MemoryReviewView"));
 vi.mock("@/features/lessons/LessonsView", stub("LessonsView"));
 vi.mock("@/features/prds/PrdListView", stub("PrdListView"));
 vi.mock("@/features/prds/SpecsLibraryView", stub("SpecsLibraryView"));
-vi.mock("@/features/prds/PrdEditorView", stub("PrdEditorView"));
+vi.mock("@/features/prds/PrdView", stub("PrdView"));
 vi.mock("@/features/feedback/FeedbackKitView", stub("FeedbackKitView"));
 vi.mock("@/features/home/HomeView", stub("HomeView"));
 vi.mock("@/features/projecthome/ProjectHome", stub("ProjectHome"));

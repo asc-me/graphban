@@ -722,6 +722,42 @@ def test_answer_first_asks_whether_the_answers_say_the_same_when_not_both_option
     assert db.get(Ruling, r["id"]).outcome == "accepted"
 
 
+def _free_text_wait(db):
+    original = items_svc.create_item(db, project_id="core", title="feature", status="in_progress")
+    original.claimed_by, original.claimed_at = "GRPH-A1", utcnow()
+    wait = items_svc.create_item(db, project_id="core", title="how?", status="blocked",
+                                 question="How should we do it?")
+    links_svc.create_link(db, a=original.id, b=wait.id, type_="dependency", project_id="core")
+    items_svc.update_item(db, original.id, status="blocked")
+    return wait
+
+
+@pytest.mark.parametrize("answer_first", [False, True])
+def test_the_same_free_text_as_an_ordinary_answer_is_an_agreement(
+        client, auth, db, monkeypatch, answer_first):
+    """Answering a free-text question with exactly the recommended text counts as accepted."""
+    wait = _free_text_wait(db)
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: answer_first)
+    r = rulings.recommend(db, wait.id, agent="GRPH-A9", text="use the boring database",
+                          reason="r", nothing_recorded=True)["ruling"]
+    res = _answer(client, auth, wait, text="use the boring database")
+    assert res.status_code == 200, res.text
+    db.expire_all()
+    assert db.get(Ruling, r["id"]).outcome == "accepted"
+
+
+def test_different_free_text_is_answered_differently(client, auth, db, monkeypatch):
+    """Answering a free-text question with other text counts as answered differently."""
+    wait = _free_text_wait(db)
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: False)
+    r = rulings.recommend(db, wait.id, agent="GRPH-A9", text="use the boring database",
+                          reason="r", nothing_recorded=True)["ruling"]
+    res = _answer(client, auth, wait, text="use something exciting")
+    assert res.status_code == 200, res.text
+    db.expire_all()
+    assert db.get(Ruling, r["id"]).outcome == "answered_differently"
+
+
 def test_answer_first_compares_two_option_answers_itself(client, auth, db, monkeypatch):
     _, wait = _pair(db)
     r = _rec(db, wait, answer_first=True, monkeypatch=monkeypatch)
@@ -1901,3 +1937,58 @@ def test_a_recommendation_refuses_a_source_from_another_project_and_an_answer_do
     r = rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
                           sources=[{"kind": "memory", "ref": own, "quote": "q"}])["ruling"]
     assert r["sources"][0]["ref"] == own
+
+
+# --- GRPH-3660: every answer names the question version it was read on -------------------
+
+_ANSWERS = {
+    "asking agent's answer (option)": {"option": "redis"},
+    "option": {"option": "postgres"},
+    "written": {"text": "use a file"},
+}
+
+
+@pytest.mark.parametrize("body", _ANSWERS.values(), ids=_ANSWERS.keys())
+def test_an_answer_to_a_question_edited_since_it_was_read_is_refused(client, auth, db, body):
+    """An answer sent with the old version is refused with 409 and nothing is recorded."""
+    original, wait = _pair(db)
+    r = _rec(db, wait)
+    old = r["question_version"]
+    # The edit removes both options, so the refusal must come before the answer's shape check.
+    waits.set_decision(wait, "Which store, really?", ["sqlite", "files"])
+    db.commit()
+    res = _answer(client, auth, wait, question_version=old, **body)
+    assert res.status_code == 409, res.text
+    assert res.json()["rule_id"] == "ruling.accept_current_version"
+    db.expire_all()
+    wait = db.get(Item, wait.id)
+    assert wait.status == "blocked" and not wait.decision.get("answer")
+    assert db.get(Item, original.id).status == "blocked"
+    assert db.get(Ruling, r["id"]).outcome == ""
+
+
+@pytest.mark.parametrize("body", _ANSWERS.values(), ids=_ANSWERS.keys())
+def test_an_answer_with_the_current_version_is_recorded(client, auth, db, body):
+    _, wait = _pair(db)
+    res = _answer(client, auth, wait, question_version=rulings.question_version(wait), **body)
+    assert res.status_code == 200, res.text
+    db.expire_all()
+    answer = db.get(Item, wait.id).decision["answer"]
+    assert (answer["choice"], answer["text"]) == (body.get("option", ""), body.get("text", ""))
+
+
+def test_an_answer_with_no_version_is_still_accepted_after_an_edit(client, auth, db):
+    _, wait = _pair(db)
+    waits.set_decision(wait, "Which store, really?", ["redis", "postgres"])
+    db.commit()
+    res = _answer(client, auth, wait, option="redis")
+    assert res.status_code == 200, res.text
+
+
+def test_the_current_version_still_checks_the_answer_against_the_options(client, auth, db):
+    _, wait = _pair(db)
+    res = _answer(client, auth, wait, option="nope",
+                  question_version=rulings.question_version(wait))
+    assert res.status_code == 422, res.text
+    db.expire_all()
+    assert db.get(Item, wait.id).status == "blocked"

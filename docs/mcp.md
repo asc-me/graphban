@@ -315,6 +315,10 @@ Put `<!-- framing -->` anywhere in a section's body and it is framing. Put
 because `Decisions from grilling` is on the allowlist while a plain `Decisions` deliberately
 is not, on the grounds that it may be design decisions that do need building.
 
+A marker quoted in inline code or a fenced code block is an example and does not count. That
+holds when the fence or the code sits in a list item or a blockquote. A marker that is only
+indented still counts. A section with both real markers follows the first one.
+
 Every section in a coverage report now carries `implementable_basis` naming the rule that
 decided: `marked <!-- framing -->`, `a conventional framing heading`, or `no framing marker
 and not a conventional framing heading`. A false gap is found by somebody disbelieving a

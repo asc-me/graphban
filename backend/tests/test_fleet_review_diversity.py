@@ -354,3 +354,13 @@ def test_differs_is_true_only_when_both_are_declared_and_differ():
     assert fleet_svc.review_diversity(a, none, built_by="GRPH-A1")[0] is False, \
         "an unknown is not a difference"
     assert fleet_svc.review_diversity(none, none, built_by="GRPH-A1")[0] is False
+
+
+def test_deepseek_through_two_harnesses_is_one_company(client, auth, proj, key):
+    """GRPH-3689: an OpenCode child declares the model's company, so dsh is not independent of it."""
+    pred = _signed(
+        client, key,
+        builder_caps={"instance": "w", "vendor": "deepseek",
+                      "model": "openscale/deepseek/deepseek-v4.1-flash"},
+        reviewer_caps={"instance": "r", "vendor": "deepseek", "model": "deepseek-v4.1-flash"})
+    assert "the SAME vendor" in pred["detail"]

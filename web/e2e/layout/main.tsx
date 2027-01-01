@@ -8,6 +8,7 @@ import { AuthProvider } from "@/features/auth/AuthContext";
 import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
+import { MachinesPanel } from "@/features/settings/MachinesPanel";
 import { StackView } from "@/features/stack/StackView";
 import { SpecsLibraryView } from "@/features/prds/SpecsLibraryView";
 import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
@@ -197,6 +198,18 @@ function answer(path: string): unknown {
       conflict_ids: [],
     };
   }
+  // `?view=machines` (GRPH-3650): two machines, installed rows in every state, one not installed.
+  if (path === "/api/machines") return MACHINES;
+  if (path === "/api/fleet/tier-map") {
+    const c = (harness: string, tier: string, model: string) => ({
+      harness, tier, packaged_model: model, override: null, effective_model: model,
+      overridden: false, models: [model], graded_model: null, measured: null,
+    });
+    return {
+      rows: [], overridden: false,
+      cells: [c("claude", "cheap", "sonnet"), c("claude", "frontier", "opus"), c("grok", "frontier", "grok-4.7"), c("codex", "s", "gpt-6.2-sol")],
+    };
+  }
   if (path === "/api/platform/sync-storage") {
     const fact = { path: "", exists: false, writable: false, project_path: "" };
     return {
@@ -290,6 +303,39 @@ function harnessReport(): HarnessReport {
     },
   };
 }
+
+const hs = (name: string, over: Record<string, unknown> = {}) => ({
+  name, display_name: name[0].toUpperCase() + name.slice(1), vendor: "Anthropic", version: "2.4.11",
+  installed: true, test_state: "available", freshness: "current",
+  tested_at: new Date(Date.now() - 240_000).toISOString(), ...over,
+});
+const MACHINES = [
+  {
+    id: "mch_a", machine_id: "gbm_a", label: "laptop", os: "Darwin 25", gban_version: "0.8.45",
+    gbfleet_version: "0.18.78", harnesses: ["claude"], state: "clean", fail_count: 0, projects: {},
+    first_reported_at: new Date().toISOString(), last_reported_at: new Date(Date.now() - 120_000).toISOString(),
+    bridge_reachable: true,
+    harness_states: [
+      hs("claude"),
+      hs("grok", { vendor: "xAI", version: "0.4", test_state: "not_signed_in", sign_in: "grok login" }),
+      hs("codex", { vendor: "OpenAI", test_state: "error", detail: "401 from the provider that is long enough to wrap onto a second line on a phone" }),
+      hs("agy", { vendor: "Google", test_state: undefined, tested_at: null }),
+      hs("qwen-code", { vendor: "Alibaba", version: "", installed: false, test_state: "not_installed", freshness: "not_installed", install: "curl -fsSL https://example.test/install-qwen.sh | bash" }),
+    ],
+  },
+  {
+    id: "mch_b", machine_id: "gbm_b", label: "desk", os: "Linux 6", gban_version: "0.8.45",
+    gbfleet_version: "0.18.78", harnesses: [], state: "clean", fail_count: 0, projects: {},
+    first_reported_at: new Date().toISOString(), last_reported_at: new Date().toISOString(),
+    bridge_reachable: false,
+    harness_states: [
+      hs("claude", {
+        freshness: "not_tested_recently",
+        tested_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+      }),
+    ],
+  },
+];
 
 const view = new URLSearchParams(location.search).get("view");
 
@@ -390,6 +436,16 @@ createRoot(document.getElementById("root")!).render(
         <ProjectProvider>
           <main className="p-4">
             <SpecsLibraryView />
+          </main>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  ) : view === "machines" ? (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/p/CP/settings"]}>
+        <ProjectProvider>
+          <main className="p-4">
+            <MachinesPanel />
           </main>
         </ProjectProvider>
       </MemoryRouter>

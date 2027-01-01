@@ -58,7 +58,7 @@ vi.mock("@/lib/api", () => ({
 
 vi.mock("@/lib/publicApi", () => ({ publicApi: { uploadAttachment: vi.fn() } }));
 
-const { PrdEditorView } = await import("@/features/prds/PrdEditorView");
+const { PrdView } = await import("@/features/prds/PrdView");
 
 function section(name: string, implementable: boolean, itemIds: string[] = []): PrdCoverageSection {
   return {
@@ -103,16 +103,16 @@ async function show(status: string, at = "", extra: Record<string, unknown> = {}
   clients.push(qc);
   render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={[`/prds/GRPH-P103${at}`]}>
+      <MemoryRouter initialEntries={[`/prds/GRPH-P103${at.startsWith("#") ? at : "?view=edit" + at}`]}>
         <ProjectProvider>
           <Routes>
-            <Route path="/prds/:id" element={<PrdEditorView />} />
+            <Route path="/prds/:id" element={<PrdView />} />
           </Routes>
         </ProjectProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  await screen.findByTestId("prd-editor-tabs");
+  await screen.findByTestId("prd-view");
 }
 
 async function openTab(name: string) {
@@ -172,19 +172,12 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     expect(screen.getByTestId("coverage-framing-note")).toHaveTextContent("6 framing sections left out");
   });
 
-  it("renders a closed PRD read-only with the AI edit actions and save disabled", async () => {
+  it("opens a closed PRD in Read, with no Edit and no save", async () => {
     await show("closed");
-    expect(screen.getByTestId("prd-source")).toHaveAttribute("readonly");
-    for (const name of ["Expand", "Generate risks", "Summarize"]) {
-      expect(screen.getByRole("button", { name })).toBeDisabled();
-    }
-    // GRPH-2210: Grill was left lit on a closed PRD, which the server refuses to grill.
-    const grill = screen.getByTestId("prd-grill");
-    expect(grill).toBeDisabled();
-    expect(grill).toHaveAttribute("title", "A closed PRD takes no edits");
-    const save = screen.getByTestId("prd-save");
-    expect(save).toBeDisabled();
-    expect(save).not.toHaveTextContent("Saved");
+    expect(screen.getByTestId("prd-read")).toBeInTheDocument();
+    expect(screen.queryByTestId("prd-view-edit")).toBeNull();
+    expect(screen.queryByTestId("prd-source")).toBeNull();
+    expect(screen.queryByTestId("prd-save")).toBeNull();
   });
 
   it("lists each citation the rename changed on the PRD page", async () => {
