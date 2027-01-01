@@ -418,3 +418,31 @@ def test_a_classified_writing_tool_is_refused(client, bound, tool):
     err = _refused(client, bound["key"], tool, args)
     assert err.get("rule_id") == RULE, err
     assert tool in err["message"], err
+
+
+def test_a_build_and_its_review_hold_different_keys_and_each_is_refused_the_other_job(
+        client, bound, watcher_key, fleet, proj, db):
+    """GRPH-3503. The builder's key is refused `claim_review` and `sign_off`; the reviewer's
+    key is refused every building tool. At `enforce` the builder's key, even on a second
+    seat, is the author's key."""
+    from app.models import Project
+
+    assert bound["key"] != watcher_key
+    db.get(Project, proj).review_key_rule = "enforce"
+    db.commit()
+    _, code = _seat(client, watcher_key, fleet["planner"])
+    second = _ok(client, watcher_key, "register_agent",
+                 {"label": "builder-as-reviewer", "enrolment_code": code,
+                  "capabilities": {"vendor": "anthropic"}})["agent_id"]
+    claimed = _ok(client, watcher_key, "claim_review", {"agent_id": second})
+    assert claimed["claimed"] is False, claimed
+    out = str(_rpc(client, watcher_key, "sign_off",
+                   {"id": bound["mine"], "agent_id": second, "commit": _SHA}).json())
+    assert "different API key" in out, out
+
+    me = _register(client, bound)
+    for tool, args in (("create_item", {"title": "planted"}), ("claim_next", {}),
+                       ("claim_cluster", {}),
+                       ("update_item", {"id": bound["mine"], "status": "review"})):
+        err = _refused(client, bound["key"], tool, {**args, "agent_id": me})
+        assert err.get("rule_id") == RULE, (tool, err)

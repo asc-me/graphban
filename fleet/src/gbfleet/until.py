@@ -1380,6 +1380,42 @@ def registration_capabilities(drain: dict | None, host: str | None = None,
     return caps
 
 
+
+class _SeatRecorder:
+    """Passes every call to the planner and keeps the last reply, so the reviewer's seat
+    id (which `_take_seat` drops) is known when its key is minted (GRPH-3503)."""
+
+    def __init__(self, planner) -> None:
+        self._planner, self.last = planner, {}
+
+    def call(self, tool, /, **arguments):
+        got = self._planner.call(tool, **arguments)
+        if tool == "mint_enrolment" and isinstance(got, dict):
+            self.last = got
+        return got
+
+    def __getattr__(self, name):
+        return getattr(self._planner, name)
+
+
+def _review_keyed(seat: Seat, minted: dict, planner, row: dict, wave_name: str) -> Seat:
+    """GRPH-3503. The reviewer's own key: bound to its review-only seat and the one item it
+    reviews, so it is a different credential from the builders' and is refused every
+    building tool. A server or client that cannot mint one leaves the seat on the drain's
+    key, which is `advise`'s behaviour today (at `enforce` the server then refuses it)."""
+    mint = getattr(planner, "mint_review_seat_key", None)
+    seat_id = str((minted or {}).get("seat_id") or "")
+    if not callable(mint) or not seat_id or not row.get("id"):
+        return seat
+    try:
+        key = mint(seat=seat_id, item=str(row["id"]), wave=wave_name,
+                   project_id=str(row.get("project_id") or ""),
+                   label=f"review of {row['id']}")
+    except ObservationRefused:
+        return seat
+    return replace(seat, api_key=key) if isinstance(key, str) and key else seat
+
+
 def run_scope(prd: str | None = None, line: str | None = None,
               drain: str | None = None) -> dict | None:
     """`{"prd": key}` or `{"line": key}` for `registration_capabilities` (GRPH-2284), or
@@ -3362,12 +3398,14 @@ def _loop(
                 # for it, so the seat can review that PRD's (or line's) rows and nothing past
                 # the record. The next scope's rows get the next reviewer.
                 review_prd, review_line = drain.bind(unheld_review[0])
+            _mints = _SeatRecorder(planner)
             seat, minted_one = _take_seat(
-                pool, planner, agent_id, wave_name, server, current_key(api_key),
+                pool, _mints, agent_id, wave_name, server, current_key(api_key),
                 mint_left=mint_left, mint_deadline=mint_deadline, sleep=sleep,
                 role="worker", prd=None if staff_all else review_prd, review_only=True,
                 line=review_line,
             )
+            seat = _review_keyed(seat, _mints.last, planner, unheld_review[0], wave_name)
             if minted_one:
                 minted += 1
                 mint_left -= 1
