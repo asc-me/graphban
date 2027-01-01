@@ -37,16 +37,17 @@ export const CONTRIBUTION_METHODS: { value: ContributionMethod; label: string; h
   },
 ];
 
-/** The command that starts the standing watcher for this project (GRPH-3720).
- * `--server` is required (the command is refused without it), so the panel names the
- * server this page was served from and the active project id. The form matches
- * docs/fleet.md's `--on target-moved` watcher. */
+/** The command that installs the standing watcher for this project (GRPH-3720).
+ * `until --on target-moved` takes one pass and exits, so the service form is the one
+ * that keeps looking; it is run from the repository's checkout. `gban` supplies the
+ * stored key and resolves `--repo .` to an absolute path. `--server` is required and
+ * is the server this page was served from; the project id is the active project. */
 export function watcherCommand(projectId: string, server: string): string {
   const base = (server || "").replace(/\/+$/, "");
   return (
-    `gbfleet until --on target-moved --repo /path/to/checkout` +
+    `gban fleet service install --name target-moved -- --repo .` +
     (base ? ` --server ${base}` : "") +
-    ` --project ${projectId}`
+    ` --project ${projectId} --on target-moved`
   );
 }
 
@@ -478,8 +479,8 @@ function ContributionBlock({ projectId, repo }: { projectId: string; repo: strin
           ) : (
             <>
               <p className="text-body text-fg-2" data-testid="contribution-no-watcher">
-                No watcher has reported for this repository&apos;s target yet. Start one with{" "}
-                <code>{command}</code>.
+                No watcher has reported for this repository&apos;s target yet. Start one from the
+                repository&apos;s checkout with <code>{command}</code>.
               </p>
               <p className="text-body text-fg-2" data-testid="contribution-can-read">
                 Watcher can read target: <strong>not reported</strong>

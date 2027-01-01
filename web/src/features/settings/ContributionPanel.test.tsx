@@ -249,10 +249,17 @@ it("with no watcher reporting, says so, names the command, and never shows the t
   );
   const command = watcherCommand("core", window.location.origin);
   expect(watcher.getByTestId("contribution-no-watcher")).toHaveTextContent(command);
-  expect(command).toContain("gbfleet until --on target-moved");
+  expect(watcher.getByTestId("contribution-no-watcher")).toHaveTextContent(
+    "from the repository's checkout",
+  );
+  expect(command).toContain(
+    "gban fleet service install --name target-moved -- --repo .",
+  );
+  expect(command).toContain("--on target-moved");
   expect(command).toContain("--server");
   expect(command).toContain(window.location.origin);
   expect(command).toContain("--project core");
+  expect(command).not.toContain("gbfleet until");
   expect(watcher.getByTestId("contribution-can-read")).toHaveTextContent("not reported");
   expect(watcher.getByTestId("contribution-can-open-pr")).toHaveTextContent("not reported");
   expect(watcher.getByTestId("contribution-can-read")).not.toHaveTextContent(/readable/i);
