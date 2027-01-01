@@ -3855,9 +3855,64 @@ def _merge_recorded(row: dict) -> bool:
     return bool(merge_receipt(row))
 
 
+#: What the server's CI pull writes when GitHub says a pull request merged or closed
+#: (GRPH-3237). It is a note, not the drain's merge receipt, so `merge_receipt` ignores it.
+_FORGE_NOTE = re.compile(
+    r"^forge: pull request #(\d+) (?:merged|closed without merging) on GitHub at \S+")
+_PR_URL_REF = re.compile(
+    r"https?://(\S+?)/(?:-/)?(?:pull|pull-requests|merge_requests)/(\d+)", re.IGNORECASE)
+
+
+def _pr_url_ref(url: str) -> tuple[str, str] | None:
+    """`(host/owner/repo, number)` of a pull request url, lower-cased; None otherwise."""
+    m = _PR_URL_REF.search(str(url or ""))
+    return (m.group(1).lower(), m.group(2)) if m else None
+
+
+def _pr_for_forge_note(row: dict) -> str:
+    """The pull request this row records now, skipping `forge:` notes about older ones."""
+    direct = str(row.get("github_url") or "").strip()
+    if _is_pr_url(direct):
+        return direct
+    pr = row.get("pr")
+    if isinstance(pr, str) and _is_pr_url(pr):
+        return pr.strip()
+    if isinstance(pr, dict) and _is_pr_url(str(pr.get("url") or "")):
+        return str(pr["url"]).strip()
+    for entry in reversed(row.get("evidence") or []):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("kind") == "note" and _FORGE_NOTE.match(
+                str(entry.get("detail") or "")):
+            continue
+        url = str(entry.get("url") or "").strip()
+        if _is_pr_url(url):
+            return url
+    return ""
+
+
+def _forge_pr_ended(row: dict) -> bool:
+    """Whether a `forge:` note about the row's current PR says it merged or closed."""
+    current = _pr_url_ref(_pr_for_forge_note(row))
+    ended = False
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict) or entry.get("kind") != "note":
+            continue
+        detail = str(entry.get("detail") or "")
+        m = _FORGE_NOTE.match(detail)
+        if m is None:
+            continue
+        if current is not None:
+            noted = _pr_url_ref(str(entry.get("url") or ""))
+            if m.group(1) != current[1] or (noted is not None and noted[0] != current[0]):
+                continue
+        ended = True
+    return ended
+
+
 def _pr_closed_or_merged(row: dict) -> bool:
     state = str(row.get("pr_state") or row.get("pull_state") or "").strip().upper()
-    return state in {"MERGED", "CLOSED"}
+    return state in {"MERGED", "CLOSED"} or _forge_pr_ended(row)
 
 
 def signed_off_scope_read(
