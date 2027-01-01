@@ -3330,7 +3330,7 @@ def unfinished_dependencies(db: Session, item: Item) -> list[str]:
     """
     from app.services import prioritization as prio
 
-    ctx = prio.context(db, item.project_id)
+    ctx = prio.context_for_item(db, item)
     names: list[str] = []
     for dep_id in prio.blocked_by(ctx, item):
         dep = ctx.item(dep_id)
