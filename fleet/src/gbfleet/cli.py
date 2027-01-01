@@ -1634,19 +1634,21 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
             return 2
 
+    # GRPH-3626. The key one reviewer holds when it can do no more than its one item: bound
+    # to the review-only seat just minted and to the item (GRPH-3087), asked on this
+    # watcher's credential. An outside reviewer's container always holds one; a task with no
+    # PRD or line gets one too, so its seat cannot reach any other row.
+    seat_key = watcher_mod.SeatKeyMint(client, mint, project=args.project or "")
+
     outside: dict = {}
     if allow_outside:
         def note(item: str, why: str) -> None:
             client.call("update_item", id=item, agent_id=mint.register(), evidence=[
                 {"kind": "note", "detail": f"outside review not started: {why}"}])
 
-        # The key the container reaches Graphban with: bound to the review-only seat just
-        # minted for the item and to the item (GRPH-3087), asked on this watcher's
-        # credential. The watcher's own key (`api_key`, which can mint seats) is never the
-        # fallback: a mint that fails raises, `spawn_outside_reviewer` starts nothing and
-        # revokes the seat, and a server that cannot mint one is refused at the gate after.
-        seat_key = watcher_mod.SeatKeyMint(client, mint, project=args.project or "")
-
+        # The watcher's own key (`api_key`, which can mint seats) is never the fallback: a
+        # mint that fails raises, `spawn_outside_reviewer` starts nothing and revokes the
+        # seat, and a server that cannot mint one is refused at the gate after.
         def start_outside(row: dict, code: str):
             wave = seat_key.wave(row)
             # GRPH-3117. Said here: the container's key is not the seat's minter, so
@@ -1668,12 +1670,17 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
         client.post_seat_launch(code, {})  # GRPH-3348: this machine is the reviewer's host
         return watcher_mod.spawn_reviewer(up_args, directory, item, code)
 
+    def start_bound(item: str, code: str, key: str):
+        # The bound key cannot record the launch (GRPH-3117), so the model is declared here.
+        client.post_seat_launch(code, matrix_mod.declaration(vendor, model) if model else {})
+        return watcher_mod.spawn_reviewer(up_args, directory, item, code, key=key)
+
     try:
         watcher_mod.watch_reviews(
             watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
-            start=start_reviewer,
+            start=start_reviewer, seat_key=seat_key, start_bound=start_bound,
             paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks,
             **outside)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
