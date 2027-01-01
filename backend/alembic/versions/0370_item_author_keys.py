@@ -3,16 +3,16 @@
 Nullable and not backfilled: an older item recorded no key. NULL is "not recorded",
 never a different key. Reversible.
 
-Revision ID: 0369
-Revises: 0368
+Revision ID: 0370
+Revises: 0369
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0369"
-down_revision: Union[str, None] = "0368"
+revision: str = "0370"
+down_revision: Union[str, None] = "0369"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
