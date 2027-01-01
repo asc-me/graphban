@@ -27,7 +27,23 @@ the same path a future Google Drive sync uses for files dropped into the `PRDs/`
   Metrics / Risks & Open Questions).
 - **Blank** — just the title heading.
 
-## PRD editor (`/prds/:id`)
+## PRD page: Read and Edit (`/prds/:id`)
+
+The page has a header (Back to Specs, the id, the title, the status menu, the version, a
+**Read / Edit** switch) over one of two views, both showing the same title and body. Edit
+is the editor below. Read shows the rendered text in one column.
+
+- **Which opens:** a draft opens in Edit for someone who can write to the project; every
+  other PRD opens in Read. While access is not yet known the page shows Loading and does
+  not jump from one view to the other.
+- **The address:** `?view=read` and `?view=edit` choose the view; `?tab=` opens Edit on that
+  tab; a heading in the address (`#heading`) opens Read at it. Switching replaces the
+  address, so Back leaves the page.
+- **No Edit:** a closed PRD and a person who cannot write have no Edit; `?view=edit` opens
+  Read. **Snapshot** shows in Edit; **Save** shows in Edit, and in Read when there is
+  unsaved text.
+
+## PRD editor (`/prds/:id`, Edit)
 
 **`approved` is reached, never set.** It is earned by finishing the grill; a PATCH that
 tries to set it directly is refused (`services/prds.py` — "approved is reached by
