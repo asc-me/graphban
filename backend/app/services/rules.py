@@ -428,11 +428,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("keys.review_seat_limited", "build",
          "A review-seat key reviews only its own item, on its own seat",
          "A key minted with review_seat and item (by the credential that minted that "
-         "review-only seat) registers only on that seat, then reads only that item and its "
-         "PRD, claims only that item's review, heartbeats, reports usage, and signs off or "
-         "bounces only that item. Every other tool and every route but /api/mcp and the "
-         "start-up routes of gbfleet up is refused by name, and the key dies with its seat "
-         "(GRPH-3087).",
+         "review-only seat) registers only on that seat, then reads that item and its "
+         "PRD, the project's rules, code graph and notes, claims only that item's review, "
+         "heartbeats, reports usage, and signs off or bounces only that item. Every other "
+         "tool and every route but /api/mcp and the start-up routes of gbfleet up is "
+         "refused by name, and the key dies with its seat (GRPH-3087, GRPH-3503).",
          "enforced", _src("app/security/authz.py", "_review_refused"), "code",
          risk="standard"),
     Rule("keys.signin_core_tools", "build",

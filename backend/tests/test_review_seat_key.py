@@ -357,3 +357,42 @@ def test_a_read_write_key_cannot_mint_a_review_seat_key(client, auth, proj, flee
     r = _mint(client, proj, seat_id=seat2, item=item, key=rw)
     assert r.status_code == 403, r.text
     assert "gate scope" in r.text and "fleet_mint_within_asking_key" in r.text
+
+
+def test_every_writing_tool_is_classified_for_a_review_seat_key():
+    """A new writing tool on neither list fails here, so it cannot slip through unnamed."""
+    from app.mcp_server import TOOLS, _READ_ONLY
+    from app.security import authz
+
+    writes = {t["name"] for t in TOOLS} - set(_READ_ONLY)
+    both = authz.REVIEW_SEAT_KEY_ALLOWED_WRITES & authz.REVIEW_SEAT_KEY_REFUSED_WRITES
+    assert not both, f"on both lists: {sorted(both)}"
+    unlisted = writes - authz.REVIEW_SEAT_KEY_ALLOWED_WRITES - authz.REVIEW_SEAT_KEY_REFUSED_WRITES
+    assert not unlisted, f"a writing tool on neither review-seat list: {sorted(unlisted)}"
+    extra = (authz.REVIEW_SEAT_KEY_ALLOWED_WRITES | authz.REVIEW_SEAT_KEY_REFUSED_WRITES) - writes
+    assert not extra, f"classified as a write but not a writing tool: {sorted(extra)}"
+
+
+def test_the_review_key_reads_the_rules_the_code_graph_and_the_notes(client, bound):
+    me = _register(client, bound)
+    assert _ok(client, bound["key"], "get_rule_toggles", {"agent_id": me}) is not None
+    assert "results" in _ok(client, bound["key"], "search_code",
+                            {"query": "review", "top_k": 1, "agent_id": me})
+    assert "results" in _ok(client, bound["key"], "search_memory",
+                            {"query": "review", "top_k": 1, "agent_id": me})
+    # Control: a writing tool outside the review is still refused.
+    err = _refused(client, bound["key"], "update_item",
+                   {"id": bound["mine"], "agent_id": me, "status": "review"})
+    assert err.get("rule_id") == RULE, err
+
+
+@pytest.mark.parametrize("tool", sorted([
+    "create_item", "claim_next", "update_item", "describe_code", "add_memory",
+]))
+def test_a_classified_writing_tool_is_refused(client, bound, tool):
+    me = _register(client, bound)
+    args = {"agent_id": me, "title": "x", "id": bound["mine"], "query": "x",
+            "text": "x", "scope": "global"}
+    err = _refused(client, bound["key"], tool, args)
+    assert err.get("rule_id") == RULE, err
+    assert tool in err["message"], err
