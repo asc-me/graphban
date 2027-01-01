@@ -196,7 +196,7 @@ def repo_known_public(db: Session, project_id: str | None) -> bool:
     return False
 
 
-def _delivery(items: list, index, has_releases: bool, *, public: bool, show_prs: bool) -> dict:
+def _delivery(db: Session, items: list, index, has_releases: bool, *, public: bool, show_prs: bool) -> dict:
     """Delivery of one PRD: tasks, done, released, latest release, and merged pull requests.
 
     `released` is None when the project has recorded no release: such a project shows merged
@@ -207,6 +207,7 @@ def _delivery(items: list, index, has_releases: bool, *, public: bool, show_prs:
     not leave the server. When it is known public, a task with `severity: security` stays
     off the list until a recorded release contains it."""
     from app.services import audit_export, flow_stages
+    from app.services import releases as releases_svc
 
     prs, released, latest = [], 0, None
     list_prs = (not public) or show_prs
@@ -221,6 +222,8 @@ def _delivery(items: list, index, has_releases: bool, *, public: bool, show_prs:
         else:
             rel = index.first(sha)
             state = "released" if rel else "unreleased"
+            if rel is None and releases_svc.predates_records(db, it, index.first_published):
+                state = "unknown"  # older than the first recorded range: release not known
         if rel is not None:
             released += 1
             if latest is None or (rel.published_at, rel.version) > (latest.published_at,
@@ -320,7 +323,7 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None,
             "drain_live": prd.id in live,
             "note": READY_TO_CLOSE if all_done else None,
             "flags": _flags(prd, items, deps, prds_by_id),
-            "delivery": _delivery(items, index, bool(rel_rows), public=public, show_prs=show_prs),
+            "delivery": _delivery(db, items, index, bool(rel_rows), public=public, show_prs=show_prs),
         })
     # Next: a decomposed PRD with nothing started heads the lane; not-decomposed follows.
     lanes["next"].sort(key=lambda c: 0 if c["rule"] == RULE_DECOMPOSED else 1)

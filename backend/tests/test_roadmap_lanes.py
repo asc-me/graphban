@@ -16,7 +16,7 @@ skip and the same-PRD dependency test fails.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -346,7 +346,8 @@ def _release(db, version, commits, project=PROJ):
     from app.services import releases
 
     releases.record_release(db, project, version=version, tag=f"v{version}", commit=commits[0],
-                            published_at=utcnow(), commits=commits)
+                            published_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+                            commits=commits)
     db.commit()
 
 

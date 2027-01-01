@@ -1966,6 +1966,34 @@ def cmd_record(repo: pathlib.Path, version: str, *, git_run=None, record=None) -
     return 0
 
 
+def cmd_record_earlier(repo: pathlib.Path, *, git_run=None, record=None) -> int:
+    """Record every box, fleet and CLI release tag in this checkout, oldest first (GRPH-3715).
+
+    Each tag's record holds the commits since the tag before it, published when its commit
+    was made, so the earliest release is credited first. The server keeps a version it has
+    already recorded as it is, so running this twice changes nothing the second time."""
+    run = git_run or git
+    listed = run(repo, "for-each-ref", "--format=%(creatordate:unix)\t%(refname:short)",
+                 "refs/tags", check=False)
+    if listed.returncode != 0:
+        return _fail("could not list tags here — git fetch --tags, then rerun")
+    tags = []
+    for line in (listed.stdout or "").splitlines():
+        when, _, name = line.partition("\t")
+        if name and release_tag_family(name) is not None:
+            tags.append((float(when or 0), name))
+    if not tags:
+        return _fail("no box, fleet or CLI release tags here — git fetch --tags, then rerun")
+    failed = 0
+    for _when, name in sorted(tags):
+        if cmd_record(repo, name, git_run=run, record=record) != 0:
+            failed += 1
+    if failed:
+        return _fail(f"{failed} of {len(tags)} releases were not recorded; rerun to retry them")
+    print(f"recorded {len(tags)} earlier releases")
+    return 0
+
+
 def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 ref: str, out: pathlib.Path, fetch: bool, api_only: bool,
                 dry_run: bool, git_run=None, pack=pack_release, gh_run=gh,
@@ -4662,6 +4690,10 @@ def main(argv: list[str] | None = None) -> int:
         "record", help="record a published box, fleet or CLI release with Graphban")
     p_record.add_argument("version")
 
+    sub.add_parser(
+        "record-earlier",
+        help="record every earlier release tag in this checkout with Graphban (safe to rerun)")
+
     p_patch = sub.add_parser(
         "patch",
         help="next patch of origin/stable: box YYYY.MM.N.P, or fleet/cli X.Y.Z.postN")
@@ -4821,6 +4853,8 @@ def main(argv: list[str] | None = None) -> int:
                             project=args.project)
     if args.cmd == "record":
         return cmd_record(repo, args.version)
+    if args.cmd == "record-earlier":
+        return cmd_record_earlier(repo)
     if args.cmd == "notes":
         return cmd_notes(
             repo, args.version or None,

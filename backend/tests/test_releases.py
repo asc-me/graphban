@@ -104,3 +104,43 @@ def test_only_a_writer_can_record(client, auth, proj, other_proj, db):
 def test_missing_fields_are_refused(client, auth, proj):
     assert _post(client, auth, proj, commit="  ").status_code == 422
     assert client.get(f"/api/projects/{proj}/releases/nope", headers=auth).status_code == 404
+
+
+def _merged_at(db, iid, when):
+    from datetime import datetime, timezone
+
+    from app.services import flow_stages
+
+    item = db.get(Item, iid)
+    at = datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone(timezone.utc)
+    note = flow_stages.forge_note("1", flow_stages.FORGE_MERGED, at, C)
+    item.evidence = [*item.evidence, {"kind": "note", "detail": note,
+                                      "url": "https://github.com/o/r/pull/1"}]
+    db.commit()
+
+
+def test_a_task_merged_before_the_first_record_is_never_unreleased(client, auth, proj, db):
+    old = _task(client, auth, proj, db, "old", commit=C)
+    _merged_at(db, old, "2025-12-01T00:00:00Z")
+    _post(client, auth, proj)  # first release published 2026-01-02
+    rows = client.get(f"/api/projects/{proj}/release-tasks", headers=auth).json()["tasks"]
+    assert rows[0]["state"] == "unknown"
+
+
+def test_a_task_merged_after_the_newest_record_is_still_unreleased(client, auth, proj, db):
+    new = _task(client, auth, proj, db, "new", commit=C)
+    _merged_at(db, new, "2026-02-01T00:00:00Z")
+    _post(client, auth, proj)
+    rows = client.get(f"/api/projects/{proj}/release-tasks", headers=auth).json()["tasks"]
+    assert rows[0]["state"] == "unreleased"
+
+
+def test_a_task_in_two_ranges_is_credited_to_the_release_published_first(client, auth, proj, db):
+    t = _task(client, auth, proj, db, "both", commit=A)
+    # recorded later (as a backfill is) but published first
+    _post(client, auth, proj, version="2026.1.2", tag="t2", commit=C,
+          published_at="2026-01-03T00:00:00Z", commits=[A, C])
+    _post(client, auth, proj, version="2026.1.1", commits=[A, B])
+    rows = {r["id"]: r for r in client.get(f"/api/projects/{proj}/release-tasks",
+                                           headers=auth).json()["tasks"]}
+    assert rows[t]["first_release"] == "2026.1.1"

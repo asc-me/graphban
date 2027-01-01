@@ -123,6 +123,24 @@ class ReleaseIndex:
                 best = at
         return self.releases[best] if best is not None else None
 
+    @property
+    def first_published(self) -> datetime | None:
+        """When the earliest recorded release was published; None when none is recorded."""
+        return min((_aware(r.published_at) for r in self.releases), default=None)
+
+
+def predates_records(db: Session, item: Item, first_published: datetime | None) -> bool:
+    """True when the task merged before the first recorded release was published.
+
+    Such a merge is in no recorded range, so it cannot be called unreleased: its release is
+    not known. False when no merge time is recorded (the old answer stands) or no release is."""
+    from app.services import audit_export  # local: it imports a wide service graph
+
+    if first_published is None:
+        return False
+    when, _source = audit_export.merge_time(db, item)
+    return when is not None and _aware(when) < first_published
+
 
 def merged_tasks(db: Session, project_id: str) -> list[tuple[Item, str]]:
     """Every merged task of the project with its merge commit ("" when none is known)."""
@@ -137,11 +155,16 @@ def merged_tasks(db: Session, project_id: str) -> list[tuple[Item, str]]:
     return out
 
 
+def _first_published(releases: list[Release]) -> datetime | None:
+    return min((_aware(r.published_at) for r in releases), default=None)
+
+
 def task_releases(db: Session, project_id: str) -> list[dict]:
     """Each merged task: its merge commit, `state` and the release it first went out in.
 
     `state` is `released` (in a recorded release), `unreleased` (merge commit known, in none)
-    or `unknown` (no merge commit on record, so nothing can be said)."""
+    or `unknown` (no merge commit on record, or a merge older than the first recorded release's
+    publish time: it is in no recorded range, so its release is not known)."""
     releases = list_releases(db, project_id)
     rows = []
     for item, sha in merged_tasks(db, project_id):
@@ -151,6 +174,8 @@ def task_releases(db: Session, project_id: str) -> list[dict]:
             inside = [r for r in releases if _contains(r, sha)]
             first = inside[0] if inside else None
             state = "released" if first else "unreleased"
+            if not first and predates_records(db, item, _first_published(releases)):
+                state = "unknown"
         rows.append({"id": item.key, "title": item.title, "merge_commit": sha,
                      "state": state,
                      "first_release": first.version if first else None,
