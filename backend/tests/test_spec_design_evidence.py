@@ -90,3 +90,93 @@ def test_get_document_carries_the_same_evidence(db, pid, monkeypatch):
     _spec(db, pid, FULL)
     got = docs.get_document(db, pid, slug="auth-flow")
     assert got["evidence"] == ev.design_evidence(db, pid, "auth-flow")
+
+
+def test_still_correct_commit_is_the_project_head_not_the_approval(db, pid, monkeypatch):
+    _map(monkeypatch)
+    _idea(db, pid, "## Design\n```mermaid\n" + FULL + "\n```\nbuilt\n\n## Rules\nmust hold", by="user:u1")
+    _accept(db, pid, by="user:u2", commit="approvedA")
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db, p, **_k: "headB")
+    got = ev.design_evidence(db, pid, "auth-flow")
+    assert got["approval"]["commit"] == "approvedA"
+    assert got["project_head_sha"] == "headB"
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db, p, **_k: None)
+    unknown = ev.design_evidence(db, pid, "auth-flow")
+    assert unknown["project_head_sha"] == ""
+    assert unknown["approval"]["commit"] == "approvedA"
+
+
+def test_label_todo_is_plain_words_without_a_zero_part(db, pid, monkeypatch):
+    _map(monkeypatch)
+    from tests.test_spec_labels import BASE
+    _spec(db, pid, BASE + "%% link browser > api: auth=session\n")
+    got = ev.design_evidence(db, pid, "auth-flow")
+    row = next(t for t in got["todo"] if t["key"] == "fix_labels")
+    assert "(s)" not in row["action"]
+    assert "Correct 0" not in row["action"]
+    assert row["action"].startswith("Add ")
+    crossing = next(c for c in got["labels"]["crossings"] if not c["labelled"])
+    assert crossing["auth"] == "session" and not crossing["transit"]
+
+
+def test_rule_todos_name_the_rule(db, pid, monkeypatch):
+    _map(monkeypatch)
+    body = "## D\n```mermaid\n" + FULL + "\n```\nb\n\n## Rules\n- keep it [check: rule some-rule]\n- plain statement\n"
+    _idea(db, pid, body, by="user:u1")
+    _accept(db, pid, by="user:u2")
+    from app.services import rules as rules_svc
+    monkeypatch.setattr(rules_svc, "levels_in_force", lambda db, p: {"some-rule": "observe"})
+    got = ev.design_evidence(db, pid, "auth-flow")
+    actions = [t["action"] for t in got["todo"]]
+    assert any("keep it" in a for a in actions)
+    assert any("plain statement" in a for a in actions)
+
+
+def test_security_review_needed_reviewed_and_turned_off(db, pid, monkeypatch):
+    _map(monkeypatch)
+    _spec(db, pid, FULL)
+    from app.services import spec_reviews as reviews
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True, actor="user:u2")
+    needed = ev.design_evidence(db, pid, "auth-flow")
+    assert needed["security_review"]["status"] == "needed"
+    assert "security_review" in _keys(needed)
+    row = next(t for t in needed["todo"] if t["key"] == "security_review")
+    assert row["who"] == "agent"
+    assert needed["todo_count"] == docs.get_document(db, pid, slug="auth-flow")["evidence"]["todo_count"]
+    assert ev.design_summary(db, pid)["specs"][0]["todo_count"] == needed["todo_count"]
+    reviews.record_review(db, project_id=pid, slug="auth-flow", commit="abc123",
+                          sound=["ok"], not_checked=["n"], reviewer="user:u2")
+    reviewed = ev.design_evidence(db, pid, "auth-flow")
+    assert reviewed["security_review"]["status"] == "reviewed"
+    assert "security_review" not in _keys(reviewed)
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=False,
+                                reason="Describes a test page with no real data.", actor="user:u2")
+    off = ev.design_evidence(db, pid, "auth-flow")
+    assert off["security_review"]["status"] == "turned_off"
+    assert off["security_review"]["set_by"] == "user:u2"
+    assert "test page" in off["security_review"]["reason"]
+    assert "security_review" not in _keys(off)
+
+
+def test_design_summary_computes_project_wide_checks_once(db, pid, monkeypatch):
+    _map(monkeypatch)
+    _spec(db, pid, FULL)
+    _idea(db, pid, "## Design\n```mermaid\n" + FULL + "\n```\nbuilt\n\n## Rules\nmust hold",
+          by="user:u1", slug="other-flow")
+    _accept(db, pid, by="user:u2", slug="other-flow")
+    calls = {"match": 0, "labels": 0, "rules": 0}
+    real = {"match": ev.match, "labels": ev.labels, "rules": ev.rule_checks}
+
+    def wrap(name):
+        def inner(*a, **k):
+            calls[name] += 1
+            return real[name](*a, **k)
+        return inner
+
+    monkeypatch.setattr(ev, "match", wrap("match"))
+    monkeypatch.setattr(ev, "labels", wrap("labels"))
+    monkeypatch.setattr(ev, "rule_checks", wrap("rules"))
+    ev.design_summary(db, pid)
+    # design_sent already runs each check once; the per-spec loop must reuse those
+    # results rather than running them again for every live spec.
+    assert calls["match"] <= 2 and calls["labels"] <= 2 and calls["rules"] <= 2

@@ -1,10 +1,24 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SpecDesignEvidence, SpecDesignSummary } from "@/lib/api";
-import { addDiagramLines, DesignSummary, SpecEvidenceView } from "@/features/prds/SpecEvidence";
+import { addDiagramLines, DesignSummary, SpecEvidence, SpecEvidenceView } from "@/features/prds/SpecEvidence";
 
-afterEach(cleanup);
+const { specDesignEvidence, specReview } = vi.hoisted(() => ({
+  specDesignEvidence: vi.fn(),
+  specReview: vi.fn(),
+}));
+vi.mock("@/lib/api", () => ({
+  api: {
+    specDesignEvidence: (...a: unknown[]) => specDesignEvidence(...a),
+    specStackIds: async () => ({ ids: [] }),
+    specReview: (...a: unknown[]) => specReview(...a),
+    putIdea: vi.fn(),
+  },
+}));
+
+afterEach(() => { cleanup(); specDesignEvidence.mockReset(); specReview.mockReset(); });
 
 const clear = (): SpecDesignEvidence => ({
   slug: "arch", spec_version: "1.0",
@@ -17,6 +31,9 @@ const clear = (): SpecDesignEvidence => ({
     counts: { components_matched: 1, components_recorded_not_drawn: 0, components_drawn_not_recorded: 0, components_unlinked: 0, components_unresolved: 0, connections_matched: 0, connections_recorded_not_drawn: 0, connections_drawn_not_recorded: 0, exceptions: 0 } },
   labels: { status: "measured", crossings: [], stores: [], counts: { crossings: 0, crossings_labelled: 0, crossings_unlabelled: 0, crossings_contradicted: 0, stores: 0, stores_labelled: 0 } },
   rules: { rules: [], counts: { rules: 0, passing: 0, failing: 0, stale: 0, unchecked: 0 } },
+  security_review: { status: "reviewed", required: true, needed: false, matched: ["text: sign-in"], reason: "", set_by: null, set_at: null, source: "proposed",
+    review: { title: "Security review", status: "Reviewed", spec_version: "1.0", current_version: "1.0", commit: "abc1234", reviewer: "user:2", model: "", independent: true, reviewed_at: "2026-12-03T00:00:00Z", sound: [], not_checked: [], not_true: [], decisions: [], changed_sections: [], findings: [] } },
+  project_head_sha: "headbbb",
   todo: [], todo_count: 0, blocking: false,
 });
 const withTodo = (ev: SpecDesignEvidence, ...t: [string, "agent" | "person"][]): SpecDesignEvidence => ({
@@ -34,8 +51,11 @@ describe("Evidence tab", () => {
     render(<SpecEvidenceView ev={withTodo(clear(), ["fix_labels", "agent"], ["independent_approval", "person"])} canEdit />);
     expect(screen.getByTestId("evidence-headline").textContent).toBe("2 things to do");
     expect(screen.getByTestId("evidence-blocking").textContent).toMatch(/None of this blocks/);
-    const tags = screen.getAllByTestId("who-tag").map((e) => e.textContent);
-    expect(tags).toEqual(["Agent can do this", "Needs a person"]);
+    const tags = screen.getAllByTestId("who-tag");
+    expect(tags.map((e) => e.textContent)).toEqual(["Agent can do this", "Needs a person"]);
+    expect(tags[0].className).not.toBe(tags[1].className);
+    expect(tags[0].dataset.who).toBe("agent");
+    expect(tags[1].dataset.who).toBe("person");
   });
 
   it("a member who cannot edit gets no buttons, only the words", () => {
@@ -45,9 +65,9 @@ describe("Evidence tab", () => {
     expect(screen.getAllByTestId("needs-editor")).toHaveLength(2);
   });
 
-  it("shows no button for an action with no route behind it", () => {
+  it("a rule to-do has a button that goes to the rules section", () => {
     render(<SpecEvidenceView ev={withTodo(clear(), ["run_scan", "agent"])} canEdit />);
-    expect(screen.queryByTestId("todo-button")).toBeNull();
+    expect(screen.getByTestId("todo-button").textContent).toMatch(/See the rule/);
   });
 
   it.each([
@@ -77,10 +97,75 @@ describe("Evidence tab", () => {
     const ev = clear(); ev.currency = { ...ev.currency, status: "changed", added: ["Job queue"] };
     render(<SpecEvidenceView ev={ev} canEdit onReview={onReview} defaultCommit="7c1e0b9" />);
     fireEvent.click(screen.getByTestId("still-correct-open"));
-    expect((screen.getByTestId("review-commit") as HTMLInputElement).value).toBe("7c1e0b9");
+    expect(screen.getByTestId("review-commit-text").textContent).toBe("7c1e0b9");
+    expect(screen.queryByTestId("review-commit")).toBeNull();
     expect(onReview).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId("review-record"));
     await waitFor(() => expect(onReview).toHaveBeenCalledWith("7c1e0b9"));
+  });
+
+  it("still correct offers the project head, not the approved commit", async () => {
+    const onReview = vi.fn().mockResolvedValue(undefined);
+    const ev = clear();
+    ev.approval = { ...ev.approval, commit: "approvedA" };
+    ev.currency = { ...ev.currency, status: "changed", added: ["Job queue"] };
+    ev.project_head_sha = "headB";
+    render(<SpecEvidenceView ev={ev} canEdit onReview={onReview} defaultCommit={ev.project_head_sha} />);
+    fireEvent.click(screen.getByTestId("still-correct-open"));
+    expect(screen.getByTestId("review-commit-text").textContent).toBe("headB");
+    expect(screen.getByTestId("review-panel").textContent).not.toContain("approvedA");
+    fireEvent.click(screen.getByTestId("review-record"));
+    await waitFor(() => expect(onReview).toHaveBeenCalledWith("headB"));
+  });
+
+  it("an unknown head leaves the commit empty and says so", () => {
+    const ev = clear();
+    ev.approval = { ...ev.approval, commit: "approvedA" };
+    ev.currency = { ...ev.currency, status: "overdue" };
+    ev.project_head_sha = "";
+    render(<SpecEvidenceView ev={ev} canEdit onReview={vi.fn()} defaultCommit="" />);
+    fireEvent.click(screen.getByTestId("still-correct-open"));
+    expect(screen.getByTestId("review-commit-unknown").textContent).toMatch(/unknown/);
+    expect((screen.getByTestId("review-commit") as HTMLInputElement).value).toBe("");
+    expect(screen.getByTestId("review-panel").textContent).not.toContain("approvedA");
+  });
+
+  it("the Evidence tab offers the project head from the evidence read, not the approved commit", async () => {
+    const ev = clear();
+    ev.approval = { ...ev.approval, commit: "approvedA" };
+    ev.currency = { ...ev.currency, status: "changed", added: ["Job queue"] };
+    ev.project_head_sha = "headB";
+    specDesignEvidence.mockResolvedValue(ev);
+    specReview.mockResolvedValue({});
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <SpecEvidence projectId="p" slug="arch" title="Arch" body="" specVersion="1.0" canWrite />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByTestId("still-correct-open"));
+    expect(screen.getByTestId("review-commit-text").textContent).toBe("headB");
+    expect(screen.getByTestId("review-panel").textContent).not.toContain("approvedA");
+    fireEvent.click(screen.getByTestId("review-record"));
+    await waitFor(() => expect(specReview).toHaveBeenCalledWith("p", "arch", "headB"));
+  });
+
+  it("the Evidence tab leaves the commit empty when the head is unknown", async () => {
+    const ev = clear();
+    ev.approval = { ...ev.approval, commit: "approvedA" };
+    ev.currency = { ...ev.currency, status: "overdue" };
+    ev.project_head_sha = "";
+    specDesignEvidence.mockResolvedValue(ev);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <SpecEvidence projectId="p" slug="arch" title="Arch" body="" specVersion="1.0" canWrite />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByTestId("still-correct-open"));
+    expect(screen.getByTestId("review-commit-unknown").textContent).toMatch(/unknown/);
+    expect((screen.getByTestId("review-commit") as HTMLInputElement).value).toBe("");
+    expect(screen.getByTestId("review-panel").textContent).not.toContain("approvedA");
   });
 
   it("a viewer cannot open still correct", () => {
@@ -177,10 +262,26 @@ describe("Evidence tab", () => {
     const { unmount } = render(<SpecEvidenceView ev={ev} canEdit />);
     expect(screen.getByTestId("labels-state").textContent).toMatch(/1 label disagrees with the system, 2 missing/);
     expect(screen.getByTestId("check-labels").textContent).toContain("arch:cache");
+    expect(screen.getByTestId("check-labels").textContent).toMatch(/Done when/);
     unmount();
+    const miss = clear();
+    miss.labels = { status: "measured",
+      crossings: [
+        { connection: "arch:a > b", labelled: false, contradicted: false, auth: null, transit: "tls" },
+        { connection: "arch:b > c", labelled: false, contradicted: false, auth: "session", transit: null },
+        { connection: "arch:c > d", labelled: false, contradicted: false, auth: null, transit: null },
+      ],
+      stores: [], counts: { crossings: 3, crossings_labelled: 0, crossings_unlabelled: 3, crossings_contradicted: 0, stores: 0, stores_labelled: 0 } };
+    const second = render(<SpecEvidenceView ev={miss} canEdit />);
+    const labels = screen.getByTestId("check-labels").textContent!;
+    expect(labels).toContain("no sign-in label");
+    expect(labels).toContain("no encryption label");
+    expect(labels).toContain("no sign-in or encryption label");
+    second.unmount();
     const bad = clear(); bad.labels = { ...bad.labels, status: "incomplete" };
     render(<SpecEvidenceView ev={bad} canEdit />);
     expect(screen.getByTestId("labels-state").dataset.tone).toBe("unknown");
+    expect(screen.getByTestId("check-labels").textContent).toMatch(/Done when/);
   });
 
   it("a failing rule, an unchecked rule and the level tags are shown; the level follows the rule", () => {
@@ -201,10 +302,70 @@ describe("Evidence tab", () => {
     unmount();
     render(<SpecEvidenceView ev={mk("enforce")} canEdit />);
     expect(rows()[0].textContent).toMatch(/Passing.*Enforced/);
-    // The five checks themselves always report only.
-    for (const id of ["approval", "current", "match", "labels", "rules"]) {
+    // The five checks themselves always report only. Rules show each rule's own level.
+    for (const id of ["approval", "current", "match", "labels"]) {
       expect(screen.getByTestId(`check-${id}`).querySelector("[data-level]")!.getAttribute("data-level")).toBe("report");
     }
+    expect(screen.getByTestId("check-rules").querySelector("h3")!.parentElement!.querySelector("[data-level]")).toBeNull();
+    expect(screen.getByTestId("rules-note").textContent).toBe("Each rule shows its own level");
+    expect(screen.getByTestId("check-rules").textContent).toMatch(/Done when/);
+  });
+
+  it("the enforced key names this spec's rules, and says No rules when there are none", () => {
+    const empty = render(<SpecEvidenceView ev={clear()} canEdit />);
+    expect(screen.getByTestId("key-enforce").textContent).toBe("No rules");
+    expect(screen.getByTestId("key-observe").textContent).toBe("No rules");
+    empty.unmount();
+    const ev = clear();
+    ev.rules = { rules: [
+      { spec: "arch", rule: "Reviewers from two vendors", check: "rule vendors", level: "enforce", status: "passing", reason: "" },
+      { spec: "arch", rule: "A review must break the code once", check: "rule once", level: "observe", status: "failing", reason: "at observe, not enforced" },
+    ], counts: { rules: 2, passing: 1, failing: 1, stale: 0, unchecked: 0 } };
+    render(<SpecEvidenceView ev={ev} canEdit />);
+    expect(screen.getByTestId("key-enforce").textContent).toContain("Reviewers from two vendors");
+    expect(screen.getByTestId("key-observe").textContent).toContain("A review must break the code once");
+    const tags = screen.getAllByTestId("level-tag");
+    const enforce = tags.find((t) => t.getAttribute("data-level") === "enforce")!;
+    const observe = tags.find((t) => t.getAttribute("data-level") === "observe")!;
+    const report = tags.find((t) => t.getAttribute("data-level") === "report")!;
+    expect(enforce.className).not.toBe(observe.className);
+    expect(observe.className).not.toBe(report.className);
+    expect(enforce.className).toMatch(/bg-fg/);
+    expect(observe.className).toMatch(/border-solid/);
+    expect(report.className).toMatch(/border-dashed/);
+  });
+
+  it.each([
+    ["needed", "Needed, and not done yet"],
+    ["reviewed", "Reviewed"],
+    ["turned_off", "Turned off"],
+  ] as const)("security review %s is named, with what it matched", (status, say) => {
+    const ev = clear();
+    ev.security_review = {
+      ...ev.security_review!, status, needed: status === "needed",
+      matched: ["text: sign-in"],
+      reason: status === "turned_off" ? "Describes a test page with no real data." : "",
+      set_by: status === "turned_off" ? "user:owner" : null,
+      set_at: status === "turned_off" ? "2026-12-30T00:00:00Z" : null,
+      source: status === "turned_off" ? "person" : "proposed",
+      review: status === "reviewed" ? ev.security_review!.review : { title: "Security review", status: "Not reviewed" },
+    };
+    if (status === "needed") ev.todo = [{ key: "security_review", action: "Get the security review done", why: "Needed because text: sign-in.", who: "agent", blocking: false }], ev.todo_count = 1;
+    render(<SpecEvidenceView ev={ev} canEdit />);
+    expect(screen.getByTestId("security-review-state").textContent).toMatch(new RegExp(say));
+    expect(screen.getByTestId("security-review-why").textContent).toMatch(/sign-in/);
+    expect(screen.getByTestId("check-review").querySelector("[data-level]")!.getAttribute("data-level")).toBe("report");
+    if (status === "needed") {
+      expect(screen.getByTestId("done-when")).toBeTruthy();
+      expect(screen.getByTestId("todo-row").textContent).toMatch(/Agent can do this/);
+    }
+    if (status === "turned_off") expect(screen.getByTestId("security-review-why").textContent).toMatch(/user:owner.*Describes a test page/);
+  });
+
+  it("an unreadable match says what clears it", () => {
+    const ev = clear(); ev.match = { status: "incomplete", reason: "a line can't be read" };
+    render(<SpecEvidenceView ev={ev} canEdit />);
+    expect(screen.getByTestId("check-match").textContent).toMatch(/Done when:.*unreadable line/);
   });
 });
 

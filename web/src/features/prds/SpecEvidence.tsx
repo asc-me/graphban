@@ -1,7 +1,7 @@
 import * as React from "react";
 
 import { Button } from "@/components/ui/button";
-import type { SpecDesignEvidence, SpecRuleCheck, SpecTodo } from "@/lib/api";
+import type { SpecDesignEvidence, SpecEvidenceSecurity, SpecRuleCheck, SpecTodo } from "@/lib/api";
 import { boxIds } from "@/lib/diagram-edit";
 import { useSpecDesignEvidence, type useSpecDesignSummary, useSpecReview, useSpecStackIds } from "@/lib/queries";
 import { api } from "@/lib/api";
@@ -71,18 +71,28 @@ function State({ tone, say, testid }: { tone: Tone; say: string; testid: string 
   );
 }
 
+const TAG_CLASS: Record<keyof typeof LEVEL_TAG, string> = {
+  enforce: "rounded border border-fg bg-fg px-1.5 py-0.5 text-[10.5px] font-semibold text-bg",
+  observe: "rounded border border-solid border-fg-2 px-1.5 py-0.5 text-[10.5px] text-fg-2",
+  report: "rounded border border-dashed border-line-2 px-1.5 py-0.5 text-[10.5px] text-muted",
+};
+
 function Tag({ level }: { level: keyof typeof LEVEL_TAG }) {
   return (
-    <span className="rounded border border-line-2 px-1.5 py-0.5 text-[10.5px] text-muted" data-testid="level-tag" data-level={level}>
+    <span className={TAG_CLASS[level]} data-testid="level-tag" data-level={level}>
       {LEVEL_TAG[level]}
     </span>
   );
 }
 
-function Check({ id, title, level, children }: { id: string; title: string; level: keyof typeof LEVEL_TAG; children: React.ReactNode }) {
+function Check({ id, title, level, note, children }: { id: string; title: string; level?: keyof typeof LEVEL_TAG; note?: string; children: React.ReactNode }) {
   return (
     <section id={`se-${id}`} data-testid={`check-${id}`} className="grid gap-2 border-t border-line py-4 sm:grid-cols-[180px_minmax(0,1fr)]">
-      <div><h3 className="text-[13px] font-medium">{title}</h3><div className="mt-1.5"><Tag level={level} /></div></div>
+      <div>
+        <h3 className="text-[13px] font-medium">{title}</h3>
+        {level && <div className="mt-1.5"><Tag level={level} /></div>}
+        {note && <p className="mt-1.5 text-small text-muted" data-testid={`${id}-note`}>{note}</p>}
+      </div>
       <div className="min-w-0 space-y-2">{children}</div>
     </section>
   );
@@ -122,6 +132,56 @@ function currencySay(c: SpecDesignEvidence["currency"]): { tone: Tone; say: stri
   }
 }
 
+function missingLabel(x: { labelled: boolean; auth?: string | null; transit: string | null }): string {
+  if (x.labelled) return "";
+  const noAuth = !x.auth, noTransit = !x.transit;
+  if (noAuth && noTransit) return "no sign-in or encryption label";
+  if (noAuth) return "no sign-in label";
+  return "no encryption label";
+}
+
+function keyNames(rules: SpecRuleCheck[], level: "enforce" | "observe"): string {
+  const named = rules.filter((r) => r.level === level).map((r) => r.rule);
+  if (!named.length) return "No rules";
+  const head = named.length === 1 ? `1 rule: ${named[0]}` : `${named.length} rules: ${named.join("; ")}`;
+  return level === "enforce"
+    ? `${head}. A sign-off that breaks it is refused.`
+    : `${head}. Breaking it is recorded, but nothing is refused.`;
+}
+
+const TODO_SECTION: Record<string, string> = {
+  accept_version: "se-approval", independent_approval: "se-approval", settle_commit: "se-approval",
+  still_correct: "se-current", update_map: "se-match", settle_match: "se-match", fix_line: "se-match",
+  fix_labels: "se-labels", change_rule_level: "se-rules", add_check: "se-rules", run_scan: "se-rules",
+  fix_rule: "se-rules", security_review: "se-review",
+};
+
+const TODO_BUTTON: Record<string, string> = {
+  accept_version: "See the approval", independent_approval: "See the approval", settle_commit: "See the commit",
+  still_correct: "Review the change", update_map: "See the match", settle_match: "See the differences",
+  fix_line: "See the match", fix_labels: "See the labels", change_rule_level: "See the rule",
+  add_check: "See the rule", run_scan: "See the rule", fix_rule: "See the rule",
+  security_review: "See the review",
+};
+
+function securitySay(s: SpecEvidenceSecurity | undefined): { tone: Tone; say: string; clears: string; why: string } {
+  if (!s) return { tone: "unknown", say: "The security review could not be read", clears: "the review and its setting can be read.", why: "" };
+  const matched = s.matched.length ? `Matched: ${s.matched.join(", ")}.` : "Nothing matched.";
+  if (s.status === "turned_off") {
+    const who = s.set_by || "someone";
+    const when = s.set_at ? ` on ${s.set_at.slice(0, 10)}` : "";
+    return { tone: "unknown", say: "Turned off", clears: "", why: `Turned off by ${who}${when}: “${s.reason}”. ${matched}` };
+  }
+  if (s.status === "reviewed") {
+    const r = s.review.status === "Reviewed" ? s.review : null;
+    return { tone: "ok", say: r ? `Reviewed at ${r.spec_version}` : "Reviewed", clears: "", why: matched };
+  }
+  if (s.status === "not_required") {
+    return { tone: "ok", say: "Not required", clears: "", why: matched };
+  }
+  return { tone: "warn", say: "Needed, and not done yet", clears: "an independent reviewer has reviewed this version.", why: matched };
+}
+
 function RuleRow({ r }: { r: SpecRuleCheck }) {
   const tone: Tone = r.status === "passing" ? "ok" : r.status === "failing" ? "bad" : "unknown";
   const word = { passing: "Passing", failing: "Failing", stale: "Out of date", unchecked: "No check" }[r.status];
@@ -151,6 +211,7 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
   const [reason, setReason] = React.useState("");
   const [revOpen, setRevOpen] = React.useState(false);
   const [commit, setCommit] = React.useState(defaultCommit);
+  const [otherCommit, setOtherCommit] = React.useState(!defaultCommit);
   const [err, setErr] = React.useState("");
 
   const ap = approvalSay(ev.approval), cu = currencySay(ev.currency);
@@ -162,16 +223,14 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
 
   const button = (t: SpecTodo) => {
     if (!canEdit) return none;
-    if (t.key === "still_correct" && canReview) {
-      return <Button size="sm" onClick={() => setRevOpen(true)} data-testid="todo-button">Review the change</Button>;
-    }
-    if (t.key === "settle_match") {
-      return <Button size="sm" onClick={() => document.getElementById("se-match")?.scrollIntoView?.({ block: "start" })} data-testid="todo-button">See the differences</Button>;
-    }
-    if (t.key === "fix_labels") {
-      return <Button size="sm" onClick={() => document.getElementById("se-labels")?.scrollIntoView?.({ block: "start" })} data-testid="todo-button">See the labels</Button>;
-    }
-    return null; // no route behind it yet: the action reads as text
+    const section = TODO_SECTION[t.key];
+    if (!section) return null;
+    return (
+      <Button size="sm" data-testid="todo-button" onClick={() => {
+        if (t.key === "still_correct" && canReview) setRevOpen(true);
+        document.getElementById(section)?.scrollIntoView?.({ block: "start" });
+      }}>{TODO_BUTTON[t.key] ?? "See it"}</Button>
+    );
   };
 
   const add = (box: string, kind: "link" | "ex", why = "") => {
@@ -256,7 +315,7 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
               <div className="min-w-0 flex-1">
                 <p className="font-medium">{t.action}{t.blocking && <span className="ml-2 rounded border px-1 text-[10.5px]">Blocking</span>}</p>
                 <p className="text-small text-muted">{t.why}</p>
-                <span className="mt-1 inline-block rounded border border-line-2 px-1.5 py-0.5 text-[10.5px] text-muted" data-testid="who-tag">
+                <span className={`mt-1 inline-block rounded px-1.5 py-0.5 text-[10.5px] ${t.who === "agent" ? "border border-accent text-accent" : "border border-solid border-line-3 text-fg-2"}`} data-testid="who-tag" data-who={t.who}>
                   {t.who === "agent" ? "Agent can do this" : "Needs a person"}
                 </span>
               </div>
@@ -269,9 +328,9 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
       <section className="py-4" data-testid="enforced-key">
         <h2 className="mb-2 text-lead font-medium">What is enforced</h2>
         <dl className="grid grid-cols-[110px_minmax(0,1fr)] gap-y-1 text-small">
-          <dt><Tag level="enforce" /></dt><dd>A rule check at enforce: a sign-off that breaks it is refused.</dd>
-          <dt><Tag level="observe" /></dt><dd>A rule check at observe: breaking it is recorded, but nothing is refused.</dd>
-          <dt><Tag level="report" /></dt><dd>Approval, up to date, matches the system, security labels and the other rule checks. They show problems and never refuse anything.</dd>
+          <dt><Tag level="enforce" /></dt><dd data-testid="key-enforce">{keyNames(ev.rules.rules, "enforce")}</dd>
+          <dt><Tag level="observe" /></dt><dd data-testid="key-observe">{keyNames(ev.rules.rules, "observe")}</dd>
+          <dt><Tag level="report" /></dt><dd>Approval, up to date, matches the system, security labels, security review and the other rule checks. They show problems and never refuse anything.</dd>
         </dl>
       </section>
 
@@ -297,15 +356,23 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
         {revOpen && (
           <div className="space-y-2 rounded-[10px] border border-line-2 p-3" data-testid="review-panel">
             <p className="text-small">This records that the design is right as it stands, at this commit. It makes no new version and leaves the text as it is.</p>
-            <label className="block text-small">Commit
-              <input value={commit} onChange={(e) => setCommit(e.target.value)} data-testid="review-commit" className="ml-2 rounded border border-control bg-surface-2 p-1 font-mono text-small" />
-            </label>
-            <div className="flex gap-2">
+            {commit && !otherCommit ? (
+              <p className="text-small"><span className="font-mono" data-testid="review-commit-text">{commit}</span> <span className="text-muted">the newest known commit</span></p>
+            ) : (
+              <>
+                {!defaultCommit && <p className="text-small text-muted" data-testid="review-commit-unknown">The newest commit is unknown. Name the commit this design is still correct at.</p>}
+                <label className="block text-small">Commit
+                  <input value={commit} onChange={(e) => setCommit(e.target.value)} data-testid="review-commit" className="ml-2 rounded border border-control bg-surface-2 p-1 font-mono text-small" />
+                </label>
+              </>
+            )}
+            <div className="flex flex-wrap gap-2">
               <Button size="sm" disabled={!commit.trim() || reviewing} data-testid="review-record"
                 onClick={async () => { try { await onReview!(commit.trim()); setRevOpen(false); } catch (e) { setErr(e instanceof Error ? e.message : "Could not record the review"); } }}>
                 Record: still correct
               </Button>
               <Button size="sm" variant="ghost" onClick={() => setRevOpen(false)}>Cancel</Button>
+              {commit && !otherCommit && <Button size="sm" variant="ghost" data-testid="review-other-commit" onClick={() => setOtherCommit(true)}>Use another commit</Button>}
             </div>
           </div>
         )}
@@ -316,7 +383,7 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
         {m.status !== "measured" ? (
           <>
             <State tone="unknown" say={m.status === "no_map" ? "No Stack map to compare with" : m.status === "map_stale" ? "The Stack map is behind the code" : "Not compared: a diagram line can't be read"} testid="match-state" />
-            {m.status !== "incomplete" && <Clears text="the Stack map exists and is up to date." />}
+            <Clears text={m.status === "incomplete" ? "the unreadable line is fixed." : "the Stack map exists and is up to date."} />
             {m.reason && <p className="text-small text-muted">{m.reason}</p>}
           </>
         ) : (() => {
@@ -344,7 +411,10 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
       <Check id="labels" title="Security labels" level="report">
         <p className="text-small text-muted">Measured over all live specs together.</p>
         {lab.status !== "measured" ? (
-          <State tone="unknown" say="Not counted: a diagram line can't be read" testid="labels-state" />
+          <>
+            <State tone="unknown" say="Not counted: a diagram line can't be read" testid="labels-state" />
+            <Clears text="the unreadable line is fixed." />
+          </>
         ) : (() => {
           const c = lab.counts;
           const bad = c.crossings_contradicted, missing = c.crossings_unlabelled + (c.stores - c.stores_labelled);
@@ -352,24 +422,37 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
             <>
               <State tone={bad ? "bad" : missing ? "warn" : "ok"} testid="labels-state"
                 say={bad || missing ? `${bad} label${bad === 1 ? " disagrees" : "s disagree"} with the system, ${missing} missing` : "Every crossing and data store is labelled"} />
+              {(bad || missing) ? <Clears text="every crossing has a sign-in and an encryption label that agrees with the system, and every data store says what it holds." /> : null}
               <p className="text-small text-muted" data-testid="labels-counts">{c.crossings_labelled} of {c.crossings} crossings labelled · {c.stores_labelled} of {c.stores} data stores labelled</p>
               <Gaps title="Disagree with the system" note="Labelled as encrypted, but the Stack map records plain HTTP." items={lab.crossings.filter((x) => x.contradicted).map((x) => x.connection)} />
-              <Gaps title="Crossings without a label" note="Add auth and transit." items={lab.crossings.filter((x) => !x.labelled).map((x) => x.connection)} />
+              <Gaps title="Crossings without a label" note="Add the missing sign-in or encryption label." items={lab.crossings.filter((x) => !x.labelled).map((x) => `${x.connection}: ${missingLabel(x)}`)} />
               <Gaps title="Data stores that don't say what they hold" note="Add a data label." items={lab.stores.filter((x) => !x.labelled).map((x) => x.box)} />
             </>
           );
         })()}
       </Check>
 
-      <Check id="rules" title="Rules" level="report">
+      <Check id="rules" title="Rules" note="Each rule shows its own level">
         {ev.rules.rules.length === 0 ? <p className="text-small text-muted" data-testid="rules-none">This spec has no rules with a check.</p> : (
           <>
             <State tone={ev.rules.counts.failing ? "bad" : ev.rules.counts.stale || ev.rules.counts.unchecked ? "unknown" : "ok"} testid="rules-state"
               say={ev.rules.counts.passing === ev.rules.counts.rules ? `All ${ev.rules.counts.rules} rules pass` : `${ev.rules.counts.passing} of ${ev.rules.counts.rules} rules pass`} />
+            {(ev.rules.counts.failing || ev.rules.counts.stale || ev.rules.counts.unchecked) ? <Clears text="every failing rule is set to enforce, every scan is up to date, and every rule that needs a check has one." /> : null}
             <ul className="space-y-1.5 text-small" data-testid="rules-list">{ev.rules.rules.map((r, i) => <RuleRow key={i} r={r} />)}</ul>
           </>
         )}
       </Check>
+
+      {(() => {
+        const sr = securitySay(ev.security_review);
+        return (
+          <Check id="review" title="Security review" level="report">
+            <State tone={sr.tone} say={sr.say} testid="security-review-state" />
+            {sr.clears && <Clears text={sr.clears} />}
+            {sr.why && <p className="text-small text-muted" data-testid="security-review-why">{sr.why}</p>}
+          </Check>
+        );
+      })()}
 
       {pending.length > 0 && (
         <div role="status" className="sticky bottom-0 mt-3 space-y-2 rounded-[10px] border border-line-2 bg-surface-2 p-3" data-testid="pending-bar">
@@ -414,7 +497,7 @@ export function SpecEvidence({ projectId, slug, title, body, specVersion, canWri
   if (!q.data) return <p className="text-muted" data-testid="evidence-loading">Loading the evidence…</p>;
   return (
     <SpecEvidenceView
-      ev={q.data} canEdit={canWrite} stackIds={ids.data?.ids ?? []} defaultCommit={q.data.approval.commit}
+      ev={q.data} canEdit={canWrite} stackIds={ids.data?.ids ?? []} defaultCommit={q.data.project_head_sha ?? ""}
       reviewing={review.isPending}
       onReview={async (c) => { await review.mutateAsync(c); }}
       onSave={async (pending) => {

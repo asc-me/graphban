@@ -3070,14 +3070,29 @@ export interface SpecDesignEvidence {
   match: SpecMatch;
   labels: {
     status: "measured" | "incomplete";
-    crossings: { connection: string; labelled: boolean; contradicted: boolean; transit: string | null }[];
+    crossings: { connection: string; labelled: boolean; contradicted: boolean; auth?: string | null; transit: string | null }[];
     stores: { box: string; classes: string[]; labelled: boolean }[];
     counts: Record<string, number>;
   };
   rules: { rules: SpecRuleCheck[]; counts: Record<string, number> };
+  security_review?: SpecEvidenceSecurity;
+  project_head_sha?: string;
   todo: SpecTodo[];
   todo_count: number;
   blocking: boolean;
+}
+
+/** Security review as the Evidence tab shows it (GRPH-3464). */
+export interface SpecEvidenceSecurity {
+  status: "needed" | "reviewed" | "turned_off" | "not_required";
+  required: boolean;
+  needed: boolean;
+  matched: string[];
+  reason: string;
+  set_by: string | null;
+  set_at: string | null;
+  source: string;
+  review: SpecSecurityReview;
 }
 
 export interface SpecDesignSummary {
