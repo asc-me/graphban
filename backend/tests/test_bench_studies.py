@@ -82,3 +82,30 @@ def test_replaced_study_stays_readable(client, env):
     assert r.status_code == 200 and r.json()["replaced_by_run_id"] == run
     got = client.get(f"/api/bench/studies/{sid}?project_id={env['proj']}", headers=env["auth"])
     assert got.json()["replaced_by_run_id"] == run
+
+
+def _call(client, env, args):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "bench", "arguments": {"project_id": env["proj"], **args}}}
+    return client.post("/api/mcp", json=body, headers=env["h"]).json()["result"]
+
+
+def test_bench_tool_adds_and_reads_a_study_like_rest(client, env):
+    added = _call(client, env, {"action": "add_study", "body": STUDY})
+    assert not added.get("isError"), added
+    sid = added["structuredContent"]["id"]
+    rest = client.get(f"/api/bench/studies/{sid}?project_id={env['proj']}", headers=env["auth"])
+    assert _call(client, env, {"action": "get_study", "body": {"id": sid}})[
+        "structuredContent"] == rest.json()
+    lst = _call(client, env, {"action": "list_studies", "body": {}})["structuredContent"]
+    assert [s["id"] for s in lst["studies"]] == [sid]
+    missing = _call(client, env, {"action": "get_study", "body": {"id": "nope"}})
+    assert missing.get("isError")
+
+
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "ftp://x.example/s", "example.com"])
+def test_non_http_link_is_refused_over_rest_and_tool(client, env, url):
+    r = _add(client, env, url=url)
+    assert r.status_code == 422 and "http" in r.json()["detail"]
+    got = _call(client, env, {"action": "add_study", "body": {**STUDY, "url": url}})
+    assert got.get("isError")
