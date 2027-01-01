@@ -538,24 +538,26 @@ export const STATUS_STATE: Record<string, TicketStatusState | typeof PLAIN_BLOCK
   blocked: PLAIN_BLOCKED,
 };
 
-/** The state each question state gives a blocked ticket. */
+/** The state each question state gives a ticket that is not done. */
 export const QUESTION_STATE: Record<string, TicketStatusState> = {
   response_needed: "blocked_needs_you",
   checking: "blocked_unstick",
 };
 
 /**
- * The status of a ticket. A blocked ticket reads from `question_state`, the server's one
- * definition of who a wait is on: `response_needed` needs you, `checking` is being handled,
- * and anything else is plainly blocked. `blocked` is true for any recorded blocker, so on its
- * own it never tells a person to act. A status or question state the page does not know is
- * plainly blocked too: never "working", never "needs you".
+ * The status of a ticket. `question_state` is the server's one definition of who a wait is on,
+ * and it is read at every status but done, blocked or not: `response_needed` needs you and
+ * `checking` is being handled. A blocked ticket with no question state is plainly blocked:
+ * `blocked` is true for any recorded blocker, so on its own it never tells a person to act.
+ * A status or question state the page does not know is plainly blocked too: never "working",
+ * never "needs you".
  */
 export function ticketStatusState(t: RoomTicket): TicketStatusState | typeof PLAIN_BLOCKED {
   const byStatus = Object.hasOwn(STATUS_STATE, t.status) ? STATUS_STATE[t.status] : undefined;
   const q = t.questionState as string | null;
   if (byStatus === undefined || (q !== null && !Object.hasOwn(QUESTION_STATE, q))) return PLAIN_BLOCKED;
-  if (t.blocked || t.status === "blocked") return q ? QUESTION_STATE[q]! : PLAIN_BLOCKED;
+  if (q && t.status !== "done") return QUESTION_STATE[q]!;
+  if (t.blocked || t.status === "blocked") return PLAIN_BLOCKED;
   if (t.escalated) return "escalated";
   return byStatus;
 }
