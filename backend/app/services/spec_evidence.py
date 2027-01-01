@@ -527,7 +527,8 @@ def labels(db: Session, project_id: str) -> dict:
     labelled (GRPH-3461). A crossing is labelled when it has both `auth` and `transit`
     (`none` is an answer). `transit=tls` on a connection the Stack map records as plain
     HTTP is contradicted; with no protocol in the map there is nothing to compare.
-    Reports only."""
+    `unprotected` and `local` count labelled crossings whose `transit` is `none` or
+    `local` (GRPH-3547); `auth=none` adds to neither. Reports only."""
     diagrams, unreadable = _architecture_diagrams(db, project_id)
     state, nodes, edges = _app_map(db, project_id)
     crossings, stores = [], []
@@ -537,15 +538,21 @@ def labels(db: Session, project_id: str) -> dict:
                 continue
             lab = d.links.get((c.source, c.target)) or d.links.get((c.target, c.source)) or {}
             labelled = "auth" in lab and "transit" in lab
+            transit = lab.get("transit")
+            # GRPH-3547: `none` and `local` still count as labelled; they are named apart
+            # so a declared-unprotected or on-machine crossing is not read as protection.
+            unprotected = labelled and transit == "none"
+            local = labelled and transit == "local"
             contradicted = False
-            if lab.get("transit") == "tls" and state == MEASURED:
+            if transit == "tls" and state == MEASURED:
                 a = resolve_stack_id(d.stack_links.get(c.source, ""), nodes) if c.source in d.stack_links else None
                 b = resolve_stack_id(d.stack_links.get(c.target, ""), nodes) if c.target in d.stack_links else None
                 e = edges.get(frozenset((a, b))) if a and b else None
                 proto = (e or {}).get("protocol", "").strip().lower()
                 contradicted = proto in _PLAIN
             crossings.append({"connection": f"{slug}:{c.source} > {c.target}",
-                              "labelled": labelled, "contradicted": contradicted})
+                              "labelled": labelled, "contradicted": contradicted,
+                              "transit": transit, "unprotected": unprotected, "local": local})
         for bid in d.boxes:
             is_store = bid in d.data or bid in d.db_boxes
             if not is_store and bid in d.stack_links:
@@ -562,7 +569,42 @@ def labels(db: Session, project_id: str) -> dict:
             "crossings_labelled": sum(c["labelled"] for c in crossings),
             "crossings_unlabelled": sum(not c["labelled"] for c in crossings),
             "crossings_contradicted": sum(c["contradicted"] for c in crossings),
+            "labelled": sum(c["labelled"] for c in crossings),
+            "unprotected": sum(c["unprotected"] for c in crossings),
+            "local": sum(c["local"] for c in crossings),
             "stores": len(stores),
             "stores_labelled": sum(s["labelled"] for s in stores),
         },
     }
+
+
+# GRPH-3547: the counts-only `labels` result the box sends in `health.design`.
+NO_DESIGN = "no_design"
+LABELS_SENT_COUNTS = (
+    "labelled", "unprotected", "local", "contradicted",
+    "crossings", "unlabelled", "stores", "stores_labelled",
+)
+
+
+def labels_sent(db: Session, project_id: str) -> dict:
+    """Counts-only labels result for `health.design` (GRPH-3547). No connection, box or
+    spec name is copied. `no_design` and `incomplete` carry status and no counts."""
+    diagrams, unreadable = _architecture_diagrams(db, project_id)
+    if not diagrams:
+        return {"status": NO_DESIGN}
+    if unreadable:
+        return {"status": INCOMPLETE}
+    got = labels(db, project_id)
+    counts = got["counts"]
+    out = {"status": MEASURED}
+    out.update({
+        "labelled": counts["labelled"],
+        "unprotected": counts["unprotected"],
+        "local": counts["local"],
+        "contradicted": counts["crossings_contradicted"],
+        "crossings": counts["crossings"],
+        "unlabelled": counts["crossings_unlabelled"],
+        "stores": counts["stores"],
+        "stores_labelled": counts["stores_labelled"],
+    })
+    return out
