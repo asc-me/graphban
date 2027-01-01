@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
@@ -59,8 +59,34 @@ async function show(status = "draft") {
   await screen.findByTestId("prd-view");
 }
 
+async function showBrowser() {
+  mocks.prd.mockResolvedValue({
+    id: "GRPH-P1", title: "A PRD", status: "draft", version: "v1.1", linked: [], updated_at: "", created_at: "",
+    project_id: "core", body: "## S1\n\nBuild it.",
+  });
+  mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
+  window.history.replaceState({ idx: 0 }, "", "/elsewhere");
+  window.history.pushState({ idx: 1 }, "", "/prds/GRPH-P1");
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(qc);
+  render(
+    <QueryClientProvider client={qc}>
+      <BrowserRouter>
+        <ProjectProvider>
+          <Routes>
+            <Route path="/prds/:id" element={<><PrdView /><Link to="/elsewhere">away</Link></>} />
+            <Route path="/elsewhere" element={<div>elsewhere page</div>} />
+          </Routes>
+        </ProjectProvider>
+      </BrowserRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByTestId("prd-view");
+}
+
 afterEach(async () => {
   cleanup();
+  window.history.replaceState(null, "", "/");
   for (const qc of clients.splice(0)) {
     await qc.cancelQueries();
     qc.clear();
@@ -123,6 +149,35 @@ describe("leaving", () => {
     await userEvent.click(screen.getByText("away"));
     expect(await screen.findByText("elsewhere page")).toBeInTheDocument();
     expect(screen.queryByTestId("leave-dialog")).toBeNull();
+  });
+
+  it("asks first on Back with unsaved text, Stay keeps it, Leave goes back", async () => {
+    await showBrowser();
+    await type("typed but unsaved");
+    window.history.back();
+    expect(await screen.findByTestId("leave-dialog")).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/prds/GRPH-P1");
+    expect((screen.getByTestId("prd-source") as HTMLTextAreaElement).value).toBe("typed but unsaved");
+    await userEvent.click(screen.getByTestId("leave-stay"));
+    expect(screen.queryByTestId("leave-dialog")).toBeNull();
+    expect((screen.getByTestId("prd-source") as HTMLTextAreaElement).value).toBe("typed but unsaved");
+    window.history.back();
+    await userEvent.click(await screen.findByTestId("leave-confirm"));
+    await waitFor(() => expect(window.location.pathname).toBe("/elsewhere"));
+    expect(await screen.findByText("elsewhere page")).toBeInTheDocument();
+  });
+
+  it("asks on Back after a Read switch, and Leave still leaves the page", async () => {
+    await showBrowser();
+    await type("typed but unsaved");
+    await userEvent.click(screen.getByTestId("prd-view-read"));
+    expect(screen.getByTestId("prd-read-unsaved")).toHaveTextContent("Not saved yet");
+    window.history.back();
+    expect(await screen.findByTestId("leave-dialog")).toBeInTheDocument();
+    expect(screen.getByTestId("prd-read")).toHaveTextContent("typed but unsaved");
+    await userEvent.click(screen.getByTestId("leave-confirm"));
+    await waitFor(() => expect(window.location.pathname).toBe("/elsewhere"));
+    expect(await screen.findByText("elsewhere page")).toBeInTheDocument();
   });
 
   it("asks the browser before the tab closes, only with unsaved text", async () => {

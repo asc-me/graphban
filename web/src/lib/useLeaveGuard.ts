@@ -1,20 +1,71 @@
 import * as React from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
+/** Marks the extra history entry that sits on this page while text is unsaved. */
+const SENTINEL = "gbLeaveGuard";
+
+function historyRecord(): Record<string, unknown> {
+  const s = window.history.state;
+  return s && typeof s === "object" ? { ...(s as Record<string, unknown>) } : {};
+}
+
+function hasSentinel() {
+  const s = window.history.state;
+  return !!(s && typeof s === "object" && (s as Record<string, unknown>)[SENTINEL]);
+}
+
+/** Push a same-URL entry so Back pops it and the router never leaves this page.
+ *  React Router reads `idx` from `history.state`, so the sentinel keeps that field. */
+function pushSentinel() {
+  if (hasSentinel()) return;
+  window.history.pushState({ ...historyRecord(), [SENTINEL]: true }, "", window.location.href);
+}
+
+function pageHref() {
+  return window.location.pathname + window.location.search + window.location.hash;
+}
+
 /** Ask before the person leaves a page with text they have not saved (GRPH-3681).
  *
  *  `App.tsx` uses `BrowserRouter`, which is not a data router, so React Router's
  *  `useBlocker` throws there. This guard does the same job by hand:
+ *  - while there is unsaved text, a sentinel history entry sits on the current URL, so
+ *    Back pops that entry and `BrowserRouter` never accepts a different location;
  *  - a click on a link inside the app is stopped and held as `pending`;
- *  - Back (`popstate`) is undone and held as `pending`;
  *  - closing the tab and a reload get the browser's own question (`beforeunload`).
  *  Nothing is written to browser storage. `stay` drops the question; `leave` goes on. */
 export function useLeaveGuard(active: boolean) {
   const navigate = useNavigate();
-  const { pathname } = useLocation();
+  const location = useLocation();
+  const href = location.pathname + location.search + location.hash;
+  const pathname = location.pathname;
   const [pending, setPending] = React.useState<null | { kind: "link"; to: string } | { kind: "back" }>(null);
   const bypass = React.useRef(false);
-  const undoing = React.useRef(false);
+  const activeRef = React.useRef(active);
+  activeRef.current = active;
+  const hrefRef = React.useRef(href);
+  hrefRef.current = href;
+  const pathRef = React.useRef(pathname);
+  pathRef.current = pathname;
+
+  // Keep the sentinel on top while the page is dirty. A Read/Edit `replace` overwrites
+  // the current entry, so this re-pushes when `href` changes.
+  React.useEffect(() => {
+    if (!active) return;
+    pushSentinel();
+  }, [active, href]);
+
+  // After a save the extra entry would make the first Back a no-op. Drop it.
+  React.useEffect(() => {
+    if (active || !hasSentinel()) return;
+    bypass.current = true;
+    const clear = () => {
+      window.removeEventListener("popstate", clear);
+      bypass.current = false;
+    };
+    window.addEventListener("popstate", clear);
+    window.history.back();
+  }, [active]);
 
   React.useEffect(() => {
     if (!active) return;
@@ -37,14 +88,14 @@ export function useLeaveGuard(active: boolean) {
       setPending({ kind: "link", to: url.pathname + url.search + url.hash });
     };
     const onPopState = () => {
-      if (bypass.current) return;
-      if (undoing.current) {
-        undoing.current = false;
-        return;
+      if (bypass.current || !activeRef.current) return;
+      // Back popped the sentinel (same URL) or, if it was missing, left the page.
+      // Put the sentinel back so Stay keeps the person here, then ask.
+      if (pageHref() !== hrefRef.current) {
+        window.history.pushState({ ...historyRecord(), [SENTINEL]: true }, "", hrefRef.current);
+      } else {
+        pushSentinel();
       }
-      // Put the address back where it was, then ask.
-      undoing.current = true;
-      window.history.go(1);
       setPending({ kind: "back" });
     };
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -63,10 +114,35 @@ export function useLeaveGuard(active: boolean) {
     setPending(null);
     if (!p) return;
     bypass.current = true;
-    if (p.kind === "link") navigate(p.to);
-    else window.history.go(-1);
-    // The guard stays off for this navigation only.
-    setTimeout(() => { bypass.current = false; }, 0);
+    if (p.kind === "link") {
+      const dest = p.to;
+      const go = () => {
+        window.removeEventListener("popstate", go);
+        navigate(dest);
+        bypass.current = false;
+      };
+      if (hasSentinel()) {
+        window.addEventListener("popstate", go);
+        window.history.back();
+      } else {
+        navigate(dest);
+        bypass.current = false;
+      }
+      return;
+    }
+    // Confirmed Back: skip the sentinel and any leftover same-path entries, and keep
+    // the guard off until the address has actually left this page.
+    const here = pathRef.current;
+    const onPop = () => {
+      if (window.location.pathname === here) {
+        window.history.back();
+        return;
+      }
+      window.removeEventListener("popstate", onPop);
+      bypass.current = false;
+    };
+    window.addEventListener("popstate", onPop);
+    window.history.back();
   }, [pending, navigate]);
 
   return { pending, stay, leave };

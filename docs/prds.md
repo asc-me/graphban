@@ -47,8 +47,9 @@ is the editor below. Read shows the rendered text in one column.
   with a **Save** button. Leaving with it asks first: a link inside the app or Back opens
   a "Stay" / "Leave without saving" dialog; closing or reloading gets the browser's own
   question. `BrowserRouter` is not a data router, so `useBlocker` is not used: the guard
-  is `lib/useLeaveGuard.ts`. If the PRD changes on the server meanwhile, the text is kept
-  and the page says so.
+  is `lib/useLeaveGuard.ts`. While text is unsaved it keeps a history entry on the same
+  address, so Back asks without leaving the page. If the PRD changes on the server
+  meanwhile, the text is kept and the page says so.
 - **A newer draft:** an edited approved PRD is a draft row. Read says "You are reading a
   draft of the next version. Version N is the approved one." with a link to that
   version's text (from the versions the page loads) and a way back.
