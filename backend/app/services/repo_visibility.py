@@ -5,6 +5,7 @@ Anything else — private, 404, an error, a non-GitHub host, a reply that does n
 known public. The answer is recorded on the project and read again once `RECHECK_AFTER` has
 passed, so a repository that turns private stops showing pull request links.
 """
+# area: core
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
