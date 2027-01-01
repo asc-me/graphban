@@ -558,6 +558,61 @@ def test_global_key_get_context_still_has_gitops(client):
     assert "control" not in g
 
 
+# ---- GRPH-3557: contribution setting beside the gitops fields at get_context -------------
+
+
+def test_get_context_reports_the_contribution_method_target_and_branch(client, auth):
+    """Acceptance: get_context returns method, target repository and target branch.
+
+    Sabotage: drop `"contribution"` from tool_get_context -> KeyError; remove the repo
+    fallback and `repo_url` None answers `own` even after the setting exists.
+    """
+    key = _mcp_key(client, auth)
+    ctx = _ctx(client, key)
+    assert ctx["contribution"]["method"] == "own"
+    assert ctx["contribution"]["target_state"] == "unknown"
+
+    r = client.patch("/api/projects/core", json={"repo_url": "github.com/acme/app"},
+                     headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": "https://github.com/Acme/App.git",
+        "method": "fork",
+        "target_repo": "github.com/upstream/project",
+        "target_branch": "trunk",
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+
+    ctx = _ctx(client, key)
+    c = ctx["contribution"]
+    assert c["method"] == "fork"
+    assert c["target_repo"] == "github.com/upstream/project"
+    assert c["target_branch"] == "trunk"
+
+
+def test_get_context_reports_an_unreadable_target_as_unreadable(client, auth):
+    """Acceptance: an unreadable target is reported as unreadable, not as readable."""
+    key = _mcp_key(client, auth)
+    r = client.patch("/api/projects/core", json={"repo_url": "github.com/acme/app"},
+                     headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": "github.com/acme/app",
+        "method": "fork",
+        "target_repo": "github.com/upstream/project",
+        "target_branch": "trunk",
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.post("/api/projects/core/contributions/target-report", json={
+        "repo": "github.com/acme/app",
+        "target_repo": "github.com/upstream/project",
+        "readable": False,
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+
+    assert _ctx(client, key)["contribution"]["target_state"] == "unreadable"
+
+
 # ---- org GET is resolve_org; roster includes unreadable ----------------------------------
 
 

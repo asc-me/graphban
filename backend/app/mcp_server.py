@@ -52,6 +52,7 @@ from app.security.deps import get_mcp_key
 from app.services import alerts as alerts_svc
 from app.services import clustering as cluster_svc
 from app.services import code_graph as code_svc
+from app.services import contributions as contributions_svc
 from app.services import design_sets as design_sets_svc
 from app.services import documents as documents_svc
 from app.services import citations as citations_svc
@@ -4199,6 +4200,15 @@ def tool_get_context(call: ToolCall) -> Any:
     db, key, readable, pid = call.db, call.key, call.readable, call.pid
     proj = db.get(Project, pid) if pid else None
     view = gitops.resolve(db, pid)
+    project_repo = None
+    if proj is not None:
+        project_repo = proj.repo_url or next(iter(proj.repos or []), None)
+        if not project_repo:
+            # A legacy project with no repository recorded but one stored setting: report it
+            # rather than pretending it has no contribution (GRPH-3557).
+            stored = contributions_svc.list_for_project(db, pid)
+            if len(stored) == 1:
+                project_repo = stored[0]["repo"]
     return {
         "project_id": pid,
         "project_name": proj.name if proj else None,
@@ -4249,6 +4259,11 @@ def tool_get_context(call: ToolCall) -> Any:
         # First-run signal (AL-133): an empty project → call setup_project for a bootstrap.
         "empty": setup_svc.is_empty(db, pid) if pid else False,
         "gitops": gitops.for_agent(view),
+        # GRPH-3557, P170. The repository's contribution method beside the gitops process.
+        # Reply-only, like `release_channel`: the manifest is at its token ceiling and every
+        # key pays for a declared property. A project with no repository reads as `own`; an
+        # unreported or unreadable target carries `target_state`, never readable by default.
+        "contribution": contributions_svc.for_agent(db, pid, project_repo),
         # GRPH-1681. Null = the line has not been created, NOT "no bugs".
         "maintenance_line": lines_svc.context_field(db, pid),
         # GRPH-P104 S3. Unread PRD-link requests and thread messages for this project's
