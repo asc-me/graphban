@@ -5,7 +5,7 @@ import { MemoryRouter, useNavigate } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
-import { actionsFor } from "@/features/triage/actions";
+import { actionsFor, stateWord } from "@/features/triage/actions";
 import { TriageDetail } from "@/features/triage/TriageDetail";
 import { TriageView } from "@/features/triage/TriageView";
 import type { Project, TriageAnsweredRow, TriageFeed, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow } from "@/lib/types";
@@ -1543,7 +1543,7 @@ describe("Triage: the approved design's list (GRPH-3344)", () => {
     renderTriage();
     const headers = await screen.findAllByTestId("needs-you-group");
     expect(headers.map((h) => h.textContent)).toEqual([
-      "Holding up other work", "Everything else for you",
+      "Holding up other work · 1", "Everything else for you · 1",
     ]);
     const row = queueOptions()[0];
     expect(row).toHaveTextContent("You choose an answer");
@@ -1684,7 +1684,7 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     expect(ctx).not.toHaveTextContent("in anthropic");
     expect(ctx.querySelector("[data-face-vendor]")).toHaveAttribute("data-face-vendor", "anthropic");
     expect(ctx).toHaveTextContent("mac-1");
-    expect(ctx).toHaveTextContent("Not recorded"); // no affects recorded
+    expect(ctx).not.toHaveTextContent("Affects"); // no links: the field is left out
     expect(within(ctx).getByTestId("agent-face")).toBeInTheDocument();
   });
 
@@ -1984,5 +1984,22 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
     expect(screen.getAllByRole("button", { name: /Accept/ })).toHaveLength(1);
     expect(screen.getByRole("button", { name: /Accept recommendation/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Accept the asking agent's answer/ })).toBeNull();
+  });
+});
+
+describe("Triage state words (GRPH-3640)", () => {
+  const plain = { ...blocker, decision: undefined } as TriageFeedRow;
+  it("a step only the person can take is Your step in Needs you, Blocked elsewhere", () => {
+    expect(stateWord(plain, "needs_you")).toBe("Your step");
+    expect(stateWord(plain, "waiting")).toBe("Blocked");
+    expect(stateWord(plain, "all")).toBe("Blocked");
+    expect(stateWord(plain)).toBe("Blocked");
+  });
+  it("feature requests, enhancements and feedback never say Your step", () => {
+    for (const kind of ["feature", "enhancement", "feedback"] as const) {
+      const w = stateWord({ kind } as unknown as TriageFeedRow, "needs_you");
+      expect(w).not.toBe("Your step");
+      expect(w.length).toBeGreaterThan(0);
+    }
   });
 });

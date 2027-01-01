@@ -1,4 +1,3 @@
-import { QUESTION_LABEL } from "@/features/tracker/QuestionStateBadge";
 import { useQueryClient } from "@tanstack/react-query";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Info } from "lucide-react";
@@ -102,7 +101,7 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
   const mode = q.data.mode ?? (on ? "on" : "off");
   const std = !!q.data.standards;
   return (
-    <span className="flex items-center gap-2" data-testid="arbiter-switch">
+    <span className="flex flex-wrap items-center gap-2" data-testid="arbiter-switch">
       {/* GRPH-3424: the same three-way setting as the Arbiter page. */}
       <span role="group" aria-label="Arbiter recommends answers to questions handed to a person"
         title="While on, an agent recommends an answer to each question handed to a person. The person still decides."
@@ -111,7 +110,7 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
         {(["follow", "on", "off"] as const).map((m) => (
           <button key={m} type="button" aria-pressed={mode === m} disabled={set.isPending}
             onClick={() => set.mutate(m)}
-            className={`h-7 rounded-[6px] border px-2 text-[12px] ${mode === m ? "border-fg bg-surface-3" : "border-control bg-surface-2"} text-fg-2 hover:text-fg disabled:opacity-60`}>
+            className={`min-h-7 rounded-[6px] border px-2 py-0.5 text-[12px] ${mode === m ? "border-fg bg-surface-3" : "border-control bg-surface-2"} text-fg-2 hover:text-fg disabled:opacity-60`}>
             {m === "follow" ? "Follow server" : m === "on" ? "On" : "Off"}
           </button>
         ))}
@@ -126,7 +125,7 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
         data-testid="arbiter-standards-switch"
         disabled={setStd.isPending}
         onClick={() => setStd.mutate(!std)}
-        className="h-7 rounded-[6px] border border-control bg-surface-2 px-2 text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
+        className="min-h-7 rounded-[6px] border border-control bg-surface-2 px-2 py-0.5 text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
       >
         Look up industry standards: <strong>{std ? "on" : "off"}</strong>
       </button>
@@ -145,11 +144,13 @@ function tagOf(r: TriageFeedRow): { word: string; text: string; edge: string } {
   return { word: kindWord(r), text: kindText(r), edge: r.kind === "blocker" && r.nobody_alerted ? "bg-st-blocked" : "" };
 }
 
+/** The last line of a row, facts said once: what the row is, then its own particulars. */
 function metaOf(r: TriageFeedRow): ReactNode {
-  if (r.kind === "blocker" && r.blocks)
-    return `blocks ${r.blocks.id}${r.blocks_more ? ` +${r.blocks_more}` : ""} · ${r.owner ?? "unclaimed"}`;
-  if (r.kind === "blocker")
-    return `${r.owner ?? "unclaimed"} · ${r.question_state ? QUESTION_LABEL[r.question_state] : r.decision ? "needs a decision" : r.waiting_on ? `waiting on ${r.waiting_on.id}` : "blocked"}`;
+  if (r.kind === "blocker") {
+    const state = r.question_state ? null : r.decision ? "needs a decision" : r.waiting_on ? `waiting on ${r.waiting_on.id}` : null;
+    const claim = r.agent?.model ? null : (r.owner ?? "unclaimed");
+    return [r.blocks ? `blocks ${r.blocks.id}${r.blocks_more ? ` +${r.blocks_more}` : ""}` : null, claim, state].filter(Boolean).join(" · ");
+  }
   if (r.kind === "collision") return `${r.members.length} items · ${r.risk}`;
   if (r.kind === "answered") {
     const copy = answeredMetaCopy(r.by, r.answered_by);
@@ -701,12 +702,13 @@ export function TriageView() {
                 // page names each group at its first row.
                 const header = tab === "needs_you" && (i === 0 || shown[i - 1].group !== r.group)
                   ? NEEDS_YOU_GROUP_LABEL[r.group ?? "other"] : null;
+                const groupCount = header ? shown.filter((x) => x.group === r.group).length : 0;
                 return (
                   <Fragment key={r.id}>
                     {header && (
                       <div role="presentation" data-testid="needs-you-group"
                         className="px-3 pb-1 pt-2 font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
-                        {header}
+                        {header} · {groupCount}
                       </div>
                     )}
                     <div
@@ -721,25 +723,30 @@ export function TriageView() {
                         <span className={`min-w-0 flex-1 text-body leading-snug ${on ? "text-fg" : "text-fg-2"}`}>{rowTitle(r)}</span>
                         <span className="shrink-0 font-mono text-meta text-faint-2">{formatAge(r.age_seconds)}</span>
                       </div>
-                      <div className="mt-1 pl-[18px] font-mono text-meta text-faint-2">
-                        <span className={tag.text}>{tag.word}</span> · {r.id} · {metaOf(r)}
-                        {r.kind === "blocker" && r.nobody_alerted && <span className="text-st-blocked"> · nobody alerted</span>}
-                        {r.kind === "blocker" && r.also_questions?.length ? " · + a question" : ""}
-                      </div>
-                      {/* The next step in words, then the bot, type of work, PRD, rank reason
-                          and outpost (the approved design's row). */}
+                      {/* The approved design's four lines: title and age (above); next step;
+                          bot, type of work and PRD; id and why it is ranked here. Each is one
+                          line of text, so it wraps as text and not as columns. */}
                       <div className="mt-0.5 pl-[18px] text-small text-fg-2" data-testid="row-next-step">
                         {leaving[r.id]?.ok ? <span className="text-st-done">Answered</span> : (r.next_step ?? "Not recorded")}
                       </div>
-                      <div className="mt-0.5 flex items-center gap-1.5 pl-[18px] font-mono text-meta text-faint-2">
+                      <div className="mt-0.5 pl-[18px] font-mono text-meta text-faint-2" data-testid="row-work">
                         {r.agent?.model && (
-                          <TriageBot hop={on} move={askerMove(leaving[r.id]?.mode)}>
-                            <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} />
-                          </TriageBot>
+                          <span className="mr-1.5 inline-block align-middle">
+                            <TriageBot hop={on} move={askerMove(leaving[r.id]?.mode)}>
+                              <ThemedAgentFace size={12} vendor={r.agent.vendor} model={r.agent.model} name={r.agent.id} />
+                            </TriageBot>
+                          </span>
                         )}
-                        <span>{WORK_WORD[r.work ?? ""] ?? "Not recorded"}{r.prd ? ` · ${r.prd.id}` : ""}</span>
-                        {r.rank_reason && <span>· {r.rank_reason}</span>}
-                        {r.outpost && <span>· {r.outpost}</span>}
+                        {WORK_WORD[r.work ?? ""] ?? "Not recorded"}
+                        {r.prd ? ` · ${r.prd.title ? `${r.prd.id} — ${r.prd.title}` : r.prd.id}` : ""}
+                        {r.outpost ? ` · ${r.outpost}` : ""}
+                      </div>
+                      <div className="mt-0.5 pl-[18px] font-mono text-meta text-faint-2" data-testid="row-meta">
+                        <span className={tag.text}>{tag.word}</span> · {r.id}
+                        {r.rank_reason ? ` · ${r.rank_reason}` : ""}
+                        {metaOf(r) ? <> · {metaOf(r)}</> : null}
+                        {r.kind === "blocker" && r.nobody_alerted && <span className="text-st-blocked"> · nobody alerted</span>}
+                        {r.kind === "blocker" && r.also_questions?.length ? " · + a question" : ""}
                       </div>
                     </div>
                   </Fragment>
@@ -756,7 +763,7 @@ export function TriageView() {
             {decisionPending ? (
               <p data-testid="decision-refresh" className="px-4 py-5 text-small text-muted">Reading this question…</p>
             ) : (
-              <TriageDetail row={sel} actions={actions} onAction={trigger}
+              <TriageDetail row={sel} view={tab} actions={actions} onAction={trigger}
                 arbiterNotComing={feedQ.data?.arbiter_not_coming ?? null} arbiterOff={arbiterQ.data ? !arbiterQ.data.on : undefined}
                 leaving={leaving[sel.id]?.mode} onPlaying={setPlaying}
                 onAnswerText={(t) => void run(answerTextAction(sel, t))}
