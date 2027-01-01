@@ -509,8 +509,9 @@ def backend_plan(repo: pathlib.Path, files: list[str], *,
                     "reason": f"{len(tests)} test files import {path} directly, more than "
                               f"{MAX_DIRECT_IMPORTERS}: too central to narrow down, so it "
                               "adds none; the full run on the group covers it"})
-            for test in tests if len(tests) <= MAX_DIRECT_IMPORTERS else ():
-                add(test, f"imports {path} directly")
+            else:
+                for test in tests:
+                    add(test, f"imports {path} directly")
         if _is_migration(path):
             for test in tree.migration_tests:
                 add(test, f"migration test; the diff touches {path}")

@@ -1107,6 +1107,13 @@ def test_backend_plan_without_a_diff_fails_and_prints_no_list(tmp_path, capsys):
     assert "small backend check not computed" in out.err
 
 
+def test_a_scan_without_a_head_commit_is_refused(capsys):
+    """`--backend-history` needs no head, so `--head` is no longer required by the parser.
+    The scan itself still refuses to run without one."""
+    assert scan_ci.main(["--base", "0" * 40]) == 2
+    assert "--head is required to scan and attest" in capsys.readouterr().err
+
+
 def test_backend_history_replays_the_small_check_on_recent_commits(tmp_path, capsys):
     _git_repo(tmp_path)
     _commit(tmp_path, {_SVC + "central.py": "C = 2\n"})
