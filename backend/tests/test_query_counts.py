@@ -466,6 +466,24 @@ def _bounded(status: dict) -> dict:
                                  if a["state"] != "offline" or a["holdings"]]}
 
 
+def _peel_protocol_cell(measured: list) -> list:
+    """GRPH-3686 adds an E1 cell beside the capability cells this snapshot stored.
+
+    The other cells stay byte-identical with the snapshot. E1 is checked here, not
+    folded in: one project cell, same n as its sibling, rate 1. Every attempt in
+    this fixture is signed off, so a cell scored only on failures (the old reading)
+    or a missing cell fails this check.
+    """
+    e1 = [c for c in measured if c.get("capability") == "E1"]
+    rest = [c for c in measured if c.get("capability") != "E1"]
+    assert len(e1) == 1 and len(rest) == 1, measured
+    cell, other = e1[0], rest[0]
+    assert cell["layer"] == other["layer"] == "project"
+    assert cell["vendor"] == other["vendor"] and cell["model"] == other["model"]
+    assert cell["quality"] == {"n": other["quality"]["n"], "value": 1.0}
+    return rest
+
+
 def test_outputs_match_the_pre_batching_snapshot(client, auth, db, seeded):
     got = json.loads(json.dumps(_snapshot(client, auth, db, seeded), default=str))
     if os.environ.get("GRPH1243_WRITE_SNAPSHOT"):
@@ -480,6 +498,9 @@ def test_outputs_match_the_pre_batching_snapshot(client, auth, db, seeded):
     assert any(a["state"] == "offline" and not a["holdings"]
                for a in want["fleet_status"]["agents"])
     want["fleet_status"] = _bounded(want["fleet_status"])
+    # GRPH-3686: E1 is new on this snapshot. The other cell must still match it.
+    got["measured"] = _peel_protocol_cell(got["measured"])
+    got["fleet_status"]["measured"] = _peel_protocol_cell(got["fleet_status"]["measured"])
     for part in want:
         assert got[part] == want[part], part
 
@@ -557,6 +578,12 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
     assert any(a["assigned"] for a in want["caller_user"]["agents"])
     for part in ("caller_user", "minted_by"):
         want[part] = _bounded(want[part])
+    # GRPH-3686: same E1 cell on each fleet_status payload. The snapshot's other
+    # cell is compared unchanged.
+    for part in ("caller_user", "minted_by", "route"):
+        measured = got[part].get("measured")
+        if isinstance(measured, list):
+            got[part]["measured"] = _peel_protocol_cell(measured)
     for part in want:
         assert got[part] == want[part], part
 
