@@ -112,6 +112,22 @@ def test_full_search_carries_claimed_at_as_unix_seconds(client, auth, key):
     assert row["claimed_at"] > 1_700_000_000
 
 
+def test_full_search_carries_depends_on(client, auth, key):
+    """GRPH-3612. The drain's one full search has to say what each item depends on.
+    An empty list is looked-and-none; a missing field would be unknown."""
+    a = client.post("/api/items", json={"title": "needs-b", "status": "next"}, headers=auth).json()
+    b = client.post("/api/items", json={"title": "needed", "status": "next"}, headers=auth).json()
+    linked = _call(client, key, "link_items", {"a": a["id"], "b": b["id"], "type": "dependency"})
+    assert linked.get("ok", True) is not False
+    page = _call(client, key, "search_items", {"query": "", "fields": "full"})
+    row = next(r for r in page["results"] if r["id"] == a["id"])
+    assert row["depends_on"] == [b["id"]]
+    lone = next(r for r in page["results"] if r["id"] == b["id"])
+    assert lone["depends_on"] == []
+    lean = _call(client, key, "search_items", {"query": "", "fields": "lean"})
+    assert "depends_on" not in lean["results"][0]
+
+
 # ── the description ───────────────────────────────────────────────────────────
 
 def test_the_tool_description_states_the_projection():

@@ -189,6 +189,51 @@ def stop(restart, *, drain: float = 10.0) -> None:
     time.sleep(min(drain, 10.0))
 
 
+# The values the repository publishes as JWT_SECRET. Pinned to backend/app/config.py by
+# backend/tests/test_update_refused_on_published_secret.py: this script runs before any app
+# code is importable from the new tree.
+PUBLISHED_JWT_SECRETS = frozenset({
+    "dev-secret-change-me-in-production-0123456789abcdef",
+    "change-me-to-a-long-random-string-at-least-32-bytes",
+})
+
+
+def _env_value(path: pathlib.Path, key: str) -> str | None:
+    """The last `KEY=value` in an env file, unquoted; None when absent or unreadable."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    found = None
+    for line in lines:
+        line = line.strip()
+        if line.startswith(f"{key}="):
+            found = line.split("=", 1)[1].strip().strip("\"'").strip()
+    return found
+
+
+def secret_refusal(env_file: pathlib.Path) -> str:
+    """Why the new version would refuse to start over the secret, or "" (GRPH-3500).
+
+    Same rule as `app.security.startup.published_secret_refusal`: a published secret on a
+    server that other machines can reach. The operator's `.env` is what the new version reads.
+    """
+    db = _env_value(env_file, "DATABASE_URL")
+    if db is not None and db.startswith("sqlite"):
+        return ""
+    secret = _env_value(env_file, "JWT_SECRET")
+    if secret is not None and secret not in PUBLISHED_JWT_SECRETS:
+        return ""
+    bind = (_env_value(env_file, "BIND_ADDRESS") or "").strip("[]").lower()
+    if bind in ("127.0.0.1", "::1"):
+        return ""
+    return ("JWT_SECRET is a value published in this repository, so anyone can forge "
+            "sign-ins for it, and this server may be reachable from other machines. Put "
+            "JWT_SECRET=$(openssl rand -hex 32) in .env, or for a local trial add "
+            "BIND_ADDRESS=127.0.0.1. Changing the secret signs everyone out; API keys keep "
+            "working and stored provider keys stay readable.")
+
+
 def stage(text: str) -> None:
     """One `==> ` line per real stage, flushed: stdout is upgrade.log, which the panel reads
     while this runs (GRPH-1302). instance_update.NATIVE_STEPS matches these texts."""
@@ -198,12 +243,15 @@ def stage(text: str) -> None:
 def upgrade(root: pathlib.Path, release: pathlib.Path, sha: str, *, base: str,
             python: pathlib.Path, restart, probe=health, web=web_sha,
             head=alembic_head, rewire=None, sync_deps=None,
-            preserve=preserve_env) -> int:
+            preserve=preserve_env, secret_check=None) -> int:
     """Swap in a release, restart, verify — and put the old one back if it did not come up.
 
     `rewire(sha)` rewrites the supervisor unit so the next start carries this revision's
     `GIT_SHA`. `sync_deps(root, current)` refreshes `root/venv` from the new tree. Both
     are optional so the layout tests stay free of a real pip and a real launchd.
+
+    `secret_check(env_file)` returns why the new version would refuse to start, or "". The
+    callers that upgrade a real install pass `secret_refusal`; it runs before anything stops.
 
     `preserve` is injectable so the host CLI CALL can be pinned — skipping it only inside
     this helper left host_upgrade untested (GRPH-601 bounce).
@@ -213,6 +261,13 @@ def upgrade(root: pathlib.Path, release: pathlib.Path, sha: str, *, base: str,
 
     if not release.is_dir():
         print(f"upgrade: {release} is not a directory", file=sys.stderr)
+        return EXIT_MISMATCH
+
+    # BEFORE anything is stopped or replaced: the running version stays up (GRPH-3500).
+    why = secret_check(current / "backend" / ".env") if secret_check else ""
+    if why:
+        print(f"upgrade refused, nothing was changed: the new version would not start. {why}",
+              file=sys.stderr)
         return EXIT_MISMATCH
 
     stage("stopping the service")
@@ -335,7 +390,8 @@ def main(argv: list[str] | None = None) -> int:
               "afterwards, and without it nothing is verified", file=sys.stderr)
         return EXIT_MISMATCH
     return upgrade(root, pathlib.Path(args.release).resolve(), args.sha,
-                   base=args.base, python=python, restart=restart)
+                   base=args.base, python=python, restart=restart,
+                   secret_check=secret_refusal)
 
 
 if __name__ == "__main__":

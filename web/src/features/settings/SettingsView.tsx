@@ -27,6 +27,7 @@ import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
 import { ProjectAreasPanel } from "@/features/settings/ProjectAreasPanel";
 import { ProjectReposPanel } from "@/features/settings/ProjectReposPanel";
 import { CloudTag } from "@/components/shell/CloudTag";
+import { ArbiterPanel } from "@/features/settings/ArbiterPanel";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { prefersReducedMotion } from "@/features/onboarding/WizardGraphic";
 import { copyText } from "@/lib/clipboard";
@@ -60,6 +61,10 @@ const SELF_HOST_NAV: { group: string; items: { to: string; label: string; end?: 
       // One App for the whole box, owned by the org rather than by a project or by Graphban
       // (GRPH-2631). Every drain host serving any of this box's projects acts as it.
       { to: settingsPath("deployment/github"), label: "GitHub" },
+      // Who recommends answers to questions that reach a person (GRPH-3435).
+      // After GitHub so HTTPS stays between Cloud / Sync and Gitops (GRPH-1636)
+      // and GitHub stays immediately after Gitops.
+      { to: settingsPath("deployment/arbiter"), label: "Arbiter" },
       // Installations are box-held, listed by shelf (GRPH-2848). Their own entry, not a section
       // under GitHub's repository list: that list has a row for every project on the box, and
       // the GitLab and Origin forms here are not GitHub (GRPH-3120).
@@ -143,6 +148,7 @@ function SelfHostPane({ pathname }: { pathname: string }) {
       </>
     );
   }
+  if (pathname.startsWith(settingsPath("deployment/arbiter"))) return <ArbiterPanel />;
   if (pathname.startsWith(settingsPath("deployment/https"))) return <HttpsPanel />;
   if (pathname.startsWith(settingsPath("deployment/github"))) return <GitHubAppPanel />;
   if (pathname.startsWith(settingsPath("deployment/installations"))) return <InstallationsSection />;

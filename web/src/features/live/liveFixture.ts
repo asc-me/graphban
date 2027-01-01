@@ -137,8 +137,8 @@ const CORE: LiveRoom = {
           pr: { state: "recorded", url: "https://github.com/example/core/pull/105" },
         }),
         holding("CORE-106", "Fix the stale presence dot", "learn", {
-          status: "done", kind: "fix", prd: "CORE-P3",
-          phase: "unknown", phase_basis: "no signal matched (status done)",
+          status: "in_progress", kind: "fix", prd: "CORE-P3",
+          phase: "building", phase_basis: "claim",
         }),
       ]),
     ],
@@ -154,6 +154,12 @@ const CORE: LiveRoom = {
     unheldTicket("CORE-101", "Spec the retention window", "spec", "next", { prd: "CORE-P2" }),
     unheldTicket("CORE-102", "Page the item list", "plan", "next", { prd: "CORE-P1" }),
   ]),
+  prds: [
+    { key: "CORE-P1", title: "Cache the board read", done: 1, total: 4, last_activity_at: "2026-12-31T11:59:00Z" },
+    { key: "CORE-P3", title: "Fix the stale presence dot", done: 0, total: 1, last_activity_at: "2026-12-31T11:58:00Z" },
+    { key: "CORE-P2", title: "Spec the retention window", done: 0, total: 1, last_activity_at: "2026-12-31T11:57:00Z" },
+  ],
+  maintenance: null,
 };
 
 const WEB: LiveRoom = {
@@ -170,12 +176,17 @@ const WEB: LiveRoom = {
       agent("WEB-A2", "unstick-1", [
         holding("WEB-202", "Repair the flaky layout check", "build", {
           status: "blocked", blocked: true, question_state: "checking", kind: "fix",
+          line: "WEB-L1",
         }),
       ], { model: "sonnet" }),
     ],
     1,
   ),
   unheld: unheld([]),
+  prds: [
+    { key: "WEB-P1", title: "Pick the sign-in provider", done: 1, total: 2, last_activity_at: "2026-12-31T11:55:00Z" },
+  ],
+  maintenance: { done: 0, total: 1, last_activity_at: "2026-12-31T11:54:00Z" },
 };
 
 const OPS: LiveRoom = {
@@ -194,6 +205,10 @@ const OPS: LiveRoom = {
     0,
   ),
   unheld: unheld([]),
+  prds: [
+    { key: "OPS-P1", title: "Alert on a stuck drain", done: 1, total: 3, last_activity_at: "2026-12-31T11:50:00Z" },
+  ],
+  maintenance: null,
 };
 
 export const LIVE_FIXTURE_ROOMS: LiveRooms = {

@@ -1,25 +1,14 @@
 import { Fragment, useState } from "react";
 
-import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import { formatCount } from "@/lib/format";
-import { LIVE_STAGES, type LiveRoom } from "@/lib/types";
+import { type LiveRoom } from "@/lib/types";
 import { cn } from "@/lib/cn";
 
+import { PrdLanes } from "./PrdLanes";
 import { RoomQueues } from "./RoomQueues";
 import { StageCells } from "./StageCells";
 import { Stations } from "./Stations";
-import { TicketPill } from "./TicketPill";
-import {
-  type RoomTicket,
-  type TicketMove,
-  changeLine,
-  roomCounts,
-  roomTickets,
-  ticketUrgency,
-  unheldMore,
-  ticketsByPrd,
-  ticketsByStage,
-} from "./liveUtils";
+import { type TicketMove, changeLine, roomCounts, roomTickets, ticketUrgency } from "./liveUtils";
 
 export type RoomsView = "stage" | "prd";
 
@@ -59,47 +48,6 @@ interface RoomProps {
   onHide: () => void;
   /** Clicking a ticket id filters the side panel's stream to that ticket (GRPH-2941). */
   onTicket?: (ticketId: string) => void;
-}
-
-/** One PRD lane's stage cells: each ticket is a pill at the cell of its stage. */
-function StageRow({
-  tickets,
-  moved,
-  reduced,
-  label,
-  onTicket,
-  unheld,
-}: {
-  tickets: RoomTicket[];
-  moved: Set<string>;
-  reduced: boolean;
-  label?: string;
-  onTicket?: (id: string) => void;
-  unheld?: LiveRoom["unheld"];
-}) {
-  const byStage = ticketsByStage(tickets);
-  return (
-    <div className="grid grid-cols-7 gap-px" aria-label={label}>
-      {LIVE_STAGES.map((s) => (
-        <div
-          key={s}
-          data-testid="room-stage"
-          data-stage={s}
-          aria-label={STAGE_LABEL[s]}
-          className="flex min-h-7 min-w-0 flex-wrap content-start gap-1 px-1 py-1"
-        >
-          {byStage[s].map((t) => (
-            <TicketPill key={t.id} t={t} travel={moved.has(t.id) && !reduced} onTicket={onTicket} />
-          ))}
-          {unheld && unheldMore(unheld, s) > 0 && (
-            <span data-testid="room-more" className="text-small text-faint">
-              +{unheldMore(unheld, s)} more
-            </span>
-          )}
-        </div>
-      ))}
-    </div>
-  );
 }
 
 /** One room (GRPH-2937, GRPH-3518): a project's seven stages, its tickets as Ticket Chips,
@@ -297,15 +245,15 @@ export function Room({
             onTicket={onTicket}
           />
         ) : (
-          <div className="mt-1 space-y-1">
-            {ticketsByPrd(tickets).map((g) => (
-              <div key={g.key} data-testid="room-prd" data-prd={g.key}>
-                <div className="px-1 text-small font-medium text-fg-2">{g.key}</div>
-                <StageRow tickets={g.tickets} moved={moved} reduced={reduced} label={g.key} onTicket={onTicket} />
-              </div>
-            ))}
-            {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets.</p>}
-          </div>
+          <PrdLanes
+            tickets={tickets}
+            prds={room.prds}
+            maintenance={room.maintenance}
+            moved={moved}
+            reduced={reduced}
+            onOpenRoom={onOpenAlone}
+            onTicket={onTicket}
+          />
         ))}
       {!collapsed && (
         <p
