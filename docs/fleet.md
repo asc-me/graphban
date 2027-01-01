@@ -641,20 +641,31 @@ second host that is the unit you just installed.
 
 ### Noticing a moved target (`--on target-moved`, GRPH-3561)
 
-`gbfleet until --on target-moved` is a standing watcher that starts no child, so it needs no
-`--adapter`. Each cycle fetches every tracked contribution target's branch at most once every
-30 minutes, fetches the fork's integration branch from `origin` into a private ref (the local
-branch is never trusted), and records how many commits behind it is, when it last looked and
-whether a trial merge conflicts. Only `fork`, `follow` and `shared` settings are tracked; an
-`own` repository is never fetched even when its row keeps a target. A failed fetch is recorded
-as a failed look with its time and an unknown commit count, never as zero behind.
+`gbfleet until --on target-moved` starts no child, so it needs no `--adapter`. It takes one
+pass and exits; the installed service below repeats it. Each pass fetches every tracked
+contribution target's branch at most once every 30 minutes, fetches the fork's integration
+branch from `origin` into a private ref (the local branch is never trusted), and records how
+many commits behind it is, when it last looked and whether a trial merge conflicts. Only
+`fork`, `follow` and `shared` settings are tracked; an `own` repository is never fetched even
+when its row keeps a target. A failed fetch is recorded as a failed look with its time and an
+unknown commit count, never as zero behind.
 
 ```bash
 gbfleet until --on target-moved --repo /path/to/checkout \
     --server http://localhost:8080 --project <id>
 ```
 
-Installed as a service for the same repository:
+Installed as a service for the same repository. Run it from the checkout. `gban`
+supplies the stored key and resolves a relative `--repo` to an absolute path before
+it forwards the arguments. The service refuses a relative path, because the unit runs
+under the supervisor, whose working directory is not this checkout:
+
+```bash
+gban fleet service install --name target-moved -- --repo . \
+    --server http://localhost:8080 --project <id> --on target-moved
+```
+
+Or directly with `gbfleet`:
 
 ```bash
 gbfleet service install --name target-moved -- \

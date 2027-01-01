@@ -181,10 +181,15 @@ def test_an_explicit_server_is_not_overridden(home, monkeypatch):
     assert "http://gb.invalid" not in seen["argv"]
 
 
-def test_a_separator_inside_the_gbfleet_args_reaches_gbfleet(home, monkeypatch):
+def test_a_separator_inside_the_gbfleet_args_reaches_gbfleet(home, monkeypatch, tmp_path):
     """`service install --name X -- <until args>` splits on that `--`. Stripping it made
     gbfleet read `--repo` as its own flag and refuse. Sabotage: drop every `--` again and
-    this fails."""
+    this fails.
+
+    The repo is a path `Path.is_absolute` accepts on every platform. A literal `/r`
+    is absolute on POSIX and, on Windows, a path with no drive: pathlib calls it
+    relative and resolving it glues on the current drive (GRPH-3720).
+    """
     seen = {}
 
     class Done:
@@ -193,9 +198,10 @@ def test_a_separator_inside_the_gbfleet_args_reaches_gbfleet(home, monkeypatch):
     monkeypatch.setattr("gban.cli.shutil.which", lambda name: "/usr/bin/gbfleet")
     monkeypatch.setattr("gban.cli.subprocess.run",
                         lambda argv, **kw: (seen.update(argv=argv), Done())[1])
-    main(["fleet", "service", "install", "--name", "P1", "--", "--repo", "/r", "--prd", "P1"])
+    repo = str(tmp_path)
+    main(["fleet", "service", "install", "--name", "P1", "--", "--repo", repo, "--prd", "P1"])
     assert seen["argv"][:8] == ["/usr/bin/gbfleet", "service", "install", "--name", "P1",
-                                "--", "--repo", "/r"]
+                                "--", "--repo", repo]
 
 
 def test_a_leading_separator_is_still_dropped(home, monkeypatch):

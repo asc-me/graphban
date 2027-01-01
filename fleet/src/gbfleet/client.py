@@ -205,12 +205,19 @@ ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
 #: never the login.
 CONTRIBUTIONS_PATH = "/api/projects/{project}/contributions"
 CONTRIBUTION_TARGET_REPORT_PATH = CONTRIBUTIONS_PATH + "/target-report"
+CONTRIBUTION_LOOK_REPORT_PATH = CONTRIBUTIONS_PATH + "/look-report"
 _CONTRIBUTION_TARGET_REPORT_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/target-report$")
+_CONTRIBUTION_LOOK_REPORT_RE = re.compile(
+    r"^/api/projects/[^/]+/contributions/look-report$")
 
 
 def _is_contribution_target_report(path: str) -> bool:
     return bool(_CONTRIBUTION_TARGET_REPORT_RE.match(path))
+
+
+def _is_contribution_look_report(path: str) -> bool:
+    return bool(_CONTRIBUTION_LOOK_REPORT_RE.match(path))
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -1887,6 +1894,31 @@ class Graphban:
             raise ObservationRefused(f"{path}: empty reply")
         return got
 
+    def post_look_report(self, *, repo: str, target_repo: str, target_branch: str,
+                         looked_at: str, failed: bool, behind: int | None = None,
+                         conflict: bool | None = None,
+                         conflict_count: int | None = None,
+                         target_commit: str = "", reason: str = "",
+                         project_id: str = "", timeout: float = 10.0) -> dict:
+        """Report the watcher's last look at `target_repo`'s branch (GRPH-3720, P170).
+
+        Carries only the fixed fields the server stores: when it looked, whether it failed,
+        commits behind, whether a trial merge conflicts and how many files, the target
+        commit and a short fixed failure phrase. Git output, file contents and the login
+        never leave this machine. Raises ObservationRefused when it did not land."""
+        project = project_id or self.project_id
+        path = CONTRIBUTION_LOOK_REPORT_PATH.format(project=project)
+        payload = {
+            "repo": repo, "target_repo": target_repo, "target_branch": target_branch,
+            "looked_at": looked_at, "failed": bool(failed), "behind": behind,
+            "conflict": conflict, "conflict_count": conflict_count,
+            "target_commit": target_commit, "reason": reason,
+        }
+        got = self._post(path, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{path}: empty reply")
+        return got
+
     def post_model_inventory(self, *, timeout: float = 10.0, **payload: Any) -> dict:
         """One harness's model listing on this machine (GRPH-2279).
 
@@ -1906,6 +1938,7 @@ class Graphban:
                 and not _is_spec_review_key_mint(path, payload)
                 and not _is_build_key_mint(path, payload) and not _is_arbiter_try(path)
                 and not _is_contribution_target_report(path)
+                and not _is_contribution_look_report(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "

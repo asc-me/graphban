@@ -454,7 +454,8 @@ def test_target_moved_cycle_runs_the_noticing_pass(monkeypatch, tmp_path, report
                 raise RuntimeError("report unavailable")
             return kw
 
-    def notice(client, *, repo, directory, project_id="", log=print, on_read):
+    def notice(client, *, repo, directory, project_id="", log=print, on_read,
+               on_look=None):
         on_read("core", {"repo": REPO, "target_repo": TARGET},
                 upstream_sync.TargetReading(True, NOW.isoformat(), "read", metadata={}))
         seen.append((Path(directory), str(repo)))
@@ -1897,3 +1898,137 @@ def test_noticing_runs_a_clean_update_for_a_new_target_commit(monkeypatch, tmp_p
     )
     assert len(looks) == 1 and looks[0].failed is False
     assert len(fake.prs) == 1 and fake.merged
+
+
+# ---- Each look reaches the server with fixed fields only (GRPH-3720) ------------------------
+
+def test_a_look_payload_carries_counts_and_never_git_output_or_file_names():
+    look = upstream_sync.TargetLook(
+        repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main", looked_at=NOW.isoformat(), failed=False,
+        behind=3007, conflict=True, conflict_files=("secret/name.txt", "other.txt"),
+        target_commit="abc123", reason="",
+    )
+    payload = upstream_sync.look_report_payload(look)
+    assert payload == {
+        "repo": REPO, "target_repo": TARGET, "target_branch": "trunk",
+        "looked_at": NOW.isoformat(), "failed": False, "behind": 3007,
+        "conflict": True, "conflict_count": 2, "target_commit": "abc123",
+        "reason": "",
+    }
+    failed = upstream_sync.TargetLook(
+        repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main", looked_at=NOW.isoformat(), failed=True,
+        detail=f"fetch failed: fatal: could not read from {SECRET}",
+        reason=upstream_sync.LOOK_FAIL_TARGET_FETCH,
+    )
+    body = upstream_sync.look_report_payload(failed)
+    assert body["failed"] is True
+    assert body["behind"] is None and body["conflict"] is None
+    assert body["conflict_count"] is None
+    assert body["reason"] == upstream_sync.LOOK_FAIL_TARGET_FETCH
+    assert SECRET not in json.dumps(body)
+    assert "detail" not in body and "conflict_files" not in body
+
+
+def test_a_failed_look_uses_a_fixed_reason_never_the_git_output(monkeypatch, tmp_path):
+    fork, _target = _two_branches(tmp_path)
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "_target_url",
+                        lambda _repo: str(tmp_path / "missing" / "target.git"))
+    look = upstream_sync.look_at_target(
+        fork, repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main",
+    )
+    assert look.failed is True
+    assert look.reason == upstream_sync.LOOK_FAIL_TARGET_FETCH
+    body = upstream_sync.look_report_payload(look)
+    assert body["reason"] in upstream_sync.LOOK_FAIL_REASONS
+    assert "missing" not in body["reason"]
+
+
+def test_noticing_hands_every_look_to_the_server_reporter(monkeypatch, tmp_path):
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    setting = {
+        "repo": REPO, "method": "fork", "target_repo": TARGET, "target_branch": "trunk",
+        "auto_merge": False, "never_sent_paths": [],
+    }
+
+    class Client:
+        project_id = "core"
+
+        def get_contributions(self, project, *, repo=None):
+            return {"contributions": [setting]}
+
+        def call(self, tool, **kw):
+            return {"gitops": {"base_branch": {"value": "main", "source": "project_edit"}}}
+
+    monkeypatch.setattr(upstream_sync, "look_at_target", lambda repo_path, **kw:
+                        upstream_sync.TargetLook(
+                            repo=REPO, target_repo=TARGET, target_branch="trunk",
+                            integration_branch="main", looked_at=NOW.isoformat(),
+                            failed=False, behind=4, conflict=True,
+                            conflict_files=("a.txt", "b.txt"), target_commit="deadbeef",
+                        ))
+    seen: list[dict] = []
+    upstream_sync.notice_targets(
+        Client(), repo=tmp_path, directory=tmp_path / "state", log=lambda _line: None,
+        on_look=lambda project, row, look: seen.append(
+            {"project": project, "repo": row["repo"],
+             "payload": upstream_sync.look_report_payload(look)}),
+    )
+    assert len(seen) == 1
+    assert seen[0]["project"] == "core"
+    assert seen[0]["payload"]["behind"] == 4
+    assert seen[0]["payload"]["conflict"] is True
+    assert seen[0]["payload"]["conflict_count"] == 2
+
+
+def test_target_moved_cycle_posts_each_look_to_the_look_report_route(monkeypatch, tmp_path):
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
+    monkeypatch.setattr(upstream_sync, "read_target", lambda *a, **kw: upstream_sync.TargetReading(
+        True, NOW.isoformat(), "read", metadata={}))
+    monkeypatch.setattr(upstream_sync, "target_capabilities", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(upstream_sync, "look_at_target", lambda repo_path, **kw:
+                        upstream_sync.TargetLook(
+                            repo=REPO, target_repo=TARGET, target_branch="trunk",
+                            integration_branch="main", looked_at=NOW.isoformat(),
+                            failed=False, behind=2, conflict=False, target_commit="abc123",
+                        ))
+    setting = {
+        "repo": REPO, "method": "fork", "target_repo": TARGET, "target_branch": "trunk",
+        "auto_merge": False, "never_sent_paths": [],
+        "target_state": "unknown", "target_checked_at": None,
+    }
+    posts: list[tuple[str, dict]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path == "/api/projects/core/contributions"
+            return httpx.Response(200, json={"contributions": [setting]})
+        try:
+            body = json.loads(request.content)
+        except ValueError:
+            # Graphban._post may use form encoding for some routes; this route is JSON.
+            body = {}
+        posts.append((request.url.path, body))
+        return httpx.Response(200, json=setting)
+
+    client = Graphban("http://graphban.invalid", "gbk_watcher", project_id="core",
+                      transport=httpx.MockTransport(handle))
+    watcher.target_report_cycle(
+        client, repo=tmp_path, directory=tmp_path / "state",
+        event=watcher.TARGET_MOVED, counts_directory=tmp_path / "shared",
+        log=lambda _line: None,
+    )
+    look_posts = [entry for entry in posts
+                  if entry[0] == "/api/projects/core/contributions/look-report"]
+    assert len(look_posts) == 1
+    assert look_posts[0][1] == {
+        "repo": REPO, "target_repo": TARGET, "target_branch": "trunk",
+        "looked_at": NOW.isoformat(), "failed": False, "behind": 2,
+        "conflict": False, "conflict_count": 0, "target_commit": "abc123", "reason": "",
+    }

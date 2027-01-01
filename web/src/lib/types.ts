@@ -5839,6 +5839,22 @@ export interface ContributionSetting {
   /** Target branches the watcher/setup saw, busiest first, with merged-PR counts. Optional:
    * an older server or one with no branch report omits it. */
   branches?: ContributionBranchCount[];
+  /** The watcher's last look at the target branch (GRPH-3720), or null when nobody has
+   * looked yet. A failed look carries its time and a fixed reason, never a number. */
+  last_look?: ContributionLastLook | null;
+}
+
+/** The watcher's last look at a target branch, as the server stores it (GRPH-3720). */
+export interface ContributionLastLook {
+  target_repo: string;
+  target_branch: string;
+  looked_at: string;
+  failed: boolean;
+  behind: number | null;
+  conflict: boolean | null;
+  conflict_count: number | null;
+  target_commit: string;
+  reason: string;
 }
 
 /** A target branch and how many PRs merged into it in the last 30 days. */
