@@ -4,10 +4,14 @@
 the original repository, lists the target's branches by how many pull requests were merged
 into each in the last 30 days, and suggests the busiest one. On a terminal it offers `fork`,
 `follow` and `own` and stores the choice through the projects contribution route, signed in
-as the person. Without a terminal it stores nothing and prints the command that would.
+as the person. Without a terminal it stores nothing and prints the command that would. A
+setting already stored for this repository is left as it is: setup reports it and asks
+nothing, on a terminal or not.
 
-`gban contribution show` prints the stored setting and how far the fork and the target branch
-are apart on GitHub. `gban contribution set` changes the setting as a signed-in person.
+`gban contribution show` prints the stored setting and how far the integration branch (the
+project's gitops base branch, or the repository's default branch when that is unset) is
+from the target branch. `gban contribution set` changes the setting as a signed-in person
+and keeps each stored field whose flag was not passed.
 
 GitHub is read through the local `gh` login, the same way the watcher reads a contribution
 target (GRPH-3556): the server never holds that login.
@@ -36,6 +40,21 @@ METHODS = ("own", "fork", "follow", "shared")
 TARGETED_METHODS = ("fork", "follow")
 GITHUB_HOST = "github.com"
 MERGE_WINDOW_DAYS = 30
+#: One GraphQL search page. GitHub's `search` connection refuses `first` above 100
+#: (docs.github.com GraphQL pagination) and stops after 1,000 results altogether.
+SEARCH_PAGE = 100
+SEARCH_CAP = 1000
+#: How many branches setup lists. The default branch is added even when it is outside this.
+LISTED_BRANCHES = 20
+_MERGED_SEARCH = """
+query($q: String!, $cursor: String) {
+  search(query: $q, type: ISSUE, first: PAGE, after: $cursor) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest { baseRefName } }
+  }
+}
+""".strip().replace("PAGE", str(SEARCH_PAGE))
 
 
 class GitHubError(Exception):
@@ -66,6 +85,15 @@ class BranchCount:
     name: str
     merged: int
     is_default: bool = False
+
+
+@dataclass(frozen=True)
+class MergeCensus:
+    """Merge counts for the branches setup lists, and whether GitHub's 1,000 cap applied."""
+
+    counts: list[BranchCount]
+    capped: bool
+    scanned: int = 0
 
 
 def _normalize_remote(value: str) -> str:
@@ -178,13 +206,67 @@ def detect_fork(repo: Path | str, *, runner=None) -> Fork | None:
     return Fork(origin=origin, parent=parent_address, default_branch=default)
 
 
+def _graphql(query: str, variables: dict, *, cwd=None, runner=None) -> dict:
+    """One `gh api graphql` call. A GraphQL `errors` entry is a GitHubError, not data."""
+    args = ["api", "graphql", "-f", f"query={query}"]
+    for key, value in variables.items():
+        if value is None:
+            continue
+        args += ["-f", f"{key}={value}"]
+    raw = _gh(args, cwd=cwd, runner=runner)
+    try:
+        body = json.loads(raw or "{}")
+    except ValueError as exc:
+        raise GitHubError(f"gh api graphql returned unreadable JSON: {exc}") from exc
+    if not isinstance(body, dict):
+        raise GitHubError("gh api graphql returned no object")
+    errors = body.get("errors")
+    if errors:
+        message = ""
+        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+            message = str(errors[0].get("message") or "")
+        raise GitHubError(message or "gh api graphql reported an error")
+    data = body.get("data")
+    if not isinstance(data, dict):
+        raise GitHubError("gh api graphql returned no data")
+    return data
+
+
+def _listed(by_base: dict[str, int], default_branch: str) -> list[BranchCount]:
+    """At most LISTED_BRANCHES, busiest first, plus the default branch even at 0."""
+    merged = dict(by_base)
+    if default_branch:
+        merged.setdefault(default_branch, 0)
+    rows = [
+        BranchCount(name=name, merged=count, is_default=name == default_branch)
+        for name, count in merged.items()
+        if name
+    ]
+    ordered = sort_branches(rows)
+    top = ordered[:LISTED_BRANCHES]
+    if default_branch and not any(branch.name == default_branch for branch in top):
+        top = [*top, next(branch for branch in ordered if branch.name == default_branch)]
+    return top
+
+
+def cap_sentence(census: MergeCensus) -> str:
+    """Said when the search hit GitHub's 1,000-result cap; empty when the count is complete."""
+    if not census.capped:
+        return ""
+    return "counts cover only the most recent 1000"
+
+
 def branch_merge_counts(target: str, *, default_branch: str = "",
                         days: int = MERGE_WINDOW_DAYS, now: datetime | None = None,
-                        cwd=None, runner=None) -> list[BranchCount]:
-    """The target's branches, each with PRs merged into it in the last `days` days.
+                        cwd=None, runner=None) -> MergeCensus:
+    """Branches to list, counted from one paged search of PRs merged in the last `days` days.
 
-    Sorted busiest first; a tie puts the default branch before the rest, then by name. A
-    GitHub call that fails raises GitHubError rather than reporting zero merges.
+    GitHub search allows 30 requests a minute on the shared login, so this is one query
+    paged at 100 (`baseRefName` on each pull request), not one search per branch. The
+    search stops at 1,000 results; `capped` then says the counts cover only the most
+    recent 1,000. There is no merged-date sort, so `sort:updated-desc` asks for the most
+    recently updated merged pull requests. A GitHub call that fails raises GitHubError
+    rather than reporting zero merges.
     """
     slug = github_slug(normalize_repo(target, field="target repository"))
     if not slug:
@@ -192,31 +274,73 @@ def branch_merge_counts(target: str, *, default_branch: str = "",
     if not default_branch:
         default_branch = _gh(["api", f"repos/{slug}", "--jq", ".default_branch"],
                              cwd=cwd, runner=runner).strip()
-    names_out = _gh(
-        ["api", "--paginate", f"repos/{slug}/branches", "--jq", ".[].name"],
-        cwd=cwd, runner=runner,
-    )
-    names = [line.strip() for line in names_out.splitlines() if line.strip()]
     at = now or datetime.now(timezone.utc)
     if at.tzinfo is None:
         at = at.replace(tzinfo=timezone.utc)
     since = (at - timedelta(days=days)).astimezone(timezone.utc).date().isoformat()
-    counts: list[BranchCount] = []
-    for name in names:
-        query = (f"repo:{slug} is:pr is:merged base:{name} merged:>={since}")
-        raw = _gh(
-            ["api", "--method", "GET", "search/issues", "-f", f"q={query}",
-             "--jq", ".total_count"],
-            cwd=cwd, runner=runner,
-        )
+    # `sort:updated-desc` is the search qualifier that orders by last update. GitHub's
+    # issue search has no merged-date sort; the 1,000 cap is then the most recently updated.
+    query = f"repo:{slug} is:pr is:merged merged:>={since} sort:updated-desc"
+    by_base: dict[str, int] = {}
+    cursor = None
+    scanned = 0
+    total = 0
+    while scanned < SEARCH_CAP:
+        data = _graphql(_MERGED_SEARCH, {"q": query, "cursor": cursor}, cwd=cwd, runner=runner)
+        search = data.get("search")
+        if not isinstance(search, dict):
+            raise GitHubError("gh api graphql search returned no object")
         try:
-            merged = int(raw.strip() or "0")
-        except ValueError as exc:
+            total = int(search.get("issueCount") or 0)
+        except (TypeError, ValueError) as exc:
             raise GitHubError(
-                f"gh api search/issues returned unreadable count for {name}: {raw!r}"
+                f"gh api graphql search returned an unreadable issueCount: "
+                f"{search.get('issueCount')!r}"
             ) from exc
-        counts.append(BranchCount(name=name, merged=merged, is_default=name == default_branch))
-    return sort_branches(counts)
+        nodes = search.get("nodes") or []
+        if not isinstance(nodes, list):
+            raise GitHubError("gh api graphql search returned no nodes")
+        if not nodes:
+            break
+        for node in nodes:
+            if scanned >= SEARCH_CAP:
+                break
+            scanned += 1
+            if not isinstance(node, dict):
+                continue
+            name = str(node.get("baseRefName") or "").strip()
+            if name:
+                by_base[name] = by_base.get(name, 0) + 1
+        page = search.get("pageInfo") if isinstance(search.get("pageInfo"), dict) else {}
+        if scanned >= SEARCH_CAP or not page.get("hasNextPage"):
+            break
+        cursor = page.get("endCursor")
+        if not cursor:
+            break
+    return MergeCensus(
+        counts=_listed(by_base, default_branch),
+        capped=total > SEARCH_CAP,
+        scanned=scanned,
+    )
+
+
+def branch_exists(target: str, name: str, *, cwd=None, runner=None) -> bool:
+    """Whether `name` is a branch on `target` right now. A missing branch is False.
+
+    Any other GitHub failure raises GitHubError: "could not check" is not "no such branch".
+    """
+    slug = github_slug(normalize_repo(target, field="target repository"))
+    if not slug or not str(name).strip():
+        return False
+    ref = quote(str(name).strip(), safe="")
+    try:
+        _gh(["api", f"repos/{slug}/branches/{ref}", "--jq", ".name"], cwd=cwd, runner=runner)
+    except GitHubError as exc:
+        text = str(exc).lower()
+        if "not found" in text or "404" in text:
+            return False
+        raise
+    return True
 
 
 def sort_branches(counts: list[BranchCount]) -> list[BranchCount]:
@@ -302,14 +426,71 @@ def compare_branches(origin: str, branch: str, target: str, target_branch: str, 
     }
 
 
-def divergence(origin: str, target: str, target_branch: str, *, cwd=None,
-               runner=None) -> dict:
-    """A displayable answer to "how far apart are the two?", with unknown kept apart."""
-    branch = local_branch(cwd or Path.cwd(), runner=runner)
+def _gitops_base(client, project: str) -> str | None:
+    """The project's gitops base branch, or None when that field is unset.
+
+    A refused or unreadable reply raises Refused or GitHubError's neighbour: the caller
+    reports unknown. Unset is a null value, which is not the same as a failed read.
+    """
+    view = client.call("GET", f"/api/projects/{project}/gitops")
+    if not isinstance(view, dict):
+        raise GitHubError("gitops reply was not an object")
+    fields = view.get("fields")
+    base = fields.get("base_branch") if isinstance(fields, dict) else None
+    if not isinstance(base, dict):
+        return None
+    value = base.get("value")
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def integration_branch(client, project: str, origin: str, *, cwd=None,
+                       runner=None) -> tuple[str, str, str]:
+    """The branch show compares: gitops base branch, else the origin's default branch.
+
+    Returns `(branch, source, error)`. `source` is `gitops` or `default`. A non-empty
+    `error` means the branch could not be resolved; `branch` is then empty. The checkout's
+    current branch is not an answer: distance would change with every checkout.
+    """
+    try:
+        base = _gitops_base(client, project)
+    except Refused as exc:
+        return "", "", f"could not read the gitops base branch: {exc.detail}"
+    except GitHubError as exc:
+        return "", "", f"could not read the gitops base branch: {exc}"
+    if base:
+        return base, "gitops", ""
+    slug = github_slug(origin)
+    if not slug:
+        return "", "", ("gitops base branch is unset and the repository is not on github.com")
+    try:
+        default = _gh(
+            ["api", f"repos/{slug}", "--jq", ".default_branch"], cwd=cwd, runner=runner,
+        ).strip()
+    except GitHubError as exc:
+        return "", "", (
+            "gitops base branch is unset and the repository default branch could not be "
+            f"read: {exc}"
+        )
+    if not default:
+        return "", "", "gitops base branch is unset and GitHub named no default branch"
+    return default, "default", ""
+
+
+def _integration_label(branch: str, source: str) -> str:
+    if source == "gitops":
+        return f"integration branch {branch} (gitops base branch)"
+    return f"integration branch {branch} (repository default branch)"
+
+
+def divergence(origin: str, target: str, target_branch: str, *, branch: str,
+               cwd=None, runner=None) -> dict:
+    """How far `branch` is from the target branch. Unknown stays unknown, never zero."""
     if not branch:
         return {"state": "unknown",
-                "detail": "cannot tell which branch this checkout is on (detached HEAD or "
-                          "not a checkout)"}
+                "detail": "no integration branch to compare"}
     try:
         got = compare_branches(origin, branch, target, target_branch, cwd=cwd, runner=runner)
     except GitHubError as exc:
@@ -318,7 +499,13 @@ def divergence(origin: str, target: str, target_branch: str, *, cwd=None,
 
 
 def show(client, project: str, repo: str, *, cwd=None, runner=None) -> tuple[dict, object]:
-    """`gban contribution show`: the stored setting and the fork/target distance."""
+    """`gban contribution show`: the stored setting and the integration/target distance.
+
+    The integration branch is the project's gitops base branch, or the repository's
+    default branch when that is unset. `shared` keeps that branch in step with its target
+    branch, so those two are compared as well. The branch checked out in this directory
+    is not the distance.
+    """
     query = urlencode({"repo": repo})
     reply = client.call("GET", f"/api/projects/{project}/contributions?{query}")
     rows = reply.get("contributions") if isinstance(reply, dict) else None
@@ -332,12 +519,20 @@ def show(client, project: str, repo: str, *, cwd=None, runner=None) -> tuple[dic
     target_repo = setting.get("target_repo")
     target_branch = setting.get("target_branch")
     ccwd = cwd or Path.cwd()
-    if method in TARGETED_METHODS and target_repo and target_branch:
-        distance = divergence(repo, str(target_repo), str(target_branch),
-                              cwd=ccwd, runner=runner)
+    tracks = method in TARGETED_METHODS or method == "shared"
+    compare_target = str(target_repo) if target_repo else (repo if method == "shared" else "")
+    if tracks and compare_target and target_branch:
+        branch, source, error = integration_branch(
+            client, project, repo, cwd=ccwd, runner=runner)
+        if error:
+            distance = {"state": "unknown", "detail": error}
+        else:
+            distance = divergence(repo, compare_target, str(target_branch), branch=branch,
+                                  cwd=ccwd, runner=runner)
+            distance["branch_source"] = source
     else:
         distance = {"state": "not_applicable",
-                    "detail": f"method {method!r} has no separate target branch to compare"}
+                    "detail": f"method {method!r} has no target branch to compare"}
     payload = {"project": project, "repo": repo, "setting": setting,
                "divergence": distance}
     target = (f"{target_repo} {target_branch}" if target_repo and target_branch
@@ -346,9 +541,11 @@ def show(client, project: str, repo: str, *, cwd=None, runner=None) -> tuple[dic
     checked = setting.get("target_checked_at")
     state_text = state + (f" (checked {checked})" if checked else "")
     if distance.get("state") == "compared":
+        named = _integration_label(str(distance["branch"]),
+                                   str(distance.get("branch_source") or ""))
         distance_text = (f"{distance['behind_by']} commits behind and "
-                         f"{distance['ahead_by']} ahead of {target_repo} {target_branch} "
-                         f"({distance['branch']})")
+                         f"{distance['ahead_by']} ahead of {compare_target} {target_branch} "
+                         f"({named})")
     elif distance.get("state") == "not_applicable":
         distance_text = distance["detail"]
     else:
@@ -397,9 +594,94 @@ def _put(client, project: str, repo: str, *, method: str, target_repo=None,
     return client.call("PUT", f"/api/projects/{project}/contributions", body)
 
 
+def _stored_row(client, project: str, repo: str) -> dict | None:
+    """The stored setting for `repo`, or None when this project has no row for it.
+
+    The list without `?repo=` returns only stored rows. `?repo=` reads a missing row as
+    `own`, and a stored `own` with no other fields looks the same, so that read cannot
+    say whether a person already chose.
+    """
+    reply = client.call("GET", f"/api/projects/{project}/contributions")
+    rows = reply.get("contributions") if isinstance(reply, dict) else None
+    if not isinstance(rows, list):
+        return None
+    try:
+        want = normalize_repo(repo)
+    except ValueError:
+        return None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw = str(row.get("repo") or "")
+        try:
+            if raw and normalize_repo(raw) == want:
+                return row
+        except ValueError:
+            continue
+    return None
+
+
+def _same_target(left, right) -> bool:
+    if not left and not right:
+        return True
+    if not left or not right:
+        return False
+    try:
+        return normalize_repo(str(left)) == normalize_repo(str(right))
+    except ValueError:
+        return str(left).strip() == str(right).strip()
+
+
 def set_setting(client, project: str, repo: str, *, method: str, target_repo=None,
-                target_branch=None, auto_merge=False, never_sent_paths=None) -> tuple[dict, object]:
-    """`gban contribution set`: store the setting, signed in as a person."""
+                target_branch=None, auto_merge=None, never_sent_paths=None,
+                clear_never_sent: bool = False) -> tuple[dict, object]:
+    """`gban contribution set`: store the setting, signed in as a person.
+
+    A flag that was not passed keeps the stored value, and the reply says what was kept.
+    `auto_merge=None` and `never_sent_paths=None` mean the flag was absent. `--no-auto-merge`
+    passes False; `--clear-never-sent` passes `clear_never_sent`. A different target without
+    a branch does not keep the previous target's branch.
+    """
+    if clear_never_sent and never_sent_paths:
+        raise ValueError("pass either --never-sent or --clear-never-sent, not both")
+    stored = _stored_row(client, project, repo)
+    kept: list[str] = []
+
+    if auto_merge is None:
+        auto_merge = bool(stored.get("auto_merge")) if stored else False
+        if stored:
+            kept.append("auto merge on" if auto_merge else "auto merge off")
+
+    if clear_never_sent:
+        never_sent_paths = []
+    elif never_sent_paths is None:
+        never_sent_paths = list(stored.get("never_sent_paths") or []) if stored else []
+        if stored:
+            shown = ", ".join(never_sent_paths) if never_sent_paths else "none"
+            kept.append(f"never-sent paths ({shown})")
+
+    target_absent = target_repo is None or not str(target_repo).strip()
+    if target_absent and stored and method in TARGETED_METHODS and stored.get("target_repo"):
+        target_repo = stored.get("target_repo")
+        kept.append(f"target {target_repo}")
+
+    if method == "shared":
+        effective_target = repo
+    elif method in TARGETED_METHODS:
+        effective_target = target_repo
+    else:
+        effective_target = None
+    old_target = stored.get("target_repo") if stored else None
+    target_changed = not _same_target(effective_target, old_target)
+
+    branch_absent = target_branch is None or not str(target_branch).strip()
+    if branch_absent:
+        if target_changed:
+            target_branch = None
+        elif stored and stored.get("target_branch"):
+            target_branch = stored.get("target_branch")
+            kept.append(f"branch {target_branch}")
+
     saved = _put(client, project, repo, method=method, target_repo=target_repo,
                  target_branch=target_branch, auto_merge=auto_merge,
                  never_sent_paths=never_sent_paths)
@@ -409,16 +691,21 @@ def set_setting(client, project: str, repo: str, *, method: str, target_repo=Non
     words = f"{method}"
     if target:
         words += f" → {target}" + (f" {branch}" if branch else "")
+    details = [
+        out_mod.Detail("Project", project),
+        out_mod.Detail("Method", method),
+        out_mod.Detail("Target", f"{target} {branch}" if target and branch
+                       else (str(target) if target else "none")),
+        out_mod.Detail("Auto merge", "yes" if saved.get("auto_merge") else "no"),
+    ]
+    if saved.get("never_sent_paths"):
+        details.append(out_mod.Detail(
+            "Never sent", ", ".join(map(str, saved.get("never_sent_paths")))))
+    if kept:
+        details.append(out_mod.Detail("Kept", "; ".join(kept)))
     human = out_mod.Output(
         result=f"Contribution for {saved.get('repo') or repo} set to {words}.",
-        details=[
-            out_mod.Detail("Project", project),
-            out_mod.Detail("Method", method),
-            out_mod.Detail("Target", f"{target} {branch}" if target and branch
-                           else (str(target) if target else "none")),
-            out_mod.Detail("Auto merge", "yes" if saved.get("auto_merge") else "no"),
-        ] + ([out_mod.Detail("Never sent", ", ".join(map(str, saved.get("never_sent_paths"))))]
-             if saved.get("never_sent_paths") else []),
+        details=details,
     )
     return saved, human
 
@@ -449,30 +736,55 @@ def _choose_method(ask) -> str:
 
 
 def _choose_branch(ask, counts: list[BranchCount], suggested: BranchCount | None,
-                   target: str) -> str:
-    names = {b.name for b in counts}
+                   target: str, *, cwd=None, runner=None) -> str:
+    """A listed branch, or a typed one that exists on the target but was not listed."""
+    listed = {b.name for b in counts}
     default = suggested.name if suggested is not None else ""
     prompt = f"Target branch on {target}" + (f" [{default}]: " if default else ": ")
     while True:
         answer = _ask(ask, prompt).strip()
         if not answer:
             answer = default
-        if answer and (not names or answer in names):
-            return answer
-        if names:
-            out_mod.progress(f"{answer or 'no branch'} is not a branch of {target}; choose: "
-                             + ", ".join(b.name for b in sort_branches(counts)))
-        else:
+        if not answer:
             out_mod.progress("name the target branch to use")
+            continue
+        if answer in listed:
+            return answer
+        try:
+            exists = branch_exists(target, answer, cwd=cwd, runner=runner)
+        except GitHubError as exc:
+            out_mod.progress(f"could not check {answer} on {target}: {exc}")
+            continue
+        if exists:
+            return answer
+        shown = ", ".join(b.name for b in sort_branches(counts)) if counts else "none listed"
+        out_mod.progress(
+            f"{answer} is not a branch of {target}. Listed: {shown}. "
+            "Type another branch that exists on the target.")
 
 
 def setup_step(client, project: str, repo: Path | str, *, url: str = "",
                interactive: bool | None = None, runner=None, ask=None) -> list[dict]:
     """The contribution part of `gban setup`, as check lines for the setup report.
 
-    Not on a terminal: stores nothing and prints the command that would. On a terminal: lists
-    the original and its branches, offers fork/follow/own, and stores the choice as a person.
+    A setting already stored for this origin is reported as a pass, with no question and
+    no merge count: `gban contribution set` is how it changes. Otherwise, not on a
+    terminal: stores nothing and prints the command that would. On a terminal: lists the
+    original and its branches, offers fork/follow/own, and stores the choice as a person.
     """
+    origin = origin_address(repo, runner=runner)
+    if origin:
+        try:
+            stored = _stored_row(client, project, origin)
+        except Refused as exc:
+            return [_line("config", UNKNOWN, "contribution",
+                          f"could not read the stored contribution setting: {exc.detail}")]
+        if stored is not None:
+            got = str(stored.get("method") or "own")
+            return [_line(
+                "config", PASS, "contribution",
+                f"contribution for {origin} is already {got}; gban contribution set changes it",
+            )]
     try:
         fork = detect_fork(repo, runner=runner)
     except GitHubError as exc:
@@ -481,15 +793,17 @@ def setup_step(client, project: str, repo: Path | str, *, url: str = "",
     if fork is None:
         return []
     try:
-        counts = branch_merge_counts(fork.parent, default_branch=fork.default_branch,
+        census = branch_merge_counts(fork.parent, default_branch=fork.default_branch,
                                      cwd=repo, runner=runner)
     except GitHubError as exc:
         return [_line("config", UNKNOWN, "contribution",
                       f"origin {fork.origin} is a fork of {fork.parent}, but its branches "
                       f"could not be listed: {exc}")]
+    counts = census.counts
     suggested = pick_suggested(counts)
     listing = branch_lines(counts, suggested)
     note = suggestion_note(suggested, fork.default_branch)
+    cap = cap_sentence(census)
     branch_name = suggested.name if suggested is not None else None
     would = set_command("fork", target=fork.parent, branch=branch_name,
                         project=project, server=url)
@@ -499,23 +813,26 @@ def setup_step(client, project: str, repo: Path | str, *, url: str = "",
         rows = "; ".join(listing) if listing else "none listed"
         suggest = (f"suggested {suggested.name} ({note})" if suggested is not None
                    else note)
+        limited = f" {cap}." if cap else ""
         return [_line(
             "config", UNKNOWN, "contribution",
             f"origin {fork.origin} is a fork of {fork.parent}. Branches by PRs merged in the "
-            f"last {MERGE_WINDOW_DAYS} days: {rows}. {suggest}. No terminal, so nothing was "
+            f"last {MERGE_WINDOW_DAYS} days: {rows}. {suggest}.{limited} No terminal, so nothing was "
             f"stored; run `{would}`",
         )]
     out_mod.progress(f"{fork.origin} is a fork of {fork.parent}. Target branches by PRs "
                      f"merged in the last {MERGE_WINDOW_DAYS} days:")
     for row in listing:
         out_mod.progress(f"       {row}")
+    if cap:
+        out_mod.progress(cap[0].upper() + cap[1:] + ".")
     if suggested is not None:
         out_mod.progress(f"Suggested: {suggested.name} ({note})")
     try:
         method = _choose_method(ask)
         branch = None
         if method in TARGETED_METHODS:
-            branch = _choose_branch(ask, counts, suggested, fork.parent)
+            branch = _choose_branch(ask, counts, suggested, fork.parent, cwd=repo, runner=runner)
     except _Cancelled:
         return [_line("config", UNKNOWN, "contribution",
                       f"nothing stored for {fork.origin}; run `{would}`")]

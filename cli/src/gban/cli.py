@@ -183,12 +183,19 @@ def _parser() -> argparse.ArgumentParser:
     contribution_set.add_argument(
         "--branch", default=None, metavar="BRANCH",
         help="target branch the work goes to")
-    contribution_set.add_argument(
-        "--auto-merge", action="store_true",
+    merge_flag = contribution_set.add_mutually_exclusive_group()
+    merge_flag.add_argument(
+        "--auto-merge", dest="auto_merge", action="store_const", const=True, default=None,
         help="let clean updates merge by themselves once tests pass")
+    merge_flag.add_argument(
+        "--no-auto-merge", dest="auto_merge", action="store_const", const=False,
+        help="turn auto-merge off (absent keeps the stored value)")
     contribution_set.add_argument(
         "--never-sent", action="append", default=None, metavar="PATH",
-        help="a path pattern never sent to the target (repeatable)")
+        help="a path pattern never sent to the target (repeatable; absent keeps the stored list)")
+    contribution_set.add_argument(
+        "--clear-never-sent", action="store_true",
+        help="clear the list of paths never sent to the target")
     contribution_set.add_argument(
         "--repo", default=None, metavar="ADDRESS",
         help="repository address (default: this checkout's origin)")
@@ -1102,11 +1109,17 @@ def cmd_contribution(args) -> int:
         payload, human = contribution_mod.show(client, project, repo, cwd=here)
         _out(payload, human, args.as_json)
         return 0
+    if args.clear_never_sent and args.never_sent:
+        return _refuse(
+            args, "pass either --never-sent or --clear-never-sent, not both",
+            "one replaces the list and the other clears it",
+            result=f"{PROG} {act} did not run.")
     try:
         saved, human = contribution_mod.set_setting(
             client, project, repo, method=args.method, target_repo=args.target,
             target_branch=args.branch, auto_merge=args.auto_merge,
-            never_sent_paths=args.never_sent)
+            never_sent_paths=args.never_sent,
+            clear_never_sent=bool(args.clear_never_sent))
     except ValueError as exc:
         return _refuse(
             args, str(exc),

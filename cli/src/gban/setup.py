@@ -1215,10 +1215,12 @@ def contribution_step(client, project: str, repo: Path, *, url: str = "",
                       ask=None) -> list[dict]:
     """`gban setup`'s contribution question (GRPH-3558, P170).
 
-    Asks GitHub whether this checkout's `origin` is a fork. When it is, names the original,
-    lists its branches by 30-day merged PR counts, offers fork/follow/own on a terminal and
-    stores the person's choice; without one it stores nothing and prints the command that
-    would. Kept here as setup's hook so the command's own file owns the step that runs in it.
+    Asks GitHub whether this checkout's `origin` is a fork. When a contribution setting is
+    already stored, reports it and asks nothing. Otherwise, when origin is a fork, names
+    the original, lists its branches by 30-day merged PR counts, offers fork/follow/own on
+    a terminal and stores the person's choice; without one it stores nothing and prints
+    the command that would. Kept here as setup's hook so the command's own file owns the
+    step that runs in it.
     """
     return contribution.setup_step(client, project, repo, url=url, interactive=interactive,
                                    runner=runner, ask=ask)
