@@ -1187,3 +1187,15 @@ def test_a_ticket_that_changed_is_read_again_and_the_others_are_not(clock):
     project.write("D-4", title="edited")
     _idle_passes(client, clock, 2)
     assert project.reads - before == Counter({"X-3": 1, "D-4": 1})
+
+
+def test_a_claims_listing_neither_vouches_nor_takes_a_vouching_away():
+    """GRPH-3628: claims rows carry no version. Read as an ordinary listing they would drop
+    every item's vouching, and the next pass would read each one again."""
+    board = Board(n=3, versions=True)
+    client = board.client()
+    _tick(client)
+    board.versions = False
+    client.call("search_items", fields="full", claims=True)
+    client.call("get_item_details", id="X-0")
+    assert board.calls["get_item_details"] == 3

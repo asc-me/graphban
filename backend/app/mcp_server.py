@@ -3038,9 +3038,11 @@ _FILTER_READS = frozenset({
 #: `changed_since` (GRPH-3509) is a marker from the last such answer ("" the first time):
 #: only rows that changed, were added or left the scope come back. `watch` adds item ids
 #: to the scope, whatever their status.
+#: `claims: true` (GRPH-3628) returns each row's status, claim, touchpoints, branch, bounce
+#: reason and backport only, with no `version`.
 _SEARCH_WAIT_ARGS = frozenset({
     "line_id", "scopes", "cross_project_waits", "hold", "statuses", "merge_unrecorded",
-    "branch", "changed_since", "watch"})
+    "branch", "changed_since", "watch", "claims"})
 
 
 def _known_args(name: str, props: dict) -> set[str]:
@@ -4932,6 +4934,14 @@ def tool_search_items(call: ToolCall) -> Any:
             stored_line, scope, open_statuses, merge,
             bool(args.get("cross_project_waits"))], shape, lean)
     hold, lean = bool(args.get("hold")), not _full(args)
+    if args.get("claims") is True and not hold:
+        # GRPH-3628. The board check of a drain reads the whole project for a few columns,
+        # and as a full read it loaded, versioned and sent every item's evidence. No
+        # `version` on these rows: one would vouch for a read this row does not carry.
+        page = _paginate(rows, args, fields=items_svc.CLAIM_FIELDS)
+        items_svc.load_claims(db, page["results"])
+        page["results"] = [items_svc.claim_dict(i) for i in page["results"]]
+        return page
     fields = HOLD_FIELDS if hold else (LEAN_FIELDS if lean else None)
     # Named when any row of the result carries it, on this page or not.
     if not hold and fields and any(i.filed_from_project_id for i in rows):
