@@ -1,13 +1,28 @@
-/* Live rooms (GRPH-2937). A ticket that changed stage between two polls travels into its new
-   stage over --duration-travel. Under reduced motion the token is 0ms and the class is not
-   applied at all: travel becomes a cut. */
+/* Live rooms (GRPH-2937, GRPH-3520). A ticket that changed stage between two polls travels
+   along the walkway over --duration-travel, once, and rings when it lands. Stations animates
+   the move from the previous station to the new one along the walkway waypoints; the class
+   keeps its duration from the same token and lifts the token slightly while it moves. The
+   ring is visual only (aria-hidden): no sound and no screen-reader announcement. Under
+   reduced motion the token is 0ms, the classes are dropped and the media query stops every
+   one. */
 @keyframes liveTravel {
-  from { opacity: 0; transform: translateX(-1.5rem); }
-  to { opacity: 1; transform: none; }
+  from { opacity: 0.75; }
+  to { opacity: 1; }
 }
 
 .live-travel {
   animation: liveTravel var(--duration-travel) var(--ease-out) both;
+}
+
+@keyframes liveLandRing {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-st-in_progress) 65%, transparent); }
+  100% { box-shadow: 0 0 0 11px transparent; }
+}
+
+.live-ring {
+  display: block;
+  border-radius: inherit;
+  animation: liveLandRing 800ms var(--ease-out) var(--duration-travel) both;
 }
 
 /* Room cards (GRPH-3518): at least 380px wide, as many per row as fit, one per row on a
@@ -38,6 +53,15 @@
   animation: liveStationBar 1.6s ease-in-out infinite;
 }
 
+/* The walkway is a conveyor: its dashes run along the path from In toward Done. */
+@keyframes liveWalkway {
+  to { stroke-dashoffset: -8; }
+}
+
+.live-walkway {
+  animation: liveWalkway 0.9s linear infinite;
+}
+
 /* Stations are narrow at a 380px room card: tighten padding and pill type until the station
    has room for the roomier design sizes. */
 .live-station {
@@ -60,12 +84,17 @@
   row-gap: 0.125rem;
 }
 
-/* Leave room for the bounce mark beside a nine-character ID in a narrow station. */
+/* GRPH-3621. In a 76.5px station, a full cap cuts into the bounce count's text
+   box. On Linux with WenQuanYi Zen Hei Mono, the 11px-tall digit starts 2.69px
+   below the top of the 18px pill and ends 3px from the right edge. Its top
+   corner falls 0.71px outside the inner border. The 4px radius keeps the count
+   inside while leaving room for a nine-character ID on the same line. */
 @container (width < 110px) {
-  .live-pill-bounced {
+  .live-pill.live-pill-bounced {
     padding: 2px;
     font-size: var(--text-micro);
     letter-spacing: -0.02em;
+    border-radius: 4px;
   }
 }
 
@@ -80,12 +109,18 @@
     font-size: 12px;
   }
 
+  /* Wide stations have room for 6px before the round end. */
+  .live-pill-bounced {
+    padding-right: 0.375rem;
+  }
+
   .live-pill-main {
     column-gap: 0.25rem;
   }
 }
 
-.live-stopped {
+.live-stopped,
+.live-stopped * {
   animation: none;
 }
 
@@ -213,6 +248,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .live-travel { animation: none; }
+  .live-ring { animation: none; }
+  .live-walkway { animation: none; }
   .live-station-bar { animation: none; }
   .live-ticket-marked { animation: none; }
 }

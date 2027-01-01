@@ -8,7 +8,7 @@ import { PrdLanes } from "./PrdLanes";
 import { RoomQueues } from "./RoomQueues";
 import { StageCells } from "./StageCells";
 import { Stations } from "./Stations";
-import { roomCounts, roomTickets, ticketUrgency } from "./liveUtils";
+import { type TicketMove, changeLine, roomCounts, roomTickets, ticketUrgency } from "./liveUtils";
 
 export type RoomsView = "stage" | "prd";
 
@@ -37,6 +37,10 @@ interface RoomProps {
   revealNonce?: number;
   /** Tickets that changed stage on the last poll; they travel unless motion is reduced. */
   moved: Set<string>;
+  /** Each moved ticket's previous stage and pill position, for the walkway travel. */
+  travel?: Map<string, TicketMove>;
+  /** The latest hand-off, bounce or escalation in this room, named in words at the bottom. */
+  latest?: TicketMove | null;
   reduced: boolean;
   onOpenAlone: () => void;
   /** Clicking a linked project's name opens that project's room. */
@@ -57,6 +61,8 @@ export function Room({
   open,
   revealNonce,
   moved,
+  travel,
+  latest,
   reduced,
   onOpenAlone,
   onOpenRoom,
@@ -82,6 +88,7 @@ export function Room({
       className={cn(
         "rounded-[11px] border bg-surface-2 p-3.5",
         needsYou > 0 ? "border-st-needs_you" : "border-line-2",
+        reduced && "live-stopped",
       )}
     >
       <header
@@ -232,6 +239,7 @@ export function Room({
             stages={room.board.stages}
             doneToday={room.board.done_today?.count ?? null}
             moved={moved}
+            travel={travel}
             reduced={reduced}
             onOpenRoom={onOpenAlone}
             onTicket={onTicket}
@@ -247,6 +255,19 @@ export function Room({
             onTicket={onTicket}
           />
         ))}
+      {!collapsed && (
+        <p
+          data-testid="room-latest-change"
+          data-kind={latest ? (latest.bounced ? "bounced" : latest.escalated ? "escalated" : "hand-off") : undefined}
+          className={cn(
+            "mt-1 truncate px-1 text-small",
+            latest && (latest.bounced || latest.escalated) ? "text-st-review" : "text-muted",
+          )}
+          title={latest ? changeLine(latest) : undefined}
+        >
+          {latest ? changeLine(latest) : ""}
+        </p>
+      )}
       {!collapsed && open && <RoomQueues tickets={tickets} name={room.name} unheld={room.unheld} />}
     </section>
   );
