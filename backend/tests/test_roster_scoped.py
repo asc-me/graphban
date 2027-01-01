@@ -235,6 +235,9 @@ def _payloads(client, auth, db, proj):
     # dropped: the key is always present, and this fixture has no drain (test_drains.py
     # covers its shape).
     assert fleet.pop("drains") == []
+    # GRPH-3503: live drains that cannot mint a review key. Always present; this fixture
+    # has none (test_review_key_drains.py covers a named older drain).
+    assert fleet.pop("stale_review_key_drains") == []
     # GRPH-2427 added dependency deadlocks after this snapshot, always present; the fixture
     # links nothing (test_link_dependency_deadlock.py covers its shape).
     assert fleet.pop("deadlocks") == []

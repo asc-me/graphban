@@ -441,12 +441,20 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("keys.review_seat_limited", "build",
          "A review-seat key reviews only its own item, on its own seat",
          "A key minted with review_seat and item (by the credential that minted that "
-         "review-only seat) registers only on that seat, then reads only that item and its "
-         "PRD, claims only that item's review, heartbeats, reports usage, and signs off or "
-         "bounces only that item. Every other tool and every route but /api/mcp and the "
-         "start-up routes of gbfleet up is refused by name, and the key dies with its seat "
-         "(GRPH-3087).",
+         "review-only seat) registers only on that seat, then reads that item and its "
+         "PRD, the project's rules, code graph and notes, claims only that item's review, "
+         "heartbeats, reports usage, and signs off or bounces only that item. Every other "
+         "tool and every route but /api/mcp and the start-up routes of gbfleet up is "
+         "refused by name, and the key dies with its seat (GRPH-3087, GRPH-3503).",
          "enforced", _src("app/security/authz.py", "_review_refused"), "code",
+         risk="standard"),
+    Rule("keys.build_only", "build",
+         "A builder key cannot claim a review or sign off",
+         "A key minted with build_only (GRPH-3503) builds as an ordinary worker key and is "
+         "refused claim_review, sign_off and bounce, whatever the project's review-key rule "
+         "is. A drain mints one per builder so the builder and the reviewer hold different "
+         "keys. Combining it with a review seat or an arbiter seat is refused.",
+         "enforced", _src("app/services/fleet.py", "refuse_build_only_review"), "code",
          risk="standard"),
     Rule("keys.signin_core_tools", "build",
          "A signed-in client gets the core tools and no fleet role",
