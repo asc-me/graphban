@@ -1,6 +1,7 @@
 # Links between server areas (GRPH-3602). Each entry: `<entry> | <reason>`; see scripts/area_links.py.
 
 [shared]
+events | any area records an event; the key lookup comes in through a handler
 hold_reasons | existing
 idempotency | existing
 ratelimit | existing
@@ -31,7 +32,6 @@ assistant -> diagram_edit | existing
 assistant -> documents | existing
 assistant -> memory | existing
 assistant_approval -> diagram_edit | existing
-assistant_approval -> events | existing
 assistant_tools -> diagram_edit | existing
 assistant_tools -> documents | existing
 assistant_tools -> items | existing
@@ -60,7 +60,6 @@ box_push -> rules | existing
 box_push -> work_summary | existing
 branch_protection -> projects | existing
 branch_protection -> scans | existing
-ci_pull -> events | existing
 ci_pull -> flow_ci | existing
 ci_pull -> flow_stages | existing
 ci_pull -> items | existing
@@ -82,12 +81,10 @@ code_sync -> stack_publish | existing
 code_sync -> sync_storage | existing
 code_sync -> triage | existing
 collision -> code_graph | existing
-collision -> events | existing
 collision -> fleet | existing
 collision -> keys | existing
 collision -> rule_toggles | existing
 collision -> rules | existing
-custom_rules -> events | existing
 custom_rules -> project_links | existing
 custom_rules -> projects | existing
 custom_rules -> quotas | existing
@@ -138,7 +135,6 @@ fleet -> code_graph | existing
 fleet -> collision | existing
 fleet -> custom_rules | existing
 fleet -> documents | existing
-fleet -> events | existing
 fleet -> gitops | existing
 fleet -> instance_update | existing
 fleet -> items | existing
@@ -213,7 +209,6 @@ link_device -> code_sync | existing
 link_device -> project_sync_flush | existing
 link_device -> project_sync_lifecycle | existing
 link_device -> sync_storage | existing
-links -> events | existing
 links -> keys | existing
 links -> oversight | existing
 links -> project_sync_outbox | existing
@@ -225,7 +220,6 @@ live_stage -> items | existing
 machines -> platform | existing
 machines -> projects | existing
 mcp_proxy -> keys | existing
-memory -> events | existing
 memory -> platform | existing
 memory -> rule_toggles | existing
 memory -> sync_storage | existing
@@ -236,12 +230,10 @@ observations -> rules | existing
 orgs -> handles | existing
 origin_app -> projects | existing
 outside_review -> ci_pull | existing
-outside_review -> events | existing
 outside_review -> items | existing
 outside_review -> observations | existing
 outside_review -> projects | existing
 outside_review -> rule_toggles | existing
-oversight -> events | existing
 oversight -> links | existing
 oversight -> question_recipients | existing
 oversight -> threads | existing
@@ -259,7 +251,6 @@ pr_verdict -> fleet | existing
 pr_verdict -> items | existing
 pr_verdict -> outside_review | existing
 prds -> code_graph | existing
-prds -> events | existing
 prds -> fleet | existing
 prds -> harness | existing
 prds -> keys | existing
@@ -277,7 +268,6 @@ project_links -> custom_rules | existing
 project_sync_client -> code_sync | existing
 project_sync_flush -> rulings | existing
 project_sync_lifecycle -> code_sync | existing
-project_sync_lifecycle -> events | existing
 project_sync_lifecycle -> keys | existing
 project_sync_outbox -> keys | existing
 project_sync_outbox -> triage | existing
@@ -297,7 +287,6 @@ project_sync_proposals -> keys | existing
 project_sync_proposals -> waits | existing
 projects -> code_graph | existing
 projects -> code_sync | existing
-projects -> events | existing
 projects -> fleet | existing
 projects -> gitops | existing
 projects -> memory | existing
@@ -309,7 +298,6 @@ publication_tree -> memory | existing
 publication_tree -> prds | existing
 publication_tree -> specs | existing
 requests -> email | existing
-requests -> events | existing
 requests -> keys | existing
 roadmap -> audit_export | existing
 roadmap -> fleet | existing
@@ -323,15 +311,11 @@ rule_measure -> harness | existing
 rule_measure -> keys | existing
 rule_measure -> observations | existing
 rule_measure -> quotas | existing
-rule_observations -> events | existing
 rule_observations -> projects | existing
-rule_pack -> events | existing
 rule_pack -> instance_update | existing
-rule_proposals -> events | existing
 rule_proposals -> project_links | existing
 rule_proposals -> projects | existing
 rule_proposals -> quotas | existing
-rule_toggles -> events | existing
 rule_toggles -> memory | existing
 rule_toggles -> observations | existing
 rule_toggles -> quotas | existing
@@ -339,7 +323,6 @@ rules -> code_sync | existing
 rules -> fleet_profiles | existing
 rules -> gitops | existing
 rules -> items | existing
-rules_org -> events | existing
 rules_org -> galaxy | existing
 rules_org -> quotas | existing
 rules_recommend -> ci_pull | existing
@@ -372,7 +355,6 @@ spec_evidence -> scans | a scan check reads whether a category is clean at head 
 spec_id_claims -> code_sync | existing
 spec_id_claims -> keys | existing
 spec_id_claims -> spec_ids | existing
-spec_ids -> events | existing
 spec_publish -> code_sync | existing
 spec_publish -> link_device | existing
 spec_publish -> prds | existing
@@ -394,14 +376,11 @@ stack_publish -> scan_topology | existing
 stack_publish -> scans | existing
 stack_publish -> spec_evidence | stack report labels counts come from the same check as GET /api/specs/labels
 stack_publish -> stack | existing
-suggestions -> events | existing
 sync_storage -> code_sync | existing
 sync_storage -> prds | existing
-threads -> events | existing
 triage -> alerts | existing
 triage -> arbiter_status | existing
 triage -> box_push | existing
-triage -> events | existing
 triage -> fleet | existing
 triage -> flow_stages | existing
 triage -> keys | existing
