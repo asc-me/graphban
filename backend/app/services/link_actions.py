@@ -7,7 +7,7 @@ which action needs which are spelled out. A link row stores two lists:
 the linked side may open only fixes, matching `authz._through_reverse`. This
 module stores and reads the lists; it does not enforce them (that is
 `security/authz.py`). `write_lists` is the function that changes a stored list
-and clears that limit.
+and, unless the caller says otherwise, clears that limit.
 """
 # area: core
 from __future__ import annotations
@@ -69,13 +69,17 @@ def turn_off(actions: Iterable[str] | None, action: str) -> list[str]:
 
 
 def write_lists(link, *, forward: Iterable[str] | None = None,
-                back: Iterable[str] | None = None) -> None:
+                back: Iterable[str] | None = None,
+                clear_fixes_only: bool = True) -> None:
     """Write one or both stored lists on `link`. Changing a list clears the
-    legacy fixes-only limit on the linked side."""
+    legacy fixes-only limit on the linked side unless `clear_fixes_only` is
+    false: clearing it is a turn-on of what the to project's agents may open
+    in the from project, so only that project's owner may do it."""
     if forward is None and back is None:
         return
     if forward is not None:
         link.forward_actions = normalise(forward)
     if back is not None:
         link.back_actions = normalise(back)
-    link.back_fixes_only = False
+    if clear_fixes_only:
+        link.back_fixes_only = False

@@ -70,7 +70,7 @@ export function ideaOnlyDiagrams(body: string): { n: number; type: string; reaso
   }).filter((x) => x.reason);
 }
 
-function mentionsIdea(body: string, idea: { id: string; slug: string }): boolean {
+export function mentionsIdea(body: string, idea: { id: string; slug: string }): boolean {
   if (body.includes(idea.id)) return true;
   const token = `@doc:${idea.slug}`;
   let at = 0;

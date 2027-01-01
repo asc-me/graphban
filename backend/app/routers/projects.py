@@ -212,7 +212,7 @@ def list_project_links(
     authz.require_readable(db, user.id, project_id)
     if db.get(Project, project_id) is None:
         raise HTTPException(404, "project not found")
-    rows = project_links_svc.list_touching(db, project_id)
+    rows = project_links_svc.list_touching(db, project_id, user_id=user.id)
     # Only the signed-in owner of the linked project answers a request (GRPH-3496).
     owner = authz.project_role(db, user.id, project_id) == "owner"
     for row in rows:
@@ -870,6 +870,50 @@ def set_contribution(
     return saved
 
 
+class ContributionTargetReport(BaseModel):
+    """What the watcher read of a target, and when. Never the GitHub login.
+
+    `target_repo` is the target that read happened against. A report about a different
+    target than the one now stored is refused, so a late report cannot mark the new target.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    target_repo: str
+    readable: bool
+    checked_at: datetime | None = None
+
+
+@router.post("/{project_id}/contributions/target-report")
+def report_contribution_target(
+    project_id: str,
+    body: ContributionTargetReport,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """A watcher reports whether it could read a repository's target (GRPH-3556, P170).
+
+    The target is read on the watcher's machine with that person's GitHub login; the request
+    carries the target that was read, the outcome and its time, never the login. A report
+    whose target is not the one now stored is 422 and leaves the stored state and time.
+    An API key with write reach for the project may report, as may a signed-in writer.
+    The reply is the stored setting.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        saved = contributions_svc.record_target_report(
+            db, project_id, body.repo, target_repo=body.target_repo,
+            readable=body.readable, checked_at=body.checked_at,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
 @router.get("/{project_id}/areas")
 def get_areas(project_id: str, db: Session = Depends(get_db),
               user: User = Depends(get_current_user)):
@@ -1084,6 +1128,47 @@ def decline_project_link(
 ):
     """The owner of the linked project declines; the asker may ask again after 7 days."""
     return _decide_link(db, user, link_id, False)
+
+
+class LinkActionsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    direction: str
+    actions: list[str]
+
+
+@links_router.put("/{link_id}/actions")
+def put_link_actions(
+    link_id: str,
+    body: LinkActionsIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Save the whole list of actions for one direction (GRPH-3666). Only a signed-in
+    person: the owner of the project the agents act in turns actions on or off, the
+    owner of the agents' own project only off. Keys and agents never reach this route."""
+    link = _link_for_person(db, user, link_id)
+    if link.removed_at is not None:
+        raise Refused(409, project_links_svc.filing_state(link),
+                      rule_id="project_links.actions_link_gone")
+    flag_was_set = bool(link.back_fixes_only)
+    try:
+        added, removed = project_links_svc.change_actions(
+            db, link, user_id=user.id, direction=body.direction, actions=body.actions)
+    except PermissionError as e:
+        raise Refused(403, str(e), rule_id="project_links.actions_owner_only") from e
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    if added or removed or (flag_was_set and not link.back_fixes_only):
+        db.commit()
+        if added or removed:
+            events_svc.record_project_link(
+                db, link, surface="rest", user=user, action="change_link_actions",
+                project_ids=(link.from_project_id, link.to_project_id),
+                extra={"changed_by_user_id": user.id, "direction": body.direction,
+                       "turned_on": added, "turned_off": removed})
+    out = project_links_svc.as_dict(link)
+    out["actions"] = project_links_svc.action_state(db, link, user.id)
+    return out
 
 
 @links_router.get("/{link_id}/contract")
