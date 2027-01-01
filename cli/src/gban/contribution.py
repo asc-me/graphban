@@ -772,7 +772,12 @@ def setup_step(client, project: str, repo: Path | str, *, url: str = "",
     terminal: stores nothing and prints the command that would. On a terminal: lists the
     original and its branches, offers fork/follow/own, and stores the choice as a person.
     """
-    origin = origin_address(repo, runner=runner)
+    try:
+        origin = origin_address(repo, runner=runner)
+    except GitHubError as exc:
+        # A checkout with no `git` on PATH is not "not a fork". Setup still finishes.
+        return [_line("config", UNKNOWN, "contribution",
+                      f"could not read origin: {exc}")]
     if origin:
         try:
             stored = _stored_row(client, project, origin)

@@ -304,6 +304,33 @@ def test_setup_on_a_terminal_offers_fork_follow_own_and_stores_the_suggested_bra
     }
 
 
+def test_setup_without_git_on_path_reports_unknown_and_does_not_crash(tmp_path, monkeypatch):
+    """No git binary is not "this is not a fork", and it must not traceback out of setup."""
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    lines = contribution.setup_step(Client(), "core", tmp_path, interactive=False)
+    assert len(lines) == 1 and lines[0]["status"] == UNKNOWN
+    assert "could not read origin" in lines[0]["detail"]
+    assert lines[0]["status"] != FAIL
+
+
+def test_show_and_set_without_git_on_path_refuse_in_a_sentence(
+        tmp_path, monkeypatch, home, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": Client())
+    show = cli_mod.main(["--server", URL, "--project", "core", "contribution", "show"])
+    shown = capsys.readouterr()
+    assert show != 0
+    assert "could not read origin" in shown.err
+    assert "Traceback" not in shown.err and "Traceback" not in shown.out
+    sett = cli_mod.main([
+        "--server", URL, "--project", "core", "contribution", "set", "own"])
+    setting = capsys.readouterr()
+    assert sett != 0
+    assert "could not read origin" in setting.err
+    assert "Traceback" not in setting.err and "Traceback" not in setting.out
+
+
 def test_setup_reports_a_refused_setting_as_a_failed_check_not_a_traceback(
         fork_repo, monkeypatch, home):
     _patch_gh(monkeypatch, Gh())

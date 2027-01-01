@@ -1099,9 +1099,10 @@ def cmd_contribution(args) -> int:
     here = Path.cwd()
     try:
         repo = contribution_mod.repo_address(here, args.repo)
-    except ValueError as exc:
+    except (ValueError, contribution_mod.GitHubError) as exc:
+        why = str(exc) if isinstance(exc, ValueError) else f"could not read origin: {exc}"
         return _refuse(
-            args, str(exc),
+            args, why,
             "run this inside a git checkout with a github.com origin, or pass "
             "--repo host/owner/name",
             result=f"{PROG} {act} did not run.")
