@@ -919,17 +919,21 @@ def build_parser() -> argparse.ArgumentParser:
     bench_har.add_argument("--limit", type=int, default=50, help="most merges to scan")
     bench_har.add_argument("--sabotage-items", default="",
                            help="comma-separated item ids with a red sabotage: ranked first")
-    bench_har.add_argument("--reviews", metavar="PAIRS",
+    bench_har.add_argument("--reviews", metavar="PAIRS", nargs="?", const="-", default=None,
                            help="build review tasks from our own send-backs: PAIRS is a JSON file "
-                                "of {sent_back, signed_off, title?, item?}; a pair is kept only "
-                                "when the fix's test is red on the first commit and green on the "
-                                "second")
+                                "of {sent_back, signed_off, title?, item?}; with no file, the "
+                                "pairs come from the server (--server, --project; --limit caps "
+                                "how many are tried). A pair is kept only when the fix's test is "
+                                "red on the first commit and green on the second")
+    bench_har.add_argument("--server", default=None, help="Graphban base URL (--reviews with no file)")
+    bench_har.add_argument("--project", default=None, help="project id (--reviews with no file)")
     bench_cmp = bench_do.add_parser("compare", help="show two baseline runs side by side")
     bench_cmp.add_argument("runs", nargs=2, metavar="RUN", help="two run ids (or record ids)")
     bench_cmp.add_argument("--server", required=True, help="Graphban base URL")
     bench_cmp.add_argument("--project", required=True, help="project id")
     bench_ad = bench_do.add_parser("adopt", help="post chosen harvested candidates to the repo suite")
-    bench_ad.add_argument("ids", nargs="+", help="candidate ids from `bench harvest`")
+    bench_ad.add_argument("ids", nargs="+", help="candidate ids from `bench harvest`, or review task "
+                          "ids from `bench harvest --reviews` (both tasks of a pair go in together)")
     bench_ad.add_argument("--repo", default=".", help="the git repository (default: here)")
     bench_ad.add_argument("--server", required=True, help="Graphban base URL")
     bench_ad.add_argument("--project", required=True, help="project id")
@@ -3315,11 +3319,19 @@ def _bench_harvest_reviews(args: argparse.Namespace) -> int:
     from .bench import review as review_mod
 
     try:
-        pairs = json.loads(Path(args.reviews).read_text(encoding="utf-8"))
-        if not isinstance(pairs, list) or not all(isinstance(p, dict) for p in pairs):
-            raise ValueError("expected a JSON list of objects")
+        if args.reviews == "-":
+            api_key = os.environ.get(API_KEY_ENV)
+            if not (args.server and args.project and api_key):
+                raise ValueError(f"with no PAIRS file, pass --server and --project and set ${API_KEY_ENV}")
+            pairs = Graphban(args.server, api_key, project_id=args.project).list_sendback_pairs(
+                args.project, limit=args.limit)
+            pairs = pairs[:args.limit]
+        else:
+            pairs = json.loads(Path(args.reviews).read_text(encoding="utf-8"))
+            if not isinstance(pairs, list) or not all(isinstance(p, dict) for p in pairs):
+                raise ValueError("expected a JSON list of objects")
         tasks, dropped = review_mod.harvest_sendbacks(Path(args.repo), pairs)
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (ValueError, RuntimeError, OSError, ObservationRefused) as exc:
         print(f"gbfleet bench harvest --reviews: {exc}", file=sys.stderr)
         return 1
     out = Path(args.repo) / ".gbfleet" / "bench-review-tasks.json"
@@ -3329,7 +3341,8 @@ def _bench_harvest_reviews(args: argparse.Namespace) -> int:
         print(f"{t['id']}: expect={t['expect']} ref={t['ref'][:10]} {t['title']}")
     for d in dropped:
         print(f"dropped {d.merge_sha[:10]}: {d.reason}" + (f" ({d.detail})" if d.detail else ""))
-    print(f"{len(tasks) // 2} pair(s) kept ({len(tasks)} tasks), {len(dropped)} dropped; "
+    kept = sum(1 for t in tasks if t.get("expect") == "bounce")
+    print(f"{kept} pair(s) kept ({len(tasks)} tasks), {len(dropped)} dropped; "
           f"nothing was sent to the server ({out}).")
     return 0
 
@@ -3337,7 +3350,7 @@ def _bench_harvest_reviews(args: argparse.Namespace) -> int:
 def _bench_harvest(args: argparse.Namespace) -> int:
     from .bench import harvest as harvest_mod
 
-    if args.reviews:
+    if args.reviews is not None:
         return _bench_harvest_reviews(args)
 
     sab = frozenset(i.strip() for i in args.sabotage_items.split(",") if i.strip())
@@ -3358,6 +3371,34 @@ def _bench_harvest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_review_tasks(repo: Path) -> dict[str, dict]:
+    """The review tasks `bench harvest --reviews` saved, by id; empty when there are none.
+    A shared sign-off saved twice (an older harvest) is one task belonging to every pair."""
+    from .bench.review import pair_keys
+
+    path = repo / ".gbfleet" / "bench-review-tasks.json"
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    out: dict[str, dict] = {}
+    for r in rows:
+        if not (isinstance(r, dict) and r.get("id")):
+            continue
+        rid = str(r["id"])
+        if rid not in out:
+            held = dict(r)
+            held["pairs"] = pair_keys(held)
+            out[rid] = held
+            continue
+        for key in pair_keys(r):
+            if key not in out[rid]["pairs"]:
+                out[rid]["pairs"].append(key)
+    return out
+
+
 def _bench_adopt(args: argparse.Namespace) -> int:
     from .bench import harvest as harvest_mod
 
@@ -3366,11 +3407,30 @@ def _bench_adopt(args: argparse.Namespace) -> int:
         print(f"gbfleet bench adopt: set ${API_KEY_ENV} to an agent key", file=sys.stderr)
         return 2
     cands = harvest_mod.load_candidates(Path(args.repo))
-    missing = [i for i in args.ids if i not in cands]
+    reviews = _load_review_tasks(Path(args.repo))
+    missing = [i for i in args.ids if i not in cands and i not in reviews]
     if missing:
-        print(f"gbfleet bench adopt: no harvested candidate {', '.join(missing)}; "
-              "run `gbfleet bench harvest` first", file=sys.stderr)
+        print(f"gbfleet bench adopt: no harvested candidate or review task {', '.join(missing)}; "
+              "run `gbfleet bench harvest` (or `harvest --reviews`) first", file=sys.stderr)
         return 1
+    # A review task is adopted with the other task of its pair: the sent-back one counts for
+    # F1, the signed-off one for F2, and one alone would score half of what was found.
+    # A signed-off commit shared by several send-backs belongs to every one of those pairs.
+    from .bench.review import pair_keys
+
+    review_ids: list[str] = []
+    for i in args.ids:
+        if i in cands or i in review_ids:
+            continue
+        mine = set(pair_keys(reviews[i]))
+        mates = [t for t, row in reviews.items() if mine and mine.intersection(pair_keys(row))]
+        for m in mates or [i]:
+            if m not in review_ids:
+                review_ids.append(m)
+        added = [m for m in mates if m != i and m not in args.ids]
+        if added:
+            print(f"adopting {', '.join(added)} with {i}: the two tasks of a pair go in together")
+    args.ids = [i for i in args.ids if i in cands]
     client = Graphban(args.server, api_key, project_id=args.project)
     # Reading the named item is the one extra read adopt needs, on this instance only.
     client.allowed = client.allowed | {"get_item_details"}
@@ -3391,6 +3451,8 @@ def _bench_adopt(args: argparse.Namespace) -> int:
             print(f"dropped {i}: no_spec (no readable item description or merge body)")
             continue
         tasks.append(harvest_mod.to_task(cands[i], args.capability, spec))
+    for i in review_ids:
+        tasks.append({k: v for k, v in reviews[i].items() if k not in ("pair", "pairs")})
     if not tasks:
         print("gbfleet bench adopt: nothing to adopt; every candidate had no_spec or too many "
               "capabilities", file=sys.stderr)
