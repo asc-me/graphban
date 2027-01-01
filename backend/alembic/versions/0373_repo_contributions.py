@@ -5,15 +5,15 @@ Adds `repo_contributions`: one row per project repository with its method
 themselves, and paths never sent. No row reads as `own`. Reversible.
 
 Revision ID: 0372
-Revises: 0371
+Revises: 0372
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0372"
-down_revision: Union[str, None] = "0371"
+revision: str = "0373"
+down_revision: Union[str, None] = "0372"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
