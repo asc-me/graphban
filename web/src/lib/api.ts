@@ -1686,7 +1686,6 @@ export const api = {
   /** The Stack ids a box can be linked to with `%% stack <box>: <id>` (GRPH-3460). */
   specStackIds: (projectId: string) =>
     request<{ ids: SpecStackId[] }>(`/specs/stack-ids?project_id=${encodeURIComponent(projectId)}`),
-  /** Does the live design match the recorded Stack map (GRPH-3460). Counts only when `measured`. */
   /** A live spec's Evidence tab (GRPH-3464). Reads only. */
   specDesignEvidence: (projectId: string, slug: string) =>
     request<SpecDesignEvidence>(`/specs/${encodeURIComponent(slug)}/evidence?project_id=${encodeURIComponent(projectId)}`),
@@ -1699,6 +1698,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ project_id: projectId, slug, commit }),
     }),
+  /** Does the live design match the recorded Stack map (GRPH-3460). Counts only when `measured`. */
   specMatch: (projectId: string) =>
     request<SpecMatch>(`/specs/match?project_id=${encodeURIComponent(projectId)}`),
   // The Spec reader (GRPH-1319). Writes go to the services that own each record.

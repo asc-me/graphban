@@ -2,6 +2,7 @@ import * as React from "react";
 
 import { Button } from "@/components/ui/button";
 import type { SpecDesignEvidence, SpecRuleCheck, SpecTodo } from "@/lib/api";
+import { boxIds } from "@/lib/diagram-edit";
 import { useSpecDesignEvidence, type useSpecDesignSummary, useSpecReview, useSpecStackIds } from "@/lib/queries";
 import { api } from "@/lib/api";
 import { useQueryClient } from "@tanstack/react-query";
@@ -11,19 +12,44 @@ import { useQueryClient } from "@tanstack/react-query";
 
 const LEVEL_TAG = { enforce: "Enforced", observe: "Observing", report: "Reports only" } as const;
 
-/** Add `lines` inside the architecture fence of `body`, replacing any line that already
- *  links or excuses the same box. Exported for tests. */
-export function addDiagramLines(body: string, lines: string[], box?: string): string {
-  const fence = /```mermaid\n([\s\S]*?)```/g;
-  let hit: RegExpExecArray | null = null;
-  for (let m = fence.exec(body); m; m = fence.exec(body)) {
-    if (/%%\s*type:\s*architecture/.test(m[1])) { hit = m; break; }
-    hit ??= m;
+const STACK_PREFIX = /^(app|infra|ext):/;
+
+/** The spec a match-view name belongs to. Stack ids (`app:web`) are not spec boxes. */
+export function specOfBox(name: string): string | null {
+  if (!name.includes(":") || STACK_PREFIX.test(name)) return null;
+  return name.slice(0, name.indexOf(":"));
+}
+
+function bareBox(box: string): string {
+  return box.includes(":") ? box.slice(box.indexOf(":") + 1) : box;
+}
+
+/** Add `lines` inside the architecture fence of `body` that holds `box`, replacing any
+ *  line that already links or excuses the same box. A box from another spec is left
+ *  alone. Exported for tests. */
+export function addDiagramLines(body: string, lines: string[], box?: string, slug?: string): string {
+  if (box && slug) {
+    const owner = specOfBox(box);
+    if (owner && owner !== slug) return body;
   }
-  if (!hit) return body;
+  const fence = /```mermaid\n([\s\S]*?)```/g;
+  const fences: RegExpExecArray[] = [];
+  for (let m = fence.exec(body); m; m = fence.exec(body)) fences.push(m);
+  if (!fences.length) return body;
+  const isArch = (m: RegExpExecArray) => /%%\s*type:\s*architecture/.test(m[1]);
+  let hit: RegExpExecArray | null = null;
+  if (box) {
+    const bare = bareBox(box);
+    hit = fences.find((m) => isArch(m) && boxIds(m[1]).includes(bare))
+      ?? fences.find((m) => boxIds(m[1]).includes(bare))
+      ?? null;
+    if (!hit) return body;
+  } else {
+    hit = fences.find(isArch) ?? fences[0];
+  }
   let inner = hit[1];
   if (box) {
-    const bare = box.includes(":") ? box.slice(box.indexOf(":") + 1) : box;
+    const bare = bareBox(box);
     const esc = bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     inner = inner.split("\n").filter((l) => !new RegExp(`^\\s*%%\\s*(stack|off-map)\\s+${esc}\\s*:`).test(l)).join("\n");
   }
@@ -149,8 +175,10 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
   };
 
   const add = (box: string, kind: "link" | "ex", why = "") => {
-    const bare = box.includes(":") ? box.slice(box.indexOf(":") + 1) : box;
-    const isBox = box.includes(":") && !box.startsWith("app:") && !box.startsWith("infra:") && !box.startsWith("ext:");
+    const owner = specOfBox(box);
+    if (owner && owner !== ev.slug) return;
+    const bare = bareBox(box);
+    const isBox = owner === ev.slug;
     const line = kind === "link" ? `%% stack ${bare}: ${pick}`
       : isBox ? `%% off-map ${bare}: "${why.trim()}"` : `%% undrawn ${box}: "${why.trim()}"`;
     setPending((p) => [...p.filter((x) => x.box !== box), { text: kind === "link" ? `${bare} will link to ${pick}` : `${bare} will be an exception`, lines: [line], box: isBox ? box : undefined }]);
@@ -158,6 +186,10 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
   };
 
   const partActions = (name: string, canLink: boolean) => {
+    const owner = specOfBox(name);
+    if (owner && owner !== ev.slug) {
+      return <span className="ml-2 text-small text-muted" data-testid="other-spec">in spec {owner}</span>;
+    }
     if (!canEdit || !onSave || saved) return null;
     if (pending.some((p) => p.box === name || p.lines[0].includes(name))) return null;
     return (
@@ -387,7 +419,7 @@ export function SpecEvidence({ projectId, slug, title, body, specVersion, canWri
       onReview={async (c) => { await review.mutateAsync(c); }}
       onSave={async (pending) => {
         let next = body;
-        for (const p of pending) next = addDiagramLines(next, p.lines, p.box);
+        for (const p of pending) next = addDiagramLines(next, p.lines, p.box, slug);
         const r = await api.putIdea(projectId, { slug, title, body: next, base: specVersion });
         qc.invalidateQueries({ queryKey: ["spec-design-summary", projectId] });
         return r.spec_version ? `correction v${r.spec_version}` : "a correction";

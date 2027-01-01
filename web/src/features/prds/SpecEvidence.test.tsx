@@ -142,6 +142,33 @@ describe("Evidence tab", () => {
     expect(screen.getByTestId("pending-lines").textContent).toBe("%% stack jobs: app:web");
   });
 
+  it("a box from another spec has no Link buttons and names that spec", () => {
+    const ev = clear();
+    ev.match = { ...ev.match, components: { ...ev.match.components!, unlinked: ["other:jobs"] },
+      counts: { ...ev.match.counts!, components_unlinked: 1 } };
+    render(<SpecEvidenceView ev={ev} canEdit onSave={vi.fn()} stackIds={[{ id: "app:web", label: "Web" }]} />);
+    expect(screen.getByTestId("check-match").textContent).toContain("other:jobs");
+    expect(screen.getByTestId("other-spec").textContent).toBe("in spec other");
+    expect(screen.queryByTestId("link-part")).toBeNull();
+    expect(screen.queryByTestId("excuse-part")).toBeNull();
+    expect(screen.queryByTestId("pending-bar")).toBeNull();
+  });
+
+  it("a same-named box on this spec still links, and the other spec's box does not", () => {
+    const ev = clear();
+    ev.match = { ...ev.match, components: { ...ev.match.components!, unlinked: ["arch:jobs", "other:jobs"] },
+      counts: { ...ev.match.counts!, components_unlinked: 2 } };
+    render(<SpecEvidenceView ev={ev} canEdit onSave={vi.fn()} stackIds={[{ id: "app:web", label: "Web" }]} />);
+    expect(screen.getAllByTestId("link-part")).toHaveLength(1);
+    expect(screen.getAllByTestId("excuse-part")).toHaveLength(1);
+    expect(screen.getByTestId("other-spec").textContent).toBe("in spec other");
+    fireEvent.click(screen.getByTestId("link-part"));
+    fireEvent.change(screen.getByLabelText("Stack part"), { target: { value: "app:web" } });
+    fireEvent.click(screen.getByTestId("part-confirm"));
+    fireEvent.click(screen.getByTestId("see-lines"));
+    expect(screen.getByTestId("pending-lines").textContent).toBe("%% stack jobs: app:web");
+  });
+
   it("a contradicted label and missing labels are named; an unreadable line is not counted", () => {
     const ev = clear();
     ev.labels = { status: "measured", crossings: [{ connection: "arch:a > b", labelled: true, contradicted: true, transit: "tls" }, { connection: "arch:b > c", labelled: false, contradicted: false, transit: null }],
@@ -188,6 +215,40 @@ describe("addDiagramLines", () => {
     expect(out).toContain("a[A]\n%% stack a: app:x\n```");
     expect(out).not.toContain("web/");
     expect(out.endsWith("text")).toBe(true);
+  });
+
+  it("writes into the fence that contains the box, not the first architecture fence", () => {
+    const two = [
+      "## D",
+      "```mermaid",
+      "%% type: architecture",
+      "flowchart LR",
+      "web[Web]",
+      "%% stack web: app:web",
+      "```",
+      "```mermaid",
+      "%% type: architecture",
+      "flowchart LR",
+      "jobs[Jobs]",
+      "```",
+      "tail",
+    ].join("\n");
+    const out = addDiagramLines(two, ["%% stack jobs: app:web"], "arch:jobs", "arch");
+    const fences = [...out.matchAll(/```mermaid\n([\s\S]*?)```/g)].map((m) => m[1]);
+    expect(fences).toHaveLength(2);
+    expect(fences[0]).toContain("%% stack web: app:web");
+    expect(fences[0]).not.toContain("%% stack jobs:");
+    expect(fences[1]).toContain("jobs[Jobs]");
+    expect(fences[1]).toContain("%% stack jobs: app:web");
+    expect(out.endsWith("tail")).toBe(true);
+  });
+
+  it("does not write another spec's box, even when this spec has a box of the same name", () => {
+    const same = "## D\n```mermaid\n%% type: architecture\nflowchart LR\njobs[Jobs]\n%% stack jobs: app:old\n```\n";
+    const out = addDiagramLines(same, ["%% stack jobs: app:web"], "other:jobs", "arch");
+    expect(out).toBe(same);
+    expect(out).toContain("%% stack jobs: app:old");
+    expect(out).not.toContain("app:web");
   });
 });
 
