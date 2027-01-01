@@ -40,6 +40,23 @@ test("an HTML comment is hidden, and one in inline code is shown", async ({ page
 });
 
 for (const width of [1440, 1000, 390]) {
+  test(`at ${width}px the page is no wider than the screen and the title is not cut`, async ({ page }) => {
+    await open(page, width);
+    expect(await overflow(page)).toBeLessThanOrEqual(0);
+    const cut = await page.getByTestId("prd-title").evaluate((el) => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight);
+    expect(cut).toBe(false);
+    const box = (await page.getByTestId("prd-title").boundingBox())!;
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+  });
+}
+
+test("at 1440px the first heading starts within 160px of the top of the page", async ({ page }) => {
+  await open(page, 1440);
+  const box = (await page.locator("#problem").boundingBox())!;
+  expect(box.y).toBeLessThanOrEqual(160);
+});
+
+for (const width of [1440, 1000, 390]) {
   test(`at ${width}px the facts column is ${width >= 768 ? "beside" : "under"} the text and nothing is above it`, async ({ page }) => {
     await open(page, width);
     // Read is the only view a closed PRD or a person who cannot write has, so the column stays on it.

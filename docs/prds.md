@@ -67,13 +67,15 @@ is never cut.
 `usePrdRequests`, `useItems`, the Specs library; no new server call) and shows only when it has
 something: *Reference* (the approved version, its short hash, when it was approved, and
 "Request a rebaseline" for people who can write; the form opens in a dialog and is no longer a
-bar above the text in either view), *Design set*, *Specs* (changed, relied on, ideas
-mentioned), *Linked items* (open ones listed; finished ones behind "N finished"), *Linked
-requests*, *Documents* (reference documents and what cites the PRD), *Number changes*, and
-*History* (versions newest first; selecting one opens the comparison). A closed PRD also shows
-its closed line and the live question. A block that is loading says so; one that failed says
-it could not be read and has Retry, which calls only that block's query. It is never shown as
-empty and never left out, and a failure never hides the text or the outline.
+bar above the text in either view), the status lines a reader used to see in the facts band
+(the live hash when the PRD is not approved, the draft line, the approved line), *Design set*,
+*Specs* (changed, relied on, ideas mentioned in the text being read), *Linked items* (open
+ones listed; finished ones behind "N finished"), *Linked requests*, *Documents* (reference
+documents and what cites the PRD), *Number changes*, and *History* (versions newest first;
+selecting one opens the comparison). A closed PRD also shows its closed line and the live
+question. A block that is loading says so; one that failed says it could not be read and has
+Retry, which calls only that block's query. It is never shown as empty and never left out,
+and a failure never hides the text or the outline.
 
 - **Outline** (`PrdOutline.tsx`): every `##` heading in order, staying in view while the
   text scrolls. The heading being read has `aria-current`. Choosing one scrolls to it,

@@ -214,6 +214,8 @@ describe("the facts in Read", () => {
     expect(within(read).getByTestId("prd-spec-row")).toHaveTextContent("billing 1.0");
     expect(within(read).getByTestId("prd-specs-relies")).toHaveTextContent("Specs this PRD relies on · 1");
     if (status === "closed") expect(within(read).getByTestId("closed-line")).toBeInTheDocument();
+    if (status === "review") expect(within(read).getByTestId("hash-live")).toBeInTheDocument();
+    if (status === "approved") expect(within(read).getByTestId("approved-line")).toBeInTheDocument();
     // In the side column, once: nothing is above the text and nothing is under it.
     expect(within(within(read).getByTestId("prd-read-facts")).getByTestId("hash-baseline")).toBe(baseline);
     expect(screen.queryByTestId("spec-facts")).toBeNull();

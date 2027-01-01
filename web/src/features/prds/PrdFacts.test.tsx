@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   specPrd: vi.fn(), prdRequests: vi.fn(), prdVersions: vi.fn(), items: vi.fn(),
-  requestRebaseline: vi.fn(), myMemberships: vi.fn(),
+  requestRebaseline: vi.fn(), myMemberships: vi.fn(), specLibrary: vi.fn(), closeReport: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -19,10 +19,10 @@ vi.mock("@/lib/api", () => ({
     items: mocks.items,
     requestRebaseline: mocks.requestRebaseline,
     myMemberships: mocks.myMemberships,
+    specLibrary: mocks.specLibrary,
+    closeReport: mocks.closeReport,
     prdRequestSuggestions: vi.fn(async () => []),
     prdRenumbers: vi.fn(async () => []),
-    specLibrary: vi.fn(async () => ({ specs: [], ideas: [], documents_other: [] })),
-    closeReport: vi.fn(async () => ({})),
     prdCoverage: vi.fn(async () => ({ sections: [] })),
   },
 }));
@@ -34,16 +34,16 @@ const H = "sha256:" + "b".repeat(64);
 const prd = {
   id: "GRPH-P1", project_id: "core", status: "approved", version: "v1.0", title: "T",
   body: "## Build\n\nBuild it.", linked: [], created_at: "", updated_at: "", cited_by: [], cited_by_state: "built",
-} as never;
+};
 
 const quiet = { prd_id: "GRPH-P1", status: "approved", version: "v1.0", content_hash: H, baseline_hash: null, baseline_version: null, design_set: null, specs: [], drafts: [] };
 
-function show(extra: { body?: string } = {}) {
+function show(extra: { body?: string; prd?: Record<string, unknown> } = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
       <MemoryRouter>
-        <PrdReadView prd={prd} body={extra.body ?? "## Build\n\nBuild it."} />
+        <PrdReadView prd={{ ...prd, ...extra.prd } as never} body={extra.body ?? prd.body} />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -56,6 +56,8 @@ beforeEach(() => {
   mocks.prdVersions.mockResolvedValue([]);
   mocks.items.mockResolvedValue([]);
   mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
+  mocks.specLibrary.mockResolvedValue({ specs: [], ideas: [], documents_other: [] });
+  mocks.closeReport.mockResolvedValue({});
 });
 afterEach(cleanup);
 
@@ -129,6 +131,69 @@ describe("the Reference block", () => {
     await screen.findByTestId("prd-read-facts");
     await waitFor(() => expect(mocks.myMemberships).toHaveBeenCalled());
     expect(screen.queryByTestId("request-rebaseline-open")).toBeNull();
+  });
+});
+
+describe("status lines on Read", () => {
+  it("shows the live hash, the draft line and the approved line the facts band used to show", async () => {
+    mocks.specPrd.mockResolvedValue({ ...quiet, status: "review", baseline_hash: H, baseline_version: "v1.0" });
+    show({ prd: { status: "review" } });
+    expect(await screen.findByTestId("hash-live")).toBeInTheDocument();
+
+    cleanup();
+    mocks.specPrd.mockResolvedValue({ ...quiet, status: "draft" });
+    show({ prd: { status: "draft" } });
+    expect(await screen.findByTestId("draft-line")).toHaveTextContent("A draft is not the spec");
+
+    cleanup();
+    mocks.specPrd.mockResolvedValue({ ...quiet, baseline_hash: H, baseline_version: "v1.0" });
+    show();
+    expect(await screen.findByTestId("approved-line")).toHaveTextContent("Saving writes the next draft");
+  });
+});
+
+describe("specs", () => {
+  it("mentions an idea that appears only in the unsaved text being read", async () => {
+    mocks.specLibrary.mockResolvedValue({
+      specs: [], documents_other: [],
+      ideas: [{ id: "IDEA-1", slug: "billing-idea", title: "Billing idea" }],
+    });
+    show({ body: "## Build\n\nSee @doc:billing-idea." });
+    const block = await screen.findByTestId("prd-side-specs");
+    expect(await within(block).findByTestId("prd-specs-ideas")).toHaveTextContent("Billing idea");
+  });
+
+  it("says Specs could not be read when the library call fails, and Retry asks that library again", async () => {
+    mocks.specLibrary.mockRejectedValue(new Error("down"));
+    show();
+    const failed = await screen.findByTestId("prd-side-specs");
+    await waitFor(() => expect(failed).toHaveAttribute("data-state", "error"));
+    expect(failed).toHaveTextContent("could not be read");
+    mocks.specLibrary.mockResolvedValue({ specs: [], ideas: [], documents_other: [] });
+    await userEvent.setup().click(within(failed).getByTestId("prd-side-specs-retry"));
+    await waitFor(() => expect(mocks.specLibrary).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId("prd-side-specs")).toBeNull());
+  });
+});
+
+describe("a closed PRD", () => {
+  it("says the live question could not be read when the facts call fails, and Retry asks again", async () => {
+    mocks.specPrd.mockRejectedValue(new Error("down"));
+    mocks.closeReport.mockResolvedValue({
+      closed: { dispositions: [{ section: "S2", disposition: "deferred" }] },
+    });
+    show({ prd: { status: "closed" } });
+    expect(await screen.findByTestId("closed-line")).toBeInTheDocument();
+    const failed = await screen.findByTestId("prd-side-live");
+    await waitFor(() => expect(failed).toHaveAttribute("data-state", "error"));
+    expect(failed).toHaveTextContent("could not be read");
+    expect(screen.queryByTestId("spec-live")).toBeNull();
+    mocks.specPrd.mockResolvedValue({
+      ...quiet, status: "closed",
+      specs: [{ slug: "auth-flow", version: "1.0", relation: "changes", version_state: "approved" }],
+    });
+    await userEvent.setup().click(within(failed).getByTestId("prd-side-live-retry"));
+    expect(await screen.findByTestId("spec-live-row")).toHaveTextContent("auth-flow@1.0");
   });
 });
 

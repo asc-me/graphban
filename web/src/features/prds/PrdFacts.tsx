@@ -30,6 +30,15 @@ export interface BlockState {
   refetch: () => unknown;
 }
 
+/** Two queries one block needs: loading while either is, failed if either failed. Retry asks both. */
+function both(a: BlockState, b: BlockState): BlockState {
+  return {
+    isLoading: a.isLoading || b.isLoading,
+    isError: a.isError || b.isError,
+    refetch: () => { void a.refetch(); void b.refetch(); },
+  };
+}
+
 /** The frame every facts block shares. `empty` removes the block; loading and failure do not. */
 export function FactBlock({ testid, title, state, empty, children }: {
   testid: string; title: string; state: BlockState; empty?: boolean; children: React.ReactNode;
@@ -356,15 +365,45 @@ function HistoryBlock({ prd, body }: { prd: Prd; body: string }) {
   );
 }
 
+/** The status lines the facts band used to show on Read: the live hash, the draft line, the
+ *  approved line. They need the facts read, so a failed read says so rather than dropping them. */
+function StatusBlock({ prd }: { prd: Prd }) {
+  const facts = useSpecPrd(prd.project_id, prd.id);
+  const f = facts.data;
+  const live = !!(f && prd.status !== "approved" && f.baseline_hash);
+  const draft = prd.status === "draft";
+  const approved = prd.status === "approved" && !!f?.baseline_hash;
+  return (
+    <FactBlock testid="prd-side-status" title="Status" state={facts} empty={!live && !draft && !approved}>
+      <div className="flex flex-col gap-1 text-muted">
+        {live && f && <HashChip label="live" hash={f.content_hash} />}
+        {draft && (
+          <span data-testid="draft-line">A draft is not the spec. Default search does not return it.</span>
+        )}
+        {approved && (
+          <span data-testid="approved-line">Saving writes the next draft. This baseline stays what search returns.</span>
+        )}
+      </div>
+    </FactBlock>
+  );
+}
+
 /** A closed PRD says so, and asks its live question when work was deferred. The line needs no
- *  data; the question reads the close report itself and shows only when there is one. */
+ *  data; the question reads the facts and the close report, and a failed read of either says
+ *  so rather than looking as if nothing were waiting. */
 function ClosedBlock({ prd, refresh }: { prd: Prd; refresh: () => void }) {
   const facts = useSpecPrd(prd.project_id, prd.id);
+  const report = useCloseReport(prd.id);
   if (prd.status !== "closed") return null;
+  const deferred = !!report.data?.closed?.dispositions?.some((d) => d.disposition === "deferred");
+  const waiting = (facts.data?.specs ?? []).filter(
+    (s) => s.relation === "changes" && s.version && s.version_state === "approved");
   return (
     <section data-testid="prd-side-closed" className="text-small">
       <p className="mb-2 text-muted" data-testid="closed-line">A closed PRD takes no edits. Changes after the close become a new PRD.</p>
-      <SpecLivePanel prdId={prd.id} projectId={prd.project_id} facts={facts.data} onAnswered={refresh} />
+      <FactBlock testid="prd-side-live" title="Live" state={both(facts, report)} empty={!deferred || waiting.length === 0}>
+        <SpecLivePanel prdId={prd.id} projectId={prd.project_id} facts={facts.data} onAnswered={refresh} />
+      </FactBlock>
     </section>
   );
 }
@@ -388,16 +427,16 @@ function DesignSetBlock({ prd }: { prd: Prd }) {
   );
 }
 
-function SpecsBlock({ prd }: { prd: Prd }) {
+function SpecsBlock({ prd, body }: { prd: Prd; body: string }) {
   const facts = useSpecPrd(prd.project_id, prd.id);
   const f: SpecPrdFacts | undefined = facts.data;
   const lib = useSpecLibrary(prd.project_id);
-  const mentions = (lib.data?.ideas ?? []).some((i) => !!prd.body && mentionsIdea(prd.body, i));
+  const mentions = (lib.data?.ideas ?? []).some((i) => !!body && mentionsIdea(body, i));
   const empty = !(f?.specs?.length) && !(f?.drafts?.length) && !mentions;
   return (
-    <FactBlock testid="prd-side-specs" title="Specs" state={facts} empty={empty}>
+    <FactBlock testid="prd-side-specs" title="Specs" state={both(facts, lib)} empty={empty}>
       <div className="[&>div]:border-b-0 [&>div]:px-0">
-        <PrdSpecsPanel projectId={prd.project_id} facts={f} body={prd.body} />
+        <PrdSpecsPanel projectId={prd.project_id} facts={f} body={body} />
       </div>
     </FactBlock>
   );
@@ -410,9 +449,10 @@ export function PrdSide({ prd, body, hasDiagram, refresh }: {
   return (
     <aside aria-label="PRD facts" data-testid="prd-read-facts" className="flex flex-col gap-5 md:w-72 md:flex-none">
       <ReferenceBlock prd={prd} refresh={refresh} hasDiagram={hasDiagram} />
+      <StatusBlock prd={prd} />
       <ClosedBlock prd={prd} refresh={refresh} />
       <DesignSetBlock prd={prd} />
-      <SpecsBlock prd={prd} />
+      <SpecsBlock prd={prd} body={body} />
       <LinkedItemsBlock prd={prd} />
       <LinkedRequestsBlock prd={prd} />
       <DocumentsBlock prd={prd} />
