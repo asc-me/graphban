@@ -1437,7 +1437,7 @@ REVIEW_SEAT_KEY_REFUSED_WRITES = frozenset({
     "file_suggested_item", "get_design_set", "get_document", "link_code",
     "link_items", "mint_enrolment", "next_cluster", "open_design", "post_comment",
     "propose_rule", "publish_memory", "put_canvas", "put_contract", "put_document",
-    "put_preamble", "put_set_constraints", "recommend_ruling", "record_scan",
+    "put_preamble", "put_set_constraints", "recommend_ruling", "record_scan", "record_spec_review",
     "reject_memory", "release_item", "remove_from_drain", "remove_project_link",
     "report_graphban_issue", "report_utilization", "request_prd_link",
     "request_rebaseline", "request_review", "resolve_finding", "retire_wave",
