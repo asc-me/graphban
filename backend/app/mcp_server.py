@@ -3563,6 +3563,9 @@ def _scoped_item(db: Session, item_id: str, scope_ids: list[str], *,
         if (reached == "read_filed" and tool == "get_item_details"
                 and item.filed_from_project_id == key.project_id):
             return item
+        if reached == "read_filed" and (
+                refusal := authz.link_action_refusal(db, key, tool, item.project_id)):
+            raise refusal
     _out_of_reach(
         db, key, item.project_id, f"item not found: {item_id}",
         f"item {item_id!r} is outside this key's project scope",
@@ -5274,6 +5277,8 @@ def tool_link_items(call: ToolCall) -> Any:
     # A live outbound link makes the far project's items readable for this call
     # only. `writable` stays the key's own projects, so the source must be ours.
     reach = project_links_svc.reaches(db, key.project_id) if key.project_id else []
+    if key.project_id:
+        reach = [*reach, *authz.back_waitable_ids(db, key.project_id)]
     try:
         ia, ib = links_svc.link_endpoints(
             db, args["a"], args["b"],
@@ -5283,6 +5288,10 @@ def tool_link_items(call: ToolCall) -> Any:
         # The hint is added only when the owner can already write that project.
         far = db.get(Item, keys.resolve_item(db, args["b"]) or args["b"])
         near = db.get(Item, keys.resolve_item(db, args["a"]) or args["a"])
+        if (far is not None and near is not None and near.project_id == key.project_id
+                and args.get("type", "dependency") == "dependency"
+                and (off := authz.link_action_refusal(db, key, "link_items", far.project_id))):
+            raise off from refusal
         hint = (authz.missing_link_hint(db, key, "link_items", far.project_id,
                                         link_type=args.get("type"))
                 if far is not None and near is not None
@@ -5309,6 +5318,8 @@ def tool_link_items(call: ToolCall) -> Any:
         _dep_link = project_links_svc.find(db, key.project_id, ib.project_id)
         if _dep_link is not None and _dep_link.is_live:
             authz.refuse_if_narrowed(db, _dep_link, "dependency")
+        authz.require_link_action(db, key.project_id, ib.project_id,
+                                  "wait_on_tickets", "link_items")
     # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
     # like a cycle. What could not be checked is said, not left to read as clean.
     unverified = (items_svc.refuse_unclearable_dependency(db, ia, ib)
@@ -6363,6 +6374,9 @@ def tool_get_prd(call: ToolCall) -> Any:
         # its own PRD is joined to by an accepted PRD link, which it may also edit.
         back_read = reached == "read_filed" and authz.linked_prd_editor(
             db, key.project_id or "", prd) is not None
+        if reached == "read_filed" and not back_read and (
+                refusal := authz.link_action_refusal(db, key, name, prd.project_id)):
+            raise refusal
         if reached != "read" and not back_read:
             _out_of_reach(
                 db, key, prd.project_id, f"prd not found: {args['prd_id']}",

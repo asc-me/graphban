@@ -69,7 +69,7 @@ Links made before the lists existed store the reach they had: forward all eight,
 open and edit actions, and `back_fixes_only` true so the linked side still opens only fixes.
 A new link stores `back_fixes_only` false. Changing a stored list (`link_actions.write_lists`)
 clears that limit. `project_links.as_dict` and `list_touching` return both lists and the flag.
-Nothing enforces them yet; `security/authz.py` still decides.
+`security/authz.py` enforces them for every call across a link, one path for both directions (GRPH-3665).
 
 ## Contract negotiation (GRPH-3668)
 

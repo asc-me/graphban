@@ -338,7 +338,7 @@ def test_the_linked_side_reads_nothing_else_of_the_receiving_project(client, aut
         "title": "Teal gate", "body": "## Secret\nthe teal gate\n", "agent_id": s.w.planner})["id"]
     code, text = _err(client, s.key, "get_prd", {"prd_id": theirs, "agent_id": s.agent})
     assert code == "unauthorized", text
-    assert SCOPE in text and "teal gate" not in text
+    assert ("read_prds" in text or SCOPE in text) and "teal gate" not in text
     code, text = _err(client, s.key, "update_prd", {
         "prd_id": theirs, "agent_id": s.agent, "title": "must not land"})
     assert code == "unauthorized" and "did not file" in text, text

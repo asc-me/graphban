@@ -52,6 +52,8 @@ export function useLeaveGuard(active: boolean) {
   // the current entry, so this re-pushes when `href` changes. Not during a confirmed leave:
   // the walk back passes this page's older entries (`?view=read`, then the bare path), each a
   // new `href`, and a sentinel pushed then sits in front of the walk and can stop it.
+  // Pushing a sentinel while that walk is still going on also cancels the waiting back
+  // in jsdom and the page never leaves.
   React.useEffect(() => {
     if (!active || bypass.current) return;
     pushSentinel();
