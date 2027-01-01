@@ -1288,6 +1288,13 @@ jobs:
     # GitHub-hosted runners cannot reach it. cloud.graphban.dev is a different
     # database — pointing there 404s every GRPH-* item.
     runs-on: [self-hosted, graphban-ledger]
+    # GRPH-3611. This job alone reads the run's job list and the logs of its red jobs, for
+    # the failed receipt and for the small-check comparison. The repository's default token
+    # cannot, so the job asks for that and for the checkout, and for nothing else. The gate
+    # key is a secret, not this token.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Fail if anything that ran did not pass
         id: gate_result
@@ -1321,37 +1328,43 @@ jobs:
       # advisory job would hold the PR. This step computes the small-check list, compares
       # it with the full results this run already produced, and always exits 0. It runs
       # no test. `continue-on-error` keeps a broken comparison from changing the gate.
+      # It reads the log of each red backend job by job id, which answers for a finished
+      # job in a running run (GRPH-2388). The script stops reading logs after 150 seconds
+      # and says which it did not read; `timeout-minutes` is the bound behind that, so a
+      # slow download cannot hold the PR.
       - name: Compare the small check with this run's full results
         if: always() && github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true' && needs.changes.outputs.stamp_only != 'true'
         continue-on-error: true
+        timeout-minutes: 5
         env:
-          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           NEEDS_JSON: ${{ toJSON(needs) }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           python3 scripts/scan_ci.py --backend-plan --base "$BASE_SHA" --head "$HEAD_SHA" \
             > "$RUNNER_TEMP/small-plan.json" || echo '{"mode":"unknown","tests":[],"reasons":["plan not computed"]}' > "$RUNNER_TEMP/small-plan.json"
-          # `gh run view --log-failed` refuses a run that is still in progress, and this
-          # step is part of that run. The script reads each finished red job's own log.
-          gh run view "$RUN_ID" --json jobs > "$RUNNER_TEMP/small-jobs.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/small-jobs.json"
           python3 scripts/fleet_shadow.py --small-check \
             --plan-file "$RUNNER_TEMP/small-plan.json" \
             --needs-json "$NEEDS_JSON" \
-            --jobs-file "$RUNNER_TEMP/small-jobs.json" \
             --github-repo "$GITHUB_REPOSITORY" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
             --base "$BASE_SHA" --head "$HEAD_SHA" \
             --out "$RUNNER_TEMP/small-check.json" \
             --summary "$GITHUB_STEP_SUMMARY"
+      # One record per head and run. `fleet_shadow.py --collect` downloads and joins them.
+      # `overwrite` lets a rerun of the same run replace its record.
       - uses: actions/upload-artifact@v4
-        if: always() && github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true'
+        if: always() && github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true' && needs.changes.outputs.stamp_only != 'true'
         continue-on-error: true
+        timeout-minutes: 5
         with:
           name: small-check
           path: ${{ runner.temp }}/small-check.json
           if-no-files-found: warn
+          overwrite: true
           retention-days: 30
       # GRPH-2771. A step, not a job: a new job would have to join `ci.needs` to satisfy
       # `test_ci_gate_covers_every_job`. Main's unweighted count must not fail the suite,

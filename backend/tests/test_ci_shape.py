@@ -1795,6 +1795,29 @@ _SMALL_PLAN = {
     "left_out": [],
     "full_run_in_group": [],
 }
+_GUARD_FAILED = "FAILED tests/test_guard.py::test_g - boom\n"
+_OTHER_FAILED = "FAILED tests/test_other.py::test_o - boom\n"
+
+
+def _backend_job(conclusion="success", *, minutes=10, pytest_minutes=None, job_id=None):
+    job = {"name": "Backend tests (SQLite) (1/3)", "conclusion": conclusion,
+           "started_at": "2027-01-01T00:00:00Z",
+           "completed_at": f"2027-01-01T00:{minutes:02d}:00Z"}
+    if job_id:
+        job["id"] = job_id
+    if pytest_minutes is not None:
+        job["steps"] = [{"name": "pytest (this shard)", "conclusion": conclusion,
+                         "started_at": "2027-01-01T00:00:00Z",
+                         "completed_at": f"2027-01-01T00:{pytest_minutes:02d}:00Z"}]
+    return job
+
+
+def _pr_run(n, klass="passed", *, day=1, full=600.0, small=60.0, **more):
+    """One collected PR record, as `--small-check` writes it."""
+    return {"commit": f"c{n}", "run_id": 1000 + n, "class": klass,
+            "at": f"2027-01-{day:02d}T00:00:00Z", "failed": [], "caught": [],
+            "left_to_group": [],
+            "cost": {"full_backend_seconds": full, "small_check_seconds": small}, **more}
 
 
 def test_the_replay_puts_every_failed_head_in_exactly_one_class():
@@ -1804,14 +1827,10 @@ def test_the_replay_puts_every_failed_head_in_exactly_one_class():
     no longer equal the number of heads.
     """
     heads = [
-        {"commit": "aaa", "plan": _SMALL_PLAN, "log_complete": True,
-         "log": "FAILED tests/test_guard.py::test_g - boom\n",
-         "failed_tests": ["tests/test_guard.py::test_g"]},
-        {"commit": "bbb", "plan": _SMALL_PLAN, "log_complete": True,
-         "log": "FAILED tests/test_other.py::test_o - boom\n",
-         "failed_tests": ["tests/test_other.py::test_o"]},
+        {"commit": "aaa", "plan": _SMALL_PLAN, "log_complete": True, "log": _GUARD_FAILED},
+        {"commit": "bbb", "plan": _SMALL_PLAN, "log_complete": True, "log": _OTHER_FAILED},
         {"commit": "ccc", "plan": _SMALL_PLAN,
-         "jobs": [{"name": "Backend tests (SQLite) (1/3)", "conclusion": "cancelled"}],
+         "jobs": [_backend_job("cancelled")],
          "log": "The job has exceeded the maximum execution time of 15 minutes\n"},
         {"commit": "ddd", "plan": _SMALL_PLAN, "log_complete": True,
          "log": "FAILED tests/test_migrate.py::test_heads - Multiple head revisions are present\n"},
@@ -1828,6 +1847,23 @@ def test_the_replay_puts_every_failed_head_in_exactly_one_class():
     assert sum(counts[name] for name in fleet_shadow.CLASSES) == 5
     left = next(row for row in replay["heads"] if row["class"] == "left_to_group")
     assert left["left_to_group"] == ["tests/test_other.py::test_o"]
+    assert replay["left_out_most_often"] == {"tests/test_other.py::test_o": 1}
+
+
+def test_the_replay_has_one_row_for_each_head_however_many_runs_failed_on_it():
+    """Two failed runs of one commit are one head. A real failure in one run outranks a
+    machine fault in the other, and the totals count heads, not runs."""
+    replay = fleet_shadow.replay_heads([
+        {"commit": "aaa", "run_id": 1, "plan": _SMALL_PLAN, "jobs": [_backend_job("cancelled")]},
+        {"commit": "aaa", "run_id": 2, "plan": _SMALL_PLAN, "log_complete": True,
+         "log": _OTHER_FAILED},
+        {"commit": "bbb", "run_id": 3, "plan": _SMALL_PLAN, "log_complete": True,
+         "log": _GUARD_FAILED},
+    ])
+    assert [(r["commit"], r["class"], r["failed_runs"]) for r in replay["heads"]] == [
+        ("aaa", "left_to_group", 2), ("bbb", "caught", 1)]
+    assert replay["heads"][0]["run_ids"] == [1, 2]
+    assert replay["counts"]["heads"] == 2 and replay["counts"]["totals_add_up"] is True
 
 
 def test_a_partial_name_list_without_a_log_is_incomplete_unless_a_named_test_was_selected():
@@ -1838,13 +1874,174 @@ def test_a_partial_name_list_without_a_log_is_incomplete_unless_a_named_test_was
     assert incomplete["class"] == "incomplete"
     unread = fleet_shadow.classify_head(
         plan=_SMALL_PLAN, failed_tests=[], log="", log_complete=False,
-        jobs=[{"name": "Backend tests (SQLite) (1/3)", "conclusion": "failure"}])
+        jobs=[_backend_job("failure")])
     assert unread["class"] == "incomplete"
     assert "job log was not read" in unread["why"]
     caught = fleet_shadow.classify_head(
         plan=_SMALL_PLAN, failed_tests=["tests/test_guard.py::test_g"],
         recorded_total=6, log_complete=False)
     assert caught["class"] == "caught"
+    # A shard stopped by its time limit may hide a selected failure: the names are not whole.
+    cut_short = fleet_shadow.classify_head(
+        plan=_SMALL_PLAN, failed_tests=[], log=_OTHER_FAILED, log_complete=True,
+        jobs=[_backend_job("failure"), _backend_job("cancelled")])
+    assert cut_short["class"] == "incomplete"
+    assert "stopped before it finished" in cut_short["why"]
+
+
+def test_a_job_log_is_read_through_githubs_redirect_to_storage():
+    """Bounce point 1. GitHub answers a job-log request with a redirect to blob storage,
+    and storage refuses a request that carries GitHub's token. The token goes to the first
+    host only, and the log comes back.
+
+    Sabotage: put the token in the ordinary headers and storage answers 401: no log is read,
+    and every failed head reads as incomplete.
+    """
+    import http.server
+    import threading
+
+    seen = {}
+
+    class Forge(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen[self.path] = self.headers.get("Authorization")
+            if self.path == "/jobs/7/logs":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/blob")
+                self.end_headers()
+            elif self.headers.get("Authorization"):
+                self.send_response(401)
+                self.end_headers()
+            else:
+                body = ("2027-01-01T00:00:00.0000000Z " + _OTHER_FAILED).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Forge)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        text = fleet_shadow._github_text(
+            f"http://127.0.0.1:{server.server_port}/jobs/7/logs", "the-token")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen["/jobs/7/logs"] == "Bearer the-token"
+    assert seen["/blob"] is None, "the token followed the redirect to storage"
+    assert text is not None, "the job log was not read"
+    assert fleet_shadow.failing_ids(text) == ["tests/test_other.py::test_o"]
+
+
+def test_each_red_backend_log_is_read_and_an_unread_one_is_named():
+    """A log that was not read is named with its reason, and the names are then not whole."""
+    jobs = [_backend_job("failure", job_id=7), _backend_job("failure", job_id=8),
+            _backend_job("success", job_id=9),
+            {"name": "Fleet supervisor tests", "conclusion": "failure", "id": 10}]
+    asked = []
+
+    def fetch(url, token):
+        asked.append(url)
+        return None if url.endswith("/8/logs") else "x\n" * 1000 + _OTHER_FAILED
+
+    logs = fleet_shadow.fetch_job_logs(jobs, "o/r", "tok", fetch=fetch)
+    assert [u.rsplit("/", 2)[1] for u in asked] == ["7", "8"], "only red backend jobs are read"
+    assert (logs["asked"], logs["read"], logs["complete"]) == (2, 1, False)
+    assert logs["unread"][0]["job"] == "Backend tests (SQLite) (1/3)"
+    assert logs["text"] == _OTHER_FAILED.strip(), "only the lines that decide a class are kept"
+    no_token = fleet_shadow.fetch_job_logs(jobs, "o/r", "", fetch=fetch)
+    assert no_token["read"] == 0 and "no token" in no_token["unread"][0]["why"]
+    slow = fleet_shadow.fetch_job_logs(jobs, "o/r", "tok", fetch=fetch, budget=10,
+                                       clock=iter([0, 0, 60, 60]).__next__)
+    assert slow["read"] == 1 and "ran out" in slow["unread"][0]["why"]
+
+
+def test_the_replay_lists_every_day_since_the_start_and_keeps_only_failed_backend_runs(
+        monkeypatch):
+    """Bounce point 2. The newest 100 failed runs reached back two days. Every day since the
+    start is listed, and a failed run whose backend jobs passed is not a head."""
+    import datetime
+
+    urls = []
+    monkeypatch.setattr(fleet_shadow, "_pages",
+                        lambda url, token, key, **kw: (urls.append(url) or ([], "")))
+    fleet_shadow.list_runs("o/r", "tok", since="2026-12-17", status="failure",
+                           today=datetime.date(2026, 12, 19))
+    assert [u.split("created=")[1] for u in urls] == ["2026-12-17", "2026-12-18", "2026-12-19"]
+    assert all("status=failure" in u for u in urls)
+
+    runs = [{"id": 1, "head_sha": "aaa", "created_at": "2026-12-18T00:00:00Z"},
+            {"id": 2, "head_sha": "bbb", "created_at": "2026-12-18T00:00:00Z"}]
+    jobs = {1: [_backend_job("failure", job_id=7)],
+            2: [_backend_job("success"), {"name": "Frontend", "conclusion": "failure"}]}
+    monkeypatch.setattr(fleet_shadow, "list_runs",
+                        lambda repo, token, **kw: (runs if kw["status"] == "failure" else [], []))
+    monkeypatch.setattr(fleet_shadow, "run_jobs", lambda repo, rid, token, attempt=None:
+                        (jobs[rid], ""))
+    monkeypatch.setattr(fleet_shadow, "_github_text", lambda url, token: _GUARD_FAILED)
+    got = fleet_shadow.collect_failed_heads("o/r", since="2026-12-17", token="tok")
+    assert [h["commit"] for h in got["heads"]] == ["aaa"]
+    assert (got["runs_seen"], got["not_backend"]) == (2, 1)
+    head = got["heads"][0]
+    assert head["log_complete"] is True and head["logs"]["read"] == 1
+    assert head["failed_tests"] == ["tests/test_guard.py::test_g"]
+
+
+def test_recorded_failed_heads_come_in_through_the_records_file(tmp_path):
+    """Bounce point 2. The recorded heads are the failed `suite_green` receipts on items.
+    `--records` takes the saved `search_items fields=full` reply. A head whose commit is not
+    in the checkout says so, and is incomplete rather than guessed."""
+    import attest_ci  # the writer of these receipts: the reader is pinned to what it writes
+
+    def receipt(letter, at="2026-12-20T00:00:00+00:00", **said):
+        made = attest_ci.failed_attestation(
+            commit=letter * 40, branch="b", run_url="https://github.com/o/r/actions/runs/77",
+            run_attempt="2", **{"tests": [], **said})
+        return {**made, "recorded_at": at}
+
+    killed = ("Backend tests (Postgres + pgvector) (2/4) timed out — killed by its 30-minute "
+              "timeout-minutes, not a test failure")
+    items = {"results": [
+        {"id": "GRPH-1", "evidence": [
+            receipt("a", jobs=["backend-sqlite"], tests=["tests/test_other.py::test_o"],
+                    errors={"tests/test_other.py::test_o": "AssertionError: a; b"}),
+            receipt("b", jobs=["backend-postgres", "fleet"], total=9,
+                    tests=["tests/test_other.py::test_o", "tests/test_more.py::test_m"]),
+            receipt("c", jobs=["frontend"]),
+            receipt("d", jobs=["backend-sqlite"], at="2026-12-01T00:00:00+00:00"),
+            {"kind": "attestation", "commit": "e" * 40,
+             "predicates": [{"name": "suite_green", "passed": True, "detail": "green"}]}]},
+        {"id": "GRPH-2", "evidence": [
+            receipt("f", jobs=["backend-postgres", "fleet"],
+                    killed=["Fleet supervisor tests timed out", killed])]},
+    ]}
+    heads, stats = fleet_shadow.heads_from_records(items, since="2026-12-17")
+    assert [h["commit"][0] for h in heads] == ["a", "b", "f"]
+    assert stats == {"items": 2, "failed_receipts": 5, "before_since": 1, "not_backend": 1,
+                     "heads": 3}
+    first, second, third = heads
+    assert (first["run_id"], first["run_attempt"]) == (77, 2)
+    assert first["recorded_total"] == 1, "one name and no total: the receipt named them all"
+    assert second["recorded_total"] == 9
+    assert third["jobs"] == [{"name": killed, "conclusion": "cancelled"}], (
+        "only the killed backend job is kept")
+    assert second["failing_jobs"] == ["backend-postgres", "fleet"]
+
+    records = tmp_path / "records.json"
+    records.write_text(json.dumps(items))
+    out = tmp_path / "replay.json"
+    assert fleet_shadow.main(["--replay", "--records", str(records), "--repo", str(REPO),
+                              "--out", str(out)]) == 0
+    replay = json.loads(out.read_text())
+    assert replay["counts"]["heads"] == 3 and replay["counts"]["totals_add_up"] is True
+    rows = {row["commit"][0]: row for row in replay["heads"]}
+    assert rows["a"]["class"] == "incomplete"
+    assert "is not in this checkout" in rows["a"]["why"]
+    assert rows["f"]["class"] == "host_fault", "a time limit needs no commit to be classed"
+    assert replay["collection"]["records"]["not_backend"] == 1
 
 
 def test_the_small_check_comparison_is_a_step_of_the_gate_and_adds_no_job():
@@ -1852,11 +2049,10 @@ def test_the_small_check_comparison_is_a_step_of_the_gate_and_adds_no_job():
 
     A new job would appear in the fleet's check rollup. A pending advisory job holds the
     PR; a failed one reads as red. The comparison is a step of `CI`, continues on error,
-    and runs no test.
+    has a time limit, and runs no test.
     """
     jobs = _workflow()["jobs"]
     assert "small-check" not in jobs
-    assert set(jobs) == set(_workflow()["jobs"])
     gate = jobs["ci"]
     step = next(s for s in gate["steps"]
                 if s.get("name") == "Compare the small check with this run's full results")
@@ -1867,12 +2063,30 @@ def test_the_small_check_comparison_is_a_step_of_the_gate_and_adds_no_job():
     assert "pytest" not in run
     assert "scan_ci.py --backend-plan" in run
     assert "fleet_shadow.py --small-check" in run
+    assert "--run-id" in run and "--run-attempt" in run, "the record names its run"
     assert "attest_ci" not in run
-    upload = next(s for s in gate["steps"] if s.get("uses") == "actions/upload-artifact@v4"
-                  and (s.get("with") or {}).get("name") == "small-check")
-    assert upload.get("continue-on-error") is True
-    text = yaml.safe_dump(gate)
     assert "GRAPHBAN_GATE_KEY" not in (step.get("env") or {})
+    # Bounce point 10: a slow download cannot hold the PR. The script's own budget for
+    # reading logs ends well inside the step's limit, so the record is still written.
+    limit = step.get("timeout-minutes")
+    assert isinstance(limit, int) and limit <= 5
+    assert fleet_shadow.LOG_BUDGET + fleet_shadow.LOG_TIMEOUT < limit * 60 - 60
+    upload = next(s for s in gate["steps"] if s.get("uses") == "actions/upload-artifact@v4"
+                  and (s.get("with") or {}).get("name") == fleet_shadow.ARTIFACT)
+    assert upload.get("continue-on-error") is True
+    assert upload["with"].get("overwrite") is True, "a rerun replaces its record"
+    assert isinstance(upload.get("timeout-minutes"), int)
+
+
+def test_only_the_gate_job_may_read_the_runs_jobs_and_logs():
+    """Bounce point 1. The default token cannot read a job log. The gate job asks for that
+    and for the checkout, and no other job of the workflow is given it."""
+    workflow = _workflow()
+    assert workflow["jobs"]["ci"]["permissions"] == {"contents": "read", "actions": "read"}
+    others = {name for name, job in workflow["jobs"].items()
+              if name != "ci" and "actions" in (job.get("permissions") or {})}
+    assert others == set()
+    assert "actions" not in (workflow.get("permissions") or {})
 
 
 def test_the_small_check_record_never_fails_its_step(tmp_path):
@@ -1884,69 +2098,317 @@ def test_the_small_check_record_never_fails_its_step(tmp_path):
     assert record["runs_no_test"] is True
     assert record["left_to_group_is_fault"] is False
     assert record["suite_green"] == "never emitted by this comparison"
+    assert record["class"] == "passed"
+
+
+def test_the_record_of_a_run_names_its_run_and_reads_the_red_jobs_logs(tmp_path, monkeypatch):
+    """The step's own path: the run's jobs and each red backend job's log come from GitHub,
+    and the record names head, run and attempt so the collection keeps one per head and run.
+
+    Sabotage: drop the log read from `_small_main` and the class is incomplete.
+    """
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(_SMALL_PLAN))
+    asked = []
+    monkeypatch.setattr(fleet_shadow, "run_jobs", lambda repo, rid, token, attempt=None: (
+        asked.append((repo, rid, attempt)) or [_backend_job("failure", job_id=7)], ""))
+    monkeypatch.setattr(fleet_shadow, "_github_text", lambda url, token: _OTHER_FAILED)
+    out = tmp_path / "record.json"
+    needs = json.dumps({"backend-sqlite": {"result": "failure"}})
+    assert fleet_shadow.main([
+        "--small-check", "--plan-file", str(plan), "--needs-json", needs,
+        "--github-repo", "o/r", "--run-id", "55", "--run-attempt", "2", "--token", "tok",
+        "--head", "abc", "--base", "def", "--repo", str(REPO), "--out", str(out)]) == 0
+    record = json.loads(out.read_text())
+    assert asked == [("o/r", "55", "2")]
+    assert (record["commit"], record["run_id"], record["run_attempt"]) == ("abc", "55", "2")
+    assert record["class"] == "left_to_group"
+    assert record["logs"] == {"asked": 1, "read": 1, "unread": [], "complete": True}
+    assert "text" not in record["logs"]
 
 
 def test_a_failure_left_to_the_group_is_recorded_and_is_not_a_fault():
     record = fleet_shadow.compare_small_check(
-        _SMALL_PLAN,
-        log="FAILED tests/test_other.py::test_o - boom\n",
-        log_complete=True, test_files=10,
-        jobs=[{"name": "Backend tests (SQLite) (1/3)", "conclusion": "failure",
-               "started_at": "2027-01-01T00:00:00Z", "completed_at": "2027-01-01T00:10:00Z"}])
+        _SMALL_PLAN, log=_OTHER_FAILED, log_complete=True,
+        jobs=[_backend_job("failure")])
     assert record["failed"] == ["tests/test_other.py::test_o"]
     assert record["left_to_group"] == ["tests/test_other.py::test_o"]
     assert record["caught"] == []
+    assert record["class"] == "left_to_group"
     assert record["left_to_group_is_fault"] is False
     assert record["list"] == ["backend/tests/test_guard.py"]
     assert record["reasons"]
-    assert record["cost"]["small_check_seconds"] == 60.0
 
 
-def test_the_report_shows_the_switch_progress_and_group_estimates():
-    """Acceptance: days, runs, real failures, caught, left to the group, machine time."""
-    replay = fleet_shadow.replay_heads([
-        {"commit": "aaa", "plan": _SMALL_PLAN, "log_complete": True,
-         "log": "FAILED tests/test_guard.py::test_g - boom\n"},
-        {"commit": "bbb", "plan": _SMALL_PLAN, "log_complete": True,
-         "log": "FAILED tests/test_other.py::test_o - boom\n"},
-    ])
-    present = []
-    for i in range(3):
-        rec = fleet_shadow.compare_small_check(
-            _SMALL_PLAN, log="", log_complete=True, test_files=10,
-            jobs=[{"name": "Backend tests (SQLite) (1/3)", "conclusion": "success",
-                   "started_at": "2027-01-01T00:00:00Z",
-                   "completed_at": "2027-01-01T00:10:00Z"}])
-        rec["at"] = f"2027-01-0{i+1}T00:00:00Z"
-        present.append(rec)
-    present[0]["failed"] = ["tests/test_other.py::test_o"]
-    present[0]["left_to_group"] = ["tests/test_other.py::test_o"]
-    present[0]["caught"] = []
-    present[0]["class"] = "left_to_group"
-    report = fleet_shadow.report(replay, present, trial={
-        "results": [{"size": 3, "conclusion": "success"},
-                    {"size": 3, "conclusion": "failure"}]})
+def test_small_check_time_uses_the_shard_weights_and_counts_files_without_one():
+    """Bounce point 5. Guards are about a tenth of the test files and a sixth of the test
+    time, so a share by file count is too low. The share comes from the shard weights. A
+    file with no weight counts as the median, and is counted.
+
+    Sabotage: take the share from the number of files and the estimate is 120 s, not 450.
+    """
+    tests = [f"backend/tests/test_{name}.py" for name in ("guard", "a", "b", "c", "new")]
+    weights = {"tests/test_guard.py": 30.0, "tests/test_a.py": 2.0, "tests/test_b.py": 4.0,
+               "tests/test_c.py": 2.0}  # test_new.py has no weight: median 3.0
+    cost = fleet_shadow.estimate_seconds(
+        _SMALL_PLAN, [_backend_job(minutes=10)], weights=weights, all_tests=tests)
+    assert cost["share"] == round(30 / 41, 4)
+    assert cost["share_basis"] == "backend/tests/shard_weights.json"
+    assert (cost["unweighted_files"], cost["unweighted_selected"]) == (1, 0)
+    assert cost["unweighted_counted_as"] == 3.0
+    assert cost["small_check_seconds"] == round(600 * 30 / 41, 1)
+
+    # Where the pytest step was timed, the share applies to it, and each engine's job
+    # still pays its setup: 480 s of tests, 120 s of setup in one job.
+    timed = fleet_shadow.estimate_seconds(
+        _SMALL_PLAN, [_backend_job(minutes=10, pytest_minutes=8)], weights=weights,
+        all_tests=tests)
+    assert (timed["test_seconds"], timed["setup_seconds"]) == (480.0, 120.0)
+    assert timed["small_check_seconds"] == round(480 * 30 / 41 + 120 * 2, 1)
+
+    plan = {"mode": "small", "tests": [{"path": "backend/tests/test_new.py"}]}
+    bare = fleet_shadow.estimate_seconds(plan, [_backend_job()], weights=weights,
+                                         all_tests=tests)
+    assert bare["unweighted_selected"] == 1 and bare["share"] == round(3 / 41, 4)
+
+    real = fleet_shadow.read_weights(REPO)
+    assert real, "backend/tests/shard_weights.json was not read"
+    share = fleet_shadow.weight_share([], fleet_shadow.backend_test_files(REPO), real)
+    assert share["test_files"] > 100 and share["unweighted_files"] < share["test_files"] // 10
+    report = fleet_shadow.report(None, [
+        _pr_run(1, cost={**cost, "full_backend_seconds": 600.0}),
+        _pr_run(2, cost={**bare, "full_backend_seconds": 600.0})])
+    assert report["unweighted"] == {"runs_with_an_unweighted_selected_file": 1,
+                                    "most_selected_files_without_a_weight": 1,
+                                    "most_test_files_without_a_weight": 1}
+
+
+def test_the_replay_gives_no_rate_and_is_never_added_to_the_pr_runs():
+    """Bounce point 3. The replay holds only failed heads, so it has no rate of its own.
+    With 100 passing PR runs, 10 left-to-group heads in the replay gave a chance of 0.1,
+    and 120 gave 1.2. The chance comes from PR runs alone.
+
+    Sabotage: add the replay's left-to-group count to the PR count and the chance is 0.1.
+    """
+    replay = fleet_shadow.replay_heads(
+        [{"commit": f"r{n}", "plan": _SMALL_PLAN, "log_complete": True, "log": _OTHER_FAILED}
+         for n in range(120)])
+    assert replay["counts"]["left_to_group"] == 120
+    present = [_pr_run(n, day=1 + n % 9) for n in range(100)]
+    report = fleet_shadow.report(replay, present)
+    assert report["p_left_to_group"] == 0.0
+    assert report["left_to_group"] == 0 and report["real_failures"] == 0
+    assert {size: rate["total"] for size, rate in report["group_fail_rate"].items()} == {
+        "1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0, "5": 0.0}
+    assert report["replay"]["left_to_group"] == 120, "the replay is reported, apart"
+    assert report["replay"]["real_failures"] == 120
+    alone = fleet_shadow.report(replay, [])
+    assert alone["p_left_to_group"] is None and alone["group_fail_rate"] == {}
+    assert alone["machine_time_per_merged_change"] == {}
+
+
+def test_a_run_the_small_check_would_stop_is_not_left_to_the_group():
+    """Bounce point 4. A run with one test caught and one left out is stopped by the small
+    check, so it never reaches a group. Ten such PRs gave a chance of 0.1 and give 0.
+
+    Sabotage: count every run that lists a left-out test and the chance is 0.1.
+    """
+    both = fleet_shadow.compare_small_check(
+        _SMALL_PLAN, log=_GUARD_FAILED + _OTHER_FAILED, log_complete=True,
+        jobs=[_backend_job("failure")])
+    assert both["class"] == "caught"
+    assert both["caught"] and both["left_to_group"], "both lists are still recorded"
+    present = [_pr_run(n, day=1 + n % 9) for n in range(90)]
+    present += [{**both, "commit": f"x{n}", "run_id": n, "at": "2027-01-02T00:00:00Z"}
+                for n in range(10)]
+    report = fleet_shadow.report(None, present)
+    assert report["runs"] == 100
+    assert (report["real_failures"], report["caught"], report["left_to_group"]) == (10, 10, 0)
+    assert report["p_left_to_group"] == 0.0
+    assert report["left_out_most_often"] == {}, "only runs left to the group are listed"
+
+
+def test_a_failed_groups_cost_is_divided_among_its_members():
+    """Bounce point 6. A failed group is split by running each member alone, as the trial
+    does: `size` more full runs, divided among `size` members. The cost was a fixed two full
+    runs per change at every size.
+
+    Sabotage: charge each change two full runs for a failed group and size 4 reads 622.7.
+    """
+    present = [_pr_run(n, day=1 + n % 9) for n in range(90)]
+    present += [_pr_run(100 + n, "left_to_group", left_to_group=["tests/test_other.py::t"])
+                for n in range(10)]
+    report = fleet_shadow.report(None, present)
+    assert report["p_left_to_group"] == 0.1
+    assert (report["today_machine_seconds"], report["small_check_seconds"]) == (600.0, 60.0)
+    assert report["machine_time_per_merged_change"]["4"] == round(
+        60 + (150 + (1 - 0.9 ** 4) * 600) / 0.9 ** 4, 1) == 603.1
+    assert [fleet_shadow.split_runs(n) for n in (1, 2, 3, 4, 5)] == [0, 2, 3, 4, 5]
+    for size in (2, 3, 4, 5):
+        fail = 1 - 0.9 ** size
+        cost = report["group_cost"][str(size)]
+        assert cost["failed_group_runs"] == size
+        # `size` full runs among `size` members: one full run each, and only when it fails.
+        assert cost["failed_group_seconds_per_change"] == 600.0
+        assert cost["p_group_fails"] == round(fail, 4)
+        # Each group a change enters costs its share of the run and of a split; it enters
+        # groups until one passes.
+        expect = 60 + (600 / size + fail * 600) / (1 - fail)
+        assert report["machine_time_per_merged_change"][str(size)] == round(expect, 1)
+    alone = report["group_cost"]["1"]
+    assert alone["failed_group_runs"] == 0 and alone["failed_group_seconds_per_change"] == 0
+    assert report["machine_time_per_merged_change"]["1"] == round(60 + 600 / 0.9, 1)
+    assert report["left_out_most_often"] == {"tests/test_other.py::t": 10}
+
+
+def test_the_trials_group_sizes_and_failure_rate_enter_the_estimate():
+    """Bounce point 7. Trial groups hold changes that each passed the full suite alone, so
+    the trial's failure rate is what changes cause together. It adds to the groups the
+    small check leaves a failure to. A size the trial did not record is scaled from the
+    sizes it did, and the report says which.
+    """
+    trial = {"results": [
+        {"group": ["A", "B"], "outcome": "passed"}, {"group": ["C", "D"], "outcome": "passed"},
+        {"group": ["E", "F"], "outcome": "passed"}, {"group": ["G", "H"], "outcome": "failed"},
+        {"group": ["I", "J", "K"], "outcome": "conflict"},
+        {"group": ["P", "Q", "R"], "outcome": "passed"},
+        {"group": ["L", "M"], "outcome": "stale"}, {"group": ["N", "O"], "outcome": "unknown"}]}
+    present = [_pr_run(n, day=1 + n % 9) for n in range(100)]
+    plain = fleet_shadow.report(None, present)
+    tried = fleet_shadow.report(None, present, trial=trial)
+    assert tried["trial"] == {"recorded": True, "groups": 6, "failed": 2, "fail_rate": 0.3333,
+                              "sizes": {"2": {"ran": 4, "failed": 1},
+                                        "3": {"ran": 2, "failed": 1}}}
+    two = tried["group_fail_rate"]["2"]
+    assert two["from_changes_failing_together"] == 0.25 and two["total"] == 0.25
+    assert two["failing_together_from"] == "the trial's 4 groups of 2"
+    four = tried["group_fail_rate"]["4"]
+    assert 0 < four["total"] < 1 and "scaled from the trial's 6 groups" in four[
+        "failing_together_from"]
+    assert plain["group_fail_rate"]["2"]["total"] == 0.0
+    assert "no group" in plain["group_fail_rate"]["2"]["failing_together_from"]
+    assert tried["machine_time_per_merged_change"]["2"] == round(
+        60 + (300 + 0.25 * 600) / 0.75, 1)
+    assert tried["machine_time_per_merged_change"]["2"] > plain[
+        "machine_time_per_merged_change"]["2"]
+    # The trial formed four pairs and two groups of three: 8 changes in pairs, 6 in threes.
+    machine = tried["machine_time_per_merged_change"]
+    assert machine["3"] == round(60 + (200 + 0.5 * 600) / 0.5, 1)
+    assert tried["machine_time_at_the_trial_group_sizes"] == round(
+        (8 * machine["2"] + 6 * machine["3"]) / 14, 1)
+    assert plain["machine_time_at_the_trial_group_sizes"] is None
+
+
+def test_the_report_shows_the_switch_progress_for_each_group_size():
+    """Acceptance: days, runs, real failures, caught, left to the group, machine time.
+
+    Bounce point 9: groups start at 3 and can be raised to 4 or 5, so readiness is reported
+    for each of those sizes, by name.
+    """
+    present = [_pr_run(n, day=1 + n % 9) for n in range(97)]
+    present += [_pr_run(200, "caught"), _pr_run(201, "left_to_group"),
+                _pr_run(202, "host_fault"), _pr_run(203, "incomplete")]
+    report = fleet_shadow.report(None, present)
     for key in ("days", "runs", "real_failures", "caught", "left_to_group",
                 "machine_time_per_merged_change", "group_fail_rate"):
         assert key in report, key
-    assert report["runs"] == 3
-    assert report["caught"] >= 1
-    assert report["left_to_group"] >= 1
-    assert set(report["group_fail_rate"]) == {"2", "3", "4", "5"}
-    assert report["trial"]["recorded"] is True
-    assert report["trial"]["fail_rate"] == 0.5
-    assert report["switch"]["days_needed"] == 7
-    assert report["switch"]["runs_needed"] == 100
-    assert report["switch"]["ready"] is False
+    assert (report["days"], report["runs"]) == (8, 101)
+    assert (report["real_failures"], report["caught"], report["left_to_group"]) == (2, 1, 1)
+    assert (report["undecided"], report["decided_runs"]) == (2, 99)
+    assert set(report["group_fail_rate"]) == {"1", "2", "3", "4", "5"}
+    switch = report["switch"]
+    assert (switch["days_needed"], switch["runs_needed"]) == (7, 100)
+    assert set(switch["sizes"]) == {"3", "4", "5"}
+    assert [switch["sizes"][k]["group_size"] for k in ("3", "4", "5")] == [3, 4, 5]
+    machine = report["machine_time_per_merged_change"]
+    assert machine["3"] > machine["4"] > machine["5"]
+    # Half of 600 s is 300: a small check of 60 s reaches it at three and above.
+    assert switch["ready_sizes"] == [3, 4, 5] and switch["smallest_ready_size"] == 3
+    assert switch["ready"] is True
     assert report["left_to_group_is_fault"] is False
-    assert "tests/test_other.py::test_o" in report["left_out_most_often"]
+
+    heavy = fleet_shadow.report(None, [{**r, "cost": {"full_backend_seconds": 600.0,
+                                                      "small_check_seconds": 110.0}}
+                                       for r in present])
+    assert heavy["switch"]["ready_sizes"] == [4, 5]
+    assert heavy["switch"]["sizes"]["3"]["ready"] is False
+    assert heavy["switch"]["smallest_ready_size"] == 4
+    summary = fleet_shadow._report_summary(heavy)
+    assert "switch ready at group size 3: False" in summary
+    assert "switch ready at group size 4: True" in summary
+
+    early = fleet_shadow.report(None, present[:50])
+    assert early["switch"]["ready"] is False and early["switch"]["ready_sizes"] == []
+    short = fleet_shadow.report(None, [{**r, "at": "2027-01-01T00:00:00Z"} for r in present])
+    assert short["days"] == 0 and short["switch"]["ready"] is False
+
+
+def test_the_collection_joins_one_record_for_each_head_and_run(monkeypatch, tmp_path):
+    """Bounce point 8. Each PR run uploads one `small-check` artifact, and the report needs
+    one list. `--collect` downloads and joins them, one record per head and run, and counts
+    the expired ones and the runs that left none.
+
+    Sabotage: keep every downloaded record and the rerun of one run is counted twice.
+    """
+    import io
+    import zipfile
+
+    def zipped(record):
+        body = io.BytesIO()
+        with zipfile.ZipFile(body, "w") as archive:
+            archive.writestr("small-check.json", json.dumps(record))
+        return body.getvalue()
+
+    def artifact(n, run, *, expired=False, day=2):
+        return {"id": n, "expired": expired, "created_at": f"2027-01-{day:02d}T00:00:00Z",
+                "archive_download_url": f"https://api.github.com/artifacts/{n}/zip",
+                "workflow_run": {"id": run, "head_sha": f"sha{run}"}}
+
+    bodies = {
+        "https://api.github.com/artifacts/1/zip": zipped(
+            {"commit": "sha10", "run_id": "10", "class": "passed", "at": "2027-01-02T01:00:00Z"}),
+        "https://api.github.com/artifacts/2/zip": zipped(
+            {"commit": "sha10", "run_id": "10", "class": "caught", "at": "2027-01-02T00:30:00Z"}),
+        "https://api.github.com/artifacts/3/zip": zipped({"class": "left_to_group"}),
+        "https://api.github.com/artifacts/5/zip": b"not a zip",
+    }
+    artifacts = [artifact(1, 10), artifact(2, 10), artifact(3, 11), artifact(4, 12, expired=True),
+                 artifact(5, 13)]
+    monkeypatch.setattr(fleet_shadow, "_pages", lambda url, token, key, **kw: (artifacts, ""))
+    monkeypatch.setattr(fleet_shadow, "_github_bytes",
+                        lambda url, token="", **kw: (bodies[url], ""))
+    runs = [{"id": n} for n in (10, 11, 12, 13, 14, 15)]
+    monkeypatch.setattr(fleet_shadow, "list_runs", lambda repo, token, **kw: (
+        (runs if kw["status"] == "success" else []), []))
+    jobs = {14: [_backend_job("success")], 15: [_backend_job("skipped")]}
+    monkeypatch.setattr(fleet_shadow, "run_jobs",
+                        lambda repo, rid, token, attempt=None: (jobs[rid], ""))
+    joined = fleet_shadow.collect_small_checks("o/r", "tok")
+    assert joined["counts"] == {"artifacts": 5, "expired": 1, "unreadable": 1, "duplicates": 1,
+                                "records": 2, "pr_runs": 6, "missing": 1,
+                                "no_backend_change": 1}
+    assert joined["since"] == "2027-01-02"
+    assert [(r["commit"], str(r["run_id"]), r["class"]) for r in joined["records"]] == [
+        ("sha11", "11", "left_to_group"), ("sha10", "10", "passed")]
+    assert len(joined["unread"]) == 1 and "artifact 5" in joined["unread"][0]
+
+    # The joined file is what --report reads.
+    present = tmp_path / "present.json"
+    out = tmp_path / "joined.json"
+    assert fleet_shadow.main(["--collect", "--github-repo", "o/r", "--token", "tok",
+                              "--out", str(out)]) == 0
+    present.write_text(out.read_text())
+    report_out = tmp_path / "report.json"
+    assert fleet_shadow.main(["--report", "--present-file", str(present),
+                              "--out", str(report_out)]) == 0
+    report = json.loads(report_out.read_text())
+    assert report["runs"] == 2 and report["left_to_group"] == 1
 
 
 def test_dropping_a_replay_class_makes_the_totals_fail():
     """Sabotage of the caller: a head whose class is missing must not look like a clean total."""
     replay = fleet_shadow.replay_heads([
-        {"commit": "aaa", "plan": _SMALL_PLAN, "log_complete": True,
-         "log": "FAILED tests/test_guard.py::test_g - boom\n"},
+        {"commit": "aaa", "plan": _SMALL_PLAN, "log_complete": True, "log": _GUARD_FAILED},
     ])
     replay["heads"][0]["class"] = "not-a-class"
     counts = fleet_shadow._count_classes(replay["heads"])
