@@ -145,3 +145,13 @@ def test_unknown_action_is_422(client, auth):
     *_, link_id, owner_a, owner_b = _world(client, auth, "bad")
     assert _put(client, owner_b, link_id, "forward", ["fly"]).status_code == 422
     assert _put(client, owner_b, link_id, "sideways", []).status_code == 422
+
+
+def test_a_gone_link_refuses_an_actions_save(client, auth):
+    source, target, key, link_id, owner_a, owner_b = _world(client, auth, "gone")
+    gone = client.delete(f"/api/projects/{target}/links/{link_id}", headers=owner_b)
+    assert gone.status_code == 200, gone.text
+    r = _put(client, owner_b, link_id, "forward", ["read_prds"])
+    assert r.status_code == 409, r.text
+    assert "gone" in r.json()["detail"]
+    assert r.json().get("rule_id") == "project_links.actions_link_gone"

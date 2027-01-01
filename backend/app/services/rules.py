@@ -377,6 +377,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "refused; an action an adopted link rule holds off cannot be turned on (GRPH-3666).",
          "enforced", _src("app/routers/projects.py", "put_link_actions"), "code",
          risk="standard"),
+    Rule("project_links.actions_link_gone", "plan",
+         "A gone link's action list cannot be changed",
+         "Saving actions on a removed project link is refused with 409, naming that the "
+         "link is gone (GRPH-3666).",
+         "enforced", _src("app/routers/projects.py", "put_link_actions"), "code",
+         risk="standard"),
     Rule("project_links.reach", "plan",
          "A project link lets the linking side read and file, not build",
          "Through a live link, an agent holding the linking project may read the linked "

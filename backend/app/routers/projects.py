@@ -1104,7 +1104,8 @@ def put_link_actions(
     owner of the agents' own project only off. Keys and agents never reach this route."""
     link = _link_for_person(db, user, link_id)
     if link.removed_at is not None:
-        raise HTTPException(409, project_links_svc.filing_state(link))
+        raise Refused(409, project_links_svc.filing_state(link),
+                      rule_id="project_links.actions_link_gone")
     flag_was_set = bool(link.back_fixes_only)
     try:
         added, removed = project_links_svc.change_actions(
