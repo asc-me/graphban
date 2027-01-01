@@ -121,7 +121,7 @@ export function ReaderHeader({ kind, children }: { kind: SpecKind; children?: Re
   const [search] = useSearchParams();
   const back = diagramBackPath(search.get("from"));
   return (
-    <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-3" data-testid="spec-reader-header">
+    <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-3 max-md:flex-wrap" data-testid="spec-reader-header">
       <button onClick={() => navigate("/prds")} className="inline-flex items-center gap-1 text-small text-faint hover:text-fg">
         <ArrowLeft size={16} />
         Specs
