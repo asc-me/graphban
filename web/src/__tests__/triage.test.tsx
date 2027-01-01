@@ -2080,9 +2080,10 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
       calls += 1;
       return feed([calls === 1 ? looking : appearing]);
     });
-    m.answerBlockerText.mockImplementation(async (...args: unknown[]) => {
-      const text = String(args[1] ?? "");
-      if (args[2] !== undefined) throw new Error("T during playback sends an ordinary answer");
+    m.answerBlockerText.mockImplementation(async (...[, answer, questionVersion, saysSame]: unknown[]) => {
+      const text = String(answer ?? "");
+      expect(questionVersion).toBe("v1");
+      expect(saysSame).toBeUndefined();
       const given = text.split(/\s+/).join(" ");
       outcome = given === same.split(/\s+/).join(" ") ? "accepted" : "answered_differently";
       return {};
@@ -2097,7 +2098,7 @@ describe("Triage: asking agent and arbiter recommendations (GRPH-3345)", () => {
       expect(screen.queryByRole("button", { name: /Accept recommendation/ })).toBeNull();
       expect(screen.getByRole("button", { name: /Accept the asking agent's answer/ })).toBeInTheDocument();
       await userEvent.setup().keyboard("t");
-      await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-920", same));
+      await waitFor(() => expect(m.answerBlockerText).toHaveBeenCalledWith("GRPH-920", same, "v1"));
       expect(m.acceptRuling).not.toHaveBeenCalled();
       await userEvent.setup().keyboard("4");
       expect(await screen.findByTestId("answered-by", {}, { timeout: 5000 })).toBeInTheDocument();
