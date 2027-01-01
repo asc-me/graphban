@@ -1304,4 +1304,21 @@ def test_backend_history_replays_recent_commits(tmp_path):
     summary = scan_ci.backend_history(tmp_path, limit=5, ref=head, now=2000.0)
     assert summary["commits"] >= 1
     assert "median_selected" in summary and "unknown_file" in summary
+    assert summary["map"] == "app files only" and summary["map_files"] == 0
+    assert "median_selected_not_only_imports" in summary
     assert summary["rows"][0]["commit"] == head
+
+
+def test_backend_history_with_a_recorded_map_counts_what_imports_add(tmp_path):
+    """The replay a reviewer repeats with the map of a real recording. It also counts each
+    plan without the tests that are there only through imports, so the two rules can be
+    told apart on real history."""
+    first = _git_repo(tmp_path)
+    head = _edit(tmp_path, "backend/app/services/util.py", "X = 2\n")
+    recorded = _map(first, **{"util.py": ["backend/tests/test_other.py"], "items.py": []})
+    summary = scan_ci.backend_history(tmp_path, limit=1, test_map=recorded, ref=head, now=2000.0)
+    assert summary["map"] == "recorded" and summary["map_commit"] == first
+    assert summary["map_files"] == 2 and summary["selected"] == 1
+    # test_other ran util.py, test_guard is a guard, test_items only imports it.
+    assert summary["median_selected"] == 3
+    assert summary["median_selected_not_only_imports"] == 2

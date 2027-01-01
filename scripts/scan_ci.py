@@ -684,6 +684,8 @@ def backend_history(repo: pathlib.Path, *, limit: int = 150, test_map: dict | No
     backend_full = backend_unknown = backend_unknown_docs = backend_selected = 0
     selected_counts: list[int] = []
     backend_selected_counts: list[int] = []
+    # Tests selected for a reason other than imports: changed, ran the file, or a guard.
+    not_only_imports: list[int] = []
     touched_backend = 0
     for sha in shas:
         try:
@@ -726,12 +728,17 @@ def backend_history(repo: pathlib.Path, *, limit: int = 150, test_map: dict | No
         else:
             selected += 1
             selected_counts.append(len(plan["tests"]))
+            not_only_imports.append(sum(
+                1 for t in plan["tests"]
+                if any(not r.startswith("imports ") for r in t["reasons"])))
             if backend_touch:
                 backend_selected += 1
                 backend_selected_counts.append(len(plan["tests"]))
     selected_counts.sort()
     backend_selected_counts.sort()
     median = selected_counts[len(selected_counts) // 2] if selected_counts else 0
+    not_only_imports.sort()
+    median_other = not_only_imports[len(not_only_imports) // 2] if not_only_imports else 0
     backend_median = (backend_selected_counts[len(backend_selected_counts) // 2]
                       if backend_selected_counts else 0)
     return {"ref": ref, "limit": limit, "commits": len(rows),
@@ -742,6 +749,9 @@ def backend_history(repo: pathlib.Path, *, limit: int = 150, test_map: dict | No
             "touched_backend": touched_backend, "full": full, "selected": selected,
             "unknown_file": unknown, "unknown_docs": unknown_docs,
             "migrations": migrations, "median_selected": median,
+            # The same plans counted without the tests that are there only through imports.
+            # A measurement for the owner's question; the import rule itself is unchanged.
+            "median_selected_not_only_imports": median_other,
             "backend_full": backend_full, "backend_selected": backend_selected,
             "backend_unknown_file": backend_unknown,
             "backend_unknown_docs": backend_unknown_docs,
