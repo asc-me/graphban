@@ -2021,8 +2021,9 @@ def test_recorded_failed_heads_come_in_through_the_records_file(tmp_path):
     ]}
     heads, stats = fleet_shadow.heads_from_records(items, since="2026-12-17")
     assert [h["commit"][0] for h in heads] == ["a", "b", "f"]
-    assert stats == {"items": 2, "failed_receipts": 5, "before_since": 1, "not_backend": 1,
-                     "heads": 3}
+    assert stats == {"items": 2, "failed_receipts": 5, "before_since": 1, "undated": 0,
+                     "not_backend": 1, "heads": 3, "first_date": "2026-12-20",
+                     "last_date": "2026-12-20"}
     first, second, third = heads
     assert (first["run_id"], first["run_attempt"]) == (77, 2)
     assert first["recorded_total"] == 1, "one name and no total: the receipt named them all"
@@ -2630,6 +2631,43 @@ def test_a_stopped_job_whose_log_was_not_read_is_incomplete():
     assert [h["time_limit_proved"] for h in heads] == [True, False]
     rows = fleet_shadow.replay_heads(heads, plan_for=lambda head: (_SMALL_PLAN, ""))["heads"]
     assert [row["class"] for row in rows] == ["host_fault", "incomplete"]
+
+
+def test_an_undated_receipt_takes_the_date_of_its_commit(tmp_path):
+    """GRPH-3694. Sabotage: give an undated receipt `since` as its date again and the old
+    commit is counted."""
+    import subprocess
+
+    def commit(day, name):
+        (tmp_path / name).write_text(name)
+        env = {**os.environ, "GIT_AUTHOR_DATE": f"{day}T12:00:00+00:00",
+               "GIT_COMMITTER_DATE": f"{day}T12:00:00+00:00",
+               "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "-C", str(tmp_path), "add", name], check=True, env=env)
+        subprocess.run(["git", "-C", str(tmp_path), "commit", "-q", "-m", name], check=True,
+                       env=env)
+        return subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    old, new = commit("2026-11-07", "a"), commit("2027-01-01", "b")
+
+    def receipt(sha):
+        return {"kind": "attestation", "commit": sha, "predicates": [
+            {"name": "suite_green", "passed": False,
+             "detail": "failing jobs: backend-sqlite; first failing tests: tests/test_x.py::t"}]}
+
+    data = {"results": [{"id": "GRPH-1", "evidence": [
+        receipt(old), receipt(new), receipt("f" * 40)]}]}
+    heads, stats = fleet_shadow.heads_from_records(data, since="2026-12-17", repo=tmp_path)
+    assert [h["commit"] for h in heads] == [new]
+    assert (stats["before_since"], stats["undated"], stats["heads"]) == (1, 1, 1)
+    assert (stats["first_date"], stats["last_date"]) == ("2027-01-01", "2027-01-01")
+    summary = fleet_shadow._replay_summary({
+        "counts": {}, "since": "2026-12-17", "first_head_date": "2027-01-01",
+        "last_head_date": "2027-01-01", "collection": {"records": stats}})
+    assert "2027-01-01 to 2027-01-01" in summary and "not counted: 1" in summary
 
 
 def test_a_superseded_run_is_not_a_failed_head(monkeypatch):
