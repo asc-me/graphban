@@ -1428,3 +1428,117 @@ def sendback_pairs(db: Session, project_id: str, *, limit: int = PAIRS_LIMIT_DEF
         if len(out) >= limit:
             break
     return out
+
+
+# --- Outside studies (GRPH-3695, P175 D6) -------------------------------------------------
+# A study is its own record: shown beside the scores, never added to them. Nothing below reads
+# or writes `bench_baselines`, `AttemptTelemetry` or the grid.
+STUDY_FIELD_MAX = {"vendor": 32, "model": 64, "harness": 64, "provider": 64, "studied_on": 10,
+                   "run_by": 128, "url": 512}
+NO_CAPABILITY = "none"
+
+
+def _study_view(r) -> dict:
+    return {"id": r.id, "vendor": r.vendor, "model": r.model, "harness": r.harness,
+            "provider": r.provider, "studied_on": r.studied_on, "run_by": r.run_by,
+            "url": r.url, "runs_per_job": r.runs_per_job,
+            "other_model_ran_same": r.other_model_ran_same, "findings": r.findings or [],
+            "replaced_by_run_id": r.replaced_by_run_id,
+            "created_at": r.created_at.isoformat() if r.created_at else None}
+
+
+def _study_text(body: dict, field: str) -> str:
+    value = body.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise AttemptRefused(f"{field} is required", status=422)
+    value = value.strip()
+    if len(value) > STUDY_FIELD_MAX[field]:
+        raise AttemptRefused(f"{field} must be at most {STUDY_FIELD_MAX[field]} characters",
+                             status=422)
+    return value
+
+
+def _study_findings(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        raise AttemptRefused("findings must be a list", status=422)
+    out = []
+    for f in raw:
+        if not isinstance(f, dict):
+            raise AttemptRefused("every finding must be an object", status=422)
+        role = f.get("role")
+        cap = f.get("capability")
+        text = f.get("text")
+        if not isinstance(role, str) or not role.strip():
+            raise AttemptRefused("every finding needs a role", status=422)
+        if cap != NO_CAPABILITY and cap not in CAPABILITY_LEAVES and cap not in FAMILIES:
+            raise AttemptRefused(
+                f"finding capability must be a capability or {NO_CAPABILITY!r}", status=422)
+        if not isinstance(text, str) or not text.strip():
+            raise AttemptRefused("every finding needs a sentence in text", status=422)
+        numbers = f.get("numbers")
+        if not isinstance(numbers, str) or not numbers.strip():
+            raise AttemptRefused("every finding needs its numbers", status=422)
+        out.append({"role": role.strip(), "capability": cap, "text": text.strip(),
+                    "numbers": numbers.strip()})
+    return out
+
+
+def add_study(db: Session, *, project_id: str, body: dict) -> dict:
+    """Store one outside study. `runs_per_job` is required: a study without it is refused."""
+    from app.models import BenchStudy
+
+    fields = {f: _study_text(body, f) for f in STUDY_FIELD_MAX}
+    try:
+        datetime.strptime(fields["studied_on"], "%Y-%m-%d")
+    except ValueError:
+        raise AttemptRefused("studied_on must be a date, YYYY-MM-DD", status=422)
+    if not fields["url"].lower().startswith(("http://", "https://")):
+        raise AttemptRefused("url must start with http:// or https://", status=422)
+    runs = body.get("runs_per_job")
+    if runs is None:
+        raise AttemptRefused("runs_per_job is required: how many times each job ran",
+                             status=422)
+    if isinstance(runs, bool) or not isinstance(runs, int) or runs < 1:
+        raise AttemptRefused("runs_per_job must be a whole number of at least 1", status=422)
+    other = body.get("other_model_ran_same")
+    if not isinstance(other, bool):
+        raise AttemptRefused("other_model_ran_same must be true or false", status=422)
+    row = BenchStudy(id=str(uuid.uuid4()), project_id=project_id, runs_per_job=runs,
+                     other_model_ran_same=other,
+                     findings=_study_findings(body.get("findings", [])), **fields)
+    db.add(row)
+    db.flush()
+    return _study_view(row)
+
+
+def list_studies(db: Session, project_id: str) -> list[dict]:
+    from app.models import BenchStudy
+
+    q = select(BenchStudy).where(BenchStudy.project_id == project_id)
+    return [_study_view(r) for r in db.scalars(q.order_by(BenchStudy.created_at.desc())).all()]
+
+
+def get_study(db: Session, project_id: str, study_id: str) -> dict:
+    from app.models import BenchStudy
+
+    row = db.get(BenchStudy, study_id)
+    if row is None or row.project_id != project_id:
+        raise AttemptRefused("study not found", status=404)
+    return _study_view(row)
+
+
+def replace_study(db: Session, *, project_id: str, study_id: str, run_id) -> dict:
+    """Mark a study replaced by a bench run of the project that measured the same thing."""
+    from app.models import BenchRun, BenchStudy
+
+    row = db.get(BenchStudy, study_id)
+    if row is None or row.project_id != project_id:
+        raise AttemptRefused("study not found", status=404)
+    if not isinstance(run_id, str) or not run_id:
+        raise AttemptRefused("run_id is required", status=422)
+    run = db.get(BenchRun, run_id)
+    if run is None or run.source_project_id != project_id:
+        raise AttemptRefused("run not found on this project", status=404)
+    row.replaced_by_run_id = run.id
+    db.flush()
+    return _study_view(row)
