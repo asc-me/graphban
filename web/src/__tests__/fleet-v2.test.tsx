@@ -213,4 +213,30 @@ describe("Fleet.v2 catalog and allocation", () => {
     expect(fleet.refetch).toHaveBeenCalled();
     expect(within(screen.getByTestId("fleet-page-tabs")).getAllByText("unavailable")).toHaveLength(2);
   });
+
+  it("names a drain on an older fleet version with that version", () => {
+    fleet.data = {
+      ...BASE,
+      stale_review_key_drains: [
+        { agent_id: "GRPH-A1", name: "gbfleet until (claude)", version: "0.17.0" },
+        { agent_id: "GRPH-A2", name: "gbfleet until", version: "unknown" },
+      ],
+    };
+    renderView();
+    const section = screen.getByTestId("stale-review-key-drains");
+    expect(within(section).getByText("gbfleet until (claude)")).toBeInTheDocument();
+    expect(within(section).getByText("0.17.0")).toBeInTheDocument();
+    expect(within(section).getByText("gbfleet until")).toBeInTheDocument();
+    expect(within(section).getByText("unknown")).toBeInTheDocument();
+  });
+
+  it("does not name a drain when the look found none, or when the server omitted the field", () => {
+    fleet.data = { ...BASE, stale_review_key_drains: [] };
+    const { unmount } = renderView();
+    expect(screen.queryByTestId("stale-review-key-drains")).not.toBeInTheDocument();
+    unmount();
+    fleet.data = { ...BASE };
+    renderView();
+    expect(screen.queryByTestId("stale-review-key-drains")).not.toBeInTheDocument();
+  });
 });

@@ -8495,6 +8495,26 @@ def unreaped(wave: Wave) -> dict[str, str]:
     return out
 
 
+def _divert_superseded(repo: Path, branch: str, divert: str) -> bool:
+    """True when `divert` holds no commit the item branch `branch` does not have (GRPH-3713).
+
+    A wave keeps `diverted[branch]` after a salvage is published on `<branch>--<item>--late`.
+    A later child in the same wave can resume `branch` and carry that divert's commit on to a
+    newer head. Naming the divert then points the item at a commit CI never ran on. Only a
+    divert that is still ahead of `branch` keeps its name.
+    """
+    if not divert or divert == branch:
+        return False
+    target = _branch_head(repo, divert)
+    here = _branch_head(repo, branch)
+    if not target or not here or target == here:
+        return False
+    try:
+        return wt_mod.is_ancestor(repo, target, here)
+    except Exception:  # noqa: BLE001 — unreadable history is not a reason to drop the divert
+        return False
+
+
 def build_outcome(tree: Worktree, reaped: Reaped) -> tuple[str, str]:
     """What the child left at reap, as `(outcome, reason)` (GRPH-1021).
 
@@ -8548,6 +8568,8 @@ def _record_build_outcome(wave: Wave, client: Graphban | None, tree: Worktree,
         wave.failures.append(f"{tree.branch}: build outcome not measured ({why})")
         return
     target, divert = wave.diverted.get(tree.branch, (tree.branch, ""))
+    if _divert_superseded(tree.repo, tree.branch, target):
+        target, divert = tree.branch, ""
     sibling = dict(reaped.siblings or ())
     for index, item in enumerate(held):
         item_outcome, item_why = outcome, why

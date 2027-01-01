@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .suite import Check
+from .suite import MAX_BUILD_CAPABILITIES, Check
 from .validate import FAIL, PASS, component_dir, run_check, split_by_component
 
 RUNS = 3
@@ -186,6 +186,14 @@ def harvest(repo: Path, *, branch: str = "HEAD", since: str = "180d", limit: int
         if not files:
             result.dropped.append(Dropped(sha, "no_tests", title, "no runnable test files"))
             continue
+        touch = [p for p in changed if not is_test_path(p)]
+        caps = capabilities_for_paths(touch)
+        if too_many_capabilities(caps):
+            # Never cut the labels to two: a failure could then count against the wrong one.
+            result.dropped.append(Dropped(sha, "too_many_capabilities", title,
+                                          f"labels {', '.join(caps)}; a build task claims at most "
+                                          f"{MAX_BUILD_CAPABILITIES}"))
+            continue
         # One check per component: a merge whose tests span backend/ and fleet/ is a
         # candidate only when each component's tests are red at the parent and green at it.
         parts = split_by_component(repo, Check(cmd, tuple(files)))
@@ -197,7 +205,7 @@ def harvest(repo: Path, *, branch: str = "HEAD", since: str = "180d", limit: int
         item = m.group(0) if m else ""
         result.candidates.append(Candidate(
             id=f"h-{sha[:10]}", merge_sha=sha, base_sha=parent, title=title, command=cmd,
-            tests=files, touchpoints=[p for p in changed if not is_test_path(p)], item=item,
+            tests=files, touchpoints=touch, item=item,
             sabotage=bool(item and item in red_sabotage), committed_at=ct, body=body.strip()))
     # Red-sabotage items first, then the most recent.
     result.candidates.sort(key=lambda c: (not c.sabotage, -c.committed_at))
@@ -275,10 +283,106 @@ def resolve_spec(c: Candidate, fetch_item=None) -> dict | None:
     return spec_from_body(c.body)
 
 
-def to_task(c: Candidate, capability: str = "B7", spec: dict | None = None) -> dict:
+def _layer(p: str) -> str | None:
+    """First matching layer for `p`. Used only for B3's "no other layer" check, matching
+    `_layer_of` in backend/app/services/harness.py. B1/B2/B4–B8 each test their own
+    predicate, because a path can sit in two layers."""
+    if "/routers/" in f"/{p}/" or p.endswith("docs/api-reference.md") or p == "docs/api-reference.md":
+        return "B1"
+    if p.endswith("mcp_server.py") or p.endswith("tool_tiers.py"):
+        return "B2"
+    if "/services/" in f"/{p}/" and p.endswith(".py"):
+        return "B3"
+    if "/models/" in f"/{p}/" or "models/__init__" in p or "alembic/versions" in p:
+        return "B4"
+    if p.startswith("web/src/features") or p.startswith("web/src/lib"):
+        return "B5"
+    if p.startswith("web/src/components/ui") or p.endswith(".css"):
+        return "B6"
+    if p.startswith("fleet/src/gbfleet/") or p.startswith("cli/") or p.startswith("fleet/"):
+        return "B7"
+    if p.startswith(".github/") or p.startswith("docker") or p.startswith("pyproject"):
+        return "B8"
+    return None
+
+
+_H1_RE = re.compile(r"lease|claim|idempoten|ttl|heartbeat", re.I)
+_STATE_FILES = (
+    "agents.md", "claude.md", ".gbfleet-instruction", ".gitignore", ".cursor/mcp.json",
+    ".grok/config.toml", ".grok/mcp.json",
+)
+
+
+def too_many_capabilities(caps: list[str]) -> bool:
+    return len(caps) > MAX_BUILD_CAPABILITIES
+
+
+def capabilities_for_paths(paths: list[str]) -> list[str]:
+    """The capability ids a merge's changed files show, by the rules of `capabilities` in
+    backend/app/services/harness.py that read paths alone (a test holds the two equal).
+    Falls back to B7 only when no file matches, so a task is never unlabelled."""
+    ps = []
+    for raw in paths:
+        p = raw.strip().replace("\\", "/")
+        while p.startswith("./"):
+            p = p[2:]
+        if p:
+            ps.append(p)
+    hits: list[str] = []
+
+    def add(cap: str) -> None:
+        if cap not in hits:
+            hits.append(cap)
+
+    if any("alembic/versions" in p or "/models/" in f"/{p}/" or "models/__init__" in p for p in ps):
+        add("A4")
+    # Each B leaf tests its own predicate, the way capabilities() in harness.py does.
+    # `_layer` gives a path its FIRST match, so using it here would drop the second leaf
+    # of a hybrid path (cli/.../models/user.rb is B4 and B7).
+    if any("/routers/" in f"/{p}/" or p.endswith("docs/api-reference.md") or p == "docs/api-reference.md"
+           for p in ps):
+        add("B1")
+    if any(p.endswith("mcp_server.py") or p.endswith("tool_tiers.py") for p in ps):
+        add("B2")
+    service_py = [p for p in ps if "/services/" in f"/{p}/" and p.endswith(".py")]
+    other_layers = {L for L in (_layer(p) for p in ps) if L and L != "B3"}
+    if service_py and not other_layers:
+        add("B3")
+    if any("/models/" in f"/{p}/" or "models/__init__" in p for p in ps):
+        add("B4")
+    if any(p.startswith("web/src/features") or p.startswith("web/src/lib") for p in ps):
+        add("B5")
+    if any(p.startswith("web/src/components/ui") or p.endswith(".css") for p in ps):
+        add("B6")
+    if any(p.startswith("fleet/src/gbfleet/") or p.startswith("cli/") or p.startswith("fleet/")
+           for p in ps):
+        add("B7")
+    if any(p.startswith(".github/") or p.startswith("docker") or p.startswith("pyproject")
+           for p in ps):
+        add("B8")
+    if any(_H1_RE.search(p) for p in ps):
+        add("H1")
+    if any(p.endswith("security/authz.py") or p.endswith("keys.py") or "authz" in p
+           or (_TEST_RE.search(p) and "refus" in p.lower()) for p in ps):
+        add("H2")
+    if (any("postgres" in p.lower() or "psycopg" in p.lower() for p in ps)
+            and any("sqlite" in p.lower() for p in ps)):
+        add("H3")
+    if any(p.lower() in _STATE_FILES or p.lower().endswith(s) for p in ps for s in _STATE_FILES):
+        add("E2")
+    if any(p.startswith("docs/") or p.endswith(".md") for p in ps):
+        add("E3")
+    return hits or ["B7"]
+
+
+def to_task(c: Candidate, capability: str | list[str] | None = None, spec: dict | None = None) -> dict:
     """The suite-store task body for a candidate (a build task; the merge is the reference).
     `spec` is `resolve_spec`'s answer; without one the task falls back to the bare title."""
     n = len(c.touchpoints)
+    if capability is None:
+        caps = capabilities_for_paths(c.touchpoints)
+    else:
+        caps = [capability] if isinstance(capability, str) else list(capability)
     spec = spec or {"description": c.title + (f" ({c.item})" if c.item else ""), "acceptance": []}
     # The check's test files are held out of the child's worktree, so they are not named here.
     acceptance = list(spec["acceptance"]) + [
@@ -287,7 +391,7 @@ def to_task(c: Candidate, capability: str = "B7", spec: dict | None = None) -> d
         "id": c.id, "kind": "build", "base_sha": c.base_sha, "reference": c.merge_sha,
         "title": c.title[:256], "description": spec["description"],
         "acceptance": acceptance,
-        "touchpoints": c.touchpoints, "capabilities": [capability],
-        "size_band": "S" if n <= 2 else "M" if n <= 6 else "L",
+        "touchpoints": c.touchpoints, "capabilities": caps,
+        "size_band": "S" if n <= 1 else "M" if n <= 4 else "L",
         "check": {"command": c.command, "tests": c.tests},
     }

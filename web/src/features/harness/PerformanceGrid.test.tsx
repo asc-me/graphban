@@ -48,6 +48,31 @@ const data = {
 } as unknown as HarnessReport;
 
 describe("PerformanceGrid vendor groups (GRPH-2088)", () => {
+  it("shows protocol passes on E1 and ticket sign-offs on the family and work cells", () => {
+    const work = leaf("xai", "grok", "xai", 10, 5);
+    const e1: HarnessCell = {
+      ...work,
+      key: { ...work.key, capability: "E1" },
+      family: "E",
+      label: "E1",
+      protocol_passed: 8,
+      rate: 0.8,
+      series: [{ week: "2026-W45", finished: 10, signed_off: 5, protocol_passed: 8,
+        rate: 0.8, below_floor: false, median_seconds: null }],
+    };
+    const family = { ...fam(work), family: "E", key: { ...work.key, capability: "E" }, leaves: [e1] };
+    render(<PerformanceGrid data={{ ...data, cells: [fam(work), family] }} routing={[]} />);
+    expect(screen.getByTestId("harness-grid-row")).toHaveTextContent("10 runs");
+    expect(screen.getByRole("button", { name: /E family rollup: 5 of 10 signed off/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Expand E into/ }));
+    const protocol = screen.getByRole("button", { name: /E1: 8 of 10 passed protocol checks/ });
+    expect(protocol).toHaveTextContent("80%");
+    fireEvent.click(protocol);
+    expect(screen.getByTestId("harness-panel-xy")).toHaveTextContent("8/10 passed protocol checks");
+    expect(screen.getByTestId("harness-panel-bands")).toHaveTextContent("M 8/10");
+    expect(screen.getByTitle("2026-W45: 8/10 passed protocol checks")).toBeInTheDocument();
+  });
+
   it("shows one xai group with its model row and one model-not-reported row beneath it", () => {
     render(<PerformanceGrid data={data} routing={[]} />);
     const groups = screen.getAllByTestId("harness-grid-group");

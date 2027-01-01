@@ -1,6 +1,6 @@
 [suite]
 id = "gbfleet-template"
-version = "1.0.4"
+version = "1.1.0"
 
 [[task]]
 id = "build-slugify"
@@ -8,8 +8,8 @@ quick = true
 kind = "build"
 base_sha = "root"
 reference = "m1-ref"
-size_band = "S"
-capabilities = ["A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5"]
+size_band = "M"
+capabilities = ["A1", "C2"]
 touchpoints = ["pkg/m1.py", "tests/test_m1.py"]
 [task.brief]
 title = "Implement slugify(text)"
@@ -32,8 +32,8 @@ id = "build-clamp"
 kind = "build"
 base_sha = "root"
 reference = "m2-ref"
-size_band = "S"
-capabilities = ["A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5"]
+size_band = "M"
+capabilities = ["A1", "C2"]
 touchpoints = ["pkg/m2.py", "tests/test_m2.py"]
 [task.brief]
 title = "Implement clamp(x, lo, hi)"
@@ -53,8 +53,8 @@ id = "build-is_palindrome"
 kind = "build"
 base_sha = "root"
 reference = "m3-ref"
-size_band = "S"
-capabilities = ["A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5"]
+size_band = "M"
+capabilities = ["A1", "C2"]
 touchpoints = ["pkg/m3.py", "tests/test_m3.py"]
 [task.brief]
 title = "Implement is_palindrome(s)"
@@ -75,8 +75,8 @@ id = "build-chunk"
 kind = "build"
 base_sha = "root"
 reference = "m4-ref"
-size_band = "S"
-capabilities = ["A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5"]
+size_band = "M"
+capabilities = ["A1", "C2"]
 touchpoints = ["pkg/m4.py", "tests/test_m4.py"]
 [task.brief]
 title = "Implement chunk(xs, n)"
@@ -98,8 +98,8 @@ id = "build-word_count"
 kind = "build"
 base_sha = "root"
 reference = "m5-ref"
-size_band = "S"
-capabilities = ["A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5"]
+size_band = "M"
+capabilities = ["A1", "C2"]
 touchpoints = ["pkg/m5.py", "tests/test_m5.py"]
 [task.brief]
 title = "Implement word_count(s)"
@@ -122,8 +122,8 @@ id = "build-roman"
 kind = "build"
 base_sha = "root"
 reference = "m6-ref"
-size_band = "S"
-capabilities = ["A1", "A3", "A5", "C2", "C1", "E1", "E2", "H5"]
+size_band = "M"
+capabilities = ["A1", "C2"]
 touchpoints = ["pkg/m6.py", "tests/test_m6.py"]
 [task.brief]
 title = "Implement roman(n)"

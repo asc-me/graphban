@@ -360,3 +360,69 @@ def test_adopt_drops_no_spec_candidate_without_posting(repo, monkeypatch, capsys
     assert cli.main(["bench", "adopt", cid, "--repo", str(repo), "--server", "http://x",
                      "--project", "p"]) == 1
     assert fake.sent is None and "no_spec" in capsys.readouterr().out
+
+
+def test_web_features_merge_is_labelled_b5_not_b7():
+    assert H.capabilities_for_paths(
+        ["web/src/features/a.tsx", "web/src/features/a.test.tsx"]) == ["B5"]
+    c = _cand(touchpoints=["web/src/features/a.tsx"])
+    assert H.to_task(c, spec={"description": "d", "acceptance": []})["capabilities"] == ["B5"]
+    assert H.to_task(c, "B7", {"description": "d", "acceptance": []})["capabilities"] == ["B7"]
+
+
+def test_hybrid_path_keeps_every_matching_layer_leaf():
+    """A path that matches two layers keeps both leaves. Sabotage: decide B leaves from
+    `_layer`, which returns only the first match, and the second leaf disappears."""
+    assert H.capabilities_for_paths(
+        ["cli/tests/fixtures/ruby/lib/app/models/user.rb"]) == ["A4", "B4", "B7"]
+    assert H.capabilities_for_paths(["web/src/lib/models/x.ts"]) == ["A4", "B4", "B5"]
+    assert H.capabilities_for_paths(["fleet/src/gbfleet/services/x.py"]) == ["B3", "B7"]
+    assert H.capabilities_for_paths(["web/src/features/routers/a.ts"]) == ["B1", "B5"]
+
+
+def test_size_band_follows_file_count():
+    def band(n):
+        c = _cand(touchpoints=[f"f{i}.py" for i in range(n)])
+        return H.to_task(c, spec={"description": "d", "acceptance": []})["size_band"]
+    assert [band(1), band(2), band(4), band(5)] == ["S", "M", "M", "L"]
+
+
+def test_harvest_drops_three_label_merge_and_keeps_two_label_merge(repo):
+    def files(name, extra):
+        return {f"{name}mod.py": "def ok():\n    return True\n",
+                f"tests/test_{name}.py": f"import {name}mod\n\n\ndef test_it():\n    assert {name}mod.ok()\n",
+                **extra}
+    merge(repo, "three", files("three", {"web/src/features/a.ts": "x", "docs/three.md": "x",
+                                         "backend/app/routers/r.py": ""}))
+    merge(repo, "two", files("two", {"web/src/features/b.ts": "x", "docs/two.md": "x"}))
+    found = run(repo)
+    dropped = {d.title.split()[1]: d for d in found.dropped}
+    assert dropped["three"].reason == "too_many_capabilities"
+    assert all(c in dropped["three"].detail for c in ("B1", "B5", "E3"))
+    assert "two" in [c.title.split()[1] for c in found.candidates]
+
+
+def test_adopt_refuses_three_label_candidate_unless_capability_given(repo, monkeypatch, capsys):
+    three = _cand(id="h-3", touchpoints=["backend/app/routers/x.py", "web/src/features/a.ts", "docs/x.md"])
+    two = _cand(id="h-2", touchpoints=["web/src/features/a.ts", "docs/x.md"])
+    monkeypatch.setattr(H, "load_candidates", lambda r: {"h-3": three, "h-2": two})
+    monkeypatch.setattr(H, "resolve_spec", lambda c, f: {"description": "d", "acceptance": []})
+    for cap, expect in ((None, ["h-2"]), ("B5", ["h-3", "h-2"])):
+        class OkFake(AdoptFake):
+            def adopt_suite(self, *, expected_version, tasks):
+                self.sent = tasks
+                return {"version": 5}
+
+        fake = OkFake()
+        monkeypatch.setattr(cli, "Graphban", lambda *a, **k: fake)
+        monkeypatch.setenv("GBFLEET_API_KEY", "k")
+        argv = ["bench", "adopt", "h-3", "h-2", "--repo", str(repo), "--server", "http://x",
+                "--project", "p", "--expected-version", "1"]
+        if cap:
+            argv += ["--capability", cap]
+        assert cli.main(argv) == 0
+        assert [t["id"] for t in fake.sent] == expect
+        out = capsys.readouterr().out
+        assert ("too_many_capabilities" in out) == (cap is None)
+        if cap:
+            assert fake.sent[0]["capabilities"] == ["B5"]

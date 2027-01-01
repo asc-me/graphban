@@ -190,13 +190,16 @@ def _flags(prd, items: list, deps: dict[str, list], prds_by_id: dict) -> list[di
 
 
 def repo_known_public(db: Session, project_id: str | None) -> bool:
-    """Whether the project's repository is KNOWN to be public. The box records no repository
-    visibility, so this is False: a public reply then carries no pull request link or number.
-    The one place to change when visibility is recorded; unknown must stay False."""
-    return False
+    """Whether the project's primary repository is KNOWN to be public from the recorded
+    answer. Never checked, a failed check and a stale answer all read False; unknown must
+    stay False. The public read does not ask GitHub. See services/repo_visibility."""
+    from app.services import repo_visibility
+
+    return repo_visibility.known_public(db, project_id)
 
 
-def _delivery(items: list, index, has_releases: bool, *, public: bool, show_prs: bool) -> dict:
+def _delivery(db: Session, items: list, index, has_releases: bool, *, public: bool, show_prs: bool,
+              merge_when: dict | None = None, repo_is_public=None) -> dict:
     """Delivery of one PRD: tasks, done, released, latest release, and merged pull requests.
 
     `released` is None when the project has recorded no release: such a project shows merged
@@ -207,6 +210,7 @@ def _delivery(items: list, index, has_releases: bool, *, public: bool, show_prs:
     not leave the server. When it is known public, a task with `severity: security` stays
     off the list until a recorded release contains it."""
     from app.services import audit_export, flow_stages
+    from app.services import releases as releases_svc
 
     prs, released, latest = [], 0, None
     list_prs = (not public) or show_prs
@@ -221,6 +225,10 @@ def _delivery(items: list, index, has_releases: bool, *, public: bool, show_prs:
         else:
             rel = index.first(sha)
             state = "released" if rel else "unreleased"
+            predates_kw = {} if merge_when is None else {"when": merge_when.get(it.id)}
+            if rel is None and releases_svc.predates_records(
+                    db, it, index.first_published, **predates_kw):
+                state = "unknown"  # older than the first recorded range: release not known
         if rel is not None:
             released += 1
             if latest is None or (rel.published_at, rel.version) > (latest.published_at,
@@ -230,13 +238,17 @@ def _delivery(items: list, index, has_releases: bool, *, public: bool, show_prs:
             continue
         if public and (getattr(it, "severity", "") or "") == "security" and state != "released":
             continue
+        url = flow_stages.waited_pr_url(it)
+        ref = flow_stages._pr_ref(url)
+        if public:
+            # Decide from the repository in this pull request's own URL. A missing URL, or a
+            # repository that is not known public, sends nothing — title included.
+            if not ref or repo_is_public is None or not repo_is_public(ref[0]):
+                continue
         pr = {"task": it.key, "title": it.title, "type": it.kind, "state": state,
               "release": rel.version if rel else None}
-        if show_prs:
-            url = flow_stages.waited_pr_url(it)
-            ref = flow_stages._pr_ref(url)
-            if ref:
-                pr["number"], pr["url"] = ref[1], url
+        if show_prs and ref:
+            pr["number"], pr["url"] = ref[1], url
         prs.append(pr)
     return {"tasks": len(items), "done": sum(1 for i in items if i.status == "done"),
             "released": released if has_releases else None,
@@ -298,12 +310,28 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None,
             wstmt = wstmt.where(Prd.project_id == project_id)
         prds_by_id.update({p.id: p for p in db.scalars(wstmt)})
 
+    from app.models import Project
+    from app.services import audit_export
     from app.services import releases as releases_svc
+    from app.services import repo_visibility
 
     # One release read and one index for the whole board: no query per card.
     rel_rows = releases_svc.list_releases(db, project_id) if project_id else []
     index = releases_svc.ReleaseIndex(rel_rows)
-    show_prs = not public or repo_known_public(db, project_id)
+    project = db.get(Project, project_id) if project_id else None
+    # Public replies decide each pull request from the repository in its own URL, so the
+    # list is not gated on the primary repository alone.
+    show_prs = True
+
+    def _repo_is_public(repo: str) -> bool:
+        return repo_visibility.recorded_public(project, repo)
+
+    # One merge-time read for the whole board when any release is recorded.
+    merge_when = None
+    if rel_rows:
+        merged_items = [it for its in by_prd.values() for it in its
+                        if it.status == "done" and audit_export.is_merged(it)]
+        merge_when = audit_export.merge_times(db, merged_items)
 
     lanes: dict[str, list[dict]] = {k: [] for k in LANES}
     for prd in prds:
@@ -320,7 +348,8 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None,
             "drain_live": prd.id in live,
             "note": READY_TO_CLOSE if all_done else None,
             "flags": _flags(prd, items, deps, prds_by_id),
-            "delivery": _delivery(items, index, bool(rel_rows), public=public, show_prs=show_prs),
+            "delivery": _delivery(db, items, index, bool(rel_rows), public=public, show_prs=show_prs,
+                                 merge_when=merge_when, repo_is_public=_repo_is_public),
         })
     # Next: a decomposed PRD with nothing started heads the lane; not-decomposed follows.
     lanes["next"].sort(key=lambda c: 0 if c["rule"] == RULE_DECOMPOSED else 1)

@@ -78,13 +78,16 @@ const QUOTE = /^\s*>\s?/;
 const CODE_FENCE =
   "my-3 overflow-x-auto rounded-lg border border-line-2 bg-surface-2 p-3 font-mono text-[12px] text-fg-2";
 
+const INLINE_CODE_OR_COMMENT = /(`+)(?:(?!\n[ \t]*\n)[\s\S])*?\1|<!--[\s\S]*?-->/g;
+
 /** Drop `<!-- … -->` comments (single- or multi-line) everywhere except inside ``` fences.
  *  A line left empty by the removal becomes blank, so it separates blocks like any blank line. */
 export function stripComments(source: string): string {
   const out: string[] = [];
   let seg: string[] = [];
   const flush = () => {
-    if (seg.length) out.push(seg.join("\n").replace(/<!--[\s\S]*?-->/g, ""));
+    // An inline code span keeps its comment: there it is part of the text, not a comment.
+    if (seg.length) out.push(seg.join("\n").replace(INLINE_CODE_OR_COMMENT, (m) => (m.startsWith("<") ? "" : m)));
     seg = [];
   };
   let fenced = false;
@@ -376,6 +379,37 @@ export function sectionAnchor(heading: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
   return slug || "section";
+}
+
+/** The ids of the headings in document order. The first heading with some words keeps the
+ *  anchor `sectionAnchor` gives it, so a link written today still lands; the second and
+ *  later get `-2`, `-3`, … (GRPH-3682). */
+export function uniqueAnchors(headings: string[]): string[] {
+  const seen = new Map<string, number>();
+  const used = new Set(headings.map(sectionAnchor));
+  return headings.map((h) => {
+    const base = sectionAnchor(h);
+    const n = (seen.get(base) ?? 0) + 1;
+    seen.set(base, n);
+    if (n === 1) return base;
+    let id = `${base}-${n}`;
+    let k = n;
+    while (used.has(id)) id = `${base}-${++k}`;
+    used.add(id);
+    return id;
+  });
+}
+
+/** The `##` headings of a document, in order, with the id each one is given. A `##` inside
+ *  a code fence or a comment is not a heading. */
+export function outlineOf(source: string): { id: string; text: string }[] {
+  const all = parseBlocks(source).filter((b) => b.kind === "heading");
+  const ids = uniqueAnchors(all.map((b) => (b as { text: string }).text));
+  const out: { id: string; text: string }[] = [];
+  all.forEach((b, i) => {
+    if ((b as { level: number }).level === 2) out.push({ id: ids[i], text: (b as { text: string }).text });
+  });
+  return out;
 }
 
 /** App route for a citation. A `/p/:tag/` page keeps the tag; a flat route stays flat. */
@@ -1895,6 +1929,9 @@ function renderList(block: ListBlock, keyBase: string, nested: boolean): React.R
  *  that would be silently lost. A callback: drags stay in the reader, and each commit
  *  reports the fence's moved scene with its diagram index — the order `diagramBlocks`
  *  counts mermaid and sketch fences — so the caller can collect moves and save once. */
+/** What to put beside a `##` heading: the heading's words in, a node or null out. */
+export type HeadingAside = (text: string) => React.ReactNode;
+
 export type BoardMoves = "off" | ((diagramIndex: number, scene: SketchScene) => void);
 
 function MarkdownBody({
@@ -1905,6 +1942,7 @@ function MarkdownBody({
   diagramLocked,
   flowSource,
   boardMoves,
+  headingAside,
 }: {
   source: string;
   /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
@@ -1918,12 +1956,17 @@ function MarkdownBody({
    *  flow from it (GRPH-3255). Absent: the readers draw without the start control. */
   flowSource?: FlowSource;
   boardMoves?: BoardMoves;
+  /** Something drawn at the right of a `##` heading, from its text; null draws none (GRPH-3684). */
+  headingAside?: HeadingAside;
 }) {
   const nodes: React.ReactNode[] = [];
   let key = 0;
   let diagramIndex = 0;
+  const blocks = parseBlocks(source);
+  const headingIds = uniqueAnchors(blocks.flatMap((b) => (b.kind === "heading" ? [b.text] : [])));
+  let headingAt = 0;
 
-  for (const block of parseBlocks(source)) {
+  for (const block of blocks) {
     if (block.kind === "fence") {
       const { lang, body } = block;
       const thisFence = block.index;
@@ -1988,8 +2031,15 @@ function MarkdownBody({
             ? "mt-4 mb-1.5 text-[15px] font-semibold text-fg"
             : "mt-3 mb-1 text-[13px] font-semibold text-muted-2";
       const content = inline(block.text, `h${key}`);
+      const aside = level === 2 && headingAside ? headingAside(block.text) : null;
+      const heading = React.createElement(`h${level}`, { key: aside ? undefined : key++, id: headingIds[headingAt++], className: cls }, content);
       nodes.push(
-        React.createElement(`h${level}`, { key: key++, id: sectionAnchor(block.text), className: cls }, content),
+        aside ? (
+          <div key={key++} className="flex items-baseline justify-between gap-3">
+            {heading}
+            <span className="flex-none">{aside}</span>
+          </div>
+        ) : heading,
       );
       continue;
     }
@@ -2142,6 +2192,7 @@ function MarkdownResolving({
   diagramLocked,
   flowSource,
   boardMoves,
+  headingAside,
 }: {
   source: string;
   tokens: readonly string[];
@@ -2149,6 +2200,8 @@ function MarkdownResolving({
   diagramLocked?: { prdId: string };
   flowSource?: FlowSource;
   boardMoves?: BoardMoves;
+  /** Something drawn at the right of a `##` heading, from its text; null draws none (GRPH-3684). */
+  headingAside?: HeadingAside;
 }) {
   const { projectId, pending } = useCitationProjectId();
   const query = useDiagramCitations(projectId, tokens);
@@ -2165,6 +2218,7 @@ function MarkdownResolving({
       diagramLocked={diagramLocked}
       flowSource={flowSource}
       boardMoves={boardMoves}
+      headingAside={headingAside}
     />
   );
 }
@@ -2176,6 +2230,7 @@ export function Markdown({
   diagramLocked,
   flowSource,
   boardMoves,
+  headingAside,
 }: {
   source: string;
   /** Keyed by the token as written. When set, the caller already checked; no request is made. */
@@ -2188,6 +2243,8 @@ export function Markdown({
   flowSource?: FlowSource;
   /** How read-only sketch boards drag in this document (GRPH-3256). Absent: reader-local. */
   boardMoves?: BoardMoves;
+  /** Something drawn at the right of a `##` heading, from its text; null draws none (GRPH-3684). */
+  headingAside?: HeadingAside;
 }) {
   const tokens = React.useMemo(() => documentCitationTokens(source), [source]);
   // A caller that already holds verdicts, or a document with nothing to check, draws
@@ -2202,6 +2259,7 @@ export function Markdown({
           diagramLocked={diagramLocked}
           flowSource={flowSource}
           boardMoves={boardMoves}
+          headingAside={headingAside}
         />
       </MarkdownInfraIds>
     );
@@ -2215,6 +2273,7 @@ export function Markdown({
         diagramLocked={diagramLocked}
         flowSource={flowSource}
         boardMoves={boardMoves}
+        headingAside={headingAside}
       />
     </MarkdownInfraIds>
   );

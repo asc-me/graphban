@@ -13,6 +13,7 @@ CARRIED = {
     "project_id", "scopes", "roles", "tool_tiers", "fleet_wave", "origin", "posture",
     "prd_id", "review_seat_id", "review_item_id", "arbiter_seat_id",
     "arbiter_question_id", "spec_review_seat_id", "spec_review_slug", "base_url", "expires_at", "name", "minted_by_key_id",
+    "build_only",
 }
 # Columns that are per-key identity or lifecycle state, so are set fresh on the successor.
 FRESH = {
@@ -52,7 +53,7 @@ def test_renewal_carries_every_limiting_column(client):
             "prd_id": "PRD-1", "review_seat_id": "seat1", "review_item_id": "GRPH-1",
             "arbiter_seat_id": "seat2", "arbiter_question_id": "q1",
             "spec_review_seat_id": "seat3", "spec_review_slug": "auth-flow",
-            "minted_by_key_id": "key-that-asked"})
+            "minted_by_key_id": "key-that-asked", "build_only": True})
         db.commit()
     r = client.post("/api/api-keys/renew", json={"key": key["plaintext"]}, headers=h)
     assert r.status_code == 201, r.text

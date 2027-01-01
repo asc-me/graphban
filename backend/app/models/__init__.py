@@ -194,6 +194,14 @@ class Project(Base):
     # normalize_repo_url). `gban setup` matches a checkout's git remote against it before it falls
     # back to the name match. NULL = never set — not "no repository".
     repo_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Whether GitHub reported `repo_url` public at `repo_public_checked_at` (GRPH-3716). NULL =
+    # never checked, or the check failed: unknown, and unknown is treated as private.
+    repo_public: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    repo_public_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Per-repository answers: `{repo: {public: bool|None, checked_at: iso}}` (GRPH-3716). A
+    # public pull request is decided from the repository in its own URL, not from `repo_url`
+    # alone. Missing or stale is unknown. Written by `services/repo_visibility`.
+    repo_visibility: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}", nullable=False)
     # Every repository this project owns, normalized, `repo_url` first (GRPH-2689). A checkout
     # whose remote is ANY of them resolves to this project. Written only through
     # services/projects.set_repos / set_repo_url, which keep `repo_url == repos[0]`. [] = never set.
@@ -2928,6 +2936,11 @@ class ApiKey(Base):
     #: expires or idles out, and reaches only `/api/arbiter` (`deps.ARBITER_WATCHER_KEY_ROUTES`).
     arbiter_watcher: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                                   nullable=False)
+    #: A BUILD-ONLY key (GRPH-3503): a drain mints one per builder. It builds as an
+    #: ordinary worker key and is refused `claim_review`, `sign_off` and `bounce`.
+    #: False is every key minted before this change.
+    build_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
+                                             nullable=False)
     last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Where the deployment using this credential says it can be reached (PRD-21 D6).
     #
@@ -4351,6 +4364,8 @@ class HarnessRollup(Base):
 
     finished: Mapped[int] = mapped_column(Integer, default=0)
     signed_off: Mapped[int] = mapped_column(Integer, default=0)
+    #: E1 alone scores protocol compliance independently of the ticket verdict.
+    protocol_passed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     bounced: Mapped[int] = mapped_column(Integer, default=0)
     median_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_in: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -4371,6 +4386,11 @@ class HarnessRollup(Base):
     turns_reported: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     budget_hits: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     rolled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    #: GRPH-3686. Existing rows default to 1; `harness.ROLL_VERSION` is what a fresh
+    #: roll writes. A week behind that version is re-rolled even when `rolled_at` is
+    #: newer than the telemetry, so old E1 cells (failures only) cannot survive.
+    #: No Python default: a row written outside `roll()` is born at 1 and reads as stale.
+    roll_version: Mapped[int] = mapped_column(Integer, server_default="1")
 
 
 class PlatformRollup(Base):
@@ -4397,6 +4417,10 @@ class PlatformRollup(Base):
     orgs_contributing: Mapped[int] = mapped_column(Integer, default=0)
     finished: Mapped[int] = mapped_column(Integer, default=0)
     signed_off: Mapped[int] = mapped_column(Integer, default=0)
+    #: E1 only: protocol passes, summed from the contributing rollups (GRPH-3686). The E1
+    #: cell is scored on this and never on `signed_off`. Null on every other capability,
+    #: and on an E1 row written before the column existed, which readers leave out.
+    protocol_passed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: The largest share of `finished` any single contributor holds, 0-1. Stored rather than
     #: recomputed at read, because the raw per-org counts do not survive into this table.
     top_org_share: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -6349,6 +6373,8 @@ class ContractNegotiation(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     stop_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The note an owner wrote when sending the negotiation back (GRPH-3673).
+    send_back_note: Mapped[str] = mapped_column(Text, default="", server_default="")
 
     __table_args__ = (
         Index("ix_contract_negotiations_link_id", "link_id"),
@@ -6400,6 +6426,29 @@ class ContractTurn(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     __table_args__ = (Index("ix_contract_turns_negotiation", "negotiation_id", "round"),)
+
+
+class ContractSignature(Base):
+    """One owner's signature on the whole contract text of a negotiation (GRPH-3673).
+
+    `contract_hash` is the hash of the text signed; `clauses` is a snapshot
+    `{clause_id: text}` of it, for what changed since. A cleared signature is marked
+    (`cleared_at`, `cleared_reason`), never deleted.
+    """
+
+    __tablename__ = "contract_signatures"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    negotiation_id: Mapped[str] = mapped_column(ForeignKey("contract_negotiations.id"))
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    user_id: Mapped[str] = mapped_column(String)
+    contract_hash: Mapped[str] = mapped_column(String)
+    clauses: Mapped[dict] = mapped_column(JSON, default=dict)
+    signed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cleared_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+
+    __table_args__ = (Index("ix_contract_signatures_negotiation", "negotiation_id"),)
 
 
 class Installation(Base):
@@ -6515,6 +6564,13 @@ class RepoContribution(Base):
     #: Paths in the repository never sent to the target.
     never_sent_paths: Mapped[list] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]")
+    #: Whether the watcher could read the target with the local GitHub login (GRPH-3556):
+    #: unknown | readable | unreadable. Unknown until a watcher reports a read.
+    target_state: Mapped[str] = mapped_column(
+        String, nullable=False, default="unknown", server_default="unknown")
+    #: When the watcher last read the target. The login itself is never stored.
+    target_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class ArbiterWatcherReport(Base):

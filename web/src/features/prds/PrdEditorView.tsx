@@ -15,10 +15,9 @@ import {
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
-import { lineDiff } from "@/lib/diff";
 import { Markdown } from "@/lib/markdown";
 import { publicApi } from "@/lib/publicApi";
-import { keys, useDismissPrdRenumber, useGrillState, useIntentDiff, useItems, useCloseReport, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
+import { keys, useDismissPrdRenumber, useGrillState, useIntentDiff, useItems, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
 import type { BrokenCitation, Item, PrdStatus, PrdVersion, PrototypeVerdictOut } from "@/lib/types";
 
 import { AssistantPanel } from "@/features/assistant/AssistantPanel";
@@ -28,7 +27,7 @@ import { ApprovalEval } from "./ApprovalEval";
 import { ApprovedIsEarned, GrillProgress } from "./GrillProgress";
 import { useScrollTogether, useScrollTogetherSetting } from "./useScrollTogether";
 import { PrdRequestsPanel } from "./PrdRequests";
-import { useCanWriteProject } from "./SpecReaderView";
+import { RebaselineRequest, VersionHistory, SpecLivePanel } from "./PrdFacts";
 import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
@@ -270,9 +269,12 @@ export function useRefreshPrd(id: string, projectId: string) {
 }
 
 /** The bands over both views: facts, specs, the closed PRD's live question, the rebaseline
- *  action, renumber and watcher notices, and what the last save said. */
-export function PrdBands({ prd, body, saveErr, broken, refresh }: {
+ *  action, renumber and watcher notices, and what the last save said. Edit keeps the facts
+ *  and specs above the text. Read shows the same two under its text (`PrdFacts`), so the
+ *  text starts near the top of the page and no reader loses them (GRPH-3682). */
+export function PrdBands({ prd, body, saveErr, broken, refresh, factsAboveText = true }: {
   prd: import("@/lib/types").Prd; body: string; saveErr: string; broken: BrokenCitation[]; refresh: () => void;
+  factsAboveText?: boolean;
 }) {
   const id = prd.id;
   const closed = prd.status === "closed";
@@ -283,15 +285,21 @@ export function PrdBands({ prd, body, saveErr, broken, refresh }: {
   const hasDiagram = diagramFenceSignature(body) !== "";
   return (
     <>
-      <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
-      <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />
-      {closed && <SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} />}
-      {diagramLocked && <RebaselineAction prdId={id} hasDiagram={hasDiagram} onDone={refresh} />}
-      <RenumberNotice
-        notices={renumbers}
-        busy={dismissRenumber.isPending}
-        onDismiss={(noticeId) => dismissRenumber.mutate(noticeId)}
-      />
+      {factsAboveText && <PrdFacts prd={prd} />}
+      {closed && factsAboveText && (
+        <div className="flex-none border-b border-line px-5 py-2"><SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} /></div>
+      )}
+      {diagramLocked && factsAboveText && (
+        // The facts band above already shows the baseline, so Edit takes the request alone.
+        <RebaselineRequest prd={prd} refresh={refresh} hasDiagram={hasDiagram} className="flex-none border-b border-line px-5 py-2" />
+      )}
+      {factsAboveText && (
+        <RenumberNotice
+          notices={renumbers}
+          busy={dismissRenumber.isPending}
+          onDismiss={(noticeId) => dismissRenumber.mutate(noticeId)}
+        />
+      )}
       <WatcherOptInBand prdId={id} />
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
       {broken.length > 0 && (
@@ -311,6 +319,19 @@ export function PrdBands({ prd, body, saveErr, broken, refresh }: {
   );
 }
 
+/** What the server says about this PRD: its status line, baseline and live hashes, design set,
+ *  and the specs it changes, relies on and mentions. Edit shows it above the text and Read
+ *  under it. It reads the stored PRD, not the text being edited. */
+export function PrdFacts({ prd }: { prd: import("@/lib/types").Prd }) {
+  const { data: facts } = useSpecPrd(prd.project_id, prd.id);
+  return (
+    <>
+      <SpecFactsBand status={prd.status} facts={facts} closed={prd.status === "closed"} />
+      <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />
+    </>
+  );
+}
+
 /** One half of the phone's Source / Preview switch. */
 function PaneBtn({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
   return (
@@ -322,67 +343,6 @@ function PaneBtn({ label, active, onClick }: { label: string; active: boolean; o
     >
       {label}
     </button>
-  );
-}
-
-/** The rebaseline action an approved diagram links to. The baseline stays until the grill earns a new one. */
-function RebaselineAction({ prdId, hasDiagram, onDone }: { prdId: string; hasDiagram: boolean; onDone: () => void }) {
-  const [reasonType, setReasonType] = React.useState("correction");
-  const [reason, setReason] = React.useState("");
-  const [err, setErr] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
-
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setErr("");
-    try {
-      await api.requestRebaseline(prdId, { reason_type: reasonType, reason });
-      setReason("");
-      onDone();
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <form
-      id="request-rebaseline"
-      data-testid="request-rebaseline"
-      onSubmit={submit}
-      className="flex flex-none flex-wrap items-center gap-2 border-b border-line px-5 py-2 text-small text-muted"
-    >
-      <span className="text-fg-2">
-        Request a rebaseline to change {hasDiagram ? "a diagram in " : ""}this approved PRD.
-      </span>
-      <select
-        aria-label="Rebaseline reason type"
-        value={reasonType}
-        onChange={(e) => setReasonType(e.target.value)}
-        className="rounded border border-control bg-surface px-1 py-0.5"
-      >
-        <option value="learning">learning</option>
-        <option value="scope-change">scope-change</option>
-        <option value="correction">correction</option>
-      </select>
-      <input
-        aria-label="Rebaseline reason"
-        value={reason}
-        onChange={(e) => setReason(e.target.value)}
-        className="min-w-48 flex-1 rounded border border-control bg-surface px-1.5 py-0.5 text-fg-2"
-      />
-      <button
-        type="submit"
-        data-testid="request-rebaseline-submit"
-        disabled={busy || !reason.trim()}
-        className="rounded border border-control px-2 py-0.5 text-fg-2 disabled:opacity-50"
-      >
-        {busy ? "Requesting…" : "Request rebaseline"}
-      </button>
-      {err && <p className="basis-full text-st-blocked" data-testid="rebaseline-error">{err}</p>}
-    </form>
   );
 }
 
@@ -404,63 +364,6 @@ function SpecFactsBand({ status, facts, closed }: { status: PrdStatus; facts?: i
       )}
       {closed && <span data-testid="closed-line">A closed PRD takes no edits. Changes after the close become a new PRD.</span>}
       {facts?.design_set && <DesignSetSummary ds={facts.design_set} />}
-    </div>
-  );
-}
-
-/** GRPH-3388: a PRD closed with deferred work leaves each version it produced approved until a
- *  person says it is live. Only "Mark live" is offered: the server stores a true answer and
- *  nothing for false, so a "not live" reply could not be told from no reply. Leaving a version
- *  alone is the not-live answer. A version already live, or one a newer lock superseded, is not
- *  asked about. Without write access the state shows and the controls do not. */
-function SpecLivePanel({ prdId, projectId, facts, onAnswered }: {
-  prdId: string; projectId: string; facts?: import("@/lib/api").SpecPrdFacts; onAnswered: () => void;
-}) {
-  const { data: report } = useCloseReport(prdId);
-  const canWrite = useCanWriteProject(projectId);
-  const [err, setErr] = React.useState<Record<string, string>>({});
-  const [busy, setBusy] = React.useState("");
-  const deferred = !!report?.closed?.dispositions?.some((d) => d.disposition === "deferred");
-  if (!deferred) return null;
-  const waiting = (facts?.specs ?? []).filter(
-    (s) => s.relation === "changes" && s.version && s.version_state === "approved");
-  if (!waiting.length) return null;
-
-  async function markLive(key: string) {
-    setBusy(key);
-    setErr((e) => ({ ...e, [key]: "" }));
-    try {
-      await api.answerSpecLive(prdId, { [key]: true });
-      onAnswered();
-    } catch (e) {
-      setErr((m) => ({ ...m, [key]: errText(e) }));
-    } finally {
-      setBusy("");
-    }
-  }
-
-  return (
-    <div className="flex-none border-b border-line px-5 py-2 text-small" data-testid="spec-live">
-      <div className="text-muted">
-        This PRD closed with work deferred. These versions stay approved until a person marks them live.
-      </div>
-      <ul className="mt-1 space-y-1">
-        {waiting.map((s) => {
-          const key = `${s.slug}@${s.version}`;
-          return (
-            <li key={key} className="flex flex-wrap items-center gap-2" data-testid="spec-live-row">
-              <span className="font-mono text-meta">{key}</span>
-              <span className="text-muted">approved, not live</span>
-              {canWrite && (
-                <Button size="sm" variant="outline" disabled={busy === key} onClick={() => markLive(key)}>
-                  Mark live
-                </Button>
-              )}
-              {err[key] && <span role="alert" className="text-red-500" data-testid="spec-live-error">{err[key]}</span>}
-            </li>
-          );
-        })}
-      </ul>
     </div>
   );
 }
@@ -652,74 +555,6 @@ function LinkItemsMenu({ prdId, linked, onChange }: { prdId: string; linked: str
         })}
       </DropdownMenuContent>
     </DropdownMenu>
-  );
-}
-
-function VersionHistory({
-  versions,
-  currentVersion,
-  diffVersion,
-  onSelect,
-  draftBody,
-}: {
-  versions: PrdVersion[];
-  currentVersion: string;
-  diffVersion: PrdVersion | null;
-  onSelect: (v: PrdVersion | null) => void;
-  draftBody: string;
-}) {
-  return (
-    <div>
-      <div className="mb-2 font-mono text-[10px] uppercase tracking-wide text-faint">Version history</div>
-      <div className="space-y-1.5">
-        {versions.map((v) => (
-          <button
-            key={v.id}
-            onClick={() => onSelect(diffVersion?.id === v.id ? null : v)}
-            className={cn(
-              "flex w-full items-start gap-2.5 rounded-[10px] border p-2.5 text-left transition-colors",
-              diffVersion?.id === v.id ? "border-control-hover bg-surface-3" : "border-control bg-surface-2 hover:border-control-hover",
-            )}
-          >
-            <span className="rounded bg-surface-4 px-1.5 py-0.5 font-mono text-[10px] text-muted-2">{v.version}</span>
-            <div className="min-w-0 flex-1">
-              <div className="text-[12px] text-fg-2">{v.note}</div>
-              <div className="font-mono text-[10px] text-faint">{v.date}</div>
-            </div>
-            {v.version === currentVersion && (
-              <span className="font-mono text-[9px] uppercase text-accent">current</span>
-            )}
-          </button>
-        ))}
-      </div>
-
-      {diffVersion && diffVersion.body && (
-        <div className="mt-4">
-          <div className="mb-2 font-mono text-[10px] uppercase tracking-wide text-faint">
-            Diff · {diffVersion.version} → draft
-          </div>
-          <div className="overflow-x-auto rounded-lg border border-line-2 bg-surface-2 p-2 font-mono text-small leading-relaxed">
-            {lineDiff(diffVersion.body, draftBody).map((op, i) => (
-              <div
-                key={i}
-                className={cn(
-                  "whitespace-pre-wrap px-1",
-                  op.type === "add" && "bg-[rgba(95,208,122,0.12)] text-st-done",
-                  op.type === "del" && "bg-[rgba(255,107,107,0.1)] text-st-blocked line-through",
-                  op.type === "same" && "text-muted",
-                )}
-              >
-                {op.type === "add" ? "+ " : op.type === "del" ? "- " : "  "}
-                {op.text || " "}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-      {diffVersion && !diffVersion.body && (
-        <p className="mt-3 text-[12px] text-faint">This historical version has no stored body snapshot.</p>
-      )}
-    </div>
   );
 }
 

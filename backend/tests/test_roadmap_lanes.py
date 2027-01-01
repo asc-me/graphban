@@ -13,10 +13,15 @@ Card flags (GRPH-2346): drop the `blocked` flag, the `follow_up_of` flag or the
 `waiting_on` flag in `roadmap._flags` and its test below fails; drop the item, person or
 decision naming in `_waits_on` and the Blocked test fails; drop the `dep.prd_id == prd.id`
 skip and the same-PRD dependency test fails.
+
+Delivery before the first record (GRPH-3715): replace
+`if rel is None and releases_svc.predates_records(...)` in `roadmap._delivery` with
+`if False:` and `test_a_card_never_calls_a_pre_record_merge_unreleased` plus
+`test_a_card_still_calls_a_post_release_merge_unreleased` fail.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -328,14 +333,14 @@ SHA_A, SHA_B = "a" * 40, "b" * 40
 PR_URL = "https://github.com/acme/app/pull/77"
 
 
-def _merged(db, pid, num, sha, kind="feature", url=PR_URL, severity=""):
+def _merged(db, pid, num, sha, kind="feature", url=PR_URL, severity="", when=None):
     """A done item whose pull request GitHub says merged, with the merge commit it named."""
     from datetime import datetime, timezone
 
     from app.services import flow_stages
 
-    note = flow_stages.forge_note("77", flow_stages.FORGE_MERGED,
-                                  datetime(2026, 12, 1, tzinfo=timezone.utc), sha)
+    at = when or datetime(2026, 12, 1, tzinfo=timezone.utc)
+    note = flow_stages.forge_note("77", flow_stages.FORGE_MERGED, at, sha)
     db.add(Item(id=f"CORE-{num}", project_id=PROJ, number=num, title=f"merged {num}",
                 status="done", prd_id=pid, kind=kind, github_url=url, severity=severity,
                 evidence=[{"kind": "note", "detail": note, "url": url}]))
@@ -346,7 +351,8 @@ def _release(db, version, commits, project=PROJ):
     from app.services import releases
 
     releases.record_release(db, project, version=version, tag=f"v{version}", commit=commits[0],
-                            published_at=utcnow(), commits=commits)
+                            published_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+                            commits=commits)
     db.commit()
 
 
@@ -379,6 +385,43 @@ def test_released_counts_follow_recorded_releases(client, auth, db):
     assert by[str(base + 5)]["number"] == "77"
 
 
+def _clear_releases(db):
+    from app.models import Release
+
+    db.query(Release).filter(Release.project_id == PROJ).delete()
+    db.commit()
+
+
+def test_a_card_never_calls_a_pre_record_merge_unreleased(client, auth, db):
+    """A merge older than the first recorded release is `unknown` on the card, not unreleased."""
+    _clear_releases(db)
+    pid = _prd(db, items=["backlog"])
+    num = _n[0] * 10 + 5
+    _merged(db, pid, num, SHA_B, when=datetime(2026, 10, 1, tzinfo=timezone.utc))
+    _release(db, "2026.12.1", [SHA_A])  # published 2026-11-01; SHA_B is in no range
+    d = _card(_lanes(client, auth), pid)["delivery"]
+    [pr] = [p for p in d["pull_requests"] if p["title"] == f"merged {num}"]
+    assert pr["state"] == "unknown"
+    assert pr["state"] != "unreleased"
+
+
+def test_a_card_still_calls_a_post_release_merge_unreleased(client, auth, db):
+    """A merge after the newest recorded release stays `unreleased` on the card.
+
+    The same card also holds a pre-record merge, so skipping the `_delivery` predates
+    check (`if False:`) fails this test: that older merge would read `unreleased`."""
+    _clear_releases(db)
+    pid = _prd(db, items=["backlog"])
+    old, new = _n[0] * 10 + 5, _n[0] * 10 + 6
+    _merged(db, pid, old, SHA_A, when=datetime(2026, 10, 1, tzinfo=timezone.utc))
+    _merged(db, pid, new, SHA_B, when=datetime(2026, 12, 15, tzinfo=timezone.utc))
+    _release(db, "2026.12.1", ["c" * 40])  # published 2026-11-01; neither sha is in range
+    d = _card(_lanes(client, auth), pid)["delivery"]
+    by = {p["title"]: p for p in d["pull_requests"]}
+    assert by[f"merged {new}"]["state"] == "unreleased"
+    assert by[f"merged {old}"]["state"] == "unknown"
+
+
 def test_public_reply_has_no_pr_link_or_number_when_visibility_unknown(client, auth, db):
     pid = _prd(db, items=["backlog"])
     num = _n[0] * 10 + 5
@@ -394,7 +437,7 @@ def test_public_reply_has_no_pr_link_or_number_when_visibility_unknown(client, a
 
 
 def test_public_reply_shows_pr_links_only_when_repo_known_public(client, auth, db, monkeypatch):
-    monkeypatch.setattr("app.services.roadmap.repo_known_public", lambda db, pid: True)
+    _set_repo(db, [True], monkeypatch)
     pid = _prd(db, items=["backlog"])
     _merged(db, pid, _n[0] * 10 + 5, SHA_A)
     r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
@@ -402,7 +445,7 @@ def test_public_reply_shows_pr_links_only_when_repo_known_public(client, auth, d
 
 
 def test_public_known_public_omits_unreleased_security_until_released(client, auth, db, monkeypatch):
-    monkeypatch.setattr("app.services.roadmap.repo_known_public", lambda db, pid: True)
+    _set_repo(db, [True], monkeypatch)
     pid = _prd(db, items=["backlog"])
     base = _n[0] * 10
     _merged(db, pid, base + 5, SHA_A, kind="fix", severity="security")
@@ -429,3 +472,209 @@ def test_shipped_depends_only_on_closing(client, auth, db):
     _merged(db, pid, _n[0] * 10 + 5, SHA_A)
     _release(db, "2026.12.2", [SHA_A])
     assert _card(_lanes(client, auth), pid)["lane"] != "shipped"
+
+
+# --- GRPH-3716: repository visibility recorded from GitHub's answer ---------------------------
+
+def _set_repo(db, answer_box, monkeypatch, *, repo="github.com/acme/app", refresh=True):
+    from app.models import Project
+    from app.services import projects as projects_svc
+    from app.services import repo_visibility
+
+    p = db.get(Project, PROJ)
+    if repo:
+        projects_svc.set_repos(p, [repo])
+    else:
+        projects_svc.set_repos(p, [])
+    p.repo_visibility = {}
+    p.repo_public, p.repo_public_checked_at = None, None
+    db.commit()
+    monkeypatch.setattr("app.services.repo_visibility._fetch",
+                        lambda url: answer_box[0] if not isinstance(answer_box[0], dict)
+                        else answer_box[0].get(url))
+    if refresh and repo:
+        repo_visibility.refresh(db, db.get(Project, PROJ))
+
+
+def _public_prs(client, db, num, url=PR_URL):
+    pid = _prd(db, items=["backlog"])
+    _merged(db, pid, num, SHA_A, url=url)
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    return _card(r.json(), pid)["delivery"]["pull_requests"], r
+
+
+def test_public_repository_lists_merged_prs_with_links(client, auth, db, monkeypatch):
+    _set_repo(db, [True], monkeypatch)
+    prs, _r = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs and prs[0]["url"] == PR_URL
+
+
+@pytest.mark.parametrize("answer", [False, None])
+def test_private_unchecked_or_failed_repository_sends_no_prs(client, auth, db, monkeypatch, answer):
+    _set_repo(db, [answer], monkeypatch)  # False = private, None = the check failed
+    prs, r = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs == []
+    assert "merged" not in r.text or PR_URL not in r.text
+
+
+def test_never_checked_repository_sends_no_prs(client, auth, db, monkeypatch):
+    from app.models import Project
+
+    _set_repo(db, [True], monkeypatch, refresh=False)  # repository exists, never checked
+    p = db.get(Project, PROJ)
+    assert p.repo_url == "github.com/acme/app"
+    assert p.repo_public_checked_at is None
+    assert (p.repo_visibility or {}) == {}
+    prs, _r = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs == []
+    db.refresh(p)
+    assert p.repo_public_checked_at is None  # the public GET did not write
+
+
+def test_repository_turning_private_stops_links_after_next_check(client, auth, db, monkeypatch):
+    from app.models import Project
+    from app.services import repo_visibility
+
+    box = [True]
+    _set_repo(db, box, monkeypatch)
+    prs, _r = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs != []
+    box[0] = False
+    # Inside the recheck window the recorded answer stands. The public GET does not re-ask.
+    prs, _r = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs != []
+    p = db.get(Project, PROJ)
+    stale = utcnow() - repo_visibility.RECHECK_AFTER - timedelta(minutes=1)
+    vis = dict(p.repo_visibility or {})
+    vis["github.com/acme/app"] = {"public": True, "checked_at": stale.isoformat()}
+    p.repo_visibility = vis
+    p.repo_public_checked_at = stale
+    db.commit()
+    prs, _r = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs == []  # stale is unknown
+    repo_visibility.refresh(db, db.get(Project, PROJ))
+    prs, _r = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs == []
+    assert db.get(Project, PROJ).repo_public is False
+
+
+def test_changing_repository_clears_the_recorded_answer(client, auth, db, monkeypatch):
+    from app.models import Project
+    from app.services import projects as projects_svc
+
+    _set_repo(db, [True], monkeypatch)
+    prs, _r = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs != []
+    p = db.get(Project, PROJ)
+    projects_svc.set_repos(p, ["github.com/acme/secret"])
+    db.commit()
+    p = db.get(Project, PROJ)
+    assert p.repo_public is None and p.repo_public_checked_at is None
+    assert "github.com/acme/app" not in (p.repo_visibility or {})
+    prs, r = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs == []
+    assert PR_URL not in r.text
+
+
+def test_public_pr_from_a_private_second_repository_sends_nothing(client, auth, db, monkeypatch):
+    from app.models import Project
+    from app.services import projects as projects_svc
+    from app.services import repo_visibility
+
+    p = db.get(Project, PROJ)
+    projects_svc.set_repos(p, ["github.com/other/public", "github.com/acme/app"])
+    p.repo_visibility = {}
+    db.commit()
+    answers = {"github.com/other/public": True, "github.com/acme/app": False}
+    monkeypatch.setattr("app.services.repo_visibility._fetch", lambda url: answers.get(url))
+    repo_visibility.refresh(db, db.get(Project, PROJ))
+    pid = _prd(db, items=["backlog"])
+    num = _n[0] * 10 + 5
+    _merged(db, pid, num, SHA_A, url=PR_URL)
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    pub = _card(r.json(), pid)["delivery"]["pull_requests"]
+    assert pub == []
+    assert PR_URL not in r.text
+    assert f"merged {num}" not in r.text
+
+
+def test_public_pr_with_no_url_sends_nothing(client, auth, db, monkeypatch):
+    _set_repo(db, [True], monkeypatch)
+    pid = _prd(db, items=["backlog"])
+    num = _n[0] * 10 + 5
+    _merged(db, pid, num, SHA_A, url="")
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert _card(r.json(), pid)["delivery"]["pull_requests"] == []
+    assert f"merged {num}" not in r.text
+
+
+def _gh_response(status, body=None):
+    import httpx
+
+    req = httpx.Request("GET", "https://api.github.com/repos/acme/app")
+    return httpx.Response(status, json=body if body is not None else {}, request=req)
+
+
+def test_fetch_covers_github_answers(monkeypatch):
+    import httpx
+    from app.services import repo_visibility
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _gh_response(200, {"private": False}))
+    assert repo_visibility._fetch("github.com/acme/app") is True
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _gh_response(200, {"private": True}))
+    assert repo_visibility._fetch("github.com/acme/app") is False
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _gh_response(404))
+    assert repo_visibility._fetch("github.com/acme/app") is False
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _gh_response(403))
+    assert repo_visibility._fetch("github.com/acme/app") is None
+
+    def _timeout(*a, **k):
+        raise httpx.TimeoutException("slow")
+
+    monkeypatch.setattr(httpx, "get", _timeout)
+    assert repo_visibility._fetch("github.com/acme/app") is None
+    called = []
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: called.append(1) or _gh_response(200, {"private": False}))
+    assert repo_visibility._fetch("gitlab.com/acme/app") is None
+    assert called == []
+
+
+def test_refresh_asks_again_before_the_recorded_answer_expires(client, auth, db, monkeypatch):
+    from app.models import Project
+    from app.services import repo_visibility
+
+    _set_repo(db, [True], monkeypatch)
+    pid = _prd(db, items=["backlog"])
+    num = _n[0] * 10 + 5
+    _merged(db, pid, num, SHA_A, url=PR_URL)
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert _card(r.json(), pid)["delivery"]["pull_requests"][0]["url"] == PR_URL
+
+    p = db.get(Project, PROJ)
+    aged = utcnow() - repo_visibility.REFRESH_AFTER - timedelta(minutes=1)
+    vis = dict(p.repo_visibility or {})
+    vis["github.com/acme/app"] = {"public": True, "checked_at": aged.isoformat()}
+    p.repo_visibility = vis
+    p.repo_public_checked_at = aged
+    db.commit()
+
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert _card(r.json(), pid)["delivery"]["pull_requests"][0]["url"] == PR_URL
+    assert repo_visibility.recorded_public(db.get(Project, PROJ), "github.com/acme/app")
+    assert repo_visibility.refresh_due(db) >= 1
+    p = db.get(Project, PROJ)
+    checked = p.repo_visibility["github.com/acme/app"]["checked_at"]
+    assert repo_visibility._parse_checked(checked) > aged
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert _card(r.json(), pid)["delivery"]["pull_requests"][0]["url"] == PR_URL
+
+
+def test_security_task_stays_off_public_list_until_released_when_repo_public(client, auth, db, monkeypatch):
+    _set_repo(db, [True], monkeypatch)
+    pid = _prd(db, items=["backlog"])
+    _merged(db, pid, _n[0] * 10 + 5, SHA_A, kind="fix", severity="security")
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert _card(r.json(), pid)["delivery"]["pull_requests"] == []
+    _release(db, "2026.12.4", [SHA_A])
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert len(_card(r.json(), pid)["delivery"]["pull_requests"]) == 1

@@ -370,6 +370,19 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "(GRPH-2576).",
          "enforced", _src("app/security/authz.py", "require_write_membership"), "code",
          risk="standard"),
+    Rule("project_links.actions_owner_only", "plan",
+         "Only a signed-in owner changes what agents can do over a link",
+         "An owner of the project the agents act in turns any action on or off; an owner of "
+         "the agents' own project turns actions off only. Keys, agents and everyone else are "
+         "refused; an action an adopted link rule holds off cannot be turned on (GRPH-3666).",
+         "enforced", _src("app/routers/projects.py", "put_link_actions"), "code",
+         risk="standard"),
+    Rule("project_links.actions_link_gone", "plan",
+         "A gone link's action list cannot be changed",
+         "Saving actions on a removed project link is refused with 409, naming that the "
+         "link is gone (GRPH-3666).",
+         "enforced", _src("app/routers/projects.py", "put_link_actions"), "code",
+         risk="standard"),
     Rule("project_links.reach", "plan",
          "A project link lets the linking side read and file, not build",
          "Through a live link, an agent holding the linking project may read the linked "
@@ -428,12 +441,20 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("keys.review_seat_limited", "build",
          "A review-seat key reviews only its own item, on its own seat",
          "A key minted with review_seat and item (by the credential that minted that "
-         "review-only seat) registers only on that seat, then reads only that item and its "
-         "PRD, claims only that item's review, heartbeats, reports usage, and signs off or "
-         "bounces only that item. Every other tool and every route but /api/mcp and the "
-         "start-up routes of gbfleet up is refused by name, and the key dies with its seat "
-         "(GRPH-3087).",
+         "review-only seat) registers only on that seat, then reads that item and its "
+         "PRD, the project's rules, code graph and notes, claims only that item's review, "
+         "heartbeats, reports usage, and signs off or bounces only that item. Every other "
+         "tool and every route but /api/mcp and the start-up routes of gbfleet up is "
+         "refused by name, and the key dies with its seat (GRPH-3087, GRPH-3503).",
          "enforced", _src("app/security/authz.py", "_review_refused"), "code",
+         risk="standard"),
+    Rule("keys.build_only", "build",
+         "A builder key cannot claim a review or sign off",
+         "A key minted with build_only (GRPH-3503) builds as an ordinary worker key and is "
+         "refused claim_review, sign_off and bounce, whatever the project's review-key rule "
+         "is. A drain mints one per builder so the builder and the reviewer hold different "
+         "keys. Combining it with a review seat or an arbiter seat is refused.",
+         "enforced", _src("app/services/fleet.py", "refuse_build_only_review"), "code",
          risk="standard"),
     Rule("keys.signin_core_tools", "build",
          "A signed-in client gets the core tools and no fleet role",

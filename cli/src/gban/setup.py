@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from gban import adopt, config, doctor as doctor_mod, gitignore, harness as harness_mod, machine as machine_mod
+from gban import adopt, config, contribution, doctor as doctor_mod, gitignore, harness as harness_mod, machine as machine_mod
 from gban.client import Client, Refused, Unreachable
 from gban.doctor import FAIL, PASS, UNKNOWN, _line
 
@@ -1208,6 +1208,22 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     worst = max((doctor_mod.SEVERITY[l["status"]] for l in lines), default=0)
     extra = {"reused": True} if reused else {"minted": minted_id}
     return lines, (1 if worst == doctor_mod.SEVERITY[FAIL] else 0), extra
+
+
+def contribution_step(client, project: str, repo: Path, *, url: str = "",
+                      interactive: bool | None = None, runner=None,
+                      ask=None) -> list[dict]:
+    """`gban setup`'s contribution question (GRPH-3558, P170).
+
+    Asks GitHub whether this checkout's `origin` is a fork. When a contribution setting is
+    already stored, reports it and asks nothing. Otherwise, when origin is a fork, names
+    the original, lists its branches by 30-day merged PR counts, offers fork/follow/own on
+    a terminal and stores the person's choice; without one it stores nothing and prints
+    the command that would. Kept here as setup's hook so the command's own file owns the
+    step that runs in it.
+    """
+    return contribution.setup_step(client, project, repo, url=url, interactive=interactive,
+                                   runner=runner, ask=ask)
 
 
 def env_key_lines(stored: str) -> list[dict]:

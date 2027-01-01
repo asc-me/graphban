@@ -159,6 +159,15 @@ def test_H4_size_L():
     assert "H4" in hsvc.capabilities(item)
 
 
+def test_description_length_does_not_make_a_ticket_large():
+    long_small = _item(touchpoints=["a.py"], description="x" * 10_000)
+    assert hsvc.size_band(long_small) == "S"
+    assert "H4" not in hsvc.capabilities(long_small)
+    short_big = _item(touchpoints=[f"f{i}.py" for i in range(6)], description="one line")
+    assert hsvc.size_band(short_big) == "L"
+    assert "H4" in hsvc.capabilities(short_big)
+
+
 def test_H5_has_a_spec():
     assert "H5" in hsvc.capabilities(_item(prd_section="S1"))
     assert "H5" not in hsvc.capabilities(_item())
@@ -166,8 +175,9 @@ def test_H5_has_a_spec():
 
 def test_E1_released_or_tool_errors():
     assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "released"})
-    assert "E1" in hsvc.capabilities(_item(), None, {"tool_errors": 3})
-    assert "E1" in hsvc.capabilities(_item(branch=""), None, {"has_branch": False})
+    assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "signed_off", "tool_errors": 3})
+    assert "E1" not in hsvc.capabilities(_item())
+    assert "E1" not in hsvc.capabilities(_item(branch=""), None, {"has_branch": False})
 
 
 def test_E2_instruction_file():
@@ -188,3 +198,60 @@ def test_F_reviewer_role():
 
 def test_A4_any_models_file():
     assert "A4" in hsvc.capabilities(_item(touchpoints=["backend/app/models/knowledge.py"]))
+
+
+def test_fleet_path_labelling_equals_the_server_on_the_same_file_list():
+    """gbfleet cannot import the backend, so it keeps a copy of the path rules; the two must
+    give the same labels for the same files."""
+    import sys
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from gbfleet.bench import harvest as mod
+    cases = [
+        ["web/src/features/a.tsx"], ["web/src/lib/x.ts", "web/src/components/ui/b.tsx"],
+        ["backend/app/routers/items.py", "backend/app/services/items.py"],
+        ["backend/app/services/items.py"], ["backend/app/models/item.py"],
+        ["backend/alembic/versions/0001_x.py"], ["fleet/src/gbfleet/cli.py", "docs/bench.md"],
+        [".github/workflows/ci.yml"], ["pyproject.toml"], ["web/src/x.css"],
+        ["backend/app/mcp_server.py"], ["backend/app/security/authz.py"],
+        ["backend/app/services/lease.py"], ["AGENTS.md"], ["backend/tests/test_refusal.py"],
+        ["backend/app/db_postgres.py", "backend/tests/test_sqlite.py"], ["README.txt"],
+        # Hybrid paths: each matches two layers. A first-match `_layer` drops the second leaf.
+        ["cli/tests/fixtures/ruby/lib/app/models/user.rb"],
+        ["web/src/lib/models/x.ts"],
+        ["fleet/src/gbfleet/services/x.py"],
+        ["web/src/features/routers/a.ts"],
+    ]
+    for files in cases:
+        server = [c for c in hsvc.capabilities(_item(), _shape(paths=files)) if c != "other"]
+        fleet = [c for c in mod.capabilities_for_paths(files)]
+        if not server:
+            assert fleet == ["B7"], files
+        else:
+            assert sorted(fleet) == sorted(server), files
+
+
+def test_E1_tagged_on_every_finished_attempt_and_scored_on_its_own_signal():
+    assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "signed_off"})
+    assert "E1" in hsvc.capabilities(_item(), None, {"outcome": "bounced"})
+    assert "E1" not in hsvc.capabilities(_item())
+    assert hsvc.e1_passed("bounced", 0) is True
+    assert hsvc.e1_passed("signed_off", 2) is False
+    assert hsvc.e1_passed("expired", None) is False
+    assert hsvc.e1_passed("released", None) is False
+
+
+def test_with_e1_adds_to_stored_sets():
+    assert hsvc.with_e1(["A1"]) == ["A1", "E1"]
+    assert hsvc.with_e1(["A1", "E1"]) == ["A1", "E1"]
+
+
+def test_capabilities_of_stays_touchpoints_only():
+    from app.services import delegation as dsvc
+    item = _item(touchpoints=["web/src/features/fleet/FleetView.tsx"])
+    assert dsvc.capabilities_of(item) == ["B5"]
+    assert "E1" not in dsvc.capabilities_of(item)
+

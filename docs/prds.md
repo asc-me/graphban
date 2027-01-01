@@ -54,6 +54,41 @@ is the editor below. Read shows the rendered text in one column.
   draft of the next version. Version N is the approved one." with a link to that
   version's text (from the versions the page loads) and a way back.
 
+### Read layout
+
+At 1100 px and wider: the outline (about 220 px), the text (at most about 75 characters a
+line) and a facts column (`PrdSide` in `PrdFacts.tsx`, about 288 px). Below 768 px the
+column sits under the text. A closed PRD and a person who cannot write have only Read, so
+the column is where they see the facts. Edit keeps the status line, specs and design set above
+the text and its Linked and History tabs, and shares the same components. The title wraps and
+is never cut.
+
+**Facts column.** Each block reads its own data (`useSpecPrd`, `usePrdVersions`,
+`usePrdRequests`, `useItems`, the Specs library; no new server call) and shows only when it has
+something: *Reference* (the approved version, its short hash and when it was approved, or "no
+baseline" for a PRD that never froze one, so it is present whenever the facts are read; under
+it, "Request a rebaseline" for people who can write to an approved PRD. The form opens in a
+dialog and is no longer a bar above the text in either view. Edit shows the baseline in its
+facts band, so there the button stands alone under that band), the status lines a reader used to see in the facts band
+(the live hash when the PRD is not approved, the draft line, the approved line), *Design set*,
+*Specs* (changed, relied on, ideas mentioned in the text being read), *Linked items* (open
+ones listed; finished ones behind "N finished"), *Linked requests*, *Documents* (reference
+documents and what cites the PRD), *Number changes*, and *History* (versions newest first;
+selecting one opens the comparison). A closed PRD also shows its closed line and the live
+question. A block that is loading says so; one that failed says it could not be read and has
+Retry, which calls only that block's query. It is never shown as empty and never left out,
+and a failure never hides the text or the outline.
+
+- **Outline** (`PrdOutline.tsx`): every `##` heading in order, staying in view while the
+  text scrolls. The heading being read has `aria-current`. Choosing one scrolls to it,
+  moves focus there and puts it in the address (reduced motion: it jumps). A `##` inside a
+  code block is not a heading. A section with open work shows how many, from the coverage
+  call. Below 768 px the outline is a menu at the top that closes after a choice.
+- **Anchors:** two headings with the same words: the first keeps `sectionAnchor`'s id, the
+  second and later get `-2`, `-3` (`uniqueAnchors` in `lib/markdown.tsx`).
+- **Comments:** an HTML comment in the body is not shown, except inside code (a fence or an
+  inline code span), where it is part of the text.
+
 ## PRD editor (`/prds/:id`, Edit)
 
 - **Scroll together** (`useScrollTogether.ts`): with the Preview tab open, scrolling the
@@ -284,3 +319,20 @@ A bullet in a spec's `## Rules` section may end with one `[check: ...]`:
 `failing`, `stale` (source behind head, missing or never run) or `unchecked` (no check, or one
 that cannot be read). A missing source is never passing. `spec_evidence.rule_checks` reads what
 the box holds, runs nothing and reports only.
+
+### Work per section and Acceptance in Read (GRPH-3684)
+
+On an approved or closed PRD each `##` heading that needs work has a chip at its right, from
+the coverage call the Coverage tab uses (`prdCoverage`, matched by the section name the server
+returns, and `implementable` decides framing, not the text): "3 of 5 done", or "no items yet"
+when nothing was filed. A framing section and a draft or in-review PRD show nothing. While the
+call runs, or after it fails, there are no chips and one line in the facts says coverage is
+loading or could not be read, with Retry. `Markdown` takes an optional `headingAside(text)` for
+this. Selecting a chip opens that section's items (id, title, status, a link to the tracker) at
+the side over the facts, without moving the text. Escape or Close returns focus to the chip;
+selecting another chip changes the panel. On a phone it covers the lower part of the screen and
+the text behind it is `inert` until it closes (`PrdSectionWork.tsx`).
+
+The facts carry an **Acceptance** link for an approved or closed PRD. It opens
+`AcceptancePanel` at `prds/:id/acceptance` with a link back to the text; it only reads. The
+Coverage and Acceptance tabs stay in Edit.

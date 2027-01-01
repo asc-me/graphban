@@ -17,7 +17,7 @@ from sqlalchemy import select
 from types import SimpleNamespace
 
 from app.models import (Agent, AttemptTelemetry, BlockPiece, Delegation, Enrolment,
-                        HarnessReviewCheck, Item)
+                        HarnessReviewCheck, HarnessRollup, Item)
 from app.services import delegation as dsvc
 from app.services import harness as hsvc
 from app.services import items as items_svc
@@ -99,6 +99,10 @@ def _bounce(client, key, item, child, reason, label="rev"):
     return reviewer
 
 
+def _release(client, key, item, child):
+    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+
+
 def _held(db, item_id, child):
     """A BOUND seat claims its item at registration (PRD-36 D1), so the child already holds
     it and `claim_item` would return None for the right reason. Assert the holding instead of
@@ -135,7 +139,7 @@ def test_a_finished_delegation_produces_exactly_one_row_with_the_work_and_the_ru
     assert row.lane == "backend" and row.tier_requested == "cheap"
     assert row.vendor == "anthropic" and row.model == "sonnet"
     assert row.task_class == "general" and row.size_band == "S"
-    assert row.capabilities == ["other"]
+    assert row.capabilities == ["other", "E1"]
     assert row.attempt_no == 1 and row.outcome == "signed_off"
     assert row.bounce_category is None
     assert row.claim_to_finish_s is not None and row.claim_to_finish_s >= 0
@@ -611,9 +615,49 @@ def test_the_size_band_reads_what_the_delegator_wrote_down(client, key, db):
     item2, did2, child2 = _linked(client, key, db, planner, "middling",
                                   touchpoints=["backend/app/a.py", "backend/app/b.py",
                                                "backend/app/c.py"],
-                                  description="x" * 700)
+                                  description="x" * 10_000)
     _sign_off(client, key, item2, child2, label="mid")
     assert _telemetry(db, did2).size_band == "M"
+
+
+def test_the_reband_migration_rebuilds_bands_tags_and_rollups(client, key, db):
+    """GRPH-3688. A row stored L for its text is re-banded, untagged and re-rolled."""
+    planner = _agent(client, key, "planner")
+    item, did, child = _linked(client, key, db, planner, "wordy",
+                               description="x" * 10_000)
+    _sign_off(client, key, item, child)
+    row = _telemetry(db, did)
+    project_id = row.project_id
+    row.size_band, row.capabilities = "L", [*row.capabilities, "H4"]
+    db.commit()
+    hsvc.roll(db, project_id)
+    db.commit()
+
+    # The revision number moves when the trunk takes it. The suffix is the
+    # migration. Listing the directory on its own line keeps this one file's
+    # test data: a versions walk on one line is a project-wide guard.
+    stem = "_size_band_from_touchpoints.py"
+    migration_dir = Path(__file__).parents[1] / "alembic/versions"
+    matches = sorted(
+        p for p in migration_dir.iterdir()
+        if p.name.endswith(stem))
+    assert len(matches) == 1, matches
+    path = matches[0]
+    spec = importlib.util.spec_from_file_location("size_band_migration", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    assert migration.backfill(db.connection()) >= 1
+    assert migration.backfill(db.connection()) == 0
+    db.commit()
+    assert hsvc.reroll_rebanded(db) >= 1
+    assert hsvc.reroll_rebanded(db) == 0
+
+    db.expire_all()
+    row = _telemetry(db, did)
+    assert row.size_band == "S" and "H4" not in row.capabilities
+    rolled = db.scalars(select(HarnessRollup)).all()
+    assert {r.size_band for r in rolled} == {"S"}
+    assert "H4" not in {r.capability for r in rolled}
 
 
 # ---- 13: the window and the band -------------------------------------------------------------
@@ -625,10 +669,13 @@ def test_measured_counts_only_the_window_and_carries_the_band(client, key, db):
                                model="qwen3.6")
     _sign_off(client, key, item, child)
     cells = dsvc.measured(db, None)
-    assert len(cells) == 1 and cells[0]["quality"]["n"] == 1
-    assert cells[0]["bands"] == {"S": {"value": 1.0, "n": 1}}
-    assert cells[0]["layer"] == "project"
-    assert "capability" in cells[0]
+    other = [c for c in cells if c["capability"] != "E1"]
+    e1 = [c for c in cells if c["capability"] == "E1"]
+    assert len(other) == 1 and other[0]["quality"]["n"] == 1
+    assert other[0]["bands"] == {"S": {"value": 1.0, "n": 1}}
+    assert other[0]["layer"] == "project"
+    assert "capability" in other[0]
+    assert len(e1) == 1 and e1[0]["quality"] == {"value": 1.0, "n": 1}
 
     row = db.get(Delegation, did)
     row.finished_at = datetime.now(timezone.utc) - timedelta(days=hsvc.WINDOW_DAYS + 1)
@@ -650,15 +697,19 @@ def test_the_bands_split_a_cell_without_splitting_its_key(client, key, db):
     _bounce(client, key, large, child2, "wrong", label="big")
 
     cells = dsvc.measured(db, None)
+    other = [c for c in cells if c["capability"] != "E1"]
+    e1 = [c for c in cells if c["capability"] == "E1"]
     # Two size bands, possibly two capabilities (H4 on the L item). Quality is per
     # capability; the S item and the L item must not be silently pooled into one
     # number that hides the split.
-    assert cells
+    assert other
     bands = {}
-    for cell in cells:
+    for cell in other:
         for name, b in cell["bands"].items():
             bands[name] = bands.get(name, 0) + b["n"]
     assert bands.get("S") == 1 and bands.get("L") == 1
+    # E1 counts both finished attempts; the bounce still followed the protocol.
+    assert len(e1) == 1 and e1[0]["quality"] == {"value": 1.0, "n": 2}
 
 
 def test_setup_and_test_seconds_are_stored_and_an_older_gbfleet_reads_not_measured(
@@ -675,6 +726,140 @@ def test_setup_and_test_seconds_are_stored_and_an_older_gbfleet_reads_not_measur
     # A later post that says nothing does not clear them.
     kept = _post(client, key, {"delegation_id": did, "wall_seconds": 11})
     assert kept["setup_seconds"] == 12.5
+
+
+def _finish_ten(client, key, db, planner):
+    """Five signed-off, three bounced, two released — the acceptance fixture."""
+    endings = (["signed_off"] * 5) + (["bounced"] * 3) + (["released"] * 2)
+    for i, ending in enumerate(endings):
+        item, did, child = _linked(client, key, db, planner, f"e1-{i}",
+                                   vendor="gbagent", model="qwen3.6")
+        if ending == "signed_off":
+            _sign_off(client, key, item, child, label=f"e1-{i}")
+        elif ending == "bounced":
+            _bounce(client, key, item, child, "did not run the tests", label=f"e1-{i}")
+        else:
+            _release(client, key, item, child)
+        row = db.get(Delegation, did)
+        db.refresh(row)
+        assert row.outcome == ending, (i, row.outcome)
+    return endings
+
+
+def _e1_measured(rows):
+    hits = [c for c in rows if c.get("capability") == "E1" and c.get("layer") == "project"]
+    assert len(hits) == 1, rows
+    return hits[0]
+
+
+def _e1_report_leaf(report):
+    """The Harness grid nests E1 under family E; the leaf is the cell the page draws."""
+    hits = []
+    for cell in report["cells"]:
+        if cell["key"]["capability"] == "E1":
+            hits.append(cell)
+        for leaf in cell.get("leaves") or []:
+            if leaf["key"]["capability"] == "E1":
+                hits.append(leaf)
+    assert len(hits) == 1, [c["key"] for c in report["cells"]]
+    return hits[0]
+
+
+def test_ten_attempts_two_released_read_E1_n10_at_80_percent(client, key, db, proj):
+    """Acceptance: ten finished attempts, two released → E1 n=10 and 80% on both surfaces.
+
+    Sabotage: score E1 on ticket sign-off and the rate falls to 50%; tag E1 only on
+    released attempts and n falls to 2.
+    """
+    planner = _agent(client, key, "planner")
+    _finish_ten(client, key, db, planner)
+
+    measured = _e1_measured(dsvc.measured(db, proj))
+    assert measured["quality"] == {"value": 0.8, "n": 10}
+
+    status = _ok(_mcp(client, key, "fleet_status", {"project_id": proj}))
+    fleet_e1 = _e1_measured(status["measured"])
+    assert fleet_e1["quality"] == {"value": 0.8, "n": 10}
+
+    hsvc.roll(db, proj)
+    db.commit()
+    rolled = db.scalar(select(HarnessRollup).where(HarnessRollup.capability == "E1"))
+    assert rolled is not None
+    assert (rolled.finished, rolled.protocol_passed, rolled.signed_off) == (10, 8, 5)
+
+    report = hsvc.report(db, proj)
+    e1_leaf = _e1_report_leaf(report)
+    assert e1_leaf["finished"] == 10 and e1_leaf["rate"] == 0.8
+    assert e1_leaf["protocol_passed"] == 8 and e1_leaf["signed_off"] == 5
+    assert e1_leaf["series"][0]["rate"] == 0.8
+    family = next(c for c in report["cells"] if c["key"]["capability"] == "E")
+    assert (family["finished"], family["signed_off"], family["rate"]) == (10, 5, 0.5)
+
+    other = [c for c in dsvc.measured(db, proj)
+             if c.get("capability") == "other" and c.get("layer") == "project"]
+    assert len(other) == 1
+    # Non-E1 cells keep ticket scoring: five signed-off of ten.
+    assert other[0]["quality"] == {"value": 0.5, "n": 10}
+    other_report = [c for c in report["cells"] if c["key"]["capability"] == "other"]
+    assert len(other_report) == 1
+    assert other_report[0]["finished"] == 10 and other_report[0]["rate"] == 0.5
+    assert other_report[0]["signed_off"] == 5
+
+
+def test_a_bounced_protocol_pass_and_a_tool_error_fail_E1(client, key, db, proj):
+    """A bounce with a branch and no tool errors passes E1; tool errors fail it."""
+    planner = _agent(client, key, "planner")
+    item, did, child = _linked(client, key, db, planner, "bounce-ok",
+                               vendor="gbagent", model="qwen3.6")
+    _bounce(client, key, item, child, "wrong shape", label="bounce-ok")
+    tel = _telemetry(db, did)
+    assert tel is not None and tel.outcome == "bounced"
+    tel.tool_errors = 0
+    tel.tokens_in = 100
+    db.commit()
+    dsvc.forget_measured_cache()
+    assert _e1_measured(dsvc.measured(db, proj))["quality"] == {"value": 1.0, "n": 1}
+
+    item2, did2, child2 = _linked(client, key, db, planner, "signed-err",
+                                  vendor="gbagent", model="qwen3.6")
+    _sign_off(client, key, item2, child2, label="signed-err")
+    tel2 = _telemetry(db, did2)
+    tel2.tool_errors = 2
+    tel2.tokens_in = 200
+    db.commit()
+    dsvc.forget_measured_cache()
+    measured = _e1_measured(dsvc.measured(db, proj))
+    assert measured["quality"] == {"value": 0.5, "n": 2}
+    assert measured["cost"]["tokens_to_signoff"] == 300
+    leaf = _e1_report_leaf(hsvc.report(db, proj))
+    assert leaf["cost"]["tokens_per_signed_off"] == 300
+
+
+@pytest.mark.parametrize("version, finished, signed_off, bounced", [(1, 2, 0, 0), (2, 10, 8, 3)])
+def test_rollups_written_before_E1_rescoring_are_recomputed(
+        client, key, db, proj, version, finished, signed_off, bounced):
+    """Version 1 counted failures only. Version 2 stored protocol passes as sign-offs."""
+    planner = _agent(client, key, "planner")
+    _finish_ten(client, key, db, planner)
+    hsvc.roll(db, proj)
+    db.commit()
+
+    e1 = db.scalar(select(HarnessRollup).where(HarnessRollup.capability == "E1"))
+    assert e1 is not None
+    e1.finished = finished
+    e1.signed_off = signed_off
+    e1.protocol_passed = None
+    e1.bounced = bounced
+    e1.roll_version = version
+    db.commit()
+
+    report = hsvc.report(db, proj)
+    e1_leaf = _e1_report_leaf(report)
+    assert e1_leaf["finished"] == 10 and e1_leaf["rate"] == 0.8
+    db.expire_all()
+    again = db.scalar(select(HarnessRollup).where(HarnessRollup.capability == "E1"))
+    assert again.roll_version == hsvc.ROLL_VERSION
+    assert (again.finished, again.protocol_passed, again.signed_off) == (10, 8, 5)
 
 
 # ---- GRPH-3687: real reasons, and the stored categories -----------------------------------
@@ -728,7 +913,7 @@ def test_a_later_derive_keeps_the_attempts_own_reason(client, key, db):
 def test_the_stored_categories_are_recomputed_from_the_reasons_that_were_kept(client, key, db):
     path = (Path(__file__).parent.parent / "alembic" / "versions"
             / "0372_recompute_bounce_categories.py")
-    spec = importlib.util.spec_from_file_location("m0372", path)
+    spec = importlib.util.spec_from_file_location("m0373", path)
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)
 
