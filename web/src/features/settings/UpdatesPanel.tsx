@@ -112,7 +112,11 @@ export function parseCall(line: string): { pr: string; tags: string[]; tickets: 
   }
   const tickets = rest.match(/\b[A-Z][A-Z0-9]*-\d+\b/g) ?? [];
   let title = rest;
-  for (const t of tickets) title = title.replace(t, "");
+  // A task number lifted from the start leaves "GRPH-1: Title" as ": Title"; drop that colon too.
+  const lead = tickets.length ? /^[A-Z][A-Z0-9]*-\d+\b\s*:?\s*/.exec(title) : null;
+  if (lead) title = title.slice(lead[0].length);
+  // Word boundaries: a lifted id must not match as a prefix of a later, longer id (GRPH-35 vs GRPH-3501).
+  for (const t of tickets) title = title.replace(new RegExp(`\\b${t}\\b`), "");
   title = title.replace(/\(\s*[,\s]*\)/g, "").replace(/\s{2,}/g, " ").trim();
   // "items=GRPH-1329" with the id lifted out leaves a bare "items=" behind; drop it.
   if (tickets.length) title = title.replace(/\s*\bitems=[,\s]*$/, "").trim();
