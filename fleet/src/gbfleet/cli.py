@@ -632,7 +632,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true",
         help="print what this wave WOULD delegate and exit, without minting a seat or cutting "
              "a worktree. The scoping bug existed for exactly as long as nobody could see the "
-             "plan")
+             "plan. With --on review-ready, prints which item would be reviewed and on what "
+             "kind of seat; the other --on events refuse it")
     until.add_argument(
         "--acknowledge-reach", default=None, metavar="ITEM[,ITEM]",
         help="pass acknowledge_reach=true on the delegate call for these items only "
@@ -1625,6 +1626,25 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
     mint = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({args.adapter})",
                               worktree=str(args.repo))
 
+    if getattr(args, "dry_run", False):
+        # GRPH-3654. One read-only cycle. The clone's lock and the spend gate are not asked:
+        # nothing is started, and "what would it review?" is asked while a watcher runs.
+        seat_key = watcher_mod.SeatKeyMint(client, mint, project=args.project or "")
+        try:
+            watcher_mod.review_cycle(
+                watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
+                directory=directory, mint=mint, start=lambda item, code: None,
+                seat_key=seat_key, start_bound=lambda item, code, key: None,
+                allow_outside=allow_outside, outside_gate=seat_key.gate,
+                start_outside=(lambda row, code: None) if allow_outside else None,
+                dry_run=True)
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            print(f"gbfleet until --dry-run: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            client.close()
+        return 0
+
     merge_hooks: dict = {}
     if args.merge:
         try:
@@ -1890,7 +1910,8 @@ def _until(args) -> int:
     if not api_key:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
         return 2
-    api_key = _adopt_service_key(args, api_key)
+    if not args.dry_run:  # adoption mints a key; a dry run mints nothing (GRPH-3654)
+        api_key = _adopt_service_key(args, api_key)
 
     if args.all_projects and not args.on:
         print("gbfleet until: --all-projects needs --on ruling-wanted", file=sys.stderr)
@@ -1908,6 +1929,11 @@ def _until(args) -> int:
             print(f"gbfleet until: {problem}", file=sys.stderr)
             return 2
         args.on = args.on[0]
+        if args.dry_run and args.on != watcher_mod.REVIEW_READY:
+            # GRPH-3654. The other watchers have no read-only pass; running them would mint.
+            print(f"gbfleet until: --dry-run with --on {args.on} is not supported; only --on "
+                  f"{watcher_mod.REVIEW_READY} has a dry run", file=sys.stderr)
+            return 2
         if args.all_projects:
             why = None
             if args.on != watcher_mod.RULING_WANTED:

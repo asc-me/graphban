@@ -434,7 +434,9 @@ it waits for the children still running.
 
 `--drain` is refused beside `--prd`, `--line` or `--seats`, by `until` and by `service
 install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
-`--line`.
+`--line`. With `--on review-ready`, `--dry-run` reads the review queue once and prints which
+item it would review and on what kind of seat; it mints no seat or key and starts no reviewer.
+The other `--on` events refuse `--dry-run`.
 
 A finished scope leaves the drain on its own (GRPH-2399). While the run goes on — once a
 minute, and again when the loop ends on its own (`idle`, `review-unsigned`, ...) — it asks
@@ -710,6 +712,9 @@ once: it only recommends, and the person decides on the Triage page
   to that one task (GRPH-3626). It can claim, sign off and bounce nothing else, so tasks left
   to a drain or to another harness do not hold it back. A watcher whose key cannot mint one
   (no `gate` scope) starts that reviewer only while nothing else in review is held back.
+  The same applies to a watcher key with no owner: the watcher asks once per run, logs that
+  the key has no owner, and does not mint another seat for that refusal. Run `gban login`,
+  mint the watcher a key from that session and restart it (GRPH-3654).
 - A task the watcher skips for the same reason for more than an hour says in its log line how
   long it has waited.
 - The child reads the project's preamble first, from `get_context` (GRPH-3156): what the app is
