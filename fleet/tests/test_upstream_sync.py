@@ -1721,6 +1721,134 @@ def test_a_clean_update_pr_takes_a_new_target_commit_and_does_not_merge_on_the_o
     assert len(fake.prs) == 1 and len(fake.proposed) == 1
 
 
+def _no_ci_at_remote(fake):
+    """Empty rollup on the update branch's current remote head, as GitHub reports it."""
+    def rollup(_repo, selector, **kw):
+        row = next((p for p in fake.prs if p.get("url") == selector), None)
+        if row is None:
+            return "unknown", "", ""
+        return "no_checks", fake._remote_head(str(row.get("headRefName") or "")), ""
+    return rollup
+
+
+def test_no_ci_clean_update_merges_our_moved_branch_into_the_open_update_pr(
+        monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    monkeypatch.setattr(propose_mod, "ci_rollup", _no_ci_at_remote(fake))
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_PERSON
+    head1 = first.head
+
+    _commit_file(fork, "fork-only.txt", "ours later\n", "our later work")
+    _git(fork, "push", "-q", "origin", "main")
+    main_now = _git(fork, "rev-parse", "HEAD")
+    look2 = _clean_look(monkeypatch, fork, target)
+
+    marker = tmp_path / "tested-head.txt"
+    script = tmp_path / "record_head.py"
+    script.write_text(
+        "import pathlib, subprocess, sys\n"
+        "sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+        "pathlib.Path(sys.argv[1]).write_text(sha)\n",
+        encoding="utf-8",
+    )
+    command = f'"{sys.executable}" "{script}" "{marker}"'
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look2,
+        test_command=command, log=lambda _line: None,
+    )
+
+    assert second.status == upstream_sync.UPDATE_MERGED
+    assert second.merged is True and second.tests_passed is True
+    assert second.head != head1
+    # The stored command ran on the new head, which carries our moved branch.
+    assert marker.read_text().strip() == second.head
+    parents = _git(fork, "rev-list", "--parents", "-n", "1", second.head).split()[1:]
+    assert set(parents) == {head1, main_now}
+    # The old update head is an ancestor of the new one: the push is not forced.
+    assert upstream_sync._is_ancestor(fork, head1, second.head) is True
+    assert _git(origin, "rev-parse", f"refs/heads/{second.branch}") == second.head
+    assert len(fake.prs) == 1
+
+
+def test_no_ci_clean_update_our_branch_conflict_names_files_and_does_not_merge(
+        monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    monkeypatch.setattr(propose_mod, "ci_rollup", _no_ci_at_remote(fake))
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_PERSON
+    head1 = first.head
+
+    _commit_file(fork, "target-only.txt", "ours too\n", "our conflicting edit")
+    _git(fork, "push", "-q", "origin", "main")
+    look2 = _clean_look(monkeypatch, fork, target)
+    monkeypatch.setattr(upstream_sync, "run_update_tests", lambda *a, **kw: pytest.fail(
+        "the stored command ran although our branch conflicts with the update"))
+
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look2,
+        test_command="exit 0", log=lambda _line: None,
+    )
+
+    assert second.status == upstream_sync.UPDATE_NEEDS_WORK
+    assert second.merged is False
+    assert second.ticket == ("target-only.txt",)
+    assert "target-only.txt" in second.reason
+    assert fake.merged == []
+    assert fake.prs[0]["state"] == "OPEN"
+    assert _git(origin, "rev-parse", f"refs/heads/{first.branch}") == head1
+
+
+def test_ci_clean_update_does_not_refresh_the_open_pr_when_our_branch_moves(
+        monkeypatch, tmp_path):
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    fake.ci = ("pending", "", "")
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(), look=look, test_command="exit 0",
+        log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_TESTS
+    head1 = first.head
+
+    _commit_file(fork, "fork-only.txt", "ours later\n", "our later work")
+    _git(fork, "push", "-q", "origin", "main")
+    look2 = _clean_look(monkeypatch, fork, target)
+    monkeypatch.setattr(upstream_sync, "run_update_tests", lambda *a, **kw: pytest.fail(
+        "the stored command ran in a repository with CI"))
+
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(), look=look2, test_command="exit 0",
+        log=lambda _line: None,
+    )
+
+    assert second.status == upstream_sync.UPDATE_WAITING_TESTS
+    assert second.head == head1
+    assert _git(origin, "rev-parse", f"refs/heads/{first.branch}") == head1
+    assert fake.merged == []
+
+
 def test_a_squash_conflict_we_sent_is_kept_and_opens_a_clean_update(monkeypatch, tmp_path):
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)

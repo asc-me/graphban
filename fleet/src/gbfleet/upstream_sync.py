@@ -1330,6 +1330,10 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                              reason=f"integration branch {integration_branch!r} is not fetched")
 
+    # The stored command is the suite only where the repository has no CI.
+    command = (project_test_command(client) if test_command is None
+               else str(test_command or "").strip())
+
     existing, unread = find_open_update_pr(repo_path, integration_branch)
     if unread:
         return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit, reason=unread)
@@ -1378,6 +1382,48 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                                  branch=branch, url=url,
                                  reason="the update merge commit could not be written")
 
+    # An open update PR can fall behind our integration branch after it was opened. Where
+    # the repository has no CI and the project stores a test command, merge our current
+    # branch into the update head before that command runs, so the combination that lands
+    # is the one tested (GRPH-3738). A repository with CI keeps its current behaviour: our
+    # branch moving does not push to the update PR.
+    if (existing and command
+            and _is_ancestor(repo_path, integration_head, head) is not True):
+        early_state, early_head = "unknown", ""
+        try:
+            early_state, early_head, _early_failing = propose_mod.ci_rollup(
+                repo_path, url, for_update=True)
+        except Exception:  # noqa: BLE001 — unreadable CI is not "no CI"
+            early_state, early_head = "unknown", ""
+        if early_state == "no_checks" and propose_mod.same_commit(early_head, previous_head):
+            conflicts = _conflicted_paths(repo_path, head, integration_ref)
+            if conflicts is None:
+                return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
+                                     branch=branch, url=url,
+                                     reason="the merge with our branch could not be checked")
+            if conflicts:
+                return UpdateOutcome(
+                    status=UPDATE_NEEDS_WORK, target_commit=target_commit, branch=branch,
+                    url=url, ticket=tuple(conflicts),
+                    reason="our branch conflicts with the update in " + ", ".join(conflicts),
+                )
+            code, integration_tree = _merge_tree(repo_path, head, integration_ref)
+            if code not in (0, 1) or not integration_tree:
+                return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
+                                     branch=branch, url=url,
+                                     reason="the merge with our branch wrote no tree")
+            integration_message = (
+                f"Merge {integration_branch} ({integration_head[:12]}) into update "
+                f"{look.target_repo} {look.target_branch} ({target_commit[:12]})"
+            )
+            integrated = commit_merge(
+                repo_path, integration_tree, head, integration_ref, integration_message)
+            if not integrated:
+                return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
+                                     branch=branch, url=url,
+                                     reason="the merge with our branch could not be written")
+            head = integrated
+
     # Publish the branch when it is new or its head moved.
     if not existing or head != previous_head:
         pushed, push_detail = _push_update_branch(repo_path, head, branch)
@@ -1404,11 +1450,8 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                                  reason=f"update PR was not opened: {opened.reason}")
         url = opened.url
 
-    # The stored command is the suite only where the repository has no CI. A command that
-    # passes does not override a red, pending or third-party result, and it is not run
-    # when CI has already spoken for this head.
-    command = (project_test_command(client) if test_command is None
-               else str(test_command or "").strip())
+    # A command that passes does not override a red, pending or third-party CI result, and
+    # it is not run when CI has already spoken for this head.
     auto_merge = setting.get("auto_merge") is True
     try:
         ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, url, for_update=True)
