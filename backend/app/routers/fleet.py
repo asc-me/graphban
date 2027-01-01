@@ -1070,8 +1070,9 @@ class AttemptIn(BaseModel):
     #: GRPH-2447: on the LAUNCH shape, the adapter session this child was started to resume.
     #: The item's resume count is read from these, so a drain restart does not reset it.
     resumed_session: str | None = Field(default=None, max_length=128)
-    #: GRPH-3731: on the EXIT shape, the text the fleet added when it started the child.
-    #: The server adds its brief and removes the access key and the seat token. Absent from
+    #: GRPH-3731: the text the fleet added when it started the child, on the launch post
+    #: (and on the exit post if the launch post did not carry it). The server joins the
+    #: brief stored at handover and removes the access key and the seat token. Absent from
     #: an older `gbfleet`, which reads as not recorded.
     instructions: str | None = Field(default=None, max_length=200_000)
     #: GRPH-2447: on the EXIT shape, the adapter's own "context is full" signal. The rework
@@ -1140,10 +1141,10 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "served_model": (body.served_model or "").strip() or None,
             "setup_seconds": body.setup_seconds, "test_seconds": body.test_seconds,
         }, backfill=bool(body.backfill))
-        if (body.instructions or "").strip():
-            harness_svc.keep_instructions(
-                db, target=target, fleet_text=body.instructions,
-                secrets=[])
+    if (body.instructions or "").strip():
+        harness_svc.keep_instructions(
+            db, target=target, fleet_text=body.instructions,
+            secrets=[])
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
     # arrives before the outcome does — which a launch post always is. The runtime facts are

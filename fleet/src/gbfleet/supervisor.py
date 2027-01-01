@@ -1454,10 +1454,15 @@ def start_one(
     else:
         _take_block_from(tree, seat)
     instruction_path = _instruction_file(tree, seat, wave_name, limits.subagents)
+    told = _instruction_text(instruction_path)
     launch = launch_factory(seat, tree, instruction_path, debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     # Before the process exists, so the record is there when the child registers.
     _record_seat_launch(client, seat, launch)
+    # GRPH-3731: keep what this child is about to be told, on the launch post. A child
+    # whose exit is never reported would otherwise lose the text.
+    if seat.code and told:
+        client.post_attempt(enrolment_code=seat.code, instructions=told)
     child = spawn(
         launch, tree.path, tree.branch, _logs(workspace, f"{wave_name}-{slot}"), base=tree.base,
         # Built per wave under the workspace, not the worktree: a stub directory inside the
@@ -1466,7 +1471,7 @@ def start_one(
     )
     child.role = seat.role
     child.setup_seconds = setup_seconds
-    child.instructions = _instruction_text(instruction_path)
+    child.instructions = told
     if seat.block is not None:
         # Before `on_spawned`, which persists the child: a takeover has to read this cap.
         child.wall_clock_cap = seat.block.wall_clock(limits.child_wall_clock)
@@ -1508,9 +1513,10 @@ def start_one(
 def _instruction_text(path: Path) -> str | None:
     """The text this child was told, read back from its instruction file (GRPH-3731).
 
-    Sent on the exit post the supervisor already makes, so no call is added. The server adds
-    its own brief and removes the seat token and the access key before keeping it. A file
-    that cannot be read is None, which the server reads as "not recorded".
+    Sent on the launch post the supervisor already makes, so a child whose exit is never
+    reported still has its text kept. The server joins the brief stored at handover and
+    removes the seat token and the access key. A file that cannot be read is None, which
+    the server reads as "not recorded".
     """
     try:
         return path.read_text(encoding="utf-8") or None

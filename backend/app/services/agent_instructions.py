@@ -1,9 +1,10 @@
 """Keep what an agent was told (GRPH-3731, P176 "Keep what an agent was told").
 
 What a child is told has two parts: the brief the server builds (`delegation._text`) and the
-text the fleet adds when it starts the child. The fleet posts its part on the launch post it
-already sends (`POST /api/fleet/attempts`); this module adds the server's part, removes the
-access key and the seat token, and stores the result once per distinct text, by its hash.
+text the fleet adds when it starts the child. The brief is stored on the delegation when it
+is handed over. The fleet posts its part on the launch post it already sends
+(`POST /api/fleet/attempts`); this module joins the stored brief, removes the access key
+and the seat token, and stores the result once per distinct text, by its hash.
 
 - An attempt with no `instructions_hash` reads "not recorded", never as empty instructions.
 - The text is deleted `RETENTION_DAYS` after the last delegation that used it. The row, its
@@ -58,6 +59,14 @@ def skill_versions(text: str) -> dict[str, str]:
     except Exception:  # noqa: BLE001 — a pack that cannot be read is unknown, not a failure
         by_name = {}
     return {n: by_name.get(n) for n in names}
+
+
+def remember_brief(delegation: Delegation, brief_text: str | None,
+                   secrets: list[str | None] | None = None) -> None:
+    """Keep the brief that was handed over. Does not set `instructions_hash`: until the
+    fleet posts its part, the attempt still reads "not recorded"."""
+    text = scrub((brief_text or "").strip()[:MAX_TEXT], secrets)
+    delegation.instructions_brief = text or None
 
 
 def record(db: Session, delegation: Delegation, *, fleet_text: str | None,

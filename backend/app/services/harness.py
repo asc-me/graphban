@@ -925,10 +925,12 @@ def unreported_qwen_attempts(db: Session, api_key, since: datetime) -> list[dict
 
 def keep_instructions(db: Session, *, target: Target, fleet_text: str,
                       secrets: list[str | None]) -> str | None:
-    """Keep what the launched child was sent (GRPH-3731). Never refuses a launch post."""
-    from app.models import Item
+    """Keep what the launched child was sent (GRPH-3731). Never refuses a launch post.
+
+    The server's part is the brief stored on the delegation at handover. It is not rebuilt
+    here: by the time the fleet posts, the brief has already moved.
+    """
     from app.services import agent_instructions as instr
-    from app.services import delegation as delegation_svc
 
     seat = target.seat
     delegation = target.delegation
@@ -936,13 +938,8 @@ def keep_instructions(db: Session, *, target: Target, fleet_text: str,
         delegation = db.get(Delegation, seat.delegation_id)
     if delegation is None:
         return None
-    try:
-        item = db.get(Item, delegation.item_id)
-        brief_text = delegation_svc.brief(db, item).get("text") if item else None
-    except Exception:  # noqa: BLE001 — the fleet's part is still worth keeping
-        brief_text = None
-    return instr.record(db, delegation, fleet_text=fleet_text, brief_text=brief_text,
-                        secrets=secrets)
+    return instr.record(db, delegation, fleet_text=fleet_text,
+                        brief_text=delegation.instructions_brief, secrets=secrets)
 
 
 def record_launch(db: Session, *, target: Target, winner: str | None,

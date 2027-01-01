@@ -3759,6 +3759,10 @@ class Delegation(Base):
     #: GRPH-3731. The hash of the instruction text this delegation's child was sent, in
     #: `agent_instructions`. NULL is "not recorded" (an older fleet, or nothing posted).
     instructions_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: GRPH-3731. The brief `_text` built when this delegation was handed over. Kept so
+    #: the fleet's later post can join it without rebuilding a brief that has since moved.
+    #: NULL when nothing was stored (a caller that never handed a brief over).
+    instructions_brief: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         Index("ix_delegations_item_created", "item_id", "created_at"),

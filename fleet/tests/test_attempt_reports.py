@@ -77,7 +77,8 @@ def test_spawn_posts_what_it_resolved_before_the_child_starts(recorded):
     assert not out.get("isError"), out
 
     # And, since GRPH-3117, what the seat is launched on, for the child's agent record.
-    assert [p[0] for p in posts] == ["/api/fleet/attempts", "/api/fleet/seat-launches"]
+    assert [p[0] for p in posts] == [
+        "/api/fleet/attempts", "/api/fleet/seat-launches", "/api/fleet/attempts"]
     assert posts[1][1] == {"enrolment_code": "WORKER-1", "vendor": "fake",
                            "model": "qwen-local", "tier": "cheap", "host": "test-host"}
     body = posts[0][1]
@@ -87,6 +88,12 @@ def test_spawn_posts_what_it_resolved_before_the_child_starts(recorded):
     # compares it against: vendor first, then the model only when one was named.
     assert body["winner"] == "fake:qwen-local"
     assert body["source"] == "flag"
+    # GRPH-3731: the instruction file is posted at launch, so a child whose exit is never
+    # reported still has its text kept.
+    kept = posts[2][1]
+    assert kept["enrolment_code"] == "WORKER-1"
+    assert kept.get("instructions")
+    assert "WORKER-1" in kept["instructions"]
 
 
 def test_an_explicit_adapter_is_posted_as_explicit(recorded):

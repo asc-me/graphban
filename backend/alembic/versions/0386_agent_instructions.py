@@ -1,8 +1,9 @@
 """Keep what an agent was told (GRPH-3731, P176).
 
 Adds `agent_instructions` (the instruction text by its hash, with the skill versions it
-named) and `delegations.instructions_hash`. Nullable: an attempt with no hash reads "not
-recorded". Reversible.
+named), `delegations.instructions_hash`, and `delegations.instructions_brief` (the brief
+handed over at delegate time). Nullable: an attempt with no hash reads "not recorded".
+Reversible.
 
 Revision ID: 0386
 Revises: 0385
@@ -31,9 +32,11 @@ def upgrade() -> None:
     op.create_index("ix_agent_instructions_last_used_at", "agent_instructions",
                     ["last_used_at"])
     op.add_column("delegations", sa.Column("instructions_hash", sa.String(64), nullable=True))
+    op.add_column("delegations", sa.Column("instructions_brief", sa.Text(), nullable=True))
 
 
 def downgrade() -> None:
+    op.drop_column("delegations", "instructions_brief")
     op.drop_column("delegations", "instructions_hash")
     op.drop_index("ix_agent_instructions_last_used_at", table_name="agent_instructions")
     op.drop_table("agent_instructions")
