@@ -54,6 +54,7 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
+from . import upstream_sync
 from .client import (
     ArbiterKeyUnsupported,
     Graphban,
@@ -79,7 +80,11 @@ REVIEW_READY = "review-ready"
 #: GRPH-3110 (P153 "Starting the arbiter"): one arbiter child per question already handed to a
 #: person, while the project's arbiter switch is on.
 RULING_WANTED = "ruling-wanted"
-EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY, RULING_WANTED)
+#: GRPH-3561 (P170 "Keeping a fork up to date"): notices a contribution target branch that
+#: has moved, fetching it at most every 30 minutes and recording how far behind and whether
+#: a trial merge conflicts (`upstream_sync.notice_targets`).
+TARGET_MOVED = "target-moved"
+EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY, RULING_WANTED, TARGET_MOVED)
 
 #: Stuck reasons. `stuck` is `gbfleet service status` reporting `stuck:` and counts at once;
 #: the others must hold for two cycles in a row (`IDLE_CYCLES`). Two cycles of the service's
@@ -233,7 +238,10 @@ UNSTICK_DENIED_TOOLS = ("Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch"
 #: registers itself (`register_agent`) to carry the identity those writes need.
 WATCHER_TOOLS: frozenset[str] = frozenset(
     {"search_items", "get_prd", "fleet_status", "mint_enrolment", "register_agent",
-     "add_to_drain", "remove_from_drain"})
+     "add_to_drain", "remove_from_drain",
+     # GRPH-3561: `--on target-moved` reads the project's measured gitops base branch (a
+     # read, same as every other read here) so it compares against the integration branch.
+     "get_context"})
 
 #: What the `ruling-wanted` watcher adds (GRPH-3214): `retire_wave`, to revoke the seat it
 #: minted for an arbiter whose key the server then refused. It reaches only seats this
@@ -2332,17 +2340,11 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     """Read this checkout's contribution target with the local GitHub login and report it
     to the server with the time (GRPH-3556, P170).
 
-    The request names the target `read_target` was given, plus readable/unreadable, the
-    PR answer and branch counts when they can be told (GRPH-3717). The login and GitHub's
-    reply text stay on this machine. `directory` is where branch counts are cached so they
-    refresh at most every six hours per target. Production passes one directory shared by
-    every watcher (`upstream_sync.branch_counts_cache_dir`); a watcher-specific directory
-    would count the same target once per watcher. A repository with no target reports
-    nothing. Returns the saved contribution setting, or None when there was nothing to
-    report.
+    Only fork, follow and shared settings with a target are tracked. The report includes
+    readability, the PR answer and branch counts when known. The login and GitHub reply
+    stay local. Watchers share the branch counts cache across events and sources.
+    Returns the saved setting, or None when there was nothing to report.
     """
-    from . import upstream_sync
-
     origin = upstream_sync.local_origin(repo)
     if not origin:
         log(f"watcher: no origin under {repo}; no contribution target to report")
@@ -2356,18 +2358,28 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
             raise ObservationRefused("spend limits did not name the watcher's project")
     got = client.get_contributions(project, repo=origin)
     rows = got.get("contributions") or []
-    if not rows:
+    tracked = [row for row in rows if upstream_sync.tracks_target(row)]
+    if not tracked:
         return None
-    setting = rows[0]
+    setting = tracked[0]
     target = setting.get("target_repo")
     if not target:
         return None
-    reading = upstream_sync.read_target(target, repo_path=repo)
+    reading = upstream_sync.read_target(target, repo_path=repo, include_metadata=True)
+    return _post_target_read(client, project, setting, reading, log,
+                             repo=repo, directory=directory)
+
+
+def _post_target_read(client: Graphban, project: str, setting: dict,
+                      reading: upstream_sync.TargetReading, log: Callable[[str], None], *,
+                      repo: Path | str, directory: Path | str | None) -> dict:
+    target = setting["target_repo"]
     can_open_pr = None
     branches = None
     if reading.readable:
         can_open_pr, branches = upstream_sync.target_capabilities(
-            target, repo_path=repo, repo=setting["repo"], directory=directory)
+            target, repo_path=repo, repo=setting["repo"], directory=directory,
+            metadata=reading.metadata)
     saved = client.post_target_report(
         project_id=project, repo=setting["repo"], target_repo=target,
         readable=reading.readable, checked_at=reading.checked_at,
@@ -2376,6 +2388,35 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     state = saved.get("target_state") or ("readable" if reading.readable else "unreadable")
     log(f"watcher: target {target} for {setting['repo']} is {state} "
         f"(read at {reading.checked_at})")
+    return saved
+
+
+def target_report_cycle(client: Graphban, *, repo: Path | str,
+                        directory: Path | str | None = None, event: str = PRD_APPROVED,
+                        counts_directory: Path | str | None = None,
+                        project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
+    """Report readability. For `--on target-moved`, report only the reads taken during
+    the throttled noticing pass (GRPH-3561). A failed report does not prevent a look."""
+    if event != TARGET_MOVED:
+        return report_target_reads(client, repo=repo, project_id=project_id,
+                                   directory=counts_directory, log=log)
+
+    saved = None
+
+    def report(project: str, setting: dict, reading: upstream_sync.TargetReading) -> None:
+        nonlocal saved
+        try:
+            saved = _post_target_read(client, project, setting, reading, log,
+                                      repo=repo, directory=counts_directory)
+        except Exception as exc:  # noqa: BLE001 — the noticing pass still runs
+            log(f"watcher: its target read did not report ({exc})")
+
+    where = Path(directory) if directory is not None else state_dir(TARGET_MOVED)
+    try:
+        upstream_sync.notice_targets(client, repo=repo, directory=where,
+                                     project_id=project_id, log=log, on_read=report)
+    except Exception as exc:  # noqa: BLE001 — one failed notice costs nothing
+        log(f"watcher: its target notice did not report ({exc})")
     return saved
 
 
@@ -2433,6 +2474,9 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
             cycle_rulings(view, directory=directory, log=log, gate=gate,
                           start=lambda wait, n, version, **kw: begin(
                               wait, start(wait, n, version, **kw)))
+        elif event == TARGET_MOVED:
+            # The noticing pass is the `targets` callback; it starts no child.
+            pass
         else:
             # GRPH-2729. One shared drain for every eligible PRD. The child re-reads each
             # PRD's merge choice; the watcher does not freeze it into the spawn.

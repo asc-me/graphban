@@ -814,8 +814,14 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
     if len(ons) != 1:
         return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
                 "one watcher per event")
+    if ons == ["target-moved"]:
+        # Noticing starts no child, so it needs no adapter and has no cap to enforce
+        # (GRPH-3561).
+        return ""
     # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
     vendor = adapter.partition(":")[0]
+    if not vendor:
+        return f"--adapter is required with --on {ons[0]}"
     reports = reports_tokens(vendor)
     silent = vendor in ADAPTERS and not reports
     stated = bool(cap) and cap >= 1

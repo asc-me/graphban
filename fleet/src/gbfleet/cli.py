@@ -519,7 +519,9 @@ def build_parser() -> argparse.ArgumentParser:
              "unstick child per stuck drain and reason; review-ready starts a review-only child "
              "for a review item nothing else owns (GRPH-P115 D1); ruling-wanted starts an "
              "arbiter, on a key limited to the question, for each question already handed to "
-             "a person while the project's arbiter switch is on (GRPH-3110)")
+             "a person while the project's arbiter switch is on (GRPH-3110); target-moved "
+             "fetches each contribution target branch at most every 30 minutes and records "
+             "how far behind and whether a trial merge conflicts (GRPH-3561)")
     until.add_argument(
         "--all-projects", action="store_true",
         help="with --on ruling-wanted only: one watcher for every project on the server. It "
@@ -557,8 +559,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional pre-minted enrolment codes, consumed before minting",
     )
     until.add_argument(
-        "--adapter", required=True,
-        help="which vendor to run: " + ", ".join(sorted(ADAPTERS)),
+        "--adapter", default="",
+        help="which vendor to run: " + ", ".join(sorted(ADAPTERS))
+             + " (required except with --on target-moved, which starts no child)",
     )
     until.add_argument("--binary", default=None, help="override the resolved path for --adapter")
     until.add_argument(
@@ -1505,6 +1508,9 @@ def _watch(args, api_key: str) -> int:
             client.post_seat_launch(code, {})  # GRPH-3348: this machine is the child's host
             return watcher_mod.spawn_answer(template, directory, wait, command, code=code,
                                             seat_id=seat_id, adapter=args.adapter)
+    elif args.on == watcher_mod.TARGET_MOVED:
+        # No child: the standing watcher only fetches and records target movement each cycle.
+        start = lambda rec: None  # noqa: E731
     elif args.on == watcher_mod.RULING_WANTED:
         if not args.project:
             client.close()
@@ -1559,6 +1565,11 @@ def _watch(args, api_key: str) -> int:
             argv, directory, rec, args.on)
     if args.on not in (watcher_mod.STUCK, watcher_mod.RULING_WANTED):
         view = watcher_mod.ServerView(client)
+    def target_cycle():
+        return watcher_mod.target_report_cycle(
+            client, repo=args.repo, directory=directory, event=args.on,
+            counts_directory=_branch_counts_directory())
+
     try:
         watcher_mod.watch(
             view, directory=directory, every=every,
@@ -1570,8 +1581,7 @@ def _watch(args, api_key: str) -> int:
             paused=paused, announce=announce,
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
                                                            every=every),
-            targets=lambda: watcher_mod.report_target_reads(
-                client, repo=args.repo, directory=_branch_counts_directory()),
+            targets=target_cycle,
             unopted=bool(getattr(args, "include_unopted", False)),
             record=record if args.on == watcher_mod.PRD_APPROVED else None,
             outage=_restart_wait(client))
@@ -1932,6 +1942,9 @@ def _until(args) -> int:
     api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
+        return 2
+    if not args.on and not args.adapter:
+        print("gbfleet until: --adapter is required", file=sys.stderr)
         return 2
     if not args.dry_run:  # adoption mints a key; a dry run mints nothing (GRPH-3654)
         api_key = _adopt_service_key(args, api_key)

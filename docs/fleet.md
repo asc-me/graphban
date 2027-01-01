@@ -639,6 +639,29 @@ run that cannot read the record at start seats nothing and exits `server_unreach
 `config` when the record is gone. It does not tell you to uninstall the unit, because on a
 second host that is the unit you just installed.
 
+### Noticing a moved target (`--on target-moved`, GRPH-3561)
+
+`gbfleet until --on target-moved` is a standing watcher that starts no child, so it needs no
+`--adapter`. Each cycle fetches every tracked contribution target's branch at most once every
+30 minutes, fetches the fork's integration branch from `origin` into a private ref (the local
+branch is never trusted), and records how many commits behind it is, when it last looked and
+whether a trial merge conflicts. Only `fork`, `follow` and `shared` settings are tracked; an
+`own` repository is never fetched even when its row keeps a target. A failed fetch is recorded
+as a failed look with its time and an unknown commit count, never as zero behind.
+
+```bash
+gbfleet until --on target-moved --repo /path/to/checkout \
+    --server http://localhost:8080 --project <id>
+```
+
+Installed as a service for the same repository:
+
+```bash
+gbfleet service install --name target-moved -- \
+    --repo /path/to/checkout --server http://localhost:8080 \
+    --project <id> --on target-moved
+```
+
 ### The arbiter (`--on ruling-wanted`, GRPH-P153)
 
 *Pause (GRPH-3429).* A start that ends `out_of_quota` or `signed_out` uses no try and leaves the
