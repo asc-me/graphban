@@ -715,3 +715,59 @@ def rule_checks(db: Session, project_id: str) -> dict:
             rules.append({"spec": doc.slug, "rule": text, "check": check, **res})
     counts = {s: sum(r["status"] == s for r in rules) for s in RULE_CHECK_STATUSES}
     return {"rules": rules, "counts": {"rules": len(rules), **counts}}
+
+
+# GRPH-3463 (GRPH-P160 S6): the counts-only results the box sends in `health.design`.
+#: One capability per result. A result is sent only after the latest receipt listed its own.
+DESIGN_CAPABILITIES = {
+    "approval": "design_approval", "currency": "design_currency", "match": "design_match",
+    "labels": "design_labels", "rules": "design_rules",
+}
+APPROVAL_SENT_COUNTS = ("specs", *STATUSES)
+CURRENCY_SENT_COUNTS = ("specs", *CURRENCY_STATUSES)
+MATCH_SENT_COUNTS = (
+    "components_matched", "components_recorded_not_drawn", "components_drawn_not_recorded",
+    "components_unlinked", "components_unresolved", "connections_matched",
+    "connections_recorded_not_drawn", "connections_drawn_not_recorded", "exceptions",
+)
+RULES_SENT_COUNTS = ("rules", *RULE_CHECK_STATUSES)
+
+
+def design_sent(db: Session, project_id: str, wanted) -> dict:
+    """`{result: {status, counts?}}` for each wanted result. Built from fixed lists of
+    counts: no slug, title, box, Stack id, difference, reason or person is copied. With no
+    live architecture spec each result is `no_design`; a result whose check could not run
+    carries its status and no counts."""
+    wanted = [k for k in DESIGN_CAPABILITIES if k in set(wanted)]
+    if not wanted:
+        return {}
+    diagrams, _unreadable = _architecture_diagrams(db, project_id)
+    out: dict = {}
+    for key in wanted:
+        if key == "labels":
+            got = labels_sent(db, project_id)  # reads its own diagrams
+            out[key] = {"status": got["status"]}
+            if got["status"] == MEASURED:
+                out[key].update({k: got[k] for k in LABELS_SENT_COUNTS})
+        elif not diagrams:
+            out[key] = {"status": NO_DESIGN}
+        elif key == "approval":
+            specs = live_specs(db, project_id)
+            out[key] = {"status": MEASURED, "counts": {
+                "specs": len(specs), **{s: sum(x["status"] == s for x in specs) for s in STATUSES}}}
+        elif key == "currency":
+            specs = live_specs(db, project_id)
+            out[key] = {"status": MEASURED, "counts": {
+                "specs": len(specs),
+                **{s: sum(x["currency"]["status"] == s for x in specs) for s in CURRENCY_STATUSES}}}
+        elif key == "match":
+            got = match(db, project_id)
+            res: dict = {"status": got["status"]}
+            if got["status"] == MEASURED:
+                res["counts"] = {k: int(got["counts"][k]) for k in MATCH_SENT_COUNTS}
+            out[key] = res
+        elif key == "rules":
+            counts = rule_checks(db, project_id)["counts"]
+            out[key] = {"status": MEASURED,
+                        "counts": {k: int(counts[k]) for k in RULES_SENT_COUNTS}}
+    return out
