@@ -3493,11 +3493,11 @@ def ci_wait(row: dict | None) -> dict | None:
 
 
 def _wait_for_ci(client: Graphban, child: Child, item_id: str, head: str, *,
-                 review_refused: bool = False) -> bool:
+                 pending: bool = False) -> bool:
     """Keep `item_id` for CI instead of releasing it. False when nothing says CI will answer.
 
-    Only a migration item, or a row CI has already reported on: a repository with no CI
-    must not hold its items.
+    Pending checks identify a first run. With no checks visible, only a migration or
+    prior CI evidence warrants a wait.
     """
     try:
         row = client.call("get_item_details", id=item_id)
@@ -3506,17 +3506,15 @@ def _wait_for_ci(client: Graphban, child: Child, item_id: str, head: str, *,
     if (not isinstance(row, dict) or row.get("status") != "in_progress"
             or row.get("claimed_by") != child.agent_id):
         return False
-    # A verdict can land between the refusal and this read. Keep the wait so the
-    # drain settles that verdict, even if the child's lease has already lapsed.
-    if not review_refused and _suite_at(row.get("evidence"), head):
-        return False
+    # A verdict can land between reading the checks (or a review refusal) and this read.
+    # Write the same note in either order so the drain settles green and names red jobs.
     migration = any(_MIGRATION_TOUCHPOINT in (t or "") for t in row.get("touchpoints") or [])
     seen_ci = any(
         isinstance(e, dict) and e.get("kind") == "attestation"
         and any(isinstance(p, dict) and p.get("name") in ("suite_green", "ci_in_progress")
                 for p in e.get("predicates") or [])
         for e in row.get("evidence") or [])
-    if not (migration or seen_ci):
+    if not (pending or migration or seen_ci):
         return False
     detail = (f"{CI_WAIT_MARKER}{head} until {int(time.time()) + CI_WAIT_LIMIT_S}, held by "
               f"{child.agent_id}; its child exited before CI answered, so no second child "
@@ -3569,11 +3567,13 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
         if not wt_mod.commits_beyond_base(repo, child.branch, child.base):
             return moved
         head = _branch_head(repo, child.branch)
-        green = propose_mod.ci_green(repo, child.branch, head)
+        if not head:
+            return moved
+        state, at, _ = propose_mod.ci_rollup(repo, child.branch)
     except Exception as exc:  # noqa: BLE001 — unreadable CI is "not green", never fatal
         _note_once(wave, f"{child.branch}: CI state unreadable ({exc})")
         return moved
-    if not green:
+    if state != "green" or at != head:
         # The call. Returning empty here releases a builder that is waiting on CI
         # for the head it just pushed, and the drain starts another child.
         kept = _kept_for_own_ci(client, child)
@@ -3581,7 +3581,8 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
         for item_id in child.held_items:
             if (not salvaged and _lease_holder(client, item_id) == child.agent_id
                     and not block_unfinished(client, repo, child.branch, item_id)
-                    and _wait_for_ci(client, child, item_id, head)):
+                    and _wait_for_ci(client, child, item_id, head,
+                                     pending=state == "pending" and at == head)):
                 kept.add(item_id)
         return kept
     for item_id in child.held_items:
@@ -3603,7 +3604,7 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
             if (not salvaged and isinstance(exc, ToolFailed)
                     and "build.engine_evidence" in str(exc) and "waiting for CI" in str(exc)
-                    and _wait_for_ci(client, child, item_id, head, review_refused=True)):
+                    and _wait_for_ci(client, child, item_id, head)):
                 moved.add(item_id)
                 continue
             wave.failures.append(f"{child.branch}: move {item_id} to review failed ({exc})")

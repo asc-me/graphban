@@ -47,10 +47,12 @@ def _ci(commit: str, passed: bool, detail: str = "") -> dict:
 
 
 def _reap(monkeypatch, row: dict, *, salvaged: bool = False, green: bool = False,
+          rollup: tuple[str, str, str] | None = None,
           review_error: ToolFailed | None = None, verdict_arrived: bool = False):
     monkeypatch.setattr(sup.wt_mod, "commits_beyond_base", lambda *a: True)
     monkeypatch.setattr(sup, "_branch_head", lambda *a: HEAD)
-    monkeypatch.setattr(sup.propose_mod, "ci_green", lambda *a: green)
+    checks = rollup or ("green" if green else "unknown", HEAD, "")
+    monkeypatch.setattr(sup.propose_mod, "ci_rollup", lambda *a: checks)
     monkeypatch.setattr(sup, "block_unfinished", lambda *a: "")
     client = MagicMock(spec=Graphban)
     client.allowed = frozenset({"update_item", "get_item_details", "release_item"})
@@ -130,6 +132,25 @@ def test_no_ci_to_wait_for_or_unfinished_work_is_released_as_before(monkeypatch)
     assert _reap(monkeypatch, _row(), salvaged=True)["release_item"]
 
 
+@pytest.mark.parametrize("state, at, keep", [
+    ("pending", HEAD, True),
+    ("pending", "abcdef0123456789", False),
+    ("unknown", HEAD, False),
+])
+def test_first_push_waits_only_for_pending_checks_at_its_head(monkeypatch, state, at, keep):
+    row = _row(touchpoints=["app.py"], evidence=[
+        {"kind": "url", "url": URL, "detail": "draft PR"},
+        {"kind": "note", "detail": f"gbfleet: head is {HEAD}"}])
+    calls = _reap(monkeypatch, row, rollup=(state, at, "postgres"))
+    if keep:
+        assert calls["release_item"] == []
+        note, = calls["update_item"]
+        assert sup.ci_wait(note)["head"] == HEAD
+    else:
+        assert calls["release_item"]
+        assert calls["update_item"] == []
+
+
 def test_the_wait_follows_a_later_push_but_not_the_cut_from_base():
     row = {"evidence": [{"kind": "note", "detail": "gbfleet: branch cut from 1111111 (`x`)"},
                         _note("aaaaaaa", 5),
@@ -149,6 +170,32 @@ def _settle(row: dict, monkeypatch, tip: str = HEAD):
     lines, pending = until_merge._settle_exited(planner, exited, sup.Wave(), Path("/tmp/r"),
                                                 "GRPH-P1")
     return exited, lines, pending, [c for c in calls if c[0] != "get_item_details"]
+
+
+@pytest.mark.parametrize("passed", [True, False])
+@pytest.mark.parametrize("arrived_at_reap", [True, False])
+def test_the_drain_settles_ci_on_either_side_of_the_wait_note(
+    monkeypatch, passed, arrived_at_reap,
+):
+    row = _row(evidence=[{"kind": "url", "url": URL, "detail": "draft PR"}])
+    verdict = _ci(HEAD, passed, "postgres shard 2")
+    if arrived_at_reap:
+        row["evidence"].append(verdict)
+    calls = _reap(monkeypatch, row, rollup=("pending", HEAD, "postgres"))
+    assert calls["release_item"] == []
+    note, = calls["update_item"]
+    row["evidence"].extend(note["evidence"])
+    if not arrived_at_reap:
+        row["evidence"].append(verdict)
+
+    exited, _, _, writes = _settle(row, monkeypatch)
+    assert exited == {}
+    (tool, args), = writes
+    if passed:
+        assert tool == "update_item" and args["status"] == "review"
+        assert HEAD[:12] in args["evidence"][0]["detail"]
+    else:
+        assert tool == "release_item" and "postgres shard 2" in args["reason"]
 
 
 def test_red_ci_offers_the_item_again_with_the_failing_jobs(monkeypatch):
@@ -390,7 +437,7 @@ def test_a_builder_that_exits_0_before_ci_is_not_started_again_while_ci_outlasts
     real_emit = sup.observe.emit
     monkeypatch.setattr(sup.observe, "emit",
                         lambda event, **kw: (events.append((event, kw)), real_emit(event, **kw))[1])
-    monkeypatch.setattr(sup.propose_mod, "ci_green", lambda *a: False)  # CI has not answered
+    monkeypatch.setattr(sup.propose_mod, "ci_rollup", lambda *a: ("unknown", "", ""))
     monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("pending", "", ""))
     real_release = sup._release_held_items
 
