@@ -521,7 +521,7 @@ def _file_versions(repo_path: Path | str, ref: str, path: str) -> set[str]:
     if done is not None and done.returncode == 0:
         data = (done.stdout or "").encode("utf-8")
         versions.add(hashlib.sha256(data).hexdigest())
-        versions.add(hashlib.sha1(data).hexdigest())
+        versions.add(hashlib.sha1(data, usedforsecurity=False).hexdigest())
     return versions
 
 
