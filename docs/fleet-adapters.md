@@ -1163,6 +1163,24 @@ starts none of the operator's servers, and lists the same providers the child wi
 
 The binary can update itself between spawns. The version is checked at each one.
 
+**A turn is the whole run** (GRPH-3721). `opencode run` ends when the model ends its turn, so the
+adapter appends a clause to the instruction on stdin: background work must be waited for in the
+same turn, and the ticket moved to review before stopping. A child that leaves a background suite
+running and ends its turn is gone, with its item still in progress.
+
+**Web search is off** (GRPH-3721): `"websearch": false` is written in the seat config, and forced
+in `OPENCODE_CONFIG_CONTENT` because that ranks above the seat file and an operator's `true` there
+would otherwise turn it back on. Headless OpenCode asks a question it cannot answer before
+searching and exits 1 with a cancelled request; `webfetch` is left on for reading documentation
+(on 2.7.0 that is `fetch()` inside Code Mode, gated by the `webfetch` permission, which the adapter
+does not touch; measured against a local stub provider: `websearch` absent with `false`, present by
+default, Code Mode's `execute` tool still offered).
+
+**A cancelled request for input is named as such** (GRPH-3721). When an exit 1's only error event
+is `Cancelled a request for input this run cannot answer: <thing>`, the reported meaning names
+`<thing>` instead of "could not run"; any other exit 1 keeps that meaning and appends the last
+error event as before.
+
 ## `codex` — measured on 0.174.0, 2026-12-08 (GRPH-2324)
 
 Until GRPH-2324 this section was "one thing that is not solved". `codex` was declared and

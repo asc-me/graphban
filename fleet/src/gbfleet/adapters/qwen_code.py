@@ -172,7 +172,7 @@ class QwenCode(Adapter):
         core = seat.mcp_config(SERVER)["mcpServers"][SERVER]
         return {"mcpServers": {SERVER: {"httpUrl": core["url"], "headers": dict(core["headers"])}}}
 
-    def exit_meaning(self, code: int) -> str:
+    def exit_meaning(self, code: int, stdout: str = "") -> str:
         if code == 55:
             return "budget exceeded (--max-wall-time or --max-tool-calls; the JSON tail says which)"
         if code == 1:
