@@ -43,6 +43,7 @@
   "CollisionDecision": "class",
   "ContractClause": "class",
   "ContractNegotiation": "class",
+  "ContractSignature": "class",
   "ContractTurn": "class",
   "Credential": "class",
   "CustomRule": "class",
@@ -6075,6 +6076,14 @@
      "primary_key": false,
      "server_default": "",
      "foreign_keys": []
+    },
+    {
+     "name": "send_back_note",
+     "type": "Text",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
     }
    ],
    "indexes": [
@@ -6109,6 +6118,126 @@
      ],
      "target": [
       "project_links.id"
+     ],
+     "ondelete": null
+    }
+   ]
+  },
+  "contract_signatures": {
+   "columns": [
+    {
+     "name": "id",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": true,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "negotiation_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "contract_negotiations.id|None"
+     ]
+    },
+    {
+     "name": "project_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "projects.id|None"
+     ]
+    },
+    {
+     "name": "user_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "contract_hash",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "clauses",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "signed_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "cleared_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "cleared_reason",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    }
+   ],
+   "indexes": [
+    {
+     "name": "ix_contract_signatures_negotiation",
+     "columns": [
+      "negotiation_id"
+     ],
+     "unique": false
+    }
+   ],
+   "constraints": [
+    {
+     "kind": "primary_key",
+     "name": null,
+     "columns": [
+      "id"
+     ]
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "negotiation_id"
+     ],
+     "target": [
+      "contract_negotiations.id"
+     ],
+     "ondelete": null
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "project_id"
+     ],
+     "target": [
+      "projects.id"
      ],
      "ondelete": null
     }

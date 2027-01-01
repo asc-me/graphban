@@ -508,6 +508,27 @@ def _documents():
     return documents_svc
 
 
+def _is_signed(doc, link) -> bool:
+    """True when this version's text is what both owners signed (GRPH-3673). A contract
+    written before signing, or by a later edit, reads as not signed."""
+    if doc is None or link is None:
+        return False
+    from sqlalchemy import select
+    from sqlalchemy.orm import object_session
+
+    from app.models import ContractNegotiation, ContractSignature
+
+    db = object_session(link)
+    if db is None:
+        return False
+    return db.scalar(select(ContractSignature.id).join(
+        ContractNegotiation, ContractNegotiation.id == ContractSignature.negotiation_id
+    ).where(
+        ContractNegotiation.link_id == link.id, ContractNegotiation.state == "signed",
+        ContractSignature.cleared_at.is_(None),
+        ContractSignature.contract_hash == doc.content_hash).limit(1)) is not None
+
+
 def _contract_payload(doc, link, *, attached: bool, reason: str) -> dict:
     """Every key, including the nulls. A missing contract is `attached: false`
     and a reason, never a body that was not looked up."""
@@ -515,6 +536,7 @@ def _contract_payload(doc, link, *, attached: bool, reason: str) -> dict:
     if doc is not None:
         body = _documents().body_text(doc)
     return {
+        "signed": _is_signed(doc, link),
         "attached": attached,
         "reason": reason,
         "id": doc.id if doc is not None else None,
