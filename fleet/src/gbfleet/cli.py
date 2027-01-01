@@ -1552,7 +1552,8 @@ def _watch(args, api_key: str) -> int:
             paused=paused, announce=announce,
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
                                                            every=every),
-            targets=lambda: watcher_mod.report_target_reads(client, repo=args.repo),
+            targets=lambda: watcher_mod.report_target_reads(
+                client, repo=args.repo, directory=directory),
             unopted=bool(getattr(args, "include_unopted", False)),
             record=record if args.on == watcher_mod.PRD_APPROVED else None,
             outage=_restart_wait(client))
@@ -1703,7 +1704,8 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=start_reviewer, seat_key=seat_key, start_bound=start_bound,
-            targets=lambda: watcher_mod.report_target_reads(client, repo=args.repo),
+            targets=lambda: watcher_mod.report_target_reads(
+                client, repo=args.repo, directory=directory),
             paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks,
             **outside)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:

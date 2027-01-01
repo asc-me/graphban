@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 #: What `gh` says when it holds no usable credential. Lower case; matched as substrings.
@@ -104,3 +104,296 @@ def read_target(target_repo: str, *, repo_path: Path | str = ".",
     if "rate limit" in said:
         return TargetReading(False, checked, "GitHub rate limit")
     return TargetReading(False, checked, f"gh exited {done.returncode}")
+
+
+# ---- What a read says about opening a PR and the target's branches (GRPH-3717, P170) --------
+#
+# The same local `gh` login reads the target's repository metadata and merged-PR search. It
+# never writes to the target and never opens a PR to find out. What cannot be told from a
+# read is None, never a guess; an archived (or disabled, or PR-disabled) repository is False.
+# Branch counts use the same rule as `gban setup`: one paged GraphQL search of PRs merged in
+# the last 30 days, counted by base branch, busiest first, at most 20.
+
+#: How often branch counts are refreshed per target (GRPH-3717). The login is shared with
+#: every drain on the machine, so branch counting has its own slower pace than the read check.
+BRANCH_COUNTS_REFRESH_SECONDS = 6 * 3600
+MERGE_WINDOW_DAYS = 30
+LISTED_BRANCHES = 20
+SEARCH_PAGE = 100
+SEARCH_CAP = 1000
+_MERGED_SEARCH = """
+query($q: String!, $cursor: String) {
+  search(query: $q, type: ISSUE, first: PAGE, after: $cursor) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest { baseRef { name } } }
+  }
+}
+""".strip().replace("PAGE", str(SEARCH_PAGE))
+
+
+def _gh(repo_path: Path | str, *args: str, timeout: float = 30.0):
+    """Run one `gh` call with this machine's login; None when it could not run."""
+    from . import github_token
+
+    refused = github_token.refused_gh(args)
+    if refused is not None:
+        return refused
+    try:
+        return subprocess.run(
+            ["gh", *args], cwd=str(repo_path), capture_output=True, text=True,
+            timeout=timeout, env=github_token.env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def read_repository(target_repo: str, *, repo_path: Path | str = ".",
+                    timeout: float = 30.0) -> dict | None:
+    """The target repository object GitHub returns to the local login, or None."""
+    slug = _github_slug(target_repo)
+    if not slug:
+        return None
+    done = _gh(repo_path, "api", f"repos/{slug}", timeout=timeout)
+    if done is None or done.returncode != 0:
+        return None
+    try:
+        import json
+
+        data = json.loads((done.stdout or "").strip() or "{}")
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def can_open_pr(target_repo: str, *, repo_path: Path | str = ".",
+                metadata: dict | None = None, timeout: float = 30.0) -> bool | None:
+    """Whether the local login can open a PR on the target, from GitHub's repository read.
+
+    A blocked repository is False: archived, disabled, or PRs disabled. GitHub's
+    `pull_request_creation_policy` says who may create PRs: `all` is True (the
+    target was read, so the login has access), `collaborators_only` is True when the
+    permissions read says this login is a collaborator with write (push/maintain/admin),
+    and None when a read cannot tell whether it is a collaborator. With the policy absent,
+    a write permission is True and everything else is None. A failed or unreadable answer
+    is None, never a guess; the login and reply text stay local.
+    """
+    data = metadata if metadata is not None else read_repository(
+        target_repo, repo_path=repo_path, timeout=timeout)
+    if not isinstance(data, dict):
+        return None
+    if data.get("archived") is True:
+        return False
+    if data.get("disabled") is True:
+        return False
+    if data.get("has_pull_requests") is False:
+        return False
+    permissions = data.get("permissions")
+    permissions = permissions if isinstance(permissions, dict) else None
+    if permissions is not None and permissions.get("pull") is False:
+        return False
+    write = bool(permissions and any(
+        permissions.get(key) is True for key in ("push", "maintain", "admin")))
+    policy = str(data.get("pull_request_creation_policy") or "").strip().lower()
+    if policy == "all":
+        return True
+    if policy == "collaborators_only":
+        return True if write else None
+    if policy:
+        return None
+    return True if write else None
+
+
+def _graphql(repo_path: Path | str, query: str, variables: dict,
+             timeout: float = 30.0) -> dict | None:
+    args = ["api", "graphql", "-f", f"query={query}"]
+    for key, value in variables.items():
+        if value is None:
+            continue
+        args += ["-f", f"{key}={value}"]
+    done = _gh(repo_path, *args, timeout=timeout)
+    if done is None or done.returncode != 0:
+        return None
+    try:
+        import json
+
+        body = json.loads((done.stdout or "").strip() or "{}")
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("errors"):
+        return None
+    data = body.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def read_branch_merge_counts(target_repo: str, *, repo_path: Path | str = ".",
+                             default_branch: str = "", days: int = MERGE_WINDOW_DAYS,
+                             now: datetime | None = None, limit: int = LISTED_BRANCHES,
+                             timeout: float = 30.0) -> list[dict] | None:
+    """Target branches with merged-PR counts in the last `days` days, busiest first.
+
+    Same rule as `gban setup` (GRPH-3558): one paged GraphQL search of merged PRs ordered by
+    update time, counted by `baseRef.name`, stopping at GitHub's 1,000-result cap. Includes
+    the target's default branch even at zero and sorts ties with the default branch first,
+    then by name, capped at `limit` (20). None on any failed read — a failed lookup is never
+    reported as zero merges. The login and GitHub's reply text stay on this machine.
+    """
+    slug = _github_slug(target_repo)
+    if not slug or limit < 1:
+        return None
+    if not default_branch:
+        done = _gh(repo_path, "api", f"repos/{slug}", "--jq", ".default_branch",
+                   timeout=timeout)
+        if done is None or done.returncode != 0:
+            return None
+        default_branch = (done.stdout or "").strip()
+        if not default_branch:
+            return None
+    at = now or wall_now()
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    since = (at.astimezone(timezone.utc) - timedelta(days=days)).date().isoformat()
+    query = f"repo:{slug} is:pr is:merged merged:>={since} sort:updated-desc"
+    by_base: dict[str, int] = {}
+    cursor = None
+    scanned = 0
+    while scanned < SEARCH_CAP:
+        data = _graphql(repo_path, _MERGED_SEARCH, {"q": query, "cursor": cursor},
+                        timeout=timeout)
+        if data is None:
+            return None
+        search = data.get("search")
+        if not isinstance(search, dict):
+            return None
+        nodes = search.get("nodes")
+        if not isinstance(nodes, list):
+            return None
+        if not nodes:
+            break
+        for node in nodes:
+            if scanned >= SEARCH_CAP:
+                break
+            scanned += 1
+            ref = node.get("baseRef") if isinstance(node, dict) else None
+            if not isinstance(ref, dict):
+                continue
+            name = str(ref.get("name") or "").strip()
+            if name:
+                by_base[name] = by_base.get(name, 0) + 1
+        page = search.get("pageInfo") if isinstance(search.get("pageInfo"), dict) else {}
+        if scanned >= SEARCH_CAP or not page.get("hasNextPage"):
+            break
+        cursor = page.get("endCursor")
+        if not cursor:
+            break
+    if default_branch:
+        by_base.setdefault(default_branch, 0)
+    rows = [
+        {"name": name, "merged_count": count}
+        for name, count in by_base.items() if name
+    ]
+    rows.sort(key=lambda row: (-row["merged_count"],
+                               row["name"] != default_branch, row["name"]))
+    return rows[:limit]
+
+
+def _target_cache_key(repo: str, target_repo: str) -> str:
+    import hashlib
+
+    raw = f"{repo}\n{target_repo}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def branch_counts_cache_path(directory: Path | str, repo: str, target_repo: str) -> Path:
+    """Where one target's branch counts and refresh time are kept on this machine."""
+    return Path(directory) / f"target-branches-{_target_cache_key(repo, target_repo)}.json"
+
+
+def load_branch_counts_cache(directory: Path | str, repo: str,
+                             target_repo: str) -> dict | None:
+    import json
+
+    path = branch_counts_cache_path(directory, repo, target_repo)
+    try:
+        got = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) else None
+
+
+def branch_counts_due(fetched_at: str | None, *, now: datetime | None = None,
+                      every_seconds: int = BRANCH_COUNTS_REFRESH_SECONDS) -> bool:
+    """Whether branch counts last refreshed at `fetched_at` may be refreshed now."""
+    if not fetched_at:
+        return True
+    try:
+        previous = datetime.fromisoformat(str(fetched_at).replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=timezone.utc)
+    current = now or wall_now()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return (current - previous).total_seconds() >= every_seconds
+
+
+def target_branch_counts(directory: Path | str, repo: str, target_repo: str, *,
+                         repo_path: Path | str = ".", default_branch: str = "",
+                         now: datetime | None = None, timeout: float = 30.0) -> list[dict] | None:
+    """Cached branch counts for one target, refreshed at most once every 6 hours.
+
+    A failure is cached too, with its time, so a broken read is not retried on every watcher
+    cycle. Returns the list of `{name, merged_count}` rows (busiest first, at most 20) or
+    None when the last refresh could not read them.
+    """
+    import json
+
+    current = now or wall_now()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    cached = load_branch_counts_cache(directory, repo, target_repo)
+    if cached is not None and not branch_counts_due(
+            cached.get("fetched_at") if isinstance(cached.get("fetched_at"), str) else None,
+            now=current):
+        value = cached.get("branches")
+        return value if isinstance(value, list) else None
+    branches = read_branch_merge_counts(
+        target_repo, repo_path=repo_path, default_branch=default_branch,
+        now=current, timeout=timeout)
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = branch_counts_cache_path(directory, repo, target_repo)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({
+        "target_repo": target_repo,
+        "fetched_at": current.isoformat(),
+        "branches": branches,
+    }, indent=2, sort_keys=True))
+    tmp.replace(path)
+    return branches
+
+
+def target_capabilities(target_repo: str, *, repo_path: Path | str = ".",
+                        repo: str = "", directory: Path | str | None = None,
+                        now: datetime | None = None,
+                        timeout: float = 30.0) -> tuple[bool | None, list[dict] | None]:
+    """What the local GitHub login can tell about the target: `(can_open_pr, branches)`.
+
+    One repository read supplies the PR answer and the target's default branch. Branch
+    counts are refreshed at most every six hours per target when a cache `directory` is
+    given; without one they are read now. Either answer is None when it could not be told.
+    """
+    metadata = read_repository(target_repo, repo_path=repo_path, timeout=timeout)
+    can = can_open_pr(target_repo, repo_path=repo_path, metadata=metadata, timeout=timeout)
+    default_branch = (str(metadata.get("default_branch") or "")
+                      if isinstance(metadata, dict) else "")
+    if directory is None:
+        branches = read_branch_merge_counts(
+            target_repo, repo_path=repo_path, default_branch=default_branch,
+            now=now, timeout=timeout)
+    else:
+        branches = target_branch_counts(
+            directory, repo or target_repo, target_repo, repo_path=repo_path,
+            default_branch=default_branch, now=now, timeout=timeout)
+    return can, branches

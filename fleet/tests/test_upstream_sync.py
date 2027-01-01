@@ -167,6 +167,8 @@ def test_the_posted_body_names_the_target_read_target_was_given(monkeypatch, tmp
 
     monkeypatch.setattr(upstream_sync, "local_origin", lambda repo: REPO)
     monkeypatch.setattr(upstream_sync, "read_target", read)
+    monkeypatch.setattr(upstream_sync, "target_capabilities",
+                        lambda *a, **kw: (None, None))
     posted: dict = {}
     setting = {
         "repo": REPO, "method": "fork", "target_repo": TARGET, "target_branch": "trunk",
@@ -208,3 +210,187 @@ def test_watch_runs_the_target_report_each_cycle(tmp_path):
         settle=lambda: None,
     )
     assert calls == [1]
+
+
+# ---- PR answer and target branch counts (GRPH-3717, P170) -----------------------------------
+
+def test_an_archived_or_pr_disabled_target_cannot_open_a_pr():
+    assert upstream_sync.can_open_pr(
+        TARGET, metadata={"archived": True, "has_pull_requests": True,
+                          "pull_request_creation_policy": "all",
+                          "permissions": {"push": True}}) is False
+    assert upstream_sync.can_open_pr(
+        TARGET, metadata={"archived": False, "has_pull_requests": False,
+                          "pull_request_creation_policy": "all",
+                          "permissions": {"push": True}}) is False
+    assert upstream_sync.can_open_pr(
+        TARGET, metadata={"archived": False, "disabled": True,
+                          "has_pull_requests": True,
+                          "pull_request_creation_policy": "all"}) is False
+
+
+def test_can_open_pr_uses_the_creation_policy_and_never_guesses():
+    assert upstream_sync.can_open_pr(
+        TARGET, metadata={"archived": False, "has_pull_requests": True,
+                          "pull_request_creation_policy": "all",
+                          "permissions": {"pull": True, "push": False}}) is True
+    assert upstream_sync.can_open_pr(
+        TARGET, metadata={"archived": False, "has_pull_requests": True,
+                          "pull_request_creation_policy": "collaborators_only",
+                          "permissions": {"pull": True, "push": True}}) is True
+    # Collaborator-only and no write permission: a read cannot tell a read-only
+    # collaborator from a public reader, so the answer is unknown, never false.
+    assert upstream_sync.can_open_pr(
+        TARGET, metadata={"archived": False, "has_pull_requests": True,
+                          "pull_request_creation_policy": "collaborators_only",
+                          "permissions": {"pull": True, "push": False}}) is None
+    # No policy field and no write permission: unknown, never a guess.
+    assert upstream_sync.can_open_pr(
+        TARGET, metadata={"archived": False,
+                          "permissions": {"pull": True, "push": False}}) is None
+    assert upstream_sync.can_open_pr(TARGET, metadata={}) is None
+
+
+def test_a_readable_but_blocked_target_shows_readable_yes_and_open_pr_no(monkeypatch, tmp_path):
+    """Acceptance: readable yes, opening no, from the watcher's own read."""
+    monkeypatch.setattr(upstream_sync, "read_target", lambda *a, **kw: upstream_sync.TargetReading(
+        True, NOW.isoformat(), "read"))
+
+    def gh(argv, **kw):
+        if argv[:3] == ["gh", "api", "repos/upstream/project"] and "--jq" not in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({
+                "archived": True, "has_pull_requests": True,
+                "pull_request_creation_policy": "all",
+                "default_branch": "trunk",
+                "permissions": {"pull": True, "push": False},
+            }), "")
+        if argv[:3] == ["gh", "api", "graphql"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"data": {"search": {
+                "issueCount": 0, "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [],
+            }}}), "")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(upstream_sync.subprocess, "run", gh)
+    can, branches = upstream_sync.target_capabilities(TARGET, repo_path=tmp_path)
+    assert can is False
+    assert branches == [{"name": "trunk", "merged_count": 0}]
+
+
+def test_branch_counts_follow_the_setup_rule_busiest_first_and_at_most_twenty(monkeypatch, tmp_path):
+    seen: list[list[str]] = []
+
+    def gh(argv, **kw):
+        seen.append(argv)
+        if argv[:2] == ["gh", "api"] and "graphql" in argv:
+            blob = " ".join(argv)
+            assert "is:pr is:merged merged:>=2026-12-02" in blob
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"data": {"search": {
+                "issueCount": 4,
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [
+                    {"baseRef": {"name": "release"}},
+                    {"baseRef": {"name": "release"}},
+                    {"baseRef": {"name": "main"}},
+                    {"baseRef": None},
+                ],
+            }}}), "")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(upstream_sync.subprocess, "run", gh)
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    got = upstream_sync.read_branch_merge_counts(
+        TARGET, repo_path=tmp_path, default_branch="main")
+    assert got == [
+        {"name": "release", "merged_count": 2},
+        {"name": "main", "merged_count": 1},
+    ]
+    # At most twenty rows even with many branches.
+    many = [{"baseRef": {"name": f"b{i:02d}"}} for i in range(25)]
+    monkeypatch.setattr(upstream_sync, "_graphql", lambda *a, **kw: {"search": {
+        "issueCount": 25, "pageInfo": {"hasNextPage": False, "endCursor": None},
+        "nodes": many}})
+    capped = upstream_sync.read_branch_merge_counts(
+        TARGET, repo_path=tmp_path, default_branch="main")
+    assert len(capped) == 20
+    assert all(row["merged_count"] == 1 for row in capped[:20])
+
+
+def test_a_failed_branch_read_is_none_not_zero(monkeypatch, tmp_path):
+    monkeypatch.setattr(upstream_sync.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "boom"))
+    assert upstream_sync.read_branch_merge_counts(
+        TARGET, repo_path=tmp_path, default_branch="main") is None
+
+
+def test_branch_counts_are_refreshed_at_most_every_six_hours(monkeypatch, tmp_path):
+    calls: list[str] = []
+
+    def counts(target, **kw):
+        calls.append(target)
+        return [{"name": "main", "merged_count": 2}]
+
+    monkeypatch.setattr(upstream_sync, "read_branch_merge_counts", counts)
+    state = tmp_path / "target-reads"
+    first = upstream_sync.target_branch_counts(
+        state, REPO, TARGET, repo_path=tmp_path, default_branch="main", now=NOW)
+    assert first == [{"name": "main", "merged_count": 2}]
+    assert len(calls) == 1
+    later = datetime.fromtimestamp(NOW.timestamp() + 5 * 3600, tz=timezone.utc)
+    same = upstream_sync.target_branch_counts(
+        state, REPO, TARGET, repo_path=tmp_path, default_branch="main", now=later)
+    assert same == first and len(calls) == 1
+    after = datetime.fromtimestamp(NOW.timestamp() + 6 * 3600 + 1, tz=timezone.utc)
+    upstream_sync.target_branch_counts(
+        state, REPO, TARGET, repo_path=tmp_path, default_branch="main", now=after)
+    assert len(calls) == 2
+
+
+def test_a_readable_report_sends_the_pr_answer_and_branch_counts_without_the_login(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda repo: REPO)
+    secret = "ghp_person_local_login_secret"
+
+    def gh(argv, **kw):
+        if argv[:4] == ["gh", "api", "repos/upstream/project", "--jq"]:
+            return subprocess.CompletedProcess(argv, 0, "upstream/project\n", "")
+        if argv[:3] == ["gh", "api", "repos/upstream/project"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({
+                "archived": False, "has_pull_requests": True,
+                "pull_request_creation_policy": "all",
+                "default_branch": "trunk",
+                "permissions": {"pull": True, "push": False},
+            }), "")
+        if argv[:3] == ["gh", "api", "graphql"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"data": {"search": {
+                "issueCount": 1, "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"baseRef": {"name": "trunk"}}],
+            }}}), "")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(upstream_sync.subprocess, "run", gh)
+    posted: dict = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"contributions": [{
+                "repo": REPO, "method": "fork", "target_repo": TARGET,
+                "target_branch": "trunk", "auto_merge": False, "never_sent_paths": [],
+                "target_state": "unknown", "target_checked_at": None,
+            }]})
+        posted.update(json.loads(request.content))
+        return httpx.Response(200, json={"repo": REPO, "target_state": "readable"})
+
+    client = Graphban("http://graphban.invalid", "gbk_watcher", project_id="core",
+                      transport=httpx.MockTransport(handle))
+    saved = watcher.report_target_reads(client, repo=tmp_path,
+                                        directory=tmp_path / "state")
+    assert saved is not None
+    assert posted == {
+        "repo": REPO, "target_repo": TARGET, "readable": True,
+        "checked_at": NOW.isoformat(), "can_open_pr": True,
+        "branches": [{"name": "trunk", "merged_count": 1}],
+    }
+    blob = json.dumps(posted)
+    assert secret not in blob and "permissions" not in blob and "archived" not in blob

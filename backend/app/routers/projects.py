@@ -5,7 +5,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, undefer
 
@@ -870,11 +870,20 @@ def set_contribution(
     return saved
 
 
+class ContributionBranchCount(BaseModel):
+    """One target branch and how many PRs merged into it in the last 30 days."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    merged_count: int = Field(ge=0)
+
+
 class ContributionTargetReport(BaseModel):
     """What the watcher read of a target, and when. Never the GitHub login.
 
     `target_repo` is the target that read happened against. A report about a different
     target than the one now stored is refused, so a late report cannot mark the new target.
+    `can_open_pr` and `branches` are optional so an older watcher keeps working.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -882,6 +891,8 @@ class ContributionTargetReport(BaseModel):
     target_repo: str
     readable: bool
     checked_at: datetime | None = None
+    can_open_pr: bool | None = None
+    branches: list[ContributionBranchCount] | None = None
 
 
 @router.post("/{project_id}/contributions/target-report")
@@ -907,6 +918,9 @@ def report_contribution_target(
         saved = contributions_svc.record_target_report(
             db, project_id, body.repo, target_repo=body.target_repo,
             readable=body.readable, checked_at=body.checked_at,
+            can_open_pr=body.can_open_pr,
+            branches=([entry.model_dump() for entry in body.branches]
+                      if body.branches is not None else None),
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e
