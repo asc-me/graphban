@@ -17,13 +17,18 @@ description, acceptance), touchpoints, and a check (a test command and the test 
 - **The template suite** (`gbfleet-template`) ships inside gbfleet, in
   `fleet/src/gbfleet/bench/template/suite.toml`. Its tasks run against a small fixture
   repository that gbfleet builds the same way every time, so running it needs none of your
-  code. It has build tasks and review tasks and covers the capability leaves A1, A3, A5, C1,
-  C2, E1, E2, H5, F1 and F2. `gbfleet bench list` prints its id, version and task count. It has
+  code. It has build tasks and review tasks and covers the capability leaves A1, C2, F1 and F2:
+  a build task claims only the skill it tests, one main capability and two at most, and the
+  loader refuses a build task that claims three. Every build task carries a size: S is one
+  file, M is 2 to 4 files, L is 5 or more. `gbfleet bench list` prints its id, version and task count. It has
   its own version, which goes up whenever its manifest or fixture changes.
 - **The repo suite** is harvested from one project's own merged history (see below) and is
   stored on that project's Graphban server. It covers the leaves the template cannot, such as
   the B family, because its tasks are real changes to real code. Its version goes up each time
-  tasks are adopted into it.
+  tasks are adopted into it. Harvest labels each task from the files its merge changed, by the
+  same rules the server uses for an attempt (a test holds the two equal), so a merge that only
+  changed `web/src/features` files is B5, not B7. Results recorded on an older suite version stay,
+  and the grid labels them as an older version.
 
 Template results and repo-suite results are always reported apart. They are never added into
 one score.
