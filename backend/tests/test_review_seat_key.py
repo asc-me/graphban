@@ -173,14 +173,12 @@ def test_claim_review_hands_out_its_own_item_or_nothing(client, bound, watcher_k
     me = _register(client, bound)
     got = _ok(client, bound["key"], "claim_review", {"agent_id": me})
     assert got["item"]["id"] == bound["mine"], "the item ahead in the queue was handed out"
-    # Once its item leaves review, nothing — never the item still waiting ahead of it.
+    # Once its item leaves review the key authenticates no one, so it cannot be
+    # handed the item still waiting ahead of it (GRPH-3503).
     _ok(client, bound["key"], "bounce", {"id": bound["mine"], "agent_id": me,
                                          "reason": "the test for it fails"})
-    again = _ok(client, bound["key"], "claim_review", {"agent_id": me})
-    assert again["claimed"] is False, again
-    assert again.get("item") is None
-    # Nor is it told what else waits in the queue.
-    assert "ahead in the queue" not in str(again)
+    r = _rpc(client, bound["key"], "claim_review", {"agent_id": me})
+    assert r.status_code == 401, r.text
 
 
 def test_sign_off_and_bounce_on_another_item_are_refused(client, bound):
@@ -266,6 +264,30 @@ def test_a_seat_that_is_not_review_only_cannot_be_bound(client, proj, bound, wat
     r = _mint(client, proj, seat_id=seat_id, item=bound["mine"], key=watcher_key)
     assert r.status_code == 422, r.text
     assert "review-only" in r.text
+
+
+def test_the_review_key_is_refused_after_the_review_ends(client, bound):
+    me = _register(client, bound)
+    _ok(client, bound["key"], "claim_review", {"agent_id": me})
+    _ok(client, bound["key"], "sign_off", {
+        "id": bound["mine"], "agent_id": me, "commit": _SHA,
+        "evidence": [{"kind": "test", "detail": "it works"}]})
+    r = _rpc(client, bound["key"], "get_item_details", {"id": bound["mine"]})
+    assert r.status_code == 401, r.text
+
+
+def test_the_review_key_is_refused_after_one_day(client, bound, db):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import ApiKey
+
+    me = _register(client, bound)
+    assert _ok(client, bound["key"], "get_item_details", {"id": bound["mine"], "agent_id": me})
+    row = db.get(ApiKey, bound["key_id"])
+    row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db.commit()
+    r = _rpc(client, bound["key"], "get_item_details", {"id": bound["mine"]})
+    assert r.status_code == 401, r.text
 
 
 def test_the_key_dies_with_its_seat(client, bound, db):

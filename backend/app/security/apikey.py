@@ -764,17 +764,22 @@ def _complete_adoption(db: Session, row: ApiKey) -> None:
 
 
 def review_seat_alive(db: Session, row: ApiKey) -> bool:
-    """Whether a review-seat key's seat still grants anything (GRPH-3087).
+    """Whether a review-seat key still grants anything (GRPH-3087, GRPH-3503).
 
-    `unused` (not yet redeemed, inside its TTL) and `consumed` (redeemed, wave not ended)
-    are alive. A revoked seat, an expired unredeemed one, and one that no longer exists
-    are not.
+    Alive while its seat is `unused` (not yet redeemed, inside its TTL) or `consumed`
+    (redeemed, wave not ended), AND the item it reviews is still in `review`. The item
+    leaving review, a revoked seat, an expired unredeemed seat, a missing seat or item,
+    and the key's own one-day expiry (checked in `_verified`) each end it. Derived on
+    every call, so nothing has to revoke the key.
     """
-    from app.models import Enrolment
+    from app.models import Enrolment, Item
     from app.services.fleet import enrolment_state
 
     seat = db.get(Enrolment, row.review_seat_id)
-    return seat is not None and enrolment_state(seat) in ("unused", "consumed")
+    if seat is None or enrolment_state(seat) not in ("unused", "consumed"):
+        return False
+    item = db.get(Item, row.review_item_id) if row.review_item_id else None
+    return item is not None and item.status == "review"
 
 
 def arbiter_key_alive(db: Session, row: ApiKey) -> bool:
