@@ -1386,6 +1386,21 @@ def review_seat_agent(db: Session, key: ApiKey, agent_id: str | None) -> Agent |
     return agent
 
 
+#: Review acts a build-only key may not make (GRPH-3503). Named here so `_call_tool`
+#: still names no tool (GRPH-2813).
+BUILD_ONLY_KEY_REFUSED = frozenset({"claim_review", "sign_off", "bounce"})
+
+
+def require_build_only_key_call(key: ApiKey, tool: str) -> None:
+    """Refuse a review act on a builder key. An ordinary key returns at once."""
+    if not getattr(key, "build_only", False) or tool not in BUILD_ONLY_KEY_REFUSED:
+        return
+    from app.services.fleet import BUILD_ONLY_REFUSAL, BUILD_ONLY_RULE
+
+    raise Refused(403, BUILD_ONLY_REFUSAL, rule_id=BUILD_ONLY_RULE,
+                  hint="review on a review key, not the builder's key")
+
+
 def require_review_seat_key_call(db: Session, key: ApiKey, tool: str, args: dict,
                                  agent_id: str | None) -> None:
     """Refuse any MCP call a review-seat key may not make. An ordinary key returns at once.

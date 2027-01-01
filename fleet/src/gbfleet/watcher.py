@@ -3016,8 +3016,11 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             if contained:
                 kind = ("an outside reviewer in a container, on a review-only seat scoped to "
                         f"{seat_label(row)}, with a key limited to this item")
-            elif bound:
+            elif bound and unscoped:
                 kind = "a review-only seat and a key limited to this item"
+            elif bound:
+                kind = (f"a review-only seat scoped to {seat_label(row)}, "
+                        "with a key limited to this item")
             else:
                 kind = f"a review-only seat scoped to {seat_label(row)}"
             log(f"watcher: {iid} would be reviewed (dry run: nothing minted or started): {kind}")
