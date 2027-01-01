@@ -1767,6 +1767,8 @@ TOOL_ROLES: dict[str, tuple[str, ...]] = {
     # The self-review ban is keyed on authorship (`built_by != agent_id`), not on role,
     # so merging the roles costs no invariant that is keyed on authorship.
     "claim_review": ("worker",),
+    # GRPH-3467: a spec reviewer is a worker; the planner has no use for the recording.
+    "record_spec_review": ("worker",),
     "sign_off": ("worker",),
     # GRPH-1472: the planner (until) returns a red-CI review to its author once. It may not
     # `sign_off`: that stays worker-only, so a planner still cannot approve anything.
@@ -7997,13 +7999,50 @@ def _arbiter_binding(db: Session, *, project_id: str, seat_ref: str, question_re
     return seat, question
 
 
+def _spec_review_binding(db: Session, *, project_id: str, seat_ref: str, slug: str,
+                         role: str, also: Sequence[str], user_id: str, asking_key) -> tuple:
+    """Check a spec-review key's binding before anything is minted (GRPH-3467).
+
+    Returns `(seat, slug)`. Same shape as an arbiter key's: a worker key on an unused
+    review-only seat this credential minted, naming one system spec that exists.
+    """
+    from app.services import spec_reviews
+
+    if role != "worker" or any(r != "worker" for r in also):
+        raise ValueError("a spec-review key is a worker key: role is 'worker', with no `also`")
+    seat = db.get(Enrolment, (seat_ref or "").strip()) if (seat_ref or "").strip() else None
+    if seat is None or seat.project_id != project_id:
+        raise ValueError("no such seat in this project")
+    if not seat.review_only:
+        raise ValueError("a spec-review key binds only a review-only seat; this seat may "
+                         "take build work")
+    state = enrolment_state(seat)
+    if state != "unused":
+        raise ValueError(f"that seat is already {state}; a spec-review key needs a seat "
+                         "nobody has registered on")
+    if asking_key is not None:
+        minter = db.get(Agent, seat.minted_by) if seat.minted_by else None
+        mine = minter is not None and minter.api_key_id == asking_key.id
+    else:
+        mine = bool(seat.issued_by) and seat.issued_by == user_id
+    if not mine:
+        raise FleetMintRefused("a spec-review key is minted only by the credential that "
+                               "minted its seat")
+    name = spec_reviews.named_spec(db, project_id, slug or "")
+    if not name:
+        raise ValueError("a spec-review key names the one system spec it reviews: no such "
+                         "spec in this project")
+    return seat, name
+
+
 def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    wave: str, label: str = "", also: Sequence[str] = (),
                    session_id: str | None = None, asking_key=None,
                    review_seat: str = "", review_item: str = "",
                    arbiter_seat: str = "", question: str = "", machine: str = "",
                    model: str = "", harness: str = "", build_only: bool = False,
-                   commit: bool = True) -> tuple:
+                   commit: bool = True,
+                   spec_review_seat: str = "", spec_slug: str = "") -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `session_id` is the signed-in session that asked and becomes the key's owner.
@@ -8103,6 +8142,14 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
             raise ValueError("a build-only key binds neither a review seat nor an arbiter seat")
         if role != "worker" or also:
             raise ValueError("a build-only key is a worker key")
+    # GRPH-3467. A key bound to one review-only seat and one system spec.
+    spec_seat = None
+    if (spec_review_seat or "").strip() or (spec_slug or "").strip():
+        if seat is not None or arbiter is not None:
+            raise ValueError("a key binds one kind of seat: review, arbiter or spec review")
+        spec_seat, spec_slug = _spec_review_binding(
+            db, project_id=project_id, seat_ref=spec_review_seat, slug=spec_slug, role=role,
+            also=also, user_id=user_id, asking_key=asking_key)
     if asking_key is not None:
         # Every refusal comes before anything is minted. The owner first: a key from before
         # owners is told to sign in whatever else it asked for.
@@ -8144,6 +8191,9 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     if seat is not None:
         row.review_seat_id = seat.id
         row.review_item_id = bound_item.id
+    if spec_seat is not None:
+        row.spec_review_seat_id = spec_seat.id
+        row.spec_review_slug = spec_slug
     if arbiter is not None:
         row.arbiter_seat_id = arbiter.id
         row.arbiter_question_id = bound_question.id

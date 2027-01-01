@@ -176,6 +176,9 @@ class FleetKeyIn(BaseModel):
     # role must be `worker`. Not with `review_seat`.
     arbiter_seat: str = ""
     question: str = ""
+    # GRPH-3467. A SPEC-REVIEW key: one review-only seat and the one system spec it reviews.
+    spec_review_seat: str = ""
+    spec_slug: str = ""
     # GRPH-3425. What the start record carries about the child it is for. All optional.
     machine: str = ""
     model: str = ""
@@ -255,6 +258,7 @@ def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get
             session_id=session_id, asking_key=asking_key,
             review_seat=body.review_seat, review_item=body.item,
             arbiter_seat=body.arbiter_seat, question=body.question,
+            spec_review_seat=body.spec_review_seat, spec_slug=body.spec_slug,
             machine=body.machine, model=body.model, harness=body.harness,
             build_only=body.build_only)
     except ValueError as e:
@@ -275,6 +279,7 @@ def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get
     return {"id": row.id, "plaintext": plaintext, "role": body.role, "roles": row.roles or [],
             "wave": body.wave,
             "review_seat": row.review_seat_id, "item": body.item.strip() or None,
+            "spec_review_seat": row.spec_review_seat_id, "spec_slug": row.spec_review_slug,
             "arbiter_seat": row.arbiter_seat_id, "question": row.arbiter_question_id,
             "build_only": bool(row.build_only),
             "expires_at": row.expires_at, "prefix": row.prefix,

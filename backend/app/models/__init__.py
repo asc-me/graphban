@@ -2924,6 +2924,13 @@ class ApiKey(Base):
     #: the question is answered (`authz.require_arbiter_key_call`, `verify_api_key`).
     arbiter_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
     arbiter_question_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: A SPEC-REVIEW key (GRPH-3467, P165 "The reviewer"): the one review-only enrolment this
+    #: key may register on, and the one system spec (`slug`) it reviews. Set, the key reads the
+    #: spec, the code, items and rules and records that one review, and every tool that builds,
+    #: edits a spec, files an item, signs off or approves is refused
+    #: (`authz.require_spec_review_key_call`). Dies with its seat (`verify_api_key`).
+    spec_review_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    spec_review_slug: Mapped[str | None] = mapped_column(String, nullable=True)
     #: The WATCHER key (GRPH-3426, P163 "Keys"): the whole-server arbiter watcher's key. It
     #: belongs to no project (`project_id` NULL does NOT mean "every project" for it), never
     #: expires or idles out, and reaches only `/api/arbiter` (`deps.ARBITER_WATCHER_KEY_ROUTES`).

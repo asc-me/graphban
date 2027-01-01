@@ -1177,6 +1177,28 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "record_spec_review",
+        "description": (
+            "Record this key's security review of its one system spec. Needs `commit`, "
+            "`sound` and `not_checked`; findings optional."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slug": {"type": "string"},
+                "commit": {"type": "string"},
+                "sound": {"type": "array", "items": {"type": "string"}},
+                "not_checked": {"type": "array", "items": {"type": "string"}},
+                "findings": {"type": "array", "items": {"type": "object"}},
+                "not_true": {"type": "array", "items": {"type": "object"}},
+                "decisions": {"type": "array", "items": {"type": "string"}},
+                "agent_id": {"type": "string"},
+            },
+            "required": ["slug", "commit", "sound", "not_checked"],
+        },
+        "outputSchema": {"type": "object"},
+    },
+    {
         "name": "recommend_ruling",
         "description": (
             "Recommend an answer to a decision wait, or kind=decline if only a person "
@@ -1890,6 +1912,7 @@ _PROJECT_SCOPED = {
 _TAKES_PROJECT = _PROJECT_SCOPED | {
     "claim_cluster", "claim_review", "fleet_status", "get_context",
     "mint_enrolment", "register_agent", "retire_wave", "sign_off", "bench",
+    "record_spec_review",
 }
 # Creates accept an idempotency key so a retried call returns the original resource.
 _IDEMPOTENT_CREATES = {"create_item", "add_memory", "link_items"}
@@ -2877,6 +2900,11 @@ _ARBITER_RECOMMEND_EXTRA = {
 }
 
 
+def _spec_review_tools() -> list[dict]:
+    """A spec-review key's manifest: exactly `authz.SPEC_REVIEW_KEY_TOOLS` (GRPH-3467)."""
+    return [t for t in TOOLS if t["name"] in authz.SPEC_REVIEW_KEY_TOOLS]
+
+
 def _arbiter_tools() -> list[dict]:
     """An arbiter key's manifest: exactly `authz.ARBITER_KEY_TOOLS`, whatever its tiers or the
     deployment's default tiers. The call gate (`require_arbiter_key_call`) is unchanged."""
@@ -2920,6 +2948,8 @@ def _visible_tools(key: ApiKey, role: str | None = None) -> list[dict]:
 
     if getattr(key, "arbiter_seat_id", None):
         return _arbiter_tools()
+    if getattr(key, "spec_review_seat_id", None):
+        return _spec_review_tools()
     tools = TOOLS if "write" in (key.scopes or []) else [
         t for t in TOOLS if t["name"] in _READ_ONLY]
     if "gate" in (key.scopes or []):
@@ -3723,6 +3753,7 @@ _TARGET_ROW_ARG: dict[str, tuple[str, str]] = {
     "related_work": ("id", "item"),
     "answer_wait": ("wait", "item"),
     "recommend_ruling": ("wait", "item"),
+    "record_spec_review": ("id", "review"),
     "mint_enrolment": ("item", "item"),
     "link_items": ("a", "item"),
     "unlink_items": ("a", "item"),
@@ -3851,6 +3882,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     # item (GRPH-3087). First, so every other tool is refused by name before anything else.
     if key.review_seat_id:
         authz.require_review_seat_key_call(db, key, name, args,
+                                           _agent_for_call(db, key, args, session_id))
+    # A key bound to one spec-review seat and one spec (GRPH-3467) is an allowlist too.
+    if key.spec_review_seat_id:
+        authz.require_spec_review_key_call(db, key, name, args,
                                            _agent_for_call(db, key, args, session_id))
     # A key limited to one question (GRPH-3109) is an allowlist: register, read its
     # question's project, recommend on its own question. Every other tool is refused by name.
@@ -6233,6 +6268,33 @@ def tool_answer_wait(call: ToolCall) -> Any:
         raise errors.Validation(str(e)) from e
 
 
+def tool_record_spec_review(call: ToolCall) -> Any:
+    """GRPH-3467. Record a review as the agent on this key's seat. The reviewer's tier,
+    model and independence come from the seat's agent, never from the arguments."""
+    from app.services import spec_reviews as reviews_svc
+
+    db, args, key = call.db, call.args, call.key
+    if not getattr(key, "spec_review_seat_id", None):
+        raise errors.Refused(
+            403, "record_spec_review is only for a spec-review seat",
+            rule_id="spec_review.seat_only",
+            hint="mint a key with spec_review_seat and spec_slug")
+    agent = db.get(Agent, args["agent_id"]) if args.get("agent_id") else None
+    if agent is None:
+        raise errors.Validation("record_spec_review needs the agent_id register_agent returned",
+                                hint="register_agent with this key's seat first")
+    if agent.api_key_id != key.id:
+        raise errors.Refused(
+            403, "record_spec_review records the agent registered on this key",
+            rule_id="spec_review.seat_only",
+            hint="pass the agent_id register_agent returned")
+    return reviews_svc.record_review(
+        db, project_id=call.pid, slug=str(args.get("slug") or ""),
+        commit=str(args.get("commit") or ""), sound=args.get("sound"),
+        not_checked=args.get("not_checked"), findings=args.get("findings"),
+        not_true=args.get("not_true"), decisions=args.get("decisions"), agent=agent)
+
+
 def tool_recommend_ruling(call: ToolCall) -> Any:
     from app.services import rulings as rulings_svc
 
@@ -7111,6 +7173,7 @@ TOOL_HANDLERS: dict[str, Callable[[ToolCall], Any]] = {
     "file_suggested_item": tool_file_suggested_item,
     "answer_wait": tool_answer_wait,
     "recommend_ruling": tool_recommend_ruling,
+    "record_spec_review": tool_record_spec_review,
     "extract_lessons": tool_extract_lessons,
     "generate_digest": tool_generate_digest,
     "prd_coverage": tool_prd_coverage,

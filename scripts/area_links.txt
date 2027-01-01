@@ -130,6 +130,7 @@ evals -> prds | existing
 fleet -> alerts | existing
 fleet -> areas | existing
 fleet -> blocks | existing
+fleet -> spec_reviews | a spec-review key binds one spec; spec_reviews.named_spec checks it exists (GRPH-3467)
 fleet -> clustering | existing
 fleet -> code_graph | existing
 fleet -> collision | existing
