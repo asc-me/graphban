@@ -18,6 +18,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -61,6 +62,38 @@ def limit_malloc_arenas() -> None:
         ctypes.CDLL(None).mallopt(_M_ARENA_MAX, MALLOC_ARENAS)
     except (OSError, AttributeError):
         pass
+
+
+#: How often each API worker hands freed memory back to the kernel (GRPH-3627).
+MALLOC_TRIM_SECONDS = 10.0
+_trimmer: threading.Thread | None = None
+
+
+def start_malloc_trim(interval: float = MALLOC_TRIM_SECONDS) -> threading.Thread | None:
+    """Call glibc's `malloc_trim` every `interval` seconds in this process.
+
+    A large board read allocates hundreds of MB and frees nearly all of it, and glibc keeps
+    what it freed: capping arenas does not make it give that back. Under `worker_load.py
+    --board-reads` a worker held 939 MB with 69 MB in use, and one trim left 379 MB.
+
+    Started by the app's lifespan, so once in every worker. None where there is no
+    `malloc_trim` (not glibc)."""
+    global _trimmer
+    if _trimmer is not None and _trimmer.is_alive():
+        return _trimmer
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except (OSError, AttributeError, TypeError):
+        return None
+
+    def run() -> None:
+        pause = threading.Event()
+        while not pause.wait(interval):
+            trim(0)  # ctypes releases the GIL for the call
+
+    _trimmer = threading.Thread(target=run, name="graphban-malloc-trim", daemon=True)
+    _trimmer.start()
+    return _trimmer
 
 
 def _rss_mb(pid: int) -> int | None:

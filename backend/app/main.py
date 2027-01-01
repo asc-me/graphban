@@ -74,6 +74,9 @@ async def lifespan(app: FastAPI):
     from app.security.startup import check_security
 
     configure_logging()  # structured logs + request-id stamping (AL-56)
+    from app import serve
+
+    serve.start_malloc_trim()  # this worker hands freed memory back to the kernel (GRPH-3627)
     check_security()  # refuse/warn on a weak JWT secret before serving (AL-44)
     from app.services import upstream as _upstream
 
