@@ -609,6 +609,23 @@ different thing from publishing a live seat to `ps`.
 - argv carries only paths and a generic pointer sentence that says "follow the
   instructions on standard input".
 
+## Who sent an item back (`bounced_by`)
+
+`get_item_details` and the full `search_items` row carry `bounced_by` on an item that has been
+sent back (GRPH-3544): `{"kind": ..., "agent": ...}`.
+
+| `kind` | `agent` | the return |
+|---|---|---|
+| `reviewer` | the reviewer's agent id | a `bounce` that judged the work |
+| `program` | the supervisor's agent id | a `bounce` with `failure_class=delivery` (red CI, a conflict), or a failed merge of a `done` item |
+| `program` | `null` | the server's own return: red CI, a branch behind the trunk, an undeclared file |
+
+A drain credits a bounce to the reviewer named here rather than inferring it from who was seen
+holding the review claim. Never read `bounce_reason` to tell the two kinds apart. The field
+stays after the builder re-claims the item and is replaced by the next return; a green rerun
+that returns a row to `review` removes it. It is absent for an item never sent back, or sent
+back before the field existed, which means unknown.
+
 ## The work phase is derived, never reported (GRPH-522)
 
 The roster answers "who is out there" and "what is stuck with them". It now also answers

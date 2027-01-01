@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 
 import { test } from "./harness-test";
 import { fetchHeaders } from "./harness-test";
@@ -146,6 +146,128 @@ for (const width of [1568, 800]) {
     });
   }
 }
+
+/** Add, resize or remove a block above the grid holding the rooms and side panel (GRPH-3619). */
+async function setBlockAboveRooms(page: Page, height: number | null) {
+  await page.evaluate((px) => {
+    const panel = document.querySelector('[aria-label="Side panel"]');
+    const grid = panel?.parentElement;
+    if (!grid?.parentElement) throw new Error("side panel grid not found");
+    const existing = document.querySelector<HTMLElement>('[data-testid="block-above-rooms"]');
+    if (px === null) {
+      existing?.remove();
+      return;
+    }
+    const block = existing ?? document.createElement("div");
+    if (!existing) {
+      block.dataset.testid = "block-above-rooms";
+      block.style.flex = "none";
+      block.style.background = "rgba(255,255,255,0.05)";
+      grid.parentElement.insertBefore(block, grid);
+    }
+    block.style.height = `${px}px`;
+  }, height);
+}
+
+async function expectPanelFits(page: Page, panel: Locator, height: number) {
+  await expect
+    .poll(async () => {
+      const box = await panel.boundingBox();
+      return box ? box.y >= 0 && box.y + box.height <= height + 0.01 : false;
+    }, { message: `side panel ends inside the ${height}px window` })
+    .toBe(true);
+  for (const tab of [panel.getByRole("tab", { name: "Ask Graphban" }), panel.getByRole("tab", { name: "Stream" })]) {
+    await expect(tab).toBeInViewport({ ratio: 1 });
+  }
+}
+
+async function expectPanelUsable(page: Page, panel: Locator, height: number) {
+  const ask = panel.getByRole("tab", { name: "Ask Graphban" });
+  const stream = panel.getByRole("tab", { name: "Stream" });
+  const alerts = panel.getByTestId("side-panel-alerts");
+  await expectPanelFits(page, panel, height);
+  const panelBox = (await panel.boundingBox())!;
+  expect(panelBox.height).toBeLessThanOrEqual(height);
+
+  await alerts.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  const card = alerts.getByTestId("alert-card").first();
+  await expect(card).toBeInViewport({ ratio: 1 });
+  const cardBox = (await card.boundingBox())!;
+  const alertsBox = (await alerts.boundingBox())!;
+  expect(cardBox.height).toBeGreaterThan(80);
+  expect(cardBox.y).toBeGreaterThanOrEqual(alertsBox.y - 1);
+  expect(cardBox.y + cardBox.height).toBeLessThanOrEqual(alertsBox.y + alertsBox.height + 1);
+
+  const row = panel.getByRole("tablist", { name: "Side panel views" });
+  const askY = (await row.boundingBox())!.y;
+  await stream.click();
+  await expect(stream).toHaveAttribute("aria-selected", "true");
+  const streamY = (await row.boundingBox())!.y;
+  expect(Math.abs(streamY - askY), `tab row moved from ${askY} to ${streamY}`).toBeLessThanOrEqual(1);
+  const onStream = (await panel.boundingBox())!;
+  expect(onStream.y + onStream.height).toBeLessThanOrEqual(height + 0.01);
+  await ask.click();
+  expect(Math.abs((await row.boundingBox())!.y - askY)).toBeLessThanOrEqual(1);
+}
+
+test("the side panel fits inside the window at wide widths with anything above the rooms (GRPH-3619)", async ({ page }) => {
+  await showTwentyAlerts(page);
+  for (const [width, height] of [[1568, 700], [1568, 900], [1100, 700]] as const) {
+    for (const block of [null, 40, 80] as const) {
+      await page.setViewportSize({ width, height });
+      await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+      const panel = page.getByRole("complementary", { name: "Side panel" });
+      await panel.getByRole("tab", { name: "Ask Graphban" }).waitFor({ timeout: 120_000 });
+      await panel.getByRole("button", { name: /^Show all \d+$/ }).click();
+      if (block !== null) await setBlockAboveRooms(page, block);
+      await expectPanelUsable(page, panel, height);
+    }
+  }
+});
+
+test("the side panel follows a block above the rooms that grows or shrinks after load (GRPH-3619)", async ({ page }) => {
+  await showTwentyAlerts(page);
+  await page.setViewportSize({ width: 1568, height: 700 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const panel = page.getByRole("complementary", { name: "Side panel" });
+  await panel.getByRole("tab", { name: "Ask Graphban" }).waitFor({ timeout: 120_000 });
+  await panel.getByRole("button", { name: /^Show all \d+$/ }).click();
+  for (const block of [40, 80, 40, null, 80] as const) {
+    await setBlockAboveRooms(page, block);
+    await expectPanelFits(page, panel, 700);
+  }
+});
+
+test("after the rooms scroll on a wide window the side panel stays on screen and ends inside the window (GRPH-3619)", async ({ page }) => {
+  await showTwentyAlerts(page);
+  // At 1100px the rooms stack in one column, so there is room to scroll while the panel sticks.
+  await page.setViewportSize({ width: 1100, height: 700 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const panel = page.getByRole("complementary", { name: "Side panel" });
+  await panel.getByRole("tab", { name: "Ask Graphban" }).waitFor({ timeout: 120_000 });
+  await panel.getByRole("button", { name: /^Show all \d+$/ }).click();
+  // The fixture lets the page grow for full-page screenshots. Constrain it to the window like
+  // the app shell, so the Live scroll container scrolls and the panel's sticky rule acts.
+  await page.addStyleTag({ content: "html, body, #root { height: 100% !important; min-height: 0 !important; }" });
+  const scrolled = await page.evaluate(() => {
+    const rooms = document.querySelector('[data-testid="live-room"]');
+    for (let node = rooms?.parentElement ?? null; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 100) {
+        node.scrollTop = 500;
+        return node.scrollTop;
+      }
+    }
+    return 0;
+  });
+  expect(scrolled).toBeGreaterThan(0);
+  await expect(panel).toBeInViewport();
+  await expectPanelFits(page, panel, 700);
+  const box = (await panel.boundingBox())!;
+  expect(box.y).toBeGreaterThanOrEqual(0);
+});
 
 test("ticket click selects Stream, Show everything clears it, the tab reloads, and chat text survives a switch", async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 900 });
