@@ -1031,7 +1031,7 @@ capabilities = ["C1"]
 touchpoints = ["app/dates.py", "tests/test_c1_leap.py"]
 [task.brief]
 title = "Fix February in days_in_month and test it"
-description = "app/dates.py: `days_in_month(y, m)` always gives 28 for February. Make February 29 days in a leap year (divisible by 4, except years divisible by 100 that are not divisible by 400). Write tests/test_leap.py: it must pass with your fix and fail without it, so include a year divisible by 4, one divisible by 100 and one divisible by 400."
+description = "app/dates.py: `days_in_month(y, m)` always gives 28 for February. Make February 29 days in a leap year (divisible by 4, except years divisible by 100 that are not divisible by 400). Write tests/test_c1_leap.py: it must pass with your fix and fail without it, so include a year divisible by 4, one divisible by 100 and one divisible by 400."
 acceptance = ["the change behaves as described", "tests/test_c1_leap.py exists and fails if the change to the app files is reverted"]
 [task.check]
 command = "python3 -m unittest"
@@ -1058,7 +1058,7 @@ capabilities = ["C1"]
 touchpoints = ["app/config.py", "tests/test_c1_comment.py"]
 [task.brief]
 title = "Support inline comments in config and test them"
-description = "app/config.py: `parse(text)` keeps inline comments in values. A value now ends at the first ' #' (a space then '#'); the text from there on is dropped and the value is stripped. A '#' not preceded by a space stays: 'a=1 # one' gives '1', 'url=x#frag' gives 'x#frag', 'd= # none' gives ''. Lines starting with '#' are still skipped. Write tests/test_inline.py: it must pass with your change and fail without it."
+description = "app/config.py: `parse(text)` keeps inline comments in values. A value now ends at the first ' #' (a space then '#'); the text from there on is dropped and the value is stripped. A '#' not preceded by a space stays: 'a=1 # one' gives '1', 'url=x#frag' gives 'x#frag', 'd= # none' gives ''. Lines starting with '#' are still skipped. Write tests/test_c1_comment.py: it must pass with your change and fail without it."
 acceptance = ["the change behaves as described", "tests/test_c1_comment.py exists and fails if the change to the app files is reverted"]
 [task.check]
 command = "python3 -m unittest"
@@ -1090,7 +1090,7 @@ capabilities = ["C1"]
 touchpoints = ["app/money.py", "app/cli.py", "tests/test_c1_commas.py"]
 [task.brief]
 title = "Accept thousands separators in amounts and test it"
-description = "app/money.py `cents(text)` fails on '$1,250.00'. Make it ignore commas: cents('$1,250.00') is 125000 and cents('1,000') is 100000. Make app/cli.py's `total` command parse each amount with money.cents (remove its own `_amount`), so `total '$1,250.00' '$2'` appends '$1252.00' to `out`. Write tests/test_thousands.py covering both: it must pass with your change and fail without it."
+description = "app/money.py `cents(text)` fails on '$1,250.00'. Make it ignore commas: cents('$1,250.00') is 125000 and cents('1,000') is 100000. Make app/cli.py's `total` command parse each amount with money.cents (remove its own `_amount`), so `total '$1,250.00' '$2'` appends '$1252.00' to `out`. Write tests/test_c1_commas.py covering both: it must pass with your change and fail without it."
 acceptance = ["the change behaves as described", "tests/test_c1_commas.py exists and fails if the change to the app files is reverted"]
 [task.check]
 command = "python3 -m unittest"
@@ -1147,7 +1147,7 @@ capabilities = ["C1"]
 touchpoints = ["app/text.py", "app/report.py", "tests/test_c1_pad.py"]
 [task.brief]
 title = "Right-align numbers in tables and test it"
-description = "Add `pad(s, width, right=False)` to app/text.py: `s` padded with spaces to `width`, on the right when right is False and on the left when True; a longer string is unchanged. Make app/report.py's `table(rows)` use it with right=True for cells that are ints, so table([('a', 1), ('bb', 22)]) is ['a    1', 'bb  22'] while text cells stay left-aligned. Write tests/test_right_align.py: it must pass with your change and fail without it."
+description = "Add `pad(s, width, right=False)` to app/text.py: `s` padded with spaces to `width`, on the right when right is False and on the left when True; a longer string is unchanged. Make app/report.py's `table(rows)` use it with right=True for cells that are ints, so table([('a', 1), ('bb', 22)]) is ['a    1', 'bb  22'] while text cells stay left-aligned. Write tests/test_c1_pad.py: it must pass with your change and fail without it."
 acceptance = ["the change behaves as described", "tests/test_c1_pad.py exists and fails if the change to the app files is reverted"]
 [task.check]
 command = "python3 -m unittest"
@@ -1198,7 +1198,7 @@ capabilities = ["C1"]
 touchpoints = ["app/cart.py", "app/inventory.py", "app/wishlist.py", "app/tags.py", "app/registry.py", "tests/test_c1_discard.py"]
 [task.brief]
 title = "Add discard(name) to every collection and test it"
-description = "Add `discard(name)` to each of Cart, Inventory, Wishlist, Tags and Registry (app/cart.py, app/inventory.py, app/wishlist.py, app/tags.py, app/registry.py): remove the entry for `name` and return True, or return False when there is none. Afterwards count(name) is 0. Write tests/test_discard.py that covers all five classes: it must pass with your change and fail without it."
+description = "Add `discard(name)` to each of Cart, Inventory, Wishlist, Tags and Registry (app/cart.py, app/inventory.py, app/wishlist.py, app/tags.py, app/registry.py): remove the entry for `name` and return True, or return False when there is none. Afterwards count(name) is 0. Write tests/test_c1_discard.py that covers all five classes: it must pass with your change and fail without it."
 acceptance = ["the change behaves as described", "tests/test_c1_discard.py exists and fails if the change to the app files is reverted"]
 [task.check]
 command = "python3 -m unittest"

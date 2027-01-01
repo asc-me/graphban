@@ -246,6 +246,18 @@ def test_v2_tasks_span_all_three_sizes_and_one_is_large(repo):
 
 
 @pytest.mark.parametrize("task", _V2_TASKS, ids=lambda t: t.id)
+def test_v2_brief_description_names_every_touchpoint_test_path(task):
+    """A v2 brief that names a different test file than its touchpoints measures which line the child believed."""
+    tests = [p for p in task.touchpoints if p.startswith("tests/")]
+    assert tests, f"{task.id}: no tests/ path in touchpoints"
+    missing = [p for p in tests if p not in task.description]
+    assert not missing, f"{task.id}: description does not name {missing}"
+    named = re.findall(r"tests/[\w./-]+\.py", task.description)
+    extra = [p for p in named if p not in tests]
+    assert not extra, f"{task.id}: description names {extra}, not in touchpoints"
+
+
+@pytest.mark.parametrize("task", _V2_TASKS, ids=lambda t: t.id)
 def test_v2_task_is_red_at_base_and_green_at_reference_and_literal(task, repo, capsys):
     """Run the same three checks `bench validate` does, for this one task."""
     from gbfleet.bench import validate as validate_mod
