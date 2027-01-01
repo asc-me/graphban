@@ -303,7 +303,7 @@ def action_off_refusal(home: str, target: str, direction: str, tool: str,
         f"a link from {src} to {dst} does not allow {tool} from {home}: "
         f"{action} ({link_actions.words(action)}) is off",
         rule_id=LINK_REACH_RULE,
-        hint=(f"{LINK_REACH_RULE}: {action} is off on the {direction} side of this link. "
+        hint=(f"{LINK_REACH_RULE}: the project link from {src} to {dst} has {action} off on its {direction} side. "
               f"A planner or owner of {src} or {dst} can turn {action} on in the link's "
               "actions; a call then goes through"),
     )
