@@ -49,6 +49,64 @@ def test_a_server_that_cannot_mint_one_leaves_the_seat_on_the_drains_key():
     assert until._review_keyed(SEAT, {"seat_id": "s1"}, object(), {"id": ITEM}, "w") == SEAT
 
 
+def test_the_builder_gets_a_key_that_is_not_the_drains():
+    class _BuildPlanner:
+        def mint_build_key(self, **kw):
+            self.asked = kw
+            return "BUILD-KEY"
+
+    planner = _BuildPlanner()
+    seat = Seat(code="c", server_url="http://gb.invalid", api_key=KEY)
+    got = until._build_keyed(seat, planner, "w")
+    assert got.api_key == "BUILD-KEY" != seat.api_key
+    assert planner.asked["wave"] == "w"
+
+
+def test_a_server_that_cannot_mint_a_builder_key_leaves_the_seat_on_the_drains_key():
+    class _Refusing:
+        def mint_build_key(self, **kw):
+            raise ObservationRefused("no")
+
+    seat = Seat(code="c", server_url="http://gb.invalid", api_key=KEY)
+    assert until._build_keyed(seat, _Refusing(), "w") == seat
+    assert until._build_keyed(seat, object(), "w") == seat
+
+
+def test_a_drain_run_builds_and_reviews_one_item_on_different_keys(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """GRPH-3503. One drain run starts a builder and a reviewer for the same item, and
+    the two children hold different keys, neither of them the drain's.
+
+    Sabotage: make `_build_keyed` return the seat unchanged. The builder then launches
+    on the drain's key and this test fails.
+    """
+    launched: list[tuple[str, bool]] = []
+    inner = _factory(scripts, "works_then_exits")
+
+    def factory(seat, tree, instruction_file, debug_file=None):
+        launched.append((seat.api_key, bool(seat.review_only)))
+        return inner(seat, tree, instruction_file, debug_file)
+
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(
+        workspace, clusters=1, cluster_items=[[ITEM]],
+        review=[{**ROW, "project_id": "core"}])
+    planner.project_id = supervisor.project_id = "core"
+    run(git_repo, factory, planner, supervisor,
+        api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+        workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
+        limits=Limits(max_workers=1, max_children=8))
+    builders = [key for key, review_only in launched if not review_only]
+    reviewers = [key for key, review_only in launched if review_only]
+    assert builders, launched
+    assert reviewers, launched
+    assert builders[0] == "BUILD-KEY"
+    assert reviewers[0] == "REVIEW-KEY"
+    assert builders[0] != reviewers[0]
+    assert KEY not in (builders[0], reviewers[0])
+
+
 def test_a_drain_mints_a_review_key_for_the_reviewer_it_starts(
     git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
 ):

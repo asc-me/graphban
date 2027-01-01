@@ -3001,7 +3001,8 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
         # GRPH-3626. A key bound to this one item reaches nothing else, whatever is refused.
         # An outside reviewer's container always holds one.
         unscoped = not seat_scope(row)
-        bound = (unscoped and not contained and seat_key is not None
+        # GRPH-3503. Every in-repo reviewer gets a key limited to its item, scoped or not.
+        bound = (not contained and seat_key is not None
                  and start_bound is not None and not seat_key.cannot)
         if reach and not bound and not (unscoped and contained):
             other, why = reach[0]

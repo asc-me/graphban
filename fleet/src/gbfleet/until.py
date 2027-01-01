@@ -1416,6 +1416,23 @@ def _review_keyed(seat: Seat, minted: dict, planner, row: dict, wave_name: str) 
     return replace(seat, api_key=key) if isinstance(key, str) and key else seat
 
 
+def _build_keyed(seat: Seat, planner, wave_name: str) -> Seat:
+    """GRPH-3503. The builder's own key: it can build and cannot claim a review or sign
+    off, so it is a different credential from the reviewer's. A server or client that
+    cannot mint one leaves the seat on the drain's key, which is `advise`'s behaviour
+    today."""
+    mint = getattr(planner, "mint_build_key", None)
+    if not callable(mint):
+        return seat
+    try:
+        key = mint(wave=wave_name,
+                   project_id=str(getattr(planner, "project_id", "") or ""),
+                   label="builder")
+    except ObservationRefused:
+        return seat
+    return replace(seat, api_key=key) if isinstance(key, str) and key else seat
+
+
 def run_scope(prd: str | None = None, line: str | None = None,
               drain: str | None = None) -> dict | None:
     """`{"prd": key}` or `{"line": key}` for `registration_capabilities` (GRPH-2284), or
@@ -3075,6 +3092,7 @@ def _loop(
                             block=block,
                             lanes=(piece_lanes(tiers, piece_lane) if block is not None
                                    else ()))
+                seat = _build_keyed(seat, planner, wave_name)
                 minted += 1
                 factory = launch_factory
                 chosen = (adapter, model)
@@ -3172,6 +3190,7 @@ def _loop(
                     mint_left=mint_left, mint_deadline=mint_deadline, sleep=sleep,
                     role="worker", prd=seat_prd, line=seat_line,
                 )
+                seat = _build_keyed(seat, planner, wave_name)
                 if minted_one:
                     minted += 1
                     mint_left -= 1

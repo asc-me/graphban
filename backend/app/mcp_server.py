@@ -3854,6 +3854,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         authz.require_arbiter_key_call(db, key, name, args,
                                        _agent_for_call(db, key, args, session_id))
         args = authz.arbiter_key_args(db, key, name, args)
+    # GRPH-3503. A builder key builds and does not review.
+    if getattr(key, "build_only", False) and name in ("claim_review", "sign_off", "bounce"):
+        raise errors.Refused(403, fleet_svc.BUILD_ONLY_REFUSAL,
+                             rule_id=fleet_svc.BUILD_ONLY_RULE,
+                             hint="review on a review key, not the builder's key")
     # Authority: a key's declared scopes ∩ its owner's memberships bound every call
     # (a key never out-ranks the user who minted it). `project_id` args can select
     # among in-scope projects but can no longer escape the scope.

@@ -421,24 +421,30 @@ def test_a_classified_writing_tool_is_refused(client, bound, tool):
 
 
 def test_a_build_and_its_review_hold_different_keys_and_each_is_refused_the_other_job(
-        client, bound, watcher_key, fleet, proj, db):
+        client, bound, watcher_key, fleet, proj):
     """GRPH-3503. The builder's key is refused `claim_review` and `sign_off`; the reviewer's
-    key is refused every building tool. At `enforce` the builder's key, even on a second
-    seat, is the author's key."""
-    from app.models import Project
+    key is refused every building tool."""
+    minted = client.post("/api/fleet/keys", json={
+        "project_id": proj, "role": "worker", "wave": "build-1",
+        "label": "builder", "build_only": True}, headers={"X-API-Key": watcher_key})
+    assert minted.status_code == 201, minted.text
+    body = minted.json()
+    assert body["build_only"] is True
+    builder_key = body["plaintext"]
+    assert builder_key != bound["key"] != watcher_key
 
-    assert bound["key"] != watcher_key
-    db.get(Project, proj).review_key_rule = "enforce"
-    db.commit()
-    _, code = _seat(client, watcher_key, fleet["planner"])
-    second = _ok(client, watcher_key, "register_agent",
-                 {"label": "builder-as-reviewer", "enrolment_code": code,
-                  "capabilities": {"vendor": "anthropic"}})["agent_id"]
-    claimed = _ok(client, watcher_key, "claim_review", {"agent_id": second})
-    assert claimed["claimed"] is False, claimed
-    out = str(_rpc(client, watcher_key, "sign_off",
-                   {"id": bound["mine"], "agent_id": second, "commit": _SHA}).json())
-    assert "different API key" in out, out
+    builder = _ok(client, builder_key, "register_agent",
+                  {"label": "builder", "role_hint": "worker",
+                   "capabilities": {"vendor": "anthropic"}})["agent_id"]
+    item = _in_review(client, builder_key, builder, "built on a builder key")
+    err = _refused(client, builder_key, "claim_review", {"agent_id": builder})
+    assert err.get("rule_id") == "keys.build_only", err
+    err = _refused(client, builder_key, "sign_off",
+                   {"id": item, "agent_id": builder, "commit": _SHA})
+    assert err.get("rule_id") == "keys.build_only", err
+    err = _refused(client, builder_key, "bounce",
+                   {"id": item, "agent_id": builder, "reason": "no"})
+    assert err.get("rule_id") == "keys.build_only", err
 
     me = _register(client, bound)
     for tool, args in (("create_item", {"title": "planted"}), ("claim_next", {}),

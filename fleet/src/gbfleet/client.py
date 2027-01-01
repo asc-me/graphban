@@ -157,6 +157,14 @@ def _is_arbiter_key_mint(path: str, payload: dict) -> bool:
             and bool(str(payload.get("question") or "").strip()))
 
 
+def _is_build_key_mint(path: str, payload: dict) -> bool:
+    """A POST to the key route that can only yield a build-only key (GRPH-3503): a `worker`
+    key flagged `build_only`, with no extra role and no review or arbiter binding."""
+    return (path == FLEET_KEYS_PATH and payload.get("role") == "worker"
+            and not payload.get("also") and payload.get("build_only") is True
+            and not payload.get("review_seat") and not payload.get("arbiter_seat"))
+
+
 #: Where the `ruling-wanted` watcher reads the arbiter switch and the questions wanted, and
 #: records each arbiter child it ran (GRPH-3110). The project id is part of the path.
 ARBITER_PATH = "/api/projects/{project}/arbiter"
@@ -265,6 +273,11 @@ class ArbiterKeyUnsupported(ObservationRefused):
     """The server answered the arbiter key mint with a key that is NOT bound to the seat and
     the question (GRPH-3110): it is from before GRPH-3109 and ignored the binding. The key is
     dropped and no arbiter child starts."""
+
+
+class BuildKeyUnsupported(ObservationRefused):
+    """The server answered the build-only key mint with a key that is not build-only
+    (GRPH-3503). The key is dropped and the drain falls back to its own key."""
 
 
 class ServerUnreachable(RuntimeError):
@@ -1586,6 +1599,34 @@ class Graphban:
                 "returned is not used")
         return key
 
+    def mint_build_key(self, *, wave: str, project_id: str = "", label: str = "",
+                       timeout: float = 20.0) -> str:
+        """Mint the key one builder holds (GRPH-3503): a worker key that can build and
+        cannot claim a review or sign off. Asked on the drain's own credential.
+
+        Returns the key. It goes to the child's environment and nowhere else. Raises
+        ObservationRefused when the server refused, and BuildKeyUnsupported when the
+        reply is not a build-only key: an older server ignores `build_only` and answers
+        with an ordinary wave key, which must not be treated as a builder key.
+        """
+        project = project_id or self.project_id
+        if not (wave and project):
+            raise ObservationRefused(
+                f"{FLEET_KEYS_PATH}: a build-only key needs its wave and the project; "
+                "nothing was asked")
+        payload = {"project_id": project, "role": "worker", "wave": wave,
+                   "label": label or "builder", "build_only": True}
+        got = self._post(FLEET_KEYS_PATH, payload, timeout=timeout, strict=True)
+        key = str((got or {}).get("plaintext") or "")
+        bound = (isinstance(got, dict) and got.get("build_only") is True
+                 and got.get("role") == "worker"
+                 and set(got.get("roles") or []) <= {"worker"})
+        if not key or not bound:
+            raise BuildKeyUnsupported(
+                f"{FLEET_KEYS_PATH}: the reply is not a build-only key — this server "
+                "does not mint builder keys (GRPH-3503); the key it returned is not used")
+        return key
+
     def get_arbiter(self, project_id: str = "", *, timeout: float = 20.0) -> dict:
         """The project's arbiter switch and the questions an arbiter may start for (GRPH-3110).
         Raises ObservationRefused on any failure; `status` 404 or 405 is a box without it."""
@@ -1719,7 +1760,8 @@ class Graphban:
               strict: bool = False) -> dict | None:
         if (path not in ALLOWED_PATHS and not _is_bench_request_act(path)
                 and not _is_review_seat_key_mint(path, payload)
-                and not _is_arbiter_key_mint(path, payload) and not _is_arbiter_try(path)
+                and not _is_arbiter_key_mint(path, payload)
+                and not _is_build_key_mint(path, payload) and not _is_arbiter_try(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "

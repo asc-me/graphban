@@ -287,7 +287,7 @@ NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_
                  "post_unstick", "post_watcher_report", "post_merger_lease", "post_cluster_lease", "post_drain_host", "post_drain_cycle", "post_github_token", "post_gitlab_token", "claim_bench_request", "bench_request_heartbeat",
                  "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
                  "bench_task_outcome", "read_bench_request", "mint_review_seat_key",
-                 "mint_arbiter_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
+                 "mint_arbiter_key", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
                  "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher"}
 
 
@@ -332,7 +332,7 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                               "bench_request_heartbeat", "bench_request_progress",
                               "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
                               "read_bench_request", "mint_review_seat_key",
-                              "mint_arbiter_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
+                              "mint_arbiter_key", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
                  "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher"}
 
 

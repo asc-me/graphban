@@ -462,6 +462,7 @@ def renew_idle_key(db: Session, user: User, session_id: str | None,
     new.review_item_id = row.review_item_id
     new.arbiter_seat_id = row.arbiter_seat_id
     new.arbiter_question_id = row.arbiter_question_id
+    new.build_only = bool(getattr(row, "build_only", False))
     # Dropping this would let the successor outlive the key that asked for the old one.
     new.minted_by_key_id = row.minted_by_key_id
     new.base_url = row.base_url

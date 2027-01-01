@@ -2701,6 +2701,29 @@ REVIEW_KEY_REFUSAL = (
     "a review must run on a different API key than the build (this project's review-key "
     "rule is at enforce). Get a review key: a drain mints one per reviewer, or ask the "
     "project owner for a key that did not do the build")
+#: A drain's builder key (GRPH-3503). Refused at claim_review, sign_off and bounce
+#: whatever the project's review-key rule is.
+BUILD_ONLY_RULE = "keys.build_only"
+BUILD_ONLY_REFUSAL = (
+    "this builder key cannot claim a review or sign off. A drain mints a review key "
+    "for the reviewer")
+
+
+def refuse_build_only_review(db: Session, *, agent_id: str | None = None,
+                             api_key=None) -> None:
+    """Raise when this caller holds a build-only key. Ordinary keys return."""
+    key = api_key
+    if key is None and agent_id:
+        agent = db.get(Agent, agent_id)
+        if agent is not None and agent.api_key_id:
+            key = db.get(ApiKey, agent.api_key_id)
+    if key is not None and getattr(key, "build_only", False):
+        from app.errors import Refused
+
+        raise Refused(403, BUILD_ONLY_REFUSAL, rule_id=BUILD_ONLY_RULE,
+                      hint="review on a review key, not the builder's key")
+
+
 #: Shown when an author has no key kept on the item. Never reported as a different key.
 AUTHOR_KEY_NOT_RECORDED = "author's key not recorded"
 
@@ -3562,6 +3585,7 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
     # the flag is unaffected — a wave's finished workers still review each other.
     if reason := items_svc.bound_only_refusal(db, agent_id):
         raise items_svc.BoundOnlySeat(reason)
+    refuse_build_only_review(db, agent_id=agent_id)
     me = db.get(Agent, agent_id)
     scope = items_svc.seat_scope(db, agent_id)
     stmt = select(Item).where(Item.status == "review")
@@ -5536,6 +5560,7 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
 
         raise Refused(403, "an arbiter key is limited to one question and cannot sign off",
                       rule_id="keys.arbiter_limited")
+    refuse_build_only_review(db, agent_id=agent_id, api_key=_key or api_key)
     item = db.get(Item, item_id)
     if item is None:
         raise ValueError(f"item not found: {item_id}")
@@ -6299,6 +6324,7 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     item = db.get(Item, item_id)
     if item is None:
         raise ValueError(f"item not found: {item_id}")
+    refuse_build_only_review(db, agent_id=agent_id)
     items_svc.lock_review_row(db, item)
     _require_bounceable(item)
     # A `done` item comes back because its merge failed, not because review rejected it.
@@ -7910,7 +7936,8 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    session_id: str | None = None, asking_key=None,
                    review_seat: str = "", review_item: str = "",
                    arbiter_seat: str = "", question: str = "", machine: str = "",
-                   model: str = "", harness: str = "", commit: bool = True) -> tuple:
+                   model: str = "", harness: str = "", build_only: bool = False,
+                   commit: bool = True) -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `session_id` is the signed-in session that asked and becomes the key's owner.
@@ -8005,6 +8032,11 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
         # has no use for `gate`. Read and write whoever asks, so a read/write asking key can
         # mint it while `_check_fleet_mint_within` still holds for every other key.
         scopes = ["read", "write"]
+    if build_only:
+        if seat is not None or arbiter is not None:
+            raise ValueError("a build-only key binds neither a review seat nor an arbiter seat")
+        if role != "worker" or also:
+            raise ValueError("a build-only key is a worker key")
     if asking_key is not None:
         # Every refusal comes before anything is minted. The owner first: a key from before
         # owners is told to sign in whatever else it asked for.
@@ -8049,6 +8081,8 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     if arbiter is not None:
         row.arbiter_seat_id = arbiter.id
         row.arbiter_question_id = bound_question.id
+    if build_only:
+        row.build_only = True
     if commit:
         db.commit()
         db.refresh(row)
