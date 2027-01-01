@@ -75,12 +75,36 @@ computer can reach it. Pass `--bind 0.0.0.0` for every IPv4 interface, or one
 interface's address, so that other machines can. The installer writes it into the
 unit as `HOST`.
 
-`upgrade` rewrites the unit, so pass `--bind` (and `--port`) again if you did not
-take the default. Settings → This box → Updates **Install** passes neither.
+From 2026.12.94, `upgrade` keeps the address and port the service was installed
+with, so there is nothing to pass again. Settings → This box → Updates
+**Install** is safe on those releases.
 
-Releases up to 2026.12.93 ignored `HOST` and always listened on `0.0.0.0`. If
-other machines reach your box, upgrade from the command line with
-`--bind 0.0.0.0`.
+### Upgrading a native server on 2026.12.93 or older
+
+Releases up to 2026.12.93 ignored `HOST` and always listened on every address
+(`0.0.0.0`). 2026.12.94 obeys it. Install from Settings runs the installed
+release's own `scripts/graphban_host.py`, which on 2026.12.93 or older rewrites
+the service with `--bind 127.0.0.1`. After that upgrade the server answers only
+on its own machine.
+
+If other machines reach your box, upgrade from the command line instead, with
+the bind stated:
+
+```sh
+python3 scripts/graphban_host.py upgrade --root /opt/graphban --release ./new \
+  --sha <rev> --bind 0.0.0.0
+```
+
+(Add `--port` if you do not use the default.) This only applies to the upgrade
+that leaves 2026.12.93 or older; later upgrades keep the value.
+
+**Already upgraded from Settings and now unreachable from other machines?** On
+the box itself, rerun the command above with `--bind 0.0.0.0` (and your `--port`).
+It rewrites the unit with the right address; 2026.12.94 and later keep it from
+then on.
+
+Docker Compose installs are not affected: they do not use this script or
+`--bind`.
 
 ## Layout
 

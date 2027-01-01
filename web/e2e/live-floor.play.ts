@@ -1586,7 +1586,7 @@ test("legend waiting and bounce marks match the room, and no mark overlaps its w
       };
     };
     const legendWait = document.querySelector('[data-testid="legend-waiting"] [data-testid="ticket-pill-waiting"]');
-    const roomWait = document.querySelector('[data-ticket="CORE-101"] [data-testid="ticket-pill-waiting"]');
+    const roomWait = document.querySelector('[data-ticket="CORE-102"] [data-testid="ticket-pill-waiting"]');
     const legendBounce = document.querySelector('[data-testid="legend-bounced"] [data-testid="ticket-chip-bounces"]');
     const roomBounce = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
     if (!legendWait || !roomWait || !legendBounce || !roomBounce) {

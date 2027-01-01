@@ -419,3 +419,18 @@ item this server does not have and a choice that is not an option are each `othe
 decisions report the `reason` they always did and no `code`. The ledger rows of a console answer
 have the console as actor and the name it gave as a label. The box names `answer_decision` in
 `sends`.
+
+## Design evidence in the stack report (GRPH-3463)
+
+`health.design` carries up to five results: `approval`, `currency`, `match`, `labels` and
+`rules`. Each is sent only after the latest box-push receipt has listed its own capability
+(`design_approval`, `design_currency`, `design_match`, `design_labels`, `design_rules`), so an
+older console receives the same report as before and a result not sent reads as not reported,
+never as zero. `approval`, `currency`, `match` and `rules` are `{status, counts}` from a fixed
+list of counts. `labels` is sent flat (`{status, labelled, unprotected, …}`, the GRPH-3547
+shape). No spec slug, title, box name, Stack id, difference, reason or person is sent. With no
+live architecture spec a result is
+`{status: "no_design"}`; a check that could not run (`no_map`, `map_stale`, `incomplete`) is
+sent with its status and no counts. A contradicted label is counted in `labels.contradicted`.
+A stale rule is counted in `rules.stale`. Nothing is sent when the project's `publish_to_org`
+`stack_health` flag is off.

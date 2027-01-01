@@ -48,21 +48,56 @@ logger = logging.getLogger(__name__)
 #: silent default.
 BOUNCE_CATEGORIES = ("tests", "scope", "quality", "process", "other")
 
-#: Matched against the LOWERCASED bounce reason, first hit wins. English only and deliberately
-#: so: there is no language detection here, and a reason this misses is `other` rather than a
-#: guess. Ordered by how SPECIFIC the word is to a category rather than by how common it is:
-#: the artifact words go first, so "wrong branch" is process while a bare "wrong" is the
-#: judgement word that quality catches. The order is a defensible reading of English, not a
-#: measurement, which is the whole reason nothing downstream reads this field.
-_BOUNCE_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("tests", ("test", "spec", "suite", "coverage", "ci ", "ci fail", "red build", "lint")),
-    ("process", ("branch", "commit", "pr ", "pull request", "worktree", "merge", "conflict",
-                 "evidence", "checklist", "docs", "migration")),
-    ("scope", ("scope", "out of scope", "unrelated", "extra change", "not asked", "missing",
-               "incomplete", "did not implement", "half")),
-    ("quality", ("quality", "bug", "wrong", "incorrect", "broken", "regression", "unsafe",
-                 "race", "leak", "naming", "readab")),
-)
+#: Matched against the LOWERCASED bounce reason. Each pattern is a COMPLAINT, not a topic: a
+#: reviewer says which tests they ran, so a bare "test" or "spec" is no reason at all, and
+#: "41 tests passed" matches nothing here. Every pattern is on whole words. The complaint that
+#: comes FIRST in the text wins, because a reviewer leads with what is wrong; at the same
+#: position the earlier category wins, so "wrong branch" is process and not quality. English
+#: only, and a reason these miss is `other` rather than a guess (GRPH-3687).
+_BOUNCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (category, re.compile(r"\b(?:" + "|".join(patterns) + r")(?!\w)"))
+    for category, patterns in (
+        ("tests", (
+            r"(?:no|missing) (?:new )?tests?", r"tests? (?:is|are|was|were) (?:missing|failing|red)",
+            r"tests? cannot fail", r"did not run (?:the )?(?:tests?|suite)", r"tests? fail(?:s|ing)?",
+            r"claimed test\w* does not exist", r"untested", r"unpinned", r"not (?:tested|pinned)",
+            r"call is not", r"call did not", r"does not pin", r"left (?:[\w/-]+ ){0,4}?tests? green",
+            r"tests? stayed green", r"ci (?:is |was )?(?:red|failing|failed)", r"red (?:ci|build)",
+            r"(?:will )?fails? ci", r"suite_green failed", r"lint (?:fails|failed|errors?)",
+        )),
+        ("process", (
+            r"wrong (?:branch|commit|base|pr)",
+            r"not (?:on|in) (?:origin/main|git|the tree|main|any commit)", r"not committed",
+            r"uncommitted", r"unmerged", r"absent (?:on|from) (?:origin/main|main)", r"no (?:pr|pull request|commits?)", r"merge conflicts?",
+            r"conflicts with (?:origin/)?main", r"not an ancestor", r"note-only evidence",
+            r"(?:evidence|attestation) (?:is )?(?:missing|for)", r"no evidence",
+            r"touchpoints? (?:is |are )?(?:undeclared|missing)", r"undeclared (?:files?|touchpoints?)",
+            r"sign-off refused", r"not signable", r"cannot be signed off",
+        )),
+        ("scope", (
+            r"out of scope", r"scope creep", r"unrelated", r"extra changes?", r"not asked",
+            r"never mentions", r"did not implement", r"not implemented", r"not built",
+            r"acceptance gaps?", r"not met", r"incomplete", r"only half", r"missing",
+        )),
+        ("quality", (
+            r"wrong(?:ly)?", r"incorrect(?:ly)?", r"false(?:ly)?", r"defect", r"buggy",
+            r"(?:a|new) bug", r"broken", r"regression", r"unsafe", r"race condition", r"leaks",
+            r"crash(?:es|ed)", r"misses", r"jumps (?:back|to)", r"open a different",
+            r"fails the (?:[\w'-]+ ){0,5}?requirement", r"is reported as", r"unreadable",
+            r"does not (?:travel|move|work|open|show|render|follow|match|update|load|save|"
+            r"appear|animate|fire|send|refuse|keep|clear|close|fix)",
+        )),
+    ))
+
+#: The mark `delegation._with_red_heads` puts in front of a stored reason. It is the server's
+#: own note about an earlier head and not what this reviewer said.
+_RED_HEAD_NOTE = re.compile(r"\[gbfleet red head [0-9a-f]+ names a failing test\]")
+
+
+def said_reason(reason: str | None) -> str:
+    """The reason as it was given, without the server's red-head marks. Empty = none kept."""
+    return _RED_HEAD_NOTE.sub("", reason or "").strip()
+
 
 #: D2's size band. Touchpoints and description length are the only difficulty proxies the
 #: server has; both are what the delegator wrote, not a judgement the server invented.
@@ -119,13 +154,13 @@ def bounce_category(reason: str | None) -> str:
     for a person reading a cell, and it is stated here so that no threshold is later wired to
     a field whose input is free text a reviewer typed in a hurry.
     """
-    text = (reason or "").strip().lower()
-    if not text:
-        return "other"
-    for category, words in _BOUNCE_WORDS:
-        if any(word in text for word in words):
-            return category
-    return "other"
+    text = said_reason(reason).lower()
+    found: list[tuple[int, int, str]] = []
+    for rank, (category, pattern) in enumerate(_BOUNCE_PATTERNS):
+        match = pattern.search(text)
+        if match:
+            found.append((match.start(), rank, category))
+    return min(found)[2] if found else "other"
 
 
 def size_band(item: Item | None) -> str:
@@ -550,8 +585,10 @@ def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     telemetry.size_band = size_band(item)
     telemetry.attempt_no = _attempt_no(db, row)
     telemetry.outcome = row.outcome
-    telemetry.bounce_category = (bounce_category(getattr(item, "bounce_reason", None))
-                                 if row.outcome == "bounced" else None)
+    # The attempt's own copy first: the item's reason is rewritten by a later bounce.
+    telemetry.bounce_category = (bounce_category(
+        said_reason(row.bounce_reason) or getattr(item, "bounce_reason", None))
+        if row.outcome == "bounced" else None)
     telemetry.capabilities = _capabilities_for_row(item, telemetry)
     if telemetry.capabilities_at_delegate is None:
         stored = getattr(row, "capabilities_at_delegate", None)

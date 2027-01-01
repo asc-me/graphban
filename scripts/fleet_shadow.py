@@ -924,6 +924,10 @@ def _replay_summary(replay: dict) -> str:
     if replay.get("partial"):
         lines.append(f"- PARTIAL, not the result: {replay.get('stopped')}")
     lines += [f"- heads: {counts.get('heads')}, totals add up: {counts.get('totals_add_up')}",
+              f"- head dates: {replay.get('first_head_date') or 'unknown'} to "
+              f"{replay.get('last_head_date') or 'unknown'} (since {replay.get('since')})",
+              f"- receipts with no date and no commit here, not counted: "
+              f"{((replay.get('collection') or {}).get('records') or {}).get('undated', 0)}",
               f"- superseded runs left out: {replay.get('superseded_runs_left_out', 0)}"]
     lines += [f"- {name}: {counts.get(name, 0)}" for name in CLASSES]
     lines.append(f"- job logs read: {logs.get('read', 0)} of {logs.get('asked', 0)}")
@@ -1360,6 +1364,20 @@ def _receipt_head(item: str, entry: dict, detail: str, repo: pathlib.Path | None
                      if BACKEND_JOB.search(k)]}
 
 
+def _commit_date(repo: pathlib.Path | None, commit: str) -> str:
+    """The committer date (YYYY-MM-DD) of `commit` in the checkout, or "" when it is not known."""
+    if repo is None or not commit:
+        return ""
+    import subprocess  # noqa: PLC0415
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "show", "-s", "--format=%cI",
+                              f"{commit}^{{commit}}"], capture_output=True, text=True,
+                             timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip()[:10] if out.returncode == 0 else ""
+
+
 def heads_from_records(data, *, since: str = SINCE,
                        repo: pathlib.Path | None = None) -> tuple[list[dict], dict]:
     """The failed heads a `--records` file holds, and what was left out of it.
@@ -1368,8 +1386,11 @@ def heads_from_records(data, *, since: str = SINCE,
     its rows): each item's evidence holds the failed `suite_green` receipts of its heads.
     A row that already is a head (`commit` with `failed_tests` or `log`) is taken as it is.
     A receipt older than `since`, or one where no backend test job failed, is not a head.
+    A receipt with no `recorded_at` is dated by its commit; with neither date it is `undated`
+    and is not a head.
     """
-    stats = {"items": 0, "failed_receipts": 0, "before_since": 0, "not_backend": 0, "heads": 0}
+    stats = {"items": 0, "failed_receipts": 0, "before_since": 0, "undated": 0,
+             "not_backend": 0, "heads": 0, "first_date": "", "last_date": ""}
     if isinstance(data, dict):
         data = data.get("results") or data.get("items") or data.get("records") or []
     heads: list[dict] = []
@@ -1389,16 +1410,24 @@ def heads_from_records(data, *, since: str = SINCE,
                         or predicate.get("passed") is not False:
                     continue
                 stats["failed_receipts"] += 1
-                if str(entry.get("recorded_at") or since)[:10] < since:
+                day = str(entry.get("recorded_at") or "")[:10] or _commit_date(
+                    repo, str(entry.get("commit") or ""))
+                if not day:
+                    stats["undated"] += 1
+                    continue
+                if day < since:
                     stats["before_since"] += 1
                     continue
                 head = _receipt_head(str(row.get("id") or ""), entry,
                                      str(predicate.get("detail") or ""), repo)
+                head["created_at"] = head["created_at"] or day
                 failing = head["failing_jobs"]
                 if failing and not any(j in BACKEND_NEEDS for j in failing):
                     stats["not_backend"] += 1
                     continue
                 heads.append(head)
+                stats["first_date"] = min(stats["first_date"] or day, day)
+                stats["last_date"] = max(stats["last_date"], day)
     stats["heads"] = len({h.get("commit") or id(h) for h in heads})
     return heads, stats
 
@@ -1788,6 +1817,9 @@ def _replay_main(args: argparse.Namespace) -> int:
     replay = replay_heads(heads, plan_for=Planner(repo, main_ref=args.main_ref,
                                                   fetch_missing=args.fetch_missing))
     replay["since"] = since
+    dates = sorted(str(h.get("created_at") or "")[:10] for h in heads if h.get("created_at"))
+    replay["first_head_date"] = dates[0] if dates else ""
+    replay["last_head_date"] = dates[-1] if dates else ""
     replay["collection"] = collection
     # Said first and plainly: a partial replay's counts are not the result.
     replay["partial"] = bool(stopped)

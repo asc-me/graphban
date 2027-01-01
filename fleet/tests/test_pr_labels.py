@@ -622,7 +622,8 @@ def test_a_newer_listing_wins_over_what_the_pass_remembers(monkeypatch, tmp_path
     assert [a for c in hub.writes() for a in c if a.startswith("labels[]=")] == ["labels[]=type: fix"]
 
 
-def test_a_refused_label_is_the_only_one_sent_again(monkeypatch, tmp_path, _fresh_label_state):
+def test_a_refused_label_is_the_only_one_sent_again(
+        monkeypatch, tmp_path, _fresh_label_state, clock):
     """What went on stays remembered; only the refused label is tried again, and named."""
     hub = _GitHub([_pull(5, [])], existing=("type: fix", "GRPH-P9"))
     real = hub.run
@@ -643,6 +644,7 @@ def test_a_refused_label_is_the_only_one_sent_again(monkeypatch, tmp_path, _fres
         del out[:]
         _pass(client, tmp_path)
         assert any("area: web" in line and "HTTP 403" in line for line in out)
+        clock.now += pr_labels.FIRST_WAIT_S
     added = [a for c in hub.writes() for a in c if a.startswith("labels[]=")]
     assert added == [], "the second pass put type: fix and GRPH-P9 on again"
     assert any("name=area: web" in c for c in hub.writes())
@@ -703,3 +705,158 @@ def test_an_unread_task_of_this_project_still_holds_the_drop_next_to_such_a_word
     notes = pr_labels.reconcile(run, _Client({"GRPH-1": MINE}), [row], "agentledger")
     assert notes and "GRPH-2" in notes[0] and "UTF-8" not in notes[0]
     assert calls == []
+
+
+# --- a failed label waits, drains share a pass, labels can be off (GRPH-3692) --------
+
+class _Clock:
+    def __init__(self):
+        self.now = 1_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    held = _Clock()
+    monkeypatch.setattr(pr_labels, "_wall", held)
+    return held
+
+
+def _refusing(monkeypatch, hub, needle="name=area: web"):
+    def run(argv, **kw):
+        if needle in argv:
+            hub.calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, "", "HTTP 403: Resource not accessible")
+        return hub.run(argv, **kw)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def _tasks(**over):
+    return _Counting({"GRPH-1": {**T1, "project_id": "agentledger", **over}})
+
+
+def test_a_refused_label_costs_at_most_ten_calls_in_an_hour(
+        monkeypatch, tmp_path, _fresh_label_state, clock):
+    hub = _GitHub([_pull(5, [])], existing=("type: fix", "GRPH-P9"))
+    _refusing(monkeypatch, hub)
+    propose_mod.open_prs(tmp_path)
+    hub.calls.clear()
+    client = _tasks()
+    for _ in range(60):
+        _pass(client, tmp_path)
+        clock.now += 60
+    tries = [c for c in hub.calls if "name=area: web" in c]
+    assert len(hub.calls) <= 10 and len(tries) >= 2, hub.calls
+
+
+def test_the_wait_grows_up_to_an_hour(monkeypatch, tmp_path, _fresh_label_state, clock):
+    hub = _GitHub([_pull(5, [])], existing=("type: fix", "GRPH-P9"))
+    _refusing(monkeypatch, hub)
+    propose_mod.open_prs(tmp_path)
+    client = _tasks()
+    delays = []
+    for _ in range(7):
+        _pass(client, tmp_path)
+        wait = supervisor._label_state["waits"][5]
+        delays.append(wait["delay"])
+        clock.now = wait["until"]
+    assert delays == [300, 600, 1200, 2400, 3600, 3600, 3600]
+
+
+@pytest.mark.parametrize("changed", ["task", "push"])
+def test_a_changed_task_or_a_new_push_is_tried_at_once(
+        monkeypatch, tmp_path, _fresh_label_state, clock, changed):
+    hub = _GitHub([_pull(5, [])], existing=("type: fix", "type: feature", "GRPH-P9"))
+    _refusing(monkeypatch, hub)
+    propose_mod.open_prs(tmp_path)
+    _pass(_tasks(), tmp_path)
+    hub.calls.clear()
+    clock.now += 60
+    _pass(_tasks(), tmp_path)
+    assert hub.calls == []
+    if changed == "push":
+        hub.pulls[0] = _pull(5, [])
+        hub.pulls[0]["head"]["sha"] = "f" * 40
+        hub.generation += 1
+        propose_mod.open_prs(tmp_path)
+        hub.calls.clear()
+        _pass(_tasks(), tmp_path)
+    else:
+        _pass(_tasks(kind="feature"), tmp_path)
+        assert any("labels[]=type: feature" in c for c in hub.writes())
+    assert any("name=area: web" in c for c in hub.calls)
+
+
+def test_a_rate_limit_sets_no_wait():
+    held: dict = {}
+    run, _calls = _runner(fail_add=RATE)
+    assert pr_labels.reconcile(run, _Client({"GRPH-1": T1}), [_row([])], state=held)
+    assert held["waits"] == {}
+
+
+def _twenty(monkeypatch, tmp_path, drains):
+    """Passes by `drains` drains over 20 unlabelled pull requests; the calls and reads."""
+    monkeypatch.setattr(pr_labels, "root", lambda: tmp_path / f"share-{drains}")
+    github_budget.reset()
+    hub = _GitHub([_pull(n, []) for n in range(1, 21)])
+    monkeypatch.setattr(subprocess, "run", hub.run)
+    repo = tmp_path / f"repo-{drains}"
+    repo.mkdir()
+    propose_mod.open_prs(repo)
+    hub.calls.clear()
+    states = [{} for _ in range(drains)]
+    client = _tasks()
+    for _ in range(3):
+        for state in states:
+            monkeypatch.setattr(supervisor, "_label_state", state)
+            _pass(client, repo)
+    return len(hub.calls), len(client.calls)
+
+
+def test_two_drains_on_one_repository_cost_what_one_does(
+        monkeypatch, tmp_path, _fresh_label_state, clock):
+    one_calls, one_reads = _twenty(monkeypatch, tmp_path, 1)
+    two_calls, two_reads = _twenty(monkeypatch, tmp_path, 2)
+    assert one_calls >= 20
+    assert two_calls <= 1.2 * one_calls and two_reads <= 1.2 * one_reads
+
+
+def test_another_drain_takes_over_when_the_first_stops(clock):
+    first, second = {}, {}
+    with pr_labels.shared("r", first, 120) as mine:
+        assert mine
+        with pr_labels.shared("r", second, 120) as also:
+            assert not also, "two passes at once"
+        first["applied"] = {5: {"version": "v", "seen": [], "now": ["type: fix"]}}
+    with pr_labels.shared("r", second, 120) as mine:
+        assert not mine
+    clock.now += 121
+    with pr_labels.shared("r", second, 120) as mine:
+        assert mine and second["applied"][5]["now"] == ["type: fix"]
+
+
+def test_labels_off_makes_no_github_call_and_no_task_read(
+        monkeypatch, tmp_path, _fresh_label_state):
+    hub = _GitHub([_pull(5, [])])
+    monkeypatch.setattr(subprocess, "run", hub.run)
+    propose_mod.open_prs(tmp_path)
+    hub.calls.clear()
+    monkeypatch.setenv("GBFLEET_PR_LABELS", "off")
+    client = _tasks()
+    _pass(client, tmp_path)
+    assert hub.calls == [] and client.calls == []
+
+
+def test_labels_off_opens_a_pull_request_without_reading_a_task(wire, tmp_path, monkeypatch):
+    monkeypatch.setenv("GBFLEET_PR_LABELS", "off")
+    fake = wire(Gh())
+    # Other steps of opening read the task too; the read for labels is this one.
+    monkeypatch.setattr(pr_labels, "tasks_for", lambda *a, **k: pytest.fail("read for labels"))
+    wave = supervisor.Wave()
+    supervisor._open_pr(wave, _repo(tmp_path), BRANCH, ["T-1"], "main", "GRPH-3487: labels",
+                        client=DrainClient())
+    assert wave.proposed[BRANCH].url == URL
+    assert fake.label_creates() == [] and fake.adds() == []

@@ -6385,6 +6385,35 @@ class ProjectArea(Base):
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
+class RepoContribution(Base):
+    """The contribution method of one project repository (GRPH-3554, P170).
+
+    One row per `(project_id, repo)`. The setting key drops every trailing `.git` suffix.
+    No row reads as `own`: the repository builds, opens PRs and merges as before. Written
+    only by `services/contributions`."""
+
+    __tablename__ = "repo_contributions"
+    __table_args__ = (
+        UniqueConstraint("project_id", "repo", name="uq_repo_contributions_project_repo"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    repo: Mapped[str] = mapped_column(String, nullable=False)
+    #: own | fork | follow | shared (services/contributions.METHODS)
+    method: Mapped[str] = mapped_column(String, nullable=False, default="own", server_default="own")
+    target_repo: Mapped[str | None] = mapped_column(String, nullable=True)
+    target_branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: Whether clean updates merge by themselves once tests have passed.
+    auto_merge: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false())
+    #: Paths in the repository never sent to the target.
+    never_sent_paths: Mapped[list] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]")
+
+
 class ArbiterWatcherReport(Base):
     """What a watcher key last reported about itself (GRPH-3426): one row per key and machine."""
 
