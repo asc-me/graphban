@@ -79,7 +79,11 @@ REVIEW_READY = "review-ready"
 #: GRPH-3110 (P153 "Starting the arbiter"): one arbiter child per question already handed to a
 #: person, while the project's arbiter switch is on.
 RULING_WANTED = "ruling-wanted"
-EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY, RULING_WANTED)
+#: GRPH-3561 (P170 "Keeping a fork up to date"): notices a contribution target branch that
+#: has moved, fetching it at most every 30 minutes and recording how far behind and whether
+#: a trial merge conflicts (`upstream_sync.notice_targets`).
+TARGET_MOVED = "target-moved"
+EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY, RULING_WANTED, TARGET_MOVED)
 
 #: Stuck reasons. `stuck` is `gbfleet service status` reporting `stuck:` and counts at once;
 #: the others must hold for two cycles in a row (`IDLE_CYCLES`). Two cycles of the service's
@@ -233,7 +237,10 @@ UNSTICK_DENIED_TOOLS = ("Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch"
 #: registers itself (`register_agent`) to carry the identity those writes need.
 WATCHER_TOOLS: frozenset[str] = frozenset(
     {"search_items", "get_prd", "fleet_status", "mint_enrolment", "register_agent",
-     "add_to_drain", "remove_from_drain"})
+     "add_to_drain", "remove_from_drain",
+     # GRPH-3561: `--on target-moved` reads the project's measured gitops base branch (a
+     # read, same as every other read here) so it compares against the integration branch.
+     "get_context"})
 
 #: What the `ruling-wanted` watcher adds (GRPH-3214): `retire_wave`, to revoke the seat it
 #: minted for an arbiter whose key the server then refused. It reaches only seats this
@@ -2362,6 +2369,32 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     return saved
 
 
+def target_report_cycle(client: Graphban, *, repo: Path | str,
+                        directory: Path | str | None = None, event: str = PRD_APPROVED,
+                        project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
+    """The target work one watcher cycle does: report readability, and for `--on
+    target-moved` also fetch and notice a moved target branch (GRPH-3561).
+
+    A target notice that cannot run is logged and does not stop the readability report.
+    """
+    if event != TARGET_MOVED:
+        return report_target_reads(client, repo=repo, project_id=project_id, log=log)
+    from . import upstream_sync
+
+    saved = None
+    try:
+        saved = report_target_reads(client, repo=repo, project_id=project_id, log=log)
+    except Exception as exc:  # noqa: BLE001 — the noticing pass still runs
+        log(f"watcher: its target read did not report ({exc})")
+    where = Path(directory) if directory is not None else state_dir(TARGET_MOVED)
+    try:
+        upstream_sync.notice_targets(client, repo=repo, directory=where,
+                                     project_id=project_id, log=log)
+    except Exception as exc:  # noqa: BLE001 — one failed notice costs nothing
+        log(f"watcher: its target notice did not report ({exc})")
+    return saved
+
+
 def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen],
           every: int, busy: Callable[[], str | None] = lambda: None,
           log: Callable[[str], None] = print,
@@ -2416,6 +2449,9 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
             cycle_rulings(view, directory=directory, log=log, gate=gate,
                           start=lambda wait, n, version, **kw: begin(
                               wait, start(wait, n, version, **kw)))
+        elif event == TARGET_MOVED:
+            # The noticing pass is the `targets` callback; it starts no child.
+            pass
         else:
             # GRPH-2729. One shared drain for every eligible PRD. The child re-reads each
             # PRD's merge choice; the watcher does not freeze it into the spawn.

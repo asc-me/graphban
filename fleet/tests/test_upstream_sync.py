@@ -208,3 +208,244 @@ def test_watch_runs_the_target_report_each_cycle(tmp_path):
         settle=lambda: None,
     )
     assert calls == [1]
+
+
+# ---- Noticing and squash resolution (GRPH-3561, P170) --------------------------------------
+
+def _git(repo: Path, *args: str) -> str:
+    done = subprocess.run(["git", "-C", str(repo), *args], check=True,
+                          capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def _init_git(path: Path, branch: str) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q", "-b", branch)
+    _git(path, "config", "user.email", "watcher@example.invalid")
+    _git(path, "config", "user.name", "Watcher Test")
+    return path
+
+
+def _commit_file(repo: Path, name: str, text: str, message: str) -> str:
+    (repo / name).write_text(text)
+    _git(repo, "add", name)
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _two_branches(tmp_path: Path) -> tuple[Path, Path]:
+    """A fork on `main` and a target repository on `trunk`, sharing one base commit."""
+    fork = _init_git(tmp_path / "fork", "main")
+    target = _init_git(tmp_path / "target", "trunk")
+    _commit_file(fork, "base.txt", "base\n", "base")
+    base = _git(fork, "rev-parse", "HEAD")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _git(target, "reset", "-q", "--hard", base)
+    _commit_file(target, "target-only.txt", "one\n", "target one")
+    _commit_file(target, "target-only.txt", "two\n", "target two")
+    _commit_file(fork, "fork-only.txt", "ours\n", "fork work")
+    return fork, target
+
+
+def test_a_failed_fetch_is_a_failed_look_with_its_time_and_no_zero_behind(monkeypatch, tmp_path):
+    fork, _target = _two_branches(tmp_path)
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "_target_url",
+                        lambda _repo: str(tmp_path / "missing" / "target.git"))
+
+    look = upstream_sync.look_at_target(
+        fork, repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main",
+    )
+
+    assert look.failed is True
+    assert look.looked_at == NOW.isoformat()
+    assert look.behind is None
+    assert look.conflict is None
+    line = upstream_sync.describe_look(look)
+    assert "failed look at" in line and NOW.isoformat() in line
+    assert "0 commits behind" not in line
+    path = upstream_sync.save_look(tmp_path / "state", look)
+    saved = json.loads(path.read_text())
+    assert saved["failed"] is True
+    assert saved["looked_at"] == NOW.isoformat()
+    assert saved["behind"] is None
+
+
+def test_a_look_records_commits_behind_and_a_clean_trial_merge(monkeypatch, tmp_path):
+    fork, target = _two_branches(tmp_path)
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+
+    look = upstream_sync.look_at_target(
+        fork, repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main",
+    )
+
+    assert look.failed is False
+    assert look.behind == 2
+    assert look.conflict is False
+    assert look.conflict_files == ()
+    assert "2 commits behind" in upstream_sync.describe_look(look)
+    assert "trial merge clean" in upstream_sync.describe_look(look)
+
+
+def test_a_look_records_a_conflicting_trial_merge(monkeypatch, tmp_path):
+    fork, target = _two_branches(tmp_path)
+    _commit_file(fork, "base.txt", "our change\n", "ours on base")
+    _commit_file(target, "base.txt", "their change\n", "theirs on base")
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+
+    look = upstream_sync.look_at_target(
+        fork, repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main",
+    )
+
+    assert look.failed is False
+    assert look.behind == 3
+    assert look.conflict is True
+    assert look.conflict_files == ("base.txt",)
+    assert "trial merge conflicts" in upstream_sync.describe_look(look)
+
+
+def test_noticing_fetches_at_most_once_every_thirty_minutes(monkeypatch, tmp_path):
+    clock = [NOW]
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: clock[0])
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    calls: list[str] = []
+
+    class Client:
+        project_id = "core"
+
+        def call(self, tool, **kw):
+            assert tool == "get_context"
+            return {"gitops": {"base_branch": {
+                "value": "main", "source": "project_edit"}}}
+
+        def get_contributions(self, project, *, repo=None):
+            assert project == "core" and repo == REPO
+            return {"contributions": [{
+                "repo": REPO, "method": "fork", "target_repo": TARGET,
+                "target_branch": "trunk", "auto_merge": False, "never_sent_paths": [],
+                "target_state": "readable", "target_checked_at": NOW.isoformat(),
+            }]}
+
+    def look(repo_path, **kw):
+        calls.append(kw["target_branch"])
+        return upstream_sync.TargetLook(
+            repo=REPO, target_repo=TARGET, target_branch="trunk",
+            integration_branch="main", looked_at=clock[0].isoformat(),
+            failed=False, behind=2, conflict=False,
+        )
+
+    monkeypatch.setattr(upstream_sync, "look_at_target", look)
+    state = tmp_path / "target-moved"
+    first = upstream_sync.notice_targets(Client(), repo=tmp_path, directory=state,
+                                         log=lambda _line: None)
+    assert len(first) == 1 and len(calls) == 1
+    monkeypatch.setattr(upstream_sync, "wall_now",
+                        lambda: datetime.fromtimestamp(NOW.timestamp() + 29 * 60,
+                                                       tz=timezone.utc))
+    second = upstream_sync.notice_targets(Client(), repo=tmp_path, directory=state,
+                                          log=lambda _line: None)
+    assert second == [] and len(calls) == 1
+    monkeypatch.setattr(upstream_sync, "wall_now",
+                        lambda: datetime.fromtimestamp(NOW.timestamp() + 31 * 60,
+                                                       tz=timezone.utc))
+    third = upstream_sync.notice_targets(Client(), repo=tmp_path, directory=state,
+                                         log=lambda _line: None)
+    assert len(third) == 1 and len(calls) == 2
+
+
+def test_squash_conflict_keeps_our_version_only_when_target_equals_what_we_sent(tmp_path):
+    repo = _init_git(tmp_path / "squash", "main")
+    _commit_file(repo, "kept.txt", "base\n", "base kept")
+    _commit_file(repo, "owner.txt", "base owner\n", "base owner")
+    base = _git(repo, "rev-parse", "HEAD")
+
+    # What we sent the target (target's version after the squash).
+    _git(repo, "switch", "-q", "-c", "trunk", base)
+    _commit_file(repo, "kept.txt", "sent\n", "target has our sent version")
+    _commit_file(repo, "owner.txt", "owner changed\n", "target owner change")
+    sent_kept = _git(repo, "rev-parse", "trunk:kept.txt")
+    # What we sent for owner.txt was the base version; the owner then changed it further.
+    sent_owner = _git(repo, "rev-parse", f"{base}:owner.txt")
+
+    # Our integration branch has the sent version plus our later change, and our own owner edit.
+    _git(repo, "switch", "-q", "main")
+    _commit_file(repo, "kept.txt", "sent plus ours\n", "ours keeps their change and adds more")
+    _commit_file(repo, "owner.txt", "our owner change\n", "our owner change")
+
+    kept_only = upstream_sync.resolve_squash_conflicts(
+        repo, "trunk", "main", {"kept.txt": sent_kept, "owner.txt": sent_owner})
+    assert kept_only.checked is True
+    assert kept_only.kept == ("kept.txt",)
+    assert "owner.txt" in kept_only.ticket
+    assert kept_only.tree == ""
+    assert kept_only.clean is False
+
+    # A second target branch where the owner did not touch the kept file: only kept conflicts,
+    # so the merge tree keeps our version and is ready for a two-parent merge commit.
+    _git(repo, "switch", "-q", "-c", "trunk-clean", base)
+    _commit_file(repo, "kept.txt", "sent\n", "target clean kept")
+    clean_sent = _git(repo, "rev-parse", "trunk-clean:kept.txt")
+    resolved = upstream_sync.resolve_squash_conflicts(
+        repo, "trunk-clean", "main", {"kept.txt": clean_sent})
+    assert resolved.checked is True
+    assert resolved.kept == ("kept.txt",)
+    assert resolved.ticket == ()
+    assert resolved.clean is True
+    assert resolved.tree
+    assert _git(repo, "show", f"{resolved.tree}:kept.txt") == "sent plus ours"
+    assert _git(repo, "show", f"{resolved.tree}:owner.txt") == "our owner change"
+    merge = upstream_sync.commit_merge(
+        repo, resolved.tree, "main", "trunk-clean", "Merge target")
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", merge).split()
+    assert len(parents) == 3
+
+    # Target changed the file to something other than what we sent: it needs a ticket.
+    _git(repo, "switch", "-q", "-c", "trunk-other", base)
+    _commit_file(repo, "kept.txt", "owner rewrote it\n", "target rewrote")
+    other = upstream_sync.resolve_squash_conflicts(
+        repo, "trunk-other", "main", {"kept.txt": clean_sent})
+    assert "kept.txt" in other.ticket
+
+
+def test_target_moved_is_a_watcher_event_and_a_cli_choice(tmp_path):
+    assert watcher.TARGET_MOVED == "target-moved"
+    assert watcher.TARGET_MOVED in watcher.EVENTS
+    argv = ["until", "--on", "target-moved", "--adapter", "claude",
+            "--server", "http://graphban.invalid"]
+    args = cli.build_parser().parse_args(argv)
+    assert args.on == ["target-moved"]
+    calls: list[int] = []
+
+    class View:
+        def prds(self):
+            return []
+
+    watcher.watch(
+        View(), directory=tmp_path, start=lambda rec: None, every=1,
+        event=watcher.TARGET_MOVED, report=lambda: None,
+        targets=lambda: calls.append(1), settle=lambda: None,
+    )
+    assert calls == [1]
+
+
+def test_target_moved_cycle_runs_the_noticing_pass(monkeypatch, tmp_path):
+    monkeypatch.setattr(watcher, "report_target_reads", lambda *a, **kw: {"ok": True})
+    seen: list[tuple[Path, str]] = []
+
+    def notice(client, *, repo, directory, project_id="", log=print):
+        seen.append((Path(directory), str(repo)))
+        return []
+
+    monkeypatch.setattr(upstream_sync, "notice_targets", notice)
+    saved = watcher.target_report_cycle(
+        object(), repo=tmp_path, directory=tmp_path / "state", event=watcher.TARGET_MOVED)
+    assert saved == {"ok": True}
+    assert seen == [(tmp_path / "state", str(tmp_path))]
+    watcher.target_report_cycle(
+        object(), repo=tmp_path, directory=tmp_path / "state", event=watcher.PRD_APPROVED)
+    assert len(seen) == 1
