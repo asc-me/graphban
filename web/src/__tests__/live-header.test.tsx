@@ -134,10 +134,14 @@ describe("Live header and legend (GRPH-3526)", () => {
     expect(colors).toHaveTextContent("Bug");
     expect(colors).toHaveTextContent("Chore");
     expect(within(colors).getAllByTestId("agent-face")).toHaveLength(3);
-    expect(within(legend.getByTestId("legend-waiting")).getByTestId("ticket-status"))
-      .toHaveAttribute("data-state", "queued");
+    const waiting = within(legend.getByTestId("legend-waiting")).getByTestId("ticket-pill-waiting");
+    expect(waiting.className).toContain("border-dashed");
+    expect(waiting.className).toContain("text-st-next");
+    expect(waiting.className).not.toContain("bg-current");
+    expect(waiting.className).not.toContain("text-st-backlog");
     expect(within(legend.getByTestId("legend-needs-you")).getByTestId("ticket-status"))
       .toHaveAttribute("data-state", "blocked_needs_you");
+    expect(legend.getByTestId("legend-needs-you").className).toContain("gap-3");
     expect(within(legend.getByTestId("legend-bounced")).getByTestId("ticket-chip-bounces"))
       .toBeInTheDocument();
     expect(within(legend.getByTestId("legend-unstick")).getByTestId("agent-face"))
@@ -149,10 +153,63 @@ describe("Live header and legend (GRPH-3526)", () => {
     expect(wrapper).toHaveTextContent("escalation agent");
   });
 
+  it("waiting and bounced marks in the legend match the ones in a room", async () => {
+    const holder = agent("a1");
+    holder.holdings = [{
+      id: "CORE-1030", title: "Bounced work", status: "in_progress", hold: "build",
+      phase: "building", phase_basis: "x", pr: { state: "unrecorded" }, stage: "build",
+      blocked: false, bounces: 2, escalated: false, sort_order: 1, number: 1030,
+      kind: "bug", question_state: null,
+    }];
+    board = boardWith([person({ agents: [holder] })]);
+    rooms = {
+      served_at: "2026-12-31T12:00:10Z",
+      project_id: "core",
+      rooms: [{
+        ...room(board),
+        unheld: {
+          cap: 20,
+          tickets: [{
+            id: "CORE-101", title: "Spec the retention window", status: "next", stage: "spec",
+            blocked: false, question_state: null, sort_order: 1, number: 101, kind: "feature",
+            prd: null, line: null,
+          }],
+          totals: { spec: { total: 1, backlog: 0 } },
+        },
+      }],
+    };
+    renderLive();
+    const legend = within(await screen.findByRole("region", { name: "Legend" }));
+    const legendWait = within(legend.getByTestId("legend-waiting")).getByTestId("ticket-pill-waiting");
+    const roomPill = await screen.findByRole("button", { name: "Filter the stream to CORE-101" });
+    const roomWait = within(roomPill).getByTestId("ticket-pill-waiting");
+    for (const token of ["rounded-full", "border-dashed", "border-current", "bg-transparent", "h-3", "w-3"]) {
+      expect(legendWait.className, token).toContain(token);
+      expect(roomWait.className, token).toContain(token);
+    }
+    expect(legendWait.className).toContain("text-st-next");
+    expect(roomPill.className).toContain("text-st-next");
+    expect(legendWait.className).not.toContain("text-st-backlog");
+    expect(legendWait.className).not.toContain("bg-current");
+
+    const legendBounce = within(legend.getByTestId("legend-bounced")).getByTestId("ticket-chip-bounces");
+    const roomBounce = within(await screen.findByRole("button", { name: "Filter the stream to CORE-1030" }))
+      .getByTestId("ticket-chip-bounces");
+    for (const token of ["font-mono", "text-st-review"]) {
+      expect(legendBounce.className, token).toContain(token);
+      expect(roomBounce.className, token).toContain(token);
+    }
+    expect(legendBounce.textContent).toContain("↺");
+    expect(roomBounce.textContent).toContain("↺");
+  });
+
   it("a closed legend stays closed after a reload and can be opened again", async () => {
     const first = renderLive();
     const button = await screen.findByRole("button", { name: "Legend" });
     expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(button).toHaveTextContent("Legend");
+    expect(button.querySelector(".sr-only")).toBeNull();
+    expect(button.className).toContain("border-control");
     expect(screen.getByRole("region", { name: "Legend" })).toBeInTheDocument();
     fireEvent.click(button);
     expect(button).toHaveAttribute("aria-expanded", "false");
@@ -163,6 +220,8 @@ describe("Live header and legend (GRPH-3526)", () => {
     renderLive();
     const reopened = await screen.findByRole("button", { name: "Legend" });
     expect(reopened).toHaveAttribute("aria-expanded", "false");
+    expect(reopened).toHaveTextContent("Legend");
+    expect(reopened.querySelector(".sr-only")).toBeNull();
     expect(screen.queryByRole("region", { name: "Legend" })).not.toBeInTheDocument();
     fireEvent.click(reopened);
     expect(reopened).toHaveAttribute("aria-expanded", "true");

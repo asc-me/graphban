@@ -2,9 +2,10 @@ import * as React from "react";
 
 import { AgentFace } from "@/components/kit/AgentFace";
 import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
-import { TicketChip } from "@/components/kit/TicketChip";
 import { TicketStatus } from "@/components/kit/TicketStatus";
 import { cn } from "@/lib/cn";
+
+import { BounceCount, WaitingMark } from "./TicketPill";
 
 /** Remembered in the browser (GRPH-3526): a closed legend stays closed across a reload. */
 export const LEGEND_CLOSED_KEY = "gb_live_legend_closed";
@@ -36,9 +37,11 @@ const FACE_SHAPES = [
 /**
  * The legend of Live's marks (GRPH-3526, PRD GRPH-P164 "Project chips and header"):
  * face shapes for model families, issue colours on ticket faces, waiting, needs you, bounces,
- * the unstick agent and the escalation agent. Every mark is the real kit component the rooms
- * draw, so the legend cannot drift from what is on the floor. It can be closed, and the
- * closed state is remembered in this browser.
+ * the unstick agent and the escalation agent. Waiting is the dashed blue ring a waiting pill
+ * draws, and a bounce count is the room's own mark, so neither can drift. The needs-you ring
+ * draws outside its dot, so that row keeps a wider gap than the others. The control shows the
+ * word Legend in both states, and the marks flow beside it rather than dropping the word onto
+ * a row of its own. It can be closed, and the closed state is remembered in this browser.
  */
 export function LiveLegend({ className }: { className?: string }) {
   const [closed, setClosed] = React.useState(loadClosed);
@@ -50,7 +53,13 @@ export function LiveLegend({ className }: { className?: string }) {
     });
   }
   return (
-    <div data-testid="live-legend" className={cn("flex min-w-0 flex-wrap items-center gap-2", className)}>
+    <div
+      data-testid="live-legend"
+      className={cn(
+        "flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-small text-muted-2",
+        className,
+      )}
+    >
       <button
         type="button"
         onClick={toggle}
@@ -58,21 +67,12 @@ export function LiveLegend({ className }: { className?: string }) {
         aria-controls="live-legend-body"
         aria-label="Legend"
         title={closed ? "Show legend" : "Hide legend"}
-        className={cn(
-          "rounded-lg border border-control px-2 py-0.5 font-mono text-meta uppercase tracking-wide text-muted hover:border-control-hover hover:text-fg-2",
-          !closed && "border-transparent text-faint",
-        )}
+        className="shrink-0 rounded-lg border border-control px-2 py-0.5 font-mono text-meta uppercase tracking-wide text-muted hover:border-control-hover hover:text-fg-2"
       >
-        <span aria-hidden="true">{closed ? "▸ Legend" : "▾"}</span>
-        {!closed && <span className="sr-only">Legend</span>}
+        <span aria-hidden="true">{closed ? "▸" : "▾"}</span> Legend
       </button>
       {!closed && (
-        <div
-          id="live-legend-body"
-          role="region"
-          aria-label="Legend"
-          className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-small text-muted-2"
-        >
+        <div id="live-legend-body" role="region" aria-label="Legend" className="contents">
           <span data-testid="legend-face-shapes" className="contents">
             <span className="sr-only">Face shapes: </span>
             {FACE_SHAPES.map((f) => (
@@ -104,17 +104,19 @@ export function LiveLegend({ className }: { className?: string }) {
             </span>
           </span>
           <span data-testid="legend-waiting" className="inline-flex items-center gap-1.5">
-            <TicketStatus state="queued" compact />
+            <WaitingMark className="text-st-next" />
             <span>
               <span className="sr-only">waiting </span>queued at a stage
             </span>
           </span>
-          <span data-testid="legend-needs-you" className="inline-flex items-center gap-1.5">
+          {/* The needs-you ring draws 3px outside its dot and grows further while it pulses.
+              gap-1.5 lets that ring meet the words; gap-3 clears the pulse. */}
+          <span data-testid="legend-needs-you" className="inline-flex items-center gap-3">
             <TicketStatus state="blocked_needs_you" compact />
             <span>held, needs you</span>
           </span>
           <span data-testid="legend-bounced" className="inline-flex items-center gap-1.5">
-            <TicketChip bounces={2} className="border-0 bg-transparent px-0 py-0" />
+            <BounceCount count={2} />
             <span>bounced back</span>
           </span>
           <span data-testid="legend-unstick" className="inline-flex items-center gap-1.5">

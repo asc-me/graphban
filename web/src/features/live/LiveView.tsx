@@ -320,25 +320,23 @@ export function LiveView() {
         data-testid="place-header"
         className="flex-none border-b border-line px-5 py-4"
       >
-        <div className="flex items-baseline gap-2.5">
-          <h1 className="text-title font-semibold text-fg">Live</h1>
-          {active?.tag && (
-            <span className="font-mono text-small text-muted" data-testid="place-header-tag">
-              {active.tag}
-            </span>
-          )}
-        </div>
-        <p className="mt-1 text-body text-muted">
-          Who is on this project right now, what they hold, and whether a PR was recorded.
-        </p>
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-2">
-          {board ? (
-            <WhoIsOn users={board.users} onlineAgents={board.online_agents} />
-          ) : (
-            <div className="h-5 w-40 animate-pulse rounded-md bg-surface-3" aria-hidden />
-          )}
-          <LiveLegend />
-          <div className="ml-auto flex flex-wrap items-center gap-2">
+        {/* Show and the buttons sit beside the title, as they did before the legend.
+            Leaving them on the legend's row adds a wrap and pushes the side panel down. */}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="min-w-[18rem] flex-1">
+            <div className="flex items-baseline gap-2.5">
+              <h1 className="text-title font-semibold text-fg">Live</h1>
+              {active?.tag && (
+                <span className="font-mono text-small text-muted" data-testid="place-header-tag">
+                  {active.tag}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-body text-muted">
+              Who is on this project right now, what they hold, and whether a PR was recorded.
+            </p>
+          </div>
+          <div className="flex flex-none flex-wrap items-center gap-2">
             {view !== "agents" && (
               <LiveFilter
                 value={filterId}
@@ -370,6 +368,14 @@ export function LiveView() {
               Fleet
             </Link>
           </div>
+        </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1">
+          {board ? (
+            <WhoIsOn users={board.users} onlineAgents={board.online_agents} />
+          ) : (
+            <div className="h-5 w-40 animate-pulse rounded-md bg-surface-3" aria-hidden />
+          )}
+          <LiveLegend className="min-w-0 flex-1" />
         </div>
       </header>
 

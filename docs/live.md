@@ -8,12 +8,14 @@
   readers, and the number of agents online from the board's own count. Unattributed calls are not
   a person. The Show list offers all projects or one project and its linked ones; benchmark
   projects are left out of the list and out of All projects until "Show benchmark projects" is on.
-  The header also carries Bot theme, Pause/Resume (with "Motion is off" under reduced motion), and
-  a Fleet link.
+  That list, Bot theme, Pause/Resume (with "Motion is off" under reduced motion), and the Fleet
+  link sit beside the title, so the legend below them does not push the side panel down.
 - **Legend**: explains the marks the rooms draw — model-family face shapes, the issue colours on
-  ticket faces, waiting (queued at a stage), held/needs you, bounced back, the unstick agent, and
-  the escalation agent. It draws the real kit components, so it cannot drift from the rooms. It can
-  be closed, stays closed after a reload, and can be opened again from its Legend control.
+  ticket faces, waiting, held/needs you, bounced back, the unstick agent, and the escalation agent.
+  Waiting is the dashed blue ring a waiting ticket draws where its face would be, the same mark
+  the room's pill uses, in the same blue as the stage's hollow waiting ring. A bounce count uses
+  the room's mono mark. The control shows the word Legend when the legend is open and when it is
+  closed. It can be closed, stays closed after a reload, and can be opened again.
 - **Project chips**: below the header, one chip per project in the filter shows or hides its room
   and reports its state with `aria-pressed`. A hidden room that needs a person keeps the needs-you
   mark on its chip. Hidden rooms are remembered in the browser, and "Show all" appears whenever

@@ -18,7 +18,7 @@ export function WhoIsOn({ users, onlineAgents }: { users: LiveUser[]; onlineAgen
     <div
       data-testid="who-is-on"
       aria-label="Who is on now"
-      className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-body text-muted-2"
+      className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 text-body text-muted-2"
     >
       <span className="inline-flex items-center gap-1.5">
         <span aria-hidden="true" className="h-[7px] w-[7px] rounded-full bg-accent" />
