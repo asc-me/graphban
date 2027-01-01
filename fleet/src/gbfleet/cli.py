@@ -923,7 +923,9 @@ def build_parser() -> argparse.ArgumentParser:
     bench_ad.add_argument("--repo", default=".", help="the git repository (default: here)")
     bench_ad.add_argument("--server", required=True, help="Graphban base URL")
     bench_ad.add_argument("--project", required=True, help="project id")
-    bench_ad.add_argument("--capability", default=None, help="PRD-41 capability leaf for every task (default: labelled from the files each merge changed)")
+    bench_ad.add_argument("--capability", default=None, help="PRD-41 capability leaf for every task (default: labelled from the files each merge changed; "
+                          "a candidate with more than two such labels is refused unless you pass this, "
+                          "which is your own choice of one label)")
     bench_ad.add_argument("--expected-version", type=int, default=None,
                           help="suite version to write against (default: read the current one)")
     bench_run = bench_do.add_parser(
@@ -3283,13 +3285,20 @@ def _bench_adopt(args: argparse.Namespace) -> int:
 
     tasks = []
     for i in args.ids:
+        if args.capability is None:
+            caps = harvest_mod.capabilities_for_paths(cands[i].touchpoints)
+            if harvest_mod.too_many_capabilities(caps):
+                print(f"refused {i}: too_many_capabilities (labels {', '.join(caps)}); "
+                      "pass --capability to adopt it under one label")
+                continue
         spec = harvest_mod.resolve_spec(cands[i], fetch_item)
         if spec is None:
             print(f"dropped {i}: no_spec (no readable item description or merge body)")
             continue
         tasks.append(harvest_mod.to_task(cands[i], args.capability, spec))
     if not tasks:
-        print("gbfleet bench adopt: nothing to adopt; every candidate had no_spec", file=sys.stderr)
+        print("gbfleet bench adopt: nothing to adopt; every candidate had no_spec or too many "
+              "capabilities", file=sys.stderr)
         return 1
     try:
         version = args.expected_version
