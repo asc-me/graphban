@@ -80,6 +80,8 @@ def test_owner_sets_and_reads_a_contribution_method(client, auth):
         "never_sent_paths": ["vendor/", "*.lock"],
         "target_state": "unknown",
         "target_checked_at": None,
+        "target_can_open_pr": None,
+        "branches": [],
     }
 
     one = client.get("/api/projects/core/contributions", params={"repo": REPO}, headers=auth)
@@ -158,6 +160,8 @@ def test_no_row_reads_as_own_over_http(client, auth):
         "never_sent_paths": [],
         "target_state": "unknown",
         "target_checked_at": None,
+        "target_can_open_pr": None,
+        "branches": [],
     }]}
 
 
@@ -339,3 +343,71 @@ def test_a_report_about_the_stored_target_accepts_git_and_ssh_spellings(client, 
         assert r.json()["target_repo"] == TARGET
         assert r.json()["target_state"] == "readable"
         assert r.json()["target_checked_at"] == checked
+
+
+def test_a_watcher_reports_a_pr_answer_and_branch_list(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    checked = "2027-01-01T12:00:00+00:00"
+    report = {
+        "repo": REPO, "target_repo": TARGET, "readable": True, "checked_at": checked,
+        "can_open_pr": False,
+        "branches": [
+            {"name": "trunk", "merged_count": 2},
+            {"name": "release", "merged_count": 9},
+        ],
+    }
+    r = client.post("/api/projects/core/contributions/target-report", json=report,
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    saved = r.json()
+    assert saved["target_can_open_pr"] is False
+    assert saved["branches"] == [
+        {"name": "release", "merged_count": 9}, {"name": "trunk", "merged_count": 2}]
+
+    read = client.get("/api/projects/core/contributions", params={"repo": REPO}, headers=auth)
+    assert read.status_code == 200, read.text
+    row = read.json()["contributions"][0]
+    assert row["target_can_open_pr"] is False
+    assert row["branches"][0] == {"name": "release", "merged_count": 9}
+
+    # An older watcher sending neither new part is accepted, and nulls the PR answer.
+    older = client.post("/api/projects/core/contributions/target-report",
+                        json={"repo": REPO, "target_repo": TARGET, "readable": True,
+                              "checked_at": checked},
+                        headers={"X-API-Key": key})
+    assert older.status_code == 200, older.text
+    assert older.json()["target_can_open_pr"] is None
+    assert older.json()["branches"] == [
+        {"name": "release", "merged_count": 9}, {"name": "trunk", "merged_count": 2}]
+
+
+def test_changing_the_target_clears_the_pr_answer_and_branch_list(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    r = client.post("/api/projects/core/contributions/target-report",
+                    json={"repo": REPO, "target_repo": TARGET, "readable": True,
+                          "can_open_pr": True,
+                          "branches": [{"name": "trunk", "merged_count": 4}]},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    assert r.json()["branches"] == [{"name": "trunk", "merged_count": 4}]
+    other = "github.com/other/place"
+    changed = client.put("/api/projects/core/contributions",
+                         json={**_fork_body(), "target_repo": other}, headers=auth)
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["target_can_open_pr"] is None
+    assert changed.json()["branches"] == []
+
+
+def test_a_target_report_refuses_a_malformed_branch_entry(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    bad = client.post("/api/projects/core/contributions/target-report",
+                      json={"repo": REPO, "target_repo": TARGET, "readable": True,
+                            "branches": [{"name": "trunk", "merged_count": -1}]},
+                      headers={"X-API-Key": key})
+    assert bad.status_code == 422, bad.text

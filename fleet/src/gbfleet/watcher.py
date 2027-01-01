@@ -2327,13 +2327,19 @@ def open_cycle(gate: Callable[[], str], log: Callable[[str], None] = print) -> N
 
 
 def report_target_reads(client: Graphban, *, repo: Path | str,
-                        project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
+                        project_id: str = "", directory: Path | str | None = None,
+                        log: Callable[[str], None] = print) -> dict | None:
     """Read this checkout's contribution target with the local GitHub login and report it
     to the server with the time (GRPH-3556, P170).
 
-    The request names the target `read_target` was given, plus readable/unreadable and the
-    time; the login stays on this machine. A repository with no target reports nothing.
-    Returns the saved contribution setting, or None when there was nothing to report.
+    The request names the target `read_target` was given, plus readable/unreadable, the
+    PR answer and branch counts when they can be told (GRPH-3717). The login and GitHub's
+    reply text stay on this machine. `directory` is where branch counts are cached so they
+    refresh at most every six hours per target. Production passes one directory shared by
+    every watcher (`upstream_sync.branch_counts_cache_dir`); a watcher-specific directory
+    would count the same target once per watcher. A repository with no target reports
+    nothing. Returns the saved contribution setting, or None when there was nothing to
+    report.
     """
     from . import upstream_sync
 
@@ -2357,9 +2363,15 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
     if not target:
         return None
     reading = upstream_sync.read_target(target, repo_path=repo)
+    can_open_pr = None
+    branches = None
+    if reading.readable:
+        can_open_pr, branches = upstream_sync.target_capabilities(
+            target, repo_path=repo, repo=setting["repo"], directory=directory)
     saved = client.post_target_report(
         project_id=project, repo=setting["repo"], target_repo=target,
         readable=reading.readable, checked_at=reading.checked_at,
+        can_open_pr=can_open_pr, branches=branches,
     )
     state = saved.get("target_state") or ("readable" if reading.readable else "unreadable")
     log(f"watcher: target {target} for {setting['repo']} is {state} "

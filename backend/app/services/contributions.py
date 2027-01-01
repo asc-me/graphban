@@ -94,6 +94,8 @@ def view(repo: str, row: RepoContribution | None = None) -> dict:
         "target_state": (row.target_state if row is not None else TARGET_UNKNOWN)
         or TARGET_UNKNOWN,
         "target_checked_at": _aware(checked).isoformat() if checked else None,
+        "target_can_open_pr": (row.target_can_open_pr if row is not None else None),
+        "branches": list(row.branches or []) if row is not None else [],
     }
 
 
@@ -113,6 +115,8 @@ def _no_repository() -> dict:
         "never_sent_paths": [],
         "target_state": TARGET_UNKNOWN,
         "target_checked_at": None,
+        "target_can_open_pr": None,
+        "branches": [],
     }
 
 
@@ -205,11 +209,52 @@ def set_contribution(
         # A different target has not been read yet; the old report was about another repo.
         row.target_state = TARGET_UNKNOWN
         row.target_checked_at = None
+        row.target_can_open_pr = None
+        row.branches = []
     row.target_branch = _branch(target_branch)
     row.auto_merge = bool(auto_merge)
     row.never_sent_paths = _paths(never_sent_paths)
     db.flush()
     return view(normalized_repo, row)
+
+
+#: The most target branches a report stores (GRPH-3717): busiest first.
+MAX_TARGET_BRANCHES = 20
+
+
+def _can_open_pr(raw) -> bool | None:
+    """True, False or None. A non-bool is refused rather than coerced into an answer."""
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise Validation("can_open_pr must be true, false or null")
+    return raw
+
+
+def _branches(raw) -> list[dict]:
+    """Validate a target branch report: `{name, merged_count}`, busiest first, at most 20."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise Validation("branches must be a list of {name, merged_count}")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise Validation("branches must be a list of {name, merged_count}")
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            raise Validation("a target branch needs a name")
+        count = entry.get("merged_count")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise Validation(f"branch {name!r} needs a non-negative integer merged_count")
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "merged_count": count})
+    # Stable sort: busiest first, keeping the watcher's own tie order.
+    out.sort(key=lambda row: -row["merged_count"])
+    return out[:MAX_TARGET_BRANCHES]
 
 
 def record_target_report(
@@ -220,6 +265,8 @@ def record_target_report(
     target_repo: str,
     readable: bool,
     checked_at: datetime | None = None,
+    can_open_pr: bool | None = None,
+    branches: list[dict] | None = None,
 ) -> dict:
     """Store what a watcher read of this repository's target, and when it read it.
 
@@ -228,6 +275,11 @@ def record_target_report(
     and the stored state and time stay as they were. The person's GitHub login stays on the
     watcher's machine and is never stored or passed here. A repository without a stored
     target cannot be reported and is refused rather than silently creating a setting.
+
+    `can_open_pr` is true, false, or None when the watcher could not tell; an omitted
+    report (an older watcher) stores None rather than keeping an older answer. `branches`
+    is stored when sent; omitted keeps the last branch list, because branch counting has
+    its own slower refresh. A report from an older watcher sends neither and is accepted.
     """
     normalized_repo = _key(repo)
     row = row_for(db, project_id, normalized_repo)
@@ -248,6 +300,9 @@ def record_target_report(
     at = _aware(checked_at or utcnow()).astimezone(timezone.utc)
     row.target_state = TARGET_READABLE if readable else TARGET_UNREADABLE
     row.target_checked_at = at
+    row.target_can_open_pr = _can_open_pr(can_open_pr)
+    if branches is not None:
+        row.branches = _branches(branches)
     db.flush()
     return view(normalized_repo, row)
 
