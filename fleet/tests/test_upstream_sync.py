@@ -1151,3 +1151,468 @@ def test_a_readable_report_sends_the_pr_answer_and_branch_counts_without_the_log
     }
     blob = json.dumps(posted)
     assert secret not in blob and "permissions" not in blob and "archived" not in blob
+
+
+# ---- A clean update (GRPH-3562, P170) --------------------------------------------------------
+
+def _update_repos(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A fork with a bare `origin` and a target repository on `trunk`, sharing one base."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    fork = _init_git(tmp_path / "fork", "main")
+    _commit_file(fork, "base.txt", "base\n", "base")
+    _git(fork, "remote", "add", "origin", str(origin))
+    base = _git(fork, "rev-parse", "HEAD")
+    target = _init_git(tmp_path / "target", "trunk")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _git(target, "reset", "-q", "--hard", base)
+    _commit_file(target, "target-only.txt", "one\n", "target one")
+    _commit_file(fork, "fork-only.txt", "ours\n", "fork work")
+    _git(fork, "push", "-q", "origin", "main")
+    return fork, target, origin
+
+
+class _FakeUpdatePRs:
+    """In-memory GitHub PR side for clean-update tests, reading branch heads from origin."""
+
+    def __init__(self, origin: Path):
+        self.origin = Path(origin)
+        self.prs: list[dict] = []
+        self.proposed: list[dict] = []
+        self.edits: list[dict] = []
+        self.merged: list[dict] = []
+        self.ci: tuple[str, str, str] = ("unknown", "", "")
+
+    def _remote_head(self, branch: str) -> str:
+        done = subprocess.run(
+            ["git", "-C", str(self.origin), "rev-parse", "--verify", "--quiet",
+             f"refs/heads/{branch}^{{commit}}"],
+            capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    def open_prs(self, repo):
+        for row in self.prs:
+            if row.get("state") == "OPEN":
+                head = self._remote_head(str(row.get("headRefName") or ""))
+                if head:
+                    row["headRefOid"] = head
+        return [dict(row) for row in self.prs if row.get("state") == "OPEN"]
+
+    def propose(self, repo, branch, base, **kw):
+        from gbfleet import propose as propose_mod
+
+        url = f"https://github.com/acme/app/pull/{len(self.prs) + 1}"
+        row = {
+            "number": len(self.prs) + 1, "url": url, "headRefName": branch,
+            "headRefOid": str(kw.get("head") or ""), "body": str(kw.get("body") or ""),
+            "isDraft": bool(kw.get("draft", True)), "state": "OPEN",
+        }
+        self.prs.append(row)
+        self.proposed.append({"branch": branch, "base": base, **kw})
+        return propose_mod.Proposed(branch=branch, url=url, ok=True)
+
+    def edit(self, repo, selector, *, body="", title=""):
+        self.edits.append({"selector": selector, "body": body, "title": title})
+        row = next((p for p in self.prs
+                    if p["url"] == selector or p["headRefName"] == selector), None)
+        if row is not None:
+            row["body"] = body
+        return True, ""
+
+    def merge_update(self, repo, selector, *, head="", item_id=""):
+        from gbfleet import propose as propose_mod
+
+        row = next((p for p in self.prs
+                    if p["url"] == selector or p["headRefName"] == selector), None)
+        if row is None or row.get("state") != "OPEN" or (head and row["headRefOid"] != head):
+            return propose_mod.Merged(item=item_id, selector=selector, skipped=True,
+                                      reason="no matching open PR")
+        row["state"] = "MERGED"
+        self.merged.append({"selector": selector, "head": head})
+        return propose_mod.Merged(item=item_id, selector=selector, url=row["url"],
+                                  commit="mergedsha", ok=True, checked=("merged",))
+
+    def ci_rollup(self, repo, branch):
+        return self.ci
+
+    def install(self, monkeypatch):
+        from gbfleet import propose as propose_mod
+
+        monkeypatch.setattr(propose_mod, "open_prs", self.open_prs)
+        monkeypatch.setattr(propose_mod, "propose", self.propose)
+        monkeypatch.setattr(propose_mod, "edit_pr_body", self.edit)
+        monkeypatch.setattr(propose_mod, "merge_update", self.merge_update)
+        monkeypatch.setattr(propose_mod, "ci_rollup", self.ci_rollup)
+        return self
+
+
+def _clean_look(monkeypatch, fork: Path, target: Path) -> upstream_sync.TargetLook:
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+    return upstream_sync.look_at_target(
+        fork, repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main",
+    )
+
+
+def _fork_setting(**overrides) -> dict:
+    row = {
+        "repo": REPO, "method": "fork", "target_repo": TARGET,
+        "target_branch": "trunk", "auto_merge": True, "never_sent_paths": [],
+        "target_state": "readable", "target_checked_at": NOW.isoformat(),
+    }
+    row.update(overrides)
+    return row
+
+
+def test_a_clean_update_merges_one_pr_when_tests_pass(monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod  # noqa: F401
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    assert look.failed is False and look.conflict is False and look.behind == 1
+
+    outcome = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+
+    assert outcome.status == upstream_sync.UPDATE_MERGED
+    assert outcome.merged is True and outcome.tests_passed is True
+    assert outcome.ticket == ()
+    assert len(fake.prs) == 1 and fake.proposed
+    pr = fake.prs[0]
+    assert pr["headRefName"] == upstream_sync.update_branch_name(look.target_commit)
+    assert fake.proposed[0]["draft"] is False
+    assert fake.proposed[0]["base"] == "main"
+    assert "exit 0" in pr["body"] and "passed" in pr["body"]
+    assert fake.merged == [{"selector": pr["url"], "head": outcome.head}]
+    # The update is a real two-parent merge commit carrying the target commit.
+    parents = _git(fork, "rev-list", "--parents", "-n", "1", outcome.head).split()[1:]
+    assert len(parents) == 2
+    assert look.target_commit in parents
+    assert _git(fork, "rev-parse", "refs/gbfleet/integration/main") in parents
+    assert _git(origin, "rev-parse", f"refs/heads/{pr['headRefName']}") == outcome.head
+
+
+def test_the_project_test_command_is_read_from_get_context():
+    class Client:
+        def call(self, tool, **kw):
+            assert tool == "get_context"
+            return {"test_command": "pytest -q"}
+
+    assert upstream_sync.project_test_command(Client()) == "pytest -q"
+    assert upstream_sync.project_test_command(None) == ""
+
+
+def test_the_test_command_runs_on_the_update_commit_not_the_checkout(monkeypatch, tmp_path):
+    import sys
+
+    fork, target, origin = _update_repos(tmp_path)
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+    ok, integration_ref, detail = upstream_sync.fetch_integration(fork, "main")
+    assert ok, detail
+    ok, target_ref, detail = upstream_sync.fetch_target(fork, TARGET, "trunk")
+    assert ok, detail
+    resolved = upstream_sync.resolve_squash_conflicts(fork, target_ref, integration_ref, {})
+    assert resolved.clean and resolved.tree
+    head = upstream_sync.commit_merge(
+        fork, resolved.tree, integration_ref, target_ref, "merge")
+    assert head
+    marker = tmp_path / "ran.txt"
+    script = tmp_path / "record.py"
+    script.write_text(
+        "import pathlib, subprocess, sys\n"
+        "sha = subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip()\n"
+        "pathlib.Path(sys.argv[1]).write_text(sha)\n",
+        encoding="utf-8",
+    )
+    command = f'"{sys.executable}" "{script}" "{marker}"'
+    result = upstream_sync.run_update_tests(fork, head, command)
+    assert result["ran"] is True and result["passed"] is True
+    assert marker.read_text().strip() == head
+    # The checkout's own branch is untouched and no temporary worktree is left behind.
+    assert _git(fork, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+    assert _git(fork, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+def test_a_clean_update_with_no_ci_and_no_test_command_waits_for_a_person(
+        monkeypatch, tmp_path):
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    fake.ci = ("unknown", "", "")
+    look = _clean_look(monkeypatch, fork, target)
+
+    outcome = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="", log=lambda _line: None,
+    )
+
+    assert outcome.status == upstream_sync.UPDATE_WAITING_PERSON
+    assert outcome.waiting_for_person is True
+    assert outcome.tests_passed is None and outcome.merged is False
+    assert fake.merged == []
+    assert len(fake.prs) == 1
+    assert "no CI and no test command; waiting for a person" in fake.prs[0]["body"]
+
+
+def test_a_clean_update_test_command_failure_does_not_merge(monkeypatch, tmp_path):
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+
+    outcome = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 1", log=lambda _line: None,
+    )
+
+    assert outcome.status == upstream_sync.UPDATE_TESTS_FAILED
+    assert outcome.tests_passed is False and outcome.merged is False
+    assert fake.merged == []
+    assert len(fake.prs) == 1
+    assert "exit 1" in fake.prs[0]["body"] and "failed" in fake.prs[0]["body"]
+
+
+def test_a_restarted_watcher_continues_with_the_open_update_pr(monkeypatch, tmp_path):
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    setting = _fork_setting(auto_merge=False)
+
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=setting,
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=setting,
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+
+    assert first.tests_passed is True and first.waiting_for_person is True
+    assert second.status == upstream_sync.UPDATE_WAITING_PERSON
+    assert len(fake.prs) == 1 and len(fake.proposed) == 1
+    assert second.branch == first.branch == fake.prs[0]["headRefName"]
+    assert second.head == first.head
+    assert len(fake.edits) == 2
+
+
+def test_a_clean_update_pr_takes_a_new_target_commit_and_does_not_merge_on_the_old_result(
+        monkeypatch, tmp_path):
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    fake.ci = ("pending", "", "")
+    look = _clean_look(monkeypatch, fork, target)
+    setting = _fork_setting()
+
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=setting,
+        look=look, test_command=None, log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_TESTS
+    head1 = first.head
+    assert len(fake.prs) == 1 and first.merged is False
+
+    _commit_file(target, "target-only.txt", "three\n", "target three")
+    look2 = _clean_look(monkeypatch, fork, target)
+    assert look2.target_commit != look.target_commit
+    # CI still reports the earlier head green: not this head's test result.
+    fake.ci = ("green", head1, "")
+
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=setting,
+        look=look2, test_command=None, log=lambda _line: None,
+    )
+
+    assert second.status == upstream_sync.UPDATE_WAITING_TESTS
+    assert second.merged is False and second.tests_passed is None
+    assert second.head != head1
+    assert second.branch == first.branch
+    assert len(fake.prs) == 1 and len(fake.proposed) == 1
+    assert fake.merged == []
+    assert _git(origin, "rev-parse", f"refs/heads/{second.branch}") == second.head
+    parents = _git(fork, "rev-list", "--parents", "-n", "1", second.head).split()[1:]
+    assert set(parents) == {head1, look2.target_commit}
+    assert "waiting for repository CI on the new head" in fake.prs[0]["body"]
+
+    fake.ci = ("green", second.head, "")
+    third = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=setting,
+        look=look2, test_command=None, log=lambda _line: None,
+    )
+    assert third.status == upstream_sync.UPDATE_MERGED and third.merged is True
+    assert len(fake.prs) == 1 and len(fake.proposed) == 1
+
+
+def test_a_squash_conflict_we_sent_is_kept_and_opens_a_clean_update(monkeypatch, tmp_path):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    fork = _init_git(tmp_path / "fork", "main")
+    _commit_file(fork, "kept.txt", "base\n", "base")
+    _git(fork, "remote", "add", "origin", str(origin))
+    base = _git(fork, "rev-parse", "HEAD")
+    target = _init_git(tmp_path / "target", "trunk")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _git(target, "reset", "-q", "--hard", base)
+    _commit_file(target, "kept.txt", "sent\n", "target sent")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _commit_file(fork, "kept.txt", "sent plus ours\n", "ours later")
+    _git(fork, "push", "-q", "origin", "main")
+    sent_blob = _git(target, "rev-parse", "trunk:kept.txt")
+
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    assert look.conflict is True and look.conflict_files == ("kept.txt",)
+    outcome = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, sent={"kept.txt": sent_blob}, test_command="exit 0",
+        log=lambda _line: None,
+    )
+    assert outcome.status == upstream_sync.UPDATE_MERGED
+    assert outcome.ticket == ()
+    assert len(fake.prs) == 1
+    ours = _git(fork, "rev-parse", "main:kept.txt")
+    assert _git(fork, "rev-parse", f"{outcome.head}:kept.txt") == ours
+
+
+def test_a_conflict_the_owner_changed_needs_a_maintenance_ticket(monkeypatch, tmp_path):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    fork = _init_git(tmp_path / "fork", "main")
+    _commit_file(fork, "owner.txt", "base\n", "base")
+    _git(fork, "remote", "add", "origin", str(origin))
+    base = _git(fork, "rev-parse", "HEAD")
+    target = _init_git(tmp_path / "target", "trunk")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _git(target, "reset", "-q", "--hard", base)
+    _commit_file(target, "owner.txt", "owner changed\n", "owner change")
+    _git(target, "fetch", "-q", str(fork), "main:main")
+    _commit_file(fork, "owner.txt", "ours changed\n", "our change")
+    _git(fork, "push", "-q", "origin", "main")
+
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    outcome = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, sent={"owner.txt": _git(target, "rev-parse", "HEAD~1:owner.txt")},
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert outcome.status == upstream_sync.UPDATE_NEEDS_WORK
+    assert outcome.ticket == ("owner.txt",)
+    assert fake.prs == []
+
+
+def test_merge_update_merges_only_the_tested_head_with_a_merge_commit(monkeypatch):
+    from gbfleet import propose as propose_mod
+
+    good = "a" * 40
+    state = {"pr": {"url": "https://github.com/acme/app/pull/9", "state": "OPEN",
+                    "headRefOid": good, "isDraft": False}}
+    calls: list[list[str]] = []
+
+    def fake_gh(repo, *args, timeout=60.0):
+        calls.append(list(args))
+        if args[:2] == ("pr", "merge"):
+            state["pr"] = {**state["pr"], "state": "MERGED",
+                           "mergeCommit": {"oid": "m" * 40}}
+            return subprocess.CompletedProcess(["gh", *args], 0, "", "")
+        raise AssertionError(f"unexpected gh: {args}")
+
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "view",
+                        lambda repo, selector: (dict(state["pr"]), ""))
+    monkeypatch.setattr(propose_mod, "_gh", fake_gh)
+    got = propose_mod.merge_update("/repo", state["pr"]["url"], head=good)
+    assert got.ok and got.commit == "m" * 40
+    merge_args = next(c for c in calls if c[:2] == ["pr", "merge"])
+    assert "--merge" in merge_args and "--match-head-commit" in merge_args
+    assert good in merge_args and "--squash" not in merge_args
+
+    state["pr"] = {"url": state["pr"]["url"], "state": "OPEN",
+                   "headRefOid": "b" * 40, "isDraft": False}
+    calls.clear()
+    moved = propose_mod.merge_update("/repo", state["pr"]["url"], head=good)
+    assert not moved.ok and "not the tested commit" in moved.reason
+    assert calls == []
+
+
+def test_merge_update_names_the_merge_commit_setting_when_github_forbids_it(monkeypatch):
+    from gbfleet import propose as propose_mod
+
+    head = "a" * 40
+    state = {"pr": {"url": "https://github.com/acme/app/pull/9", "state": "OPEN",
+                    "headRefOid": head, "isDraft": False}}
+
+    def fake_gh(repo, *args, timeout=60.0):
+        return subprocess.CompletedProcess(
+            ["gh", *args], 1, "",
+            "GraphQL: Merge commits are not allowed on this repository",
+        )
+
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "view",
+                        lambda repo, selector: (dict(state["pr"]), ""))
+    monkeypatch.setattr(propose_mod, "_gh", fake_gh)
+    got = propose_mod.merge_update("/repo", state["pr"]["url"], head=head)
+    assert not got.ok and got.skipped
+    assert "Allow merge commits" in got.reason
+
+
+def test_propose_opens_an_update_pr_ready_not_draft(monkeypatch):
+    from gbfleet import propose as propose_mod
+
+    calls: list[list[str]] = []
+
+    def fake_gh(repo, *args, timeout=60.0):
+        calls.append(list(args))
+        if args[:2] == ("pr", "create"):
+            return subprocess.CompletedProcess(
+                ["gh", *args], 0, "https://github.com/acme/app/pull/10\n", "")
+        raise AssertionError(f"unexpected gh: {args}")
+
+    monkeypatch.setattr(propose_mod, "origin_refusal", lambda repo: None)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "_existing", lambda repo, branch: ("", ""))
+    monkeypatch.setattr(propose_mod, "_existing_any", lambda *a, **k: ({}, ""))
+    monkeypatch.setattr(propose_mod, "_listed_checked", lambda *a, **k: ([], ""))
+    monkeypatch.setattr(propose_mod, "_gh", fake_gh)
+    got = propose_mod.propose(
+        "/repo", "gbfleet/target-update-abc", "main", title="t", body="b",
+        head="a" * 40, draft=False,
+    )
+    assert got.ok
+    assert calls == [["pr", "create", "--head", "gbfleet/target-update-abc",
+                      "--base", "main", "--title", "t", "--body", "b"]]
+
+
+def test_noticing_runs_a_clean_update_for_a_new_target_commit(monkeypatch, tmp_path):
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+    setting = _fork_setting(test_command="exit 0")
+
+    class Client:
+        project_id = "core"
+
+        def get_contributions(self, project, *, repo=None):
+            return {"contributions": [setting]}
+
+        def post_target_report(self, **kw):
+            return setting
+
+        def post_look_report(self, **kw):
+            return setting
+
+        def call(self, tool, **kw):
+            assert tool == "get_context"
+            return {"gitops": {"base_branch": {"value": "main", "source": "project"}},
+                    "test_command": "exit 0"}
+
+    looks = upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None,
+    )
+    assert len(looks) == 1 and looks[0].failed is False
+    assert len(fake.prs) == 1 and fake.merged

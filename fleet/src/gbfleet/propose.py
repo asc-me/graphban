@@ -1370,8 +1370,11 @@ def _opened(repo: Path, branch: str, url: str,
 
 def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             head: str = "", items: tuple[str, ...] | list[str] = (),
-            tasks: tuple[dict, ...] | list[dict] = ()) -> Proposed:
-    """Open a draft PR for `branch` against `base`, or say why not.
+            tasks: tuple[dict, ...] | list[dict] = (), draft: bool = True) -> Proposed:
+    """Open a PR for `branch` against `base`, or say why not.
+
+    Draft by default. A contribution update PR (GRPH-3562) is opened ready for its
+    tests and merge, with `draft=False`.
 
     Never raises and never fails a wave. The work is committed and pushed by the time this
     runs; a PR that could not be opened is a thing for a person to finish, not a reason to
@@ -1479,8 +1482,12 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                         branch=branch, url=str(pr["url"]), skipped=True,
                         reason=f"head already merged as PR #{pr.get('number')} "
                                f"({pr.get('headRefName')}); not opening a second")
-        done = _gh(repo, "pr", "create", "--draft", "--head", branch,
-                   "--base", base.split("/", 1)[-1], "--title", title, "--body", body)
+        create_args = ["pr", "create"]
+        if draft:
+            create_args.append("--draft")
+        create_args += ["--head", branch,
+                        "--base", base.split("/", 1)[-1], "--title", title, "--body", body]
+        done = _gh(repo, *create_args)
     except (OSError, subprocess.SubprocessError) as exc:
         return Proposed(branch=branch, reason=f"gh could not run: {exc}")
     if done.returncode != 0:
@@ -1489,12 +1496,16 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             # `gh pr create --draft` would have sent (GRPH-1752). `-F` so draft is a
             # boolean, not the string "true".
             try:
-                rest = _gh(repo, "api", "-X", "POST", "repos/{owner}/{repo}/pulls",
-                           "-f", f"title={title}",
-                           "-f", f"head={branch}",
-                           "-f", f"base={base.split('/', 1)[-1]}",
-                           "-f", f"body={body}",
-                           "-F", "draft=true")
+                rest_args = [
+                    "api", "-X", "POST", "repos/{owner}/{repo}/pulls",
+                    "-f", f"title={title}",
+                    "-f", f"head={branch}",
+                    "-f", f"base={base.split('/', 1)[-1]}",
+                    "-f", f"body={body}",
+                ]
+                if draft:
+                    rest_args += ["-F", "draft=true"]
+                rest = _gh(repo, *rest_args)
             except (OSError, subprocess.SubprocessError) as exc:
                 return Proposed(branch=branch, reason=f"gh could not run: {exc}")
             if rest.returncode == 0:
@@ -1531,6 +1542,122 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
         # GRPH-1396: this attempt replaces older drafts of the same item.
         return _opened(repo, branch, url, items, merged_before, tasks)
     return Proposed(branch=branch, reason="gh reported success without a URL")
+
+
+def edit_pr_body(repo: Path, selector: str, *, body: str = "",
+                 title: str = "") -> tuple[bool, str]:
+    """Rewrite a PR's body (and optionally title), and say whether GitHub took it.
+
+    A contribution update PR records its target commit and test result in its body
+    (GRPH-3562): the watcher rewrites that body when the target moves or a test run ends.
+    """
+    args = ["pr", "edit", selector]
+    if title:
+        args += ["--title", title]
+    if body:
+        args += ["--body", body]
+    if len(args) == 3:
+        return True, ""
+    try:
+        done = _gh(repo, *args)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"gh could not run: {exc}"
+    if done.returncode == 0:
+        return True, ""
+    tail = (done.stderr or done.stdout or "").strip().splitlines()
+    return False, f"gh pr edit failed: {tail[-1][:200] if tail else done.returncode}"
+
+
+def merge_update(repo: Path, selector: str, *, head: str = "",
+                 item_id: str = "target update") -> Merged:
+    """Merge one contribution update PR with a real merge commit (GRPH-3562, GRPH-3564).
+
+    Only the exact tested `head` is merged: a PR that moved since the test result is left
+    open for the next watcher pass to add and test the new commits. The PR is marked ready
+    when it is a draft. GitHub refusing merge commits names the setting to change instead
+    of retrying the same merge forever.
+    """
+    checked: list[str] = []
+    if on_gitlab(repo):
+        return Merged(item=item_id, selector=selector, skipped=True,
+                      checked=tuple(checked),
+                      reason="contribution update PRs are GitHub-only in this version")
+    if not find():
+        return Merged(item=item_id, selector=selector, skipped=True,
+                      reason=f"gh is not installed, so nothing merged {item_id}. {INSTALL}")
+    if not selector:
+        return Merged(item=item_id, selector=selector, skipped=True,
+                      reason="the update PR names no PR and no branch")
+    pr, err = view(repo, selector)
+    if pr is None:
+        return Merged(item=item_id, selector=selector, skipped=True, reason=err)
+    url = str(pr.get("url") or "")
+    state = str(pr.get("state") or "").upper()
+    if state == "MERGED":
+        commit = _merge_commit(pr)
+        return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
+                      checked=("state=MERGED",),
+                      reason="" if commit else "merged, but gh reported no merge commit")
+    if state != "OPEN":
+        return Merged(item=item_id, selector=selector, url=url, skipped=True,
+                      checked=tuple(checked),
+                      reason=f"PR is {state or 'in an unknown state'}, not open")
+    checked.append("open")
+    pr_head = str(pr.get("headRefOid") or "")
+    if head and pr_head and not same_commit(pr_head, head):
+        return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                      reason=f"PR head {pr_head[:12]} is not the tested commit "
+                             f"{head[:12]}; not merged on an earlier test result")
+    if pr.get("isDraft"):
+        try:
+            ready = _gh(repo, "pr", "ready", selector)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return Merged(item=item_id, selector=selector, url=url,
+                          checked=tuple(checked), reason=f"gh could not run: {exc}")
+        if ready.returncode != 0:
+            tail = (ready.stderr or ready.stdout or "").strip().splitlines()
+            return Merged(item=item_id, selector=selector, url=url, skipped=True,
+                          checked=tuple(checked),
+                          reason=f"gh pr ready failed: {tail[-1][:200] if tail else ready.returncode}")
+        checked.append("marked-ready")
+        pr, err = view(repo, selector)
+        if pr is None:
+            return Merged(item=item_id, selector=selector, url=url, skipped=True,
+                          checked=tuple(checked), reason=err)
+        pr_head = str(pr.get("headRefOid") or "")
+        if head and pr_head and not same_commit(pr_head, head):
+            return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                          reason=f"PR head {pr_head[:12]} moved to a commit that was not "
+                                 f"tested ({head[:12]}); not merged")
+    pin = ["--match-head-commit", head] if head else []
+    try:
+        done = _gh(repo, "pr", "merge", selector, f"--{UPDATE_MERGE_METHOD}", *pin,
+                   timeout=120.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                      reason=f"gh could not run: {exc}")
+    if done.returncode != 0:
+        again, _ = view(repo, selector)
+        if again is not None and str(again.get("state") or "").upper() == "MERGED":
+            commit = _merge_commit(again)
+            return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
+                          checked=tuple(checked) + ("merged",),
+                          reason="" if commit else "merged, but gh reported no merge commit")
+        if merge_commits_forbidden(_gh_text(done)):
+            return _merge_commits_forbidden(item_id, selector, url, checked)
+        tail = (done.stderr or done.stdout or "").strip().splitlines()
+        return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                      reason=f"gh pr merge failed: {tail[-1][:200] if tail else done.returncode}")
+    after, err = view(repo, selector)
+    if after is not None and str(after.get("state") or "").upper() == "MERGED":
+        commit = _merge_commit(after)
+        return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
+                      checked=tuple(checked) + ("merged",),
+                      reason="" if commit else "merged, but gh reported no merge commit")
+    return Merged(item=item_id, selector=selector, url=url, pending=True,
+                  checked=tuple(checked) + ("merge-requested",),
+                  reason="merge requested; waiting for GitHub to report it merged"
+                         + (f" ({err})" if err else ""))
 
 
 def subject(repo: Path, branch: str, base: str) -> str:
