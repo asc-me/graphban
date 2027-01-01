@@ -182,6 +182,22 @@ function securitySay(s: SpecEvidenceSecurity | undefined): { tone: Tone; say: st
   return { tone: "warn", say: "Needed, and not done yet", clears: "an independent reviewer has reviewed this version.", why: matched };
 }
 
+/** What clears the open checks of the Rules section, naming only the kinds that are open.
+ *  Only a failing `rule` check clears by being set to enforce; every other failing check
+ *  clears when the check itself passes. */
+function rulesClears(rules: SpecRuleCheck[]): string {
+  const parts: string[] = [];
+  const failingRule = rules.some((r) => r.status === "failing" && r.check?.startsWith("rule "));
+  const failingOther = rules.some((r) => r.status === "failing" && !r.check?.startsWith("rule "));
+  const stale = rules.some((r) => r.status === "stale");
+  const unchecked = rules.some((r) => r.status === "unchecked");
+  if (failingRule) parts.push("every failing rule check is set to enforce");
+  if (failingOther) parts.push("every other failing check passes");
+  if (stale) parts.push("every scan is up to date");
+  if (unchecked) parts.push("every rule that needs a check has a check, or is left as a statement");
+  return parts.join(", ");
+}
+
 function RuleRow({ r }: { r: SpecRuleCheck }) {
   const tone: Tone = r.status === "passing" ? "ok" : r.status === "failing" ? "bad" : "unknown";
   const word = { passing: "Passing", failing: "Failing", stale: "Out of date", unchecked: "No check" }[r.status];
@@ -437,7 +453,10 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
           <>
             <State tone={ev.rules.counts.failing ? "bad" : ev.rules.counts.stale || ev.rules.counts.unchecked ? "unknown" : "ok"} testid="rules-state"
               say={ev.rules.counts.passing === ev.rules.counts.rules ? `All ${ev.rules.counts.rules} rules pass` : `${ev.rules.counts.passing} of ${ev.rules.counts.rules} rules pass`} />
-            {(ev.rules.counts.failing || ev.rules.counts.stale || ev.rules.counts.unchecked) ? <Clears text="every failing rule is set to enforce, every scan is up to date, and every rule that needs a check has one." /> : null}
+            {(() => {
+              const clears = rulesClears(ev.rules.rules);
+              return clears ? <Clears text={clears} /> : null;
+            })()}
             <ul className="space-y-1.5 text-small" data-testid="rules-list">{ev.rules.rules.map((r, i) => <RuleRow key={i} r={r} />)}</ul>
           </>
         )}
