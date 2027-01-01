@@ -24,7 +24,12 @@ const PRD = {
   project_id: PROJECT.id,
   created_at: "2026-11-01",
   updated_at: "2026-12-01",
-  body: "## Problem\n\nPeople cannot send feedback.\n\n## S1\n\nBuild the form.",
+  // Twelve sections of short lines, so the source and the preview are long enough to scroll
+  // (GRPH-3685). Each line of the source is its own row: none wraps at the widths tested.
+  body: [
+    "## Problem\n\nPeople cannot send feedback.\n\n## S1\n\nBuild the form.",
+    ...Array.from({ length: 12 }, (_, i) => `## Section ${i + 1}\n\n${Array.from({ length: 25 }, (_, j) => `Line ${j + 1} of section ${i + 1}.`).join("\n")}`),
+  ].join("\n\n"),
 };
 const USER = {
   id: "u1", name: "Pat Example", handle: "pat", email: "pat@example.test",

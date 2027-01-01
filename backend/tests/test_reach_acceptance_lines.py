@@ -39,3 +39,19 @@ def test_non_acceptance_heading_with_credential_wording_still_fires():
 def test_heading_after_acceptance_with_credential_wording_fires():
     text = f"## Acceptance\n- Works.\n\n## {FRAMING}\n"
     assert reach_svc.signals(text)
+
+
+QUOTED = 'It was refused because an acceptance line read "Sabotage: revoke the key and ③ leaves ✓", which matched.'
+
+
+def test_quoted_sabotage_line_in_framing_does_not_fire():
+    assert reach_svc.signals(QUOTED) == []
+
+
+def test_quoted_sabotage_does_not_hide_real_framing_on_same_line():
+    text = 'Line read "Sabotage: revoke the key" so now rotate the production key today.'
+    assert reach_svc.signals(text)
+
+
+def test_unquoted_framing_still_fires_after_quoted_scrub():
+    assert reach_svc.signals(f"{QUOTED}\n{FRAMING}\n")
