@@ -4,16 +4,16 @@ Adds `repo_contributions`: one row per project repository with its method
 (own/fork/follow/shared), target repository and branch, whether clean updates merge by
 themselves, and paths never sent. No row reads as `own`. Reversible.
 
-Revision ID: 0369
-Revises: 0368
+Revision ID: 0370
+Revises: 0369
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0369"
-down_revision: Union[str, None] = "0368"
+revision: str = "0370"
+down_revision: Union[str, None] = "0369"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

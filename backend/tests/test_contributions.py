@@ -101,20 +101,23 @@ def test_fork_accepts_a_target_github_does_not_list_as_parent(db):
     assert contrib.read(db, "core", REPO)["target_repo"] == "github.com/someone/entirely-other"
 
 
+@pytest.mark.parametrize("method", ["fork", "follow"])
 @pytest.mark.parametrize("repo_raw,target_raw", [
+    (REPO, "github.com/acme/app.git"),
+    ("github.com/acme/app.git", REPO),
     ("https://github.com/Acme/App.git", "git@github.com:acme/app"),
     # `.GIT` is the same repository. A case-sensitive suffix strip, done before
     # lowercasing, leaves it as `github.com/acme/app.git` and the self-target passes.
     ("https://github.com/Acme/App.GIT", "git@github.com:acme/app"),
     ("https://github.com/Acme/App.git", "git@github.com:Acme/App.GIT"),
 ])
-def test_fork_refuses_a_target_that_is_the_repository_itself(db, repo_raw, target_raw):
+def test_fork_refuses_a_target_that_is_the_repository_itself(db, repo_raw, target_raw, method):
     with pytest.raises(Validation) as exc:
         contrib.set_contribution(
-            db, "core", repo_raw, method="fork", target_repo=target_raw,
+            db, "core", repo_raw, method=method, target_repo=target_raw,
         )
     assert "itself" in str(exc.value)
-    assert contrib.read(db, "core", REPO)["method"] == "own"
+    assert contrib.read(db, "core", repo_raw)["method"] == "own"
 
 
 def test_normalized_key_is_used_once(db):

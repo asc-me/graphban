@@ -136,7 +136,12 @@ def set_contribution(
             raise Validation(
                 f"method {cleaned_method!r} needs a target repository"
             )
-        if normalized_target == normalized_repo:
+        # A bare name ending in .git can be a stored key or a remote. Compare
+        # the original inputs under both readings so we only strip one suffix.
+        if (
+            normalized_target == normalized_repo
+            or normalize_repo_url(target_repo) == normalize_repo_url(repo)
+        ):
             raise Validation(
                 f"method {cleaned_method!r} refuses a target that is the repository itself: "
                 f"{normalized_repo}"
