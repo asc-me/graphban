@@ -80,7 +80,8 @@ function useMovedTickets(
     },
     [],
   );
-  React.useEffect(() => {
+  // Flush the move before paint so Stations can position the new pill at its old centre.
+  React.useLayoutEffect(() => {
     if (settle.current !== null) {
       window.clearTimeout(settle.current);
       settle.current = null;

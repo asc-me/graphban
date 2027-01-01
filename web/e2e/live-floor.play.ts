@@ -941,6 +941,7 @@ async function armCore104(page: Page) {
   await page.addInitScript(() => {
     const gate = {
       go: false,
+      stage: null as string | null,
       armed: false,
       opened: false,
       waiters: [] as (() => void)[],
@@ -960,6 +961,7 @@ async function armCore104(page: Page) {
               gate.waiters.push(resolve);
             });
           }
+          if (gate.stage) gate.opened = false;
           const body = await response.clone().json() as {
             rooms?: {
               project_id: string;
@@ -972,7 +974,7 @@ async function armCore104(page: Page) {
             for (const user of room.board?.users ?? []) {
               for (const agent of user.agents ?? []) {
                 for (const holding of agent.holdings ?? []) {
-                  if (holding.id === "CORE-104") holding.stage = gate.go ? "build" : "review";
+                  if (holding.id === "CORE-104") holding.stage = gate.stage ?? (gate.go ? "build" : "review");
                 }
               }
             }
@@ -1026,6 +1028,46 @@ async function releaseCore104(page: Page) {
     gate.opened = true;
     for (const resume of gate.waiters) resume();
     gate.waiters.length = 0;
+  });
+}
+
+for (const width of [1568, 800]) {
+  test(`CORE-104 never flashes at its destination before departure at ${width}px (GRPH-3520)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await armCore104(page);
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`);
+    const selector = '[data-testid="room-ticket"][data-ticket="CORE-104"]';
+    await page.locator(selector).waitFor();
+    const trips = [];
+    for (let i = 0; i < 5; i++) {
+      const to = i % 2 === 0 ? "build" : "merge";
+      const frames = await page.evaluate(async ({ selector, to }) => {
+        const gate = (window as unknown as {
+          __core104: { armed: boolean; opened: boolean; stage: string; waiters: (() => void)[] };
+        }).__core104;
+        gate.armed = true;
+        gate.opened = true;
+        gate.stage = to;
+        const samples = [];
+        // Start before releasing the poll. Waiting for the animation first would miss
+        // a frame in the new station before the browser applies the first transform.
+        for (const resume of gate.waiters.splice(0)) resume();
+        const deadline = performance.now() + 15_000;
+        while (performance.now() < deadline) {
+          await new Promise(requestAnimationFrame);
+          const pill = document.querySelector<HTMLElement>(selector)!;
+          if (pill.closest('[data-testid="station"]')?.getAttribute("data-stage") !== to) continue;
+          const r = pill.getBoundingClientRect();
+          samples.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+          if (pill.getAnimations().some((a) => a.playState === "finished")) return samples;
+        }
+        throw new Error(`CORE-104 did not finish travelling to ${to}`);
+      }, { selector, to });
+      const destination = frames.at(-1)!;
+      const first = frames[0]!;
+      trips.push({ to, frames: frames.length, startGap: Math.hypot(first.x - destination.x, first.y - destination.y) });
+    }
+    expect(trips.filter(({ startGap }) => startGap <= 4), JSON.stringify(trips)).toEqual([]);
   });
 }
 

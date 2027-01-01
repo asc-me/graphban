@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import { cn } from "@/lib/cn";
@@ -159,7 +159,7 @@ export function Stations({
   // centre and follows the route to its own place. Each trip starts once: a later render
   // (a click, a poll that repeats the same move) must not cancel it and play it again.
   // Reduced motion (or a stale room) skips it.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (reduced) {
       stopFlights();
       if (travelKey) flownKey.current = travelKey;
