@@ -32,6 +32,21 @@ vi.mock("@/lib/api", () => ({
 }));
 vi.mock("@/lib/publicApi", () => ({ publicApi: { uploadAttachment: vi.fn() } }));
 
+// useRefreshPrd today only calls useQueryClient (useContext, no hook slot). A later
+// useCallback/useMemo inside it would make a conditional call throw on load, so the
+// mock gives the hook a real slot and the loading-then-loaded tests catch that.
+vi.mock("@/features/prds/PrdEditorView", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/features/prds/PrdEditorView")>();
+  const React = await import("react");
+  return {
+    ...actual,
+    useRefreshPrd: (id: string, projectId: string) => {
+      React.useMemo(() => projectId, [projectId]);
+      return actual.useRefreshPrd(id, projectId);
+    },
+  };
+});
+
 const { PrdView } = await import("@/features/prds/PrdView");
 
 const clients: QueryClient[] = [];

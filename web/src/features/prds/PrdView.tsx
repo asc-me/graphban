@@ -42,6 +42,7 @@ function ExistingPrd({ id }: { id: string }) {
   // GRPH-3008: the last save's reply named citations it broke. The save is stored either way.
   const [broken, setBroken] = React.useState<BrokenCitation[]>([]);
   const [loadedId, setLoadedId] = React.useState("");
+  const refresh = useRefreshPrd(id, prd?.project_id ?? activeId);
 
   // Load the draft when the PRD arrives / changes id.
   React.useEffect(() => {
@@ -74,8 +75,6 @@ function ExistingPrd({ id }: { id: string }) {
     if (next === "read") p.delete("tab");
     setParams(p, { replace: true });
   };
-
-  const refresh = useRefreshPrd(id, activeId);
 
   async function save() {
     setSaving(true);
