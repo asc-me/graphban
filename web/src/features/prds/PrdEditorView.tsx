@@ -266,7 +266,7 @@ export function PrdEditorView() {
       <NoModelBanner className="mx-5 mt-2 flex-none" />
 
       {/* Body: editor | right pane. A diagram fence can open as its own text beside a preview. */}
-      <DiagramTextSlot body={body} onBody={setBody} readOnly={closed} diagramLocked={diagramLocked}>
+      <DiagramTextSlot body={body} onBody={setBody} readOnly={closed} diagramLocked={diagramLocked} projectId={prd.project_id}>
       <div className="grid min-h-0 flex-1 grid-cols-2">
         <div className="flex min-h-0 flex-col">
         {diagramLocked && <DiagramBaselineRefusal prdId={id} />}

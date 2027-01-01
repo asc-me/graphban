@@ -749,6 +749,24 @@ export function usePutLinkContract(projectId: string, linkId: string) {
   });
 }
 
+/** The Stack ids a diagram box can be linked to (GRPH-3460). Idle without a project. */
+export function useSpecStackIds(projectId?: string) {
+  return useQuery({
+    queryKey: ["spec-stack-ids", projectId ?? ""] as const,
+    queryFn: () => api.specStackIds(projectId!),
+    enabled: !!projectId,
+  });
+}
+
+/** Does the live design match the Stack map (GRPH-3460). */
+export function useSpecMatch(projectId?: string) {
+  return useQuery({
+    queryKey: ["spec-match", projectId ?? ""] as const,
+    queryFn: () => api.specMatch(projectId!),
+    enabled: !!projectId,
+  });
+}
+
 /** The Specs list (GRPH-1318). One read; the page filters it. A missing preamble is null, not an error. */
 export function useSpecLibrary(projectId?: string) {
   return useQuery({
