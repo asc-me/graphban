@@ -16,7 +16,7 @@ export function EffortCurve({ cells, floor }: { cells: HarnessCell[]; floor: num
   const rows = useMemo(() => {
     const agg = new Map<string, { vendor: string; model: string; bands: Map<string, { finished: number; signed_off: number }> }>();
     for (const cell of leafCells(cells)) {
-      if (cell.kind === "family") continue;
+      if (cell.kind === "family" || cell.key.capability === "E1") continue;
       if (!BANDS.includes(cell.key.size_band as (typeof BANDS)[number])) continue;
       // One chart per vendor group and model: `grok:grok-4.7` is drawn as `xai:grok-4.7`.
       const g = groupOf(cell);
