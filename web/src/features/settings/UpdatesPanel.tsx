@@ -157,25 +157,42 @@ type CallGroup = { heading: string | null; calls: string[] };
 type SinceBlock = { before: string; groups: CallGroup[]; after: string; grouped: boolean };
 
 const HEADING_RE = /^\*\*(.+?)\*\*(?:\s+\(.*\))?\s*$/;
+/** The headings the release script writes (`grouped_lines`): each PRD, then these four. */
+const KNOWN_HEADING_RE = /^(PRD\b|(Fixes|Performance|Other changes|Security)$)/;
 
 /**
- * The "Since" block: its `- ` lines, in the groups the notes put them under. A bold line is a
- * group heading when a change line follows it, so a trailing "**Verify**" still ends the block
- * and a heading the page does not know is kept as plain text. Null without a Since list.
+ * The "Since" block: its `- ` lines, in the groups the notes put them under. Null without a
+ * Since list.
+ *
+ * The line after "**Since ...**" tells the format. The plain list (every note before GRPH-3490)
+ * starts with a `- ` line: the block is that list and ends at the first other line, so a bold
+ * section written after it ("**Known gaps**" and its bullets in 2026.12.90) stays markdown.
+ * Grouped notes start with a bold heading: there a bold line is a group heading when a change
+ * line follows it, so a trailing "**Verify**" still ends the block and a heading the page does
+ * not know is kept as plain text. The script writes the groups with no blank line between them;
+ * after a blank line only a heading the script writes carries the list on, so a section added
+ * by hand below the groups is not drawn as changes.
  */
 function parseSince(body: string): SinceBlock | null {
   const lines = body.split("\n");
   const at = lines.findIndex((l) => /^\*\*Since\b.*\*\*\s*$/.test(l.trim()));
   if (at < 0) return null;
+  const skipBlank = (i: number) => {
+    while (i < lines.length && lines[i].trim() === "") i++;
+    return i;
+  };
+  const first = skipBlank(at + 1);
+  const grouped = first < lines.length && !lines[first].startsWith("- ");
   const groups: CallGroup[] = [{ heading: null, calls: [] }];
   let end = at + 1;
   while (end < lines.length) {
     const line = lines[end];
     if (line.trim() === "") { end++; continue; }
     if (line.startsWith("- ")) { groups[groups.length - 1].calls.push(line); end++; continue; }
-    if (HEADING_RE.test(line.trim())) {
-      let n = end + 1;
-      while (n < lines.length && lines[n].trim() === "") n++;
+    const m = grouped ? HEADING_RE.exec(line.trim()) : null;
+    const afterBlank = end > first && lines[end - 1].trim() === "";
+    if (m && !(afterBlank && !KNOWN_HEADING_RE.test(m[1]))) {
+      const n = skipBlank(end + 1);
       if (n < lines.length && lines[n].startsWith("- ")) {
         groups.push({ heading: line.trim().replace(/\*\*/g, ""), calls: [] });
         end = n;
@@ -190,7 +207,7 @@ function parseSince(body: string): SinceBlock | null {
     before: lines.slice(0, at + 1).join("\n"),
     groups: kept,
     after: lines.slice(end).join("\n"),
-    grouped: kept.some((g) => g.heading),
+    grouped,
   };
 }
 

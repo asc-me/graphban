@@ -1082,6 +1082,64 @@ describe("Updates panel layout pass (design audit)", () => {
     expect(screen.getByTestId("changes-pill")).toHaveTextContent("3 changes");
   });
 
+  // The published 2026.12.90 body, byte for byte (GitHub releases API). Its plain Since list
+  // is followed by a "**Known gaps**" section with three bullets, written by hand.
+  const REAL_2026_12_90 = readFileSync("src/__tests__/fixtures/release-2026.12.90.md", "utf8");
+  const GAP = "A note dragged on a board saved as an idea is not kept after a reload.";
+
+  it("the real 2026.12.90 notes render as before: 41 rows, no group heading, Known gaps stays a list", async () => {
+    withNotes(REAL_2026_12_90);
+    renderPage();
+    await screen.findByText("This release");
+    const rows = screen.getAllByTestId("release-call");
+    expect(rows).toHaveLength(41);
+    expect(rows[0].getAttribute("data-pr")).toBe("#4183");
+    expect(rows[40].getAttribute("data-pr")).toBe("#4228");
+    expect(screen.queryAllByTestId("release-heading")).toHaveLength(0);
+    expect(screen.queryAllByTestId("release-group")).toHaveLength(0);
+    // Only the tags the plain list ever had: one package release and eight features.
+    expect(Array.from(document.querySelectorAll("li [data-tag]")).map((e) => e.textContent).sort()).toEqual(
+      [...Array(8).fill("feature"), "fleet 0.18.78rc24"],
+    );
+    const gap = screen.getByText(GAP);
+    expect(gap.closest("[data-testid=release-call]")).toBeNull();
+    expect(gap.closest("li")).not.toBeNull();
+    expect(screen.getByText("Known gaps").closest("[data-testid=release-heading]")).toBeNull();
+    expect(screen.getAllByTestId("highlight-pill").map((m) => m.textContent)).toEqual(["fleet 0.18.78rc24", "8 features"]);
+    expect(screen.getByTestId("changes-pill")).toHaveTextContent("44 changes");
+  });
+
+  it("a plain list followed by a bold section keeps a leading bracket in the title, not as a tag", async () => {
+    withNotes([
+      "**Since 2026.12.1**",
+      "- #1401 [ui] A title that starts with a bracket (GRPH-1401)", "",
+      "**Known gaps**", `- ${GAP}`, "",
+    ].join("\n"));
+    renderPage();
+    await screen.findByText("This release");
+    const rows = screen.getAllByTestId("release-call");
+    expect(rows.map(pills)).toEqual([["#1401", "GRPH-1401"]]);
+    expect(rows[0].querySelector(".u-call-title")!.textContent).toBe("[ui] A title that starts with a bracket");
+    expect(screen.queryAllByTestId("release-heading")).toHaveLength(0);
+  });
+
+  it("grouped notes: a section written by hand below the groups is not drawn as changes", async () => {
+    // A blank line the script never writes: a heading it does write still carries the list on.
+    withNotes(GROUPED.replace("**Mystery**", "\n**Security**").replace("**Verify**", `**Known gaps**\n- ${GAP}\n\n**Verify**`));
+    renderPage();
+    await screen.findByText("This release");
+    expect(screen.getAllByTestId("release-heading").map((h) => h.textContent)).toEqual([
+      "PRD GRPH-P9: Attached boxes (completes this PRD's tasks)", "Fixes", "Performance", "Other changes", "Security",
+    ]);
+    const rows = screen.getAllByTestId("release-call");
+    expect(rows).toHaveLength(7);
+    expect(rows[6].getAttribute("data-pr")).toBe("#1362");
+    const gap = screen.getByText(GAP);
+    expect(gap.closest("[data-testid=release-call]")).toBeNull();
+    expect(gap.closest("li")).not.toBeNull();
+    expect(screen.getByText("Run it.")).toBeInTheDocument();
+  });
+
   it("a view change fades the old card content out for 220ms before the new content mounts", async () => {
     const mm = vi.fn((q: string) => ({
       matches: false, media: q, onchange: null,
