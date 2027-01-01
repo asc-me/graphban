@@ -1,15 +1,15 @@
 """spec review: fingerprints a review submitted, including duplicates (GRPH-3469).
 
-Revision ID: 0384
-Revises: 0383
+Revision ID: 0385
+Revises: 0384
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0384"
-down_revision: Union[str, None] = "0383"
+revision: str = "0385"
+down_revision: Union[str, None] = "0384"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
