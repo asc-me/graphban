@@ -667,10 +667,15 @@ def test_a_non_ascii_conflict_stays_kept_when_git_bytes_would_be_read_as_cp1252(
     tree_id = "deadbeef"
     merge_z = f"{tree_id}\0".encode() + raw + b"\0"
     listed = f"100644 blob {blob}\t".encode() + raw + b"\0"
+    # A Windows checkout path is `D:/...`. The colon is the drive, not a rev-parse spec.
+    repo = tmp_path / "D:" / "a" / "_temp"
+    repo.mkdir(parents=True)
 
     def run(argv, **kw):
         args = list(argv)
         cmd = args[3] if len(args) > 3 and args[0] == "git" and args[1] == "-C" else ""
+        # Skip `git -C <path> <cmd>`: the path itself contains ':' on Windows.
+        tail = args[4:] if cmd else args
         encoding = kw.get("encoding")
         errors = kw.get("errors") or "strict"
         if kw.get("text") and not encoding:
@@ -680,7 +685,7 @@ def test_a_non_ascii_conflict_stays_kept_when_git_bytes_would_be_read_as_cp1252(
             return payload.decode(encoding or "utf-8", errors=errors)
 
         if cmd == "rev-parse":
-            spec = next((part for part in args if ":" in part), "")
+            spec = next((part for part in tail if ":" in part), "")
             if spec:
                 path = spec.split(":", 1)[1]
                 if path == name:
@@ -704,7 +709,7 @@ def test_a_non_ascii_conflict_stays_kept_when_git_bytes_would_be_read_as_cp1252(
 
     monkeypatch.setattr(upstream_sync.subprocess, "run", run)
     resolved = upstream_sync.resolve_squash_conflicts(
-        tmp_path, "theirs", "ours", {name: blob})
+        repo, "theirs", "ours", {name: blob})
 
     assert resolved.checked is True
     assert resolved.kept == (name,)
