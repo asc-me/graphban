@@ -111,6 +111,9 @@ def as_dict(link: ProjectLink) -> dict:
         "forward_actions": list(link.forward_actions or []),
         "back_actions": list(link.back_actions or []),
         "back_fixes_only": bool(link.back_fixes_only),
+        "agree_contract": bool(link.agree_contract is None or link.agree_contract),
+        "turned_off": {"forward": list(link.turned_off_forward or []),
+                       "back": list(link.turned_off_back or [])},
     }
 
 
@@ -184,7 +187,31 @@ def _ask(db: Session, link: ProjectLink, *, user_id) -> None:
         link.agreed_at = None
 
 
-def _revive(db: Session, link: ProjectLink, *, agent_id, key_id, user_id) -> ProjectLink:
+def _set_asked(link: ProjectLink, forward, back, agree_contract) -> None:
+    """Store what the asker wants: each direction's list (omitted means all
+    eight) and whether the two sides' agents agree a contract (omitted means
+    yes). A fresh ask also forgets what an earlier answer turned off."""
+    from app.services import link_actions as la
+
+    link.forward_actions = la.normalise(la.default_actions() if forward is None else forward)
+    link.back_actions = la.normalise(la.default_actions() if back is None else back)
+    link.back_fixes_only = False
+    link.agree_contract = True if agree_contract is None else bool(agree_contract)
+    link.turned_off_forward = []
+    link.turned_off_back = []
+
+
+def _check_lists(forward, back) -> None:
+    from app.services import link_actions as la
+
+    for actions in (forward, back):
+        unknown = [a for a in (actions or []) if a not in la.ACTIONS]
+        if unknown:
+            raise Validation(f"unknown link action: {', '.join(unknown)}")
+
+
+def _revive(db: Session, link: ProjectLink, *, agent_id, key_id, user_id,
+            forward=None, back=None, agree_contract=None) -> ProjectLink:
     """A removed direction can be opened again. The new creator is who opened it.
 
     Opening it again needs agreement again (GRPH-P167). A decline still inside
@@ -192,6 +219,7 @@ def _revive(db: Session, link: ProjectLink, *, agent_id, key_id, user_id) -> Pro
     `decided_at`, so decline → remove → ask must not skip that wait."""
     _refuse_if_declined_too_soon(link)
     _ask(db, link, user_id=user_id)
+    _set_asked(link, forward, back, agree_contract)
     link.removed_at = None
     link.removed_by_agent_id = None
     link.removed_by_key_id = None
@@ -213,8 +241,16 @@ def create(
     agent_id: str | None = None,
     key_id: str | None = None,
     user_id: str | None = None,
+    forward_actions: list[str] | None = None,
+    back_actions: list[str] | None = None,
+    agree_contract: bool | None = None,
 ) -> tuple[ProjectLink, bool]:
     """Insert the direction, or return the live row that already has it.
+
+    `forward_actions` / `back_actions` are what each side's agents may do in the
+    other project, and `agree_contract` whether the two sides agree a contract
+    (GRPH-3667). Leaving any out gives the defaults: all eight, and yes. A repeat
+    of a row that already exists keeps its stored choices.
 
     The bool is whether this call inserted or reopened a removed row. A repeat
     of a live link returns the original creator and does not count as a new
@@ -224,11 +260,13 @@ def create(
     if not (agent_id or key_id or user_id):
         raise Validation("a link records who created it")
     to_project_id = assert_ends(db, from_project_id, to_project_id)
+    _check_lists(forward_actions, back_actions)
     found = _existing(db, from_project_id, to_project_id)
     if found is not None and found.removed_at is None:
         if found.consent == "declined":
             _refuse_if_declined_too_soon(found)
             _ask(db, found, user_id=user_id)
+            _set_asked(found, forward_actions, back_actions, agree_contract)
             found.created_by_agent_id = agent_id
             found.created_by_key_id = key_id
             found.created_by_user_id = user_id
@@ -238,7 +276,9 @@ def create(
             return found, True
         return found, False
     if found is not None:
-        return _revive(db, found, agent_id=agent_id, key_id=key_id, user_id=user_id), True
+        return _revive(db, found, agent_id=agent_id, key_id=key_id, user_id=user_id,
+                       forward=forward_actions, back=back_actions,
+                       agree_contract=agree_contract), True
     link = ProjectLink(
         id="pjl_" + uuid.uuid4().hex[:12],
         from_project_id=from_project_id,
@@ -250,6 +290,7 @@ def create(
         contract_spec_ids=[],
     )
     _ask(db, link, user_id=user_id)
+    _set_asked(link, forward_actions, back_actions, agree_contract)
     db.add(link)
     try:
         db.commit()
@@ -260,13 +301,53 @@ def create(
             raise
         if again.removed_at is None:
             return again, False
-        return _revive(db, again, agent_id=agent_id, key_id=key_id, user_id=user_id), True
+        return _revive(db, again, agent_id=agent_id, key_id=key_id, user_id=user_id,
+                       forward=forward_actions, back=back_actions,
+                       agree_contract=agree_contract), True
     db.refresh(link)
     return link, True
 
 
-def decide(db: Session, link: ProjectLink, *, user_id: str, accept: bool) -> bool:
+def turned_off_words(link: ProjectLink) -> dict:
+    """What the other owner turned off, in words, for the asker's Activity."""
+    from app.services import link_actions as la
+
+    return {"forward": [la.words(a) for a in link.turned_off_forward or []],
+            "back": [la.words(a) for a in link.turned_off_back or []]}
+
+
+def change_request(db: Session, link: ProjectLink, *, user_id: str,
+                   forward_actions: list[str] | None = None,
+                   back_actions: list[str] | None = None,
+                   agree_contract: bool | None = None) -> ProjectLink:
+    """The asker changes a request until it is answered (GRPH-3667).
+
+    Only the person who asked, and only while it is still `requested`. A list or
+    choice left out stays as it was. Raises `PermissionError` for anyone else and
+    `ValueError` when the request is not waiting."""
+    from app.services import link_actions as la
+
+    if link.removed_at is not None or link.consent != "requested":
+        raise ValueError(filing_state(link))
+    if not user_id or link.created_by_user_id != user_id:
+        raise PermissionError("only the person who asked can change the request")
+    _check_lists(forward_actions, back_actions)
+    la.write_lists(link, forward=forward_actions, back=back_actions)
+    if agree_contract is not None:
+        link.agree_contract = bool(agree_contract)
+    db.commit()
+    db.refresh(link)
+    return link
+
+
+def decide(db: Session, link: ProjectLink, *, user_id: str, accept: bool,
+           forward_actions: list[str] | None = None,
+           back_actions: list[str] | None = None) -> bool:
     """The owner of the linked project answers a request. True when this call decided.
+
+    On accept the owner may pass a list for either direction. It may turn
+    actions off; naming one that was not asked for raises `ValueError`. What was
+    turned off is stored so the asker can be told. A list left out keeps what was asked.
 
     The caller has checked that `user_id` is a signed-in owner of `to_project_id`.
     Anything but a waiting request changes nothing and returns False.
@@ -275,9 +356,26 @@ def decide(db: Session, link: ProjectLink, *, user_id: str, accept: bool) -> boo
         return False
     if link.consent != "requested" and not (link.made_before_owners_asked and accept):
         return False
+    from app.services import link_actions as la
+
+    trimmed = {}
+    if accept:
+        for direction, given in (("forward", forward_actions), ("back", back_actions)):
+            if given is None:
+                continue
+            asked = list(getattr(link, f"{direction}_actions") or [])
+            extra = [a for a in given if a not in asked]
+            if extra:
+                raise ValueError(
+                    f"{', '.join(la.words(a) if a in la.ACTIONS else a for a in extra)} "
+                    f"was not asked for in the {direction} direction")
+            trimmed[direction] = (asked, la.normalise(given))
     now = datetime.now(timezone.utc)
     link.decided_at = now
     link.decided_by_user_id = user_id
+    for direction, (asked, kept) in trimmed.items():
+        setattr(link, f"{direction}_actions", kept)
+        setattr(link, f"turned_off_{direction}", [a for a in asked if a not in kept])
     if accept:
         link.consent = "live"
         link.agreed_by_user_id = user_id
@@ -492,6 +590,103 @@ def list_touching(db: Session, project_id: str, user_id: str | None = None) -> l
         if user_id is not None:
             item["actions"] = action_state(db, row, user_id)
         out.append(item)
+    return out
+
+
+def list_merged(db: Session, project_id: str, user_id: str | None = None) -> list[dict]:
+    """One entry for each other project this project is linked with, including
+    links that were removed (GRPH-3667).
+
+    Two rows can exist between the same pair (A->B and B->A). They show as one
+    entry: the fields are those of the row this project is the source of (else
+    the other row), `link_ids` names both rows, `rows` carries each row whole,
+    and `mine_in_other` / `other_in_mine` are what this project's agents may do
+    in the other project and the reverse, each taken from both rows. `filing`
+    is `open` or the gone sentence — never omitted, so a removed link cannot be
+    read as a live one and an empty list cannot be read as "we removed one".
+    An empty list means this project has no link rows; the caller has already
+    found the project.
+    """
+    rows = db.scalars(
+        select(ProjectLink)
+        .where(or_(
+            ProjectLink.from_project_id == project_id,
+            ProjectLink.to_project_id == project_id,
+        ))
+        .order_by(ProjectLink.id)
+    ).all()
+    by_other: dict[str, list[ProjectLink]] = {}
+    for row in rows:
+        other = row.to_project_id if row.from_project_id == project_id else row.from_project_id
+        by_other.setdefault(other, []).append(row)
+    out = []
+    for other, group in by_other.items():
+        group.sort(key=lambda r: r.from_project_id != project_id)  # outbound row first
+        item = as_dict(group[0])
+        item["direction"] = "out" if group[0].from_project_id == project_id else "in"
+        if user_id is not None:
+            item["actions"] = action_state(db, group[0], user_id)
+        item["other_project_id"] = other
+        item["link_ids"] = [r.id for r in group]
+        item["rows"] = []
+        # What this project's agents may do in the other project is the list of its own
+        # outbound row (its `forward`); with only the other project's row it is that
+        # row's `back`. The reverse likewise. Live rows only; never a union of both.
+        live = {("out" if r.from_project_id == project_id else "in"): r
+                for r in group if r.is_live}
+        mine = live.get("out").forward_actions if "out" in live else (
+            live["in"].back_actions if "in" in live else [])
+        theirs = live.get("in").forward_actions if "in" in live else (
+            live["out"].back_actions if "out" in live else [])
+        for r in group:
+            d = as_dict(r)
+            d["direction"] = "out" if r.from_project_id == project_id else "in"
+            item["rows"].append(d)
+        item["mine_in_other"] = list(mine or [])
+        item["other_in_mine"] = list(theirs or [])
+        out.append(item)
+    return out
+
+
+def link_targets(db: Session, project_id: str, user_id: str) -> list[dict]:
+    """The projects this person could link `project_id` to, each with what would
+    happen (GRPH-3667). Only projects the person can already read are named.
+
+    `standing` is `you_own` (live at once), `owner_asked` (a request goes to its
+    owner) or `cannot` with a `reason`."""
+    from app.security import authz
+
+    out = []
+    for pid in authz.readable_project_ids(db, user_id):
+        if pid == project_id:
+            continue
+        proj = db.get(Project, pid)
+        if proj is None or proj.archived_at is not None:
+            continue
+        entry = {"project_id": pid, "name": proj.name, "standing": "owner_asked", "reason": None}
+        try:
+            _refuse_across_organizations(db, project_id, pid)
+        except Validation as e:
+            entry.update(standing="cannot", reason=str(e))
+            out.append(entry)
+            continue
+        if not authz.can_write(db, user_id, pid):
+            entry.update(standing="cannot", reason=f"you have read-only access to {proj.name}")
+        else:
+            row = _existing(db, project_id, pid)
+            if row is not None and row.removed_at is None and row.consent == "requested":
+                entry.update(standing="cannot", reason=f"a request to {proj.name} is waiting")
+            elif row is not None and row.removed_at is None and row.consent == "live":
+                entry.update(standing="cannot", reason=f"already linked to {proj.name}")
+            elif row is not None and row.consent == "declined":
+                try:
+                    _refuse_if_declined_too_soon(row)
+                except Validation as e:
+                    entry.update(standing="cannot", reason=str(e))
+            if entry["standing"] == "owner_asked" and _owns(db, user_id, pid):
+                entry["standing"] = "you_own"
+        out.append(entry)
+    out.sort(key=lambda e: (e["name"] or "").lower())
     return out
 
 

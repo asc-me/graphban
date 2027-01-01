@@ -145,6 +145,12 @@ def record_project_link(db: Session, link, *, surface: str, project_ids,
     meta["consent"] = link.consent
     if action in ("accept_project_link", "decline_project_link"):
         meta["decided_by_user_id"] = link.decided_by_user_id
+    if action in ("request_project_link", "create_project_link", "accept_project_link"):
+        meta["forward_actions"] = list(link.forward_actions or [])
+        meta["back_actions"] = list(link.back_actions or [])
+    if action == "accept_project_link":
+        meta["turned_off"] = {"forward": list(link.turned_off_forward or []),
+                              "back": list(link.turned_off_back or [])}
     if action == "create_project_link" and link.agreed_by_user_id:
         meta["agreed_by_user_id"] = link.agreed_by_user_id
     if action == "remove_project_link":
