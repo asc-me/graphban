@@ -39,7 +39,7 @@ from .adapters import AdapterError
 from .headroom import Headroom
 from . import scheduler as sched
 from .supervisor import (
-    _declared_into, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, _start, item_status,
+    _clear_blocker, _declared_into, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, _start, item_status,
     note_requeued_offline, saved_host_id,
 )
 from .until_record import (
@@ -1768,7 +1768,9 @@ def _lift(planner: Graphban, item_id: str) -> bool:
             # left it there, and the drain read it as not ready and exited stuck.
             if str(got.get("status") or "") == "blocked":
                 args["status"] = "next"
-            planner.call("update_item", **args)
+            # GRPH-3657: a task with no type is refused `next`; the shared helper sends
+            # `backlog` for that refusal and raises any other.
+            _clear_blocker(planner, args)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("hold_unlifted", item=item_id, detail=str(exc))
         return False
