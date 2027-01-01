@@ -159,6 +159,15 @@ def test_H4_size_L():
     assert "H4" in hsvc.capabilities(item)
 
 
+def test_description_length_does_not_make_a_ticket_large():
+    long_small = _item(touchpoints=["a.py"], description="x" * 10_000)
+    assert hsvc.size_band(long_small) == "S"
+    assert "H4" not in hsvc.capabilities(long_small)
+    short_big = _item(touchpoints=[f"f{i}.py" for i in range(6)], description="one line")
+    assert hsvc.size_band(short_big) == "L"
+    assert "H4" in hsvc.capabilities(short_big)
+
+
 def test_H5_has_a_spec():
     assert "H5" in hsvc.capabilities(_item(prd_section="S1"))
     assert "H5" not in hsvc.capabilities(_item())

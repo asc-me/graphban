@@ -6,14 +6,16 @@ what is inspected is what the app committed rather than what a test session hold
 """
 from __future__ import annotations
 
+import importlib.util
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
 from types import SimpleNamespace
 
-from app.models import Agent, AttemptTelemetry, Delegation, Enrolment, Item
+from app.models import Agent, AttemptTelemetry, Delegation, Enrolment, HarnessRollup, Item
 from app.services import delegation as dsvc
 from app.services import harness as hsvc
 from app.services import items as items_svc
@@ -607,9 +609,40 @@ def test_the_size_band_reads_what_the_delegator_wrote_down(client, key, db):
     item2, did2, child2 = _linked(client, key, db, planner, "middling",
                                   touchpoints=["backend/app/a.py", "backend/app/b.py",
                                                "backend/app/c.py"],
-                                  description="x" * 700)
+                                  description="x" * 10_000)
     _sign_off(client, key, item2, child2, label="mid")
     assert _telemetry(db, did2).size_band == "M"
+
+
+def test_the_reband_migration_rebuilds_bands_tags_and_rollups(client, key, db):
+    """GRPH-3688. A row stored L for its text is re-banded, untagged and re-rolled."""
+    planner = _agent(client, key, "planner")
+    item, did, child = _linked(client, key, db, planner, "wordy",
+                               description="x" * 10_000)
+    _sign_off(client, key, item, child)
+    row = _telemetry(db, did)
+    project_id = row.project_id
+    row.size_band, row.capabilities = "L", [*row.capabilities, "H4"]
+    db.commit()
+    hsvc.roll(db, project_id)
+    db.commit()
+
+    path = Path(__file__).parents[1] / "alembic/versions/0372_size_band_from_touchpoints.py"
+    spec = importlib.util.spec_from_file_location("m0372", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    assert migration.backfill(db.connection()) >= 1
+    assert migration.backfill(db.connection()) == 0
+    db.commit()
+    assert hsvc.reroll_rebanded(db) >= 1
+    assert hsvc.reroll_rebanded(db) == 0
+
+    db.expire_all()
+    row = _telemetry(db, did)
+    assert row.size_band == "S" and "H4" not in row.capabilities
+    rolled = db.scalars(select(HarnessRollup)).all()
+    assert {r.size_band for r in rolled} == {"S"}
+    assert "H4" not in {r.capability for r in rolled}
 
 
 # ---- 13: the window and the band -------------------------------------------------------------
