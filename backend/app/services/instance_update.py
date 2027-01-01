@@ -40,6 +40,7 @@ import time
 import httpx
 
 from app.config import settings
+from app.security.startup import published_secret_refusal
 from app.version import __version__
 
 logger = logging.getLogger("graphban.instance_update")
@@ -699,6 +700,15 @@ def apply(tag: str, *, check_fn=None, send=None, native_start=None,
     latest = (payload.get("latest") or {}).get("tag") or ""
     if (tag or "").strip() != latest:
         return {"ok": False, "status": 409, "error": "tag is not the advertised cut"}
+    refusal = published_secret_refusal()
+    if refusal:
+        # BEFORE anything is replaced: the new version would not start on this secret, and
+        # the running one stays up (GRPH-3500). Same check as the startup refusal.
+        return {"ok": False, "status": 409,
+                "error": f"The update was not started, and the running version is untouched: "
+                         f"the new version would refuse to start. {refusal} Changing the "
+                         f"secret signs everyone out; API keys keep working and stored "
+                         f"provider keys stay readable."}
     via = (payload.get("via") or "").strip()
     if via not in ("compose", "native"):
         # Empty via is unknown, not compose. Defaulting here would start deploy.sh
