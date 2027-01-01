@@ -43,11 +43,13 @@ export const CONTRIBUTION_METHODS: { value: ContributionMethod; label: string; h
  * stored key and resolves a relative `--repo` to an absolute path before it forwards
  * the arguments. The service refuses a relative path: the unit runs under the
  * supervisor, whose working directory is not this checkout. `--server` is required
- * and is the server this page was served from; the project id is the active project. */
+ * and is the server this page was served from; the project id is the active project.
+ * The service name carries the project id, so a second fork on the same machine gets its
+ * own service; running the command again for one project is a reinstall. */
 export function watcherCommand(projectId: string, server: string): string {
   const base = (server || "").replace(/\/+$/, "");
   return (
-    `gban fleet service install --name target-moved -- --repo .` +
+    `gban fleet service install --name target-moved-${projectId} -- --repo .` +
     (base ? ` --server ${base}` : "") +
     ` --project ${projectId} --on target-moved`
   );

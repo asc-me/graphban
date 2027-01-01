@@ -1686,6 +1686,18 @@ export const api = {
   /** The Stack ids a box can be linked to with `%% stack <box>: <id>` (GRPH-3460). */
   specStackIds: (projectId: string) =>
     request<{ ids: SpecStackId[] }>(`/specs/stack-ids?project_id=${encodeURIComponent(projectId)}`),
+  /** A live spec's Evidence tab (GRPH-3464). Reads only. */
+  specDesignEvidence: (projectId: string, slug: string) =>
+    request<SpecDesignEvidence>(`/specs/${encodeURIComponent(slug)}/evidence?project_id=${encodeURIComponent(projectId)}`),
+  /** The counts the console is sent, and each live spec's things to do (GRPH-3464). */
+  specDesignSummary: (projectId: string) =>
+    request<SpecDesignSummary>(`/specs/design-summary?project_id=${encodeURIComponent(projectId)}`),
+  /** Record "still correct at this commit" on the live version as the signed-in person; no new version. */
+  specReview: (projectId: string, slug: string, commit: string) =>
+    request<SpecCurrency>("/specs/review", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId, slug, commit }),
+    }),
   /** Does the live design match the recorded Stack map (GRPH-3460). Counts only when `measured`. */
   specMatch: (projectId: string) =>
     request<SpecMatch>(`/specs/match?project_id=${encodeURIComponent(projectId)}`),
@@ -3007,6 +3019,85 @@ export interface SpecMatch {
   };
   exceptions?: { off_map: { box: string; reason: string }[]; undrawn: { id: string; reason: string; in_map: boolean }[] };
   counts?: Record<string, number>;
+}
+
+export interface SpecCurrency {
+  status: "current" | "changed" | "overdue" | "not_comparable";
+  reviewed_at: string | null;
+  added: string[];
+  removed: string[];
+  reason?: string;
+}
+
+export interface SpecApproval {
+  slug: string;
+  spec_version: string;
+  status: "unreadable" | "unknown" | "by_author" | "commit_unverified" | "verified";
+  approver: string | null;
+  authors: (string | null)[];
+  independent: boolean | null;
+  commit: string;
+  commit_state: "verified" | "unverified";
+  commit_reason: string;
+  unreadable_lines: number;
+}
+
+export type SpecRuleLevel = "enforce" | "observe" | "report";
+
+export interface SpecRuleCheck {
+  spec: string;
+  rule: string;
+  check: string | null;
+  level: SpecRuleLevel;
+  status: "passing" | "failing" | "stale" | "unchecked";
+  reason: string;
+}
+
+export interface SpecTodo {
+  key: string;
+  action: string;
+  why: string;
+  who: "agent" | "person";
+  blocking: boolean;
+}
+
+/** `GET /specs/{slug}/evidence` and the `evidence` of `get_document` on a live spec (GRPH-3464). */
+export interface SpecDesignEvidence {
+  slug: string;
+  spec_version: string;
+  approval: SpecApproval;
+  currency: SpecCurrency;
+  match: SpecMatch;
+  labels: {
+    status: "measured" | "incomplete";
+    crossings: { connection: string; labelled: boolean; contradicted: boolean; auth?: string | null; transit: string | null }[];
+    stores: { box: string; classes: string[]; labelled: boolean }[];
+    counts: Record<string, number>;
+  };
+  rules: { rules: SpecRuleCheck[]; counts: Record<string, number> };
+  security_review?: SpecEvidenceSecurity;
+  project_head_sha?: string;
+  todo: SpecTodo[];
+  todo_count: number;
+  blocking: boolean;
+}
+
+/** Security review as the Evidence tab shows it (GRPH-3464). */
+export interface SpecEvidenceSecurity {
+  status: "needed" | "reviewed" | "turned_off" | "not_required";
+  required: boolean;
+  needed: boolean;
+  matched: string[];
+  reason: string;
+  set_by: string | null;
+  set_at: string | null;
+  source: string;
+  review: SpecSecurityReview;
+}
+
+export interface SpecDesignSummary {
+  sent: Record<string, { status: string; counts?: Record<string, number> } & Record<string, unknown>>;
+  specs: { slug: string; todo_count: number; blocking: boolean }[];
 }
 
 export type SpecSecurityReview =

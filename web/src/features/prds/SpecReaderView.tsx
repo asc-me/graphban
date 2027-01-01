@@ -26,6 +26,7 @@ import {
   useItems,
   useLinkContract,
   usePutLinkContract,
+  useSpecDesignEvidence,
   useSpecDesignSet,
   useSpecDocument,
   useMyMemberships,
@@ -33,6 +34,7 @@ import {
   useSpecPreamble,
 } from "@/lib/queries";
 
+import { SpecEvidence } from "./SpecEvidence";
 import { SpecSecurityReview } from "./SpecSecurityReview";
 import { DiagramTextSlot, diagramBlocks, replaceDiagramText } from "./DiagramTextEditor";
 import { DIAGRAM_TYPES, HOW_IT_WORKS, drawingFamily, listedType, typeRefusal, withTag } from "./diagramTypes";
@@ -219,19 +221,22 @@ function NotFound({ kind, what }: { kind: SpecKind; what: string }) {
   );
 }
 
-type DocTab = "preview" | "history";
+type DocTab = "preview" | "history" | "evidence";
 
-function DocTabs({ tab, onTab }: { tab: DocTab; onTab: (t: DocTab) => void }) {
+function DocTabs({ tab, onTab, evidence }: { tab: DocTab; onTab: (t: DocTab) => void; evidence?: { projectId: string; slug: string } }) {
+  // The Evidence tab shows the number of things to do (GRPH-3464); a failed read shows no number.
+  const ev = useSpecDesignEvidence(evidence?.projectId ?? "", evidence?.slug ?? "", !!evidence);
+  const todo = ev.data?.todo_count;
   return (
     <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-surface-2 p-0.5" data-testid="spec-doc-tabs">
-      {(["preview", "history"] as DocTab[]).map((t) => (
+      {((evidence ? ["preview", "history", "evidence"] : ["preview", "history"]) as DocTab[]).map((t) => (
         <button
           key={t}
           data-tab={t}
           onClick={() => onTab(t)}
           className={cn("rounded-md px-2 py-1 text-[11.5px] capitalize", tab === t ? "bg-surface-4 text-fg" : "text-muted hover:text-fg-2")}
         >
-          {t}
+          {t}{t === "evidence" && todo ? ` · ${todo}` : ""}
         </button>
       ))}
     </div>
@@ -1029,7 +1034,7 @@ export function ReferenceReaderView() {
         {newest && newest.id !== doc.id && (
           <span data-testid="reference-older">This is {specNumber || `v${doc.version}`}. The newest version is {spec && newest.spec_version ? newest.spec_version : `v${newest.version}`}.</span>
         )}
-        <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
+        <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} evidence={spec && doc.slug && specVersionState(doc, lib.data) === "live" ? { projectId: activeId, slug: doc.slug } : undefined} /></div>
       </div>
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
       {spec && doc.body_state === "stored" && doc.body && !canEditDraft && (
@@ -1090,6 +1095,9 @@ export function ReferenceReaderView() {
             <CitedByList citedBy={doc.cited_by} state={doc.cited_by_state} />
           </div>
           )
+        ) : tab === "evidence" ? (
+          <SpecEvidence projectId={activeId} slug={doc.slug ?? ""} title={doc.title} body={doc.body ?? ""}
+            specVersion={doc.spec_version ?? ""} canWrite={canWrite === true} />
         ) : (
           <div className="space-y-1.5" data-testid="reference-history">
             {spec && doc.history.length > 1 && <VersionCompare projectId={activeId} history={doc.history} shownId={doc.id} />}
