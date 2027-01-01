@@ -498,7 +498,7 @@ function HarnessRow({
             <span className="font-medium text-fg">{title}</span>
             {h.vendor ? <span className="ml-1.5 text-fg-2">{h.vendor}</span> : null}
           </div>
-          <div className="truncate font-mono text-[11px] text-fg-2">{h.name} · {h.version || "—"}</div>
+          <div className="truncate font-mono text-small text-fg-2">{h.name} · {h.version || "—"}</div>
         </div>
         {read === "ready" ? (
           <span
@@ -517,7 +517,7 @@ function HarnessRow({
             <span aria-hidden className={`inline-block h-2 w-2 shrink-0 rounded-full ${STATE_COLOUR[state].dot}`} />
             <span>{harnessStateLabel(h)}</span>
           </div>
-          {tested ? <div className="text-[11px] text-muted">tested {tested}</div> : null}
+          {tested ? <div className="text-small text-muted">tested {tested}</div> : null}
         </div>
         {bridge ? (
           <div className="flex items-center gap-2 md:justify-end max-md:col-start-3 max-md:row-start-2 max-md:justify-self-end">
@@ -851,7 +851,7 @@ export function MachinesPanel() {
                       className={`inline-block h-2 w-2 rounded-full ${attention ? "bg-st-review" : "bg-st-done"}`}
                     />
                     <span>{t.label || t.machine_id}</span>
-                    <span className="font-mono text-[11px] text-faint">{t.os || "—"}</span>
+                    <span className="font-mono text-small text-faint">{t.os || "—"}</span>
                   </button>
                 );
               })}
