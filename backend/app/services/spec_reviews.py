@@ -14,8 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import Agent, SpecFinding, SpecReview, SpecReviewSetting
+from app.models import Agent, Item, SpecFinding, SpecReview, SpecReviewSetting
+from app.services import citations as cites
 from app.services import documents as docs
+from app.services import items as items_svc
 
 SEVERITIES = ("critical", "high", "medium", "low")
 AUTO_FILED = ("critical", "high")
@@ -73,12 +75,40 @@ def _items(name: str, value) -> list[str]:
 REVIEW_TIERS = ("frontier", "s")
 
 
+def _shares_standing(agent: Agent, other: Agent | None, caps: dict) -> bool:
+    """True when `other` shares a key, or a vendor and model, with `agent`."""
+    if other is None:
+        return False
+    oc = other.capabilities if isinstance(other.capabilities, dict) else {}
+    return bool(
+        (other.api_key_id and other.api_key_id == agent.api_key_id) or (
+            oc.get("vendor") and oc.get("vendor") == caps.get("vendor")
+            and oc.get("model") == caps.get("model")))
+
+
+def _cited_items(db: Session, project_id: str, slug: str) -> list[Item]:
+    """Items this spec cites (`@item:`), the builders of the code the review checks."""
+    found: list[Item] = []
+    seen: set[str] = set()
+    for row in docs._spec_rows(db, project_id, slug):
+        for rec in cites.citation_rows(docs.body_text(row)):
+            if rec["target_kind"] != "item":
+                continue
+            item = items_svc.get_item(db, rec["target_ref"])
+            if item is None or item.project_id != project_id or item.id in seen:
+                continue
+            seen.add(item.id)
+            found.append(item)
+    return found
+
+
 def _reviewer_standing(db: Session, *, project_id: str, slug: str, agent: Agent) -> tuple[str, bool]:
     """`(model, independent)` for a review recorded by `agent` (GRPH-3467).
 
-    Refused (`Refused` 403/422) when the agent is on the cheap tier or declared none, or when it
-    wrote the spec. Stored as NOT independent when it shares a key, or a vendor and model, with
-    an agent that wrote the spec, or built an item the spec cites: the review says so.
+    Refused (`Refused` 403/422) when the agent is on the cheap tier or declared none, when it
+    wrote the spec, or when it built an item the spec cites. Stored as NOT independent when it
+    shares a key, or a vendor and model, with an agent that wrote the spec or built an item
+    the spec cites: the review says so.
     """
     caps = agent.capabilities if isinstance(agent.capabilities, dict) else {}
     tier = str(caps.get("tier") or "").strip().lower()
@@ -92,15 +122,22 @@ def _reviewer_standing(db: Session, *, project_id: str, slug: str, agent: Agent)
         raise errors.Refused(
             403, "the agent that wrote a spec does not review it",
             rule_id="spec_review.not_the_author", hint="another agent takes this review")
+    cited = _cited_items(db, project_id, slug)
+    builders = {item.built_by for item in cited if item.built_by}
+    if agent.id in builders:
+        raise errors.Refused(
+            403, "the agent that built the code does not review it",
+            rule_id="spec_review.not_the_builder", hint="another agent takes this review")
     independent = True
-    for other in (db.get(Agent, a) for a in authors):
-        if other is None:
-            continue
-        oc = other.capabilities if isinstance(other.capabilities, dict) else {}
-        if (other.api_key_id and other.api_key_id == agent.api_key_id) or (
-                oc.get("vendor") and oc.get("vendor") == caps.get("vendor")
-                and oc.get("model") == caps.get("model")):
+    for other in (db.get(Agent, a) for a in authors | builders):
+        if _shares_standing(agent, other, caps):
             independent = False
+    if independent and agent.api_key_id:
+        for item in cited:
+            recorded = item.author_keys if isinstance(item.author_keys, dict) else {}
+            if agent.api_key_id in recorded.values():
+                independent = False
+                break
     return str(caps.get("model") or ""), independent
 
 

@@ -6274,10 +6274,20 @@ def tool_record_spec_review(call: ToolCall) -> Any:
     from app.services import spec_reviews as reviews_svc
 
     db, args, key = call.db, call.args, call.key
+    if not getattr(key, "spec_review_seat_id", None):
+        raise errors.Refused(
+            403, "record_spec_review is only for a spec-review seat",
+            rule_id="spec_review.seat_only",
+            hint="mint a key with spec_review_seat and spec_slug")
     agent = db.get(Agent, args["agent_id"]) if args.get("agent_id") else None
     if agent is None:
         raise errors.Validation("record_spec_review needs the agent_id register_agent returned",
                                 hint="register_agent with this key's seat first")
+    if agent.api_key_id != key.id:
+        raise errors.Refused(
+            403, "record_spec_review records the agent registered on this key",
+            rule_id="spec_review.seat_only",
+            hint="pass the agent_id register_agent returned")
     return reviews_svc.record_review(
         db, project_id=call.pid, slug=str(args.get("slug") or ""),
         commit=str(args.get("commit") or ""), sound=args.get("sound"),

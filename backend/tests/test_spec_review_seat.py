@@ -2,13 +2,17 @@
 
 The key is an allowlist. Every writing tool is refused by `keys.spec_review_limited`; a new
 writing tool that is neither allowed nor classified in `authz.SPEC_REVIEW_KEY_REFUSED_WRITES`
-fails `test_every_writing_tool_is_classified`. The review is refused to a cheap-tier agent and
-to the agent that wrote the spec, and stored as not independent when it shares a model with
-the author.
+fails `test_every_writing_tool_is_classified`. The review is refused to a cheap-tier agent,
+to the agent that wrote the spec, and to the agent that built an item the spec cites, and
+stored as not independent when it shares a model with the author or that builder.
+`record_spec_review` is refused to a key with no spec-review seat.
 
 Sabotage (a): delete the `if key.spec_review_seat_id:` block in `mcp_server._call_tool`; the
 refusal tests fail. Sabotage (b): drop the tier check in `spec_reviews._reviewer_standing`;
-`test_a_cheap_tier_review_never_starts` fails.
+`test_a_cheap_tier_review_never_starts` fails. Sabotage (c): drop the builder check in
+`_reviewer_standing`; `test_the_agent_that_built_cited_code_is_refused_its_review` fails.
+Sabotage (d): drop the seat check in `tool_record_spec_review`;
+`test_an_ordinary_worker_key_cannot_name_a_foreign_agent` fails.
 """
 from __future__ import annotations
 
@@ -16,7 +20,7 @@ import pytest
 from sqlalchemy import select, update
 
 from app.mcp_server import TOOLS, _READ_ONLY
-from app.models import Document, SpecReview
+from app.models import Agent, Document, Item, SpecReview
 from app.security import authz
 
 RULE = "keys.spec_review_limited"
@@ -195,6 +199,74 @@ def test_a_reviewer_sharing_a_model_with_the_author_is_stored_not_independent(
     out = _ok(client, bound["key"], "record_spec_review", _review(me))
     assert out["independent"] is False
     assert db.scalars(select(SpecReview)).one().independent is False
+
+
+def _item_cited_by_spec(client, auth, proj, db, built_by):
+    item = client.post("/api/items", json={"title": "build auth", "project_id": proj},
+                       headers=auth).json()
+    body = BODY + f"\nBuilt as @item:{item['id']}\n"
+    res = client.put("/api/specs/ideas", headers=auth, json={
+        "project_id": proj, "slug": "auth-flow", "title": "Auth flow", "body": body})
+    assert res.status_code == 200, res.text
+    db.execute(update(Item).where(Item.id == item["id"]).values(built_by=built_by))
+    db.commit()
+    return item
+
+
+def test_the_agent_that_built_cited_code_is_refused_its_review(
+        client, auth, proj, bound, db):
+    me = _register(client, bound)
+    _item_cited_by_spec(client, auth, proj, db, me)
+    err = _err(client, bound["key"], "record_spec_review", _review(me))
+    assert err.get("rule_id") == "spec_review.not_the_builder", err
+    assert db.scalars(select(SpecReview)).all() == []
+
+
+def test_a_reviewer_sharing_a_model_with_the_builder_is_stored_not_independent(
+        client, auth, proj, bound, boss, db):
+    builder = _ok(client, boss, "register_agent",
+                  {"label": "builder", "role_hint": "worker", "branch": "gb/x",
+                   "capabilities": {"vendor": "openai", "model": "gpt", "tier": "frontier"}}
+                  )["agent_id"]
+    _item_cited_by_spec(client, auth, proj, db, builder)
+    me = _register(client, bound)
+    out = _ok(client, bound["key"], "record_spec_review", _review(me))
+    assert out["independent"] is False
+    assert db.scalars(select(SpecReview)).one().independent is False
+
+
+def test_a_reviewer_sharing_a_key_with_the_builder_is_stored_not_independent(
+        client, auth, proj, bound, boss, db):
+    builder = _ok(client, boss, "register_agent",
+                  {"label": "builder", "role_hint": "worker", "branch": "gb/y",
+                   "capabilities": {"vendor": "anthropic", "model": "sonnet",
+                                    "tier": "frontier"}}
+                  )["agent_id"]
+    _item_cited_by_spec(client, auth, proj, db, builder)
+    me = _register(client, bound)
+    reviewer = db.get(Agent, me)
+    db.execute(update(Agent).where(Agent.id == builder).values(
+        api_key_id=reviewer.api_key_id))
+    db.commit()
+    out = _ok(client, bound["key"], "record_spec_review", _review(me))
+    assert out["independent"] is False
+    assert db.scalars(select(SpecReview)).one().independent is False
+
+
+def test_an_ordinary_worker_key_cannot_name_a_foreign_agent(
+        client, proj, boss, bound, db):
+    frontier = _register(client, bound)
+    r = client.post("/api/fleet/keys", json={
+        "project_id": proj, "role": "worker", "wave": "build-1"},
+        headers={"X-API-Key": boss})
+    assert r.status_code == 201, r.text
+    worker_key = r.json()["plaintext"]
+    _ok(client, worker_key, "register_agent",
+        {"label": "cheap builder",
+         "capabilities": {"vendor": "anthropic", "model": "sonnet", "tier": "cheap"}})
+    err = _err(client, worker_key, "record_spec_review", _review(frontier))
+    assert err.get("rule_id") == "spec_review.seat_only", err
+    assert db.scalars(select(SpecReview)).all() == []
 
 
 def test_the_key_dies_with_its_seat(client, bound, boss, db):

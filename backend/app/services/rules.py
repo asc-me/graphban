@@ -518,6 +518,17 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "or a vendor and model, with the author is stored as not independent (GRPH-3467).",
          "enforced", _src("app/services/spec_reviews.py", "_reviewer_standing"), "code",
          risk="standard"),
+    Rule("spec_review.not_the_builder", "build", "The builder of cited code does not review it",
+         "record_spec_review refuses the agent that built an item the spec cites; a reviewer "
+         "sharing a key, or a vendor and model, with that builder is stored as not independent "
+         "(GRPH-3467).",
+         "enforced", _src("app/services/spec_reviews.py", "_reviewer_standing"), "code",
+         risk="standard"),
+    Rule("spec_review.seat_only", "build", "Only a spec-review seat records a spec review",
+         "record_spec_review is refused to a key with no spec_review_seat_id, and to a call "
+         "that names an agent not registered on the calling key (GRPH-3467).",
+         "enforced", _src("app/mcp_server.py", "tool_record_spec_review"), "code",
+         risk="standard"),
     Rule("arbiter.outside_work_goes_to_person", "build",
          "A question about work built outside the fleet is never given to the arbiter",
          "An arbiter key cannot be minted for a decision wait about an item filed by "
