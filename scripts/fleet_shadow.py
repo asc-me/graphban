@@ -413,9 +413,10 @@ def classify_head(*, plan: dict | None, failed_tests: list[str], log: str = "",
     tests = [t for t in from_log + [g for g in given if g not in from_log]
              if is_backend_test(t)]
     killed = _stopped(jobs, text)
-    limit_seen = bool(TIME_LIMIT.search(text)) or time_limit_proved
     names_whole = bool(log_complete) or (
         recorded_total is not None and bool(given) and recorded_total <= len(given))
+    # A time limit read in one log says nothing about a log that was not read.
+    limit_seen = time_limit_proved or (names_whole and bool(TIME_LIMIT.search(text)))
     complete = names_whole and not killed
     selected = selected_files(plan or {})
     caught = [t for t in tests if test_file(t) in selected]

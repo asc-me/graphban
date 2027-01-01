@@ -1829,7 +1829,7 @@ def test_the_replay_puts_every_failed_head_in_exactly_one_class():
     heads = [
         {"commit": "aaa", "plan": _SMALL_PLAN, "log_complete": True, "log": _GUARD_FAILED},
         {"commit": "bbb", "plan": _SMALL_PLAN, "log_complete": True, "log": _OTHER_FAILED},
-        {"commit": "ccc", "plan": _SMALL_PLAN,
+        {"commit": "ccc", "plan": _SMALL_PLAN, "log_complete": True,
          "jobs": [_backend_job("cancelled")],
          "log": "The job has exceeded the maximum execution time of 15 minutes\n"},
         {"commit": "ddd", "plan": _SMALL_PLAN, "log_complete": True,
@@ -2520,6 +2520,11 @@ def test_a_stopped_job_whose_log_was_not_read_is_incomplete():
         plan=_SMALL_PLAN, failed_tests=[], jobs=stopped, log_complete=True,
         log="The job has exceeded the maximum execution time of 30 minutes\n")
     assert limit["class"] == "host_fault" and "by its time limit" in limit["why"]
+    half = fleet_shadow.classify_head(
+        plan=_SMALL_PLAN, failed_tests=[], jobs=stopped + [_backend_job("failure", job_id=8)],
+        log_complete=False,
+        log="The job has exceeded the maximum execution time of 30 minutes\n")
+    assert half["class"] == "incomplete", "one log named a limit, the other was not read"
     no_limit = fleet_shadow.classify_head(plan=_SMALL_PLAN, failed_tests=[], jobs=stopped,
                                           log_complete=True, log="")
     assert no_limit["class"] == "host_fault"
