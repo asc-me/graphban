@@ -12,6 +12,7 @@ The documents are protected resource metadata (RFC 9728) for the MCP endpoint an
 authorization server metadata (RFC 8414). The issuer is the sign-in address itself, so the
 server metadata lives at the root `/.well-known/` paths with no path suffix to insert.
 """
+# area: accounts
 from __future__ import annotations
 
 from urllib.parse import urlsplit

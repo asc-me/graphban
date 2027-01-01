@@ -6,6 +6,7 @@ installed on. So this module validates shapes, answers "whose profile applies" (
 key's owner, with a project override winning over the default) and hands the result to the
 two payloads a supervisor already reads — `fleet_status` and `get_item_details.brief`.
 """
+# area: fleet
 from __future__ import annotations
 
 from typing import Any

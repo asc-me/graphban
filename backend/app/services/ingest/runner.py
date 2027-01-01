@@ -9,6 +9,7 @@ Two properties this owes the promotion ladder above it, and both are load-bearin
   transcript is the normal state of a session in progress, not a corruption. An ingest that
   dies there is one nobody leaves switched on.
 """
+# area: knowledge
 from __future__ import annotations
 
 import logging

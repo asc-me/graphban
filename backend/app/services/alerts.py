@@ -3,6 +3,7 @@
 Writes never commit: `waits.hand_to_person` writes the rows and stamps `needs_person_at` in
 ONE transaction, so a failed write leaves the wait unhanded and the next sweep retries it.
 """
+# area: accounts
 from __future__ import annotations
 
 import uuid

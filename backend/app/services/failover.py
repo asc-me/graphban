@@ -18,6 +18,7 @@ fallback is a cost and a quality change nobody consented to — a different mode
 different vendor, with no trace in the thing the user is reading. `answered_by` and `failed_over`
 are set on every call so the caller can report it.
 """
+# area: fleet
 from __future__ import annotations
 
 import logging

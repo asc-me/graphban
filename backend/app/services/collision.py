@@ -13,6 +13,7 @@ declared ones (`update_item` / P30 D10); they do not replace, and an empty write
 a write — wiping the list would read as "no collision". Overlap uses the same
 glob/dir-aware match as code-locality clustering (`clustering.shared_touchpoints`).
 """
+# area: core
 from __future__ import annotations
 
 import bisect

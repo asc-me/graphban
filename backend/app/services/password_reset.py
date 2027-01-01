@@ -23,6 +23,7 @@ request that fails validation does not burn the link the user is holding.
 and for a stronger reason: a reset usually means the account was compromised or the mailbox
 was, and leaving issued tokens valid keeps whoever has them signed in.
 """
+# area: accounts
 from __future__ import annotations
 
 import hashlib

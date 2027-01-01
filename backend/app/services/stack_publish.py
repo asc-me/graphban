@@ -23,6 +23,7 @@ inventory record the state describes; a `tool_missing` or `incomplete` state is 
 with no `counts`. A change in what either means needs a
 new advertised capability.
 """
+# area: cloud
 from __future__ import annotations
 
 from datetime import datetime, timezone

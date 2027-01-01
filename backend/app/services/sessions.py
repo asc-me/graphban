@@ -21,6 +21,7 @@ Three revocation levers, deliberately distinct:
 Key ownership at mint and owner-validation on the key lookup are GRPH-2720 (Key owners);
 this module only reads `ApiKey.session_id` for activity and the per-session live count.
 """
+# area: accounts
 from __future__ import annotations
 
 import uuid

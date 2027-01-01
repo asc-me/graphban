@@ -14,6 +14,7 @@ reported (`arbiter_pause._recent_machines` uses the same window).
 Machine names, the server's totals and the last failure are for server admins; anyone else gets
 the state and the rows of the projects they can read.
 """
+# area: fleet
 from __future__ import annotations
 
 from datetime import datetime, timedelta

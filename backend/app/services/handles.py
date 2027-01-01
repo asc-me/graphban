@@ -4,6 +4,7 @@ A handle is unique per org (`OrgMembership.handle`). On a self-hosted box with n
 account handle (`User.handle`) is unique on the box, enforced here because the column is no
 longer globally unique.
 """
+# area: core
 from __future__ import annotations
 
 import re

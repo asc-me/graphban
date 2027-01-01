@@ -63,6 +63,7 @@ sentence). The sentences live in `ci_pull_notes`. Poll timing stays in this
 process: only the leader polls, and a successor that takes the lock starts
 from a fresh clock.
 """
+# area: cloud
 from __future__ import annotations
 
 import json

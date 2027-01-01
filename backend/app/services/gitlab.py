@@ -45,6 +45,7 @@ person's PAT as an account that is not a bot. Each is refused at consent and at 
 rotation, the refusal names the kind that was offered, and nothing is written. The token
 never travels in the catalog body: it arrives on the credential call.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

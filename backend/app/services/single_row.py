@@ -4,6 +4,7 @@
 once: both find nothing, both insert, and the second gets a unique violation, which the caller
 sees as a 500.
 """
+# area: shared
 from __future__ import annotations
 
 from sqlalchemy import inspect

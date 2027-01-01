@@ -1,4 +1,5 @@
 """Memory shard service — semantic search over pgvector with a SQLite fallback."""
+# area: knowledge
 from __future__ import annotations
 
 import fnmatch

@@ -8,6 +8,7 @@ backlog/in_progress/review/done. Rate-limit aware; token stored per-org encrypte
 The tracker is AUTHORITATIVE. This adapter reads heavily and writes back only the
 constrained set. Description is READ-from-tracker only — never written back.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

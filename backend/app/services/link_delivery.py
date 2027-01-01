@@ -7,6 +7,7 @@ person owns the open PRD. Delivery rides the `directive` channel (`fleet.collect
 advances the PRD's cursor, so the PRD's other agents are not told twice. Nothing is deleted, and
 when nobody works a PRD its pending rows stay until someone does.
 """
+# area: accounts
 from __future__ import annotations
 
 from sqlalchemy import or_, select

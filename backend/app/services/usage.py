@@ -5,6 +5,7 @@ by-project table, license limits, model usage by harness, and busiest API keys.
 Agent-call telemetry is retained for only ``AGENT_CALL_RETENTION_DAYS``; longer
 ranges are served from what exists and named ``partial`` rather than padded with zeroes.
 """
+# area: accounts
 from __future__ import annotations
 
 import csv

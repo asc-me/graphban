@@ -21,6 +21,7 @@ Only FINISHED delegations keep a row (D1). A launch post whose child never claim
 swept: an attempt that never ran teaches nothing about the harness, and counting it would put
 the supervisor's failures in the harness's column.
 """
+# area: fleet
 from __future__ import annotations
 
 import logging

@@ -64,6 +64,7 @@ The console knows a spec by its doc id, never by the `remote_spec` key: the repo
 `not_on_console` list and `list_remote` all name `doc_id_of(row)`, so an `INTENT` held in
 two linked projects is reported as `INTENT` in each and marked per project.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

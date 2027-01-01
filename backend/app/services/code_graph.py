@@ -12,6 +12,7 @@ Edges are keyed by path so they can point at a not-yet-described node. Item↔co
 *not* stored here — items already carry `touchpoints`, so `neighbors` intersects those live
 (one source of truth) rather than duplicating the relation.
 """
+# area: knowledge
 from __future__ import annotations
 
 import fnmatch

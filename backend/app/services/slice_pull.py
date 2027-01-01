@@ -13,6 +13,7 @@ Offline: the local instance keeps working on the last-known slice. Do not
 refuse to load tickets because the hub is unreachable. Tracker-owned field
 edits made locally while offline are discarded on reconnect (tracker wins).
 """
+# area: cloud
 from __future__ import annotations
 
 import logging

@@ -37,6 +37,7 @@ one `medium` finding for the missing signed-commit requirement.
 No token is ever written into a record, a log line, a reason or an error: reasons carry status
 codes and exception class names only, and the forge's response body is never quoted.
 """
+# area: cloud
 from __future__ import annotations
 
 import logging

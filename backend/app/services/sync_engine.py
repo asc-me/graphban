@@ -16,6 +16,7 @@ Tracker → hub mirror: idempotent and echo-safe. The engine owns three concerns
    memory) are never overwritten. Field mapping is explicitly lossy and configurable
    per TrackerLink.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

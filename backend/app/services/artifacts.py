@@ -15,6 +15,7 @@ work a reviewer then has to undo:
   provider quota and flips reviewed rows back to queued, which quietly discards a human's
   decision — the one thing this pipeline must never do.
 """
+# area: core
 from __future__ import annotations
 
 import json

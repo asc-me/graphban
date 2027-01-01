@@ -16,6 +16,7 @@ A per-entity refusal parks that entity and does not stop the rest of the batch. 
 a timeout, and ``5xx`` leave the rows dirty and unparked, and nothing is sent again
 before ``Retry-After`` or the jittered backoff, whichever is later.
 """
+# area: cloud
 from __future__ import annotations
 
 import logging

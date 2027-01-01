@@ -4,6 +4,7 @@ An area is a part of the code (`code`) or a named subject that crosses folders (
 each with its own path list. A task holds at most one. The area is suggested from the task's
 touchpoints; a person or planner can choose or clear it, and that choice is never overwritten.
 """
+# area: core
 from __future__ import annotations
 
 import fnmatch

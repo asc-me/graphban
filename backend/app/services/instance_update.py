@@ -20,6 +20,7 @@ the newer of that cut and the newest pre-release. A choice that is not stored
 reads as Stable. Moving to Stable never offers a cut older than the version
 already running: the box stays on it and takes the next newer Stable release.
 """
+# area: accounts
 from __future__ import annotations
 
 import contextvars

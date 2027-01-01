@@ -17,6 +17,7 @@ false lesson would have scored well.
 
 `generate_digest` is not a surface: it is a template, not a model call.
 """
+# area: rules
 from __future__ import annotations
 
 import json

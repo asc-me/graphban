@@ -5,6 +5,7 @@ never read as an enforced one, so `enforced` is reserved for a rule with a serve
 path, and `tests/test_rules_registry.py` fails the PR that moves an enforcer without moving
 its entry here.
 """
+# area: rules
 from __future__ import annotations
 
 import ast

@@ -20,6 +20,7 @@ the line's `person_time` is always unavailable here; the box shows measured figu
 The range covers the ISO weeks whose Monday falls inside [`from`, `to`], as the console's
 `week_start BETWEEN from AND to` does. Nothing is cached.
 """
+# area: core
 from __future__ import annotations
 
 import math

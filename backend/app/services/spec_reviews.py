@@ -4,6 +4,7 @@ A review is a record tied to a spec version and a code commit, shown as the last
 the spec ("Security review"). It is not spec text: recording one makes no new version.
 This module holds the "Checked and found sound" / "Not checked" lists; a review missing
 either list is refused, so "reviewed" is never read as "secure"."""
+# area: core
 import hashlib
 import re
 import uuid

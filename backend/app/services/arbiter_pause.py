@@ -11,6 +11,7 @@ That moment posts ONE alert to the server's admins (`ALERT_KIND`, one row per ad
 `alerts.post_rate_limit_notice` does for a drain); it is cleared when a start succeeds. The
 person's alert about the question itself is written by `waits.hand_to_person` and is untouched.
 """
+# area: fleet
 from __future__ import annotations
 
 import uuid

@@ -16,6 +16,7 @@ derived here; a row in this registry says the entitlement EXISTS, never that it 
 
 Plan-gated to `team` / `enterprise` (D8) by `quotas.require_capacity_routing`.
 """
+# area: fleet
 from __future__ import annotations
 
 import re

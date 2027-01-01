@@ -5,6 +5,7 @@ count. Nothing rewrites earlier lines, so "resume after N" is exact rather than 
 and getting the incremental contract right on the easy case is what makes the hard ones
 (a database cursor, a rotating log) implementable against the same interface.
 """
+# area: knowledge
 from __future__ import annotations
 
 import json

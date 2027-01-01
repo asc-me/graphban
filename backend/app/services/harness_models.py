@@ -11,6 +11,7 @@ Fleet asks the harness (`known_models`) and reports it here. Three states, kept 
 Newest means `asked_at` (when the harness was asked), not when the report arrived: a report
 older than the stored one is ignored, so an out-of-order post never rolls the listing back.
 """
+# area: fleet
 from __future__ import annotations
 
 from datetime import datetime, timezone

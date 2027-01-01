@@ -9,6 +9,7 @@ This module owns the derived vocabulary that the registry, the divvy and the Fle
 read. It deliberately holds no endpoints: GRPH-331 is the data model, and D1/D2/D3 build on
 top of it.
 """
+# area: fleet
 from __future__ import annotations
 
 import json

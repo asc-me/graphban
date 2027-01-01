@@ -19,6 +19,7 @@ Three rules, each the reason for a function here:
   whatever the agent count (D19). Silence states are derived from those rows at query
   time — `never`, `quiet`, `active` — and never stored (D21).
 """
+# area: fleet
 from __future__ import annotations
 
 import logging

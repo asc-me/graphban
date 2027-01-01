@@ -15,6 +15,7 @@ through. Supervisor-read primitives are S6.
   `DUE_OUTCOMES` would-have outcomes exist, whichever first; the rule stays observing until a
   person acts.
 """
+# area: rules
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

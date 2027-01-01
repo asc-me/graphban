@@ -5,6 +5,7 @@ green golden set would prove a helper nobody serving traffic uses. One service
 layer: the router assembles auth and the payload; this module builds context
 and asks the model.
 """
+# area: fleet
 from __future__ import annotations
 
 from sqlalchemy.orm import Session

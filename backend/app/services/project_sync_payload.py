@@ -9,6 +9,7 @@ Actors are a display label. The link stores no org member list, so an email
 is never a label. API keys, enrolment codes, seat ids, embeddings, transcripts
 and box settings are not fields of any allow-list, so they are not read.
 """
+# area: cloud
 from __future__ import annotations
 
 import hashlib

@@ -36,6 +36,7 @@ outside the worktree. They overlap because they are answers to nearly the same q
 they are not the same list and must not be merged into one: the shim's is operator-tunable per
 wave, this one is a fixed reading vocabulary, and they ship in different distributions.
 """
+# area: core
 from __future__ import annotations
 
 import re

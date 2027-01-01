@@ -5,6 +5,7 @@ REST routers for user actions — so every accepted mutation captures who did it
 Recording never raises into the caller: an audit failure must not fail the
 operation it audits (best-effort, logged).
 """
+# area: accounts
 from __future__ import annotations
 
 import logging

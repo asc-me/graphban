@@ -41,6 +41,7 @@ advisory rule rather than a setting, so for a capacity-routed claimant the reser
 A claimant that declared no entitlement, or an org not on a capacity-routing plan, is not routed
 at all: `gate` returns None and the claim is exactly what it was before S4.
 """
+# area: core
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
