@@ -121,6 +121,10 @@ describe("GRPH-2142 Markdown", () => {
     expect(container.querySelector("pre")!.textContent).toBe("<!-- kept -->");
     expect(container.textContent).not.toContain("gone");
   });
+
+  it("keeps a comment inside inline code and drops one beside it", () => {
+    expect(stripComments("a `<!-- x -->` b <!-- y --> c")).toBe("a `<!-- x -->` b  c");
+  });
 });
 
 describe("GRPH-3006 markdown links", () => {
