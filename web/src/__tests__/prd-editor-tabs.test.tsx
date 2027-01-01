@@ -40,6 +40,7 @@ const mocks = vi.hoisted(() => ({
   prdEvidence: vi.fn(),
   auditCoverage: vi.fn(),
   items: vi.fn(),
+  prdAi: vi.fn(async () => ({ text: "added text" })),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -57,6 +58,7 @@ vi.mock("@/lib/api", () => ({
     prdEvidence: mocks.prdEvidence,
     auditCoverage: mocks.auditCoverage,
     items: mocks.items,
+    prdAi: mocks.prdAi,
   },
 }));
 
@@ -170,11 +172,16 @@ describe("the PRD editor's six tabs (PRD-47 S4)", () => {
     expect(grill.textContent).not.toContain("✦");
   });
 
-  it("shows the PRD AI commands in the toolbar (PRD-47 S4)", async () => {
+  it("keeps the PRD AI commands in one Assist menu, and each one runs (PRD-47 S4, GRPH-3685)", async () => {
     await show();
-    expect(screen.getByRole("button", { name: "Expand" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Generate risks" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Summarize" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Expand" })).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("prd-assist"));
+    expect(await screen.findByRole("menuitem", { name: "Expand" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Generate risks" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Summarize" })).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Summarize" }));
+    expect(mocks.prdAi).toHaveBeenCalledWith("GRPH-P47", "summarize");
   });
 
   it("mounts the acceptance panel on the acceptance tab", async () => {
