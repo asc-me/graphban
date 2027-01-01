@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   closeReport: vi.fn(),
   myMemberships: vi.fn(),
   answerSpecLive: vi.fn(),
+  requestRebaseline: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -51,6 +52,7 @@ vi.mock("@/lib/api", () => ({
     closeReport: mocks.closeReport,
     myMemberships: mocks.myMemberships,
     answerSpecLive: mocks.answerSpecLive,
+    requestRebaseline: mocks.requestRebaseline,
   },
 }));
 
@@ -365,5 +367,65 @@ describe("PRD page asks whether a closed PRD's spec versions are live (GRPH-3388
     const row = await screen.findByTestId("spec-live-row");
     expect(row).toHaveTextContent("approved, not live");
     expect(within(row).queryByRole("button")).toBeNull();
+  });
+});
+
+/** GRPH-3651: the diagram line and the phone's pane switch. CSS visibility is measured in
+ *  e2e/prd-phone-layout.play.ts; jsdom sees which pane carries the phone-hidden class. */
+describe("PrdEditorView approved PRD and phone panes", () => {
+  const PLAIN = "## S1\n\nBuild it.";
+  const DIAGRAM = "## S1\n\n```mermaid\nflowchart TD\n  a --> b\n```\n";
+
+  it("says nothing about a diagram when an approved PRD has none", async () => {
+    await show("approved", "", { body: PLAIN });
+    await waitFor(() => expect(screen.getByTestId("prd-source")).toHaveValue(PLAIN));
+    expect(screen.queryByText(/This diagram is part of/)).toBeNull();
+    expect(screen.getByTestId("request-rebaseline")).toHaveTextContent("Request a rebaseline to change this approved PRD.");
+  });
+
+  it("names the diagram when an approved PRD has one, indented like the source", async () => {
+    await show("approved", "", { body: DIAGRAM });
+    // The preview names it under the drawing too; this is the line above the source.
+    const source = await screen.findByTestId("prd-source-pane");
+    const line = await within(source).findByTestId("diagram-baseline-refusal");
+    expect(line).toHaveTextContent("This diagram is part of");
+    expect(line).toHaveClass("px-5");
+    expect(screen.getByTestId("request-rebaseline")).toHaveTextContent("change a diagram in this approved PRD.");
+  });
+
+  it("requests a rebaseline for an approved PRD with no diagram", async () => {
+    mocks.requestRebaseline.mockResolvedValue({});
+    await show("approved", "", { body: PLAIN });
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Rebaseline reason"), "wrong number");
+    await user.click(screen.getByRole("button", { name: "Request rebaseline" }));
+    expect(mocks.requestRebaseline).toHaveBeenCalledWith("GRPH-P103", { reason_type: "correction", reason: "wrong number" });
+  });
+
+  it("starts on Preview and keeps unsaved text across the Source switch", async () => {
+    await show("draft", "", { body: PLAIN });
+    await waitFor(() => expect(screen.getByTestId("prd-source")).toHaveValue(PLAIN));
+    const user = userEvent.setup();
+    const pane = within(screen.getByTestId("prd-pane-switch"));
+    const source = screen.getByTestId("prd-source-pane");
+    const view = screen.getByTestId("prd-view-pane");
+    expect(source).toHaveClass("max-md:hidden");
+    expect(view).not.toHaveClass("max-md:hidden");
+    expect(pane.getByRole("button", { name: "Preview" })).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(pane.getByRole("button", { name: "Source" }));
+    expect(source).not.toHaveClass("max-md:hidden");
+    expect(view).toHaveClass("max-md:hidden");
+    await user.type(screen.getByTestId("prd-source"), " More.");
+
+    await user.click(pane.getByRole("button", { name: "Preview" }));
+    expect(source).toHaveClass("max-md:hidden");
+    await user.click(pane.getByRole("button", { name: "Source" }));
+    expect(screen.getByTestId("prd-source")).toHaveValue(`${PLAIN} More.`);
+
+    // A tab tapped from Source shows what it names.
+    await openTab("Coverage");
+    expect(view).not.toHaveClass("max-md:hidden");
+    expect(source).toHaveClass("max-md:hidden");
   });
 });

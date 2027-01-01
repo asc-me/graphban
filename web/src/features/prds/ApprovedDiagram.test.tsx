@@ -171,7 +171,7 @@ describe("approved diagrams", () => {
     expect(within(card).getByTestId("diagram-rebaseline").getAttribute("href")).toBe("/prds/GRPH-P2#request-rebaseline");
     expect(screen.queryByText("applied")).toBeNull();
 
-    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await user.click(within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name: "Preview" }));
     await waitFor(() => expect(source()).toHaveValue(FLOW), { timeout: 5000 });
     expect(await bodyHash(source().value)).toBe(hash);
     expect(mocks.updatePrd).not.toHaveBeenCalled();
