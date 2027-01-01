@@ -765,6 +765,9 @@ def set_repos(project: Project, raw: list[str] | None) -> list[str]:
             out.append(norm)
     project.repos = out
     project.repo_url = out[0] if out else None
+    from app.services.repo_visibility import forget_unowned
+
+    forget_unowned(project)
     return out
 
 
