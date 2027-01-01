@@ -468,14 +468,19 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
   );
   expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
   await page.evaluate(() => document.fonts.ready);
+
+  // GRPH-3621 failed with the original fixture, which loaded only index.css.
+  // Use the same system stacks even when the app's web fonts are available.
+  const fallback = await page.addStyleTag({
+    content: ":root { --font-sans: system-ui, sans-serif; --font-mono: ui-monospace, monospace; }",
+  });
+  await expect(page.getByTestId("ticket-chip-bounces").first()).toHaveCSS("font-family", "ui-monospace, monospace");
+  await measure();
+  await fallback.evaluate((style) => style.remove());
   await measure();
 
-  // With no woff loaded the fallback "2" is 9px tall and clears a full cap by 0.4px.
-  // font-display:swap then draws IBM Plex Mono: that "2" is 11px tall, starts 2.69px
-  // down the 18px pill, and crosses. Reload the latin file the page just fetched,
-  // with the ascent raised, on the bounce chips only, and require the same outline
-  // check to hold. Height has to grow, or the face did not apply and the check
-  // measured Plex again.
+  // Check a taller text box even on machines with a short system font. Raise the
+  // ascent of the loaded Plex face on the bounce chips and verify the change.
   const plexHeight = await page.evaluate(() => {
     const chip = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
     const node = [...(chip?.childNodes ?? [])].find((n) => (n.nodeValue ?? "").trim() === "2");

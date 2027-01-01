@@ -60,13 +60,11 @@
   row-gap: 0.125rem;
 }
 
-/* Leave room for the bounce mark beside a nine-character id in a narrow station.
-   These stations are 76.5px, so a rule at min-width 110px never reaches them.
-   Padding is 2px. Until IBM Plex Mono's file arrives, font-display:swap draws the
-   count with the next face: the "2" is 9px tall, 3.69px from the top of the 18px
-   pill, and clears a full cap by 0.4px. Once that file is the face, the "2" is
-   11px tall and starts 2.69px down, and it crosses — CORE-1030 and OPS-302.
-   More padding-right wraps the nine-character id, so the cap is 4px instead. */
+/* GRPH-3621. In a 76.5px station, a full cap cuts into the bounce count's text
+   box. On Linux with WenQuanYi Zen Hei Mono, the 11px-tall digit starts 2.69px
+   below the top of the 18px pill and ends 3px from the right edge. Its top
+   corner falls 0.71px outside the inner border. The 4px radius keeps the count
+   inside while leaving room for a nine-character ID on the same line. */
 @container (width < 110px) {
   .live-pill.live-pill-bounced {
     padding: 2px;
@@ -87,8 +85,7 @@
     font-size: 12px;
   }
 
-  /* Wide stations have room for 6px before the round end. CORE-1030 and OPS-302
-     sit in the narrow rule above; this padding does not reach them. */
+  /* Wide stations have room for 6px before the round end. */
   .live-pill-bounced {
     padding-right: 0.375rem;
   }
