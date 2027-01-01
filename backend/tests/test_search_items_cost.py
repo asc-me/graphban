@@ -117,7 +117,7 @@ def test_a_previous_test_leaves_the_sweep_boundary_two_calls_away():
     {"fields": "full"}, {}, {"hold": True}, {"fields": "full", "cross_project_waits": True},
     {"fields": "full", "claims": True}],
     ids=["full", "lean", "hold", "waits", "claims"])
-@pytest.mark.parametrize("status", ["blocked", "done"])
+@pytest.mark.parametrize("status", ["blocked", "done", "review"])
 def test_statements_do_not_grow_with_the_page(client, key, statements, args, status):  # noqa: F811
     from app.services import agent_calls
 

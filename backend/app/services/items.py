@@ -920,6 +920,7 @@ def batched_row_lookups(db: Session, items: list[Item]):
     ambiguity it must refuse. Without it the get queries per rendered row and the page is
     N+1 again.
     """
+    from app.services import harness as harness_svc
     from app.services import waits as waits_svc
 
     prd_ids = {i.prd_id for i in items if i.prd_id}
@@ -932,7 +933,7 @@ def batched_row_lookups(db: Session, items: list[Item]):
     db.info.setdefault("gb_complete_ids", {})[Prd] = rows
     try:
         with waits_svc.batched(db, items), flow_stages_svc.batched_review_since(db, items), \
-                batched_holders(db, items):
+                batched_holders(db, items), harness_svc.batched_publish_pending(db, items):
             yield held
     finally:
         db.info.get("gb_complete_ids", {}).pop(Prd, None)
