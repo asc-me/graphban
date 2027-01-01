@@ -8,9 +8,12 @@ checked. A refused login reports the target unreadable, never up to date.
 from __future__ import annotations
 
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from . import hostos
 
 #: What `gh` says when it holds no usable credential. Lower case; matched as substrings.
 _NO_AUTH_MARKS = (
@@ -378,29 +381,39 @@ def target_branch_counts(directory: Path | str, _repo: str, target_repo: str, *,
     """
     import json
 
-    current = now or wall_now()
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    cached = load_branch_counts_cache(directory, target_repo)
-    if cached is not None and not branch_counts_due(
-            cached.get("fetched_at") if isinstance(cached.get("fetched_at"), str) else None,
-            now=current):
-        value = cached.get("branches")
-        return value if isinstance(value, list) else None
-    branches = read_branch_merge_counts(
-        target_repo, repo_path=repo_path, default_branch=default_branch,
-        now=current, timeout=timeout)
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
     path = branch_counts_cache_path(directory, target_repo)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({
-        "target_repo": target_repo,
-        "fetched_at": current.isoformat(),
-        "branches": branches,
-    }, indent=2, sort_keys=True))
-    tmp.replace(path)
-    return branches
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock on a separate file so replacing the JSON never changes what
+    # competing watchers lock. Closing the descriptor releases it on both platforms.
+    with path.with_suffix(".lock").open("a+b") as lock:
+        while True:
+            try:
+                hostos.lock_exclusive(lock.fileno())
+                break
+            except hostos.AlreadyLocked:
+                time.sleep(0.05)
+
+        # A watcher we waited for may have published a success or a failure.
+        current = now or wall_now()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        cached = load_branch_counts_cache(directory, target_repo)
+        if cached is not None and not branch_counts_due(
+                cached.get("fetched_at") if isinstance(cached.get("fetched_at"), str) else None,
+                now=current):
+            value = cached.get("branches")
+            return value if isinstance(value, list) else None
+        branches = read_branch_merge_counts(
+            target_repo, repo_path=repo_path, default_branch=default_branch,
+            now=current, timeout=timeout)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            "target_repo": target_repo,
+            "fetched_at": current.isoformat(),
+            "branches": branches,
+        }, indent=2, sort_keys=True))
+        tmp.replace(path)
+        return branches
 
 
 def target_capabilities(target_repo: str, *, repo_path: Path | str = ".",

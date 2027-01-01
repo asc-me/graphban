@@ -16,13 +16,15 @@ from __future__ import annotations
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 
 import httpx
 import pytest
 
-from gbfleet import cli, upstream_sync, watcher
+from gbfleet import cli, hostos, upstream_sync, watcher
 from gbfleet.client import Graphban, SPEND_LIMITS_PATH
 
 NOW = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -346,6 +348,43 @@ def test_branch_counts_are_refreshed_at_most_every_six_hours(monkeypatch, tmp_pa
     upstream_sync.target_branch_counts(
         state, REPO, TARGET, repo_path=tmp_path, default_branch="main", now=after)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("result", [[{"name": "main", "merged_count": 2}], None])
+def test_overlapping_watchers_share_one_refresh(monkeypatch, tmp_path, result):
+    """Hold the first read open until the second watcher reaches the same target."""
+    started = Event()
+    overlap = Event()
+    calls = []
+    lock = hostos.lock_exclusive
+
+    def observe_lock(fd):
+        try:
+            lock(fd)
+        except hostos.AlreadyLocked:
+            overlap.set()
+            raise
+
+    def counts(target, **kw):
+        calls.append(target)
+        if started.is_set():
+            # Without exclusion the second caller reaches GitHub too.
+            overlap.set()
+        else:
+            started.set()
+            assert overlap.wait(10)
+        return result
+
+    monkeypatch.setattr(hostos, "lock_exclusive", observe_lock)
+    monkeypatch.setattr(upstream_sync, "read_branch_merge_counts", counts)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(upstream_sync.target_branch_counts, tmp_path, "one/fork",
+                            TARGET, now=NOW)
+        assert started.wait(10)
+        second = pool.submit(upstream_sync.target_branch_counts, tmp_path, "two/fork",
+                             "upstream/project", now=NOW)
+        assert first.result() == second.result() == result
+    assert calls == [TARGET]
 
 
 def test_distinct_sources_share_one_refresh_for_the_same_target(monkeypatch, tmp_path):
