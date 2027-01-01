@@ -52,11 +52,10 @@ for (const width of [1440, 1000, 390]) {
 
 test("at 1440px the first heading starts within 160px of the top of the page", async ({ page }) => {
   await open(page, 1440);
-  // Measured from the top of the reading area: the bands above it (facts, specs) belong to the
-  // facts ticket, which moves them into their own column.
-  const top = (await page.getByTestId("prd-read").boundingBox())!.y;
+  await expect(page.getByTestId("spec-facts")).toHaveCount(0);
+  await expect(page.getByTestId("prd-specs")).toHaveCount(0);
   const box = (await page.locator("#problem").boundingBox())!;
-  expect(box.y - top).toBeLessThanOrEqual(160);
+  expect(box.y).toBeLessThanOrEqual(160);
 });
 
 test("at 390px the outline is a menu that closes after a choice", async ({ page }) => {

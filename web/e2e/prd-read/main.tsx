@@ -48,7 +48,7 @@ function answer(path: string): unknown {
   if (path === "/api/auth/me/memberships") return [{ project_id: PROJECT.id, project_name: PROJECT.name, accent: "", role: "member", access: "write" }];
   if (path === `/api/prds/${PRD.id}`) return PRD;
   if (path === `/api/specs/prds/${PRD.id}`) {
-    return { prd_id: PRD.id, status: PRD.status, version: PRD.version, content_hash: HASH, baseline_hash: HASH, baseline_version: "v1.0", design_set: null, specs: [] };
+    return { prd_id: PRD.id, status: PRD.status, version: PRD.version, content_hash: HASH, baseline_hash: null, baseline_version: null, design_set: null, specs: [] };
   }
   if (path === "/api/platform") return { effective_chat_provider: "anthropic" };
   if (path.startsWith("/api/events")) return { results: [], total: 0, limit: 50, offset: 0, has_more: false };

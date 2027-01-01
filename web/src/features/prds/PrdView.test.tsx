@@ -183,4 +183,14 @@ describe("who can edit", () => {
     expect(screen.getByTestId("prd-save")).toHaveTextContent("Save");
     expect(screen.getByTestId("prd-read")).toHaveTextContent("More.");
   });
+
+  it("leaves the facts and specs bands out of Read, and keeps them in Edit", async () => {
+    await show("draft", "write", "?view=read");
+    expect(screen.queryByTestId("spec-facts")).toBeNull();
+    expect(screen.queryByTestId("prd-specs")).toBeNull();
+    cleanup();
+    await show("draft", "write", "?view=edit");
+    expect(await screen.findByTestId("spec-facts")).toBeInTheDocument();
+    expect(screen.getByTestId("prd-specs")).toBeInTheDocument();
+  });
 });

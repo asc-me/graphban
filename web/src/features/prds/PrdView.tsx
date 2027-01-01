@@ -187,7 +187,7 @@ function ExistingPrd({ id }: { id: string }) {
           </Button>
         )}
       </ReaderHeader>
-      <PrdBands prd={prd} body={body} saveErr={saveErr} broken={broken} refresh={refresh} />
+      <PrdBands prd={prd} body={body} saveErr={saveErr} broken={broken} refresh={refresh} factsAboveText={view === "edit"} />
       {view === "edit" ? (
         <PrdEditorView prd={prd} body={body} setBody={setBody} closed={closed} />
       ) : (

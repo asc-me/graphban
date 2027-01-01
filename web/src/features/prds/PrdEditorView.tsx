@@ -237,9 +237,12 @@ export function useRefreshPrd(id: string, projectId: string) {
 }
 
 /** The bands over both views: facts, specs, the closed PRD's live question, the rebaseline
- *  action, renumber and watcher notices, and what the last save said. */
-export function PrdBands({ prd, body, saveErr, broken, refresh }: {
+ *  action, renumber and watcher notices, and what the last save said. Read leaves the facts
+ *  and specs bands out: they sit above the text today, and the facts column is a later ticket
+ *  (GRPH-3682, GRPH-3683). */
+export function PrdBands({ prd, body, saveErr, broken, refresh, factsAboveText = true }: {
   prd: import("@/lib/types").Prd; body: string; saveErr: string; broken: BrokenCitation[]; refresh: () => void;
+  factsAboveText?: boolean;
 }) {
   const id = prd.id;
   const closed = prd.status === "closed";
@@ -250,8 +253,8 @@ export function PrdBands({ prd, body, saveErr, broken, refresh }: {
   const hasDiagram = diagramFenceSignature(body) !== "";
   return (
     <>
-      <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
-      <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />
+      {factsAboveText && <SpecFactsBand status={prd.status} facts={facts} closed={closed} />}
+      {factsAboveText && <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />}
       {closed && <SpecLivePanel prdId={id} projectId={prd.project_id} facts={facts} onAnswered={refresh} />}
       {diagramLocked && <RebaselineAction prdId={id} hasDiagram={hasDiagram} onDone={refresh} />}
       <RenumberNotice
