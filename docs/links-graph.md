@@ -81,6 +81,10 @@ owner of the from project clears the legacy fixes-only limit, including a save t
 list unchanged; a save by an owner of only the to project leaves that limit set. Each
 change is one `change_link_actions` event on both projects' activity.
 
+## Asking with an action list (GRPH-3667)
+
+A link is asked for with an action list for each direction and a choice to agree a contract (defaults: all eight, yes). A person who owns both projects gets a live link; anyone else with write access to their own project gets a request, which the asker may change or withdraw until it is answered. The other owner may turn actions off when accepting, never on one that was not asked for, and the asker's Activity names what was turned off. `GET /api/projects/{id}/links` shows A→B and B→A as one link, and removing it removes both rows.
+
 ## Contract negotiation (GRPH-3668)
 
 A project link can carry one open contract negotiation: clauses and turns stored in

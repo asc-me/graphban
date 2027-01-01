@@ -818,6 +818,10 @@ def _project_link_rows(db: Session, project_id: str, now, user: User | None = No
             "from": {"id": link.from_project_id, "name": src.name if src is not None else None},
             "to": {"id": link.to_project_id, "name": dst.name if dst is not None else None},
             "can_decide": can_decide,
+            # GRPH-3667: what the asker wants, each direction; the owner may trim it.
+            "forward_actions": list(link.forward_actions or []),
+            "back_actions": list(link.back_actions or []),
+            "agree_contract": bool(link.agree_contract is None or link.agree_contract),
             "view": "needs_you", "group": "other", "rank_reason": "a link to decide",
             "next_step": "You accept or decline the link",
             "issue": PROJECT_LINK_ALLOWS,

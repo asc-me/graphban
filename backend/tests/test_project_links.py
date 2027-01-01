@@ -193,10 +193,15 @@ def test_rest_create_writes_both_ledgers_and_lists_direction(client, auth):
     assert outgoing.status_code == 200
     got = outgoing.json()["results"]
     assert set(got[0].pop("actions")) == {"forward", "back"}  # GRPH-3666
+    merged = [got[0].pop(k) for k in ("other_project_id", "link_ids", "rows",
+                                      "mine_in_other", "other_in_mine")]  # GRPH-3667
+    assert merged[:2] == [target, [link["id"]]]
     assert got == [{**link, "direction": "out", "can_answer": False}]
     incoming = client.get(f"/api/projects/{target}/links", headers=auth)
     got = incoming.json()["results"]
     assert set(got[0].pop("actions")) == {"forward", "back"}
+    for k in ("other_project_id", "link_ids", "rows", "mine_in_other", "other_in_mine"):
+        got[0].pop(k)
     assert got == [{**link, "direction": "in", "can_answer": False}]
 
 
@@ -219,7 +224,9 @@ def test_reach_is_the_direct_target_only(client, auth):
         s.close()
 
     listed = client.get(f"/api/projects/{a}/links", headers=auth).json()["results"]
-    ends = {(row["from_project_id"], row["to_project_id"]) for row in listed}
+    # A->B and B->A show as one entry for B (GRPH-3667), each row still there.
+    assert [row["other_project_id"] for row in listed] == [b]
+    ends = {(r["from_project_id"], r["to_project_id"]) for r in listed[0]["rows"]}
     assert ends == {(a, b), (b, a)}
     assert all(c not in (row["from_project_id"], row["to_project_id"]) for row in listed)
 

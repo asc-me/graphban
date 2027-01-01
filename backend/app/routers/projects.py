@@ -125,6 +125,24 @@ def create_project(
 class ProjectLinkIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     to_project_id: str
+    # GRPH-3667: what each side's agents may do in the other project, and whether
+    # the two sides agree a contract. Left out gives all eight, and yes.
+    forward_actions: list[str] | None = None
+    back_actions: list[str] | None = None
+    agree_contract: bool | None = None
+
+
+class ProjectLinkChangeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    forward_actions: list[str] | None = None
+    back_actions: list[str] | None = None
+    agree_contract: bool | None = None
+
+
+class LinkAcceptIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    forward_actions: list[str] | None = None
+    back_actions: list[str] | None = None
 
 
 @router.post("/{project_id}/links")
@@ -147,7 +165,8 @@ def create_project_link(
         authz.require_write_membership(db, user.id, to_id)
         link, created = project_links_svc.create(
             db, from_project_id=project_id, to_project_id=to_id,
-            user_id=user.id,
+            user_id=user.id, forward_actions=body.forward_actions,
+            back_actions=body.back_actions, agree_contract=body.agree_contract,
         )
     except NotFound as e:
         raise HTTPException(404, str(e)) from e
@@ -162,6 +181,45 @@ def create_project_link(
             project_ids=(link.from_project_id, link.to_project_id),
         )
     return JSONResponse(payload, status_code=201 if created else 200)
+
+
+@router.patch("/{project_id}/links/{link_id}")
+def change_project_link_request(
+    project_id: str,
+    link_id: str,
+    body: ProjectLinkChangeIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The asker changes a request's action lists or contract choice until it is
+    answered (GRPH-3667). Withdrawing it is the DELETE on this route."""
+    authz.require_writable(db, user.id, project_id)
+    link = db.get(ProjectLink, link_id)
+    if link is None or link.from_project_id != project_id:
+        raise HTTPException(404, "link not found")
+    try:
+        project_links_svc.change_request(
+            db, link, user_id=user.id, forward_actions=body.forward_actions,
+            back_actions=body.back_actions, agree_contract=body.agree_contract)
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    return project_links_svc.as_dict(link)
+
+
+@router.get("/{project_id}/link-targets")
+def list_link_targets(
+    project_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Projects this person can pick to link to, each saying they own it, its
+    owner will be asked, or why it cannot be picked (GRPH-3667)."""
+    authz.require_readable(db, user.id, project_id)
+    return {"results": project_links_svc.link_targets(db, project_id, user.id)}
 
 
 @router.delete("/{project_id}/links/{link_id}")
@@ -195,6 +253,20 @@ def remove_project_link(
             db, link, surface="rest", user=user, action="remove_project_link",
             project_ids=(link.from_project_id, link.to_project_id),
         )
+    # One link for both directions: removing it removes the other row too (GRPH-3667).
+    other = project_links_svc.find(db, link.to_project_id, link.from_project_id)
+    if other is not None:
+        try:
+            other, other_removed = project_links_svc.remove(
+                db, from_project_id=other.from_project_id, to_project_id=other.to_project_id,
+                user_id=user.id)
+        except Validation as e:
+            raise HTTPException(422, str(e)) from e
+        if other_removed:
+            events_svc.record_project_link(
+                db, other, surface="rest", user=user, action="remove_project_link",
+                project_ids=(other.from_project_id, other.to_project_id),
+            )
     return JSONResponse(payload, status_code=200)
 
 
@@ -1185,7 +1257,9 @@ def send_back_link_contract(
             db, negotiation_id=nid, user_id=user.id, note=body.note))
 
 
-def _decide_link(db: Session, user: User, link_id: str, accept: bool):
+def _decide_link(db: Session, user: User, link_id: str, accept: bool,
+                 forward_actions: list[str] | None = None,
+                 back_actions: list[str] | None = None):
     """Only a signed-in person who owns the linked project answers (GRPH-3496).
 
     A person who cannot read either end gets 404. An admin, a writer or the owner of
@@ -1199,7 +1273,13 @@ def _decide_link(db: Session, user: User, link_id: str, accept: bool):
         link.consent == "requested" or (accept and link.made_before_owners_asked)
     ):
         raise HTTPException(409, project_links_svc.filing_state(link))
-    if project_links_svc.decide(db, link, user_id=user.id, accept=accept):
+    try:
+        decided = project_links_svc.decide(
+            db, link, user_id=user.id, accept=accept,
+            forward_actions=forward_actions, back_actions=back_actions)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    if decided:
         events_svc.record_project_link(
             db, link, surface="rest", user=user,
             action="accept_project_link" if accept else "decline_project_link",
@@ -1211,11 +1291,16 @@ def _decide_link(db: Session, user: User, link_id: str, accept: bool):
 @links_router.post("/{link_id}/accept")
 def accept_project_link(
     link_id: str,
+    body: LinkAcceptIn | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """The owner of the linked project agrees to a request; the link goes live."""
-    return _decide_link(db, user, link_id, True)
+    """The owner of the linked project agrees to a request; the link goes live.
+
+    An optional list for either direction turns actions off. Naming one that was
+    not asked for is refused (GRPH-3667)."""
+    body = body or LinkAcceptIn()
+    return _decide_link(db, user, link_id, True, body.forward_actions, body.back_actions)
 
 
 @links_router.post("/{link_id}/decline")
