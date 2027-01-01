@@ -2920,24 +2920,27 @@ def _until_with_adapter(rest: list[str]) -> list[str] | None:
     return [rest[0], "--adapter", adapter, *rest[1:]]
 
 
-def _repo_is_relative(value: str) -> bool:
-    """Whether `--repo` is relative to this process, so the service would refuse it.
+def _service_repo(value: str) -> str:
+    """The `--repo` `gbfleet service install` will accept (GRPH-3720).
 
-    `os.path.isabs`, not `Path.is_absolute`. On Windows pathlib says `/r` has no
-    drive, so it is relative, and `Path("/r").resolve()` becomes `D:\\r`.
-    `os.path.isabs("/r")` is true there, and that path is forwarded unchanged.
+    The service refuses `not Path(repo).is_absolute()` before `install_args` runs.
+    Decide with that same check. On Windows a leading slash has no drive, so
+    pathlib calls `/r` relative and `Path("/r").resolve()` is `D:\\r`, which the
+    service accepts. `os.path.isabs("/r")` is true on 3.12 and false from 3.13,
+    so it does not match the service on either reading.
     """
-    return bool(value) and not os.path.isabs(value)
+    if value and not Path(value).is_absolute():
+        return str(Path(value).resolve())
+    return value
 
 
 def _absolute_service_repo(argv: list[str]) -> list[str]:
     """Replace a relative `--repo` after `--` with the checkout it names (GRPH-3720).
 
-    `gbfleet service install` refuses a relative `--repo` before `install_args` can
-    resolve it. A relative path stored in the unit is read later against the
-    supervisor's working directory, not the checkout this command was typed in.
-    Resolve here, while that checkout is still the process cwd, and forward the
-    absolute path. An absolute `--repo` is left as written.
+    A relative path stored in the unit is read later against the supervisor's
+    working directory, not the checkout this command was typed in. Resolve here,
+    while that checkout is still the process cwd, and forward the absolute path.
+    An absolute `--repo` is left as written.
     """
     try:
         cut = argv.index("--")
@@ -2949,16 +2952,11 @@ def _absolute_service_repo(argv: list[str]) -> list[str]:
     while i < len(tail):
         arg = tail[i]
         if arg == "--repo" and i + 1 < len(tail):
-            value = tail[i + 1]
-            if _repo_is_relative(value):
-                value = str(Path(value).resolve())
-            out.extend((arg, value))
+            out.extend((arg, _service_repo(tail[i + 1])))
             i += 2
             continue
         if arg.startswith("--repo="):
-            value = arg.split("=", 1)[1]
-            if _repo_is_relative(value):
-                value = str(Path(value).resolve())
+            value = _service_repo(arg.split("=", 1)[1])
             out.append(f"--repo={value}")
             i += 1
             continue

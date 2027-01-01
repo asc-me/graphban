@@ -91,16 +91,18 @@ def test_service_install_resolves_a_relative_repo_before_forwarding(fake, tmp_pa
     assert repo != "."
 
 
-def test_a_leading_slash_repo_is_not_glued_to_the_current_drive(monkeypatch, tmp_path):
-    """GRPH-3720. Windows `Path('/r').is_absolute()` is false and `resolve()`
-    yields `D:\\r`, which is what CI's doctor test saw. `os.path.isabs('/r')`
-    is true, so that argument is forwarded as written. `.` is still resolved.
+def test_a_path_the_service_calls_relative_is_resolved(monkeypatch, tmp_path):
+    """GRPH-3720. The service refuses `not Path(repo).is_absolute()`. On Windows
+    that is `/r`: pathlib says it has no drive, and `resolve()` is `D:\\r`, which
+    the service accepts. `os.path.isabs('/r')` is true on 3.12, so deciding with
+    it forwards a path the service then refuses.
 
-    Sabotage: decide with `Path.is_absolute` and `/r` becomes a drive path.
+    Sabotage: decide with `os.path.isabs` and `/r` is forwarded unchanged.
     """
     monkeypatch.chdir(tmp_path)
     real_is_absolute = Path.is_absolute
     real_resolve = Path.resolve
+    real_isabs = os.path.isabs
 
     def windows_is_absolute(self):
         # pathlib on Windows: a leading slash has no drive, so it is relative.
@@ -113,16 +115,19 @@ def test_a_leading_slash_repo_is_not_glued_to_the_current_drive(monkeypatch, tmp
             return Path("D:/r")
         return real_resolve(self, *args, **kwargs)
 
+    def windows_312_isabs(value):
+        # 3.12 called this absolute. 3.13 agrees with pathlib and returns false.
+        if value == "/r":
+            return True
+        return real_isabs(value)
+
     monkeypatch.setattr(Path, "is_absolute", windows_is_absolute)
     monkeypatch.setattr(Path, "resolve", windows_resolve)
+    monkeypatch.setattr(os.path, "isabs", windows_312_isabs)
 
     forwarded = _absolute_service_repo(
         ["gbfleet", "service", "install", "--", "--repo", "/r", "--on", "target-moved"])
-    assert forwarded[forwarded.index("--repo") + 1] == "/r"
-
-    dot = _absolute_service_repo(
-        ["gbfleet", "service", "install", "--", "--repo", "."])
-    assert dot[dot.index("--repo") + 1] == str(tmp_path.resolve())
+    assert forwarded[forwarded.index("--repo") + 1] == "D:/r"
 
 
 def test_service_install_leaves_an_absolute_repo_as_written(fake, tmp_path):
