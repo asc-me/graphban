@@ -25,8 +25,9 @@ def _child(repo: Path, tmp_path: Path, *, with_module=True) -> str:
     tree = tmp_path / "wt"
     _sh(repo, "worktree", "add", "-q", "-b", "child", str(tree), "root")
     if with_module:
-        (tree / "pkg/m2.py").write_text(fixture.BUILD[2][3])
-    (tree / "tests/test_m2.py").write_text(fixture._test_file("m2", "clamp", fixture.BUILD[2][4]))
+        for rel, src in fixture.BUILD_REFS["a1-truncate-ref"][0].items():
+            (tree / rel).write_text(src)
+    (tree / fixture.TEST_PATH["a1-truncate-ref"]).write_text(fixture.BUILD_REFS["a1-truncate-ref"][1])
     for d in ("pkg", "tests"):
         (tree / d / "__pycache__").mkdir()
         (tree / d / "__pycache__/m2.cpython-315.pyc").write_bytes(b"\0")
@@ -37,7 +38,7 @@ def _child(repo: Path, tmp_path: Path, *, with_module=True) -> str:
 
 def _task():
     tpl = suite_mod.load(suite_mod.template_manifest())
-    task = next(t for t in tpl.tasks if t.id == "build-clamp")
+    task = next(t for t in tpl.tasks if t.id == "build-fix-truncate")
     return task
 
 
