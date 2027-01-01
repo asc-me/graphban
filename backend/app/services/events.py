@@ -5,7 +5,7 @@ REST routers for user actions — so every accepted mutation captures who did it
 Recording never raises into the caller: an audit failure must not fail the
 operation it audits (best-effort, logged).
 """
-# area: accounts
+# area: shared
 from __future__ import annotations
 
 import logging
@@ -21,7 +21,7 @@ logger = logging.getLogger("graphban.events")
 
 # Named handlers, registered by `app.event_setup` (GRPH-3596). `events` is the shared base and
 # calls these where it once imported `handles`, `project_sync_outbox` and `observations`.
-REQUIRED_HANDLERS = ("project_handle", "note_event", "on_refusal")
+REQUIRED_HANDLERS = ("project_handle", "note_event", "on_refusal", "resolve_key")
 _HANDLERS: dict[str, object] = {}
 
 
@@ -210,14 +210,13 @@ def record_refusal(db: Session, *, rule_id: str | None, surface: str, where: str
 
 def _target_project(db: Session, target_type: str, target_id: str) -> str | None:
     from app.models import Item, MemoryShard, Prd
-    from app.services import keys
 
     try:
         if target_type == "shard":
             row = db.get(MemoryShard, target_id)
             return row.project_id if row is not None else None
         model = Item if target_type == "item" else Prd
-        row = db.get(model, keys.resolve(db, target_id, target_type) or target_id)
+        row = db.get(model, handler("resolve_key")(db, target_id, target_type) or target_id)
         return row.project_id if row is not None else None
     except Exception:  # recording a refusal must never turn it into a 500
         logger.exception("could not resolve the project of a refusal's target")
