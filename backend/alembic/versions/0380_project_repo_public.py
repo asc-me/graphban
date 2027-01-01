@@ -5,15 +5,15 @@ when it was read. NULL = never checked or the check failed; the public roadmap t
 private. Adds columns only and rewrites no row. Reversible.
 
 Revision ID: 0379
-Revises: 0378
+Revises: 0379
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0379"
-down_revision: Union[str, None] = "0378"
+revision: str = "0380"
+down_revision: Union[str, None] = "0379"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
