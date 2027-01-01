@@ -1189,7 +1189,7 @@ def test_gbagent_instruction_changes_run_the_budget_test(path):
     step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "filter")
     assert path in yaml.safe_load(step["with"]["filters"])["instructions"]
     assert jobs["changes"]["outputs"]["instructions"] == (
-        "${{ steps.filter.outputs.instructions == 'true' || steps.push_base.outputs.all == 'true' }}")
+        "${{ inputs.trial == true || steps.filter.outputs.instructions == 'true' || steps.push_base.outputs.all == 'true' }}")
     job = jobs["fleet-instructions"]
     assert "needs.changes.outputs.instructions == 'true'" in job["if"]
     test_file = "tests/test_gbagent_project_instructions.py"
@@ -1863,6 +1863,70 @@ def test_a_runner_unit_that_cannot_be_read_is_said_so(cgroup, unit, says, tmp_pa
 @pytest.mark.parametrize("out", [_QUIET_KERNEL, "-- No entries --\n"])
 def test_a_red_job_on_a_host_with_no_oom_prints_nothing_extra(out, tmp_path):
     assert _run_oom_step("backend-postgres", tmp_path, out=out) == ""
+
+
+def test_group_trial_calls_ci_and_does_not_copy_the_suites():
+    """GRPH-3612. The drain dispatches group-trial.yml; the suites stay in ci.yml."""
+    trial = yaml.safe_load((REPO / ".github" / "workflows" / "group-trial.yml").read_text())
+    on = trial[True]
+    assert "workflow_dispatch" in on
+    inputs = on["workflow_dispatch"]["inputs"]
+    assert "base_sha" in inputs and "heads" in inputs
+    jobs = trial["jobs"]
+    assert jobs["suites"]["uses"] == "./.github/workflows/ci.yml"
+    assert jobs["suites"]["with"]["trial"] is True
+    text = (REPO / ".github" / "workflows" / "group-trial.yml").read_text()
+    for copied in ("pytest", "pnpm test", "backend-sqlite", "attest_ci"):
+        assert copied not in text, copied
+    ci = _workflow()
+    call = _trigger(WORKFLOW)["workflow_call"]["inputs"]
+    assert "trial" in call and "checkout_sha" in call
+    gate = yaml.safe_dump(ci["jobs"]["ci"])
+    assert "inputs.trial" in gate
+    assert "attest_ci.py" in gate
+    assert "result" in jobs
+    assert "attest_ci" not in yaml.safe_dump(jobs["result"])
+
+
+def test_a_trial_run_does_not_share_main_concurrency():
+    group = _workflow()["concurrency"]["group"]
+    assert "inputs.trial" in group and "trial-" in group
+    trial = yaml.safe_load((REPO / ".github" / "workflows" / "group-trial.yml").read_text())
+    assert "inputs.nonce" in trial["concurrency"]["group"]
+    assert trial["concurrency"]["cancel-in-progress"] is False
+
+
+def test_required_ci_checkout_is_unchanged_outside_a_trial():
+    """Empty checkout_sha leaves actions/checkout on its default ref, as today."""
+    text = (REPO / ".github" / "workflows" / "ci.yml").read_text()
+    assert "inputs.checkout_sha || github.sha" not in text
+    ci = _workflow()
+    skip = {"fleet-shadow", "security-scans"}
+    for name, job in ci["jobs"].items():
+        if name in skip:
+            continue
+        for step in job.get("steps") or []:
+            uses = str(step.get("uses") or "")
+            if not uses.startswith("actions/checkout"):
+                continue
+            ref = (step.get("with") or {}).get("ref")
+            assert ref == "${{ inputs.checkout_sha }}", (name, ref)
+    shadow = next(s for s in ci["jobs"]["fleet-shadow"]["steps"]
+                  if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert "ref" not in (shadow.get("with") or {})
+    scans = next(s for s in ci["jobs"]["security-scans"]["steps"]
+                 if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert scans["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+
+
+def test_group_trial_gives_write_only_to_merge_and_cleanup():
+    trial = yaml.safe_load((REPO / ".github" / "workflows" / "group-trial.yml").read_text())
+    assert trial["permissions"]["contents"] == "read"
+    jobs = trial["jobs"]
+    assert jobs["merge"]["permissions"]["contents"] == "write"
+    assert jobs["cleanup"]["permissions"]["contents"] == "write"
+    assert jobs["suites"]["permissions"]["contents"] == "read"
+    assert jobs["result"]["permissions"]["contents"] == "read"
 
 
 @pytest.mark.parametrize("err, code", [(_NO_ACCESS, 0), ("No journal files were opened.\n", 1)])

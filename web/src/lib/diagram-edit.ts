@@ -1291,3 +1291,24 @@ export function canvasMoveToGroup(body: string, id: string, group: string): stri
   }
   return moveBoxToGroup(body, diagram, id, group);
 }
+
+/** The box ids a mermaid block draws, for the Stack link picker (GRPH-3460). A plain read
+ *  of `id[`, `id(`, `id{` and `id>` openers and the ends of `-->` lines. */
+export function boxIds(text: string): string[] {
+  const ids = new Set<string>();
+  for (const line of text.split("\n")) {
+    if (/^\s*(%%|subgraph|end\b|class|style|click|linkStyle|flowchart|graph)/.test(line)) continue;
+    for (const m of line.matchAll(/(?:^|[\s&>|-])([A-Za-z_][\w-]*)\s*(?=[[({>]|-->|---|==>|$|\s*&)/g)) ids.add(m[1]);
+  }
+  return [...ids];
+}
+
+/** Add `%% stack <box>: <id>` to a block, replacing the box's own line when it has one. One
+ *  box links to one id. Only called with a box and an id a person chose. */
+export function addStackLink(text: string, box: string, id: string): string {
+  const own = new RegExp(`^\\s*%%\\s*stack\\s+${box.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*:`);
+  const lines = text.split("\n").filter((l) => !own.test(l));
+  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  lines.push(`%% stack ${box}: ${id}`);
+  return lines.join("\n");
+}

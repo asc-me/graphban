@@ -229,6 +229,12 @@ def test_fleet_plan_selects_the_real_blocker_contract_and_imports():
     ("src/gbfleet/until.py", {"runs", "runs_lifecycle", "fleet_blocker_contract"}),
     ("src/gbfleet/block.py", {"blocks", "fleet_blocker_contract"}),
     ("src/gbfleet/watcher.py", {"deploy_docs"}),
+    ("src/gbfleet/until_merge.py", {"red_hold_bounce", "group_trial_search_row"}),
+    ("src/gbfleet/scheduler.py", {"group_trial_search_row", "fleet_blocker_contract"}),
+    ("src/gbfleet/worktree.py", {"group_trial_search_row"}),
+    ("src/gbfleet/propose.py", {"group_trial_search_row"}),
+    ("src/gbfleet/github_token.py", {"group_trial_search_row"}),
+    ("src/gbfleet/gitlab_remote.py", {"group_trial_search_row"}),
     ("src/gbfleet/adapters/claude.py", {"mcp_contract_snapshot", "fleet_observations"}),
     ("src/gbfleet/bench/run.py", {"mcp_contract_snapshot"}),
     ("src/gbagent/coord.py", {"agent_calls", "mcp_contract_snapshot"}),
@@ -243,6 +249,28 @@ def test_fleet_plan_maps_direct_and_generated_inputs(repo, path, readers):
     assert plan["mode"] == "shadow", plan
     assert {f"backend/tests/test_{name}.py" for name in readers} <= set(plan["tests"])
     assert path in plan["reasons"][0]
+
+
+_TRIAL = "backend/tests/test_group_trial_search_row.py"
+_TRIAL_FILES = ("until_merge", "scheduler", "worktree", "propose", "github_token",
+                "gitlab_remote")
+
+
+def test_the_group_trial_reader_is_real_and_selected_only_by_the_files_it_runs():
+    """GRPH-3612: the real test file imports gbfleet, so the real checkout must map it."""
+    text = (REPO / _TRIAL).read_text(encoding="utf-8")
+    assert scan_ci._FLEET_READ.search(text), "the reader no longer imports gbfleet"
+    assert "um.trial_cycle(" in text
+    rows = {pattern for pattern, readers in scan_ci.FLEET_READERS.items()
+            if "group_trial_search_row" in readers}
+    assert rows == {f"fleet/src/gbfleet/{name}.py" for name in _TRIAL_FILES}
+    for path in sorted(rows):
+        assert (REPO / path).is_file(), path
+        plan = scan_ci.fleet_plan(REPO, [path])
+        assert plan["mode"] == "shadow" and _TRIAL in plan["tests"], (path, plan)
+    # A fleet file the trial does not run leaves it out.
+    plan = scan_ci.fleet_plan(REPO, ["fleet/src/gbfleet/block.py"])
+    assert plan["mode"] == "shadow" and _TRIAL not in plan["tests"], plan
 
 
 @pytest.mark.parametrize("unknown", [
@@ -454,6 +482,7 @@ def test_tests_only_touches_backend(repo, fakes):
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml",
                                   ".github/workflows/stale-base.yml",
                                   ".github/workflows/backend-test-map.yml",
+                                  ".github/workflows/group-trial.yml",
                                   ".github/workflows/release-fleet.yml",
                                   ".github/workflows/release-cli.yml", "scripts/foo.py",
                                   "docs/guide.md", "AGENTS.md",

@@ -4112,6 +4112,16 @@ def replay_group(repo: Path | str, base: str, heads: list[str] | tuple[str, ...]
     return out
 
 
+def group_merges_cleanly(repo: Path | str, base: str,
+                         heads: list[str] | tuple[str, ...]) -> bool | None:
+    """Whether `heads` replay onto `base` with no conflict (GRPH-3612): True clean, False a
+    conflict, None when git could not be asked. Writes no ref."""
+    out = replay_group(repo, base, heads)
+    if out.conflicted is True:
+        return False
+    return True if out.ok else None
+
+
 def verify_in_checkout(repo: Path | str, commit: str, argv: list[str], *,
                        timeout: float = 1800.0) -> bool | None:
     """Run `argv` in a throwaway DETACHED checkout of `commit` (GRPH-2957).

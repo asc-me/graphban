@@ -254,7 +254,7 @@ def currency(db: Session, doc: Document, now: datetime | None = None, *,
     months since it), `not_comparable` (no shape then, or no readable current map now), or
     `current`. Reads only; writes nothing."""
     now = now or datetime.now(timezone.utc)
-    reviewed = doc.created_at
+    reviewed = doc.reviewed_at or doc.created_at
     if reviewed is not None and reviewed.tzinfo is None:
         reviewed = reviewed.replace(tzinfo=timezone.utc)
     out = {"status": CURRENT, "reviewed_at": reviewed.isoformat() if reviewed else None,
@@ -273,3 +273,232 @@ def currency(db: Session, doc: Document, now: datetime | None = None, *,
     elif reviewed is not None and now - reviewed > REVIEW_DUE:
         out["status"] = OVERDUE
     return out
+
+
+def review_spec(db: Session, *, project_id: str, slug: str, reviewed_by: str, at_commit: str,
+                actor: str = "") -> dict:
+    """A person records "still correct at this commit" on the live version (GRPH-3459).
+
+    Makes no version and leaves the text alone: it stores the person, the time, the commit
+    and the Stack map's current shape, which clears `changed` and `overdue`. An agent is
+    refused on the accepting rule: a person must be named, and must be a member with write.
+    """
+    from app.services import design_sets, handles
+
+    slug = documents_svc._spec_slug(slug)
+    person, _relayed = design_sets._person(db, actor, reviewed_by)
+    member = handles.resolve_project_person(db, project_id, person)
+    if member is None:
+        raise errors.Validation(
+            f"reviewed_by {reviewed_by!r} is not a person with write on this project",
+            hint="name a real member by id, handle or email; an agent cannot invent one")
+    if not (at_commit or "").strip():
+        raise errors.Validation("reviewing names the commit the spec was checked against",
+                                hint="pass commit with the revision the spec describes")
+    rows = documents_svc._spec_rows(db, project_id, slug)
+    if not rows:
+        raise errors.NotFound(f"system spec not found: {slug}")
+    live = next((r for r in reversed(rows) if r.status == documents_svc.LOCKED and r.governing), None)
+    if live is None:
+        raise errors.Validation(f"{slug} has no live version to review",
+                                hint="accept the spec first")
+    live.reviewed_by = f"user:{member.id}"
+    live.reviewed_at = datetime.now(timezone.utc)
+    live.reviewed_commit = at_commit.strip()
+    live.stack_shape = documents_svc._live_shape(db, project_id)
+    db.commit()
+    return currency(db, live)
+
+
+# ---------------------------------------------------------------------------------------
+# Does the design match the recorded system (GRPH-3460, GRPH-P160 S3). Reports; never
+# refuses. The Stack map is what the box has recorded, not a probe (D4). A box is linked to
+# a map id only by a `%% stack` line a person or agent wrote: never by its name.
+# ---------------------------------------------------------------------------------------
+
+MEASURED = "measured"
+NO_MAP = "no_map"
+MAP_STALE = "map_stale"
+INCOMPLETE = "incomplete"
+MATCH_STATUSES = (MEASURED, NO_MAP, MAP_STALE, INCOMPLETE)
+_AGE_UNKNOWN = "map_age_unknown"   # internal: reads as MAP_STALE, with its own reason
+_APP_PREFIXES = ("app:", "infra:", "ext:", "unresolved:")
+
+
+def _app_map(db: Session, project_id: str) -> tuple[str, dict, dict]:
+    """`(state, nodes by id, edges by unordered id pair)` for the app's own map: the
+    Graphban parts of the box are left out. State is measured, no_map or map_stale."""
+    from app.services import stack as stack_svc
+
+    exported = stack_svc.export_map(db, project_id, release_offline=False)
+    fresh = exported.get("freshness") or "unmapped"
+    if fresh == "unmapped":
+        return NO_MAP, {}, {}
+    if fresh == "freshness_unknown":
+        return _AGE_UNKNOWN, {}, {}
+    if fresh != "mapped":
+        return MAP_STALE, {}, {}
+    nodes = {str(b["id"]): b for b in exported.get("boxes") or []
+             if isinstance(b, dict) and str(b.get("id") or "").startswith(_APP_PREFIXES)
+             and not b.get("drawn_when_online")}
+    edges: dict[frozenset, dict] = {}
+    for e in exported.get("connections") or []:
+        if not isinstance(e, dict) or e.get("drawn_when_online"):
+            continue
+        a, b = str(e.get("from") or ""), str(e.get("to") or "")
+        if a in nodes and b in nodes and a != b:
+            edges.setdefault(frozenset((a, b)), {"from": a, "to": b,
+                                                 "protocol": str(e.get("protocol") or "")})
+    return MEASURED, nodes, edges
+
+
+def resolve_stack_id(written: str, nodes) -> str | None:
+    """The map id a `%% stack` value names: a prefixed id as written, a component's
+    directory (`web/`), or an infrastructure or external id."""
+    w = written.strip()
+    if w in nodes:
+        return w
+    directory = w.strip("/") or "."
+    for cand in (f"app:{directory}", f"infra:{w}", f"ext:{w}", f"unresolved:{w}"):
+        if cand in nodes:
+            return cand
+    return None
+
+
+def stack_ids(db: Session, project_id: str) -> list[dict]:
+    """The ids an editor may offer when linking a box. Nothing is linked by name."""
+    state, nodes, _edges = _app_map(db, project_id)
+    out = []
+    for nid, b in sorted(nodes.items()):
+        if nid.startswith("unresolved:"):
+            continue
+        link = nid[4:] + "/" if nid.startswith("app:") and nid != "app:." else nid
+        out.append({"id": nid, "label": b.get("label") or nid, "kind": b.get("kind"),
+                    "link": link})
+    return out
+
+
+def _architecture_diagrams(db: Session, project_id: str) -> tuple[list[tuple[str, int, object]], bool]:
+    """Every live architecture diagram as `(slug, block, DiagramText)`, and whether any
+    line of one could not be read."""
+    docs = db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == documents_svc.SYSTEM_SPEC,
+        Document.status == documents_svc.LOCKED, Document.governing.is_(True),
+        Document.slug != documents_svc.STACK_SLUG).order_by(Document.slug)).all()
+    found, unreadable = [], False
+    for doc in docs:
+        block = 0
+        for fence in diagrams_svc._fences(documents_svc.body_text(doc) or ""):
+            if fence.lang not in diagrams_svc.DIAGRAM_LANGS:
+                continue
+            block += 1
+            if fence.lang != "mermaid":
+                continue
+            d = diagrams_svc.read_diagram(fence.inner)
+            if d.type_tag != "architecture":
+                continue
+            if (not fence.closed or diagrams_svc._mermaid_problem(fence.inner) is not None
+                    or d.problems or d.unread or not d.names_known):
+                unreadable = True
+            found.append((doc.slug, block, d))
+    return found, unreadable
+
+
+def match(db: Session, project_id: str) -> dict:
+    """Compare every live spec's `architecture` diagrams, together, with the app's map.
+
+    `no_map`, `map_stale` and `incomplete` carry no counts. An exception (`off-map`,
+    `undrawn`) is counted apart and never as matched. A connection matches when its two
+    ends match, either way round; a protocol difference is shown, not failed."""
+    state, nodes, edges = _app_map(db, project_id)
+    if state != MEASURED:
+        if state == NO_MAP:
+            reason = "the project has no Stack map"
+        elif state == _AGE_UNKNOWN:
+            state, reason = MAP_STALE, "the Stack map's age could not be confirmed"
+        else:
+            reason = "the Stack map is behind the project's head"
+        return {"status": state, "reason": reason}
+    diagrams, unreadable = _architecture_diagrams(db, project_id)
+    if unreadable:
+        return {"status": INCOMPLETE,
+                "reason": "a line of an architecture diagram could not be read"}
+    linked: dict[str, set[str]] = {}       # map id -> boxes drawn for it
+    box_id: dict[tuple, str] = {}          # (slug, box) -> map id
+    drawn_not_recorded, unlinked, unresolved, off_map = [], [], [], []
+    undrawn: dict[str, str] = {}
+    for slug, _block, d in diagrams:
+        undrawn.update(d.undrawn)
+        for bid in d.boxes:
+            name = f"{slug}:{bid}"
+            if bid in d.off_map:
+                off_map.append({"box": name, "reason": d.off_map[bid]})
+            elif bid not in d.stack_links:
+                unlinked.append(name)
+            else:
+                nid = resolve_stack_id(d.stack_links[bid], nodes)
+                if nid is None:
+                    drawn_not_recorded.append(name)
+                elif nid.startswith("unresolved:"):
+                    unresolved.append(name)
+                else:
+                    linked.setdefault(nid, set()).add(name)
+                    box_id[(slug, bid)] = nid
+    excepted = {}
+    for written, reason in sorted(undrawn.items()):
+        nid = resolve_stack_id(written, nodes)
+        excepted[written] = {"id": written, "reason": reason, "in_map": nid is not None}
+    excepted_ids = {resolve_stack_id(w, nodes) for w in undrawn} - {None}
+    recorded = sorted(n for n in nodes if not n.startswith("unresolved:"))
+    map_unresolved = sorted(n for n in nodes if n.startswith("unresolved:"))
+    matched = sorted(n for n in recorded if n in linked and n not in excepted_ids)
+    not_drawn = [n for n in recorded if n not in linked and n not in excepted_ids]
+    # Connections: by the ids the boxes are linked to.
+    drawn_pairs: dict[frozenset, str] = {}
+    drawn_edge_not_recorded, unlinked_edges = [], 0
+    for slug, _block, d in diagrams:
+        for c in d.connections:
+            a, b = box_id.get((slug, c.source)), box_id.get((slug, c.target))
+            if a is None or b is None:
+                unlinked_edges += 1
+            elif a != b:
+                drawn_pairs.setdefault(frozenset((a, b)), c.label or "")
+    conn_matched, conn_not_drawn, protocol_diffs = [], [], []
+    for pair, e in sorted(edges.items(), key=lambda kv: sorted(kv[0])):
+        label = f'{e["from"]} > {e["to"]}'
+        if pair in drawn_pairs:
+            conn_matched.append(label)
+            drawn, rec = drawn_pairs[pair].strip(), e["protocol"].strip()
+            if drawn and rec and drawn.lower() != rec.lower():
+                protocol_diffs.append({"connection": label, "drawn": drawn, "recorded": rec})
+        elif not ({e["from"], e["to"]} & excepted_ids):
+            conn_not_drawn.append(label)
+    for pair in drawn_pairs:
+        if pair not in edges:
+            a, b = sorted(pair)
+            drawn_edge_not_recorded.append(f"{a} > {b}")
+    return {
+        "status": MEASURED,
+        "components": {
+            "matched": matched, "recorded_not_drawn": not_drawn,
+            "drawn_not_recorded": sorted(drawn_not_recorded),
+            "unlinked": sorted(unlinked), "unresolved": sorted(set(unresolved) | set(map_unresolved)),
+        },
+        "connections": {
+            "matched": conn_matched, "recorded_not_drawn": conn_not_drawn,
+            "drawn_not_recorded": sorted(drawn_edge_not_recorded),
+            "unlinked": unlinked_edges, "protocol_differences": protocol_diffs,
+        },
+        "exceptions": {"off_map": sorted(off_map, key=lambda x: x["box"]),
+                       "undrawn": list(excepted.values())},
+        "counts": {
+            "components_matched": len(matched), "components_recorded_not_drawn": len(not_drawn),
+            "components_drawn_not_recorded": len(drawn_not_recorded),
+            "components_unlinked": len(unlinked),
+            "components_unresolved": len(set(unresolved) | set(map_unresolved)),
+            "connections_matched": len(conn_matched),
+            "connections_recorded_not_drawn": len(conn_not_drawn),
+            "connections_drawn_not_recorded": len(drawn_edge_not_recorded),
+            "exceptions": len(off_map) + len(excepted),
+        },
+    }

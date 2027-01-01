@@ -437,7 +437,16 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
               [tr.left, tr.bottom],
             ] as const) {
               if (!insideRounded(x, y, left, top, right, bottom, radii)) {
-                problems.push(`${id}: "${text}" crosses the pill outline`);
+                const chip = pill.querySelector('[data-testid="ticket-chip-bounces"]')?.getBoundingClientRect();
+                const station = pill.closest('[data-testid="station"]')?.getBoundingClientRect().width ?? 0;
+                const box = (b: DOMRect) =>
+                  `${b.width.toFixed(2)}x${b.height.toFixed(2)} fromRight=${(r.right - b.right).toFixed(2)} fromTop=${(b.top - r.top).toFixed(2)}`;
+                problems.push(
+                  `${id}: "${text}" crosses the pill outline` +
+                  ` pill=${r.width.toFixed(2)}x${r.height.toFixed(2)} pad=${cs.paddingTop}/${cs.paddingRight}` +
+                  ` radius=${cs.borderTopRightRadius} station=${station.toFixed(1)}` +
+                  ` chip=${chip ? box(chip) : "none"} text=${box(tr)} font=${getComputedStyle(parent).fontFamily}`,
+                );
                 break;
               }
             }
@@ -458,6 +467,47 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
     els.map((el) => el.getBoundingClientRect().width),
   );
   expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
+  await page.evaluate(() => document.fonts.ready);
+
+  // GRPH-3621 failed with the original fixture, which loaded only index.css.
+  // Use the same system stacks even when the app's web fonts are available.
+  const fallback = await page.addStyleTag({
+    content: ":root { --font-sans: system-ui, sans-serif; --font-mono: ui-monospace, monospace; }",
+  });
+  await expect(page.getByTestId("ticket-chip-bounces").first()).toHaveCSS("font-family", "ui-monospace, monospace");
+  await measure();
+  await fallback.evaluate((style) => style.remove());
+  await measure();
+
+  // Check a taller text box even on machines with a short system font. Raise the
+  // ascent of the loaded Plex face on the bounce chips and verify the change.
+  const plexHeight = await page.evaluate(() => {
+    const chip = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
+    const node = [...(chip?.childNodes ?? [])].find((n) => (n.nodeValue ?? "").trim() === "2");
+    const range = document.createRange();
+    range.selectNodeContents(node!);
+    return [...range.getClientRects()].find((b) => b.height > 0)?.height ?? 0;
+  });
+  const tall = await page.evaluate(async () => {
+    const names = performance.getEntriesByType("resource").map((e) => e.name);
+    const srcUrl = names.find((n) => n.includes("ibm-plex-mono-latin-400-normal") && n.includes(".woff2"));
+    if (!srcUrl) return { loaded: false, height: 0, files: names.filter((n) => n.includes("woff")).slice(0, 6) };
+    const style = document.createElement("style");
+    style.textContent = `@font-face{font-family:"Tall Fallback";src:url("${srcUrl}") format("woff2");font-weight:400;font-style:normal;font-display:block;ascent-override:110%;descent-override:35%;line-gap-override:0%;}`;
+    document.head.appendChild(style);
+    for (const el of document.querySelectorAll<HTMLElement>('[data-testid="ticket-chip-bounces"]')) {
+      el.style.fontFamily = '"Tall Fallback", ui-monospace, monospace';
+    }
+    await document.fonts.load('400 8.5px "Tall Fallback"');
+    const chip = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
+    const node = [...(chip?.childNodes ?? [])].find((n) => (n.nodeValue ?? "").trim() === "2");
+    const range = document.createRange();
+    range.selectNodeContents(node!);
+    const height = [...range.getClientRects()].find((b) => b.height > 0)?.height ?? 0;
+    return { loaded: document.fonts.check('400 8.5px "Tall Fallback"'), height };
+  });
+  expect(tall.loaded, JSON.stringify(tall)).toBe(true);
+  expect(tall.height, `taller face did not grow the "2" (plex ${plexHeight}, tall ${tall.height})`).toBeGreaterThan(plexHeight);
   await measure();
 
   await page.setViewportSize({ width: 1568, height: 900 });
@@ -466,6 +516,7 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
   await first.waitFor({ timeout: 120_000 });
   await first.getByRole("button", { name: "Core Platform", exact: true }).click();
   await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await page.evaluate(() => document.fonts.ready);
   await measure();
 });
 
@@ -740,6 +791,772 @@ test("the dashed walkway runs from In through all seven stations to Done at 380p
   await expect.poll(problems, { timeout: 5_000 }).toEqual([]);
 });
 
+for (const { from, to, rowChange } of [
+  { from: "spec", to: "review", rowChange: false },
+  { from: "review", to: "merge", rowChange: true },
+]) {
+  test(`a moved ticket travels from its old station along the walkway (${from} -> ${to}, GRPH-3520)`, async ({ page }) => {
+    await page.setViewportSize({ width: 1568, height: 900 });
+    await page.addInitScript(
+      ({ fromStage, toStage }) => {
+        const state = { calls: 0, fromStage, toStage };
+        (window as unknown as { __floorPathTest: typeof state }).__floorPathTest = state;
+        let actual: ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | null = null;
+        Object.defineProperty(window, "fetch", {
+          configurable: true,
+          get() {
+            return async (input: RequestInfo | URL, init?: RequestInit) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+              if (!actual) return new Response("{}", { status: 200 });
+              const response = await actual(input, init);
+              if (!url.includes("/live/rooms")) return response;
+              const body = await response.clone().json() as {
+                rooms?: {
+                  project_id: string;
+                  board: { heartbeat_interval_seconds: number };
+                  unheld?: { tickets: { id: string; stage: string | null }[]; totals: Record<string, unknown> };
+                }[];
+              };
+              state.calls += 1;
+              const core = (body.rooms ?? []).find((r) => r.project_id === "core");
+              if (core) {
+                core.board.heartbeat_interval_seconds = 1;
+                const tickets = core.unheld?.tickets ?? [];
+                const ticket = tickets.find((t) => t.id === "CORE-101");
+                if (ticket) {
+                  ticket.stage = state.calls >= 2 ? state.toStage : state.fromStage;
+                  const totals: Record<string, { total: number; backlog: number }> = {};
+                  for (const t of tickets) {
+                    if (!t.stage) continue;
+                    totals[t.stage] = { total: (totals[t.stage]?.total ?? 0) + 1, backlog: 0 };
+                  }
+                  if (core.unheld) core.unheld.totals = totals;
+                }
+              }
+              return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
+            };
+          },
+          set(fn: typeof actual) {
+            actual = fn;
+          },
+        });
+      },
+      { fromStage: from, toStage: to },
+    );
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const selector = '[data-testid="room-ticket"][data-ticket="CORE-101"]';
+    const pill = page.locator(selector);
+    await pill.waitFor({ timeout: 120_000 });
+    const old = await pill.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    await page.waitForFunction(
+      ({ sel, stage }) => {
+        const el = document.querySelector(sel);
+        return !!el && el.closest('[data-testid="station"]')?.getAttribute("data-stage") === stage;
+      },
+      { sel: selector, stage: to },
+      { timeout: 20_000 },
+    );
+    await page.evaluate(() => document.fonts.ready);
+    const result = await page.evaluate(
+      ({ sel, oldPoint, changeRow }) => {
+        const el = document.querySelector<HTMLElement>(sel);
+        if (!el) return { error: "no pill" };
+        const anims = el.getAnimations();
+        const pathAnim = anims.find((a) =>
+          (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && k.transform !== "none"),
+        );
+        if (!pathAnim) return { error: "no path animation", durations: anims.map((a) => a.effect?.getTiming().duration) };
+        pathAnim.pause();
+        const duration = Number(pathAnim.effect?.getTiming().duration);
+        const samples: { x: number; y: number }[] = [];
+        for (let i = 0; i <= 40; i += 1) {
+          pathAnim.currentTime = (duration * i) / 40;
+          const r = el.getBoundingClientRect();
+          samples.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+        }
+        const ring = !!el.querySelector('[data-testid="ticket-ring"]');
+        const travelling = el.classList.contains("live-travel");
+        pathAnim.cancel();
+        const finalRect = el.getBoundingClientRect();
+        const finalPoint = { x: finalRect.left + finalRect.width / 2, y: finalRect.top + finalRect.height / 2 };
+        const centers: Record<string, { x: number; y: number; right: number }> = {};
+        for (const s of ["spec", "plan", "build", "review", "merge", "release", "learn"]) {
+          const station = document.querySelector<HTMLElement>(
+            `[data-testid="live-room"][data-project="core"] [data-testid="station"][data-stage="${s}"]`,
+          );
+          if (!station) continue;
+          const r = station.getBoundingClientRect();
+          centers[s] = { x: r.left + r.width / 2, y: r.top + r.height / 2, right: r.right };
+        }
+        return {
+          duration,
+          samples,
+          ring,
+          travelling,
+          finalPoint,
+          oldPoint,
+          changeRow,
+          centers,
+          startGap: Math.hypot(samples[0]!.x - oldPoint.x, samples[0]!.y - oldPoint.y),
+          endGap: Math.hypot(
+            samples[samples.length - 1]!.x - finalRect.left - finalRect.width / 2,
+            samples[samples.length - 1]!.y - finalRect.top - finalRect.height / 2,
+          ),
+        };
+      },
+      { sel: selector, oldPoint: old, changeRow: rowChange },
+    );
+    expect(result.error).toBeUndefined();
+    const r = result as Required<typeof result>;
+    expect(r.duration).toBe(1100);
+    expect(r.travelling).toBe(true);
+    expect(r.ring).toBe(true);
+    expect(r.startGap).toBeLessThan(1.5);
+    expect(r.endGap).toBeLessThan(1.5);
+    const topCy = r.centers.review!.y;
+    const bottomCy = r.centers.merge!.y;
+    if (!r.changeRow) {
+      // A same-row move runs along the top walkway row, not diagonally to the destination.
+      const onRow = r.samples.filter((p) => Math.abs(p.y - topCy) < 2.5);
+      expect(onRow.length).toBeGreaterThan(10);
+    } else {
+      // A row change travels down the right bend: it reaches the bottom row on the right
+      // side (at or right of Merge), not diagonally straight across the room.
+      const across = r.samples.filter((p) => p.y > topCy + 8 && p.y < bottomCy - 8);
+      expect(across.length).toBeGreaterThan(0);
+      expect(Math.max(...across.map((p) => p.x))).toBeGreaterThanOrEqual(r.centers.merge!.right - 2);
+      expect(r.samples.some((p) => Math.abs(p.y - bottomCy) < 2.5)).toBe(true);
+    }
+    // The next poll clears the travel style and the landing ring.
+    await page.waitForFunction(
+      (sel) => {
+        const el = document.querySelector(sel);
+        return !!el && !el.classList.contains("live-travel") && !el.querySelector('[data-testid="ticket-ring"]');
+      },
+      selector,
+      { timeout: 8_000 },
+    );
+  });
+}
+
+test("after three missed polls no element in the room has a running animation (GRPH-3520)", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.addInitScript(() => {
+    const state = { calls: 0 };
+    let actual: ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | null = null;
+    Object.defineProperty(window, "fetch", {
+      configurable: true,
+      get() {
+        return async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (!actual) return new Response("{}", { status: 200 });
+          if (url.includes("/live/rooms")) {
+            state.calls += 1;
+            if (state.calls >= 2) throw new TypeError("down");
+            const response = await actual(input, init);
+            const body = await response.clone().json() as { rooms?: { board: { heartbeat_interval_seconds: number } }[] };
+            for (const room of body.rooms ?? []) room.board.heartbeat_interval_seconds = 1;
+            return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
+          }
+          return actual(input, init);
+        };
+      },
+      set(fn: typeof actual) {
+        actual = fn;
+      },
+    });
+  });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const core = page.locator('[data-testid="live-room"][data-project="core"]');
+  await core.waitFor({ timeout: 120_000 });
+  await page.waitForSelector('[data-testid="rooms-not-updating"]', { timeout: 20_000 });
+  await expect(core).toHaveClass(/live-stopped/);
+  const moving = await core.evaluate((el) => {
+    const all = typeof el.getAnimations === "function" ? el.getAnimations({ subtree: true }) : [];
+    const running = all.filter((a) => a.playState === "running").length;
+    let css = 0;
+    for (const node of [el, ...el.querySelectorAll<HTMLElement>("*")]) {
+      const cs = getComputedStyle(node);
+      if (cs.animationName !== "none" && cs.animationDuration !== "0s") css += 1;
+    }
+    return { running, css };
+  });
+  expect(moving).toEqual({ running: 0, css: 0 });
+});
+
+/** Hold later room polls until the test has scrolled or hidden a room, then let one through. */
+async function armCore104(page: Page) {
+  await page.addInitScript(() => {
+    const gate = {
+      go: false,
+      stage: null as string | null,
+      armed: false,
+      opened: false,
+      waiters: [] as (() => void)[],
+    };
+    (window as unknown as { __core104: typeof gate }).__core104 = gate;
+    let actual: ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | null = null;
+    Object.defineProperty(window, "fetch", {
+      configurable: true,
+      get() {
+        return async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (!actual) return new Response("{}", { status: 200 });
+          const response = await actual(input, init);
+          if (!url.includes("/live/rooms")) return response;
+          if (gate.armed && !gate.opened) {
+            await new Promise<void>((resolve) => {
+              gate.waiters.push(resolve);
+            });
+          }
+          if (gate.stage) gate.opened = false;
+          const body = await response.clone().json() as {
+            rooms?: {
+              project_id: string;
+              board: { users?: { agents?: { holdings?: { id: string; stage: string | null }[] }[] }[]; heartbeat_interval_seconds: number };
+            }[];
+          };
+          for (const room of body.rooms ?? []) {
+            if (room.board) room.board.heartbeat_interval_seconds = gate.go ? 60 : 1;
+            if (room.project_id !== "core") continue;
+            for (const user of room.board?.users ?? []) {
+              for (const agent of user.agents ?? []) {
+                for (const holding of agent.holdings ?? []) {
+                  if (holding.id === "CORE-104") holding.stage = gate.stage ?? (gate.go ? "build" : "review");
+                }
+              }
+            }
+          }
+          return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
+        };
+      },
+      set(fn: typeof actual) {
+        actual = fn;
+      },
+    });
+  });
+}
+
+async function pillCentre(page: Page) {
+  return page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]').evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+}
+
+/** Scroll one scroller by `dy`. The shell and the Live pane can both scroll; moving both shifts the pill by more than `dy`. */
+async function scrollPill(page: Page, dy: number) {
+  return page.evaluate((amount) => {
+    const pill = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!pill) return { delta: 0, room: 0 };
+    const before = pill.getBoundingClientRect().top;
+    const roomOf = (el: HTMLElement) => Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+    const scrollers: HTMLElement[] = [];
+    let el: HTMLElement | null = pill.parentElement;
+    while (el) {
+      const style = getComputedStyle(el);
+      if ((style.overflowY === "auto" || style.overflowY === "scroll") && roomOf(el) > 20) scrollers.push(el);
+      el = el.parentElement;
+    }
+    const doc = (document.scrollingElement || document.documentElement) as HTMLElement;
+    if (roomOf(doc) > 20) scrollers.push(doc);
+    const pick = scrollers.find((s) => roomOf(s) >= amount) ?? scrollers[0];
+    if (!pick) return { delta: 0, room: 0 };
+    const room = roomOf(pick);
+    if (pick === doc) window.scrollBy(0, amount);
+    else pick.scrollTop += amount;
+    return { delta: pill.getBoundingClientRect().top - before, room };
+  }, dy);
+}
+
+async function releaseCore104(page: Page) {
+  await page.evaluate(() => {
+    const gate = (window as unknown as { __core104: { go: boolean; opened: boolean; waiters: (() => void)[] } }).__core104;
+    gate.go = true;
+    gate.opened = true;
+    for (const resume of gate.waiters) resume();
+    gate.waiters.length = 0;
+  });
+}
+
+for (const width of [1568, 800]) {
+  test(`CORE-104 never flashes at its destination before departure at ${width}px (GRPH-3520)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await armCore104(page);
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`);
+    const selector = '[data-testid="room-ticket"][data-ticket="CORE-104"]';
+    await page.locator(selector).waitFor();
+    const trips = [];
+    for (let i = 0; i < 5; i++) {
+      const to = i % 2 === 0 ? "build" : "merge";
+      const frames = await page.evaluate(async ({ selector, to }) => {
+        const gate = (window as unknown as {
+          __core104: { armed: boolean; opened: boolean; stage: string; waiters: (() => void)[] };
+        }).__core104;
+        gate.armed = true;
+        gate.opened = true;
+        gate.stage = to;
+        const samples = [];
+        // Start before releasing the poll. Waiting for the animation first would miss
+        // a frame in the new station before the browser applies the first transform.
+        for (const resume of gate.waiters.splice(0)) resume();
+        const deadline = performance.now() + 15_000;
+        while (performance.now() < deadline) {
+          await new Promise(requestAnimationFrame);
+          const pill = document.querySelector<HTMLElement>(selector)!;
+          if (pill.closest('[data-testid="station"]')?.getAttribute("data-stage") !== to) continue;
+          const r = pill.getBoundingClientRect();
+          samples.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+          if (pill.getAnimations().some((a) => a.playState === "finished")) return samples;
+        }
+        throw new Error(`CORE-104 did not finish travelling to ${to}`);
+      }, { selector, to });
+      const destination = frames.at(-1)!;
+      const first = frames[0]!;
+      trips.push({ to, frames: frames.length, startGap: Math.hypot(first.x - destination.x, first.y - destination.y) });
+    }
+    expect(trips.filter(({ startGap }) => startGap <= 4), JSON.stringify(trips)).toEqual([]);
+  });
+}
+
+for (const { width, height } of [
+  // At 1568×900 the floor fits. At 640 the pane has only ~128px of room, short of 150.
+  { width: 1568, height: 560 },
+  { width: 800, height: 900 },
+]) {
+  test(`Review to Build starts where the pill is after a 150px scroll at ${width}px (GRPH-3520)`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await armCore104(page);
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const pill = page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    await pill.waitFor({ timeout: 120_000 });
+    await expect(pill.locator("xpath=ancestor::*[@data-testid='station']")).toHaveAttribute("data-stage", "review");
+    await page.evaluate(() => {
+      (window as unknown as { __core104: { armed: boolean } }).__core104.armed = true;
+    });
+    const scrolled = await scrollPill(page, 150);
+    expect(Math.abs(scrolled.delta + 150), JSON.stringify(scrolled)).toBeLessThan(8);
+    const expected = await pillCentre(page);
+    await releaseCore104(page);
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="room-ticket"][data-ticket="CORE-104"]')
+        ?.closest("[data-testid='station']")?.getAttribute("data-stage") === "build",
+      { timeout: 15_000 },
+    );
+    const gap = await page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+      if (!el) return { error: "no pill" };
+      const anim = el.getAnimations().find((a) =>
+        (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+      );
+      if (!anim) return { error: "no path animation" };
+      anim.pause();
+      anim.currentTime = 0;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    expect(gap).not.toHaveProperty("error");
+    const start = gap as { x: number; y: number };
+    expect(Math.abs(start.x - expected.x)).toBeLessThan(4);
+    expect(Math.abs(start.y - expected.y)).toBeLessThan(4);
+  });
+}
+
+test("Review to Build starts where the pill is after another room is hidden (GRPH-3520)", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await armCore104(page);
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const pill = page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+  await pill.waitFor({ timeout: 120_000 });
+  await page.evaluate(() => {
+    (window as unknown as { __core104: { armed: boolean } }).__core104.armed = true;
+  });
+  const hide = page.getByRole("button", { name: "Hide Web Console" });
+  await hide.scrollIntoViewIfNeeded();
+  const before = await pillCentre(page);
+  await hide.click();
+  const expected = await pillCentre(page);
+  expect(Math.abs(expected.x - before.x)).toBeGreaterThan(4);
+  await releaseCore104(page);
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="room-ticket"][data-ticket="CORE-104"]')
+      ?.closest("[data-testid='station']")?.getAttribute("data-stage") === "build",
+    { timeout: 15_000 },
+  );
+  const start = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!el) return null;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    if (!anim) return null;
+    anim.pause();
+    anim.currentTime = 0;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+  expect(start).not.toBeNull();
+  expect(Math.abs(start!.x - expected.x)).toBeLessThan(4);
+  expect(Math.abs(start!.y - expected.y)).toBeLessThan(4);
+});
+
+test("clicking another ticket does not restart or replay a trip (GRPH-3520)", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await armCore104(page);
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const pill = page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+  await pill.waitFor({ timeout: 120_000 });
+  await page.evaluate(() => {
+    (window as unknown as { __core104: { armed: boolean } }).__core104.armed = true;
+  });
+  await releaseCore104(page);
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="room-ticket"][data-ticket="CORE-104"]')
+      ?.closest("[data-testid='station']")?.getAttribute("data-stage") === "build",
+    { timeout: 15_000 },
+  );
+  const changedAt = Date.now();
+  const origin = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!el) return null;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    if (!anim) return null;
+    const at = Number(anim.currentTime);
+    anim.pause();
+    anim.currentTime = 0;
+    const r = el.getBoundingClientRect();
+    const start = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    anim.currentTime = at;
+    anim.play();
+    return start;
+  });
+  expect(origin).not.toBeNull();
+  await page.waitForFunction(
+    () => {
+      const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+      const anim = el?.getAnimations().find((a) =>
+        (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+      );
+      return !!anim && Number(anim.currentTime) >= 500;
+    },
+    { timeout: 5_000 },
+  );
+  const mid = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]')!;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, t: Number(anim?.currentTime ?? 0) };
+  });
+  await page.locator('[data-testid="live-room"][data-project="core"]').getByRole("button", { name: "Filter the stream to CORE-101" }).click();
+  const afterClick = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]')!;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    const r = el.getBoundingClientRect();
+    return {
+      x: r.left + r.width / 2,
+      y: r.top + r.height / 2,
+      t: Number(anim?.currentTime ?? -1),
+      state: anim?.playState ?? "missing",
+    };
+  });
+  const toStart = Math.hypot(afterClick.x - origin!.x, afterClick.y - origin!.y);
+  const toMid = Math.hypot(afterClick.x - mid.x, afterClick.y - mid.y);
+  expect(afterClick.t).toBeGreaterThan(400);
+  expect(toStart).toBeGreaterThan(toMid);
+  const waitMs = Math.max(0, 1400 - (Date.now() - changedAt));
+  if (waitMs > 0) await page.waitForTimeout(waitMs);
+  await page.locator('[data-testid="live-room"][data-project="core"]').getByRole("button", { name: "Filter the stream to CORE-102" }).click();
+  const replayed = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!el) return 1;
+    return el.getAnimations().filter((a) => {
+      const frames = a.effect?.getKeyframes?.() ?? [];
+      const path = frames.some((k) => "transform" in k && String(k.transform).includes("translate"));
+      return path && a.playState === "running" && Number(a.currentTime) < 300;
+    }).length;
+  });
+  expect(replayed).toBe(0);
+});
+
+test("PRD lanes: neighbouring stage tickets do not overlap at a 380px room (GRPH-3521)", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const core = page.locator('[data-testid="live-room"][data-project="core"]');
+  await core.waitFor({ timeout: 120_000 });
+  const widths = await page.getByTestId("live-room").evaluateAll((els) =>
+    els.map((el) => el.getBoundingClientRect().width),
+  );
+  expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
+  await core.getByRole("button", { name: "PRDs and maintenance" }).click();
+  await expect(core.getByTestId("room-prd").first()).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  const result = await page.evaluate(() => {
+    const hits = (a: DOMRect, b: DOMRect) =>
+      a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const problems: string[] = [];
+    let pills = 0;
+    let neighbouring = 0;
+    for (const room of document.querySelectorAll<HTMLElement>('[data-testid="live-room"]')) {
+      for (const lane of room.querySelectorAll<HTMLElement>('[data-testid="room-prd"]')) {
+        const laneKey = lane.getAttribute("data-prd") ?? "?";
+        for (const cellEl of lane.querySelectorAll<HTMLElement>('[data-testid="lane-stage"]')) {
+          const cellRect = cellEl.getBoundingClientRect();
+          for (const el of cellEl.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+            const b = el.getBoundingClientRect();
+            if (b.left < cellRect.left - 0.5 || b.right > cellRect.right + 0.5) {
+              problems.push(`${laneKey} ${el.getAttribute("data-ticket") ?? "?"} leaves its ${cellEl.getAttribute("data-stage") ?? "?"} column`);
+            }
+          }
+        }
+        const list = [...lane.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')].map((el) => ({
+          id: el.getAttribute("data-ticket") ?? "?",
+          stage: el.closest<HTMLElement>('[data-testid="lane-stage"]')?.getAttribute("data-stage") ?? "?",
+          box: el.getBoundingClientRect(),
+        }));
+        pills += list.length;
+        for (let i = 0; i < list.length; i += 1) {
+          for (let j = i + 1; j < list.length; j += 1) {
+            if (list[i]!.stage !== list[j]!.stage) neighbouring += 1;
+            if (hits(list[i]!.box, list[j]!.box)) {
+              problems.push(`${laneKey} ${list[i]!.id} overlaps ${list[j]!.id}`);
+            }
+          }
+        }
+      }
+    }
+    return { problems, pills, neighbouring };
+  });
+  expect(result.problems).toEqual([]);
+  expect(result.pills).toBeGreaterThan(0);
+  expect(result.neighbouring).toBeGreaterThan(0);
+});
+
+test("PRD lanes draw the grid, a dashed belt per lane and seven dashed column lines at 380px and full width (GRPH-3521)", async ({ page }) => {
+  const measure = () =>
+    page.evaluate(() => {
+      const hits = (a: DOMRect, b: DOMRect) =>
+        a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const problems: string[] = [];
+      let lanes = 0;
+      for (const root of document.querySelectorAll<HTMLElement>('[data-testid="prd-lanes"]')) {
+        if (!root.className.includes("live-floor-grid")) problems.push("lanes are off the floor grid");
+        if (getComputedStyle(root).backgroundImage === "none") problems.push("grid background is not drawn");
+        const lines = [...root.querySelectorAll<HTMLElement>('[data-testid="lane-column-line"]')];
+        if (lines.length !== 7) problems.push(`${lines.length} column lines, expected 7`);
+        for (const line of lines) {
+          const r = line.getBoundingClientRect();
+          if (getComputedStyle(line).borderLeftStyle !== "dashed") problems.push("column line is not dashed");
+          if (r.height < 20) problems.push(`column line is ${r.height.toFixed(1)}px tall`);
+        }
+        for (const lane of root.querySelectorAll<HTMLElement>('[data-testid="room-prd"]')) {
+          lanes += 1;
+          const key = lane.getAttribute("data-prd") ?? "?";
+          const beltEl = lane.querySelector<HTMLElement>('[data-testid="lane-belt"]');
+          if (!beltEl) {
+            problems.push(`${key}: no lane belt`);
+            continue;
+          }
+          const belt = beltEl.getBoundingClientRect();
+          if (getComputedStyle(beltEl).borderTopStyle !== "dashed") problems.push(`${key}: lane belt is not dashed`);
+          if (belt.width < 20 || belt.height < 1) problems.push(`${key}: lane belt is not drawn`);
+          for (const pill of lane.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+            const walker = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT);
+            let node: Node | null;
+            while ((node = walker.nextNode())) {
+              const parent = node.parentElement;
+              if (!node.nodeValue?.trim() || !parent) continue;
+              if (parent.closest('[data-testid="ticket-status"], .sr-only')) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              for (const tr of range.getClientRects()) {
+                if (tr.width <= 0 || tr.height <= 0) continue;
+                if (hits(tr, belt)) problems.push(`${key}: lane belt crosses pill text`);
+                for (const line of lines) {
+                  if (hits(tr, line.getBoundingClientRect())) problems.push(`${key}: column line crosses pill text`);
+                }
+              }
+            }
+          }
+        }
+      }
+      return { problems, lanes };
+    });
+
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const core = page.locator('[data-testid="live-room"][data-project="core"]');
+  await core.waitFor({ timeout: 120_000 });
+  await core.getByRole("button", { name: "PRDs and maintenance" }).click();
+  await core.getByTestId("room-prd").first().waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const small = await measure();
+  expect(small.problems).toEqual([]);
+  expect(small.lanes).toBeGreaterThan(0);
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const first = page.getByTestId("live-room").first();
+  await first.waitFor({ timeout: 120_000 });
+  await first.getByRole("button", { name: "Core Platform", exact: true }).click();
+  const full = page.getByTestId("live-room").nth(0);
+  await full.getByRole("button", { name: "PRDs and maintenance" }).click();
+  await full.getByTestId("room-prd").first().waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const wide = await measure();
+  expect(wide.problems).toEqual([]);
+  expect(wide.lanes).toBeGreaterThan(0);
+});
+
+test("PRD lanes keep long ticket ids inside their columns at a 380px room (GRPH-3521)", async ({ page }) => {
+  // Chromium serves the transformed module from cache on the second length. The bounce
+  // measured both CORE-10000 and one more digit, so each load has to see its own ids.
+  const client = await page.context().newCDPSession(page);
+  await client.send("Network.setCacheDisabled", { cacheDisabled: true });
+
+  const lengths = [
+    ["CORE-10000", "CORE-10001", "CORE-10002"],
+    ["CORE-100000", "CORE-100001", "CORE-100002"],
+  ] as const;
+
+  for (const [plan, build, review] of lengths) {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.route("**/*liveFixture*", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.text())
+        .replaceAll("CORE-1030", build)
+        .replaceAll("CORE-104", review)
+        .replaceAll("CORE-102", plan);
+      await route.fulfill({ response, body });
+    });
+    await page.setViewportSize({ width: 420, height: 900 });
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const core = page.locator('[data-testid="live-room"][data-project="core"]');
+    await core.waitFor({ timeout: 120_000 });
+    const widths = await page.getByTestId("live-room").evaluateAll((els) =>
+      els.map((el) => el.getBoundingClientRect().width),
+    );
+    expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
+    await core.getByRole("button", { name: "PRDs and maintenance" }).click();
+    await expect(core.locator(`[data-ticket="${plan}"]`)).toBeVisible();
+    await expect(core.locator(`[data-ticket="${build}"]`)).toBeVisible();
+    await expect(core.locator(`[data-ticket="${review}"]`)).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+
+    const result = await page.evaluate(() => {
+      const hits = (a: DOMRect, b: DOMRect) =>
+        a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const insideRounded = (
+        x: number, y: number, left: number, top: number, right: number, bottom: number,
+        radii: { tl: number; tr: number; br: number; bl: number },
+      ) => {
+        if (x < left || x > right || y < top || y > bottom) return false;
+        const inCorner = (cx: number, cy: number, r: number, xMin: number, xMax: number, yMin: number, yMax: number) => {
+          if (x < xMin || x > xMax || y < yMin || y > yMax) return true;
+          return (x - cx) ** 2 + (y - cy) ** 2 <= r ** 2 + 0.01;
+        };
+        return (
+          inCorner(left + radii.tl, top + radii.tl, radii.tl, left, left + radii.tl, top, top + radii.tl) &&
+          inCorner(right - radii.tr, top + radii.tr, radii.tr, right - radii.tr, right, top, top + radii.tr) &&
+          inCorner(right - radii.br, bottom - radii.br, radii.br, right - radii.br, right, bottom - radii.br, bottom) &&
+          inCorner(left + radii.bl, bottom - radii.bl, radii.bl, left, left + radii.bl, bottom - radii.bl, bottom)
+        );
+      };
+      const parseRadius = (value: string, size: number) => {
+        const n = Number.parseFloat(value);
+        return Number.isFinite(n) ? Math.min(n, size / 2) : 0;
+      };
+      const problems: string[] = [];
+      const room = document.querySelector<HTMLElement>('[data-testid="live-room"][data-project="core"]');
+      const root = room?.querySelector<HTMLElement>('[data-testid="prd-lanes"]');
+      if (!room || !root) return { problems: ["core PRD lanes are not open"] };
+      const lines = [...root.querySelectorAll<HTMLElement>('[data-testid="lane-column-line"]')];
+      if (lines.length !== 7) problems.push(`${lines.length} column lines, expected 7`);
+      const seen: { id: string; rects: DOMRect[] }[] = [];
+      for (const pill of room.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+        const id = pill.getAttribute("data-ticket") ?? "?";
+        const title = pill.getAttribute("title") ?? "";
+        const name = pill.getAttribute("aria-label") ?? pill.textContent ?? "";
+        if (!title.includes(id)) problems.push(`${id}: tooltip omits the full id`);
+        if (!name.includes(id)) problems.push(`${id}: accessible name omits the full id`);
+        const chip = pill.querySelector<HTMLElement>('[data-testid="ticket-chip-id"]');
+        if (chip?.textContent?.trim() !== id) problems.push(`${id}: visible id is "${chip?.textContent}"`);
+        const cell = pill.closest<HTMLElement>('[data-testid="lane-stage"]');
+        const cellRect = cell?.getBoundingClientRect();
+        const pr = pill.getBoundingClientRect();
+        const cs = getComputedStyle(pill);
+        const border = parseFloat(cs.borderTopWidth) || 0;
+        const left = pr.left + border;
+        const top = pr.top + border;
+        const right = pr.right - border;
+        const bottom = pr.bottom - border;
+        const width = right - left;
+        const height = bottom - top;
+        const inset = (value: string, size: number) => Math.max(0, parseRadius(value, size) - border);
+        const radii = {
+          tl: inset(cs.borderTopLeftRadius, Math.min(width, height)),
+          tr: inset(cs.borderTopRightRadius, Math.min(width, height)),
+          br: inset(cs.borderBottomRightRadius, Math.min(width, height)),
+          bl: inset(cs.borderBottomLeftRadius, Math.min(width, height)),
+        };
+        const rects: DOMRect[] = [];
+        const walker = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT);
+        let node: Node | null;
+        let idLines = 0;
+        const idTops = new Set<number>();
+        while ((node = walker.nextNode())) {
+          const text = node.nodeValue?.trim() ?? "";
+          const parent = node.parentElement;
+          if (!text || !parent) continue;
+          if (parent.closest('[data-testid="ticket-status"], .sr-only')) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const tr of range.getClientRects()) {
+            if (tr.width <= 0 || tr.height <= 0) continue;
+            rects.push(tr);
+            if (parent.closest('[data-testid="ticket-chip-id"]')) idTops.add(Math.round(tr.top));
+            if (cellRect && (tr.left < cellRect.left - 0.5 || tr.right > cellRect.right + 0.5)) {
+              problems.push(`${id}: "${text}" leaves its column (${tr.left.toFixed(1)}–${tr.right.toFixed(1)}, cell ${cellRect.left.toFixed(1)}–${cellRect.right.toFixed(1)})`);
+            }
+            for (const line of lines) {
+              if (hits(tr, line.getBoundingClientRect())) problems.push(`${id}: column line crosses "${text}"`);
+            }
+            for (const [x, y] of [[tr.left, tr.top], [tr.right, tr.top], [tr.right, tr.bottom], [tr.left, tr.bottom]] as const) {
+              if (!insideRounded(x, y, left, top, right, bottom, radii)) {
+                problems.push(`${id}: "${text}" crosses the pill outline`);
+                break;
+              }
+            }
+          }
+        }
+        idLines = idTops.size;
+        if (id.length <= 9 && idLines > 1) problems.push(`${id}: a short id wrapped onto ${idLines} lines`);
+        seen.push({ id, rects });
+      }
+      for (let i = 0; i < seen.length; i += 1) {
+        for (let j = i + 1; j < seen.length; j += 1) {
+          for (const a of seen[i]!.rects) {
+            for (const b of seen[j]!.rects) {
+              if (hits(a, b)) problems.push(`${seen[i]!.id} text overlaps ${seen[j]!.id}`);
+            }
+          }
+        }
+      }
+      return { problems: [...new Set(problems)] };
+    });
+    expect(result.problems).toEqual([]);
+  }
+});
+
+
 test("refuses a folder inside the repo, directly or through a symlink, and writes nothing", async ({ page }) => {
   const running = { page, origin: LAYOUT_ORIGIN };
   const before = readdirSync(E2E).sort();
@@ -753,4 +1570,159 @@ test("refuses a folder inside the repo, directly or through a symlink, and write
   symlinkSync(join(E2E, "through.png"), join(tmp, "live-800.png"));
   expect(() => screenshotTargets(tmp)).toThrow("is a symlink");
   expect(readdirSync(E2E).sort()).toEqual(before);
+});
+
+test("legend waiting and bounce marks match the room, and no mark overlaps its words", async ({ page }) => {
+  const appearance = () => page.evaluate(() => {
+    const styleOf = (el: Element) => {
+      const cs = getComputedStyle(el);
+      return {
+        borderStyle: cs.borderTopStyle,
+        borderColor: cs.borderTopColor,
+        radius: cs.borderTopLeftRadius,
+        background: cs.backgroundColor,
+        color: cs.color,
+        font: cs.fontFamily,
+      };
+    };
+    const legendWait = document.querySelector('[data-testid="legend-waiting"] [data-testid="ticket-pill-waiting"]');
+    const roomWait = document.querySelector('[data-ticket="CORE-101"] [data-testid="ticket-pill-waiting"]');
+    const legendBounce = document.querySelector('[data-testid="legend-bounced"] [data-testid="ticket-chip-bounces"]');
+    const roomBounce = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
+    if (!legendWait || !roomWait || !legendBounce || !roomBounce) {
+      return { missing: true, legendWait: !!legendWait, roomWait: !!roomWait, legendBounce: !!legendBounce, roomBounce: !!roomBounce };
+    }
+    return {
+      missing: false,
+      wait: { legend: styleOf(legendWait), room: styleOf(roomWait) },
+      bounce: { legend: styleOf(legendBounce), room: styleOf(roomBounce) },
+      glyph: {
+        legend: legendBounce.textContent ?? "",
+        room: roomBounce.textContent ?? "",
+      },
+    };
+  });
+
+  const overlaps = () => page.evaluate(() => {
+    const problems: string[] = [];
+    const button = document.querySelector<HTMLElement>('[data-testid="live-legend"] button');
+    if (!button?.textContent?.includes("Legend") || button.querySelector(".sr-only")) {
+      problems.push(`legend control text is "${button?.textContent ?? ""}"`);
+    }
+    const buttonBox = button?.getBoundingClientRect();
+    let sharesRow = false;
+    const items = document.querySelectorAll<HTMLElement>(
+      '[data-testid="legend-face-shape"], [data-testid="legend-ticket-color"], [data-testid="legend-waiting"], [data-testid="legend-needs-you"], [data-testid="legend-bounced"], [data-testid="legend-unstick"], [data-testid="legend-escalation"]',
+    );
+    for (const item of items) {
+      const marks = [
+        ...item.querySelectorAll<HTMLElement>(
+          '[data-testid="ticket-status-ring"], [data-testid="ticket-pill-waiting"], [data-testid="agent-face"], [data-testid="ticket-chip-bounces"]',
+        ),
+      ];
+      const range = document.createRange();
+      let text: { left: number; top: number; right: number; bottom: number } | null = null;
+      const words: string[] = [];
+      const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const value = node.nodeValue?.trim() ?? "";
+        if (!value || node.parentElement?.closest(".sr-only")) continue;
+        // A bounce mark is the glyph and the count. Those characters sit inside the mark,
+        // so measuring them as the words reports the mark overlapping itself. The words
+        // are the label beside the mark, such as "bounced back".
+        if (marks.some((mark) => mark.contains(node))) continue;
+        words.push(value);
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          text = text
+            ? {
+                left: Math.min(text.left, rect.left),
+                top: Math.min(text.top, rect.top),
+                right: Math.max(text.right, rect.right),
+                bottom: Math.max(text.bottom, rect.bottom),
+              }
+            : { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        }
+      }
+      if (!text || marks.length === 0) {
+        problems.push(`${item.getAttribute("data-testid")}: no mark or no words`);
+        continue;
+      }
+      if (item.getAttribute("data-testid") === "legend-bounced" && !words.join(" ").includes("bounced back")) {
+        problems.push(`legend-bounced words are "${words.join(" ")}"`);
+      }
+      for (const mark of marks) {
+        const box = mark.getBoundingClientRect();
+        if (buttonBox && Math.abs(box.top - buttonBox.top) < 8) sharesRow = true;
+        const gap = text.left - box.right;
+        const beside = box.bottom > text.top + 1 && box.top < text.bottom - 1;
+        if (beside && gap < 1) {
+          problems.push(
+            `${item.getAttribute("data-testid")} ${mark.getAttribute("data-testid")}: gap ${gap.toFixed(1)}px`,
+          );
+        }
+      }
+    }
+    if (buttonBox && !sharesRow) problems.push("legend control sits on a row with no mark");
+    return { problems, items: items.length };
+  });
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").first().waitFor({ timeout: 120_000 });
+  await page.getByTestId("legend-waiting").waitFor();
+  const look = await appearance();
+  expect(look.missing, JSON.stringify(look)).toBe(false);
+  if (look.missing) return;
+  expect(look.wait.legend.borderStyle).toBe("dashed");
+  expect(look.wait.room.borderStyle).toBe("dashed");
+  expect(look.wait.legend.borderColor).toBe(look.wait.room.borderColor);
+  expect(look.wait.legend.radius).toBe(look.wait.room.radius);
+  expect(look.wait.legend.background).toBe(look.wait.room.background);
+  expect(look.wait.legend.color).toBe(look.wait.room.color);
+  expect(look.bounce.legend.font).toBe(look.bounce.room.font);
+  expect(look.bounce.legend.color).toBe(look.bounce.room.color);
+  expect(look.glyph.legend).toContain("↺");
+  expect(look.glyph.room).toContain("↺");
+
+  for (const width of [1568, 800, 420]) {
+    await page.setViewportSize({ width, height: 900 });
+    const hit = await overlaps();
+    expect(hit.items).toBeGreaterThan(0);
+    expect(hit.problems, `${width}px`).toEqual([]);
+  }
+});
+
+test("at 420px every Live header control is inside the window and the header does not widen the page (GRPH-3631)", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").first().waitFor({ timeout: 120_000 });
+  await page.evaluate(() => document.fonts.ready);
+
+  const header = page.getByTestId("place-header");
+  const controls: [string, Locator][] = [
+    ["Show", header.getByRole("combobox", { name: "Project filter" })],
+    ["Show benchmark projects", header.locator("label", { hasText: "Show benchmark projects" })],
+    ["Bot theme", header.getByRole("button", { name: "Bot theme" })],
+    ["Pause", header.getByRole("button", { name: "Pause" })],
+    ["Fleet", header.getByRole("link", { name: "Fleet" })],
+  ];
+  const check = async (when: string) => {
+    for (const [name, control] of controls) {
+      const box = (await control.boundingBox())!;
+      expect(box.x, `${when}: ${name} left edge`).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width, `${when}: ${name} right edge`).toBeLessThanOrEqual(420);
+    }
+    // The header's own overflow, and the page's: either one cuts a control off.
+    expect(await header.evaluate((el) => el.scrollWidth - el.clientWidth), when).toBeLessThanOrEqual(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), when).toBeLessThanOrEqual(420);
+  };
+  await check("fixture names");
+  // The select is as wide as its longest option, and real project names are longer.
+  await controls[0]![1].evaluate((s: HTMLSelectElement) => {
+    s.add(new Option("A rather long project name for a real team and linked"));
+  });
+  await check("long project name");
 });
