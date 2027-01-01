@@ -7167,6 +7167,17 @@ def _try_claim(db: Session, cand: Item, agent_id: str) -> Item | None:
         # own time instead.
         flow_stages_svc.record(db, item, at=now)
         fleet_svc.record_item_author_keys(db, item)
+        # Recording the registered key is not work. An ORM commit would let
+        # onupdate move updated_at past claimed_at, and a claim-and-release
+        # would keep built_by (GRPH-434). Write the snapshot in a core UPDATE
+        # that pins updated_at to the claim's own timestamp.
+        keys = item.author_keys
+        db.expire(item, ["author_keys", "updated_at"])
+        db.execute(
+            update(Item)
+            .where(Item.id == item.id)
+            .values(author_keys=keys, updated_at=now)
+        )
         db.commit()
         stamp_baseline_at_start(db, item)
         # PRD-35 D7: every claim path ends here, so this is the one place a delegation is
