@@ -336,6 +336,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "refused, and an agent API key cannot reach the endpoint.",
          "enforced", _src("app/routers/projects.py", "set_watcher_opt_in_on_approval"), "code",
          risk="standard"),
+    Rule("project.review_key_rule_needs_admin", "build",
+         "Changing the review-key level needs a project admin",
+         "Switching a project's review-key level between advise and enforce is done by a "
+         "signed-in project owner or admin; any other member is refused, and an agent API key "
+         "cannot reach the endpoint.",
+         "enforced", _src("app/routers/projects.py", "set_review_key"), "code",
+         risk="standard"),
     Rule("project.archive_person_only", "build", "Archiving a project is a person's act",
          "Archiving, unarchiving or deleting a project is done by a signed-in person; an agent "
          "API key is refused with a 403 that names this rule.",

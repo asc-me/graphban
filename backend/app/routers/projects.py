@@ -15,7 +15,7 @@ from app.db import get_db
 from app.errors import NotFound, Refused, Validation
 from app.models import ApiKey, Membership, Project, ProjectLink, User
 from app.schemas import (
-    AreasWrite, GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
+    AreasWrite, GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, ReviewKeyRuleWrite, WatcherOptInOnApprovalWrite,
     ProjectSummaryOut, ProjectUpdate, UserOut,
 )
 from app.security import authz
@@ -342,6 +342,36 @@ def set_watcher_opt_in_on_approval(
     projects_svc.set_watcher_opt_in_on_approval(db, project, body.on, actor=user)
     db.refresh(project)
     return project
+
+
+@router.get("/{project_id}/review-key")
+def get_review_key(project_id: str, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    """The review-key level and the last 14 days' counts (GRPH-3504)."""
+    authz.require_readable(db, user.id, project_id)
+    from app.services import fleet as fleet_svc
+
+    return {"level": fleet_svc.review_key_rule(db, project_id),
+            **fleet_svc.review_key_counts(db, project_id)}
+
+
+@router.put("/{project_id}/review-key")
+def set_review_key(project_id: str, body: ReviewKeyRuleWrite, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    """Switch the review-key level. A person's act (an agent credential cannot reach it),
+    owner or admin only."""
+    authz.require_writable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "changing the review-key rule requires the project owner or an admin",
+                      rule_id="project.review_key_rule_needs_admin")
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "project not found")
+    projects_svc.set_review_key_rule(db, project, body.level, actor=user)
+    from app.services import fleet as fleet_svc
+
+    return {"level": fleet_svc.review_key_rule(db, project_id),
+            **fleet_svc.review_key_counts(db, project_id)}
 
 
 #: GRPH-3110. Turning the arbiter on or off is a signed-in owner's or admin's act.
